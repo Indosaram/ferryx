@@ -135,7 +135,7 @@ describe("readRemoteWorktreeHead", () => {
       const body = {
         revision: 1,
         worktrees: [
-          { workspaceId: "ws-1", identity: null, path: "/repo", head: "c".repeat(40), branch: "refs/heads/main" },
+          { workspaceId: "ws-1", identity: null, root: true, path: "/repo", head: "c".repeat(40), branch: "refs/heads/main" },
           { workspaceId: "ws-1", identity: { wsId: "ws-1", slug: "feature" }, path: "/repo/.ferryx-worktrees/ws-1/feature", head: "a".repeat(40), branch: "refs/heads/ferryx/ws-1/feature" },
         ],
       };
@@ -151,6 +151,11 @@ describe("readRemoteWorktreeHead", () => {
       });
       expect(paths).toEqual(["/api/v1/workspace/worktrees?workspaceId=ws-1"]);
       await expect(readRemoteWorktreeHead(base, "device-token", "ws-1", "gone")).rejects.toThrow("not on the computer");
+      // The root checkout is the row the host marks root, not a guess from a missing slug.
+      await expect(readRemoteWorktreeHead(base, "device-token", "ws-1", null)).resolves.toEqual({
+        head: { head: "c".repeat(40), branch: "main" },
+        worktreePath: "/repo",
+      });
     } finally {
       unregister();
     }

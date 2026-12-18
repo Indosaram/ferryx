@@ -175,6 +175,44 @@ export function retryAfterSecondsFrom(error: unknown): number | undefined {
   return undefined;
 }
 
+/** Backoff before the one automatic re-read of a retryable projects refusal. */
+export const PROJECTS_RETRY_BACKOFF_MS = 400;
+const RETRYABLE_PROJECTS_CODES = new Set(["CAPACITY_EXCEEDED", "TIMEOUT"]);
+
+/** The structured `{ code, message, retryable }` body of a refused projects read, if it sent one. */
+function projectsRefusalBody(res: { status: number; body: Uint8Array }): { code?: string; message?: string; retryable?: boolean } {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(res.body));
+    const source = parsed && typeof parsed === "object" && "error" in parsed && typeof (parsed as { error: unknown }).error === "object"
+      ? (parsed as { error: unknown }).error
+      : parsed;
+    if (!source || typeof source !== "object") return {};
+    const { code, message, retryable } = source as Record<string, unknown>;
+    return {
+      ...(typeof code === "string" ? { code } : {}),
+      ...(typeof message === "string" ? { message } : {}),
+      ...(typeof retryable === "boolean" ? { retryable } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function isRetryableProjectsRefusal(res: { status: number; body: Uint8Array }): boolean {
+  if (res.status >= 200 && res.status < 300) return false;
+  const body = projectsRefusalBody(res);
+  if (body.code && RETRYABLE_PROJECTS_CODES.has(body.code)) return true;
+  return res.status === 503 && body.retryable === true;
+}
+
+/** A refused projects read as an error carrying the computer's own code, never a bare status. */
+export function projectsRefusal(res: { status: number; body: Uint8Array }): Error & { code?: string } {
+  const body = projectsRefusalBody(res);
+  const error: Error & { code?: string } = new Error(body.message ?? `Machine projects query failed (${res.status})`);
+  if (body.code) error.code = body.code;
+  return error;
+}
+
 export interface MachineDiscoveryStatus {
   machine: AccountMachineView;
   status: "idle" | "tunneling" | "ready" | "offline" | "error";
@@ -472,6 +510,16 @@ export function useAccountWorktrees(
             Authorization: `Bearer ${link.deviceToken}`,
           }));
         }
+        // The computer can refuse a first read it has no slot for yet (a cold relay or a busy read
+        // admission); a retryable refusal is asked once more after a short backoff before the
+        // picker shows it, which is what the person's own Retry used to do.
+        if (isRetryableProjectsRefusal(projRes)) {
+          await new Promise<void>((done) => setTimeout(done, PROJECTS_RETRY_BACKOFF_MS));
+          if (!isGenerationAlive()) return;
+          ({ response: projRes, autoScoped } = await fetchWorkspaceProjects(link.tunnel.transport, {
+            Authorization: `Bearer ${link.deviceToken}`,
+          }));
+        }
         if (!isGenerationAlive()) return;
         const pair = { token: link.deviceToken };
 
@@ -492,7 +540,7 @@ export function useAccountWorktrees(
         tunnelRetained = true;
 
         if (projRes.status < 200 || projRes.status >= 300) {
-          throw new Error(`Machine projects query failed (${projRes.status})`);
+          throw projectsRefusal(projRes);
         }
 
         const projsText = new TextDecoder().decode(projRes.body);

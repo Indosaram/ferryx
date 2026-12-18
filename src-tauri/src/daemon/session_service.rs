@@ -2062,6 +2062,24 @@ impl DaemonSessionService {
         }
     }
 
+    /// The agent the daemon knows runs in this PTY: one that reported itself, or one the process
+    /// table sighted. `None` once the agent process has left the pane, so a shell that outlived
+    /// its agent is never served as that agent.
+    pub fn session_agent_type(&self, session_id: &str) -> Option<String> {
+        let current = self.agent_states.current(session_id)?;
+        if current.origin == crate::daemon::protocol::AgentStateOrigin::ProcessReleased {
+            return None;
+        }
+        current.agent.filter(|agent| !agent.trim().is_empty())
+    }
+
+    /// Whether the daemon saw the agent process leave this PTY (and none has owned it since).
+    pub fn session_agent_released(&self, session_id: &str) -> bool {
+        self.agent_states.current(session_id).is_some_and(|state| {
+            state.origin == crate::daemon::protocol::AgentStateOrigin::ProcessReleased
+        })
+    }
+
     /// Whether telemetry says the agent died mid-turn: the daemon released the pane after the
     /// agent's own last report still said `working`. Cleared when a new agent owns the pane.
     pub fn agent_control_failed(&self, session_id: &str) -> bool {
@@ -2302,18 +2320,29 @@ impl DaemonSessionService {
             if target.daemon_epoch.0 == 0 || target.daemon_epoch.0 > self.epoch {
                 return Err("STALE_EPOCH".into());
             }
-            let catalog = self
-                .workspace_service
-                .catalog
+            let catalog = &self.workspace_service.catalog;
+            if catalog
                 .try_lock_until(deadline)
                 .ok_or("MACHINE_SERVICE_UNAVAILABLE")?
-                .as_ref()
-                .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?
-                .clone();
-            let session = self.project_desktop_gui_session(
+                .is_err()
+            {
+                return Err("MACHINE_SERVICE_UNAVAILABLE".into());
+            }
+            // The projection reads one catalog row, so only that row is copied out under the
+            // lock; this check runs per output batch and per input frame, and used to clone the
+            // whole catalog each time.
+            let session = self.project_desktop_gui_session_with(
                 &target.session_id,
                 target.daemon_epoch,
-                &catalog,
+                |workspace_id| {
+                    let guard = catalog
+                        .try_lock_until(deadline)
+                        .ok_or("MACHINE_SERVICE_UNAVAILABLE")?;
+                    match &*guard {
+                        Ok(catalog) => Ok(catalog.workspaces.get(workspace_id).cloned()),
+                        Err(_) => Err("MACHINE_SERVICE_UNAVAILABLE".into()),
+                    }
+                },
             )?;
             if session.target != *target {
                 return Err("STALE_EPOCH".into());
@@ -2481,6 +2510,22 @@ impl DaemonSessionService {
         epoch: crate::scoped_contracts::Epoch,
         catalog: &crate::remote::workspace_catalog::Catalog,
     ) -> Result<crate::remote::machine_protocol::Session, String> {
+        self.project_desktop_gui_session_with(session_id, epoch, |workspace_id| {
+            Ok(catalog.workspaces.get(workspace_id).cloned())
+        })
+    }
+
+    /// [`Self::project_desktop_gui_session`] given only `catalog_row`, which returns the catalog
+    /// row of a workspace id.
+    fn project_desktop_gui_session_with<F>(
+        &self,
+        session_id: &str,
+        epoch: crate::scoped_contracts::Epoch,
+        catalog_row: F,
+    ) -> Result<crate::remote::machine_protocol::Session, String>
+    where
+        F: FnOnce(&str) -> Result<Option<crate::remote::workspace_catalog::CatalogRow>, String>,
+    {
         // Metadata publication is not loss of authority. The lock is only TRIED, never waited
         // on: this runs on the daemon's own runtime, and a contended read reports the typed
         // MACHINE_SERVICE_UNAVAILABLE the caller already treats as a partial inventory.
@@ -2513,11 +2558,13 @@ impl DaemonSessionService {
             }
         });
         // The provider an agent reported for this PTY, when one did: the same retained state
-        // session details and the inbox read.
-        let (agent_type, provider_session) = match self.agent_states.current(session_id) {
-            Some(state) => (state.agent.clone(), state.provider_session.clone()),
-            None => (None, None),
-        };
+        // session details and the inbox read. The agent name is the live sighting only, so a
+        // shell left behind after the agent exited is not served as that agent.
+        let agent_type = self.session_agent_type(session_id);
+        let provider_session = self
+            .agent_states
+            .current(session_id)
+            .and_then(|state| state.provider_session);
         let (start, end) = self
             .terminal_service
             .output_hub()
@@ -2588,10 +2635,9 @@ impl DaemonSessionService {
             });
         }
 
-        let catalog_row = catalog
-            .workspaces
-            .get(&meta.workspace_id)
-            .ok_or("SESSION_NOT_FOUND")?;
+        let Some(catalog_row) = catalog_row(&meta.workspace_id)? else {
+            return Err("SESSION_NOT_FOUND".into());
+        };
         if !matches!(
             catalog_row.availability,
             crate::remote::machine_protocol::Availability::Ready
@@ -2630,7 +2676,7 @@ impl DaemonSessionService {
         {
             path
         } else {
-            catalog_row.repo_root.clone()
+            catalog_row.repo_root
         };
 
         let canonical_cwd = std::fs::canonicalize(&meta.cwd).map_err(|_| "INVALID_PATH")?;
@@ -3601,7 +3647,11 @@ impl DaemonSessionService {
                 self.session_metadata.write().insert(id.clone(), meta);
             }
             let (restore_cols, restore_rows) = (record.descriptor.cols, record.descriptor.rows);
-            if let Err(error) = self.terminal_service.remote().restore(record.descriptor) {
+            if let Err(error) = self
+                .terminal_service
+                .remote()
+                .restore_background(record.descriptor)
+            {
                 tracing::warn!(%id, %error, "Skipping failed remote session restore");
                 self.session_router.remove_workspace(&id);
                 self.session_metadata.write().remove(&id);

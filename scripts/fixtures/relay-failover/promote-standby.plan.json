@@ -8,9 +8,9 @@
       "id": "fence-primary",
       "host": "omarchy",
       "kind": "run",
-      "description": "stop the old primary's relay and replicator; if it is unreachable, power it off in the provider console before continuing",
+      "description": "stop the old primary's relay and replicator; if it is unreachable, power it off in the provider console and rerun with --force-unfenced",
       "command": "sudo systemctl disable --now ferryx-relay.service litestream.service",
-      "allowFailure": true
+      "overridableBy": "--force-unfenced"
     },
     {
       "id": "stop-restore-timer",

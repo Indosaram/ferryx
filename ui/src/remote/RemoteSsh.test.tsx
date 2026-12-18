@@ -52,6 +52,9 @@ it("sends the backend session identity when selecting an SSH session", async () 
   const fetcher = vi.fn(async (_url: RequestInfo | URL, _options?: RequestInit) => new Response(JSON.stringify(attached)));
   vi.stubGlobal("fetch", ticketed(fetcher));
   await act(async () => { render(<RemoteApp />); });
+  // The phone keeps the tab strip beside the terminal only (Chat lists sessions in its sheet).
+  await act(async () => {});
+  await act(async () => { fireEvent.click(screen.getByTestId("remote-view-mode-terminal")); });
   const strip = screen.getByRole("tablist", { name: "Terminal tabs" });
   expect(within(strip).getAllByRole("tab").map((tab) => tab.getAttribute("data-session-id"))).toEqual(["ssh-one", "ssh-two"]);
   expect(within(strip).getAllByRole("tab").every((tab) => tab.getAttribute("aria-selected") === "false")).toBe(true);

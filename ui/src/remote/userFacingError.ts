@@ -37,6 +37,10 @@ const CODE_COPY: Record<string, CodeCopy> = {
     message: "Your relay requires encryption, and this phone can't connect until it's secured.",
     hint: "Sign in to your Ferryx account to secure it.",
   },
+  E2E_UNSUPPORTED: {
+    message: "Your relay can't encrypt this connection yet.",
+    hint: "Update the relay, then try again.",
+  },
   SESSION_GONE: { message: "That terminal has closed.", hint: "Pick another session or start a new one." },
   CONTROL_CONFLICT: {
     message: "This terminal is open on another device.",

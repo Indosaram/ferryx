@@ -7,7 +7,7 @@ use crate::native_terminal::child_surface::{ChildSurfaceGeometry, GeometryLatch}
 use crate::native_terminal::composition::LogicalBounds;
 use crate::native_terminal::platform::PlatformCompositorTarget;
 use crate::native_terminal::renderer::gpu_context::GpuContext;
-use crate::native_terminal::surface_error::{classify_surface_error, SurfaceFrameAction};
+use crate::native_terminal::surface_error::classify_surface_error;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RdSurfaceUnavailable {
@@ -331,7 +331,7 @@ impl RdNativeSurface {
     }
 
     /// Hidden, timed-out and occluded frames are intentionally dropped without drawing.
-    /// Occlusion suspends presentation until a subsequent visible bounds update.
+    /// An occluded window only drops the frame: the next decoded frame probes again.
     pub fn present_frame(
         &mut self,
         decoded: &DecodedVideoFrame,
@@ -358,12 +358,12 @@ impl RdNativeSurface {
             wgpu::CurrentSurfaceTexture::Success(output)
             | wgpu::CurrentSurfaceTexture::Suboptimal(output) => output,
             ref other => {
-                match classify_surface_error(other)
-                    .map_err(|error| RdSurfaceError::Presentation(error.to_string()))?
-                {
-                    SurfaceFrameAction::Retry => {}
-                    SurfaceFrameAction::Suspend => self.visible = false,
-                }
+                // Occlusion (minimized, another Space, the macOS fullscreen transition) must
+                // not latch the surface invisible: nothing re-reports bounds once the window is
+                // back, so the stream froze until an unrelated resize. wgpu checks the window's
+                // occlusion state before nextDrawable, so probing every frame is cheap.
+                classify_surface_error(other)
+                    .map_err(|error| RdSurfaceError::Presentation(error.to_string()))?;
                 return Ok(dimensions);
             }
         };

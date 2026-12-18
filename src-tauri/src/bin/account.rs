@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ferryx_lib::account::machine_requests::ProxyHeaders;
 use ferryx_lib::account::mailer::FileMailer;
 use ferryx_lib::account::origin::{
     account_data_dir, configured_account_origin, deployment_mode, missing_lemon_squeezy_env_vars,
@@ -63,7 +64,8 @@ fn run() -> Result<(), String> {
     let state = AccountState::new(data_dir, origin, Arc::new(FileMailer::new()))
         .with_relay_origin(relay_origin)
         .with_limits(per_hour, max_body)
-        .with_deployment_mode(mode);
+        .with_deployment_mode(mode)
+        .with_proxy_headers(ProxyHeaders::from_env()?);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

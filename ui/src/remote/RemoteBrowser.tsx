@@ -213,6 +213,9 @@ export interface RemoteBrowserProps {
   refusal?: RemoteInputRefusal | null;
   onRefusal?: (refusal: RemoteInputRefusal) => void;
   onClearRefusal?: () => void;
+  /** Present when the host can bring a hidden page forward: the paused-while-hidden state then
+   * offers it as its primary action. */
+  onShowOnComputer?: () => void;
 }
 
 export const RemoteBrowser: React.FC<RemoteBrowserProps> = (props) => {
@@ -244,6 +247,7 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
   refusal: propRefusal,
   onRefusal,
   onClearRefusal,
+  onShowOnComputer,
 }) => {
   const {
     status,
@@ -255,6 +259,16 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
     confirmPresented,
     sendAck,
   } = session;
+  const showAction = status === "paused" && browserState?.pauseReason === "hidden" && onShowOnComputer ? (
+    <button
+      type="button"
+      data-testid="remote-browser-show-on-computer"
+      onClick={onShowOnComputer}
+      className={`pointer-events-auto min-h-11 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90 ${BROWSER_FOCUS_RING}`}
+    >
+      Show on computer
+    </button>
+  ) : null;
 
   const [displayedFrame, setDisplayedFrame] = useState<DecodedBrowserFrame | null>(null);
   const [localRefusal, setLocalRefusal] = useState<RemoteInputRefusal | null>(null);
@@ -605,9 +619,12 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
             {status === "opening" && <span>Connecting to the browser...</span>}
             {status === "ready" && <span>Waiting for the page...</span>}
             {status === "paused" && (
-              <span>
-                {browserState?.pauseReason === "hidden" ? "Paused while the page is hidden on your computer" : "Paused"}
-              </span>
+              <>
+                <span>
+                  {browserState?.pauseReason === "hidden" ? "Paused while the page is hidden on your computer" : "Paused"}
+                </span>
+                {showAction ? <span className="mt-3">{showAction}</span> : null}
+              </>
             )}
             {status === "closed" && <span>The browser disconnected</span>}
           </div>
@@ -646,6 +663,9 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
             {browserState?.pauseReason === "hidden" ? "Paused while hidden on your computer" : "Paused"}
           </div>
         )}
+        {status === "paused" && imageUrl && showAction ? (
+          <div className="absolute inset-x-0 bottom-4 flex justify-center">{showAction}</div>
+        ) : null}
 
         {status === "opening" && imageUrl && (
           <div

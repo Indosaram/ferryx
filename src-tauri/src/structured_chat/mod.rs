@@ -49,6 +49,8 @@ pub mod types;
 #[path = "claude_falsify.rs"]
 mod claude_falsify;
 
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
@@ -57,9 +59,74 @@ pub use types::{
     EditMessageBody, ExtensionUiResponseBody, FileChangeEntry, ForkBody, ForkResult, MediaBlob,
     ModelInfo, ModelPreferencesBody, NavigateTreeBody, PartKind, PermissionMode, QueueDeliveryMode,
     RenameSessionBody, RollbackBody, SessionSettings, SessionState, SessionStats, SessionSummary,
-    SessionTree, SessionTreeNode, SlashCommandItem, SteerBody, StructuredChatError, StructuredPart,
-    ToolCallStatus, TurnBody,
+    SessionTree, SessionTreeNode, SlashCommandItem, SteerBody, StructuredChatError,
+    StructuredChatRequest, StructuredPart, ToolCallStatus, TurnBody,
 };
+
+/// A provider CLI as the user's own terminal finds it.
+///
+/// A launchd- or systemd-started daemon inherits a minimal PATH, so a bare `codex` misses
+/// Homebrew, mise, bun and `~/.local/bin` and its spawn fails with ENOENT. Panes already run with
+/// the login-shell search path (`terminal/pty.rs`); a provider gets the same one, both to find its
+/// program and as the PATH its own children inherit. This never resolves that path itself: until
+/// the login shell has answered (the daemon asks at boot, and the store waits for it before a
+/// session spawns, [`await_provider_path`]) the process PATH alone decides.
+pub(crate) fn provider_command(program: &str) -> tokio::process::Command {
+    provider_command_in(program, crate::ipc::agents::resolved_search_paths())
+}
+
+fn provider_command_in(program: &str, dirs: Option<&[PathBuf]>) -> tokio::process::Command {
+    let Some(dirs) = dirs else {
+        return tokio::process::Command::new(program);
+    };
+    let mut command = match crate::ipc::agents::resolve_binary(program, dirs) {
+        Some(path) => tokio::process::Command::new(path),
+        None => tokio::process::Command::new(program),
+    };
+    if let Ok(path) = std::env::join_paths(dirs) {
+        command.env("PATH", path);
+    }
+    command
+}
+
+/// Waits, at most 2 s, for the login-shell search path [`provider_command`] reads, resolving it
+/// on a blocking worker when nothing has yet.
+pub(crate) async fn await_provider_path() {
+    crate::ipc::agents::await_search_paths(std::time::Duration::from_secs(2)).await;
+}
+
+#[cfg(all(test, unix))]
+mod provider_command_tests {
+    use super::provider_command_in;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_provider_runs_from_the_login_search_path_and_passes_it_on() {
+        let empty = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let program = bin.path().join("fake-provider");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dirs = vec![empty.path().to_path_buf(), bin.path().to_path_buf()];
+
+        let command = provider_command_in("fake-provider", Some(&dirs));
+        let spawned = command.as_std();
+        assert_eq!(spawned.get_program(), program.as_os_str());
+        let path = spawned
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .and_then(|(_, value)| value)
+            .expect("PATH is set");
+        assert_eq!(std::env::split_paths(path).collect::<Vec<_>>(), dirs);
+    }
+
+    #[test]
+    fn before_the_login_shell_answers_the_process_path_decides() {
+        let command = provider_command_in("fake-provider", None);
+        assert_eq!(command.as_std().get_program(), "fake-provider");
+        assert!(command.as_std().get_envs().all(|(key, _)| key != "PATH"));
+    }
+}
 
 /// A provider-emitted part before the store stamps the envelope fields.
 #[derive(Debug, Clone, PartialEq)]

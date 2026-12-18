@@ -1151,6 +1151,19 @@ fn install_pty_resize_dispatcher(
 
 /// Optional replay cursor (audit M6): when the caller knows the engine already holds
 /// state through this sequence, attach replays only the tail instead of the full ring.
+fn notify_session_visibility<R: Runtime>(app: &AppHandle<R>, session_id: &str, visible: bool) {
+    let Some(daemon_client) = app.try_state::<Arc<DaemonClient>>() else {
+        return;
+    };
+    let daemon_client = Arc::clone(daemon_client.inner());
+    let session_id = session_id.to_owned();
+    tauri::async_runtime::spawn(async move {
+        let _ = daemon_client
+            .set_session_visibility(&session_id, visible)
+            .await;
+    });
+}
+
 #[tauri::command]
 pub async fn cmd_native_terminal_attach<R: Runtime>(
     window: tauri::Window<R>,
@@ -1169,6 +1182,9 @@ pub async fn cmd_native_terminal_attach<R: Runtime>(
     // Without a GPU adapter the surface would attach and then never present: a blank pane.
     // Report a typed error so the UI mounts the DOM grid renderer instead.
     probe_native_renderer(&receipt_state).await?;
+    // Promote remote SSH sessions to active priority before awaiting attach so background
+    // polling on other tabs cannot stall initial frame delivery over narrow links.
+    notify_session_visibility(&app, &session_id, true);
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(remaining_ms.unwrap_or(4_000).min(4_000));
     native_terminal_attach(app.clone(), daemon_client, state, NativeTerminalAttachParams {
@@ -1186,6 +1202,7 @@ pub async fn cmd_native_terminal_attach<R: Runtime>(
     }
     // The attaching window presents (and, when first, owns) the session.
     crate::window_registry::record_viewer(&app, &session_id, window.label());
+    notify_session_visibility(&app, &session_id, true);
     Ok(NativeTerminalAttachReceipt {
         session_id,
         attach_tuple: active,
@@ -1469,6 +1486,9 @@ pub async fn cmd_native_terminal_detach<R: Runtime>(
         )));
     }
     crate::window_registry::forget_viewer(window.app_handle(), &session_id, window.label());
+    if state.viewer_windows(&session_id).is_empty() {
+        notify_session_visibility(window.app_handle(), &session_id, false);
+    }
     Ok(())
 }
 
@@ -1543,11 +1563,14 @@ pub async fn cmd_native_terminal_attach_viewer<R: Runtime>(
         })?
         .map_err(IpcError::from)?;
     Ok(match registered {
-        Some(attach_tuple) => NativeTerminalViewerReceipt {
-            session_id,
-            viewer: true,
-            attach_tuple,
-        },
+        Some(attach_tuple) => {
+            notify_session_visibility(window.app_handle(), &session_id, true);
+            NativeTerminalViewerReceipt {
+                session_id,
+                viewer: true,
+                attach_tuple,
+            }
+        }
         None => not_viewer(session_id),
     })
 }
@@ -1565,6 +1588,7 @@ pub async fn cmd_native_terminal_close<R: Runtime>(
         )));
     }
     crate::window_registry::release_owner(&app, &session_id);
+    notify_session_visibility(&app, &session_id, false);
     Ok(())
 }
 
@@ -1800,6 +1824,7 @@ pub async fn cmd_native_terminal_set_focus<R: Runtime>(
     if focused {
         // PTY size policy: the most recently focused viewer drives cols/rows.
         state.note_viewer_focused(&session_id, window.label());
+        notify_session_visibility(window.app_handle(), &session_id, true);
     }
     if let Err(error) = window.run_on_main_thread(move || {
         let result = state_inner

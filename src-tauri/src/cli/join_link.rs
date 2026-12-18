@@ -234,8 +234,35 @@ where
     }
 }
 
+/// A failed `ferryx join`: the line to print and the exit code `api describe join` documents.
+/// A redeem keeps the code `up` chose (key rejected, denied, expired, plan limit); every other
+/// failure exits 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinCliError {
+    pub message: String,
+    pub exit_code: i32,
+}
+
+impl From<String> for JoinCliError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            exit_code: crate::cli::UP_EXIT_OTHER,
+        }
+    }
+}
+
+impl From<crate::cli::UpCliError> for JoinCliError {
+    fn from(error: crate::cli::UpCliError) -> Self {
+        Self {
+            message: error.message,
+            exit_code: error.exit_code,
+        }
+    }
+}
+
 /// Runs `ferryx join`: mint a link as the owner, or redeem one on the target machine.
-pub fn run_join_cli(command: JoinCliCommand, json: bool) -> Result<(), String> {
+pub fn run_join_cli(command: JoinCliCommand, json: bool) -> Result<(), JoinCliError> {
     match command {
         JoinCliCommand::Create {
             label,
@@ -293,8 +320,7 @@ pub fn run_join_cli(command: JoinCliCommand, json: bool) -> Result<(), String> {
             let parsed = JoinLink::parse(&link)?;
             let origin = parsed.origin.clone();
             let key = parsed.key.clone();
-            let summary = crate::cli::run_up_cli_with_key(&key, Some(origin), name)
-                .map_err(|error| error.message)?;
+            let summary = crate::cli::run_up_cli_with_key(&key, Some(origin), name)?;
             if !json {
                 match summary.enrolled.as_ref() {
                     Some(enrolled) => eprintln!(
@@ -326,6 +352,15 @@ mod tests {
         let rendered = link.render();
         assert_eq!(rendered, "ferryx://join/relay.ferryx.dev/fxk_abc123");
         assert_eq!(JoinLink::parse(&rendered).expect("parses"), link);
+    }
+
+    #[test]
+    fn a_redeem_failure_keeps_the_exit_code_up_chose() {
+        use crate::cli::{UpCliError, UP_EXIT_DENIED, UP_EXIT_OTHER};
+        let denied = UpCliError::new("MACHINE_REQUEST_DENIED", "denied", UP_EXIT_DENIED);
+        assert_eq!(JoinCliError::from(denied).exit_code, UP_EXIT_DENIED);
+        let malformed = JoinCliError::from("not a join link".to_string());
+        assert_eq!(malformed.exit_code, UP_EXIT_OTHER);
     }
 
     #[test]

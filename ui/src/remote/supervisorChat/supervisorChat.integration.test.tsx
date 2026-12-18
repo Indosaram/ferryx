@@ -1,0 +1,296 @@
+// The real SupervisorChatSurface on the phone surfaces (PhoneSupervisorHome, WidePanel) over each
+// machine's device routes answered by the fake chat transport; the chat deep-link chain RemoteApp
+// uses (useDecisionDeepLink -> chatThreadId -> panel -> open thread); and the Session screen's
+// strip naming the panel's thread and queue.
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
+import type { ChatOp, MemoryScope, SupervisorThread, SupervisorTurn } from "../../lib/supervisorChatTypes";
+import type { PanelActions } from "../../lib/supervisorPanel/actions";
+import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import { useDecisionDeepLink } from "../decisionDeepLink";
+import { SupervisorSessionStrip } from "../home/SupervisorSessionStrip";
+import type { SupervisorFetch, SupervisorHttpResponse } from "../remoteSupervisor";
+import { PhoneSupervisorHome } from "../supervisorPanel/PhoneSupervisorHome";
+import { WidePanel } from "../supervisorPanel/WidePanel";
+import type { PhoneChatInputs } from "./PhoneChatPanel";
+import { publishPhoneChatPresence, usePhoneChatPresence } from "./phoneChatPresence";
+
+const NOW = Date.UTC(2026, 11, 16, 9, 30, 0);
+const AT = "2026-12-16T00:00:00Z";
+const BASE = "/api/v1/supervisor";
+const CHAT_LINK = "/?panel=chat&thread=thr-123";
+
+type Machine = { readonly machineId: string; readonly label: string; readonly fake: FakeChatTransport; up: boolean; readonly queues: boolean };
+
+function machine(machineId: string, label: string, options: { queues?: boolean } = {}): Machine {
+  return { machineId, label, fake: createFakeChatTransport({ kind: "phone", machineId }), up: true, queues: options.queues ?? false };
+}
+
+const json = (status: number, value: unknown): SupervisorHttpResponse => ({ status, body: JSON.stringify(value) });
+
+/** The device op a request names: the inverse of `phoneChatRoute` for the routes the panel uses. */
+function opFor(method: string, path: string, body: unknown): ChatOp | null {
+  const url = new URL(path, "https://device.test");
+  const rest = url.pathname.startsWith(BASE) ? url.pathname.slice(BASE.length) : null;
+  if (rest === null) return null;
+  const q = url.searchParams;
+  const parts = rest.split("/").filter(Boolean).map(decodeURIComponent);
+  const key = `${method} ${parts.map((part, at) => (at > 0 && ["threads", "memories", "outbox"].includes(parts[at - 1] ?? "") ? ":id" : part)).join("/")}`;
+  const input = body as never;
+  switch (key) {
+    case "GET chat/threads":
+      return { op: "listThreads", query: { topLevelOnly: q.get("topLevelOnly") === "true" || undefined, parentThreadId: q.get("parentThreadId") ?? undefined } };
+    case "POST chat/threads":
+      return { op: "createThread", input };
+    case "GET chat/threads/:id":
+      return { op: "threadDetail", threadId: parts[2] ?? "" };
+    case "GET chat/threads/:id/events":
+      return { op: "threadEvents", threadId: parts[2] ?? "" };
+    case "POST chat/threads/:id/turns":
+      return { op: "sendTurn", threadId: parts[2] ?? "", input };
+    case "GET harnesses":
+      return { op: "listHarnesses" };
+    case "GET runtime-stamps":
+      return { op: "runtimeStamps" };
+    case "GET memories":
+      return { op: "queryMemories", query: { q: q.get("q") ?? undefined, scope: (q.get("scope") as MemoryScope | null) ?? undefined } };
+    case "POST memories":
+      return { op: "putMemory", input };
+    case "DELETE memories/:id":
+      return { op: "forgetMemory", memoryId: parts[1] ?? "" };
+    case "GET chat/outbox":
+      return { op: "outboxList" };
+    case "DELETE chat/outbox/:id":
+      return { op: "outboxDiscard", requestId: parts[2] ?? "" };
+    default:
+      return null;
+  }
+}
+
+/** One machine's authenticated device fetch, answered by its fake. A machine that is down throws
+ * like a closed tunnel; a queueing standby answers a send with `202 queued` into its outbox. */
+function deviceFetch(target: Machine): SupervisorFetch {
+  return async (path, init) => {
+    if (!target.up) throw new Error("tunnel closed");
+    const method = init?.method ?? "GET";
+    const op = opFor(method, path, init?.body ? JSON.parse(init.body) : undefined);
+    if (!op) return json(404, { error: { code: "NOT_FOUND", message: `${method} ${path}` } });
+    if (op.op === "sendTurn" && target.queues) {
+      const requestId = op.input.requestId ?? "req-queued";
+      const { fake } = target;
+      fake.state.outbox = [
+        ...fake.state.outbox,
+        { requestId, threadId: op.threadId, prompt: op.input.prompt, originMachineId: target.machineId, createdAt: AT, state: "queued" },
+      ];
+      return json(202, { status: "queued", requestId, reason: "holder unreachable" });
+    }
+    const result = await target.fake.run(op);
+    if (result.ok) return json(200, result.value);
+    const status = result.error.code === "NOT_FOUND" ? 404 : 409;
+    return json(status, { error: { code: result.error.code, message: result.error.message } });
+  };
+}
+
+function inputs(machines: readonly Machine[], holderMachineId: string): PhoneChatInputs {
+  const fetchers = new Map(machines.map((entry) => [entry.machineId, deviceFetch(entry)]));
+  return {
+    machines: machines.map((entry) => ({ machineId: entry.machineId, label: entry.label, state: "ok", snapshot: null, error: null })),
+    holderMachineId,
+    fetchFor: (machineId) => fetchers.get(machineId) ?? null,
+    bus: { subscribe: vi.fn(() => () => {}) },
+  };
+}
+
+function seedThread(fake: FakeChatTransport, threadId: string, title: string) {
+  const thread: SupervisorThread = {
+    threadId,
+    parentThreadId: null,
+    title,
+    projectBinding: null,
+    workspacePath: null,
+    hostId: fake.state.machineId,
+    harnessId: "mhc",
+    modelOverride: null,
+    permissionMode: "supervised",
+    status: "active",
+    childCount: 0,
+    createdAt: AT,
+    updatedAt: AT,
+  };
+  const turn = (turnId: string, role: SupervisorTurn["role"], content: string): SupervisorTurn => ({
+    turnId,
+    threadId,
+    role,
+    content,
+    status: "completed",
+    stampId: null,
+    stamp: null,
+    recalledMemoryIds: [],
+    durationMs: null,
+    error: null,
+    createdAt: AT,
+  });
+  fake.state.threads = [...fake.state.threads, thread];
+  fake.state.turns = [...fake.state.turns, turn(`${threadId}-u`, "user", "draft the notes"), turn(`${threadId}-a`, "assistant", "Drafted three sections.")];
+}
+
+function actionsMock(): PanelActions {
+  return {
+    answer: vi.fn(async () => ({ ok: true }) as const),
+    setPaused: vi.fn(async () => ({ ok: true }) as const),
+    setLanePaused: vi.fn(async () => ({ ok: true }) as const),
+    converse: vi.fn(async () => ({ ok: true }) as const),
+    stop: vi.fn(async () => ({ ok: true }) as const),
+    undo: vi.fn(async () => ({ ok: true }) as const),
+    turnOn: vi.fn(async () => ({ ok: true }) as const),
+    openSession: vi.fn(),
+  };
+}
+
+/** The Session screen's strip as RemoteApp wires it: its chat line from the panel's presence. */
+function SessionStrip() {
+  const chat = usePhoneChatPresence();
+  return <SupervisorSessionStrip state={{ kind: "watching" }} now={NOW} onSetPaused={vi.fn()} onFocusInput={vi.fn()} chat={chat} />;
+}
+
+/** RemoteApp's deep-link chain: the link becomes a focus, a chat focus becomes the panel's thread. */
+function DeepLinkedWidePanel({ chat }: { readonly chat: PhoneChatInputs }) {
+  const focus = useDecisionDeepLink().focus;
+  const chatThreadId = focus?.panel === "chat" ? (focus.threadId ?? null) : null;
+  return (
+    <WidePanel state={{ kind: "ready", snapshot: panelSnapshotFixture }} now={NOW} actions={actionsMock()} chat={chat} chatThreadId={chatThreadId} />
+  );
+}
+
+function installWorker() {
+  const listeners = new Set<(event: MessageEvent) => void>();
+  const worker = {
+    addEventListener: (_type: string, listener: (event: MessageEvent) => void) => listeners.add(listener),
+    removeEventListener: (_type: string, listener: (event: MessageEvent) => void) => listeners.delete(listener),
+  };
+  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: worker });
+  return { post: (data: unknown) => act(() => listeners.forEach((listener) => listener({ data } as MessageEvent))) };
+}
+
+const feed = () => screen.findByRole("log", { name: "Turn feed" });
+
+async function send(prompt: string) {
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Supervisor" }), { target: { value: prompt } });
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("chat-send"));
+  });
+}
+
+beforeEach(() => {
+  window.history.replaceState(null, "", "/");
+});
+
+afterEach(() => {
+  cleanup();
+  Reflect.deleteProperty(navigator, "serviceWorker");
+  window.history.replaceState(null, "", "/");
+  act(() => publishPhoneChatPresence(null));
+});
+
+describe("supervisor chat on the phone surfaces (real surface, fake device routes)", () => {
+  it("opens the linked thread on the phone home, runs a turn on the holder and names it in the session strip", async () => {
+    const holder = machine("mach-studio", "Mac Studio");
+    const standby = machine("mach-mini", "Mac mini", { queues: true });
+    seedThread(holder.fake, "thr-123", "Release notes");
+    render(
+      <>
+        <PhoneSupervisorHome
+          state={{ kind: "ready", snapshot: panelSnapshotFixture }}
+          now={NOW}
+          actions={actionsMock()}
+          onRefresh={vi.fn()}
+          chat={inputs([holder, standby], holder.machineId)}
+          chatThreadId="thr-123"
+        />
+        <SessionStrip />
+      </>,
+    );
+    const panel = screen.getByTestId("phone-chat-panel");
+    expect(panel).toHaveAttribute("data-variant", "phone");
+    expect(within(panel).getByTestId("supervisor-chat-surface")).toBeInTheDocument();
+    expect(within(panel).getByTestId("phone-chat-route")).toHaveTextContent("Running on Mac Studio");
+    await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
+    expect(within(await feed()).getAllByTestId("chat-turn")[1]).toHaveTextContent("Drafted three sections.");
+    await waitFor(() => expect(screen.getByTestId("supervisor-strip-chat")).toHaveTextContent("Chat: Release notes"));
+
+    await send("add the upgrade note");
+
+    await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(4));
+    expect(within(await feed()).getAllByTestId("chat-turn")[3]).toHaveTextContent("echo: add the upgrade note");
+    expect(holder.fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(1);
+    expect(standby.fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(0);
+    expect(screen.queryByTestId("chat-queued-turn")).toBeNull();
+    expect(screen.getByTestId("supervisor-strip-chat")).not.toHaveTextContent("queued");
+  });
+
+  it("queues a send on the standby once the holder is unreachable, and the pill, the turn and the strip name the queue", async () => {
+    const holder = machine("mach-studio", "Mac Studio");
+    const standby = machine("mach-mini", "Mac mini", { queues: true });
+    seedThread(holder.fake, "thr-123", "Release notes");
+    render(
+      <>
+        <WidePanel
+          state={{ kind: "ready", snapshot: panelSnapshotFixture }}
+          now={NOW}
+          actions={actionsMock()}
+          chat={inputs([holder, standby], holder.machineId)}
+          chatThreadId="thr-123"
+        />
+        <SessionStrip />
+      </>,
+    );
+    expect(screen.getByTestId("phone-chat-panel")).toHaveAttribute("data-variant", "wide");
+    await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
+
+    holder.up = false;
+    await send("ship it when you're back");
+
+    const route = screen.getByTestId("phone-chat-route");
+    await waitFor(() => expect(route).toHaveTextContent("Mac Studio unreachable · 1 queued on Mac mini"));
+    expect(route).toHaveAttribute("data-reachable", "false");
+    const queued = await screen.findAllByTestId("chat-queued-turn");
+    const row = queued.find((entry) => entry.textContent?.includes("ship it when you're back"));
+    expect(row).toBeDefined();
+    expect(row).toHaveTextContent("Queued, will be delivered automatically");
+    expect(row).toHaveTextContent("Mac mini");
+    expect(standby.fake.state.outbox).toHaveLength(1);
+    expect(holder.fake.state.turns).toHaveLength(2);
+    await waitFor(() => expect(screen.getByTestId("supervisor-strip-chat")).toHaveTextContent("Chat: Release notes · 1 queued on Mac mini"));
+  });
+
+  it("opens the thread a chat push cold-launched the page on, and strips the link", async () => {
+    const holder = machine("mach-studio", "Mac Studio");
+    seedThread(holder.fake, "thr-123", "Release notes");
+    window.history.replaceState(null, "", CHAT_LINK);
+    installWorker();
+    render(<DeepLinkedWidePanel chat={inputs([holder], holder.machineId)} />);
+    await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
+    expect(holder.fake.calls.some((op) => op.op === "threadDetail" && op.threadId === "thr-123")).toBe(true);
+    expect(window.location.search).toBe("");
+  });
+
+  it("opens the thread a warm window is told about by the service worker", async () => {
+    const holder = machine("mach-studio", "Mac Studio");
+    seedThread(holder.fake, "thr-456", "Other thread");
+    seedThread(holder.fake, "thr-123", "Release notes");
+    const worker = installWorker();
+    render(<DeepLinkedWidePanel chat={inputs([holder], holder.machineId)} />);
+    // The window lands in the latest chat, not the linked one, until the worker names it.
+    const main = await screen.findByTestId("chat-main-panel");
+    await waitFor(() => expect(within(main).getByRole("heading", { level: 2 })).toHaveTextContent("Other thread"));
+    expect(holder.fake.calls.some((op) => op.op === "threadDetail" && op.threadId === "thr-123")).toBe(false);
+
+    worker.post({ type: "ferryx:open-url", url: CHAT_LINK });
+
+    await waitFor(() => expect(within(screen.getByTestId("chat-main-panel")).getByRole("heading", { level: 2 })).toHaveTextContent("Release notes"));
+    await waitFor(() => expect(holder.fake.calls.some((op) => op.op === "threadDetail" && op.threadId === "thr-123")).toBe(true));
+    await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
+  });
+});

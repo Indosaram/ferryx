@@ -17,7 +17,7 @@ const EXIT_NOT_FOUND: i32 = 3;
 const EXIT_REFUSED: i32 = 4;
 const EXIT_FAILURE: i32 = 5;
 
-pub const FILE_CP_USAGE: &str = "usage: ferryx-cli file cp <src> <dst> [--json]\n       one side is <host>:<path> (paired host id or label; path is absolute or ~/)";
+pub const FILE_CP_USAGE: &str = "usage: ferryx-cli file cp <src> <dst> [--json]\n       one side is <host>:<path> (paired host id, label or machine id; path is absolute or ~/)";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct FileCp {
@@ -133,8 +133,46 @@ fn finish(value: Value, code: i32, json: bool) -> i32 {
 fn failure(code: &str, message: &str) -> (Value, i32) {
     (
         json!({ "ok": false, "code": code, "message": message }),
-        EXIT_FAILURE,
+        exit_code_for(code),
     )
+}
+
+/// The documented exit code for a failure code: 3 when the daemon, the host or the path is
+/// not there, 4 when the host refuses, 5 for everything else.
+fn exit_code_for(code: &str) -> i32 {
+    match code {
+        "NOT_FOUND" | "DIRECTORY_NOT_FOUND" | "TARGET_EXPIRED" | "HOST_UNAVAILABLE" => {
+            EXIT_NOT_FOUND
+        }
+        "UNAUTHORIZED" | "FORBIDDEN" | "PERMISSION_DENIED" | "UNSUPPORTED" | "UNSUPPORTED_PATH"
+        | "REPAIR_REQUIRED" => EXIT_REFUSED,
+        _ => EXIT_FAILURE,
+    }
+}
+
+/// A paired-host operation that failed: the code the host (or the daemon, when the host gave
+/// no answer) reported, so the exit code can follow it, and a line for the person.
+#[derive(Debug)]
+struct OpError {
+    code: String,
+    message: String,
+}
+
+impl OpError {
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            code: "INTERNAL".into(),
+            message: message.into(),
+        }
+    }
+
+    fn into_failure(self) -> (Value, i32) {
+        failure(&self.code, &self.message)
+    }
+}
+
+fn wrong_answer() -> OpError {
+    OpError::internal("paired host answered a different operation")
 }
 
 async fn copy_file(command: FileCp) -> (Value, i32) {
@@ -176,11 +214,15 @@ async fn copy_file(command: FileCp) -> (Value, i32) {
         Ok(other) => return failure("INTERNAL", &format!("unexpected host list: {other:?}")),
         Err(message) => return failure("INTERNAL", &message),
     };
-    let Some(host) = resolve_host(&hosts, &command.host) else {
-        return (
-            json!({ "ok": false, "code": "NOT_FOUND", "message": format!("no paired host named {}", command.host) }),
-            EXIT_NOT_FOUND,
-        );
+    let host = match crate::cli::host_ref::resolve_host(&hosts, &command.host) {
+        Ok(host) => host,
+        Err(miss) => {
+            let (mut value, _) = failure(miss.code, &miss.message);
+            if let Some(details) = miss.details() {
+                value["details"] = details;
+            }
+            return (value, miss.exit_code());
+        }
     };
     if host.auth_status != AuthStatus::Paired {
         return (
@@ -238,13 +280,6 @@ fn required_capabilities(command: &FileCp, capabilities: &[String]) -> Option<&'
     needed
         .into_iter()
         .find(|need| !capabilities.iter().any(|cap| cap == *need))
-}
-
-fn resolve_host(hosts: &[HostView], name: &str) -> Option<HostView> {
-    hosts
-        .iter()
-        .find(|host| host.host_id == name || host.display_label == name)
-        .cloned()
 }
 
 async fn put_file<R, W>(
@@ -308,7 +343,7 @@ where
             Ok(OperationResult::FileWrite(_)) => {
                 offset += bytes.len() as u64;
             }
-            Err(error) if error_code(&error) == "STAGING_LOST" && !restarted => {
+            Err(error) if error.code == "STAGING_LOST" && !restarted => {
                 restarted = true;
                 upload_id = uuid::Uuid::new_v4().to_string();
                 offset = 0;
@@ -317,7 +352,7 @@ where
                 }
                 continue;
             }
-            Err(message) => return failure("INTERNAL", &message),
+            Err(error) => return error.into_failure(),
             Ok(_) => return failure("INTERNAL", "paired host answered a different operation"),
         }
         if total == 0 {
@@ -364,9 +399,9 @@ where
         };
         let page = match operation(reader, writer, host, Operation::FileRead { request }).await {
             Ok(OperationResult::FileRead(page)) => page,
-            Err(message) => {
+            Err(error) => {
                 let _ = std::fs::remove_file(&partial);
-                return failure("INTERNAL", &message);
+                return error.into_failure();
             }
             Ok(_) => {
                 let _ = std::fs::remove_file(&partial);
@@ -444,9 +479,17 @@ fn local_child(local: &Path, name: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// The machine error code an operation failure carries (its first word).
-fn error_code(message: &str) -> &str {
-    message.split(' ').next().unwrap_or("")
+/// Where a fetched file lands: `local` itself, or the remote file's name inside `local` when
+/// `local` is an existing directory, as `cp` and `scp` do.
+fn local_destination(local: &Path, remote: &str) -> Result<PathBuf, String> {
+    if !local.is_dir() {
+        return Ok(local.to_path_buf());
+    }
+    let name = remote
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .ok_or_else(|| format!("{remote} names no file"))?;
+    local_child(local, name)
 }
 
 const TREE_DEPTH_MAX: u32 = 64;
@@ -493,7 +536,7 @@ async fn mkdir_remote<R, W>(
     writer: &mut W,
     host: &HostView,
     path: &str,
-) -> Result<(), String>
+) -> Result<(), OpError>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -504,8 +547,8 @@ where
     };
     match operation(reader, writer, host, Operation::FileMkdir { request }).await {
         Ok(OperationResult::FileMkdir(_)) => Ok(()),
-        Ok(_) => Err("paired host answered a different operation".into()),
-        Err(message) => Err(message),
+        Ok(_) => Err(wrong_answer()),
+        Err(error) => Err(error),
     }
 }
 
@@ -514,7 +557,7 @@ async fn list_all<R, W>(
     writer: &mut W,
     host: &HostView,
     path: &str,
-) -> Result<Vec<m::FileListEntry>, String>
+) -> Result<Vec<m::FileListEntry>, OpError>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -536,12 +579,13 @@ where
                     return Ok(entries);
                 }
                 let Some(next) = next else {
-                    return Err("directory page was truncated with no entries".into());
+                    let message = "directory page was truncated with no entries";
+                    return Err(OpError::internal(message));
                 };
                 cursor = Some(next);
             }
-            Ok(_) => return Err("paired host answered a different operation".into()),
-            Err(message) => return Err(message),
+            Ok(_) => return Err(wrong_answer()),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -606,7 +650,7 @@ where
     }
     mkdir_remote(reader, writer, host, remote)
         .await
-        .map_err(|message| failure("INTERNAL", &message))?;
+        .map_err(OpError::into_failure)?;
     let mut copied = Copied {
         bytes: 0,
         files: 0,
@@ -654,10 +698,11 @@ where
             Ok(copied) => ok_tree(copied, remote, "get"),
             Err(failed) => failed,
         },
-        Err(message) if error_code(&message) == "NOT_DIRECTORY" => {
-            get_file(reader, writer, host, local, remote).await
-        }
-        Err(message) => failure("INTERNAL", &message),
+        Err(error) if error.code == "NOT_DIRECTORY" => match local_destination(local, remote) {
+            Ok(local) => get_file(reader, writer, host, &local, remote).await,
+            Err(message) => failure("INVALID_PATH", &message),
+        },
+        Err(error) => error.into_failure(),
     }
 }
 
@@ -679,7 +724,7 @@ where
     ensure_local_dir(local)?;
     let entries = list_all(reader, writer, host, remote)
         .await
-        .map_err(|message| failure("INTERNAL", &message))?;
+        .map_err(OpError::into_failure)?;
     let mut copied = Copied {
         bytes: 0,
         files: 0,
@@ -743,7 +788,7 @@ async fn operation<R, W>(
     writer: &mut W,
     host: &HostView,
     operation: Operation,
-) -> Result<OperationResult, String>
+) -> Result<OperationResult, OpError>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -759,18 +804,26 @@ where
             },
         },
     )
-    .await?;
+    .await
+    .map_err(OpError::internal)?;
     match response {
         DaemonResponse::PairedHostOperationOk { response } => Ok(response.result),
         DaemonResponse::PairedHostOperationError { error } => {
-            let machine = error
+            let message = error
                 .machine_error
                 .as_ref()
-                .map(|item| item.code.as_str())
-                .unwrap_or("");
-            Err(format!("{} {machine}", error.code))
+                .map(|machine| machine.message.clone())
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| error.code.clone());
+            Err(OpError {
+                code: error.code,
+                message,
+            })
         }
-        other => Err(format!("unexpected operation response: {other:?}")),
+        other => {
+            let message = format!("unexpected operation response: {other:?}");
+            Err(OpError::internal(message))
+        }
     }
 }
 
@@ -1056,6 +1109,45 @@ mod tests {
         daemon.abort();
         assert_eq!(code, EXIT_OK, "{value}");
         assert_eq!(std::fs::read(&local).unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn get_into_an_existing_directory_keeps_the_remote_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path();
+        let (mut reader, mut writer, daemon) = fake_daemon(|operation| match operation {
+            Operation::FileList { .. } => host_refusal("NOT_DIRECTORY"),
+            Operation::FileRead { .. } => ok(OperationResult::FileRead(m::FileReadResult {
+                resolved_path: "/h/a.txt".into(),
+                total_bytes: 5,
+                offset: 0,
+                data: base64::engine::general_purpose::STANDARD.encode(b"hello"),
+                eof: true,
+                version: "v1".into(),
+            })),
+            other => panic!("unexpected operation {other:?}"),
+        });
+        let (value, code) = get_any(&mut reader, &mut writer, &host(), local, "~/a.txt").await;
+        daemon.abort();
+        assert_eq!(code, EXIT_OK, "{value}");
+        assert_eq!(std::fs::read(local.join("a.txt")).unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn a_host_refusal_keeps_its_documented_exit_code() {
+        let cases = [
+            ("NOT_FOUND", EXIT_NOT_FOUND),
+            ("PERMISSION_DENIED", EXIT_REFUSED),
+        ];
+        for (refusal, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("a.txt");
+            let (mut reader, mut writer, daemon) = fake_daemon(move |_| host_refusal(refusal));
+            let (value, code) = get_any(&mut reader, &mut writer, &host(), &local, "~/a.txt").await;
+            daemon.abort();
+            assert_eq!(code, expected, "{value}");
+            assert_eq!(value["code"], refusal);
+        }
     }
 
     #[tokio::test]

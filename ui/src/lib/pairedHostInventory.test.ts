@@ -521,6 +521,18 @@ it("R3-N3: pair rejects revision mismatch if intervening change was a revoke eve
   }
 });
 
+it("a revoke event without the daemon's revoked view sets no barrier, so the daemon's paired list still applies", async () => {
+  const { inventory, store } = fixture();
+  await inventory.refresh();
+  await inventory.handleNativeEvent({ type: "revoke", hostId, generation: "9" });
+  expect(store.getState().hosts[hostId].authStatus).toBe("revoked");
+
+  // The daemon skipped the revoke and still lists generation 9 as paired.
+  await inventory.refresh();
+  expect(store.getState().hosts[hostId].authStatus).toBe("paired");
+  expect(store.getState().hosts[hostId].generation).toBe("9");
+});
+
 it("R4-N1: migrateLegacy cleans legacy storage when native migrate event arrives during the call", async () => {
   legacy();
   const { inventory, store, commands } = fixture();

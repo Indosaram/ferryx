@@ -381,7 +381,11 @@ async fn sessions_list_snapshots_and_the_board_and_actions_reach_the_pane() {
 #[tokio::test]
 async fn the_agent_routes_sit_behind_the_hub_host_guard() {
     let pool = crate::storage::memory().await.unwrap();
-    let app = crate::http::router(pool, std::env::temp_dir());
+    let app = crate::http::router(
+        pool.clone(),
+        crate::sync::MemoryStore::from_hub_pool(pool),
+        std::env::temp_dir(),
+    );
     let get = |host: &'static str| {
         Request::builder()
             .uri("/api/agent/locale")

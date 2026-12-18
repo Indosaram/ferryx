@@ -79,6 +79,12 @@ pub const AGENT_PROMPT_CAPABILITY: &str = "agentPromptV1";
 /// all. The caller therefore negotiates this name on the very connection that would carry the
 /// request, instead of inferring support from the older name.
 pub const AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY: &str = "agentPromptResolveAmbiguousV1";
+/// Advertised in `GetCapabilities` by a daemon that serves `ReferenceChatFile` and
+/// `StructuredChatForward`, the requests that forward a pane's chat to the paired host owning it.
+///
+/// A daemon older than the GUI cannot decode either request and answers it with a code-less
+/// `Malformed request`, so the GUI negotiates this name first and never sends one to it.
+pub const PANE_CHAT_FORWARD_CAPABILITY: &str = "paneChatForwardV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::AgentLaunch`.
 pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::SetupCommand`.
@@ -104,6 +110,8 @@ pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
 // the matching requests, so a client negotiates the name on the connection that would carry them
 // and never infers support from another capability. None of them bumps the protocol version.
 
+/// Supervisor chat ops (`DaemonRequest::SupervisorChatV1`).
+pub const SUPERVISOR_CHAT_CAPABILITY: &str = "supervisorChatV1";
 /// Agent guard rules (`AgentGuardRules{Get,Set}`) and the [`AgentGuardEvent`] stream.
 pub const AGENT_GUARD_V1: &str = "agentGuardV1";
 /// Inbox asks and answers (`agent_control::AskPayload`, `InboxAnswerPayload`, `InboxCancelPayload`).
@@ -405,6 +413,28 @@ pub struct HistorySegmentWire {
     pub rows: Option<u16>,
     #[serde(with = "base64_serde")]
     pub bytes: Bytes,
+}
+
+/// Rebuilds the flat history of an answer to `Attach { historyAsSegments: true }` (an `AttachOk`
+/// or a `replayGap` frame), which leaves `history` empty when the segments tile it, and points
+/// each segment into the rebuilt buffer so the replay is held once. An answer that carries its
+/// flat history (an older daemon, a legacy peer) is left as it is.
+pub fn restore_segmented_history(history: &mut Bytes, segments: &mut [HistorySegmentWire]) {
+    if !history.is_empty() || segments.is_empty() {
+        return;
+    }
+    let mut flat = BytesMut::with_capacity(segments.iter().map(|s| s.bytes.len()).sum());
+    for segment in segments.iter() {
+        flat.extend_from_slice(&segment.bytes);
+    }
+    let flat = flat.freeze();
+    let mut start = 0;
+    for segment in segments.iter_mut() {
+        let end = start + segment.bytes.len();
+        segment.bytes = flat.slice(start..end);
+        start = end;
+    }
+    *history = flat;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1751,6 +1781,12 @@ pub enum DaemonRequest {
         /// Omitted from the wire when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         binary_output: bool,
+        /// Send the history once: `AttachOk` and every `replayGap` frame leave the flat
+        /// `history` empty when their segments tile it, and the client rebuilds it with
+        /// [`restore_segmented_history`]. An older daemon ignores the field and sends both.
+        /// Omitted from the wire when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        history_as_segments: bool,
     },
     #[serde(rename_all = "camelCase")]
     SaveSession {
@@ -1845,6 +1881,13 @@ pub enum DaemonRequest {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         question_id: Option<String>,
+    },
+    /// One supervisor chat op (`ferryx_hub::supervisor_chat::ops::ChatOp`), run on the holder,
+    /// forwarded there from a standby, or queued in a standby's outbox. Gated by
+    /// [`SUPERVISOR_CHAT_CAPABILITY`]; additive, so no protocol version bump.
+    #[serde(rename = "supervisorChatV1", rename_all = "camelCase")]
+    SupervisorChatV1 {
+        op: ferryx_hub::supervisor_chat::ops::ChatOp,
     },
     /// Automatic supervisor setup. Gated by `supervisorSetupV1`.
     #[serde(rename_all = "camelCase")]
@@ -2088,6 +2131,14 @@ pub enum DaemonRequest {
     RemoteSetWindowFocused {
         focused: bool,
     },
+    /// Hints whether a session currently has a visible desktop viewport. When false and no
+    /// other active viewer is attached, remote SSH sessions downgrade to low-frequency
+    /// coalesced background polling so hidden tabs cannot saturate narrow links.
+    #[serde(rename_all = "camelCase")]
+    SetSessionVisibility {
+        session_id: String,
+        visible: bool,
+    },
     /// Mutes or unmutes phone push for one session; the panel still lists it.
     #[serde(rename_all = "camelCase")]
     SessionMute {
@@ -2299,6 +2350,20 @@ pub enum DaemonRequest {
     ReferenceChat {
         request: DesktopReferenceChatRequest,
     },
+    /// Stages or removes a chat attachment for a pane this daemon proxies for a paired host, on
+    /// the host that owns the pane's session. Answered with [`DaemonResponse::ReferenceChatFileOk`].
+    #[serde(rename_all = "camelCase")]
+    ReferenceChatFile {
+        session_id: String,
+        op: ReferenceChatFileOp,
+    },
+    /// One Structured Chat op for a session that runs on a paired host, forwarded to that host's
+    /// own route. Answered with [`DaemonResponse::StructuredChatForwardOk`].
+    #[serde(rename_all = "camelCase")]
+    StructuredChatForward {
+        route: StructuredChatRoute,
+        request: crate::structured_chat::StructuredChatRequest,
+    },
     /// The agent guard rules in effect. Gated by [`AGENT_GUARD_V1`].
     #[serde(rename_all = "camelCase")]
     AgentGuardRulesGet {
@@ -2416,6 +2481,44 @@ fn deserialize_desktop_reference_target<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopReferenceChatReply {
+    pub status: u16,
+    pub body: serde_json::Value,
+}
+
+/// Which paired host a forwarded Structured Chat op goes to.
+///
+/// `Pane` names a proxy pane and is accepted only for `openForPane`: the host comes from this
+/// daemon's descriptor for the pane, once, when the session opens. Every later op names the
+/// `Host` the open answered, so a session stays drivable after its terminal pane exits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StructuredChatRoute {
+    #[serde(rename_all = "camelCase")]
+    Pane { backend_session_id: String },
+    #[serde(rename_all = "camelCase")]
+    Host { host_id: String },
+}
+
+/// One chat-file operation the desktop lens asks the daemon to forward for a proxy pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ReferenceChatFileOp {
+    /// `params` is the frozen `ReferenceFileStagePayload`, validated where it is forwarded.
+    Stage { params: serde_json::Value },
+    #[serde(rename_all = "camelCase")]
+    Remove { attachment_id: String },
+}
+
+/// One file the desktop chat lens stages on the pane's own host.
+///
+/// The type mirrors the reply the HTTP `POST /api/v1/reference-chat/{sessionId}/files` route
+/// answers, so the GUI maps both transports through one path: a receipt, its display name and
+/// the editable `@path ` mention the submitted text carries. Bytes never reach the browser as
+/// a path the agent could not open — they are written into the pane's own working directory,
+/// on the host that owns the pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopChatFileReply {
     pub status: u16,
     pub body: serde_json::Value,
 }
@@ -2983,6 +3086,11 @@ pub enum DaemonResponse {
     SupervisorConverseV1Ok {
         value: serde_json::Value,
     },
+    /// The answer of a `SupervisorChatV1` op.
+    #[serde(rename = "supervisorChatOk", rename_all = "camelCase")]
+    SupervisorChatOk {
+        value: serde_json::Value,
+    },
     /// The SetupStatus (status, run) or the adoption report (adoptAll).
     #[serde(rename_all = "camelCase")]
     SupervisorSetupOk {
@@ -3046,6 +3154,7 @@ pub enum DaemonResponse {
     },
     RemoteSetActiveSelectionOk,
     RemoteSetWindowFocusedOk,
+    SetSessionVisibilityOk,
     SessionMuteOk,
     #[serde(rename_all = "camelCase")]
     RemoteGetActiveSelectionOk {
@@ -3116,6 +3225,21 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     ReferenceChatOk {
         reply: DesktopReferenceChatReply,
+    },
+    /// `None` when the pane is not one this daemon forwards for: the GUI stages it locally.
+    #[serde(rename_all = "camelCase")]
+    ReferenceChatFileOk {
+        #[serde(default)]
+        reply: Option<DesktopChatFileReply>,
+    },
+    /// The owning host's answer to one forwarded Structured Chat op, or this daemon's refusal in
+    /// the same `{ error: { code, message, details } }` shape. `host_id` is empty when no host
+    /// was resolved.
+    #[serde(rename_all = "camelCase")]
+    StructuredChatForwardOk {
+        host_id: String,
+        status: u16,
+        body: serde_json::Value,
     },
     #[serde(rename_all = "camelCase")]
     AgentGuardRulesOk {
@@ -5135,6 +5259,24 @@ mod tests {
                 request: SupervisorReadAction::Transcript { cursor: Some(4) }
             }
         ));
+        let chat: DaemonRequest = serde_json::from_value(serde_json::json!(
+            {"type": "supervisorChatV1", "op": {"op": "threadDetail", "threadId": "thr-1"}}
+        ))
+        .unwrap();
+        assert!(matches!(
+            chat,
+            DaemonRequest::SupervisorChatV1 {
+                op: ferryx_hub::supervisor_chat::ops::ChatOp::ThreadDetail { ref thread_id }
+            } if thread_id == "thr-1"
+        ));
+        let chat_ok = serde_json::to_string(&DaemonResponse::SupervisorChatOk {
+            value: serde_json::json!({"threads": []}),
+        })
+        .unwrap();
+        assert!(
+            chat_ok.contains(r#""type":"supervisorChatOk""#),
+            "{chat_ok}"
+        );
         let ok = DaemonResponse::SupervisorConverseV1Ok {
             value: serde_json::json!({"replayed": false}),
         };
@@ -5143,6 +5285,144 @@ mod tests {
             text.contains(r#""type":"supervisorConverseV1Ok""#),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_reference_chat_file_request_and_reply_round_trip_on_the_daemon_wire() {
+        let params = serde_json::json!({
+            "name": "notes.txt",
+            "mediaType": "text/plain",
+            "sizeBytes": 4,
+            "contentBase64": "bm90ZQ==",
+        });
+        let requests = [
+            (
+                DaemonRequest::ReferenceChatFile {
+                    session_id: "daemon-session:abc".into(),
+                    op: ReferenceChatFileOp::Stage {
+                        params: params.clone(),
+                    },
+                },
+                serde_json::json!({
+                    "type": "referenceChatFile",
+                    "sessionId": "daemon-session:abc",
+                    "op": { "kind": "stage", "params": params },
+                }),
+            ),
+            (
+                DaemonRequest::ReferenceChatFile {
+                    session_id: "daemon-session:abc".into(),
+                    op: ReferenceChatFileOp::Remove {
+                        attachment_id: "5d3f9f5e-8f7a-4f55-9c51-1f6f3f6f2a10".into(),
+                    },
+                },
+                serde_json::json!({
+                    "type": "referenceChatFile",
+                    "sessionId": "daemon-session:abc",
+                    "op": {
+                        "kind": "remove",
+                        "attachmentId": "5d3f9f5e-8f7a-4f55-9c51-1f6f3f6f2a10",
+                    },
+                }),
+            ),
+        ];
+        for (request, wire) in requests {
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+            let decoded: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+
+        let staged = DesktopChatFileReply {
+            status: 200,
+            body: serde_json::json!({ "receipt": { "attachmentId": "a" }, "mentionText": "@a " }),
+        };
+        let removed = DesktopChatFileReply {
+            status: 204,
+            body: serde_json::Value::Null,
+        };
+        for reply in [Some(staged), Some(removed), None] {
+            let response = DaemonResponse::ReferenceChatFileOk {
+                reply: reply.clone(),
+            };
+            let wire = serde_json::to_value(&response).unwrap();
+            assert_eq!(wire["type"], "referenceChatFileOk");
+            assert_eq!(wire["reply"], serde_json::to_value(&reply).unwrap());
+            let decoded: DaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+        // A daemon that has no proxy for the pane may omit the reply entirely.
+        let bare = serde_json::json!({ "type": "referenceChatFileOk" });
+        let bare: DaemonResponse = serde_json::from_value(bare).unwrap();
+        let wire = serde_json::to_value(bare).unwrap();
+        assert_eq!(wire["reply"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_structured_chat_forward_request_and_reply_round_trip_on_the_daemon_wire() {
+        let open: crate::structured_chat::StructuredChatRequest =
+            serde_json::from_value(serde_json::json!({
+                "op": "openForPane",
+                "body": { "provider": "codex" },
+            }))
+            .unwrap();
+        let turn: crate::structured_chat::StructuredChatRequest =
+            serde_json::from_value(serde_json::json!({
+                "op": "turn",
+                "sessionId": "sc-1",
+                "body": { "text": "hi" },
+            }))
+            .unwrap();
+        let requests = [
+            (
+                DaemonRequest::StructuredChatForward {
+                    route: StructuredChatRoute::Pane {
+                        backend_session_id: "daemon-session:abc".into(),
+                    },
+                    request: open,
+                },
+                serde_json::json!({
+                    "type": "structuredChatForward",
+                    "route": { "pane": { "backendSessionId": "daemon-session:abc" } },
+                    "request": { "op": "openForPane", "body": { "provider": "codex" } },
+                }),
+            ),
+            (
+                DaemonRequest::StructuredChatForward {
+                    route: StructuredChatRoute::Host {
+                        host_id: "host-1".into(),
+                    },
+                    request: turn,
+                },
+                serde_json::json!({
+                    "type": "structuredChatForward",
+                    "route": { "host": { "hostId": "host-1" } },
+                    "request": { "op": "turn", "sessionId": "sc-1", "body": { "text": "hi" } },
+                }),
+            ),
+        ];
+        for (request, wire) in requests {
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+            let decoded: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+
+        let response = DaemonResponse::StructuredChatForwardOk {
+            host_id: "host-1".into(),
+            status: 410,
+            body: serde_json::json!({ "error": { "code": "TARGET_EXPIRED" } }),
+        };
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "type": "structuredChatForwardOk",
+                "hostId": "host-1",
+                "status": 410,
+                "body": { "error": { "code": "TARGET_EXPIRED" } },
+            })
+        );
+        let decoded: DaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
     }
 
     #[test]
@@ -5262,6 +5542,7 @@ mod tests {
             DaemonRequest::Attach {
                 binary_output: false,
                 control_only: false,
+                history_as_segments: false,
                 ..
             }
         ));
@@ -5270,15 +5551,17 @@ mod tests {
             after_sequence: None,
             control_only: false,
             binary_output: false,
+            history_as_segments: false,
         };
-        assert!(!serde_json::to_string(&plain)
-            .unwrap()
-            .contains("binaryOutput"));
+        let plain_wire = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_wire.contains("binaryOutput"), "{plain_wire}");
+        assert!(!plain_wire.contains("historyAsSegments"), "{plain_wire}");
         let binary = DaemonRequest::Attach {
             session_id: "s".into(),
             after_sequence: Some(3),
             control_only: false,
             binary_output: true,
+            history_as_segments: false,
         };
         let wire = serde_json::to_string(&binary).unwrap();
         assert!(wire.contains(r#""binaryOutput":true"#), "{wire}");
@@ -5289,6 +5572,47 @@ mod tests {
                 ..
             }
         ));
+        let segmented = DaemonRequest::Attach {
+            session_id: "s".into(),
+            after_sequence: None,
+            control_only: false,
+            binary_output: true,
+            history_as_segments: true,
+        };
+        let wire = serde_json::to_string(&segmented).unwrap();
+        assert!(wire.contains(r#""historyAsSegments":true"#), "{wire}");
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&wire).unwrap(),
+            DaemonRequest::Attach {
+                history_as_segments: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn segmented_history_is_rebuilt_only_when_the_flat_history_was_left_out() {
+        let segment = |cols, bytes: &'static [u8]| HistorySegmentWire {
+            cols: Some(cols),
+            rows: Some(24),
+            bytes: Bytes::from_static(bytes),
+        };
+        let mut history = Bytes::new();
+        let mut segments = vec![segment(80, b"before "), segment(120, b"after")];
+        restore_segmented_history(&mut history, &mut segments);
+        assert_eq!(history.as_ref(), b"before after");
+        assert_eq!(
+            segments,
+            vec![segment(80, b"before "), segment(120, b"after")]
+        );
+        // Each segment is now a view of the rebuilt history, not a second copy.
+        assert_eq!(segments[1].bytes.as_ptr(), history[7..].as_ptr());
+
+        // A legacy answer carries both; its flat history is kept as sent.
+        let mut history = Bytes::from_static(b"flat");
+        let mut segments = vec![segment(80, b"flat")];
+        restore_segmented_history(&mut history, &mut segments);
+        assert_eq!(history.as_ref(), b"flat");
     }
 
     fn decode_all(wire: &[u8], session_id: &str) -> Vec<DaemonStreamMessage<'static>> {

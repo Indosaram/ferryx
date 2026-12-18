@@ -67,6 +67,8 @@ impl Default for RetentionBudget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Record {
     order: u64,
+    /// Order of the last unit coalesced into this record; equal to `order` until one is.
+    last_order: u64,
     sequence: u64,
     bytes: Vec<u8>,
     /// Newlines in `bytes`, so the line budget is evicted without rescanning. Images never
@@ -353,6 +355,7 @@ impl RetainedHistory {
                     let end = parts.get(index + 1).map_or(unit.bytes.len(), |part| part.0);
                     self.images.push_back(Record {
                         order,
+                        last_order: order,
                         sequence,
                         bytes: unit.bytes[start..end].to_vec(),
                         lines: 0,
@@ -367,16 +370,25 @@ impl RetainedHistory {
                 self.text_bytes += unit.bytes.len();
                 self.text_lines += lines;
                 let block_bytes = self.budget.text_block_bytes();
+                // Eviction drops whole records, so a record also stops growing at 1/64 of the
+                // line cap: one block of short lines must not take the whole line budget with it.
+                let block_lines = (self.max_text_lines / 64).max(1);
+                // Text coalesces across published chunks: the splitter flushes text at the end of
+                // every chunk, so requiring one sequence would leave a record per chunk. Only the
+                // stream order has to be contiguous, which keeps an image (or any other unit)
+                // between two runs of text in its place. Boundaries that must stay addressable by
+                // sequence (resizes, gaps) are sealed.
                 let coalesce = self.text.back().is_some_and(|record| {
                     record.open
                         && record.bytes.len() < block_bytes
-                        && record.sequence == unit.sequence
-                        && record.order + 1 == unit.order
+                        && record.lines < block_lines
+                        && record.last_order + 1 == unit.order
                 });
                 if coalesce {
                     if let Some(record) = self.text.back_mut() {
                         record.bytes.extend_from_slice(&unit.bytes);
                         record.lines += lines;
+                        record.last_order = unit.order;
                         return;
                     }
                 }
@@ -389,6 +401,7 @@ impl RetainedHistory {
                 }
                 self.text.push_back(Record {
                     order: unit.order,
+                    last_order: unit.order,
                     sequence: unit.sequence,
                     bytes: unit.bytes,
                     lines,
@@ -679,19 +692,19 @@ mod tests {
     fn closed_text_records_keep_no_spare_capacity() {
         let mut retained = RetainedHistory::new(RetentionBudget::from_text_capacity(1024 * 1024));
         // Runs and control sequences are appended a slice and a byte at a time, so each unit's
-        // buffer grows past its length; one published chunk becomes one record.
+        // buffer grows past its length. Published chunks coalesce into one record until it
+        // reaches the 16 KiB text block: six 3,000-byte chunks fill the first record.
         let chunk = b"ab\x1b[0m".repeat(500);
-        for sequence in 1..=4 {
+        for sequence in 1..=9 {
             retained.push(sequence, &chunk);
         }
-        assert_eq!(retained.text.len(), 4, "one record per published chunk");
-        let (closed, open) = (retained.text.range(..3), retained.text.back().unwrap());
+        assert_eq!(retained.text.len(), 2, "chunks coalesce into text blocks");
+        let (closed, open) = (&retained.text[0], retained.text.back().unwrap());
         // The allocator may round a shrink up, so this bounds the spare capacity rather than
         // pinning it to zero.
-        for record in closed {
-            assert_eq!(record.bytes.len(), chunk.len());
-            assert!(record.bytes.capacity() < 2 * record.bytes.len());
-        }
+        assert_eq!(closed.bytes.len(), 6 * chunk.len());
+        assert!(closed.bytes.capacity() < 2 * closed.bytes.len());
+        assert_eq!(open.bytes.len(), 3 * chunk.len());
         assert!(open.open);
         let capacity_before = open.bytes.capacity();
 
@@ -702,7 +715,58 @@ mod tests {
             "sealing shrinks the open record"
         );
         assert!(sealed.bytes.capacity() < 2 * sealed.bytes.len());
-        assert_eq!(retained.replay(), chunk.repeat(4));
+        assert_eq!(retained.replay(), chunk.repeat(9));
+    }
+
+    #[test]
+    fn small_chunks_coalesce_into_few_records_without_reordering_images() {
+        let mut retained = RetainedHistory::new(RetentionBudget::from_text_capacity(256 * 1024));
+        let mut expected = Vec::new();
+        let mut sequence = 0;
+        let mut publish = |retained: &mut RetainedHistory, bytes: &[u8]| {
+            sequence += 1;
+            retained.push(sequence, bytes);
+            expected.extend_from_slice(bytes);
+        };
+        // Keystroke echo and spinner redraws: hundreds of tiny chunks.
+        for _ in 0..300 {
+            publish(&mut retained, b"a\x1b[K");
+        }
+        publish(&mut retained, &kitty(16));
+        for _ in 0..300 {
+            publish(&mut retained, b"b\r");
+        }
+
+        // Text on either side of the image coalesces, but never across it.
+        assert_eq!(retained.images.len(), 1);
+        assert_eq!(retained.text.len(), 2, "one record per side of the image");
+        assert_eq!(retained.text[0].sequence, 1);
+        assert_eq!(retained.text[1].sequence, 302);
+        let records = retained.records();
+        assert_eq!(records.len(), 3);
+        assert!(
+            records[1].1.starts_with(b"\x1b_G"),
+            "the image stays between the runs"
+        );
+        assert_eq!(history(&retained), expected);
+        assert_eq!(retained.replay(), expected);
+    }
+
+    #[test]
+    fn coalesced_records_stop_growing_at_a_slice_of_the_line_cap() {
+        let mut retained = RetainedHistory::with_text_line_cap(
+            RetentionBudget::from_text_capacity(64 * 1024),
+            640,
+        );
+        for sequence in 1..=100 {
+            retained.push(sequence, b"line\n");
+        }
+        // 640 lines / 64 = 10 lines per record, so eviction by the line cap drops one tenth of
+        // the lines at a time instead of the whole history.
+        assert_eq!(retained.text.len(), 10);
+        assert!(retained.text.iter().all(|record| record.lines == 10));
+        assert_eq!(retained.text_lines(), 100);
+        assert_eq!(history(&retained), b"line\n".repeat(100));
     }
 
     fn kitty(payload: usize) -> Vec<u8> {

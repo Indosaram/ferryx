@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { RemoteApp } from "./RemoteApp";
@@ -191,6 +191,59 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: "Actions" })).not.toBeInTheDocument();
     });
+  });
+
+  it("names the worktree, not a plain shell's own title, in the header", async () => {
+    const state = {
+      activeContext: {
+        ...baseState.activeContext,
+        terminalTabs: [{ id: "tab-1", sessionId: "sess-1", label: "indo@host:/Volumes/repo/src", worktreeLabel: "main" }],
+      },
+    };
+    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(state))));
+
+    render(<RemoteApp />);
+
+    const bar = await screen.findByTestId("mobile-top-bar");
+    await waitFor(() => expect(within(bar).getByText("main")).toBeInTheDocument());
+    expect(within(bar).queryByText("indo@host:/Volumes/repo/src")).toBeNull();
+  });
+
+  it("keeps the terminal tab strip beside the terminal only, so chat has one header row", async () => {
+    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(baseState))));
+
+    render(<RemoteApp />);
+
+    await screen.findByTestId("mobile-top-bar");
+    expect(screen.queryByTestId("remote-terminal-tab-strip")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    expect(await screen.findByTestId("remote-terminal-tab-strip")).toBeInTheDocument();
+  });
+
+  it.each([
+    { tabId: "tab-2", lands: "terminal", why: "the same worktree keeps the user's terminal switch" },
+  ])("picking $tabId from the terminal lands in $lands: $why", async ({ tabId, lands }) => {
+    const state = {
+      activeContext: {
+        ...baseState.activeContext,
+        terminalTabs: [
+          ...baseState.activeContext.terminalTabs,
+          { id: "tab-3", sessionId: "sess-3", label: "Feature shell", worktreeSlug: "feature", worktreeLabel: "feature" },
+        ],
+      },
+    };
+    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(state))));
+
+    render(<RemoteApp />);
+    await screen.findByTestId("mobile-top-bar");
+    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    await screen.findByTestId("remote-terminal");
+
+    fireEvent.click(screen.getByRole("button", { name: /sessions/i }));
+    fireEvent.click(await screen.findByTestId(`session-switcher-tab-${tabId}`));
+
+    expect(screen.getByTestId(`remote-view-mode-${lands}`)).toHaveAttribute("aria-pressed", "true");
   });
 
   it("renders desktop global header and omits mobile-top-bar when matchMedia matches:true", async () => {

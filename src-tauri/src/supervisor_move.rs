@@ -13,8 +13,8 @@ use crate::paired_host::service::PairedHostService;
 use crate::remote::state::RemoteGatewayState;
 use crate::supervisor_checkpoint::{self as cp, ImportKind, MoveError};
 
-/// The daemon's paired-host inventory, installed with the lease client (the phone's move
-/// route has only the gateway state).
+/// The daemon's paired-host inventory, installed with the lease client (gateway routes have
+/// only the gateway state).
 static HOSTS: std::sync::RwLock<Option<PairedHostService>> = std::sync::RwLock::new(None);
 
 pub(crate) fn install_hosts(hosts: PairedHostService) {
@@ -33,24 +33,6 @@ pub(crate) async fn paired_host_views() -> Vec<crate::paired_host::inventory::Ho
         Some(hosts) => hosts.list().await.unwrap_or_default(),
         None => Vec::new(),
     }
-}
-
-/// [`move_supervisor_here`] with the installed inventory.
-pub async fn move_here_installed(
-    state: &RemoteGatewayState,
-    force: bool,
-    replace_local: bool,
-    by: &str,
-) -> Result<bool, MoveError> {
-    let hosts = HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let hosts = hosts.ok_or_else(|| {
-        MoveError::new(
-            503,
-            "SUPERVISOR_UNAVAILABLE",
-            "the supervisor hub is not open in this daemon",
-        )
-    })?;
-    move_supervisor_here(state, &hosts, force, replace_local, by).await
 }
 
 /// One request to the paired host on a machine over the shared end-to-end encrypted session:
@@ -441,8 +423,8 @@ impl cp::MoveLease for HandleMoveLease {
     }
 }
 
-/// Moves the supervisor to this machine: `ferryx hub move-here`, the phone's
-/// `POST /api/v1/supervisor/move` and the desktop's move button. `by` names who asked.
+/// Moves the supervisor to this machine: `ferryx hub move-here`, the only manual move (no UI
+/// or device route offers one). `by` names who asked.
 /// `replace_local` (the owner's explicit `--replace-local`) archives and replaces a local
 /// supervisor with another identity; without it that import is refused.
 pub async fn move_supervisor_here(

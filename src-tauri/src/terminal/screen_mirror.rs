@@ -531,13 +531,8 @@ impl ScreenMirror {
                     top.saturating_sub(back),
                 ))?;
         }
-        let previous = self
-            .grid_cache
-            .as_ref()
-            .filter(|frame| back == 0 && frame.epoch == self.epoch);
-        let snapshot = self
-            .terminal
-            .shared_grid_snapshot(previous.map(|frame| frame.lines.as_slice()));
+        // Rows the terminal reports clean are shared from its previous capture.
+        let snapshot = self.terminal.shared_grid_snapshot();
         if back > 0 {
             self.terminal
                 .scroll_viewport(crate::native_terminal::ScrollViewport::Bottom)?;

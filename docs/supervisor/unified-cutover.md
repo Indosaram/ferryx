@@ -567,10 +567,8 @@ On the machine that should run the supervisor:
 ferryx hub move-here
 ```
 
-The phone does the same with `POST /api/v1/supervisor/move` on the target machine, body
-`{"force": false, "replaceLocal": false}` (`replaceLocal` is optional), answer
-`{"moved": true}` (`false`: it already ran there). The desktop panel has a "Move supervisor
-here" button (`cmd_supervisor_move_here` with `force` and an optional `replace_local`). The
+The CLI is the only manual move: no desktop or phone surface offers one, and there is no device
+route for it. A standby whose takeover is blocked says so and names this command. The
 target asks the holder, over the paired end-to-end
 channel, to stop (`POST /api/v1/supervisor/release-to`). The holder publishes a final
 checkpoint and releases the lease reserved for the target. The target pulls that checkpoint
@@ -601,8 +599,7 @@ ferryx hub move-here --replace-local                    # holder reachable
 ferryx hub move-here --force --confirm --replace-local  # forced takeover (see below)
 ```
 
-On the phone, send `{"force": ..., "replaceLocal": true}`. The desktop command takes
-`replace_local: true`. With it, the target first archives its own supervisor as
+With it, the target first archives its own supervisor as
 `hub.sqlite.pre-lease-<ts>` (with its `-wal`) and then imports again. The archive is written
 once and never deleted, and its open goals become adoptable (see "First rollout").
 Automatic takeover never replaces a local supervisor.
@@ -617,7 +614,7 @@ ferryx hub move-here --force --confirm
 ```
 
 `--force` alone is sent unforced and only prints the warning; `--confirm` without `--force` is
-a usage error. On the phone, send `{"force": true}`. A holder whose lease is still live cannot
+a usage error. A holder whose lease is still live cannot
 be forced out; the move answers `SUPERVISOR_STANDBY`.
 
 A forced takeover first imports this machine's newest pulled checkpoint, if it has one, and

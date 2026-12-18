@@ -168,7 +168,7 @@ pub fn bound_reference_screen_text(text: &str) -> (String, bool) {
 }
 
 /// [bound_reference_screen_text] with explicit line and character limits.
-fn bound_reference_screen_text_within(
+pub(crate) fn bound_reference_screen_text_within(
     text: &str,
     max_lines: usize,
     max_chars: usize,
@@ -223,6 +223,34 @@ fn line_text(line: &RemoteGridLine) -> String {
         text.push_str(&run.text);
     }
     text.trim_end().to_string()
+}
+
+/// [`render_reference_screen_text`] for the hub's shared
+/// [`MirrorFrame`](crate::terminal::screen_mirror::MirrorFrame):
+/// one line per row, spacer tails and wide-cell padding handled like [`line_text`].
+///
+/// A screen read served from the shared mirror renders exactly what the hub parsed for
+/// everyone else, without replaying a single retained byte into a private parser.
+pub fn render_mirror_frame_text(frame: &crate::terminal::screen_mirror::MirrorFrame) -> String {
+    let mut rendered = Vec::with_capacity(usize::from(frame.rows));
+    for row in frame.lines.iter().take(usize::from(frame.rows)) {
+        let mut text = String::new();
+        for cell in row.iter() {
+            if cell.wide == crate::native_terminal::CellWide::SpacerTail {
+                continue;
+            }
+            if cell.text.is_empty() {
+                text.push(' ');
+            } else {
+                text.push_str(cell.text.as_str());
+            }
+        }
+        rendered.push(text.trim_end().to_string());
+    }
+    while rendered.last().is_some_and(String::is_empty) {
+        rendered.pop();
+    }
+    rendered.join("\n")
 }
 
 fn absorb_fnv1a(hash: &mut u64, bytes: &[u8]) {

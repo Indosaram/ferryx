@@ -153,6 +153,8 @@ export interface ReconcileReport {
   alreadyUsable: string[];
   skipped: { machineId: string; code: string }[];
   blocked: string | null;
+  /** Inventory hosts the daemon forgot because the account no longer lists their machine. */
+  forgotten: string[];
 }
 // No raw native exception crosses this boundary: it may contain request credentials.
 // Structured error fields {code, message, details, retryable} are sanitized and preserved.
@@ -440,8 +442,12 @@ export function createPairedHostInventory(store: RemoteHostStore, commands = nat
             }
           } catch {}
         }
+        // Only the daemon's own revoke carries the post-revoke host view, and only that
+        // confirmed revoke may fence the generation: a barrier from anything else would keep
+        // rejecting the paired rows the daemon still lists, with nothing left to lift it.
+        const confirmed = event.host?.authStatus === "revoked";
         const barrierGen = eventGen ?? existing?.generation;
-        if (barrierGen) {
+        if (confirmed && barrierGen) {
           try {
             const gen = BigInt(barrierGen);
             const current = revokedGenerations.get(event.hostId);

@@ -1,6 +1,7 @@
 // First import: installs the crypto.randomUUID polyfill before any other module evaluates.
 // It replaces an inline <script> in index.html, so the desktop CSP needs no 'unsafe-inline'.
 import "./lib/uuid";
+import { installTauriEventUnlistenGuard } from "./lib/tauriEventGuard";
 import { isDesktopShell, isMobileCompanion } from "./lib/clientRuntime";
 import React from "react";
 import ReactDOM from "react-dom/client";
@@ -17,6 +18,7 @@ import "./index.css";
 import "./settings-runtime.css";
 
 document.documentElement.classList.toggle("platform-macos", isMacShortcutPlatform());
+installTauriEventUnlistenGuard();
 installSettingsRuntimeBridge();
 applyCachedTerminalBackground();
 const stopPageHiddenAttribute = installPageHiddenAttribute();

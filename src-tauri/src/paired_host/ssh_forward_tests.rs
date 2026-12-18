@@ -616,3 +616,101 @@ async fn cli_ssh_grant_line_joins_the_desk_grant_parser_for_enrolled_and_empty_e
         assert_eq!(rows[0].ssh_host_id.as_deref(), Some(host_id.as_str()));
     }
 }
+
+fn parked_forward(origin: &str) -> (ForwardHandle, tokio::task::JoinHandle<()>) {
+    let task = tokio::spawn(std::future::pending::<()>());
+    let handle = ForwardHandle {
+        origin: origin.to_owned(),
+        accept_task: task.abort_handle(),
+    };
+    (handle, task)
+}
+
+#[test]
+fn relinking_drops_the_superseded_pair_in_both_directions() {
+    let mut state = SshLinkState::default();
+    state.link("ssh-a", "machine-1");
+    // The machine is now proven through another SSH host.
+    state.link("ssh-b", "machine-1");
+    assert_eq!(
+        state.machine_to_ssh.get("machine-1").map(String::as_str),
+        Some("ssh-b")
+    );
+    assert!(!state.ssh_to_machine.contains_key("ssh-a"));
+    // The SSH host now reaches another machine.
+    state.link("ssh-b", "machine-2");
+    assert!(!state.machine_to_ssh.contains_key("machine-1"));
+    assert_eq!(
+        state.ssh_to_machine.get("ssh-b").map(String::as_str),
+        Some("machine-2")
+    );
+    assert_eq!(state.machine_to_ssh.len(), 1);
+    assert_eq!(state.ssh_to_machine.len(), 1);
+}
+
+#[tokio::test]
+async fn an_edited_or_removed_ssh_host_stops_its_forward() {
+    let kept = sample_host("ssh-kept", "kept", "10.0.0.1", Some("indo"));
+    let edited = sample_host("ssh-edited", "edited", "10.0.0.2", Some("indo"));
+    let removed = sample_host("ssh-removed", "removed", "10.0.0.3", Some("indo"));
+    let probed = sample_host("ssh-probed", "probed", "10.0.0.4", Some("indo"));
+    let mut state = SshLinkState::default();
+    let mut tasks = Vec::new();
+    for (n, host) in [&kept, &edited, &removed, &probed].into_iter().enumerate() {
+        let origin = format!("http://127.0.0.1:{}", n + 1);
+        let (handle, task) = parked_forward(&origin);
+        state.origin_to_ssh.insert(origin, host.id.clone());
+        state.forwards.insert(ForwardKey::of(host, 43821), handle);
+        tasks.push(task);
+    }
+    let previous = vec![kept.clone(), edited.clone(), removed.clone()];
+    let mut moved = edited.clone();
+    moved.port = Some(2222);
+
+    state.retain_current_forwards(Some(previous.as_slice()), &[kept.clone(), moved]);
+
+    let left: HashSet<&str> = state.forwards.keys().map(|k| k.host_id.as_str()).collect();
+    assert_eq!(left, HashSet::from(["ssh-kept", "ssh-probed"]));
+    assert!(!state.origin_to_ssh.contains_key("http://127.0.0.1:2"));
+    assert!(!state.origin_to_ssh.contains_key("http://127.0.0.1:3"));
+    let mut tasks = tasks.into_iter();
+    let kept_task = tasks.next().unwrap();
+    for stale in tasks.by_ref().take(2) {
+        let ended = tokio::time::timeout(Duration::from_secs(5), stale)
+            .await
+            .expect("a dropped forward stops listening");
+        assert!(ended.unwrap_err().is_cancelled());
+    }
+    let probed_task = tasks.next().unwrap();
+    assert!(
+        !kept_task.is_finished(),
+        "an unchanged host keeps its forward"
+    );
+    assert!(
+        !probed_task.is_finished(),
+        "a probed host no list named keeps its forward"
+    );
+}
+
+#[tokio::test]
+async fn an_ended_forward_is_forgotten_only_while_it_is_still_recorded() {
+    let host = sample_host("ssh-ended", "ended", "10.0.0.5", Some("indo"));
+    let key = ForwardKey::of(&host, 43821);
+    let mut state = SshLinkState::default();
+    let (handle, _task) = parked_forward("http://127.0.0.1:5");
+    state.forwards.insert(key.clone(), handle);
+    state
+        .origin_to_ssh
+        .insert("http://127.0.0.1:5".into(), host.id.clone());
+
+    // An older forward under the same key ends after a newer one replaced it.
+    state.forget_forward(&key, "http://127.0.0.1:6");
+    assert!(state.forwards.contains_key(&key));
+
+    state.forget_forward(&key, "http://127.0.0.1:5");
+    assert!(
+        state.forwards.is_empty(),
+        "no dead candidate stays recorded"
+    );
+    assert!(state.origin_to_ssh.is_empty());
+}

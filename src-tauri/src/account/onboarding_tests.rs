@@ -13,11 +13,11 @@ use crate::remote::account_protocol::AccountEnrollRequest;
 use crate::remote::auth::MachineIdentity;
 
 const LIMIT: Duration = Duration::from_secs(10);
-const ORIGIN: &str = "https://relay.test";
+pub(super) const ORIGIN: &str = "https://relay.test";
 
-struct Fixture {
+pub(super) struct Fixture {
     url: String,
-    state: Arc<AccountState>,
+    pub(super) state: Arc<AccountState>,
     server: tokio::task::JoinHandle<()>,
     _tmp: tempfile::TempDir,
 }
@@ -28,12 +28,18 @@ impl Drop for Fixture {
     }
 }
 
-async fn spawn(mode: DeploymentMode) -> Fixture {
+pub(super) async fn spawn(mode: DeploymentMode) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
         tmp.path().join("mail"),
     ));
-    let state = Arc::new(AccountState::new(tmp.path(), ORIGIN, mailer).with_deployment_mode(mode));
+    // The requests below arrive the way Cloudflare forwards them (`cf-connecting-ip`), so the
+    // fixture trusts that header as a Cloudflare-fronted deployment opts in to.
+    let state = Arc::new(
+        AccountState::new(tmp.path(), ORIGIN, mailer)
+            .with_deployment_mode(mode)
+            .with_proxy_headers(crate::account::machine_requests::ProxyHeaders::Cloudflare),
+    );
     let app = router(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -49,7 +55,7 @@ async fn spawn(mode: DeploymentMode) -> Fixture {
 }
 
 /// Seeds a user with a live session and returns its bearer token.
-fn seed_user(fx: &Fixture, user_id: &str, email: &str) -> String {
+pub(super) fn seed_user(fx: &Fixture, user_id: &str, email: &str) -> String {
     let token = random_token();
     let (user_id, email, hash) = (user_id.to_string(), email.to_string(), token_hash(&token));
     fx.state
@@ -75,7 +81,7 @@ fn seed_user(fx: &Fixture, user_id: &str, email: &str) -> String {
     token
 }
 
-fn seed_machine(fx: &Fixture, owner: &str, machine_id: &str, public_key: &str) {
+pub(super) fn seed_machine(fx: &Fixture, owner: &str, machine_id: &str, public_key: &str) {
     let (owner, machine_id, public_key) = (
         owner.to_string(),
         machine_id.to_string(),
@@ -97,6 +103,7 @@ fn seed_machine(fx: &Fixture, owner: &str, machine_id: &str, public_key: &str) {
                     enrollment_epoch: 1,
                     enrolled_at: 1,
                     last_seen_at: 0,
+                    device_key: None,
                 },
             );
             Ok(())
@@ -104,7 +111,7 @@ fn seed_machine(fx: &Fixture, owner: &str, machine_id: &str, public_key: &str) {
         .unwrap();
 }
 
-async fn send(
+pub(super) async fn send(
     fx: &Fixture,
     method: reqwest::Method,
     path: &str,
@@ -130,7 +137,7 @@ async fn post(fx: &Fixture, path: &str, token: Option<&str>, body: Value) -> (u1
     send(fx, reqwest::Method::POST, path, token, Some(body)).await
 }
 
-async fn get(fx: &Fixture, path: &str, token: &str) -> (u16, Value) {
+pub(super) async fn get(fx: &Fixture, path: &str, token: &str) -> (u16, Value) {
     send(fx, reqwest::Method::GET, path, Some(token), None).await
 }
 
@@ -146,6 +153,16 @@ async fn issue_key(fx: &Fixture, token: &str) -> (u16, Value) {
 
 /// Full enroll over the wire: challenge, signed request, enroll.
 async fn enroll(fx: &Fixture, machine: &MachineIdentity, code: &str) -> (u16, Value) {
+    enroll_with_device_key(fx, machine, code, None).await
+}
+
+/// [`enroll`] carrying an optional (unsigned) device key, as a newer client sends it.
+pub(super) async fn enroll_with_device_key(
+    fx: &Fixture,
+    machine: &MachineIdentity,
+    code: &str,
+    device_key: Option<&str>,
+) -> (u16, Value) {
     let (status, challenge) = post(
         fx,
         "/api/account/v1/machines/enroll/challenge",
@@ -172,6 +189,7 @@ async fn enroll(fx: &Fixture, machine: &MachineIdentity, code: &str) -> (u16, Va
         nonce,
         timestamp: now,
         signature,
+        device_key: device_key.map(str::to_owned),
     };
     post(
         fx,
@@ -858,6 +876,7 @@ async fn login_keeps_an_enrollment_of_the_same_owner_and_enrolls_otherwise() {
         relay_origin: ORIGIN.into(),
         enrollment_epoch: "1".into(),
         enrolled_at: 1,
+        device_key_omitted: false,
     };
     let fresh = AccountEnrollmentRecord {
         enrollment_epoch: "2".into(),

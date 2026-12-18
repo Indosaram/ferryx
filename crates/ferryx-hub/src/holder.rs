@@ -69,6 +69,27 @@ pub async fn scope<F: std::future::Future>(gate: HolderGate, future: F) -> F::Ou
     SCOPED.scope(gate, future).await
 }
 
+/// `future` with this task's scoped holder predicate and standby state (if any) carried over,
+/// for a task spawned to finish work this task started.
+pub fn carry_scope<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let gate = SCOPED.try_with(Clone::clone).ok();
+    let standby = SCOPED_STANDBY.try_with(Clone::clone).ok();
+    async move {
+        match (gate, standby) {
+            (Some(gate), Some(standby)) => {
+                SCOPED
+                    .scope(gate, SCOPED_STANDBY.scope(standby, future))
+                    .await
+            }
+            (Some(gate), None) => SCOPED.scope(gate, future).await,
+            (None, Some(standby)) => SCOPED_STANDBY.scope(standby, future).await,
+            (None, None) => future.await,
+        }
+    }
+}
+
 /// Runs `future` once `wait` has passed on the local monotonic clock. After a takeover the
 /// new holder waits out the previous holder's lease deadline (+5s) before it opens Slack, so
 /// two Socket Mode sockets never overlap.

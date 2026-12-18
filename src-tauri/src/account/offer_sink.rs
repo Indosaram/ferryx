@@ -393,6 +393,7 @@ mod tests {
             relay_origin: "https://relay.ferryx.dev".into(),
             enrollment_epoch: "4".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         crate::remote::auth::write_private_json(
             &crate::account::enroll_client::enrollment_record_path().expect("record path"),

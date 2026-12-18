@@ -110,8 +110,9 @@ function isPanelAlert(state) {
   return state === 'decision' || state === 'finished' || state === 'error';
 }
 
+// A supervisor chat reply links `/?panel=chat&thread=<threadId>` (push_policy::supervisor_chat_deep_link).
 function isPanelLink(path) {
-  return path.startsWith('/?panel=decision') || path.startsWith('/?panel=session');
+  return path.startsWith('/?panel=decision') || path.startsWith('/?panel=session') || path.startsWith('/?panel=chat&');
 }
 
 function alertUrl(data, sessionId) {

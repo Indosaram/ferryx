@@ -505,6 +505,15 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"]:-
   background-color: transparent !important;
 }
 
+/* In-window fullscreen leaves the pane transparent over a native view beneath the WebView, so
+   the rest of the app would paint over the desktop. Only the fullscreen pane may paint. */
+html.platform-macos #root:has([data-testid="remote-desktop-pane"][data-rd-native="true"][data-rd-fullscreen="true"]) {
+  visibility: hidden;
+}
+html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"][data-rd-fullscreen="true"] {
+  visibility: visible;
+}
+
 html.platform-macos [data-testid="native-terminal-pane"][data-native-terminal-presented="false"] {
   background: var(--terminal) !important;
   background-color: var(--terminal) !important;

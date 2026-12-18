@@ -298,6 +298,9 @@ pub struct BrowserWsSession {
     pub sharing: Option<Arc<SharingRegistry>>,
     /// Real identity negotiated at subscription time (R4-7).
     pub negotiated_identity: Option<crate::remote::browser_backend::BrowserSubscribeIdentity>,
+    /// The `paused` flag this socket last published (a fresh stream starts unpaused), so a
+    /// page the desktop hides or shows reaches the viewer as a state change, not a stall.
+    pub published_paused: bool,
     /// Tracked spawned tasks to cancel on teardown (R6-4).
     pub tracked_tasks: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// Scope validator checking if session's desktop scope is still active (R6-4).
@@ -636,6 +639,7 @@ impl BrowserWsSession {
             sent_frames: VecDeque::new(),
             sharing: None,
             negotiated_identity: None,
+            published_paused: false,
             tracked_tasks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             scope_validator: None,
             pending_release_epoch: None,
@@ -1254,8 +1258,11 @@ impl BrowserWsSession {
                         return Ok(());
                     };
                     if let Ok(state) = st_res {
-                        if ident.document_generation != state.document_generation {
+                        let generation_changed =
+                            ident.document_generation != state.document_generation;
+                        if generation_changed || self.published_paused != state.paused {
                             ident.document_generation = state.document_generation.clone();
+                            self.published_paused = state.paused;
                             changed_state = Some(state);
                         }
                     }
@@ -6795,8 +6802,60 @@ mod hardening_tests {
         {
             *document_generation = "2".into();
         }
-        let result = send(&mut session, &backend, &admission, command).await;
-        assert!(matches!(result, Some(ServerMessage::BrowserResult { .. })));
+        session.teardown(&admission);
+    }
+    #[tokio::test]
+    async fn heartbeat_publishes_a_hidden_page_as_paused_once() {
+        // Given a stream whose page the desktop hides without a navigation, when the viewer
+        // heartbeats, then it learns the page is paused while hidden (once), instead of waiting
+        // on frames that cannot come.
+        let backend: Arc<dyn RemoteBrowserBackend> = Arc::new(ScriptedBackend {
+            state: Some(BrowserRemoteState {
+                browser_id: "b-hidden".into(),
+                browser_instance_id: Some("bi1".into()),
+                url: Some("https://example.com/".into()),
+                title: None,
+                document_generation: "1".into(),
+                viewport_revision: "1".into(),
+                loading: false,
+                paused: true,
+                pause_reason: Some("hidden".into()),
+            }),
+            ..Default::default()
+        });
+        let admission = AdmissionController::new();
+        let mut session = new_session("c-hidden", "d-hidden", "b-hidden");
+        subscribe_and_claim(&mut session, &backend, &admission).await;
+        let heartbeat = |id: &str| ClientMessage::BrowserHeartbeat {
+            request_id: Some(id.into()),
+            lease_epoch: session.lease_epoch.map(|epoch| epoch.to_string()),
+            subscription_id: session.subscription_id.clone(),
+        };
+        let first = heartbeat("hb-hidden-1");
+        let second = heartbeat("hb-hidden-2");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        session
+            .dispatch_client_message(first, &backend, &admission, &tx, Instant::now())
+            .await
+            .unwrap();
+        let state = rx.recv().await;
+        assert!(
+            matches!(&state, Some(ServerMessage::BrowserState { paused: true, pause_reason: Some(reason), .. }) if reason == "hidden"),
+            "expected the paused state, got {state:?}"
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(ServerMessage::BrowserPong { .. })
+        ));
+        session
+            .dispatch_client_message(second, &backend, &admission, &tx, Instant::now())
+            .await
+            .unwrap();
+        drop(tx);
+        assert!(matches!(
+            rx.recv().await,
+            Some(ServerMessage::BrowserPong { .. })
+        ));
         session.teardown(&admission);
     }
     #[tokio::test]

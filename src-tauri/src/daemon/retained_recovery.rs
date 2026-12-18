@@ -133,7 +133,11 @@ impl DaemonSessionService {
                         .insert(id.to_owned(), metadata);
                 }
                 let (restore_cols, restore_rows) = (record.descriptor.cols, record.descriptor.rows);
-                if let Err(error) = self.terminal_service.remote().restore(record.descriptor) {
+                if let Err(error) = self
+                    .terminal_service
+                    .remote()
+                    .restore_background(record.descriptor)
+                {
                     self.session_router.remove_workspace(id);
                     self.session_metadata.write().remove(id);
                     return Err(error.to_string());

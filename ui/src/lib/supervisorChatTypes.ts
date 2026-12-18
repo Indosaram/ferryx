@@ -1,0 +1,414 @@
+// The supervisor chat contract as the UI sees it: TypeScript mirrors of
+// crates/ferryx-hub/src/supervisor_chat/ops.rs (ChatOp, answers, outbox entry, chat events) and
+// the hub types those answers carry. Frozen by plan task 1 (goat-supervisor-lease-chat-ui rev 4):
+// a change here is a contract amendment through the integrator, never a lane edit.
+
+export const SUPERVISOR_CHAT_EVENT = "supervisor_chat_event";
+export const SUPERVISOR_CHAT_FRAME = "supervisorChat";
+
+export const SUPERVISOR_STANDBY = "SUPERVISOR_STANDBY";
+export const TURN_IN_PROGRESS = "TURN_IN_PROGRESS";
+export const CHAT_OUTBOX_FULL = "CHAT_OUTBOX_FULL";
+/** A send with images while the holder is unreachable: images are never queued. */
+export const CHAT_ATTACHMENTS_NOT_QUEUEABLE = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
+/** The transport threw before any answer arrived. */
+export const CHAT_OFFLINE = "OFFLINE";
+/** The op has no route on this transport (harness writes on the phone). */
+export const CHAT_OP_UNAVAILABLE = "OP_UNAVAILABLE";
+
+export type PermissionMode = "supervised" | "auto" | "plan" | "full_access";
+export type HarnessKind = "mhc" | "claude_code" | "codex" | "opencode" | "cursor" | "acp" | "custom";
+export type MemoryScope = "all_projects" | "project" | "thread";
+export type TurnStatus = "running" | "completed" | "error";
+
+export type ByokStatus = {
+  readonly provider: string | null;
+  readonly envVar: string | null;
+  readonly configured: boolean;
+};
+
+export type RuntimeStamp = {
+  readonly stampId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly harnessId: string;
+  readonly harnessKind: HarnessKind;
+  readonly cliBinary: string;
+  readonly cliVersion: string | null;
+  readonly model: string | null;
+  /** The lease machine that executed the turn. */
+  readonly hostId: string;
+  readonly byok: ByokStatus;
+  readonly permissionMode: PermissionMode;
+  readonly workspacePath: string | null;
+  readonly createdAt: string;
+};
+
+export type SupervisorThread = {
+  readonly threadId: string;
+  readonly parentThreadId: string | null;
+  readonly title: string;
+  readonly projectBinding: string | null;
+  readonly workspacePath: string | null;
+  readonly hostId: string;
+  readonly harnessId: string;
+  readonly modelOverride: string | null;
+  readonly permissionMode: PermissionMode;
+  readonly status: string;
+  readonly childCount: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+};
+
+export type SupervisorTurn = {
+  readonly turnId: string;
+  readonly threadId: string;
+  readonly role: "user" | "assistant";
+  readonly content: string;
+  readonly status: TurnStatus;
+  readonly stampId: string | null;
+  readonly stamp: RuntimeStamp | null;
+  readonly recalledMemoryIds: readonly string[];
+  readonly durationMs: number | null;
+  readonly error: string | null;
+  readonly createdAt: string;
+};
+
+export type FoldedChildSummary = {
+  readonly threadId: string;
+  readonly title: string;
+  readonly harnessId: string;
+  readonly status: string;
+  readonly turnCount: number;
+  readonly latestReply: string | null;
+  readonly updatedAt: string;
+};
+
+export type ThreadDetail = {
+  readonly thread: SupervisorThread;
+  readonly turns: readonly SupervisorTurn[];
+  readonly children: readonly FoldedChildSummary[];
+};
+
+export type SyncedSessionEvent = {
+  readonly eventId: string;
+  readonly threadId: string;
+  readonly parentThreadId: string | null;
+  readonly originHostId: string;
+  readonly seq: number;
+  readonly role: string;
+  readonly content: string;
+  readonly runtimeStamp: unknown;
+  readonly revision: number;
+  readonly createdAt: string;
+};
+
+/** One model a harness can run, offered by the composer's model picker (hub `HarnessModel`). */
+export type HarnessModelView = {
+  /** Sent as `modelOverride`. */
+  readonly id: string;
+  readonly name: string;
+  readonly contextTokens?: number;
+  /** Accepts image input: the composer offers attaching images only for such a model. */
+  readonly images?: boolean;
+  /** Reasoning effort levels, lowest first, spelled as the CLI takes them (sent as `effortOverride`). */
+  readonly efforts?: readonly string[];
+  /** The level the model runs at when no effort is picked. */
+  readonly defaultEffort?: string | null;
+};
+
+export type HarnessView = {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: HarnessKind;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly defaultModel: string | null;
+  /**
+   * The models the harness's kind runs, from the hub's per-kind catalog (Claude Code and Codex). Empty
+   * (or absent, from an older hub) for a kind it has no catalog for: the picker then offers only
+   * `defaultModel`.
+   */
+  readonly models?: readonly HarnessModelView[];
+  readonly byok: ByokStatus;
+  readonly permissionMode: PermissionMode;
+  readonly enabled: boolean;
+  readonly available: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+};
+
+export type DiscoveredHarness = {
+  readonly kind: HarnessKind;
+  readonly suggestedId: string;
+  readonly displayName: string;
+  readonly command: string;
+  readonly available: boolean;
+  readonly resolvedPath: string | null;
+  readonly defaultArgs: readonly string[];
+  readonly byok: ByokStatus | null;
+};
+
+export type HarnessDiscovery = {
+  readonly candidates: readonly DiscoveredHarness[];
+  readonly machineId: string;
+};
+
+export type SyncedMemory = {
+  readonly memoryId: string;
+  readonly scope: MemoryScope;
+  readonly projectBinding: string | null;
+  readonly threadId: string | null;
+  readonly content: string;
+  readonly originHostId: string;
+  readonly editedByUser: boolean;
+  readonly deleted: boolean;
+  readonly revision: number;
+  readonly contentSha256: string;
+  readonly updatedAt: string;
+};
+
+export type ThreadListQuery = {
+  readonly projectBinding?: string;
+  readonly parentThreadId?: string;
+  readonly topLevelOnly?: boolean;
+  readonly limit?: number;
+};
+
+export type CreateThreadInput = {
+  readonly threadId?: string;
+  readonly parentThreadId?: string;
+  readonly title?: string;
+  readonly projectBinding?: string;
+  readonly workspacePath?: string;
+  readonly hostId?: string;
+  readonly harnessId?: string;
+  readonly modelOverride?: string;
+  readonly permissionMode?: PermissionMode;
+};
+
+export type SendTurnInput = {
+  readonly prompt: string;
+  /** Idempotency key: the holder runs one requestId at most once; a retry must reuse it. */
+  readonly requestId?: string;
+  readonly harnessId?: string;
+  readonly modelOverride?: string;
+  /** One of the model's `efforts`. */
+  readonly effortOverride?: string;
+  readonly permissionOverride?: PermissionMode;
+  readonly systemContext?: string;
+  readonly timeoutSecs?: number;
+  readonly recallMemories?: boolean;
+  /** Images for this reply (at most MAX_TURN_IMAGES, each at most MAX_TURN_IMAGE_BYTES, `image/*`). */
+  readonly attachments?: readonly TurnAttachment[];
+};
+
+/** One image sent with a turn (hub `TurnAttachment`). */
+export type TurnAttachment = {
+  readonly name: string;
+  readonly mime: string;
+  /** Standard base64 of the bytes, without a `data:` prefix. */
+  readonly data: string;
+};
+
+/** The hub's limits on a turn's images (supervisor_chat MAX_TURN_IMAGES / MAX_TURN_IMAGE_BYTES). */
+export const MAX_TURN_IMAGES = 8;
+export const MAX_TURN_IMAGE_BYTES = 10 * 1024 * 1024;
+
+export type HarnessUpsert = {
+  readonly id?: string;
+  readonly name: string;
+  readonly kind: HarnessKind;
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly defaultModel?: string;
+  readonly byokProvider?: string;
+  readonly byokEnvVar?: string;
+  readonly permissionMode?: PermissionMode;
+  readonly enabled?: boolean;
+};
+
+export type MemoryQuery = {
+  readonly scope?: MemoryScope;
+  readonly projectBinding?: string;
+  readonly threadId?: string;
+  readonly q?: string;
+  readonly sinceRevision?: number;
+  readonly includeDeleted?: boolean;
+  readonly limit?: number;
+};
+
+export type PutMemoryInput = {
+  readonly memoryId?: string;
+  readonly scope: MemoryScope;
+  readonly projectBinding?: string;
+  readonly threadId?: string;
+  readonly content: string;
+  /** Defaults to true: a person typed it. */
+  readonly editedByUser?: boolean;
+};
+
+export type SendTurnResult = {
+  readonly threadId: string;
+  readonly requestId: string;
+  readonly status: "completed" | "error";
+  /** A repeated requestId answered from the stored turn; the harness did not run again. */
+  readonly replayed: boolean;
+  readonly userTurn: SupervisorTurn;
+  readonly assistantTurn: SupervisorTurn | null;
+  readonly stamp: RuntimeStamp | null;
+  readonly error: string | null;
+  readonly recalledMemories: readonly SyncedMemory[];
+  readonly sessionEventId: string | null;
+};
+
+/** A send a daemon did not run now: queued in a standby's outbox, or still running on the holder. */
+export type DeferredTurn =
+  | { readonly status: "queued"; readonly requestId: string; readonly holderMachineId?: string; readonly reason: string }
+  | { readonly status: "running"; readonly requestId: string };
+
+export type SendTurnAnswer = SendTurnResult | DeferredTurn;
+
+export type OutboxEntry = {
+  readonly requestId: string;
+  readonly threadId: string;
+  readonly prompt: string;
+  readonly harnessId?: string;
+  readonly modelOverride?: string;
+  readonly permissionOverride?: PermissionMode;
+  readonly originMachineId: string;
+  readonly createdAt: string;
+  readonly state: "queued" | "failed";
+  readonly lastError?: string;
+};
+
+export type OutboxList = { readonly machineId: string; readonly entries: readonly OutboxEntry[] };
+
+/** One supervisor chat operation (`ChatOp`, tagged by `op`). */
+export type ChatOp =
+  | { readonly op: "listThreads"; readonly query?: ThreadListQuery }
+  | { readonly op: "createThread"; readonly input: CreateThreadInput }
+  | { readonly op: "createChildThread"; readonly parentThreadId: string; readonly input: CreateThreadInput }
+  | { readonly op: "threadDetail"; readonly threadId: string }
+  | { readonly op: "threadEvents"; readonly threadId: string; readonly sinceRevision?: number; readonly limit?: number }
+  | { readonly op: "sendTurn"; readonly threadId: string; readonly input: SendTurnInput }
+  | { readonly op: "listHarnesses" }
+  | { readonly op: "discoverHarnesses" }
+  | { readonly op: "upsertHarness"; readonly input: HarnessUpsert }
+  | { readonly op: "deleteHarness"; readonly harnessId: string }
+  | { readonly op: "runtimeStamps"; readonly threadId?: string; readonly limit?: number }
+  | { readonly op: "queryMemories"; readonly query?: MemoryQuery }
+  | { readonly op: "putMemory"; readonly input: PutMemoryInput }
+  | { readonly op: "forgetMemory"; readonly memoryId: string }
+  | { readonly op: "outboxList" }
+  | { readonly op: "outboxDiscard"; readonly requestId: string };
+
+export type ChatOpName = ChatOp["op"];
+
+/** The answer each op resolves to (see the table in ops.rs). */
+export type ChatAnswers = {
+  readonly listThreads: { readonly threads: readonly SupervisorThread[] };
+  readonly createThread: SupervisorThread;
+  readonly createChildThread: SupervisorThread;
+  readonly threadDetail: ThreadDetail;
+  readonly threadEvents: { readonly events: readonly SyncedSessionEvent[] };
+  readonly sendTurn: SendTurnAnswer;
+  readonly listHarnesses: { readonly harnesses: readonly HarnessView[] };
+  readonly discoverHarnesses: HarnessDiscovery;
+  readonly upsertHarness: { readonly harness: HarnessView };
+  readonly deleteHarness: { readonly deleted: boolean; readonly harnessId: string };
+  readonly runtimeStamps: { readonly stamps: readonly RuntimeStamp[] };
+  readonly queryMemories: { readonly memories: readonly SyncedMemory[] };
+  readonly putMemory: { readonly memory: SyncedMemory };
+  readonly forgetMemory: { readonly forgotten: true; readonly memoryId: string };
+  readonly outboxList: OutboxList;
+  readonly outboxDiscard: { readonly discarded: boolean; readonly requestId: string };
+};
+
+export type ChatAnswer<O extends ChatOp> = ChatAnswers[O["op"]];
+
+/** One chat change (`supervisor_chat_event` / the `supervisorChat` frame payload). */
+export type ChatEvent =
+  | {
+      readonly kind: "turnUser";
+      readonly threadId: string;
+      readonly parentThreadId?: string;
+      readonly turnId: string;
+      readonly requestId?: string;
+      readonly content?: string;
+      readonly originMachineId?: string;
+      readonly createdAt: string;
+    }
+  | {
+      readonly kind: "turnAssistant";
+      readonly threadId: string;
+      readonly parentThreadId?: string;
+      readonly turnId: string;
+      readonly requestId?: string;
+      readonly content?: string;
+      readonly stampId?: string;
+      readonly createdAt: string;
+    }
+  | {
+      readonly kind: "turnError";
+      readonly threadId: string;
+      readonly parentThreadId?: string;
+      readonly turnId?: string;
+      readonly requestId?: string;
+      readonly error: string;
+      readonly createdAt: string;
+    }
+  | { readonly kind: "outboxChanged"; readonly machineId: string; readonly queued: number; readonly failed: number }
+  | { readonly kind: "memoryChanged"; readonly applied: number };
+
+/** A refusal with its stable code (never matched on message text). */
+export type ChatError = {
+  readonly code: string;
+  readonly message: string;
+  /** The HTTP status on the phone; null on the desktop and for a transport failure. */
+  readonly status: number | null;
+  /** SUPERVISOR_STANDBY names the holder. */
+  readonly holderMachineId: string | null;
+  readonly holderLabel: string | null;
+};
+
+export type ChatResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ChatError };
+
+/** How a surface reaches supervisor chat: the desktop daemon, or a paired machine's device routes. */
+export interface SupervisorChatTransport {
+  readonly kind: "desktop" | "phone";
+  run<O extends ChatOp>(op: O): Promise<ChatResult<ChatAnswer<O>>>;
+  /** Every chat event this transport hears; returns the unsubscribe. */
+  subscribe(handler: (event: ChatEvent) => void): () => void;
+  /**
+   * Calls `onChange` when `threadId` may have changed: a chat event naming it (or its parent), or
+   * on the phone a changed `threadEvents` read while no `supervisorChat` frame has arrived yet.
+   */
+  watchThread(threadId: string, onChange: () => void): () => void;
+}
+
+const CHAT_EVENT_KINDS = new Set(["turnUser", "turnAssistant", "turnError", "outboxChanged", "memoryChanged"]);
+
+/** A chat event payload, or null for anything else. */
+export function parseChatEvent(value: unknown): ChatEvent | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const kind = (value as { kind?: unknown }).kind;
+  return typeof kind === "string" && CHAT_EVENT_KINDS.has(kind) ? (value as ChatEvent) : null;
+}
+
+/** Whether an event may change what `threadId` shows: its own turn, a child folded under it, or
+ * the outbox (queued sends render in the thread). Memory changes never do. */
+export function chatEventTouchesThread(event: ChatEvent, threadId: string): boolean {
+  switch (event.kind) {
+    case "outboxChanged":
+      return true;
+    case "memoryChanged":
+      return false;
+    default:
+      return event.threadId === threadId || event.parentThreadId === threadId;
+  }
+}
+
+export function isDeferredTurn(answer: SendTurnAnswer): answer is DeferredTurn {
+  return answer.status === "queued" || answer.status === "running";
+}

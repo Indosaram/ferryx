@@ -8,9 +8,9 @@
 #   scripts/qa/real-machine-check.sh relay <user@other-host>
 #   scripts/qa/real-machine-check.sh slack
 #
-# Each subcommand prints what to do and the command that records the result.
-# It does not talk to production by itself except `relay`, which SSHs to the
-# host you name and runs the same ferryx-cli the daemon there is already serving.
+# Each subcommand prints what to do and the command that records the result; none of them
+# contacts a host or production by itself. The one exception is `slack mock|real`, which runs
+# scripts/qa/slack/slack-roundtrip.sh (`real` uses the owner's Slack app).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"

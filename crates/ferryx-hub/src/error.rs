@@ -32,6 +32,10 @@ pub enum HubError {
         message: String,
         details: Option<serde_json::Value>,
     },
+    /// A memory write larger than [`crate::sync::MEMORY_CONTENT_MAX_BYTES`]; wire code
+    /// `MEMORY_TOO_LARGE`.
+    #[error("MEMORY_TOO_LARGE: {0}")]
+    MemoryTooLarge(String),
 }
 
 pub type Result<T> = std::result::Result<T, HubError>;
@@ -49,6 +53,7 @@ impl HubError {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             Self::LegacyLaneHistorical(_) => Some(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
+            Self::MemoryTooLarge(_) => Some(crate::sync::MEMORY_TOO_LARGE),
             _ => None,
         }
     }

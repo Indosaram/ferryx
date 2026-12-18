@@ -164,7 +164,10 @@ directory under the host's `/tmp`, started in a terminal session, and its exit s
 stderr are read back; the session, the directory and any `/tmp` project registration it made are
 removed afterwards. The run starts in its own process group (`setsid`, or `perl` `setpgrp` on
 macOS, which has no `setsid`), so a timeout sends SIGTERM to the script and every compiler it
-started. A host that answers `closeSession` with `OPERATION_OUTCOME_UNKNOWN` is sent `exit` in that
+started; a release run interrupted by SIGINT, SIGTERM or SIGHUP does the same before it removes
+the run directory. Hosts that advertise `execV1` still take this path, because `execV1` on hosts
+already deployed does not stop a remote command's whole process group when its client goes away.
+A host that answers `closeSession` with `OPERATION_OUTCOME_UNKNOWN` is sent `exit` in that
 shell instead; any other refusal is not. `unregisterProject` is retried while it reports
 `PROJECT_BUSY` or `STALE_REVISION`, and all of the cleanup, retries included, stops after 30 s.
 Cleanup that still fails, including a run directory the host kept, is a `Warning:` on stderr: it

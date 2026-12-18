@@ -43,7 +43,7 @@ import { defaultContentForTab, focusedPaneSessionId, getTabPaneLayout, normalize
 import { paneBroadcastStore, usePaneBroadcastSelection } from "../state/paneBroadcast";
 import { computeTerminalTabDisplay, type TerminalTabDisplay } from "../state/tabDisplay";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
-import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
+import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatBinding } from "../lib/sessionLifecycle";
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { createFileTabMenuHandlers } from "../lib/fileTabPaths";
@@ -207,6 +207,10 @@ export type RenderChatPane = (args: RenderChatPaneArgs) => React.ReactNode;
 type PaneChatProps = {
   /** Gates entering chat view; leaving it is always offered. */
   chatViewAvailable?: boolean;
+  /** The project's panes run on another machine; only daemon-proxied panes serve chat there. */
+  chatRemoteProject?: boolean;
+  /** Names that machine in the pane's chat notices. */
+  remoteHostLabel?: string;
   onSetPaneView?: (tabId: string, leafId: string, view: PaneView) => void;
   /** Supplied by the owner of the chat pane. Without it no pane enters chat view. */
   renderChatPane?: RenderChatPane;
@@ -348,6 +352,8 @@ export function TerminalSplitView({
   onNewChat,
   onSplitChat,
   chatViewAvailable = false,
+  chatRemoteProject,
+  remoteHostLabel,
   onSetPaneView,
   renderChatPane,
   defaultAgentId,
@@ -628,6 +634,8 @@ export function TerminalSplitView({
     onNewChat,
     onSplitChat,
     chatViewAvailable,
+    chatRemoteProject,
+    remoteHostLabel,
     onSetPaneView,
     renderChatPane,
     defaultAgentId,
@@ -949,6 +957,8 @@ function TabGroupView({
   onNewChat,
   onSplitChat,
   chatViewAvailable,
+  chatRemoteProject,
+  remoteHostLabel,
   onSetPaneView,
   renderChatPane,
   defaultAgentId,
@@ -1225,6 +1235,8 @@ function TabGroupView({
                     onOpenBrowserFullscreen={onOpenBrowserFullscreen}
                     onCloseBrowserSession={onCloseBrowserSession}
                     chatViewAvailable={chatViewAvailable}
+                    chatRemoteProject={chatRemoteProject}
+                    remoteHostLabel={remoteHostLabel}
                     onSetPaneView={onSetPaneView}
                     renderChatPane={renderChatPane}
                   />
@@ -1421,6 +1433,8 @@ function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererPr
     prev.path !== next.path ||
     prev.searchLeafId !== next.searchLeafId ||
     prev.chatViewAvailable !== next.chatViewAvailable ||
+    prev.chatRemoteProject !== next.chatRemoteProject ||
+    prev.remoteHostLabel !== next.remoteHostLabel ||
     Boolean(prev.onCloseSearch) !== Boolean(next.onCloseSearch) ||
     Boolean(prev.renderChatPane) !== Boolean(next.renderChatPane) ||
     Boolean(prev.onSetPaneView) !== Boolean(next.onSetPaneView) ||
@@ -1508,6 +1522,8 @@ const PaneRenderer = React.memo(function PaneBranch(props: PaneRendererProps) {
         onOpenBrowserFullscreen={props.onOpenBrowserFullscreen}
         onCloseBrowserSession={props.onCloseBrowserSession}
         chatViewAvailable={props.chatViewAvailable}
+        chatRemoteProject={props.chatRemoteProject}
+        remoteHostLabel={props.remoteHostLabel}
         onSetPaneView={props.onSetPaneView}
         renderChatPane={props.renderChatPane}
       />
@@ -1616,6 +1632,8 @@ type PaneLeafViewProps = {
 
 // Height of the pane drag toolbar (Tailwind h-5).
 const PANE_TOOLBAR_PX = 20;
+// How long a remote pane shown in chat may stay unbound before it reports that chat did not connect.
+const CHAT_BINDING_TIMEOUT_MS = 30_000;
 
 type BrowserPaneMenuState = { browserId: string; x: number; y: number } | null;
 
@@ -1639,6 +1657,8 @@ function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps)
     prev.dropFeedbackLeafId === next.dropFeedbackLeafId &&
     prev.searchOpen === next.searchOpen &&
     prev.chatViewAvailable === next.chatViewAvailable &&
+    prev.chatRemoteProject === next.chatRemoteProject &&
+    prev.remoteHostLabel === next.remoteHostLabel &&
     Boolean(prev.onCloseSearch) === Boolean(next.onCloseSearch) &&
     Boolean(prev.renderChatPane) === Boolean(next.renderChatPane) &&
     Boolean(prev.onSetPaneView) === Boolean(next.onSetPaneView) &&
@@ -1696,6 +1716,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
   onOpenBrowserFullscreen,
   onCloseBrowserSession,
   chatViewAvailable = false,
+  chatRemoteProject = false,
+  remoteHostLabel,
   onSetPaneView,
   renderChatPane,
 }: PaneLeafViewProps) {
@@ -1852,12 +1874,63 @@ const PaneLeafView = React.memo(function PaneLeafView({
   };
 
   // The terminal stays mounted under the chat view so its PTY binding and scrollback survive a toggle.
-  const chatShown = view === "chat" && content.kind === "terminal" && Boolean(renderChatPane);
+  // In a remote project only a daemon-proxied pane serves chat. A pane not bound yet (new or
+  // reconnecting) waits for its binding; one bound some other way never will (`chatBindingOf`).
+  const chatBinding: ChatBinding = content.kind !== "terminal" ? "capable" : chatBindingOf(chatRemoteProject, session);
+  const chatWanted = view === "chat" && content.kind === "terminal" && Boolean(renderChatPane);
+  const chatShown = chatWanted && chatBinding === "capable";
+  const awaitingChatBinding = chatWanted && (chatBinding === "connecting" || chatBinding === "failed");
+  const [chatBindingTimedOut, setChatBindingTimedOut] = React.useState(false);
+  const [chatBindingAttempt, setChatBindingAttempt] = React.useState(0);
+  React.useEffect(() => {
+    if (!awaitingChatBinding) return;
+    const timer = setTimeout(() => setChatBindingTimedOut(true), CHAT_BINDING_TIMEOUT_MS);
+    return () => {
+      clearTimeout(timer);
+      setChatBindingTimedOut(false);
+    };
+  }, [awaitingChatBinding, chatBindingAttempt]);
+  const chatSpawnFailed = awaitingChatBinding && chatBinding === "failed";
+  const chatBindingFailed = chatSpawnFailed || (awaitingChatBinding && chatBindingTimedOut);
   const paneIsAgent = content.kind === "terminal" &&
     isChatSupportedAgent(session?.agentType ?? activity?.agentType);
   const showViewToggle = Boolean(onSetPaneView && renderChatPane) && content.kind === "terminal" &&
-    (chatShown || (chatViewAvailable && paneIsAgent));
+    chatBinding === "capable" && (chatShown || (chatViewAvailable && paneIsAgent));
   const toggleView = () => onSetPaneView?.(tab.id, leafId, chatShown ? "terminal" : "chat");
+  const chatHost = remoteHostLabel || "the remote machine";
+  const noticeBinding = chatBinding === "legacy" || chatBinding === "sshHelper"
+    ? chatBinding
+    : chatBindingFailed ? "failed" : "connecting";
+  const chatNotice = !chatWanted || chatShown ? null : chatBindingNotice(noticeBinding, chatHost);
+
+  // A remote pane that still owns its target reattaches it; one whose backend is gone (standby)
+  // recovers like a local pane: resume the agent or open a new shell.
+  const isAgentPane = Boolean(
+    session?.agentType ||
+    session?.providerSession ||
+    activity?.isAgent ||
+    activity?.agentType
+  );
+  const remoteTargetOwned = Boolean(session && session.backendSessionId !== null &&
+    !isStandbyBackendSessionId(session.backendSessionId));
+  const isPairedPane = Boolean(session && isPairedWorkspaceId(session.workspaceId));
+  const isRemotePane = Boolean(session && (isRemoteWorkspaceId(session.workspaceId) || isPairedWorkspaceId(session.workspaceId)));
+  // A paired pane recovers through its machine's daemon, never through the SSH helper.
+  const onReconnect = isPairedPane && remoteTargetOwned
+    ? (onReconnectPairedSession ?? onReconnectAgentSession)
+    : isRemotePane && remoteTargetOwned
+    ? (onReconnectSshSession ?? onReconnectAgentSession)
+    : isAgentPane
+      ? onReconnectAgentSession
+      : isRemotePane
+        ? onOpenNewShell
+        : (onReconnectLocalSession ?? onOpenNewShell);
+  const retryChatBinding = () => {
+    // Only a pane whose spawn or reconnect failed is restarted; a slow one just gets a new wait.
+    if (chatSpawnFailed && session) void onReconnect?.(session.id);
+    setChatBindingTimedOut(false);
+    setChatBindingAttempt((attempt) => attempt + 1);
+  };
 
   return (
     <NativeTerminalVisibilityProvider visible={tabVisible && !hiddenByZoom} occluded={showsDropFeedback}>
@@ -2249,28 +2322,6 @@ const PaneLeafView = React.memo(function PaneLeafView({
         {(() => {
           switch (content.kind) {
             case "terminal": {
-              const isAgent = Boolean(
-                session?.agentType ||
-                session?.providerSession ||
-                activity?.isAgent ||
-                activity?.agentType
-              );
-              // A remote pane that still owns its target reattaches it; one whose backend is
-              // gone (standby) recovers like a local pane: resume the agent or open a new shell.
-              const remoteTargetOwned = Boolean(session && session.backendSessionId !== null &&
-                !isStandbyBackendSessionId(session.backendSessionId));
-              const isPairedPane = Boolean(session && isPairedWorkspaceId(session.workspaceId));
-              const isRemotePane = Boolean(session && (isRemoteWorkspaceId(session.workspaceId) || isPairedWorkspaceId(session.workspaceId)));
-              // A paired pane recovers through its machine's daemon, never through the SSH helper.
-              const onReconnect = isPairedPane && remoteTargetOwned
-                ? (onReconnectPairedSession ?? onReconnectAgentSession)
-                : isRemotePane && remoteTargetOwned
-                ? (onReconnectSshSession ?? onReconnectAgentSession)
-                : isAgent
-                  ? onReconnectAgentSession
-                  : isRemotePane
-                    ? onOpenNewShell
-                    : (onReconnectLocalSession ?? onOpenNewShell);
               return (
                 <>
                   <div
@@ -2298,6 +2349,28 @@ const PaneLeafView = React.memo(function PaneLeafView({
                       />
                     </NativeTerminalVisibilityProvider>
                   </div>
+                  {chatNotice ? (
+                    <div
+                      data-testid="pane-chat-notice"
+                      data-chat-binding={noticeBinding}
+                      role="status"
+                      className="absolute inset-x-0 top-5 z-20 flex items-center gap-2 border-b border-border/60 bg-muted/90 px-2 py-1 text-[11px] text-muted-foreground"
+                    >
+                      <span className="min-w-0 flex-1 truncate">{chatNotice}</span>
+                      {chatBindingFailed ? (
+                        <button type="button" className="rounded px-1.5 py-0.5 underline hover:bg-accent/60" onClick={retryChatBinding}>
+                          Retry
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="rounded px-1.5 py-0.5 hover:bg-accent/60"
+                        onClick={() => onSetPaneView?.(tab.id, leafId, "terminal")}
+                      >
+                        View terminal
+                      </button>
+                    </div>
+                  ) : null}
                   {chatShown && renderChatPane ? (
                     <div className="absolute inset-0 z-10 bg-terminal pt-5" data-testid="pane-chat-layer">
                       {renderChatPane({

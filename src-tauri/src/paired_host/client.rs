@@ -199,6 +199,17 @@ pub enum Operation {
     SupervisorControl {
         action: serde_json::Value,
     },
+    /// One supervisor chat op from a standby for the holder's hub
+    /// (`POST supervisor/peer/chat`, `supervisorChatPeerV1`, end-to-end only): a tagged
+    /// `ferryx_hub::supervisor_chat::ops::ChatOp`.
+    SupervisorPeerChat {
+        op: serde_json::Value,
+    },
+    /// One synced-memory exchange round (`POST supervisor/peer/memory-sync`,
+    /// `supervisorMemorySyncV1`, end-to-end only): a `ferryx_hub::sync::MemoryExchangeRequest`.
+    SupervisorPeerMemorySync {
+        exchange: serde_json::Value,
+    },
     /// Sealed remote vault lease request (`POST /api/v1/vault/lease`, `vaultRemoteLeaseV1`).
     VaultLeaseRequest {
         request: crate::vault::remote_lease::VaultLeaseRequestV1,
@@ -578,6 +589,19 @@ struct Route {
     /// the relay's plaintext proxy or a direct origin.
     e2e_only: bool,
 }
+impl Route {
+    /// The HTTP budget of one attempt, and the whole budget of a direct attempt plus its relay
+    /// retry. Read-only machine operations ride the relay tunnel, whose round trips can
+    /// legitimately exceed 10s under tunnel churn; the mutation budget is larger because remote
+    /// git/filesystem calls on enterprise repos can take tens of seconds. `wait` overrides it:
+    /// its caller timeout is clamped to five minutes.
+    fn budget(&self) -> Duration {
+        Duration::from_secs(
+            self.budget_secs
+                .unwrap_or(if self.body.is_some() { 60 } else { 45 }),
+        )
+    }
+}
 impl Operation {
     pub fn is_mutation(&self) -> bool {
         if let Self::AgentControl { op, .. } = self {
@@ -597,6 +621,8 @@ impl Operation {
                 | Self::LaneLifecycle { .. }
                 | Self::SupervisorConverse { .. }
                 | Self::SupervisorControl { .. }
+                | Self::SupervisorPeerChat { .. }
+                | Self::SupervisorPeerMemorySync { .. }
         )
     }
 
@@ -703,6 +729,27 @@ impl Operation {
                 r.capability =
                     Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
                 r.e2e_only = true;
+            }
+            Self::SupervisorPeerChat { .. } => {
+                path = "supervisor/peer/chat";
+                r.capability =
+                    Some(crate::remote::server::supervisor_api::SUPERVISOR_CHAT_PEER_CAPABILITY);
+                r.e2e_only = true;
+                // A send runs the holder's harness turn (up to 600 s) before it answers.
+                r.budget_secs = Some(660);
+                // A sent turn answers with up to 8 recalled memories of up to
+                // `MEMORY_CONTENT_MAX_BYTES` each beside the reply and its user turn, past the
+                // 64 KiB machine JSON default; the supervisor read cap holds several times that.
+                r.response_limit = m::SUPERVISOR_READ_JSON_MAX_BYTES;
+            }
+            Self::SupervisorPeerMemorySync { .. } => {
+                path = "supervisor/peer/memory-sync";
+                r.capability =
+                    Some(crate::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY);
+                r.e2e_only = true;
+                // Each direction carries one exchange page (`EXCHANGE_PAGE_BYTES`) plus its
+                // envelope: the bound the holder's route takes its body with.
+                r.response_limit = ferryx_hub::sync::EXCHANGE_BODY_MAX;
             }
             Self::Directories {
                 path: p,
@@ -1108,7 +1155,9 @@ impl Operation {
             Self::SupervisorRequest { envelope: body }
             | Self::SupervisorObserve { observation: body }
             | Self::SupervisorConverse { input: body }
-            | Self::SupervisorControl { action: body } => {
+            | Self::SupervisorControl { action: body }
+            | Self::SupervisorPeerChat { op: body }
+            | Self::SupervisorPeerMemorySync { exchange: body } => {
                 r.method = Method::POST;
                 r.body = Some(
                     serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
@@ -1176,10 +1225,13 @@ impl Operation {
             }
             _ => {}
         }
-        if r.body
-            .as_ref()
-            .is_some_and(|b| b.len() > m::MACHINE_JSON_MAX_BYTES)
-        {
+        // A memory exchange pushes one page, which the holder's route accepts up to
+        // `EXCHANGE_BODY_MAX`; every other body stays within the machine JSON bound.
+        let request_limit = match self {
+            Self::SupervisorPeerMemorySync { .. } => ferryx_hub::sync::EXCHANGE_BODY_MAX,
+            _ => m::MACHINE_JSON_MAX_BYTES,
+        };
+        if r.body.as_ref().is_some_and(|b| b.len() > request_limit) {
             return Err(ClientError::local("PAYLOAD_TOO_LARGE"));
         }
         r.idempotent = r.method == Method::GET
@@ -2516,6 +2568,9 @@ impl MachineClient {
                 .http_relay(host, base.url, lease, route, directory)
                 .await;
         }
+        // The relay retry spends only what the direct attempt left of the route's budget, so
+        // both attempts together stay inside the budget the caller's outer deadline counts.
+        let deadline = tokio::time::Instant::now() + route.budget();
         let first = self.http_at(base.url, lease, route, directory).await;
         match (first, base.direct_epoch) {
             (Err(error), Some(epoch)) if super::direct_client::is_transport_failure(&error) => {
@@ -2525,7 +2580,12 @@ impl MachineClient {
                 }
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                self.http_relay(host, relay, lease, route, directory).await
+                tokio::time::timeout_at(
+                    deadline,
+                    self.http_relay(host, relay, lease, route, directory),
+                )
+                .await
+                .map_err(|_| ClientError::local("TIMEOUT"))?
             }
             (result, _) => result,
         }
@@ -2586,9 +2646,7 @@ impl MachineClient {
         } else {
             route.response_limit
         };
-        let budget = route
-            .budget_secs
-            .unwrap_or(if route.body.is_some() { 60 } else { 45 });
+        let budget = route.budget();
         let relay_origin = crate::remote::relay_client::live_relay_url(&host.relay_origin);
         let target = super::secure_http::SecureTarget {
             http: &self.http,
@@ -2607,7 +2665,7 @@ impl MachineClient {
         let response = tokio::select! { biased;
             _ = cancellation.changed() => return Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result = tokio::time::timeout(
-                Duration::from_secs(budget),
+                budget,
                 super::secure_http::shared_request(
                     &target,
                     route.method.as_str(),
@@ -2693,17 +2751,11 @@ impl MachineClient {
                 .body(body.clone());
         }
         let mut cancellation = lease.cancellation();
-        // Read-only machine operations ride the relay tunnel, whose round trips can
-        // legitimately exceed 10s under tunnel churn; mutation budget is larger because
-        // remote git/filesystem calls on enterprise repos can take tens of seconds.
-        // `wait` overrides this: its caller timeout is clamped to five minutes.
-        let budget = route
-            .budget_secs
-            .unwrap_or(if route.body.is_some() { 60 } else { 45 });
-        request = request.timeout(Duration::from_secs(budget));
+        let budget = route.budget();
+        request = request.timeout(budget);
         tokio::select! { biased;
             _=cancellation.changed()=>Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
-            result=tokio::time::timeout(Duration::from_secs(budget),async {
+            result=tokio::time::timeout(budget,async {
                 let mut response=request.send().await.map_err(|e| ClientError::transport_unavailable(format!("request send failed: {e}")))?;
                 let status=response.status();
                 if status.is_redirection() { return Err(ClientError::local("PAIRED_HOST_REDIRECT_REJECTED")); }
@@ -2723,7 +2775,7 @@ impl MachineClient {
                     .get(crate::remote::server::ROTATED_TOKEN_HEADER)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                let bytes=tokio::time::timeout(Duration::from_secs(budget),async {
+                let bytes=tokio::time::timeout(budget,async {
                     let mut bytes=Vec::new();
                     while let Some(chunk)=response.chunk().await.map_err(|e| ClientError::transport_unavailable(format!("response body read failed: {e}")))? {
                         if bytes.len()+chunk.len()>limit { return Err(ClientError::local("PAYLOAD_TOO_LARGE")); } bytes.extend_from_slice(&chunk);
@@ -3451,7 +3503,9 @@ fn map_result(
         | Operation::LaneLifecycle { .. }
         | Operation::SupervisorRead { .. }
         | Operation::SupervisorConverse { .. }
-        | Operation::SupervisorControl { .. } => OperationResult::Supervisor(decode(bytes)?),
+        | Operation::SupervisorControl { .. }
+        | Operation::SupervisorPeerChat { .. }
+        | Operation::SupervisorPeerMemorySync { .. } => OperationResult::Supervisor(decode(bytes)?),
         Operation::VaultLeaseRequest { .. } => OperationResult::VaultLeaseGrant(decode(bytes)?),
         Operation::VaultRevocationPage { .. } => {
             OperationResult::VaultRevocationPage(decode(bytes)?)
@@ -3624,6 +3678,41 @@ pub async fn host_secure_request(
     body: Option<&[u8]>,
     limit: usize,
 ) -> Result<super::secure_http::HttpResponse> {
+    host_secure_request_with(
+        service,
+        host_id,
+        method,
+        path,
+        body,
+        limit,
+        RequestOptions {
+            retry: method == "GET",
+            timeout: VAULT_SYNC_REQUEST_TIMEOUT,
+        },
+    )
+    .await
+}
+
+/// How one [`host_secure_request_with`] exchange is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestOptions {
+    /// Whether a request that may have reached the host is replayed on a fresh channel. A
+    /// long-poll must not be: a replay would park a second poll behind the first.
+    pub retry: bool,
+    /// The whole exchange's budget, past which it answers `TIMEOUT`.
+    pub timeout: Duration,
+}
+
+/// [`host_secure_request`] with an explicit retry rule and budget.
+pub async fn host_secure_request_with(
+    service: &PairedHostService,
+    host_id: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    limit: usize,
+    options: RequestOptions,
+) -> Result<super::secure_http::HttpResponse> {
     let host = service
         .list()
         .await?
@@ -3666,8 +3755,8 @@ pub async fn host_secure_request(
     tokio::select! { biased;
         _ = cancellation.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
         result = tokio::time::timeout(
-            VAULT_SYNC_REQUEST_TIMEOUT,
-            super::secure_http::shared_request(&target, method, path, &headers, body, limit, method == "GET"),
+            options.timeout,
+            super::secure_http::shared_request(&target, method, path, &headers, body, limit, options.retry),
         ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
     }
 }

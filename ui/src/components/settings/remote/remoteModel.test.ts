@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { linkedSshHosts, machineRowName, matchesQuery, mergePairedHosts } from "./remoteModel";
+import { machineRowName, matchesQuery, mergePairedHosts } from "./remoteModel";
+import { groupMachines } from "../../../lib/machineGroups";
 import type { RemoteHostState } from "../../../state/remoteHostStore";
 import type { AccountMachineView } from "../../../remote/accountSession";
 import type { SshHost } from "../../../lib/sshHosts";
@@ -37,17 +38,25 @@ describe("mergePairedHosts", () => {
   });
 });
 
-describe("linkedSshHosts", () => {
-  it("joins a saved SSH host to the account machine whose local record proved the link", () => {
+describe("mergePairedHosts route fields", () => {
+  it("keeps the local ssh link and published origins so SSH aliases group under the account machine", () => {
     const hostId = "https://relay.ferryx.dev/host/box";
+    const publishedOrigins = [{ kind: "lan", origin: "http://10.0.0.7:7777", observedAt: 1 }];
     const state = {
-      hosts: { [hostId]: { hostId, name: "box", address: "", transport: "relay", authStatus: "paired", online: true, machineId: "box", grantScope: "machine", sshHostId: "ssh-box" } },
+      hosts: { [hostId]: { hostId, name: "box", address: "", transport: "relay", authStatus: "paired", online: true, machineId: "box", grantScope: "machine", sshHostId: "ssh-box", publishedOrigins } },
     } as unknown as RemoteHostState;
-    const paired = mergePairedHosts([accountMachine("box", "box")], state, "https://relay.ferryx.dev");
-    const ssh = [{ id: "ssh-box", label: "box", hostname: "10.0.0.5" }, { id: "ssh-other", label: "other", hostname: "10.0.0.6" }] as SshHost[];
+    const paired = mergePairedHosts([accountMachine("box", "box-hostname")], state, "https://relay.ferryx.dev");
+    expect(paired[0].sshHostId).toBe("ssh-box");
+    expect(paired[0].publishedOrigins).toEqual(publishedOrigins);
 
-    const linked = linkedSshHosts(paired, ssh);
-    expect([...linked.entries()].map(([machine, host]) => [machine, host.id])).toEqual([[hostId, "ssh-box"]]);
-    expect(linkedSshHosts(paired, ssh.slice(1)).size).toBe(0);
+    const ssh = [
+      { id: "ssh-box", label: "linked", hostname: "10.0.0.5" },
+      { id: "ssh-ip", label: "by-ip", hostname: "10.0.0.7" },
+      { id: "ssh-other", label: "other", hostname: "10.0.0.6" },
+    ] as SshHost[];
+    const groups = groupMachines(paired, ssh, { nowMs: 0 });
+    const boxGroup = groups.find((group) => group.paired?.hostId === hostId);
+    expect(boxGroup?.sshAliases.map((host) => host.id).sort()).toEqual(["ssh-box", "ssh-ip"]);
+    expect(groups.filter((group) => !group.paired).map((group) => group.sshAliases[0].id)).toEqual(["ssh-other"]);
   });
 });

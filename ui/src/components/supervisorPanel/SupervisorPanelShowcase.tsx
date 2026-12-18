@@ -179,7 +179,6 @@ function Surface({
   );
 }
 
-const moveOk = () => Promise.resolve({ kind: 'ok', moved: true } as const);
 const adoptOk = () => Promise.resolve({ kind: 'ok' } as const);
 
 /**
@@ -224,7 +223,7 @@ export function SupervisorPanelShowcase({ touch }: { touch?: boolean } = {}) {
             <Surface touch={compact} snapshot={{ ...panelSnapshotFixture, setupRequired: true }} />
           </Block>
           <Block title="Standby: the supervisor runs on another computer">
-            <StandbyCard hub={standbyHub} here="This computer" moveHere={moveOk} adoptArchived={adoptOk} touch={compact} />
+            <StandbyCard hub={standbyHub} here="This computer" adoptArchived={adoptOk} touch={compact} />
           </Block>
           <Block title="Lease warnings on the holder">
             <LeaseNotices hub={holderHub} here="This computer" touch={compact} />

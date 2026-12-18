@@ -47,7 +47,6 @@ import {
   groupSessionsByWorktree,
   placementMetrics,
   resourceHosts,
-  sshResourceHosts,
   unavailableLabel,
   usageRatio,
   type CloudPoolLease,
@@ -68,6 +67,7 @@ import {
 } from "../lib/agentAccounts";
 import { closeTerminal } from "../lib/tauri";
 import { listSshHosts, type SshHost } from "../lib/sshHosts";
+import { groupMachines, type MachineGroup } from "../lib/machineGroups";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 import { cn } from "../lib/cn";
 import { StatusDot } from "./ui/StatusDot";
@@ -96,6 +96,8 @@ type MachineEntry = {
   readonly notice: string | null;
   readonly onKill: ((session: SessionResourceUsage) => void) | null;
   readonly placement: PlacementMetrics | null;
+  /** SSH logins that reach this machine besides the one it is sampled through. */
+  readonly sshAliasLabels: readonly string[];
 };
 
 const ORIGIN_LABEL: Record<MachineOrigin, string> = {
@@ -574,6 +576,7 @@ const MachineSection = memo(function MachineSection({
   notice,
   onKill,
   placement,
+  sshAliasLabels,
   sort,
   collapsed,
   onToggle,
@@ -644,6 +647,14 @@ const MachineSection = memo(function MachineSection({
               <span className="mt-0.5 block truncate text-[11px] tabular-nums text-muted-foreground">
                 {snapshot.platform} · {snapshot.cpuCount} {snapshot.cpuCount === 1 ? "core" : "cores"} · up{" "}
                 {formatDuration(snapshot.uptimeSeconds)}
+              </span>
+            ) : null}
+            {sshAliasLabels.length > 0 ? (
+              <span
+                className="mt-0.5 block truncate text-[11px] text-muted-foreground"
+                data-testid="resource-machine-aliases"
+              >
+                Also via SSH: {sshAliasLabels.join(", ")}
               </span>
             ) : null}
           </span>
@@ -938,6 +949,7 @@ export function SystemResourcesDialog({
   const [history, setHistory] = useState<Readonly<Record<string, ResourceHistory>>>({});
   const [sort, setSort] = useState<ResourceSort>("memory");
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [offlineOpen, setOfflineOpen] = useState(false);
   const [selectedMachine, setSelectedMachine] = useState<string | null>(null);
   const [machineQuery, setMachineQuery] = useState("");
   const [killTarget, setKillTarget] = useState<SessionResourceUsage | null>(null);
@@ -967,16 +979,35 @@ export function SystemResourcesDialog({
 
   const hostMap = useSyncExternalStore(remoteHostStore.subscribe, () => remoteHostStore.getState().hosts);
   const hosts = resourceHosts(hostMap);
-  // Generation is part of the key: a re-paired host must not keep its predecessor's samples.
-  const hostKey = hosts.map((host) => `${host.hostId}\u0000${host.generation}`).join("\n");
-  // `resourceHosts` returns a fresh array every render, so the names are keyed by value: a memo on
-  // the array identity would rebuild every render and re-arm the SSH sampling effect forever.
-  const pairedNamesKey = hosts.map((host) => hostLabel(host).trim().toLowerCase()).join("\u0000");
-  const sshTargets = useMemo(
-    // One machine can be both paired and reachable over SSH; a paired row owns the name.
-    () => sshResourceHosts(sshHosts, pairedNamesKey.split("\u0000")),
-    [pairedNamesKey, sshHosts],
-  );
+  // `resourceHosts` returns a fresh array every render, so group keys are derived by value: a memo
+  // on the array identity would rebuild every render and re-arm the sampling effects forever.
+  // Generation is part of the paired key: a re-paired host must not keep its predecessor's samples.
+  // Online is too: it decides staleness, so a machine coming back must leave the Offline section and
+  // be sampled, and one going away must stop being dialed.
+  const hostKey = hosts
+    .map((host) => `${host.hostId}\u0000${host.generation}\u0000${host.online ? 1 : 0}`)
+    .join("\n");
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- the group inputs are keyed by value above.
+  const groups = useMemo(() => groupMachines(hosts, sshHosts, { nowMs: now() }), [hostKey, sshHosts, now]);
+  // A stale group is offline without a usable last-seen reading; sampling it would only redial a
+  // dead address, so it renders collapsed under its own section and is never sampled.
+  const activeGroups = useMemo(() => groups.filter((group) => !group.stale), [groups]);
+  const staleGroups = useMemo(() => groups.filter((group) => group.stale), [groups]);
+  const sshSampleGroupByAliasId = useMemo(() => {
+    const map = new Map<string, MachineGroup>();
+    for (const group of activeGroups) {
+      if (group.paired) continue;
+      const first = group.sshAliases[0];
+      if (first) map.set(first.id, group);
+    }
+    return map;
+  }, [activeGroups]);
+  // Only non-stale paired machines are dialed; a stale machine's address would just be retried
+  // into a void. Keyed by value for the same reason as hostKey.
+  const pairedSampleKey = activeGroups
+    .filter((group) => group.paired)
+    .map((group) => `${group.paired!.hostId}\u0000${group.paired!.generation}`)
+    .join("\n");
 
   const refresh = useCallback(async () => {
     try {
@@ -1042,12 +1073,12 @@ export function SystemResourcesDialog({
   }, [refresh]);
 
   useEffect(() => {
-    if (hostKey === "") return;
+    if (pairedSampleKey === "") return;
     let cancelled = false;
     const timers = new Map<string, number>();
     const inFlight = new Set<string>();
     const isHidden = () => typeof document !== "undefined" && document.hidden;
-    const targets = hostKey.split("\n").map((entry) => {
+    const targets = pairedSampleKey.split("\n").map((entry) => {
       const [hostId, generation] = entry.split("\u0000");
       return { hostId: hostId!, generation: generation! };
     });
@@ -1103,7 +1134,7 @@ export function SystemResourcesDialog({
         return next;
       });
     };
-  }, [hostKey]);
+  }, [pairedSampleKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1118,7 +1149,7 @@ export function SystemResourcesDialog({
   }, []);
 
   useEffect(() => {
-    if (sshTargets.length === 0) return;
+    if (sshSampleGroupByAliasId.size === 0) return;
     let cancelled = false;
     const timers = new Map<string, number>();
     const inFlight = new Set<string>();
@@ -1127,7 +1158,8 @@ export function SystemResourcesDialog({
       timers.forEach((timer) => window.clearTimeout(timer));
       timers.clear();
     };
-    const sample = async (host: SshHost) => {
+    // Every SSH-only group samples once, through its first alias's connection.
+    const sample = async (host: Pick<SshHost, "id">) => {
       if (cancelled || inFlight.has(host.id) || isHidden()) return;
       inFlight.add(host.id);
       try {
@@ -1157,11 +1189,11 @@ export function SystemResourcesDialog({
         clearAll();
         return;
       }
-      sshTargets.forEach((host) => {
-        if (!timers.has(host.id) && !inFlight.has(host.id)) void sample(host);
+      sshSampleGroupByAliasId.forEach((_group, aliasId) => {
+        if (!timers.has(aliasId) && !inFlight.has(aliasId)) void sample({ id: aliasId });
       });
     };
-    if (!isHidden()) sshTargets.forEach((host) => void sample(host));
+    if (!isHidden()) sshSampleGroupByAliasId.forEach((_group, aliasId) => void sample({ id: aliasId }));
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       cancelled = true;
@@ -1169,21 +1201,24 @@ export function SystemResourcesDialog({
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
       setSshResults({});
     };
-  }, [sshTargets]);
+  }, [sshSampleGroupByAliasId]);
 
   const refreshAll = useCallback(() => {
     void refresh();
-    for (const host of hosts) {
-      void fetchPairedResources(host).then((result) => {
-        if (alive.current) setPaired((prev) => ({ ...prev, [host.hostId]: result }));
-      });
+    for (const group of activeGroups) {
+      const host = group.paired;
+      if (host) {
+        void fetchPairedResources(host).then((result) => {
+          if (alive.current) setPaired((prev) => ({ ...prev, [host.hostId]: result }));
+        });
+      }
     }
-    for (const host of sshTargets) {
-      void fetchSshResources(host).then((result) => {
-        if (alive.current) setSshResults((prev) => ({ ...prev, [host.id]: result }));
+    sshSampleGroupByAliasId.forEach((_group, aliasId) => {
+      void fetchSshResources({ id: aliasId }).then((result) => {
+        if (alive.current) setSshResults((prev) => ({ ...prev, [aliasId]: result }));
       });
-    }
-  }, [refresh, hosts, sshTargets]);
+    });
+  }, [refresh, activeGroups, sshSampleGroupByAliasId]);
 
   const toggle = useCallback((key: string) => {
     setCollapsed((prev) => {
@@ -1244,19 +1279,37 @@ export function SystemResourcesDialog({
         })
       : null;
 
-  const machines: MachineEntry[] = [
-    {
-      machineKey: LOCAL_KEY,
-      title: "This machine",
-      origin: "local",
-      status: snapshot ? "sampled" : loading ? "loading" : "error",
-      snapshot,
-      history: history[LOCAL_KEY],
-      notice: loading && !snapshot ? "Reading host resources from the background service…" : null,
-      onKill: handleRequestKill,
-      placement: placementOf(LOCAL_KEY, snapshot),
-    },
-    ...hosts.map((host): MachineEntry => {
+  const localEntry: MachineEntry = {
+    machineKey: LOCAL_KEY,
+    title: "This machine",
+    origin: "local",
+    status: snapshot ? "sampled" : loading ? "loading" : "error",
+    snapshot,
+    history: history[LOCAL_KEY],
+    notice: loading && !snapshot ? "Reading host resources from the background service…" : null,
+    onKill: handleRequestKill,
+    placement: placementOf(LOCAL_KEY, snapshot),
+    sshAliasLabels: [],
+  };
+
+  const groupEntry = (group: MachineGroup): MachineEntry => {
+    const host = group.paired;
+    if (host) {
+      // A stale machine is never sampled, so there is no reading to wait for: it is offline.
+      if (group.stale) {
+        return {
+          machineKey: host.hostId,
+          title: hostLabel(host),
+          origin: "paired",
+          status: "unreachable",
+          snapshot: null,
+          history: undefined,
+          notice: "Offline; not sampled.",
+          onKill: null,
+          placement: null,
+          sshAliasLabels: group.sshAliases.map((alias) => alias.label),
+        };
+      }
       const result = paired[host.hostId];
       const label = hostLabel(host);
       const notice = !result
@@ -1277,50 +1330,72 @@ export function SystemResourcesDialog({
         notice,
         onKill: null,
         placement: placementOf(host.hostId, sample),
+        sshAliasLabels: group.sshAliases.map((alias) => alias.label),
       };
-    }),
-    ...sshTargets.map((host): MachineEntry => {
-      const machineKey = `${SSH_KEY_PREFIX}${host.id}`;
-      const result = sshResults[host.id];
-      const notice = !result
-        ? `Reading ${host.label}…`
-        : result.status === "unreachable"
-          ? `Couldn't sample ${host.label} over SSH; its resources are unknown.`
-          : result.status === "update-required"
-            ? `Update Ferryx on ${host.label} to see its resources.`
-            : null;
-      const sample = result?.status === "sampled" ? result.snapshot : null;
-      return {
-        machineKey,
-        title: host.label,
-        origin: "ssh",
-        status: result ? result.status : "loading",
-        snapshot: sample,
-        history: history[machineKey],
-        notice,
-        onKill: null,
-        placement: placementOf(machineKey, sample),
-      };
-    }),
+    }
+    const first = group.sshAliases[0]!;
+    const machineKey = `${SSH_KEY_PREFIX}${first.id}`;
+    const result = sshResults[first.id];
+    const label = first.label;
+    const notice = !result
+      ? `Reading ${label}…`
+      : result.status === "unreachable"
+        ? `Couldn't sample ${label} over SSH; its resources are unknown.`
+        : result.status === "update-required"
+          ? `Update Ferryx on ${label} to see its resources.`
+          : null;
+    const sample = result?.status === "sampled" ? result.snapshot : null;
+    return {
+      machineKey,
+      title: label,
+      origin: "ssh",
+      status: result ? result.status : "loading",
+      snapshot: sample,
+      history: history[machineKey],
+      notice,
+      onKill: null,
+      placement: placementOf(machineKey, sample),
+      sshAliasLabels: group.sshAliases.slice(1).map((alias) => alias.label),
+    };
+  };
+
+  // Paired groups first (groupMachines already sorts by label, like resourceHosts did), then the
+  // SSH-only groups. Stale groups leave the fleet for their own collapsed section.
+  const remoteMachines: MachineEntry[] = [
+    ...activeGroups.filter((group) => group.paired).map(groupEntry),
+    ...activeGroups
+      .filter((group) => !group.paired)
+      .map(groupEntry)
+      .sort((a, b) => a.title.localeCompare(b.title)),
   ];
+  const staleMachines: MachineEntry[] = staleGroups.map(groupEntry);
+  const machines: MachineEntry[] = [localEntry, ...remoteMachines];
+  const sampledMachines: MachineEntry[] = [localEntry, ...remoteMachines, ...staleMachines];
 
   const machineTitle = (machineKey: string) =>
-    machines.find((entry) => entry.machineKey === machineKey)?.title ?? machineKey;
+    sampledMachines.find((entry) => entry.machineKey === machineKey)?.title ?? machineKey;
   const toggleFleetAccount = (hostIds: readonly string[], profile: AgentAccountProfile, enabled: boolean) => {
     void fleet.toggle(hostIds, profile, enabled);
   };
 
-  const totalMachines = machines.length;
+  const totalMachines = sampledMachines.length;
   const totalSessions = machines.reduce((sum, entry) => sum + (entry.snapshot?.sessions.length ?? 0), 0);
   const effectiveSelected =
-    selectedMachine !== null && machines.some((entry) => entry.machineKey === selectedMachine)
+    selectedMachine !== null && sampledMachines.some((entry) => entry.machineKey === selectedMachine)
       ? selectedMachine
       : null;
 
   const trimmedQuery = machineQuery.trim().toLowerCase();
   const railMachines = trimmedQuery
-    ? machines.filter((entry) => entry.title.toLowerCase().includes(trimmedQuery))
-    : machines;
+    ? sampledMachines.filter((entry) => entry.title.toLowerCase().includes(trimmedQuery))
+    : sampledMachines;
+
+  const staleSectionSelected =
+    effectiveSelected !== null && staleMachines.some((entry) => entry.machineKey === effectiveSelected);
+  const visibleStaleMachines = staleSectionSelected
+    ? staleMachines.filter((entry) => entry.machineKey === effectiveSelected)
+    : staleMachines;
+  const showStaleSection = staleMachines.length > 0 && effectiveSelected === null;
 
   const visibleMachines = effectiveSelected
     ? machines.filter((entry) => entry.machineKey === effectiveSelected)
@@ -1354,7 +1429,7 @@ export function SystemResourcesDialog({
   };
 
   const focusedEntry = effectiveSelected
-    ? machines.find((entry) => entry.machineKey === effectiveSelected) ?? null
+    ? sampledMachines.find((entry) => entry.machineKey === effectiveSelected) ?? null
     : null;
 
   return (
@@ -1416,7 +1491,7 @@ export function SystemResourcesDialog({
                 className="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <option value="">All machines ({totalMachines})</option>
-                {machines.map((entry) => {
+                {sampledMachines.map((entry) => {
                   const statusText = entry.snapshot
                     ? `CPU ${formatPercent(entry.snapshot.cpuUtilization)}`
                     : entry.status === "loading"
@@ -1590,7 +1665,7 @@ export function SystemResourcesDialog({
                   collapsed={collapsed}
                   onToggle={toggle}
                   accountSwitches={
-                    fleetAccounts && entry.snapshot ? (
+                    fleetAccounts && entry.snapshot && (entry.origin === "local" || (entry.origin === "paired" && entry.sshAliasLabels.length === 0)) ? (
                       <HostAccountSwitches
                         hostId={entry.machineKey}
                         hostTitle={entry.title}
@@ -1603,6 +1678,56 @@ export function SystemResourcesDialog({
                   }
                 />
               ))}
+
+              {showStaleSection ? (
+                <section
+                  aria-label="Offline machines"
+                  data-testid="resource-offline-section"
+                  className="overflow-hidden rounded-xl border border-border bg-panel shadow-elevation-1"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setOfflineOpen((open) => !open)}
+                    aria-expanded={offlineOpen}
+                    className="flex w-full items-center gap-2 bg-muted/35 px-4 py-3 text-left transition-colors hover:bg-surface-hover/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    {offlineOpen ? (
+                      <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                    )}
+                    <span className="text-sm font-semibold text-foreground">Offline ({staleMachines.length})</span>
+                    <span className="truncate text-[11px] text-muted-foreground">
+                      {staleMachines.map((entry) => entry.title).join(", ")}
+                    </span>
+                  </button>
+                  {offlineOpen ? (
+                    <div className="space-y-4 border-t border-border p-4">
+                      {visibleStaleMachines.map((entry) => (
+                        <MachineSection
+                          key={entry.machineKey}
+                          {...entry}
+                          sort={sort}
+                          collapsed={collapsed}
+                          onToggle={toggle}
+                        />
+                      ))}
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
+
+              {staleSectionSelected
+                ? visibleStaleMachines.map((entry) => (
+                    <MachineSection
+                      key={entry.machineKey}
+                      {...entry}
+                      sort={sort}
+                      collapsed={collapsed}
+                      onToggle={toggle}
+                    />
+                  ))
+                : null}
             </div>
           </div>
         </div>

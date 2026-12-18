@@ -129,6 +129,16 @@ describe("remote sidebar section retry", () => {
 });
 
 describe("remote sidebar on a phone", () => {
+  it("names each unreachable computer in the grouped list, whose project headings it never draws", () => {
+    const offline = { ...section("Studio Mac", "offline", false), machineId: "studio" };
+    render(<RemoteSidebar sections={[offline, section("Laptop", "ok", true)]} density="touch" groupedTouch
+      pending={null} onSelect={() => undefined} view="worktrees" />);
+
+    const failed = screen.getAllByTestId("remote-sidebar-section").find((el) => el.dataset.machineId === "studio");
+    if (!failed) throw new Error("expected the offline section");
+    expect(failed.querySelector('[data-testid="remote-sidebar-section-machine"]')).toHaveTextContent("Studio Mac");
+    expect(failed.querySelector('[role="status"]')).toHaveTextContent("Can't reach this computer right now.");
+  });
   it.each(["macos", "windows", "linux", "unknown"] as const)("shows the %s glyph in the grouped touch host subtitle alongside a PR", (platform) => {
     const machine = section("remote-host", "ok", true);
     const row = machine.model?.projects[0]?.worktrees[0];

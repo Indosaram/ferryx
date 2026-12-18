@@ -3884,6 +3884,7 @@ fn enroll_and_start_service(
                 &origin,
                 &enrollment_code,
                 name.as_deref(),
+                crate::account::enroll_client::DeviceKeyPolicy::Compute,
             )
             .await
             .map_err(|error| up_error_from_enroll(&origin, &error))?;
@@ -5772,6 +5773,8 @@ fn daemon_refusal(answer: String) -> HostRefusal {
         "RATE_LIMITED" => "RATE_LIMITED",
         "BROWSER_NOT_FOUND" => "BROWSER_NOT_FOUND",
         "BROWSER_DIALOG_BLOCKING" => "BROWSER_DIALOG_BLOCKING",
+        "NOT_FOUND" => "NOT_FOUND",
+        "AMBIGUOUS_HOST" => "AMBIGUOUS_HOST",
         _ => "BROWSER_CLI_FAILED",
     };
     // A paired host's answer carries no page text, only the dialog type in its details; name it
@@ -6190,32 +6193,16 @@ pub fn run_rd_bridge_cli() -> i32 {
 /// touched pages are committed.
 pub(crate) const DAEMON_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Blocking-pool ceiling of the daemon runtime (tokio's default is 512). Mostly short disk, git
-/// and keeper calls. The cap is shared with `block_in_place`, which hands its worker off through the
-/// same pool. It does not leave room for every job to hang at once: when more than 64 jobs are
-/// stalled together (for example keeper-bound calls waiting out their ~30 s permit plus ~30 s verb
-/// deadlines), further blocking work queues for up to those deadlines until a slot frees.
-///
-/// The cap is deliberately generous; the daemon's idle thread count is bounded by the keep-alive
-/// in [`daemon_runtime`], not by this ceiling, so a handful of stuck keeper calls never starves
-/// other blocking work (`daemon_runtime_runs_new_blocking_work_beside_stuck_jobs`).
-const DAEMON_MAX_BLOCKING_THREADS: usize = 64;
-
-/// How long an idle blocking-pool thread lingers before it exits. A pane restore bursts the pool
-/// (11 threads for 50 panes on a 16-core Linux host, cpu-mem plan todo 22); 2 s lets that burst
-/// drain before the daemon settles, so an idle daemon with 50 panes holds only its workers, the PTY
-/// reactor and two service threads, while a busy pool keeps reusing its threads.
-const DAEMON_BLOCKING_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// The daemon's runtime: [`crate::runtime_worker_threads`] async workers instead of one per core,
 /// [`DAEMON_WORKER_STACK_BYTES`] thread stacks, and a blocking pool of
-/// [`DAEMON_MAX_BLOCKING_THREADS`] whose idle threads exit after [`DAEMON_BLOCKING_KEEP_ALIVE`].
+/// [`crate::RUNTIME_MAX_BLOCKING_THREADS`] whose idle threads exit after
+/// [`crate::RUNTIME_BLOCKING_KEEP_ALIVE`].
 fn daemon_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(crate::runtime_worker_threads())
         .thread_stack_size(DAEMON_WORKER_STACK_BYTES)
-        .max_blocking_threads(DAEMON_MAX_BLOCKING_THREADS)
-        .thread_keep_alive(DAEMON_BLOCKING_KEEP_ALIVE)
+        .max_blocking_threads(crate::RUNTIME_MAX_BLOCKING_THREADS)
+        .thread_keep_alive(crate::RUNTIME_BLOCKING_KEEP_ALIVE)
         .enable_all()
         .build()
 }
@@ -6876,6 +6863,7 @@ mod tests {
             relay_origin: "https://relay.example".into(),
             enrollment_epoch: "1".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         assert!(enrolled_to_origin(&record, "https://relay.example/"));
         assert!(!enrolled_to_origin(&record, "https://other.example"));
@@ -7387,7 +7375,7 @@ mod tests {
         let _release_on_unwind = ReleaseOnDrop(Arc::clone(&release));
         let jobs: Vec<_> = {
             let _entered = runtime.enter();
-            (0..=DAEMON_MAX_BLOCKING_THREADS)
+            (0..=crate::RUNTIME_MAX_BLOCKING_THREADS)
                 .map(|_| {
                     let started_tx = started_tx.clone();
                     let release = Arc::clone(&release);
@@ -7406,7 +7394,7 @@ mod tests {
         };
         // Then: a full pool of them runs at once, all before the release.
         let mut threads = std::collections::HashSet::new();
-        for started in 0..DAEMON_MAX_BLOCKING_THREADS {
+        for started in 0..crate::RUNTIME_MAX_BLOCKING_THREADS {
             let (thread, saw_release) = started_rx
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .unwrap_or_else(|_| panic!("only {started} hung blocking jobs started"));
@@ -7427,12 +7415,12 @@ mod tests {
         assert!(
             last_saw_release,
             "job {} started before any slot was freed: the cap is not enforced",
-            DAEMON_MAX_BLOCKING_THREADS + 1
+            crate::RUNTIME_MAX_BLOCKING_THREADS + 1
         );
         assert!(
             threads.contains(&last_thread),
             "job {} ran on a thread beyond the cap",
-            DAEMON_MAX_BLOCKING_THREADS + 1
+            crate::RUNTIME_MAX_BLOCKING_THREADS + 1
         );
         runtime.block_on(async {
             for job in jobs {
@@ -10875,7 +10863,12 @@ mod tests {
         assert_eq!(stale.code, "BROWSER_STALE_IDENTITY");
         assert!(!path.exists(), "a stale-identity lease file is removed");
 
-        for code in ["BROWSER_DRIVER_BUSY", "RATE_LIMITED"] {
+        for code in [
+            "BROWSER_DRIVER_BUSY",
+            "RATE_LIMITED",
+            "NOT_FOUND",
+            "AMBIGUOUS_HOST",
+        ] {
             let refusal =
                 daemon_refusal(format!(r#"{{"ok":false,"code":"{code}","message":"m"}}"#));
             assert_eq!(refusal.code, code);

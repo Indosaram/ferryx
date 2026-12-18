@@ -1903,7 +1903,11 @@ mod tests {
     async fn app() -> (axum::Router, SqlitePool) {
         let pool = crate::storage::memory().await.unwrap();
         (
-            crate::http::router(pool.clone(), std::env::temp_dir()),
+            crate::http::router(
+                pool.clone(),
+                crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+                std::env::temp_dir(),
+            ),
             pool,
         )
     }

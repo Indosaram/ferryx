@@ -752,9 +752,12 @@ async fn finish_provision(
     box_control: &dyn BoxControl,
     finish: Finish<'_>,
 ) -> Result<(), EnrollError> {
-    // 6a. Enroll. Only the path travels in argv; `--code-file` is what keeps the code out of `ps`.
+    // 6a. Enroll. Only the path travels in argv; `--code-file` is what keeps the code out of
+    //     `ps`. The env prefix binds to the `$FX_CLI` invocation, not to RESOLVE_CLI's leading
+    //     shell assignments: a pooled slot box never sends a device key, or two slots of one
+    //     image would merge into one account record.
     let enroll = format!(
-        "{resolve} \"$FX_CLI\" account enroll --code-file {code} --origin {origin}",
+        "{resolve} FERRYX_ENROLL_DEVICE_KEY=0 \"$FX_CLI\" account enroll --code-file {code} --origin {origin}",
         resolve = RESOLVE_CLI,
         code = quote_posix(finish.code_path),
         origin = quote_posix(finish.relay_origin),
@@ -770,8 +773,10 @@ async fn finish_provision(
 
     // 6b. The relay client, detached. Its readiness is proved by the configure step below, which
     //     waits for the socket: a daemon that dies on start fails there, with its log line named.
+    //     The opt-out stays in the daemon's environment as defense in depth beside the persisted
+    //     enrollment flag, so microVM slots without `/.dockerenv` never backfill a device key.
     let start = format!(
-        "{resolve} mkdir -p {dir} || exit 1; nohup \"$FX_CLI\" --daemon >>{log} 2>&1 </dev/null & exit 0",
+        "{resolve} mkdir -p {dir} || exit 1; FERRYX_ENROLL_DEVICE_KEY=0 nohup \"$FX_CLI\" --daemon >>{log} 2>&1 </dev/null & exit 0",
         resolve = RESOLVE_CLI,
         dir = quote_posix(finish.remote_dir),
         log = quote_posix(finish.log_path),
@@ -1632,6 +1637,19 @@ mod tests {
         assert!(enroll.contains("--code-file"), "{enroll}");
         assert!(enroll.contains("--origin"), "{enroll}");
         assert!(enroll.contains(RELAY_ORIGIN), "{enroll}");
+        // A pooled slot box never sends a device key: the opt-out binds to the CLI invocation,
+        // after RESOLVE_CLI's leading shell assignments, or it would not reach the process.
+        assert!(
+            enroll.contains("FERRYX_ENROLL_DEVICE_KEY=0 \"$FX_CLI\" account enroll"),
+            "the opt-out binds to the $FX_CLI invocation: {enroll}"
+        );
+        let start = fake
+            .command_for(BoxStep::StartDaemon)
+            .expect("a start daemon command");
+        assert!(
+            start.contains("FERRYX_ENROLL_DEVICE_KEY=0 nohup \"$FX_CLI\" --daemon"),
+            "the opt-out binds to the detached daemon invocation: {start}"
+        );
         assert!(
             enroll.contains(&code_path()),
             "the path travels, never the code: {enroll}"

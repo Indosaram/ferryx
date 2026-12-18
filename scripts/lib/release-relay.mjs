@@ -4,7 +4,10 @@
 // Only the paired-host file and terminal operations are used, because older host daemons do
 // not advertise execV1: a script is uploaded into a private run directory with fileWrite, started
 // in a terminal session with agentControl send, and its exit status, stdout and stderr are read
-// back with fileRead once the wrapper publishes the exit file.
+// back with fileRead once the wrapper publishes the exit file. This path stays even for hosts that
+// do advertise execV1: it owns the run's process group, so a timeout or an interrupted release ends
+// the script and every compiler it started, which execV1 on hosts already deployed does not
+// guarantee.
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { open, rename, rm, stat } from "node:fs/promises";
@@ -30,6 +33,8 @@ export const FILE_READ_CHUNK_BYTES = 256 * 1024;
 // mutations at once: v2026.1214.2 saw 32-way uploads refused with CAPACITY_EXCEEDED even
 // after retries, while 6-way uploads with 30 attempts went through.
 export const DEFAULT_TRANSFER_PARALLELISM = 6;
+// The revision the local daemon's handshake must name: DAEMON_PROTOCOL_VERSION in
+// src-tauri/src/daemon/protocol.rs. Change both together.
 const DAEMON_PROTOCOL_VERSION = 6;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const LOST_AFTER_FAILURES = 10;
@@ -569,16 +574,28 @@ export async function runRelayScript(host, script, options = {}) {
       }
       // The run gets its own process group, so a timeout can end the script and every compiler it
       // started. A background job of the non-interactive `sh -c` stays in sh's group, and macOS has
-      // no setsid(1), so perl (shipped with macOS) makes the group there.
+      // no setsid(1), so perl (shipped with macOS) makes the group there. The wrapper writes the
+      // group's pid first thing, so stopping waits a few seconds for it.
+      const stopRun = (options) =>
+        send(
+          `i=0; while [ ! -s ${dir}/pid ] && [ $i -lt 5 ]; do sleep 1; i=$((i + 1)); done; ` +
+            `p=$(cat ${dir}/pid) && { kill -s TERM -- "-$p" 2>/dev/null || kill -s TERM "$p"; }`,
+          options,
+        );
+      // A run cut short (a signal, a lost host) is stopped before the cleanup removes its
+      // directory; otherwise it would go on compiling with nobody left to read it.
+      let runEnded = false;
+      deferCleanup(async (cleanupDeadline) => {
+        if (!runEnded) await stopRun({ deadline: cleanupDeadline });
+      });
       await send(
         `if command -v setsid >/dev/null 2>&1; then setsid bash ${dir}/run.sh; else perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' nohup bash ${dir}/run.sh; fi </dev/null >/dev/null 2>&1 &`,
       );
       const deadline = typeof timeoutMs === "number" && timeoutMs > 0 ? started + timeoutMs : Infinity;
       const exitBytes = await pollFile(channel, `${dir}/exit`, { want: "present", deadline, pollIntervalMs });
       const timedOut = exitBytes === undefined;
-      if (timedOut) {
-        await send(`p=$(cat ${dir}/pid) && { kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p"; }`);
-      }
+      if (timedOut) await stopRun();
+      runEnded = true;
       const exitCode = timedOut ? null : Number.parseInt(exitBytes.toString("utf8").trim(), 10);
       if (!timedOut && !Number.isInteger(exitCode)) {
         throw new Error(`Relay host '${name}' wrote an unreadable exit status`);
@@ -618,10 +635,12 @@ async function localDigest(path) {
   return hash.digest("hex");
 }
 
-/** The host's staging files for one upload (src-tauri/src/paired_host/file_write.rs). */
+/**
+ * The host's staging file for one upload (src-tauri/src/paired_host/file_write.rs). Its
+ * completion receipt lives in the host daemon's runtime dir, which the daemon sweeps itself.
+ */
 function stagingPaths(remotePath, uploadId) {
-  const parent = dirname(remotePath);
-  return [`${parent}/.${uploadId}.ferryx-partial`, `${parent}/.${uploadId}.ferryx-ok`];
+  return [`${dirname(remotePath)}/.${uploadId}.ferryx-partial`];
 }
 
 /**

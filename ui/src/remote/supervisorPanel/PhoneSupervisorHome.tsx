@@ -18,7 +18,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode, type TouchEvent }
 import { SupervisorCallButton } from "../../components/supervisor/SupervisorCallButton";
 import { Composer } from "../../components/supervisorPanel/Composer";
 import { toComposerResult } from "../../components/supervisorPanel/composerResult";
-import { SUPERVISOR_COPY, supervisorSummary, undoneNotice } from "../../components/supervisorPanel/copy";
+import { SUPERVISOR_COPY, undoneNotice } from "../../components/supervisorPanel/copy";
 import {
   FeedbackLine,
   OverflowMenu,
@@ -26,7 +26,12 @@ import {
   useSupervisorControls,
   type MenuItem,
 } from "../../components/supervisorPanel/controls";
+import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
+import { VoiceConversationButton } from "../../components/supervisor/VoiceConversationButton";
+import { LogLine } from "../../components/supervisorPanel/ActionLog";
 import { DecisionCard } from "../../components/supervisorPanel/DecisionCard";
+import { logLine } from "../../components/supervisorPanel/PanelSurface";
+import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { LiveDecision } from "../../components/supervisorPanel/LiveDecision";
 import { SecretRequestCard } from "../../components/supervisorPanel/SecretRequestCard";
 import { PrSection } from "../../components/supervisorPanel/PrSection";
@@ -39,7 +44,7 @@ import { cn } from "../../lib/cn";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildAllSessionsList, type SessionFilter, type UnifiedSessionItem } from "../../lib/supervisorPanel/allSessions";
 import type { PrLane } from "../../lib/supervisorPanel/contract";
-import { bandOfGlyph, buildPanelView, inboxAnswerRequest, needsYouCount, SESSION_TRIAGE_LABELS } from "../../lib/supervisorPanel/model";
+import { bandOfGlyph, buildPanelView, inboxAnswerRequest, needsYouCount, SESSION_TRIAGE_LABELS, type DecisionView } from "../../lib/supervisorPanel/model";
 import { buildPrLaneView } from "../../lib/supervisorPanel/prLane";
 import { clockTime } from "../../lib/supervisorPanel/timeFormat";
 import { useSessionTriage, useSnoozeWake, type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
@@ -51,6 +56,7 @@ import { useFocusedDecision } from "../decisionDeepLink";
 import { PullToRefreshIndicator } from "../home/PullToRefreshIndicator";
 import { useOverlayHistory } from "../home/usePhoneNavigation";
 import type { SealedSecretEnvelope } from "../secretSeal";
+import { PhoneChatPanel, type PhoneChatSource } from "../supervisorChat/PhoneChatPanel";
 import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
 import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
 import type { PanelState } from "./usePhonePanel";
@@ -85,6 +91,10 @@ export type PhoneSupervisorHomeProps = {
   readonly machineId?: string | null;
   /** A session snooze ended: ask the host for a resync. Defaults to `onRefresh`. */
   readonly onSnoozeWake?: () => void;
+  /** Supervisor chat on the account's machines; omitted, no chat panel. */
+  readonly chat?: PhoneChatSource | null;
+  /** A chat deep link's thread, opened in the chat panel. */
+  readonly chatThreadId?: string | null;
 };
 
 type PhoneSupervisorSubview = "home" | "sessions" | "activity" | "conversation" | "rules";
@@ -164,9 +174,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const decisionCount = view?.decisions.length ?? 0;
   const clampedDecisionIdx = decisionCount > 0 ? Math.min(decisionIdx, decisionCount - 1) : 0;
   const activeDecision = view && decisionCount > 0 ? view.decisions[clampedDecisionIdx] : null;
-  const activeSecretMeta =
-    activeDecision?.origin === "inboxSecret"
-      ? rawSnapshot?.decisions.find((escalation) => escalation.prompt.promptId === activeDecision.promptId)?.prompt.secretMeta ?? null
+  const secretMetaFor = (decision: DecisionView) =>
+    decision.origin === "inboxSecret"
+      ? rawSnapshot?.decisions.find((escalation) => escalation.prompt.promptId === decision.promptId)?.prompt.secretMeta ?? null
       : null;
   const [deniedSecrets, setDeniedSecrets] = useState<ReadonlySet<string>>(() => new Set());
   /** Sends only the sealed envelope; the plaintext never leaves `SecretRequestCard`. */
@@ -175,6 +185,58 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     const result = await port.send({ ...request, body: { ...request.body, sealedPayload: envelope } });
     if (!result.ok) throw new Error(result.code);
   };
+
+  /** One question's card: an inbox ask, a sealed-secret request, or a session prompt. */
+  const decisionNode = (decision: DecisionView): ReactNode => (
+    decision.origin === "inboxAsk" && props.triage ? (
+                    <DecisionCard
+                      touch
+                      origin="inboxAsk"
+                      sessionName={decision.sessionTitle}
+                      computer={decision.hostLabel ?? ""}
+                      question={decision.question}
+                      command={decision.command}
+                      options={[...decision.options].sort((a, b) => a.index - b.index).map((option) => option.label)}
+                      recommendation={null}
+                      onAnswer={(index) => {
+                        const option = decision.options.find((item) => item.index === index);
+                        if (option) void triage.answerInbox(decision.promptId, option.label, index);
+                      }}
+                      onOpenTerminal={() => actions.openSession(decision.sessionRef)}
+                    />
+                  ) : decision.origin === "inboxSecret" && props.triage && props.machineId && secretMetaFor(decision) ? (
+                    <LiveDecision
+                      decision={decision}
+                      actions={actions}
+                      touch
+                      renderSecretRequest={() => {
+                        const port = props.triage;
+                        const machineId = props.machineId;
+                        if (!port || !machineId) return null;
+                        if (deniedSecrets.has(decision.promptId)) {
+                          return (
+                            <p role="status" data-testid="secret-request-denied" className="px-1 text-phone-body text-chat-foreground-secondary">
+                              Denied. Nothing was shared.
+                            </p>
+                          );
+                        }
+                        return (
+                          <SecretRequestCard
+                            touch
+                            itemId={decision.promptId}
+                            machineId={machineId}
+                            hostLabel={decision.hostLabel ?? props.computerLabel ?? "your computer"}
+                            secretMeta={secretMetaFor(decision)!}
+                            onShare={(envelope) => shareSecret(port, decision.promptId, envelope)}
+                            onDeny={() => setDeniedSecrets((prev) => new Set(prev).add(decision.promptId))}
+                          />
+                        );
+                      }}
+                    />
+                  ) : (
+                    <LiveDecision decision={decision} actions={actions} touch />
+                  )
+  );
 
   const waitingSessions = allSessions.filter((s) => s.bucket === "waiting");
   const runningSessions = allSessions.filter((s) => s.bucket === "running");
@@ -263,7 +325,6 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const ready = Boolean(snapshot && view && !snapshot.setupRequired);
   const messages = props.transcript?.messages ?? [];
 
-  const subtitle = !view || view.setupRequired || props.suppressSetupCard ? "" : supervisorSummary(view, allSessions.length);
 
   const goSessions = (filter: SessionFilter) => {
     setSessionFilter(filter);
@@ -296,6 +357,18 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     });
   }
   if (onStartSession) supervisorMenu.push({ label: "New session", icon: <Plus aria-hidden className="size-4" />, onSelect: onStartSession });
+  // Chat owns the screen, so the sections the dashboard listed open from here.
+  const chatFirst = Boolean(props.chat && ready && view);
+  if (chatFirst && view) {
+    supervisorMenu.push(
+      { label: `${SUPERVISOR_COPY.allSessions} (${allSessions.length})`, icon: <Layers aria-hidden className="size-4" />, onSelect: () => goSessions("all"), testId: "phone-supervisor-open-sessions" },
+      { label: SUPERVISOR_COPY.doneToday, icon: <History aria-hidden className="size-4" />, onSelect: () => setSubview("activity"), testId: "phone-supervisor-open-activity" },
+      { label: `${SUPERVISOR_COPY.rules} (${rulesOnCount} on)`, icon: <Shield aria-hidden className="size-4" />, onSelect: () => setSubview("rules"), testId: "phone-supervisor-open-rules" },
+    );
+    if (messages.length > 0) {
+      supervisorMenu.push({ label: SUPERVISOR_COPY.conversation, icon: <MessageSquare aria-hidden className="size-4" />, onSelect: () => setSubview("conversation"), testId: "phone-supervisor-open-conversation" });
+    }
+  }
   // The app's own settings live behind the profile button, apart from what the supervisor does.
   const profileMenu: MenuItem[] = [];
   if (onOpenAppearance) profileMenu.push({ label: "Appearance", icon: <Palette aria-hidden className="size-4" />, onSelect: onOpenAppearance });
@@ -414,54 +487,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             {activeDecision ? (
               <div onTouchStart={onSwipeStart} onTouchEnd={onSwipeEnd} data-testid="decision-swipe-area">
                 <div key={activeDecision.sessionRef} className="animate-in fade-in slide-in-from-right-2 duration-200 motion-reduce:animate-none">
-                  {activeDecision.origin === "inboxAsk" && props.triage ? (
-                    <DecisionCard
-                      touch
-                      origin="inboxAsk"
-                      sessionName={activeDecision.sessionTitle}
-                      computer={activeDecision.hostLabel ?? ""}
-                      question={activeDecision.question}
-                      command={activeDecision.command}
-                      options={[...activeDecision.options].sort((a, b) => a.index - b.index).map((option) => option.label)}
-                      recommendation={null}
-                      onAnswer={(index) => {
-                        const option = activeDecision.options.find((item) => item.index === index);
-                        if (option) void triage.answerInbox(activeDecision.promptId, option.label, index);
-                      }}
-                      onOpenTerminal={() => actions.openSession(activeDecision.sessionRef)}
-                    />
-                  ) : activeDecision.origin === "inboxSecret" && props.triage && props.machineId && activeSecretMeta ? (
-                    <LiveDecision
-                      decision={activeDecision}
-                      actions={actions}
-                      touch
-                      renderSecretRequest={() => {
-                        const port = props.triage;
-                        const machineId = props.machineId;
-                        if (!port || !machineId) return null;
-                        if (deniedSecrets.has(activeDecision.promptId)) {
-                          return (
-                            <p role="status" data-testid="secret-request-denied" className="px-1 text-phone-body text-chat-foreground-secondary">
-                              Denied. Nothing was shared.
-                            </p>
-                          );
-                        }
-                        return (
-                          <SecretRequestCard
-                            touch
-                            itemId={activeDecision.promptId}
-                            machineId={machineId}
-                            hostLabel={activeDecision.hostLabel ?? props.computerLabel ?? "your computer"}
-                            secretMeta={activeSecretMeta}
-                            onShare={(envelope) => shareSecret(port, activeDecision.promptId, envelope)}
-                            onDeny={() => setDeniedSecrets((prev) => new Set(prev).add(activeDecision.promptId))}
-                          />
-                        );
-                      }}
-                    />
-                  ) : (
-                    <LiveDecision decision={activeDecision} actions={actions} touch />
-                  )}
+                  {decisionNode(activeDecision)}
                 </div>
               </div>
             ) : null}
@@ -581,6 +607,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
         </nav>
 
         {prView ? <PrSection view={prView} actions={actions} touch /> : null}
+
       </>
     );
   };
@@ -596,15 +623,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       </section>
     ) : null;
 
-  return (
-    <div data-testid="phone-supervisor-home" data-subview={subview} className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
-      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <div ref={scrollRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-y-contain scrollbar-sleek">
-          <PullToRefreshIndicator {...pull} />
-          <div className={cn("flex w-full flex-col gap-4 px-4 pb-6 pt-1", pullContent.className)} style={pullContent.style}>
-            {subview === "home" ? (
-              <>
-                <header className="flex flex-col gap-0.5" data-testid="supervisor-status-line">
+
+  const headerBlock = (
+    <header className="flex flex-col gap-0.5" data-testid="supervisor-status-line">
                   <div className="flex min-h-11 items-center justify-between gap-2">
                     <h1 className="min-w-0 truncate pl-1 text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
                       {SUPERVISOR_COPY.title}
@@ -647,8 +668,147 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                       {headerAction}
                     </div>
                   </div>
-                  {subtitle ? <p className="pl-1 text-phone-label leading-snug text-chat-foreground-secondary">{subtitle}</p> : null}
                 </header>
+  );
+
+  if (chatFirst && props.chat && snapshot && view && subview === "home") {
+    const feed: ChatFeedEntry[] = [
+      ...view.decisions.map((decision) => ({
+        key: "decision:" + decision.promptId,
+        atMs: decision.createdAtMs,
+        open: true,
+        node: (
+          <SupervisorEvent touch label="needs you" tone="warning" atMs={decision.createdAtMs}>
+            {decisionNode(decision)}
+          </SupervisorEvent>
+        ),
+      })),
+      ...waitingRows.map((row) => {
+        const atMs = sessionByRef.get(row.sessionRef)?.stateSinceMs ?? judgedNow;
+        const chips = chipsFor(row.sessionRef);
+        return {
+          key: "waiting:" + row.sessionRef,
+          atMs,
+          open: true,
+          node: (
+            <SupervisorEvent touch label={row.glyph === "failed" ? "stopped" : "waiting"} tone="warning" atMs={atMs}>
+              <article data-testid="waiting-row" aria-label={row.title + " is waiting"} className="flex flex-col gap-2 rounded-[20px] bg-chat-surface-raised p-4">
+                <div className="flex items-center gap-2">
+                  <StatusGlyph state={row.glyph === "failed" ? "failed" : "needs"} />
+                  <p className="min-w-0 flex-1 truncate text-phone-input font-semibold text-chat-foreground">{row.title}</p>
+                  {row.age ? <span className="shrink-0 text-phone-label tabular-nums text-chat-foreground-secondary">{row.age}</span> : null}
+                </div>
+                <p className="text-phone-label text-chat-foreground-secondary">{[row.hostLabel, row.reason ?? row.why].filter(Boolean).join(" · ")}</p>
+                {chipLine(chips)}
+                {heldDraftLine(row.sessionRef, chips)}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => actions.openSession(row.sessionRef)}
+                    className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl bg-chat-primary px-4 text-phone-body font-semibold text-chat-primary-foreground"
+                  >
+                    {SUPERVISOR_COPY.openTerminal}
+                  </button>
+                  {triageMenu(row.sessionRef, row.title)}
+                </div>
+              </article>
+            </SupervisorEvent>
+          ),
+        };
+      }),
+      ...view.handling.map((entry) => {
+        const ref = entry.sessionRef;
+        const session = ref ? snapshot.sessions.find((s) => s.sessionRef === ref) : undefined;
+        return {
+          key: "handling:" + entry.id,
+          atMs: entry.createdAtMs,
+          open: true,
+          node: (
+            <SupervisorEvent touch label="working on it" atMs={entry.createdAtMs}>
+              <div data-testid="handling-row" className="flex items-center gap-3 rounded-[20px] bg-chat-surface-raised px-4 py-3">
+                <StatusGlyph state="working" />
+                <span className="min-w-0 flex-1 text-phone-body text-chat-foreground">{entry.summary}</span>
+                {ref ? <StopControl title={session?.title ?? entry.summary} onStop={() => actions.stop(ref)} feedback={feedback} touch /> : null}
+              </div>
+            </SupervisorEvent>
+          ),
+        };
+      }),
+      ...view.log.all.map((entry) => ({
+        key: "log:" + entry.id,
+        atMs: entry.createdAtMs,
+        node: (
+          <SupervisorEvent compact touch>
+            <ol className="flex flex-col">
+              <LogLine
+                touch
+                line={logLine(entry, judgedNow)}
+                onUndo={(id) => void feedback.report(actions.undo(id), undoneNotice(entry.summary))}
+              />
+            </ol>
+          </SupervisorEvent>
+        ),
+      })),
+    ];
+    const banner =
+      props.lease || feedback || view.paused ? (
+        <>
+          {props.lease}
+          <FeedbackLine feedback={feedback} touch />
+          {view.paused ? (
+            <div className="flex items-center gap-3 rounded-xl bg-chat-surface-raised px-4 py-3">
+              <Pause aria-hidden className="size-5 shrink-0 text-chat-foreground-secondary" />
+              <p className="min-w-0 flex-1 text-phone-body font-semibold text-chat-foreground">{SUPERVISOR_COPY.paused}</p>
+              <button
+                type="button"
+                disabled={controls.pausing}
+                onClick={() => void controls.togglePause()}
+                className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-lg bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50"
+              >
+                Resume
+              </button>
+            </div>
+          ) : null}
+        </>
+      ) : null;
+    return (
+      <div data-testid="phone-supervisor-home" data-subview="home" data-layout="chat" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
+        <div className="shrink-0 px-4 pt-1">{headerBlock}</div>
+        <PhoneChatPanel
+          fill
+          variant="phone"
+          chat={props.chat}
+          threadId={props.chatThreadId}
+          feed={feed}
+          banner={banner}
+          nowMs={judgedNow}
+          composerActions={voiceConversation ? <VoiceConversationButton {...voiceConversation} /> : null}
+        />
+        {resume ? (
+          <aside aria-label="Open session" className="shrink-0 border-t border-chat-border bg-chat-header">
+            <button type="button" data-testid="mobile-home-resume" onClick={resume.onOpen} className={cn(ROW_BUTTON, "min-h-11 rounded-none px-4")}>
+              <span className="min-w-0 flex-1 truncate text-sm">
+                <span className="text-chat-foreground-secondary">Back to </span>
+                <span className="font-medium text-chat-foreground">{resume.title}</span>
+              </span>
+              <span className="min-w-0 max-w-[40%] truncate text-xs text-chat-foreground-secondary">{resume.subtitle}</span>
+              <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
+            </button>
+          </aside>
+        ) : null}
+      </div>
+    );
+  }
+
+  return (
+    <div data-testid="phone-supervisor-home" data-subview={subview} className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div ref={scrollRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-y-contain scrollbar-sleek">
+          <PullToRefreshIndicator {...pull} />
+          <div className={cn("flex w-full flex-col gap-4 px-4 pb-6 pt-1", pullContent.className)} style={pullContent.style}>
+            {subview === "home" ? (
+              <>
+                {headerBlock}
 
                 {props.lease}
                 <FeedbackLine feedback={feedback} touch />
@@ -783,7 +943,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           </div>
         </div>
       </main>
-      {ready && (subview === "home" || subview === "conversation") ? (
+      {ready && !chatFirst && (subview === "home" || subview === "conversation") ? (
         <div data-testid="phone-panel-composer" className="shrink-0 border-t border-chat-border bg-chat-header px-3 py-2">
           <Composer
             touch

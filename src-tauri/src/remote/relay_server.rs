@@ -336,6 +336,23 @@ fn outcome_unknown_mutation(method: &Method, path: &str) -> bool {
     reference_chat_mutation(method, path)
         || agent_control_mutation(method, path)
         || structured_chat_mutation(method, path)
+        || supervisor_chat_turn(method, path)
+}
+
+/// A supervisor chat send runs a harness turn on the holder: a dropped reply after forwarding is
+/// outcome-unknown (the client retries with the same `requestId`, which the holder runs once).
+fn supervisor_chat_turn(method: &Method, path: &str) -> bool {
+    let route = path.split('?').next().unwrap_or_default();
+    *method == Method::POST
+        && route
+            .strip_prefix("/api/v1/")
+            .map(|rest| rest.split('/').collect::<Vec<_>>())
+            .is_some_and(|parts| {
+                matches!(
+                    parts.as_slice(),
+                    ["supervisor", "chat", "threads", id, "turns"] if !id.is_empty()
+                )
+            })
 }
 
 /// The structured-chat route below `/api/v1/`, split into segments, query dropped.
@@ -363,15 +380,22 @@ fn structured_chat_long_poll(method: &Method, path: &str) -> bool {
         })
 }
 
+/// Whether `path` (with or without its query) is the agent-control `wait` long-poll.
+fn agent_control_wait_route(path: &str) -> bool {
+    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    route.strip_prefix("/api/v1/").is_some_and(|route| {
+        matches!(
+            route.split('/').collect::<Vec<_>>().as_slice(),
+            ["agent-control", "sessions", _, "wait"]
+        )
+    })
+}
+
 /// A `wait` may block for the clamped timeout. The relay budget covers that plus a margin,
 /// and never more than five minutes plus that margin.
 fn agent_control_wait_budget(path: &str) -> Option<Duration> {
     let (route, query) = path.split_once('?')?;
-    let parts = route
-        .strip_prefix("/api/v1/")?
-        .split('/')
-        .collect::<Vec<_>>();
-    if !matches!(parts.as_slice(), ["agent-control", "sessions", _, "wait"]) {
+    if !agent_control_wait_route(route) {
         return None;
     }
     let timeout_ms = query.split('&').find_map(|field| {
@@ -480,6 +504,45 @@ impl ControlChannel {
     }
 }
 
+/// One control registration: its generation, the session-notice and grant receivers the socket
+/// drains, and the channel and grant sender it registered (to bind aliases to exactly itself).
+type ControlRegistration = (
+    u64,
+    mpsc::Receiver<IncomingSessionNotice>,
+    mpsc::Receiver<GrantDeliveryRequest>,
+    ControlChannel,
+    mpsc::Sender<GrantDeliveryRequest>,
+);
+
+/// Close reason for a token-authenticated control socket refused because another live daemon
+/// already holds the same shared machine token under a different announced machine id.
+const MACHINE_TOKEN_IN_USE: &str = "MACHINE_TOKEN_IN_USE";
+
+/// Whether a token-authenticated socket announcing `announced` must be refused instead of
+/// replacing the live holder of `token`. Daemons that share one legacy operator token register
+/// under it; letting each newcomer replace the holder makes the displaced one's next allocation
+/// stale, it reconnects, and the two evict each other forever. The holder is told apart by the
+/// machine ids it bound as aliases: a reconnect of the same machine (same announced id) still
+/// replaces it, and a holder or newcomer with no machine id keeps the newest-wins behavior.
+fn token_held_by_another_machine(
+    channels: &HashMap<String, ControlChannel>,
+    token: &str,
+    announced: Option<&str>,
+) -> bool {
+    let Some(announced) = announced else {
+        return false;
+    };
+    let Some(holder) = channels.get(token).filter(|holder| !holder.tx.is_closed()) else {
+        return false;
+    };
+    let mut aliases = channels
+        .iter()
+        .filter(|(name, channel)| channel.generation == holder.generation && *name != token)
+        .map(|(name, _)| name.as_str())
+        .peekable();
+    aliases.peek().is_some() && !aliases.any(|alias| alias == announced)
+}
+
 /// The daemon capabilities on a control upgrade: a comma-separated list, bounded in count and
 /// length. A missing or unreadable header advertises nothing.
 fn daemon_capabilities(headers: &HeaderMap) -> Arc<[String]> {
@@ -531,7 +594,7 @@ pub struct GrantDeliveryRequest {
 
 /// How long a grant delivery waits for the daemon's acknowledgement before the caller is
 /// told the machine did not answer.
-const GRANT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const GRANT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
@@ -705,6 +768,9 @@ struct RelayInner {
     key_store_path: Option<std::path::PathBuf>,
     admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
     pairing_admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
+    /// Lockouts from device tokens the machine itself refused. Kept apart from `admission`, so
+    /// a stale phone never locks the daemon's control reconnects or attach out of the relay.
+    device_token_admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
     pairings: Mutex<HashMap<String, RegisteredPairing>>,
     next_generation: AtomicU64,
     pending_sessions: Mutex<HashMap<String, WaitingHalf>>,
@@ -735,6 +801,15 @@ struct RelayInner {
     plaintext_deprecations: AtomicU64,
     #[cfg(test)]
     last_plaintext_build: Mutex<Option<String>>,
+    /// Overrides the periodic `last_seen_at` interval of control channels opened afterwards.
+    #[cfg(test)]
+    machine_touch_interval: Mutex<Option<Duration>>,
+    /// Counts finished periodic `last_seen_at` touches, so tests await one instead of sleeping.
+    #[cfg(test)]
+    machine_touches: watch::Sender<u64>,
+    /// Counts finished control channel unregistrations.
+    #[cfg(test)]
+    control_unregistrations: watch::Sender<u64>,
 }
 
 /// Audience used before challenges carried one.
@@ -762,11 +837,36 @@ const MAX_CACHED_DEVICE_TOKENS: usize = 1_000;
 const REJECTED_DEVICE_TOKEN_TTL: Duration = Duration::from_secs(30);
 const MAX_REJECTED_DEVICE_TOKENS: usize = 1_000;
 
+/// The relay's verdict on a device token for one machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceTokenCheck {
+    Authorized,
+    /// The machine refused the token just now.
+    Refused,
+    /// Refused from the relay's negative cache; the machine was not asked again.
+    RefusedCached,
+}
+
 struct AttemptTracker {
     started: Instant,
     attempts: u32,
     failures: u32,
     locked_until: Option<Instant>,
+}
+
+/// Counts one authentication failure from `ip`; the fifth locks it out for
+/// [`ADMISSION_WINDOW`]. Expired trackers are pruned by the session sweeper.
+fn record_failure(trackers: &mut HashMap<IpAddr, AttemptTracker>, ip: IpAddr, now: Instant) {
+    let tracker = trackers.entry(ip).or_insert(AttemptTracker {
+        started: now,
+        attempts: 0,
+        failures: 0,
+        locked_until: None,
+    });
+    tracker.failures += 1;
+    if tracker.failures >= 5 {
+        tracker.locked_until = Some(now + ADMISSION_WINDOW);
+    }
 }
 
 fn current_time_secs() -> u64 {
@@ -834,6 +934,7 @@ impl RelayState {
                 key_store_path: state.inner.key_store_path.clone(),
                 admission: Mutex::new(HashMap::new()),
                 pairing_admission: Mutex::new(HashMap::new()),
+                device_token_admission: Mutex::new(HashMap::new()),
                 pairings: Mutex::new(HashMap::new()),
                 next_generation: AtomicU64::new(1),
                 pending_sessions: Mutex::new(HashMap::new()),
@@ -854,6 +955,12 @@ impl RelayState {
                 plaintext_deprecations: AtomicU64::new(0),
                 #[cfg(test)]
                 last_plaintext_build: Mutex::new(None),
+                #[cfg(test)]
+                machine_touch_interval: Mutex::new(None),
+                #[cfg(test)]
+                machine_touches: watch::channel(0).0,
+                #[cfg(test)]
+                control_unregistrations: watch::channel(0).0,
             }),
         })
     }
@@ -898,6 +1005,7 @@ impl RelayState {
                 key_store_path,
                 admission: Mutex::new(HashMap::new()),
                 pairing_admission: Mutex::new(HashMap::new()),
+                device_token_admission: Mutex::new(HashMap::new()),
                 pairings: Mutex::new(HashMap::new()),
                 pending_sessions: Mutex::new(HashMap::new()),
                 control_suspensions: Mutex::new(HashMap::new()),
@@ -915,6 +1023,12 @@ impl RelayState {
                 plaintext_deprecations: AtomicU64::new(0),
                 #[cfg(test)]
                 last_plaintext_build: Mutex::new(None),
+                #[cfg(test)]
+                machine_touch_interval: Mutex::new(None),
+                #[cfg(test)]
+                machine_touches: watch::channel(0).0,
+                #[cfg(test)]
+                control_unregistrations: watch::channel(0).0,
             }),
         })
     }
@@ -1606,8 +1720,20 @@ impl RelayState {
         machine_id: &str,
         token: &str,
     ) -> Result<bool, StatusCode> {
+        self.check_device_token(machine_id, token)
+            .await
+            .map(|check| check == DeviceTokenCheck::Authorized)
+    }
+
+    /// [`Self::authorize_device_token`] that also says whether a refusal came from the machine
+    /// just now or from the relay's negative cache.
+    async fn check_device_token(
+        &self,
+        machine_id: &str,
+        token: &str,
+    ) -> Result<DeviceTokenCheck, StatusCode> {
         if self.has_fresh_device_token(machine_id, token) {
-            return Ok(true);
+            return Ok(DeviceTokenCheck::Authorized);
         }
         let key = (machine_id.to_owned(), token.to_owned());
         if self
@@ -1617,11 +1743,11 @@ impl RelayState {
             .get(&key)
             .is_some_and(|rejected_at| rejected_at.elapsed() < REJECTED_DEVICE_TOKEN_TTL)
         {
-            return Ok(false);
+            return Ok(DeviceTokenCheck::RefusedCached);
         }
         let mut headers = HeaderMap::new();
         let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) else {
-            return Ok(false);
+            return Ok(DeviceTokenCheck::Refused);
         };
         headers.insert(header::AUTHORIZATION, value);
         let response = proxy_http(
@@ -1636,7 +1762,7 @@ impl RelayState {
         .await?;
         if response.status().is_success() {
             self.register_device_token(machine_id, token);
-            Ok(true)
+            Ok(DeviceTokenCheck::Authorized)
         } else if response.status() == StatusCode::UNAUTHORIZED
             || response.status() == StatusCode::FORBIDDEN
         {
@@ -1648,7 +1774,7 @@ impl RelayState {
             if rejected.len() < MAX_REJECTED_DEVICE_TOKENS {
                 rejected.insert(key, now);
             }
-            Ok(false)
+            Ok(DeviceTokenCheck::Refused)
         } else {
             Err(response.status())
         }
@@ -1702,6 +1828,30 @@ impl RelayState {
             }
         }
 
+        self.record_machine_key(auth, account_enrolled)?;
+        // Admission is a sighting, including a reconnect of an already-bound key. It runs after
+        // `machine_public_keys` is released: it is a disk write.
+        if account_enrolled {
+            self.touch_account_machine(&auth.machine_id);
+            if let (Some(record), Some(device_key)) = (
+                account_record
+                    .as_ref()
+                    .filter(|record| record.device_key.is_none()),
+                auth.device_key.as_deref(),
+            ) {
+                self.backfill_account_machine_device_key(
+                    &auth.machine_id,
+                    &record.owner_user_id,
+                    &auth.public_key,
+                    device_key,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Pins `auth.machine_id` to its public key, in memory and in the relay's key store.
+    fn record_machine_key(&self, auth: &ControlAuth, account_enrolled: bool) -> Result<(), String> {
         // Serialize ownership checks and durable enrollment under the same lock.
         let mut keys = self.inner.machine_public_keys.lock();
         if let Some(key) = keys.get(&auth.machine_id) {
@@ -1793,6 +1943,70 @@ impl RelayState {
         Ok(())
     }
 
+    /// Records that an account-enrolled machine is connected now (`last_seen_at`). Blocking.
+    /// Never called on close: a fresh `last_seen_at` reads as online for
+    /// `MACHINE_ONLINE_FRESHNESS_WINDOW_SECS`, so a close-time touch would show a gone machine
+    /// as online.
+    fn touch_account_machine(&self, machine_id: &str) {
+        let Some(account) = self.account_state() else {
+            return;
+        };
+        let now = crate::account::store::now_secs();
+        match crate::account::service::touch_enrolled_machine(&account, machine_id, now) {
+            Ok(_) => {}
+            Err(error)
+                if error.starts_with(crate::account::store::store_sqlite::READ_ONLY_ERROR_CODE) =>
+            {
+                tracing::debug!(%error, "relay left last_seen_at to the primary on a standby");
+            }
+            Err(error) => tracing::warn!(%error, "relay could not record machine last_seen_at"),
+        }
+    }
+
+    /// Backfills `device_key` for an account-enrolled machine whose record predates device keys
+    /// (`device_key IS NULL`). Blocking. Never fails control admission if the write fails.
+    fn backfill_account_machine_device_key(
+        &self,
+        machine_id: &str,
+        owner_user_id: &str,
+        public_key: &str,
+        device_key: &str,
+    ) {
+        let Some(account) = self.account_state() else {
+            return;
+        };
+        match crate::account::service::backfill_enrolled_machine_device_key(
+            &account,
+            machine_id,
+            owner_user_id,
+            public_key,
+            device_key,
+        ) {
+            Ok(_) => {}
+            Err(error)
+                if error.starts_with(crate::account::store::store_sqlite::READ_ONLY_ERROR_CODE) =>
+            {
+                tracing::debug!(
+                    %error,
+                    "relay left device_key backfill to the primary on a standby"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "relay could not backfill machine device_key");
+            }
+        }
+    }
+
+    fn machine_touch_interval(&self) -> Duration {
+        #[cfg(test)]
+        {
+            if let Some(interval) = *self.inner.machine_touch_interval.lock() {
+                return interval;
+            }
+        }
+        crate::account::service::MACHINE_TOUCH_INTERVAL
+    }
+
     fn admit(&self, ip: IpAddr, now: Instant) -> bool {
         // Expired trackers are pruned by the session sweeper, not on every request: a full
         // scan per admission is O(n) under the global lock.
@@ -1840,26 +2054,22 @@ impl RelayState {
             }
             return;
         }
-        // A failure is recorded even for an address that never went through `admit` (the
-        // device-token routes), so repeated bad bearers reach the same lockout.
-        let now = Instant::now();
-        let tracker = admission.entry(ip).or_insert(AttemptTracker {
-            started: now,
-            attempts: 0,
-            failures: 0,
-            locked_until: None,
-        });
-        tracker.failures += 1;
-        if tracker.failures >= 5 {
-            tracker.locked_until = Some(now + ADMISSION_WINDOW);
-        }
+        record_failure(&mut admission, ip, Instant::now());
     }
 
-    /// True while `ip` is locked out by repeated authentication failures.
-    fn locked_out(&self, ip: IpAddr) -> bool {
+    /// Counts a device token the machine itself refused. A refusal answered from the relay's
+    /// negative cache is not counted: the same stale bearer retried by one phone is one
+    /// failure, not one per retry.
+    fn record_device_token_refusal(&self, ip: IpAddr) {
+        let mut trackers = self.inner.device_token_admission.lock();
+        record_failure(&mut trackers, ip, Instant::now());
+    }
+
+    /// True while `ip` is locked out of the device-token routes by repeated refusals.
+    fn device_token_locked_out(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
         self.inner
-            .admission
+            .device_token_admission
             .lock()
             .get(&ip)
             .is_some_and(|tracker| tracker.locked_until.is_some_and(|until| now < until))
@@ -1899,33 +2109,43 @@ impl RelayState {
         &self,
         machine_id: String,
         capabilities: Arc<[String]>,
-    ) -> (
-        u64,
-        mpsc::Receiver<IncomingSessionNotice>,
-        mpsc::Receiver<GrantDeliveryRequest>,
-        ControlChannel,
-        mpsc::Sender<GrantDeliveryRequest>,
-    ) {
+    ) -> ControlRegistration {
+        self.register_control_channel_if(machine_id, capabilities, |_| true)
+            .expect("an unconditional control registration is always admitted")
+    }
+
+    /// [`Self::register_control_channel_handle`] that first asks `admit`, under the registry
+    /// lock, whether this registration may replace what is there; `None` when it may not.
+    fn register_control_channel_if(
+        &self,
+        machine_id: String,
+        capabilities: Arc<[String]>,
+        admit: impl FnOnce(&HashMap<String, ControlChannel>) -> bool,
+    ) -> Option<ControlRegistration> {
         let (tx, rx) = mpsc::channel(MAX_PENDING_SESSIONS);
         let (grant_tx, grant_rx) = mpsc::channel(1);
-        let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
-        let channel = ControlChannel {
-            generation,
-            tx,
-            capabilities,
-        };
-        {
+        let channel = {
             // One lock order everywhere: `control_channels` before `grant_channels`.
             let mut channels = self.inner.control_channels.lock();
+            if !admit(&channels) {
+                return None;
+            }
             let mut grants = self.inner.grant_channels.lock();
+            let channel = ControlChannel {
+                generation: self.inner.next_generation.fetch_add(1, Ordering::Relaxed),
+                tx,
+                capabilities,
+            };
             channels.insert(machine_id.clone(), channel.clone());
             grants.insert(machine_id, grant_tx.clone());
-        }
+            channel
+        };
+        let generation = channel.generation;
         self.inner
             .control_suspensions
             .lock()
             .insert(generation, new_suspension_signal());
-        (generation, rx, grant_rx, channel, grant_tx)
+        Some((generation, rx, grant_rx, channel, grant_tx))
     }
 
     fn unregister_control_channel(&self, _machine_token: &str, generation: u64) {
@@ -1948,6 +2168,10 @@ impl RelayState {
         drop(grants);
         drop(channels);
         self.inner.control_suspensions.lock().remove(&generation);
+        #[cfg(test)]
+        self.inner
+            .control_unregistrations
+            .send_modify(|count| *count += 1);
     }
 
     /// Takes an idle data channel still backed by the machine's live control
@@ -2280,6 +2504,10 @@ impl RelayState {
             .pairing_admission
             .lock()
             .retain(|_, tracker| live(tracker));
+        self.inner
+            .device_token_admission
+            .lock()
+            .retain(|_, tracker| live(tracker));
         let mut sessions = self.inner.pending_sessions.lock();
         sessions.retain(|_, waiting| {
             waiting.active || waiting.created_at.elapsed() < SESSION_PAIRING_TIMEOUT
@@ -2603,6 +2831,9 @@ impl RelayState {
 }
 
 const SOCKET_TICKET_TTL: u64 = 30;
+/// Outstanding socket tickets one machine may hold; the relay-wide bound is
+/// `MAX_PENDING_SESSIONS`.
+const MAX_SOCKET_TICKETS_PER_MACHINE: usize = MAX_PENDING_SESSIONS_PER_MACHINE;
 const MAX_ACTIVE_PAIRING_PINS_PER_MACHINE: usize = 5;
 /// Upper bound on how long a registering daemon may keep a 6-digit pairing code live.
 /// A short numeric code is only safe as a brief lease, so the relay caps the lifetime
@@ -2658,13 +2889,15 @@ async fn socket_ticket_handler(
         return Err(StatusCode::NOT_FOUND);
     }
     // A locked-out address is refused before its bearer is probed against the host.
-    if state.locked_out(ip) {
+    if state.device_token_locked_out(ip) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    match state.authorize_device_token(&machine, &device_token).await {
-        Ok(true) => {}
-        Ok(false) => {
-            state.record_auth(ip, false);
+    match state.check_device_token(&machine, &device_token).await {
+        Ok(DeviceTokenCheck::Authorized) => {}
+        Ok(refusal @ (DeviceTokenCheck::Refused | DeviceTokenCheck::RefusedCached)) => {
+            if refusal == DeviceTokenCheck::Refused {
+                state.record_device_token_refusal(ip);
+            }
             return Ok((
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({
@@ -2673,13 +2906,33 @@ async fn socket_ticket_handler(
             )
                 .into_response());
         }
-        Err(status) => return Err(status),
+        // The same contract host_http_handler and attach answer for an unconfirmed token.
+        Err(status) => return Ok(device_token_unconfirmed(status)),
+    }
+    // A stopped owner gets no new terminal or events socket, as on the HTTP route.
+    if let Some(account) = state
+        .account_state()
+        .filter(|account| account.deployment_mode.is_billing_enabled())
+    {
+        if let Err(error) = enrolled_owner_entitlement_gate(account, machine.clone()).await {
+            return Ok(error.into_response());
+        }
     }
     let now = current_time_secs();
     let mut tickets = state.inner.pending_socket_tickets.lock();
     tickets.retain(|_, (_, _, _, expiry)| *expiry > now);
-    if tickets.len() >= MAX_PENDING_SESSIONS {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    let owned = tickets
+        .values()
+        .filter(|(owner, _, _, _)| *owner == machine)
+        .count();
+    // One machine's device holders may not take every ticket slot on the relay.
+    if tickets.len() >= MAX_PENDING_SESSIONS || owned >= MAX_SOCKET_TICKETS_PER_MACHINE {
+        return Ok(crate::account::service::ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "RELAY_BUSY",
+            "the relay has too many sockets waiting for this machine; retry shortly",
+        )
+        .into_response());
     }
     let ticket = uuid::Uuid::new_v4().to_string();
     let expires_at = now + SOCKET_TICKET_TTL;
@@ -3326,6 +3579,32 @@ fn remote_entitlement_gate(
     })))
 }
 
+/// [`remote_entitlement_gate`] for a caller that is not an account session (a device token or
+/// a pairing code): the gate applies to the machine's enrolled owner, and a machine that never
+/// enrolled with this account is outside billing. A store read error refuses with 503 instead
+/// of passing as "not enrolled". Runs the blocking store reads off the async runtime.
+async fn enrolled_owner_entitlement_gate(
+    account: Arc<crate::account::service::AccountState>,
+    machine_id: String,
+) -> Result<(), crate::account::service::ApiError> {
+    crate::ipc::run_blocking(move || {
+        Ok(
+            match crate::account::service::try_enrolled_machine_by_id(&account, &machine_id) {
+                Ok(Some(record)) => remote_entitlement_gate(&account, &record.owner_user_id),
+                Ok(None) => Ok(()),
+                Err(error) => Err(crate::account::service::ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ACCOUNT_ENTITLEMENT_UNAVAILABLE",
+                    format!("{}: {}", error.code, error.message),
+                )),
+            },
+        )
+    })
+    .await
+    .map_err(|error| crate::account::service::ApiError::internal(error.to_string()))
+    .and_then(|gate| gate)
+}
+
 async fn attach_session_handler(
     State(state): State<RelayState>,
     peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
@@ -3479,23 +3758,9 @@ async fn attach_session(
             .filter(|account| account.deployment_mode.is_billing_enabled())
         {
             // The same owner entitlement gate host_http_handler applies to device tokens.
-            let machine_id = request.machine_id.clone();
-            let gate: Result<(), crate::account::service::ApiError> =
-                crate::ipc::run_blocking(move || {
-                    Ok(
-                        match crate::account::service::enrolled_machine_by_id(&account, &machine_id)
-                        {
-                            Some(record) => {
-                                remote_entitlement_gate(&account, &record.owner_user_id)
-                            }
-                            None => Ok(()),
-                        },
-                    )
-                })
-                .await
-                .map_err(|error| crate::account::service::ApiError::internal(error.to_string()))
-                .and_then(|res| res);
-            if let Err(error) = gate {
+            if let Err(error) =
+                enrolled_owner_entitlement_gate(account, request.machine_id.clone()).await
+            {
                 return error.into_response();
             }
         }
@@ -3685,21 +3950,32 @@ async fn host_http_handler(
             Err(status) => return Err(status),
         };
 
-        let billing_owner = if let Some(owner) = session_owner {
-            Some(owner)
+        if let Some(owner_user_id) = session_owner {
+            if account_state.deployment_mode.is_billing_enabled() {
+                let billing_state = account_state.clone();
+                let gate = crate::ipc::run_blocking(move || {
+                    Ok(remote_entitlement_gate(&billing_state, &owner_user_id))
+                })
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if let Err(error) = gate {
+                    return Ok(error.into_response());
+                }
+            }
         } else {
             let bearer_token = device_bearer(&parts.headers);
             let ip = peer_ip(peer);
-            if bearer_token.is_some() && state.locked_out(ip) {
+            if bearer_token.is_some() && state.device_token_locked_out(ip) {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
             let device_authorized = match bearer_token {
-                Some(token) => match state.authorize_device_token(&machine, token).await {
-                    Ok(true) => true,
-                    Ok(false) => {
-                        state.record_auth(ip, false);
+                Some(token) => match state.check_device_token(&machine, token).await {
+                    Ok(DeviceTokenCheck::Authorized) => true,
+                    Ok(DeviceTokenCheck::Refused) => {
+                        state.record_device_token_refusal(ip);
                         false
                     }
+                    Ok(DeviceTokenCheck::RefusedCached) => false,
                     Err(status) => return Ok(device_token_unconfirmed(status)),
                 },
                 None => false,
@@ -3732,73 +4008,11 @@ async fn host_http_handler(
                 };
             }
             if account_state.deployment_mode.is_billing_enabled() {
-                let owner_state = account_state.clone();
-                let owner_machine = machine.clone();
-                crate::ipc::run_blocking(move || {
-                    Ok(crate::account::service::enrolled_machine_by_id(
-                        &owner_state,
-                        &owner_machine,
-                    )
-                    .map(|record| record.owner_user_id))
-                })
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            } else {
-                None
-            }
-        };
-
-        if let (Some(owner_user_id), true) = (
-            billing_owner,
-            account_state.deployment_mode.is_billing_enabled(),
-        ) {
-            let billing_state = account_state.clone();
-            let billing_res: Result<Result<(), crate::account::service::ApiError>, StatusCode> =
-                crate::ipc::run_blocking(move || {
-                    Ok((|| -> Result<(), crate::account::service::ApiError> {
-                        let now = crate::account::billing::routes::billing_now();
-                        let entitlement = crate::account::billing::routes::entitlement_for_user(
-                            &billing_state,
-                            &owner_user_id,
-                            now,
-                        )?;
-                        if !entitlement.remote_allowed {
-                            let stopped_at = crate::account::service::owner_stopped_at(
-                                &billing_state,
-                                &owner_user_id,
-                            );
-                            return Err(crate::account::service::ApiError::new(
-                                StatusCode::PAYMENT_REQUIRED,
-                                "REMOTE_SUSPENDED",
-                                "remote access is suspended for this account",
-                            )
-                            .with_details(serde_json::json!({
-                                "plan": match entitlement.effective_plan {
-                                    crate::account::billing::entitlement::PlanKey::Free => "free",
-                                    crate::account::billing::entitlement::PlanKey::ProMonthly => "pro_monthly",
-                                    crate::account::billing::entitlement::PlanKey::ProAnnual => "pro_annual",
-                                    crate::account::billing::entitlement::PlanKey::TeamMonthly => "team_monthly",
-                                    crate::account::billing::entitlement::PlanKey::TeamAnnual => "team_annual",
-                                },
-                                "status": match entitlement.status {
-                                    crate::account::billing::entitlement::EntitlementStatus::Ok => "ok",
-                                    crate::account::billing::entitlement::EntitlementStatus::OverLimit => "over_limit",
-                                    crate::account::billing::entitlement::EntitlementStatus::PastDue => "past_due",
-                                    crate::account::billing::entitlement::EntitlementStatus::Stopped => "stopped",
-                                },
-                                "graceEndsAt": entitlement.grace_ends_at,
-                                "stoppedAt": stopped_at,
-                            })));
-                        }
-                        Ok(())
-                    })())
-                })
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
-            match billing_res {
-                Ok(Err(error)) => return Ok(error.into_response()),
-                Err(status) => return Err(status),
-                Ok(Ok(())) => {}
+                if let Err(error) =
+                    enrolled_owner_entitlement_gate(account_state.clone(), machine.clone()).await
+                {
+                    return Ok(error.into_response());
+                }
             }
         }
     }
@@ -3811,18 +4025,7 @@ async fn host_http_handler(
         Some(query) => format!("{uri_path}?{query}"),
         None => uri_path.to_owned(),
     };
-    // The generic forwarded-body bound is 64 KiB. The reference-chat file lane carries a
-    // base64 image, so its paths get the bound derived from the frozen attachment limit —
-    // and only those paths, which allowed_http_route has already admitted above.
-    let body_limit = if reference_chat_http_path(&path) {
-        REFERENCE_CHAT_RELAY_BODY_MAX
-    } else if voice_http_path(&path) {
-        VOICE_RELAY_BODY_MAX
-    } else if path.starts_with("structured-chat/") {
-        STRUCTURED_CHAT_RELAY_BODY_MAX
-    } else {
-        64 * 1024
-    };
+    let body_limit = forwarded_body_limit(&parts.method, &path, uri_path);
     let body = to_bytes(body, body_limit)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
@@ -3841,6 +4044,25 @@ async fn host_http_handler(
     .await
 }
 
+/// The bound on a forwarded request body; `route` is the path below `/api/v1/` and `uri_path`
+/// the whole one. The generic bound is 64 KiB. The reference-chat file lane carries a base64
+/// image, so its paths get the bound derived from the frozen attachment limit; a supervisor chat
+/// send carries its images base64 too, so it gets the hub's send-turn bound. Only routes
+/// allowed_http_route has already admitted reach here.
+fn forwarded_body_limit(method: &Method, route: &str, uri_path: &str) -> usize {
+    if reference_chat_http_path(route) {
+        REFERENCE_CHAT_RELAY_BODY_MAX
+    } else if voice_http_path(route) {
+        VOICE_RELAY_BODY_MAX
+    } else if route.starts_with("structured-chat/") {
+        STRUCTURED_CHAT_RELAY_BODY_MAX
+    } else if supervisor_chat_turn(method, uri_path) {
+        ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX
+    } else {
+        64 * 1024
+    }
+}
+
 const MAX_HTTP_SIZE: usize = 8 * 1024 * 1024;
 
 /// One voice recording or one spoken reply, base64 in a JSON envelope: the daemon admits an
@@ -3848,11 +4070,10 @@ const MAX_HTTP_SIZE: usize = 8 * 1024 * 1024;
 const VOICE_RELAY_BODY_MAX: usize = 12 * 1024 * 1024;
 
 /// The voice routes the relay may forward; everything else keeps the generic bound.
+/// `path` is the route after `/api/v1/` (the `{*path}` wildcard), as `reference_chat_http_path`
+/// takes it.
 fn voice_http_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/v1/voice/transcribe" | "/api/v1/voice/speak" | "/api/v1/voice/status"
-    )
+    matches!(path, "voice/transcribe" | "voice/speak" | "voice/status")
 }
 
 /// The host's own structured-chat body bound (`STRUCTURED_CHAT_BODY_MAX` in the gateway): text
@@ -3990,6 +4211,8 @@ pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("POST", &["supervisor", "peer", "read"]),
     ("POST", &["supervisor", "peer", "converse"]),
     ("POST", &["supervisor", "peer", "control"]),
+    ("POST", &["supervisor", "peer", "chat"]),
+    ("POST", &["supervisor", "peer", "memory-sync"]),
     ("POST", &["workspace", "worktree-file-read"]),
 ];
 
@@ -4093,6 +4316,9 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // gateway authenticates, requires Control for every write and resolves a terminal
             // binding against its own sessions, exactly as it does for a direct caller.
             | ("GET" | "POST", ["structured-chat", "sessions"])
+            // A paired desktop opens the chat beside one of this host's panes; the gateway
+            // resolves the directory from its own session, so no path crosses.
+            | ("POST", ["structured-chat", "sessions", "open-for-pane"])
             | ("DELETE", ["structured-chat", "sessions", _])
             | (
                 "GET",
@@ -4135,10 +4361,25 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // The pull-request lane (owner only on the machine, like the panel).
             | ("GET", ["supervisor", "prs"])
             | ("GET" | "POST", ["supervisor", "memory"])
+            // Supervisor chat device routes (plan goat-supervisor-lease-chat-ui). The machine
+            // authorizes the device and maps each route to one chat op; harness writes and the
+            // hub's `/sync/*` merges have no device route. The two `supervisor/peer/*` chat
+            // routes stay end-to-end only (E2E_ONLY_ROUTES).
+            | ("GET" | "POST", ["supervisor", "chat", "threads"])
+            | ("GET", ["supervisor", "chat", "threads", _])
+            | ("POST", ["supervisor", "chat", "threads", _, "children" | "turns"])
+            | ("GET", ["supervisor", "chat", "threads", _, "events"])
+            | ("GET", ["supervisor", "chat", "outbox"])
+            | ("DELETE", ["supervisor", "chat", "outbox", _])
+            | ("GET", ["supervisor", "harnesses"])
+            | ("GET", ["supervisor", "harnesses", "discover"])
+            | ("GET", ["supervisor", "runtime-stamps"])
+            | ("GET" | "POST", ["supervisor", "memories"])
+            | ("DELETE", ["supervisor", "memories", _])
             // Supervisor lease daemon routes (plan tasks 5 and 8). `GET supervisor/checkpoint`
             // is deliberately absent: the checkpoint carries tokens and this proxied route
             // forwards plaintext bodies, so it travels only over the paired end-to-end channel.
-            | ("POST", ["supervisor", "observe" | "move" | "release-to" | "fence" | "lane-lifecycle"])
+            | ("POST", ["supervisor", "observe" | "release-to" | "fence" | "lane-lifecycle"])
             // Remote vault leases (vaultRemoteLeaseV1). The machine authenticates the device and
             // checks its bound attach key; the grant is sealed to that key, so the relay only ever
             // carries ciphertext for the secret.
@@ -4382,68 +4623,14 @@ async fn exchange_http(
     );
     // The owner's entitlement is checked before the host mints anything: a suspended owner
     // must never end up with a paired device on the machine.
-    if let Some(account_state) = state.account_state() {
-        if account_state.deployment_mode.is_billing_enabled() {
-            let machine_id = claim.machine_id.clone();
-            let billing_res: Result<Result<(), crate::account::service::ApiError>, StatusCode> =
-                crate::ipc::run_blocking(move || {
-                    Ok((|| -> Result<(), crate::account::service::ApiError> {
-                        if let Some(record) = crate::account::service::enrolled_machine_by_id(
-                            &account_state,
-                            &machine_id,
-                        ) {
-                            let now = crate::account::billing::routes::billing_now();
-                            let entitlement = crate::account::billing::routes::entitlement_for_user(
-                                &account_state,
-                                &record.owner_user_id,
-                                now,
-                            )?;
-                            if !entitlement.remote_allowed {
-                                let stopped_at = crate::account::service::owner_stopped_at(
-                                    &account_state,
-                                    &record.owner_user_id,
-                                );
-                                return Err(crate::account::service::ApiError::new(
-                                    StatusCode::PAYMENT_REQUIRED,
-                                    "REMOTE_SUSPENDED",
-                                    "remote access is suspended for this account",
-                                )
-                                .with_details(serde_json::json!({
-                                    "plan": match entitlement.effective_plan {
-                                        crate::account::billing::entitlement::PlanKey::Free => "free",
-                                        crate::account::billing::entitlement::PlanKey::ProMonthly => "pro_monthly",
-                                        crate::account::billing::entitlement::PlanKey::ProAnnual => "pro_annual",
-                                        crate::account::billing::entitlement::PlanKey::TeamMonthly => "team_monthly",
-                                        crate::account::billing::entitlement::PlanKey::TeamAnnual => "team_annual",
-                                    },
-                                    "status": match entitlement.status {
-                                        crate::account::billing::entitlement::EntitlementStatus::Ok => "ok",
-                                        crate::account::billing::entitlement::EntitlementStatus::OverLimit => "over_limit",
-                                        crate::account::billing::entitlement::EntitlementStatus::PastDue => "past_due",
-                                        crate::account::billing::entitlement::EntitlementStatus::Stopped => "stopped",
-                                    },
-                                    "graceEndsAt": entitlement.grace_ends_at,
-                                    "stoppedAt": stopped_at,
-                                })));
-                            }
-                        }
-                        Ok(())
-                    })())
-                })
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
-
-            match billing_res {
-                Ok(Err(error)) => {
-                    claim.rollback();
-                    return Ok(error.into_response());
-                }
-                Err(status) => {
-                    claim.rollback();
-                    return Err(status);
-                }
-                Ok(Ok(())) => {}
-            }
+    if let Some(account) = state
+        .account_state()
+        .filter(|account| account.deployment_mode.is_billing_enabled())
+    {
+        if let Err(error) = enrolled_owner_entitlement_gate(account, claim.machine_id.clone()).await
+        {
+            claim.rollback();
+            return Ok(error.into_response());
         }
     }
     let response = proxy_http(
@@ -4560,8 +4747,8 @@ async fn proxy_http(
         // channel, which must never repeat a mutation. A long-poll is excluded too: its
         // first byte arrives only when the host has news, so the dead-channel probe would
         // read every quiet poll as a dead channel and send it twice.
-        if matches!(method, Method::GET | Method::HEAD) && !structured_chat_long_poll(&method, path)
-        {
+        let long_poll = structured_chat_long_poll(&method, path) || agent_control_wait_route(path);
+        if matches!(method, Method::GET | Method::HEAD) && !long_poll {
             if let Some((socket, control_generation)) =
                 state.take_pooled_data(machine, expected_generation)
             {
@@ -6506,8 +6693,35 @@ async fn handle_control_socket(
     // speaks only for that id and may never bind an alias.
     key_authenticated: bool,
 ) {
-    let (generation, mut notices, mut grants, own_channel, own_grant) =
-        state.register_control_channel_handle(machine_token.clone(), capabilities);
+    let registration = if key_authenticated {
+        Some(state.register_control_channel_handle(machine_token.clone(), capabilities))
+    } else {
+        let announced = machine_id.clone();
+        let token = machine_token.clone();
+        state.register_control_channel_if(machine_token.clone(), capabilities, |channels| {
+            !token_held_by_another_machine(channels, &token, announced.as_deref())
+        })
+    };
+    let Some((generation, mut notices, mut grants, own_channel, own_grant)) = registration else {
+        // Refusing the newcomer keeps the live holder; replacing it would only make the two
+        // daemons that share this token displace each other on every reconnect.
+        tracing::warn!("relay refused a second machine on a shared machine token");
+        let close_frame = axum::extract::ws::CloseFrame {
+            code: axum::extract::ws::close_code::POLICY,
+            reason: MACHINE_TOKEN_IN_USE.into(),
+        };
+        if !matches!(
+            timeout(
+                TRANSFER_TIMEOUT,
+                socket.send(Message::Close(Some(close_frame)))
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            tracing::debug!("relay shared-token refusal close failed or timed out");
+        }
+        return;
+    };
     let mut pending_grant: Option<oneshot::Sender<AccountGrantOfferDelivered>> = None;
     // An announced alias another live generation still holds (for example this daemon's own
     // previous, half-open socket) is retried on later inbound frames until that holder is gone.
@@ -6523,8 +6737,27 @@ async fn handle_control_socket(
     // The daemon pings every 15 s. A socket that sends nothing at all for this long is
     // half-open, and must stop being offered sessions it will never answer.
     let mut read_deadline = tokio::time::Instant::now() + CONTROL_READ_IDLE;
+    // An account machine's `last_seen_at` is refreshed while its channel stays open.
+    let touch_period = state.machine_touch_interval();
+    let mut touch_ticks =
+        tokio::time::interval_at(tokio::time::Instant::now() + touch_period, touch_period);
+    touch_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = touch_ticks.tick(), if key_authenticated => {
+                let touch_state = state.clone();
+                let machine_id = machine_token.clone();
+                if let Err(error) = crate::ipc::run_blocking(move || {
+                    touch_state.touch_account_machine(&machine_id);
+                    Ok(())
+                })
+                .await
+                {
+                    tracing::warn!(%error, "relay machine touch task failed");
+                }
+                #[cfg(test)]
+                state.inner.machine_touches.send_modify(|count| *count += 1);
+            }
             _ = tokio::time::sleep_until(read_deadline) => {
                 tracing::warn!("relay control socket idle; closing");
                 let close_frame = axum::extract::ws::CloseFrame {
@@ -7170,6 +7403,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         PROBE_ENROLLMENT.set(true);
         let _probe = ProbeGuard;
@@ -7218,6 +7452,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         state
             .bind_machine_key(&enrolled)
@@ -7250,6 +7485,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(
             state.bind_machine_key(&stranger).is_err(),
@@ -7263,6 +7499,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(
             state.bind_machine_key(&impostor).is_err(),
@@ -7286,6 +7523,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(
             state.bind_machine_key(&auth).is_err(),
@@ -7484,7 +7722,7 @@ mod tests {
 
     #[test]
     fn test_e2e_only_routes_denied_on_plaintext_relay() {
-        assert_eq!(E2E_ONLY_ROUTES.len(), 28);
+        assert_eq!(E2E_ONLY_ROUTES.len(), 30);
         test_agent_history_search_denied_on_plaintext_relay();
         for &(method, parts) in E2E_ONLY_ROUTES {
             let method = Method::from_bytes(method.as_bytes()).unwrap();
@@ -7519,6 +7757,97 @@ mod tests {
             &Method::POST,
             "/api/v1/github/pr/list"
         ));
+    }
+
+    #[test]
+    fn test_supervisor_chat_peer_routes_are_e2e_only_and_device_routes_are_exact() {
+        for path in ["supervisor/peer/chat", "supervisor/peer/memory-sync"] {
+            assert!(
+                E2E_ONLY_ROUTES
+                    .iter()
+                    .any(|(method, parts)| *method == "POST" && parts.join("/") == path),
+                "{path}"
+            );
+            assert!(!allowed_http_route(&Method::POST, path), "{path}");
+        }
+        for (method, path) in [
+            (Method::GET, "supervisor/chat/threads"),
+            (Method::POST, "supervisor/chat/threads"),
+            (Method::GET, "supervisor/chat/threads/thr-1"),
+            (Method::POST, "supervisor/chat/threads/thr-1/children"),
+            (Method::GET, "supervisor/chat/threads/thr-1/events"),
+            (Method::POST, "supervisor/chat/threads/thr-1/turns"),
+            (Method::GET, "supervisor/chat/outbox"),
+            (Method::DELETE, "supervisor/chat/outbox/req-1"),
+            (Method::GET, "supervisor/harnesses"),
+            (Method::GET, "supervisor/harnesses/discover"),
+            (Method::GET, "supervisor/runtime-stamps"),
+            (Method::GET, "supervisor/memories"),
+            (Method::POST, "supervisor/memories"),
+            (Method::DELETE, "supervisor/memories/mem-1"),
+        ] {
+            assert!(allowed_http_route(&method, path), "{method} {path}");
+        }
+        // No harness write, no other method on a chat route, no hub sync merge.
+        for (method, path) in [
+            (Method::POST, "supervisor/harnesses"),
+            (Method::DELETE, "supervisor/harnesses/h-1"),
+            (Method::DELETE, "supervisor/chat/threads/thr-1"),
+            (Method::PUT, "supervisor/chat/threads/thr-1/turns"),
+            (Method::GET, "supervisor/chat/threads/thr-1/turns"),
+            (Method::POST, "supervisor/chat/outbox"),
+            (Method::POST, "supervisor/runtime-stamps"),
+            (Method::POST, "sync/memories/merge"),
+            (Method::POST, "supervisor/memories/merge"),
+        ] {
+            assert!(!allowed_http_route(&method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn test_supervisor_chat_send_is_outcome_unknown_on_a_dropped_reply() {
+        let turns = "/api/v1/supervisor/chat/threads/thr-1/turns";
+        assert!(outcome_unknown_mutation(&Method::POST, turns));
+        assert!(outcome_unknown_mutation(
+            &Method::POST,
+            &format!("{turns}?requestId=r-1")
+        ));
+        assert!(!outcome_unknown_mutation(&Method::GET, turns));
+        assert!(!outcome_unknown_mutation(
+            &Method::POST,
+            "/api/v1/supervisor/chat/threads"
+        ));
+        assert!(!outcome_unknown_mutation(
+            &Method::POST,
+            "/api/v1/supervisor/memories"
+        ));
+    }
+
+    #[test]
+    fn only_a_supervisor_chat_send_gets_the_send_turn_body_bound() {
+        fn limit(method: Method, route: &str) -> usize {
+            forwarded_body_limit(&method, route, &format!("/api/v1/{route}"))
+        }
+        let turns = "supervisor/chat/threads/thr-1/turns";
+        let send_turn = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+        assert_eq!(limit(Method::POST, turns), send_turn);
+        assert_eq!(limit(Method::GET, turns), 64 * 1024);
+        assert_eq!(limit(Method::POST, "supervisor/chat/threads"), 64 * 1024);
+        assert_eq!(limit(Method::POST, "supervisor/peer/chat"), 64 * 1024);
+        assert_eq!(
+            limit(Method::POST, "reference-chat/sess-1/submit"),
+            REFERENCE_CHAT_RELAY_BODY_MAX
+        );
+        // The handler passes the `{*path}` wildcard below `/api/v1/`: a voice upload gets the
+        // voice bound, and nothing beside the voice routes does.
+        for voice in ["voice/transcribe", "voice/speak", "voice/status"] {
+            assert_eq!(limit(Method::POST, voice), VOICE_RELAY_BODY_MAX, "{voice}");
+        }
+        assert_eq!(limit(Method::POST, "voice/other"), 64 * 1024);
+        assert_eq!(
+            limit(Method::POST, "supervisor/voice/transcribe"),
+            64 * 1024
+        );
     }
 
     #[test]
@@ -8101,6 +8430,7 @@ mod tests {
             (Method::POST, "structured-chat/sessions/s1/reload"),
             (Method::GET, "structured-chat/sessions/s1/media/call-1/0"),
             (Method::POST, "structured-chat/sessions/s1/queue/clear"),
+            (Method::POST, "structured-chat/sessions/open-for-pane"),
             (
                 Method::PUT,
                 "structured-chat/sessions/s1/models/preferences",
@@ -8111,6 +8441,8 @@ mod tests {
         // The wrong method, an unknown suffix and a traversal stay refused.
         for (method, route) in [
             (Method::PUT, "structured-chat/sessions"),
+            (Method::GET, "structured-chat/sessions/open-for-pane"),
+            (Method::POST, "structured-chat/sessions/s1"),
             (Method::GET, "structured-chat/sessions/s1/turns"),
             (Method::DELETE, "structured-chat/sessions/s1/history"),
             (Method::GET, "structured-chat/sessions/s1"),
@@ -8253,7 +8585,7 @@ mod tests {
         assert!(!allowed_http_route(&Method::POST, "supervisor/prs"));
         assert!(allowed_http_route(&Method::GET, "supervisor/memory"));
         assert!(allowed_http_route(&Method::POST, "supervisor/memory"));
-        for route in ["observe", "move", "release-to", "fence", "lane-lifecycle"] {
+        for route in ["observe", "release-to", "fence", "lane-lifecycle"] {
             assert!(
                 allowed_http_route(&Method::POST, &format!("supervisor/{route}")),
                 "POST supervisor/{route} is a lease daemon route"
@@ -10288,7 +10620,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_device_token_is_not_probed_again_and_repeated_refusals_lock_out() {
+    async fn a_refused_device_token_is_not_probed_again_and_cached_refusals_do_not_lock_out() {
         let state = test_state(vec![]);
         let (base, relay) = spawn_test_relay_with_state(state.clone()).await;
         let (mut control, auth) =
@@ -10312,17 +10644,33 @@ mod tests {
             );
         }
         assert!(state.inner.pending_sessions.lock().is_empty());
-        // Every refusal counted toward the per-IP lockout (1 probed + 3 cached = 4); the
-        // fifth locks the address and the sixth is refused before any probe.
-        assert_eq!(
-            ticket_status(&base, "authority-machine", "refused-device").await,
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            ticket_status(&base, "authority-machine", "another-device").await,
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        // Only the refusal the machine itself answered counts, and it counts toward the
+        // device-token lockout, never toward control/attach admission for the same address.
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(state.inner.device_token_admission.lock()[&ip].failures, 1);
+        assert_eq!(state.inner.admission.lock()[&ip].failures, 0);
+        for _ in 0..5 {
+            assert_eq!(
+                ticket_status(&base, "authority-machine", "refused-device").await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert!(!state.device_token_locked_out(ip));
+        assert!(state.admit(ip, Instant::now()));
         relay.abort();
+    }
+
+    #[tokio::test]
+    async fn machine_refused_device_tokens_lock_device_routes_but_not_control_admission() {
+        let state = test_state(vec![]);
+        let ip: IpAddr = "192.0.2.30".parse().unwrap();
+        for _ in 0..5 {
+            state.record_device_token_refusal(ip);
+        }
+        assert!(state.device_token_locked_out(ip));
+        // The daemon behind the same address still reconnects its control channel.
+        assert!(state.admit(ip, Instant::now()));
+        assert!(state.inner.admission.lock()[&ip].locked_until.is_none());
     }
 
     #[tokio::test]
@@ -10896,6 +11244,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
 
         first
@@ -12787,6 +13136,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -12816,6 +13166,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -12861,6 +13212,7 @@ mod tests {
                 timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -12969,6 +13321,7 @@ mod tests {
             public_key: identity(1, "machine").public_key,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(state.bind_machine_key(&auth).is_err());
         assert!(state.inner.machine_public_keys.lock().is_empty());
@@ -13031,6 +13384,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -15678,6 +16032,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: Some("a".repeat(64)),
         };
         state
             .bind_machine_key(&enrolled)
@@ -15761,6 +16116,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 store.machines.insert(
@@ -15777,6 +16133,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 Ok(())
@@ -16745,6 +17102,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 // More machines owned by the user create an active over_limit violation on Free
@@ -16763,6 +17121,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 seed_free_over_limit_fillers(store, user_id, now);
@@ -16874,6 +17233,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 // More machines owned by the user create an active over_limit violation on Free
@@ -16892,6 +17252,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 seed_free_over_limit_fillers(store, user_id, now);
@@ -17022,6 +17383,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 // Mark stopped state in store; SelfHost must ignore it
@@ -17095,6 +17457,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 Ok(())
@@ -17143,6 +17506,200 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn billing_store_error_refuses_a_device_token_proxy_with_503() {
+        let state = test_state(vec![]);
+        let (_generation, mut notices, _grants) =
+            state.register_control_channel("store-error-machine".into());
+        let device_token = "store-error-device-token";
+        state.register_device_token("store-error-machine", device_token);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let user_id = "user-store-error";
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let account = Arc::new(
+            crate::account::service::AccountState::new(
+                tmp.path().join("account"),
+                "https://relay.test",
+                mailer,
+            )
+            .with_deployment_mode(crate::account::origin::DeploymentMode::Commercial),
+        );
+        let now = crate::account::store::now_secs();
+        account
+            .mutate(|store| {
+                store.users.insert(
+                    user_id.into(),
+                    crate::account::store::UserRecord {
+                        user_id: user_id.into(),
+                        email: "store-error@example.com".into(),
+                        created_at: now,
+                    },
+                );
+                store.machines.insert(
+                    "rec-store-error".into(),
+                    crate::account::store::MachineRecord {
+                        machine_record_id: "rec-store-error".into(),
+                        owner_user_id: user_id.into(),
+                        machine_id: "store-error-machine".into(),
+                        display_name: "Store Error Machine".into(),
+                        public_key: "pubkey-store-error".into(),
+                        attach_public_key: "attachkey-store-error".into(),
+                        relay_origin: "https://relay.test".into(),
+                        platform: "linux".into(),
+                        enrollment_epoch: 1,
+                        enrolled_at: now,
+                        last_seen_at: now,
+                        device_key: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let (base, server) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
+        let http_base = base.replace("ws://", "http://");
+
+        // The account store becomes unreadable: the owner lookup fails instead of finding none.
+        let store_dir = tmp.path().join("account");
+        let db_path = store_dir.join(crate::account::store::store_sqlite::STORE_SQLITE_FILENAME);
+        assert!(db_path.exists(), "store database must exist at {db_path:?}");
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = store_dir.join(format!(
+                "{}{suffix}",
+                crate::account::store::store_sqlite::STORE_SQLITE_FILENAME
+            ));
+            if sidecar.exists() {
+                std::fs::remove_file(&sidecar).unwrap();
+            }
+        }
+        std::fs::write(&db_path, b"corrupted sqlite header garbage data").unwrap();
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let mut request = tokio::spawn({
+            let client = client.clone();
+            let url = format!("{http_base}/host/store-error-machine/api/v1/health");
+            async move { client.get(url).bearer_auth(device_token).send().await }
+        });
+        let (served, settled) = serve_machine_sessions_until(
+            &base,
+            &mut notices,
+            &mut request,
+            "GET /api/v1/health HTTP/1.1",
+            StatusCode::OK,
+            br#"{"status":"healthy"}"#,
+        )
+        .await;
+        assert_eq!(
+            served, 0,
+            "an unreadable billing store must not pass as \"not enrolled\""
+        );
+        let response = settled
+            .expect("request task must not panic")
+            .expect("proxy request must return a response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "ACCOUNT_ENTITLEMENT_UNAVAILABLE");
+
+        server.abort();
+    }
+
+    #[test]
+    fn voice_routes_get_the_voice_body_bound() {
+        // `path` is the `{*path}` wildcard after `/api/v1/`, so that is the form matched.
+        for path in ["voice/transcribe", "voice/speak", "voice/status"] {
+            assert!(voice_http_path(path), "{path}");
+        }
+        assert!(!voice_http_path("/api/v1/voice/transcribe"));
+        assert!(!voice_http_path("voice/other"));
+    }
+
+    #[test]
+    fn an_agent_control_wait_is_a_long_poll_with_or_without_its_query() {
+        assert!(agent_control_wait_route(
+            "/api/v1/agent-control/sessions/s1/wait?timeoutMs=60000"
+        ));
+        assert!(agent_control_wait_route(
+            "/api/v1/agent-control/sessions/s1/wait"
+        ));
+        assert!(!agent_control_wait_route(
+            "/api/v1/agent-control/sessions/s1"
+        ));
+        assert!(!agent_control_wait_route("/api/v1/worktree/status"));
+    }
+
+    #[tokio::test]
+    async fn a_second_machine_on_a_shared_token_is_refused_instead_of_displacing_the_first() {
+        let state = test_state(vec![]);
+        let (first, _notices, _grants) = state.register_control_channel("shared-token".into());
+        assert!(state.bind_control_alias("shared-token", "machine-a".into()));
+        let admit = |announced: &'static str| {
+            move |channels: &HashMap<String, ControlChannel>| {
+                !token_held_by_another_machine(channels, "shared-token", Some(announced))
+            }
+        };
+
+        let refused = state.register_control_channel_if(
+            "shared-token".into(),
+            Arc::default(),
+            admit("machine-b"),
+        );
+        assert!(refused.is_none());
+        assert_eq!(
+            state.inner.control_channels.lock()["shared-token"].generation,
+            first,
+            "the live holder keeps its registration"
+        );
+
+        // The same machine reconnecting (its old socket half-open) still replaces itself.
+        let reconnect = state.register_control_channel_if(
+            "shared-token".into(),
+            Arc::default(),
+            admit("machine-a"),
+        );
+        assert!(reconnect.is_some_and(|(generation, ..)| generation != first));
+    }
+
+    #[tokio::test]
+    async fn one_machine_cannot_take_every_socket_ticket() {
+        let state = test_state(vec![]);
+        let (_generation, _notices, _grants) =
+            state.register_control_channel("browser-machine".into());
+        for _ in 0..MAX_SOCKET_TICKETS_PER_MACHINE {
+            issue_test_ticket(&state, "/api/v1/events").await;
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer test-device-token".parse().unwrap());
+        let response = socket_ticket_handler(
+            State(state.clone()),
+            AxumPath("browser-machine".into()),
+            None,
+            headers,
+            Json(serde_json::json!({"target": "/api/v1/events"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), MAX_MESSAGE_SIZE)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["code"], "RELAY_BUSY");
+        assert_eq!(
+            state.inner.pending_socket_tickets.lock().len(),
+            MAX_SOCKET_TICKETS_PER_MACHINE
+        );
     }
 
     #[tokio::test]
@@ -17199,6 +17756,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 // More machines create an active over_limit violation on Free (FREE_HOSTS + 1 > FREE_HOSTS).
@@ -17216,6 +17774,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 seed_free_over_limit_fillers(store, user_id, now);
@@ -17380,6 +17939,7 @@ mod tests {
                     enrollment_epoch: 1,
                     enrolled_at: now,
                     last_seen_at: now,
+                    device_key: None,
                 },
             );
         }
@@ -17442,6 +18002,7 @@ mod tests {
                             enrollment_epoch: 1,
                             enrolled_at: now,
                             last_seen_at: now,
+                            device_key: None,
                         },
                     );
                 }
@@ -17987,6 +18548,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 Ok(())
@@ -18785,6 +19347,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -18841,36 +19404,7 @@ mod tests {
         let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
         let (base, relay) = spawn_test_relay_with_account_state(state, Some(account.clone())).await;
 
-        async fn connect(base: &str, ident: &crate::remote::auth::MachineIdentity) -> TestSocket {
-            let (mut socket, _) =
-                tokio_tungstenite::connect_async(format!("{base}/tunnel/control"))
-                    .await
-                    .unwrap();
-            let challenge: ControlChallenge = receive_json(&mut socket).await;
-            let auth = ControlAuth {
-                enrollment_token: None,
-                machine_id: ident.machine_id.clone(),
-                display_name: ident.display_name.clone(),
-                public_key: ident.public_key.clone(),
-                timestamp: challenge.timestamp,
-                signature: crate::remote::auth::sign_control_challenge(
-                    ident,
-                    challenge.audience.as_deref().unwrap(),
-                    &challenge.nonce,
-                    challenge.timestamp,
-                )
-                .unwrap(),
-            };
-            socket
-                .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
-                .await
-                .unwrap();
-            let response: ControlAuthResponse = receive_json(&mut socket).await;
-            assert!(response.success, "{:?}", response.error);
-            socket
-        }
-
-        let mut predecessor = connect(&base, &ident).await;
+        let mut predecessor = connect_control(&base, &ident).await;
         predecessor
             .send(TMessage::Text(
                 r#"{"type":"SupervisorLeaseAcquire","requestId":"a1","force":false}"#.into(),
@@ -18891,7 +19425,7 @@ mod tests {
             .unwrap();
         let by_predecessor: SupervisorLeaseAck = receive_json(&mut predecessor).await;
         // ... then the successor opens its own control session and renews the handed fence.
-        let mut successor = connect(&base, &ident).await;
+        let mut successor = connect_control(&base, &ident).await;
         successor
             .send(TMessage::Text(renew("s1").into()))
             .await
@@ -18907,6 +19441,418 @@ mod tests {
             lease_row(&account, LEASE_USER).map(|row| row.fence),
             Some(fence)
         );
+        relay.abort();
+    }
+
+    /// Opens an Ed25519-authenticated control socket for `ident` and asserts it was admitted.
+    async fn connect_control(
+        base: &str,
+        ident: &crate::remote::auth::MachineIdentity,
+    ) -> TestSocket {
+        connect_control_with_device_key(base, ident, None).await
+    }
+
+    async fn connect_control_with_device_key(
+        base: &str,
+        ident: &crate::remote::auth::MachineIdentity,
+        device_key: Option<&str>,
+    ) -> TestSocket {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/control"))
+            .await
+            .unwrap();
+        let challenge: ControlChallenge = receive_json(&mut socket).await;
+        let auth = ControlAuth {
+            enrollment_token: None,
+            machine_id: ident.machine_id.clone(),
+            display_name: ident.display_name.clone(),
+            public_key: ident.public_key.clone(),
+            timestamp: challenge.timestamp,
+            signature: crate::remote::auth::sign_control_challenge(
+                ident,
+                challenge.audience.as_deref().unwrap(),
+                &challenge.nonce,
+                challenge.timestamp,
+            )
+            .unwrap(),
+            device_key: device_key.map(str::to_owned),
+        };
+        socket
+            .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
+            .await
+            .unwrap();
+        let response: ControlAuthResponse = receive_json(&mut socket).await;
+        assert!(response.success, "{:?}", response.error);
+        socket
+    }
+
+    const TOUCH_WAIT: Duration = Duration::from_secs(10);
+
+    fn set_owned_last_seen(account: &crate::account::service::AccountState, last_seen_at: u64) {
+        account
+            .mutate(|store| {
+                store
+                    .machines
+                    .get_mut("rec-owned")
+                    .expect("rec-owned fixture")
+                    .last_seen_at = last_seen_at;
+                Ok(())
+            })
+            .expect("set last_seen_at");
+    }
+
+    fn owned_last_seen(account: &crate::account::service::AccountState) -> u64 {
+        account.load().unwrap().machines["rec-owned"].last_seen_at
+    }
+
+    /// Pins the fixture's `rec-owned` to `ident` with a stale `last_seen_at`.
+    fn pin_owned_record(
+        account: &crate::account::service::AccountState,
+        ident: &crate::remote::auth::MachineIdentity,
+        device_key: Option<String>,
+    ) {
+        account
+            .mutate(|store| {
+                let record = store
+                    .machines
+                    .get_mut("rec-owned")
+                    .expect("rec-owned fixture");
+                record.public_key = ident.public_key.clone();
+                record.device_key = device_key;
+                Ok(())
+            })
+            .expect("pin enrolled public key");
+        set_owned_last_seen(account, 5);
+    }
+
+    fn seed_enrollment_code(account: &crate::account::service::AccountState, code: &str) {
+        account
+            .mutate(|store| {
+                store.enrollment_codes.insert(
+                    crate::remote::auth::enrollment_code_hash(code),
+                    crate::account::store::EnrollmentCodeRecord {
+                        user_id: LEASE_USER.into(),
+                        account_origin: "https://relay.test".into(),
+                        expires_at: crate::account::store::now_secs() + 3600,
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            })
+            .expect("seed enrollment code");
+    }
+
+    /// Enrolls `ident` through the relay's embedded account routes with `device_key`.
+    async fn enroll_over_relay(
+        http: &str,
+        ident: &crate::remote::auth::MachineIdentity,
+        code: &str,
+        device_key: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let challenge: serde_json::Value = client
+            .post(format!("{http}/api/account/v1/machines/enroll/challenge"))
+            .json(&serde_json::json!({ "machineId": ident.machine_id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let nonce = challenge["nonce"].as_str().expect("challenge nonce");
+        let now = crate::account::store::now_secs();
+        let code_hash = crate::remote::auth::enrollment_code_hash(code);
+        let request = crate::remote::account_protocol::AccountEnrollRequest {
+            api_version: 1,
+            enrollment_code: code.into(),
+            machine_id: ident.machine_id.clone(),
+            display_name: ident.display_name.clone(),
+            public_key: ident.public_key.clone(),
+            attach_public_key: ident.public_key.clone(),
+            platform: crate::remote::machine_protocol::Platform::Linux,
+            app_version: "2026.1217.1".into(),
+            nonce: nonce.into(),
+            timestamp: now,
+            signature: crate::remote::auth::sign_account_enrollment(
+                ident,
+                "https://relay.test",
+                &code_hash,
+                nonce,
+                now,
+            )
+            .unwrap(),
+            device_key: Some(device_key.into()),
+        };
+        let response = client
+            .post(format!("{http}/api/account/v1/machines/enroll"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap())
+    }
+
+    /// Closes `control` and waits until the relay has unregistered its channel.
+    async fn close_control(state: &RelayState, mut control: TestSocket) {
+        let mut unregistrations = state.inner.control_unregistrations.subscribe();
+        let before = *unregistrations.borrow_and_update();
+        control.send(TMessage::Close(None)).await.unwrap();
+        timeout(
+            TOUCH_WAIT,
+            unregistrations.wait_for(|count| *count > before),
+        )
+        .await
+        .expect("the relay unregisters a closed control channel")
+        .expect("relay state alive");
+    }
+
+    /// Plan todo 2 (13): a device-key enroll never takes over a record whose control channel is
+    /// live on this relay, and takes it over once that channel has closed.
+    #[tokio::test]
+    async fn device_key_takeover_waits_until_the_live_control_channel_closes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = identity(33, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        let key = "d".repeat(64);
+        pin_owned_record(&account, &original, Some(key.clone()));
+        seed_enrollment_code(&account, "code-while-live");
+        seed_enrollment_code(&account, "code-after-close");
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let http = base.replacen("ws://", "http://", 1);
+
+        let control = connect_control(&base, &original).await;
+        let (status, while_live) = enroll_over_relay(
+            &http,
+            &identity(34, "reinstall-while-live"),
+            "code-while-live",
+            &key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{while_live}");
+        let extra = while_live["machineRecordId"].as_str().unwrap().to_string();
+        assert_ne!(extra, "rec-owned", "a live record is never taken over");
+
+        // The owner removes the extra record, so rec-owned is the device's only record again.
+        let revoked = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{http}/api/account/v1/machines/{extra}/revoke"))
+            .bearer_auth("session-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        close_control(&state, control).await;
+
+        let (status, after_close) = enroll_over_relay(
+            &http,
+            &identity(35, "reinstall-after-close"),
+            "code-after-close",
+            &key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{after_close}");
+        assert_eq!(after_close["machineRecordId"], "rec-owned");
+        assert_eq!(after_close["enrollmentEpoch"], "2");
+        relay.abort();
+    }
+
+    /// Plan todo 2 (14): admission and an open channel refresh `last_seen_at`.
+    #[tokio::test]
+    async fn control_channel_refreshes_last_seen_on_admission_and_while_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ident = identity(36, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        pin_owned_record(&account, &ident, None);
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        *state.inner.machine_touch_interval.lock() = Some(Duration::from_millis(50));
+        let mut touches = state.inner.machine_touches.subscribe();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let connected_at = crate::account::store::now_secs();
+
+        let _control = connect_control(&base, &ident).await;
+        assert!(
+            owned_last_seen(&account) >= connected_at,
+            "admission records a sighting"
+        );
+
+        set_owned_last_seen(&account, 5);
+        // Touches run one after another, so the second one counted after the reset started
+        // after the reset committed.
+        let after_reset = *touches.borrow_and_update();
+        timeout(
+            TOUCH_WAIT,
+            touches.wait_for(|count| *count >= after_reset + 2),
+        )
+        .await
+        .expect("an open channel is touched periodically")
+        .expect("relay state alive");
+        assert!(owned_last_seen(&account) >= connected_at);
+        relay.abort();
+    }
+
+    /// Plan todo 2 (14): closing a channel is not a sighting, so a gone machine never reads as
+    /// online for the freshness window; a reconnect of the bound key is one.
+    #[tokio::test]
+    async fn closing_a_control_channel_does_not_refresh_last_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ident = identity(37, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        pin_owned_record(&account, &ident, None);
+        // The default 120 s interval: no periodic touch fires during this test.
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let control = connect_control(&base, &ident).await;
+        set_owned_last_seen(&account, 5);
+
+        close_control(&state, control).await;
+        assert_eq!(owned_last_seen(&account), 5, "a close is not a sighting");
+
+        let reconnected_at = crate::account::store::now_secs();
+        let _again = connect_control(&base, &ident).await;
+        assert!(
+            owned_last_seen(&account) >= reconnected_at,
+            "re-admitting an already-bound key records a sighting"
+        );
+        relay.abort();
+    }
+
+    fn owned_device_key(account: &crate::account::service::AccountState) -> Option<String> {
+        let store = account.load().unwrap();
+        store.machines["rec-owned"].device_key.clone()
+    }
+
+    /// F4 backfill end-to-end: a pre-upgrade keyless enrolled machine backfills its device key on
+    /// control-channel admission (without overwriting on a later reconnect with another key), and
+    /// after it goes offline a reinstall with a new identity takes over that record (1 record,
+    /// epoch 2).
+    #[tokio::test]
+    async fn control_channel_backfills_keyless_record_then_reinstall_takes_it_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = identity(38, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        pin_owned_record(&account, &original, None);
+        assert_eq!(owned_device_key(&account), None);
+        seed_enrollment_code(&account, "code-reinstall");
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let http = base.replacen("ws://", "http://", 1);
+
+        let key = "f".repeat(64);
+        let control = connect_control_with_device_key(&base, &original, Some(&key)).await;
+        let backfilled = owned_device_key(&account);
+        assert_eq!(backfilled.as_deref(), Some(key.as_str()));
+        close_control(&state, control).await;
+
+        // Reconnecting with a different key must never overwrite the backfilled key.
+        let other_key = "e".repeat(64);
+        let reconnect = connect_control_with_device_key(&base, &original, Some(&other_key)).await;
+        let after_reconnect = owned_device_key(&account);
+        assert_eq!(after_reconnect.as_deref(), Some(key.as_str()));
+        close_control(&state, reconnect).await;
+
+        // After the machine goes offline, a reinstall with a new identity and the same device key
+        // takes over the backfilled record instead of creating a duplicate.
+        let (status, body) = enroll_over_relay(
+            &http,
+            &identity(39, "reinstall-after-backfill"),
+            "code-reinstall",
+            &key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["machineRecordId"], "rec-owned");
+        assert_eq!(body["enrollmentEpoch"], "2");
+        let owned: Vec<_> = account
+            .load()
+            .unwrap()
+            .machines
+            .into_values()
+            .filter(|machine| machine.owner_user_id == LEASE_USER)
+            .collect();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].machine_id, "reinstall-after-backfill");
+        assert_eq!(owned[0].device_key.as_deref(), Some(key.as_str()));
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn control_channel_with_omitted_device_key_leaves_record_keyless() {
+        fn fixed_key(_: &str) -> Option<String> {
+            Some("d".repeat(64))
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let original = identity(40, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        pin_owned_record(&account, &original, None);
+        assert_eq!(owned_device_key(&account), None);
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let http = base.replacen("ws://", "http://", 1);
+
+        let client = crate::remote::relay_client::RelayClient::new(&http, "");
+        let record = crate::account::enroll_client::AccountEnrollmentRecord {
+            account_id: LEASE_USER.into(),
+            machine_record_id: "rec-owned".into(),
+            account_origin: http.clone(),
+            relay_origin: http,
+            enrollment_epoch: "1".into(),
+            enrolled_at: 1,
+            device_key_omitted: true,
+        };
+        let computed = client
+            .control_device_key_for_record(&record, fixed_key)
+            .await;
+        assert_eq!(
+            computed, None,
+            "persisted device_key_omitted must suppress ControlAuth.device_key"
+        );
+
+        let control = connect_control_with_device_key(&base, &original, computed.as_deref()).await;
+        assert_eq!(
+            owned_device_key(&account),
+            None,
+            "control connect without a device key must leave device_key NULL in the server DB"
+        );
+        close_control(&state, control).await;
         relay.abort();
     }
 }

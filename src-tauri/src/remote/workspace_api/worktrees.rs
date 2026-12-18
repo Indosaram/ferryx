@@ -126,6 +126,8 @@ fn rows(workspace: &str, manager: &WorktreeManager) -> Result<Vec<Worktree>, Str
         return Ok(vec![Worktree {
             workspace_id: workspace.into(),
             managed: false,
+            // A plain folder has no git checkout for a remote commit or push to target.
+            root: false,
             identity: None,
             path: manager.repo_root().to_str().ok_or("INVALID_PATH")?.into(),
             head: String::new(),
@@ -197,6 +199,7 @@ fn rows(workspace: &str, manager: &WorktreeManager) -> Result<Vec<Worktree>, Str
             Ok(Worktree {
                 workspace_id: workspace.into(),
                 managed: identity.is_some(),
+                root: row.path == manager.repo_root(),
                 identity,
                 path: row.path.to_str().ok_or("INVALID_PATH")?.into(),
                 head: row.head,
@@ -225,6 +228,7 @@ fn project_worktree(
     Ok(Worktree {
         workspace_id: workspace.into(),
         managed: identity.is_some(),
+        root: row.path == manager.repo_root(),
         identity,
         path: row.path.to_str().ok_or("INVALID_PATH")?.into(),
         head: row.head.clone(),
@@ -1094,6 +1098,83 @@ mod publication_tests {
     use super::*;
 
     #[tokio::test]
+    async fn git_listing_marks_only_the_workspace_root_checkout_as_root() {
+        // Given a git project with one managed worktree, when the phone lists its worktrees,
+        // then exactly the project's own checkout is the `root` row (the target of a slugless
+        // commit or push) and the managed worktree is not.
+        let (root, server, workspace) = tokio::task::spawn_blocking(|| {
+            let root = tempfile::tempdir().unwrap();
+            let repo = root.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let steps: [&[&str]; 5] = [
+                &["init", "-q", "-b", "main"],
+                &["config", "user.name", "Root listing"],
+                &["config", "user.email", "root@example.invalid"],
+                &["config", "commit.gpgsign", "false"],
+                &["commit", "-q", "--allow-empty", "-m", "base"],
+            ];
+            for args in steps {
+                crate::worktree::run_git(&repo, args).unwrap();
+            }
+            let server = crate::daemon::server::DaemonServer::new_with_paths(
+                Some(root.path().join("config")),
+                Some(root.path().join("auth")),
+            );
+            let workspaces = &server
+                .remote_state()
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .workspaces;
+            let workspace = workspaces.register_machine(repo.to_str().unwrap()).unwrap();
+            let manager = workspaces.worktree_manager(&workspace, false).unwrap();
+            let path = manager.worktree_path_for(&workspace, "feat").unwrap();
+            let options = CreateWorktreeOptions::new(&workspace, "feat", &path);
+            manager.create_worktree(options).unwrap();
+            (root, server, workspace)
+        })
+        .await
+        .unwrap();
+        let state = server.remote_state().clone();
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "root-listing")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+
+        let response = read(
+            state.clone(),
+            headers,
+            Some(format!("workspaceId={workspace}")),
+            false,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let listed = value["worktrees"].as_array().unwrap();
+        let roots: Vec<_> = listed.iter().filter(|row| row["root"] == true).collect();
+        assert_eq!(roots.len(), 1, "{value}");
+        assert!(roots[0]["identity"].is_null());
+        assert_eq!(roots[0]["branch"], "refs/heads/main");
+        assert!(listed
+            .iter()
+            .any(|row| row["identity"]["slug"] == "feat" && row["root"].is_null()));
+        drop(state);
+        drop(server);
+        tokio::task::spawn_blocking(move || root.close().unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn plain_folder_listing_returns_project_root() {
         let (root, server, workspace, path) = tokio::task::spawn_blocking(|| {
             let root = tempfile::tempdir().unwrap();
@@ -1147,6 +1228,10 @@ mod publication_tests {
         assert_eq!(listed[0]["path"], path.to_str().unwrap());
         assert_eq!(listed[0]["managed"], false);
         assert!(listed[0]["identity"].is_null());
+        assert!(
+            listed[0]["root"].is_null(),
+            "a plain folder is no git root checkout"
+        );
         assert!(listed[0]["branch"].is_null());
         assert_eq!(listed[0]["head"], "");
         let repeated = read(

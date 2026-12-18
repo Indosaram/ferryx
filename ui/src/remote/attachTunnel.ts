@@ -207,7 +207,8 @@ export function webSocketCarrier(socketUrl: string): TunnelCarrier {
     listen(events) {
       ws.onopen = () => events.open();
       ws.onmessage = (event) => events.message(event.data);
-      ws.onerror = (event) => events.error(String(event));
+      // A browser WebSocket error event carries no detail; String(event) would only say "[object Event]".
+      ws.onerror = () => events.error("WebSocket connection failed");
       ws.onclose = (event: TunnelCloseEvent) => events.close(event);
     },
     send: (frame) => ws.send(frame),
@@ -413,9 +414,9 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
     stream.close();
   }
 
-  function tooLarge(message: string): Error {
+  function tooLarge(code: string, message: string): TunnelError {
     failTransport();
-    return new Error(message);
+    return new TunnelError(code, message);
   }
 
   /**
@@ -547,9 +548,9 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
     const headerEndIndex = await readUntil(
       CRLF_CRLF,
       MAX_TUNNEL_RESPONSE_HEADER_BYTES,
-      () => new Error("HTTP_PREMATURE_CLOSE: stream closed while reading headers"),
+      () => new TunnelError("HTTP_PREMATURE_CLOSE", "stream closed while reading headers"),
       () =>
-        tooLarge(`HTTP_HEADERS_TOO_LARGE: response headers exceed ${MAX_TUNNEL_RESPONSE_HEADER_BYTES} bytes`),
+        tooLarge("HTTP_HEADERS_TOO_LARGE", `response headers exceed ${MAX_TUNNEL_RESPONSE_HEADER_BYTES} bytes`),
     );
 
     const headerBytes = sliceBytes(readBuffer, 0, headerEndIndex);
@@ -558,13 +559,13 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
     const headerText = new TextDecoder("utf-8").decode(headerBytes);
     const lines = headerText.split("\r\n");
     if (lines.length === 0) {
-      throw new Error("HTTP_MALFORMED_RESPONSE: empty status line");
+      throw new TunnelError("HTTP_MALFORMED_RESPONSE", "empty status line");
     }
 
     const statusLine = lines[0];
     const statusMatch = statusLine.match(/^HTTP\/1\.[01]\s+(\d{3})(?:\s+.*)?$/i);
     if (!statusMatch) {
-      throw new Error(`HTTP_MALFORMED_STATUS_LINE: ${statusLine}`);
+      throw new TunnelError("HTTP_MALFORMED_STATUS_LINE", statusLine);
     }
     const status = parseInt(statusMatch[1], 10);
 
@@ -597,8 +598,8 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
         const crlfIndex = await readUntil(
           CRLF,
           MAX_TUNNEL_RESPONSE_HEADER_BYTES,
-          () => new Error("HTTP_PREMATURE_CLOSE: stream closed while reading chunk size"),
-          () => tooLarge("HTTP_CHUNK_SIZE_LINE_TOO_LARGE: chunk-size line exceeds header cap"),
+          () => new TunnelError("HTTP_PREMATURE_CLOSE", "stream closed while reading chunk size"),
+          () => tooLarge("HTTP_CHUNK_SIZE_LINE_TOO_LARGE", "chunk-size line exceeds header cap"),
         );
 
         const sizeLineBytes = sliceBytes(readBuffer, 0, crlfIndex);
@@ -606,7 +607,7 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
         const sizeStr = textDecoder.decode(sizeLineBytes).split(";")[0].trim();
         const chunkSize = parseInt(sizeStr, 16);
         if (isNaN(chunkSize) || chunkSize < 0) {
-          throw new Error(`HTTP_INVALID_CHUNK_SIZE: '${sizeStr}'`);
+          throw new TunnelError("HTTP_INVALID_CHUNK_SIZE", `'${sizeStr}'`);
         }
 
         if (chunkSize === 0) {
@@ -638,16 +639,16 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
 
         bodyBytes += chunkSize;
         if (bodyBytes > MAX_TUNNEL_RESPONSE_BODY_BYTES) {
-          throw tooLarge(`HTTP_BODY_TOO_LARGE: chunked body exceeds ${MAX_TUNNEL_RESPONSE_BODY_BYTES} bytes`);
+          throw tooLarge("HTTP_BODY_TOO_LARGE", `chunked body exceeds ${MAX_TUNNEL_RESPONSE_BODY_BYTES} bytes`);
         }
         await fillTo(
           chunkSize + 2,
-          () => new Error("HTTP_PREMATURE_CLOSE: stream closed while reading chunk data"),
+          () => new TunnelError("HTTP_PREMATURE_CLOSE", "stream closed while reading chunk data"),
         );
 
         const chunkData = sliceBytes(readBuffer, 0, chunkSize);
         if (readBuffer[chunkSize] !== 0x0d || readBuffer[chunkSize + 1] !== 0x0a) {
-          throw new Error("HTTP_MALFORMED_CHUNK: missing CRLF after chunk data");
+          throw new TunnelError("HTTP_MALFORMED_CHUNK", "missing CRLF after chunk data");
         }
         readBuffer = sliceBytes(readBuffer, chunkSize + 2);
         chunks.push(chunkData);
@@ -659,14 +660,15 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
     if (headers["content-length"] !== undefined) {
       const len = parseInt(headers["content-length"], 10);
       if (isNaN(len) || len < 0) {
-        throw new Error(`HTTP_INVALID_CONTENT_LENGTH: '${headers["content-length"]}'`);
+        throw new TunnelError("HTTP_INVALID_CONTENT_LENGTH", `'${headers["content-length"]}'`);
       }
       if (len > MAX_TUNNEL_RESPONSE_BODY_BYTES) {
         throw tooLarge(
-          `HTTP_BODY_TOO_LARGE: content-length ${len} exceeds ${MAX_TUNNEL_RESPONSE_BODY_BYTES} bytes`,
+          "HTTP_BODY_TOO_LARGE",
+          `content-length ${len} exceeds ${MAX_TUNNEL_RESPONSE_BODY_BYTES} bytes`,
         );
       }
-      await fillTo(len, (have) => new Error(`HTTP_PREMATURE_CLOSE: expected ${len} bytes, got ${have}`));
+      await fillTo(len, (have) => new TunnelError("HTTP_PREMATURE_CLOSE", `expected ${len} bytes, got ${have}`));
       const body = sliceBytes(readBuffer, 0, len);
       readBuffer = sliceBytes(readBuffer, len);
       return body;
@@ -677,7 +679,7 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
       let total = readBuffer.length;
       while (true) {
         if (total > MAX_TUNNEL_RESPONSE_BODY_BYTES) {
-          throw tooLarge(`HTTP_BODY_TOO_LARGE: body exceeds ${MAX_TUNNEL_RESPONSE_BODY_BYTES} bytes`);
+          throw tooLarge("HTTP_BODY_TOO_LARGE", `body exceeds ${MAX_TUNNEL_RESPONSE_BODY_BYTES} bytes`);
         }
         const next = await readChunk();
         if (next.length === 0) break;
@@ -686,14 +688,14 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
       }
       const body = concatBytes(...parts);
       if (body.length > MAX_TUNNEL_RESPONSE_BODY_BYTES) {
-        throw tooLarge(`HTTP_BODY_TOO_LARGE: body exceeds ${MAX_TUNNEL_RESPONSE_BODY_BYTES} bytes`);
+        throw tooLarge("HTTP_BODY_TOO_LARGE", `body exceeds ${MAX_TUNNEL_RESPONSE_BODY_BYTES} bytes`);
       }
       readBuffer = new Uint8Array(0);
       return body;
     }
 
     // Neither length nor chunked framing: the body bytes would be parsed as the next response.
-    throw new Error("HTTP_DESYNC: response has neither content-length nor chunked framing");
+    throw new TunnelError("HTTP_DESYNC", "response has neither content-length nor chunked framing");
   }
 
   async function doFetch(
@@ -850,8 +852,9 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
 
     const receivedAccept = resHeaders["sec-websocket-accept"];
     if (receivedAccept !== expectedAccept) {
-      throw new Error(
-        `WEBSOCKET_ACCEPT_MISMATCH: expected accept header '${expectedAccept}', got '${receivedAccept}'`,
+      throw new TunnelError(
+        "WEBSOCKET_ACCEPT_MISMATCH",
+        `expected accept header '${expectedAccept}', got '${receivedAccept}'`,
       );
     }
 
@@ -900,6 +903,9 @@ function createTunnelWebSocketInstance(
   // Messages that arrive before the caller assigns onmessage (frames glued to the 101, or read
   // while the socket is still being handed over); flushed in order on assignment.
   let undelivered: TunnelMessageEvent[] = [];
+  // A close that happens before the caller assigns onclose (a stream that already ended, or a
+  // close frame glued to the 101); replayed on assignment, after any undelivered messages.
+  let undeliveredClose: TunnelCloseEvent | null = null;
 
   let writeQueue: Promise<void> = Promise.resolve();
 
@@ -924,9 +930,17 @@ function createTunnelWebSocketInstance(
     if (readyState === WS_CLOSED) return;
     readyState = WS_CLOSED;
     stream.close();
-    if (oncloseCallback) {
-      oncloseCallback({ code, reason, wasClean });
-    }
+    undeliveredClose = { code, reason, wasClean };
+    deliverClose();
+  }
+
+  /** Delivers the recorded close once onclose is set and no buffered message is still owed first. */
+  function deliverClose() {
+    if (!undeliveredClose || !oncloseCallback) return;
+    if (onmessageCallback && undelivered.length > 0) return;
+    const event = undeliveredClose;
+    undeliveredClose = null;
+    oncloseCallback(event);
   }
 
   async function sendFrame(opcode: number, payload: Uint8Array): Promise<void> {
@@ -948,6 +962,7 @@ function createTunnelWebSocketInstance(
       const event = undelivered.shift()!;
       onmessageCallback(event);
     }
+    deliverClose();
   }
 
   async function runReceiveLoop() {
@@ -1103,7 +1118,7 @@ function createTunnelWebSocketInstance(
         } else if (opcode === 0xA) {
         } else if (opcode === 0x0) {
           if (fragmentedOpcode === 0) {
-            throw new Error("PROTOCOL_ERROR: unexpected continuation frame");
+            throw new TunnelError("PROTOCOL_ERROR", "unexpected continuation frame");
           }
           fragmentedPayloads.push(payload);
           fragmentedBytes += payload.length;
@@ -1124,7 +1139,7 @@ function createTunnelWebSocketInstance(
             deliverMessage(opcode, payload);
           }
         } else {
-          throw new Error(`PROTOCOL_ERROR: unsupported opcode 0x${opcode.toString(16)}`);
+          throw new TunnelError("PROTOCOL_ERROR", `unsupported opcode 0x${opcode.toString(16)}`);
         }
       }
     } catch (err) {
@@ -1154,7 +1169,7 @@ function createTunnelWebSocketInstance(
   const ws: TunnelWebSocket = {
     send(data: Uint8Array | string): void {
       if (readyState !== WS_OPEN) {
-        throw new Error("INVALID_STATE: WebSocket is not open");
+        throw new TunnelError("INVALID_STATE", "WebSocket is not open");
       }
       if (typeof data === "string") {
         const payload = new TextEncoder().encode(data);
@@ -1207,6 +1222,8 @@ function createTunnelWebSocketInstance(
     },
     set onclose(cb: ((event: TunnelCloseEvent) => void) | null) {
       oncloseCallback = cb;
+      // Deferred so an onmessage assigned in the same tick still receives earlier messages first.
+      if (undeliveredClose) queueMicrotask(deliverClose);
     },
   };
 
@@ -1217,16 +1234,16 @@ export async function openAccountTunnel(
   opts: OpenAccountTunnelOpts,
 ): Promise<{ transport: TunnelTransport; stream?: TunnelByteStream; close(): void }> {
   if (!opts.socketUrl && !opts.carrier) {
-    throw new Error("MISSING_SOCKET_URL: socketUrl is required");
+    throw new TunnelError("MISSING_SOCKET_URL", "socketUrl is required");
   }
   if (!opts.machineId) {
-    throw new Error("MISSING_MACHINE_ID: machineId is required");
+    throw new TunnelError("MISSING_MACHINE_ID", "machineId is required");
   }
   if (!opts.sessionId) {
-    throw new Error("MISSING_SESSION_ID: sessionId is required");
+    throw new TunnelError("MISSING_SESSION_ID", "sessionId is required");
   }
   if (!opts.enrollmentEpoch) {
-    throw new Error("MISSING_ENROLLMENT_EPOCH: enrollmentEpoch is required");
+    throw new TunnelError("MISSING_ENROLLMENT_EPOCH", "enrollmentEpoch is required");
   }
 
   let localPriv: Uint8Array;
@@ -1235,17 +1252,17 @@ export async function openAccountTunnel(
 
   try {
     if (!opts.localKeyPair?.privateKey || !opts.localKeyPair?.publicKey || !opts.machineAttachPublicKey) {
-      throw new Error("MISSING_KEYS: localKeyPair (publicKey, privateKey) and machineAttachPublicKey are required");
+      throw new TunnelError("MISSING_KEYS", "localKeyPair (publicKey, privateKey) and machineAttachPublicKey are required");
     }
     localPriv = base64ToBytes(opts.localKeyPair.privateKey);
     localPub = base64ToBytes(opts.localKeyPair.publicKey);
     remotePub = base64ToBytes(opts.machineAttachPublicKey);
 
     if (localPriv.length !== 32 || localPub.length !== 32 || remotePub.length !== 32) {
-      throw new Error("INVALID_KEY_LENGTH: X25519 keys must be exactly 32 bytes");
+      throw new TunnelError("INVALID_KEY_LENGTH", "X25519 keys must be exactly 32 bytes");
     }
   } catch (err) {
-    throw new Error(`ATTACH_KEY_INVALID: ${err instanceof Error ? err.message : String(err)}`);
+    throw new TunnelError("ATTACH_KEY_INVALID", err instanceof Error ? err.message : String(err));
   }
 
   const prologue = attachPrologue(opts.machineId, opts.sessionId, opts.enrollmentEpoch);
@@ -1354,7 +1371,7 @@ export async function openAccountTunnel(
       if (handshakeComplete) {
         if (typeof data === "string") {
           enqueueIncoming(() => {
-            throw new Error("NON_BINARY_MESSAGE: received non-binary WebSocket message");
+            throw new TunnelError("NON_BINARY_MESSAGE", "received non-binary WebSocket message");
           });
           return;
         }
@@ -1369,7 +1386,7 @@ export async function openAccountTunnel(
       if (handshakeComplete) {
         // A message queued behind message 2 is ordinary transport data.
         if (typeof data === "string") {
-          throw new Error("NON_BINARY_MESSAGE: received non-binary WebSocket message");
+          throw new TunnelError("NON_BINARY_MESSAGE", "received non-binary WebSocket message");
         }
         await handleIncomingEncryptedBytes(toCleanBytes(new Uint8Array(data)));
         return;
@@ -1377,7 +1394,7 @@ export async function openAccountTunnel(
       if (typeof data === "string") {
         if (timeoutId) clearTimeout(timeoutId);
         ws.close();
-        reject(new Error("NON_BINARY_MESSAGE: received non-binary WebSocket message during handshake"));
+        reject(new TunnelError("NON_BINARY_MESSAGE", "received non-binary WebSocket message during handshake"));
         return;
       }
 
@@ -1416,7 +1433,7 @@ export async function openAccountTunnel(
     };
 
     const onError = (detail: string) => {
-      const err = new Error(`WEBSOCKET_ERROR: ${detail}`);
+      const err = new TunnelError("WEBSOCKET_ERROR", detail);
       if (!handshakeComplete) {
         if (timeoutId) clearTimeout(timeoutId);
         socketError = err;

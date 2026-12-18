@@ -19,9 +19,19 @@ pub(crate) enum Counter {
     ScreenLegacyThrottled,
     ScreenDiscontinuous,
     ScreenFull,
+    /// A reference-chat screen read served from the hub's shared screen mirror, without an
+    /// attach or a history replay.
+    ScreenMirror,
+    /// A hub-owned screen read that took the attach/replay path reserved for peer-owned
+    /// sessions (evidence of the guard missing a hub-owned session).
+    ScreenPeerReplay,
+    /// A whole-history resume that replayed only because new output arrived.
+    ScreenWholeReplay,
+    /// A cached delta replay that had no retained mirror and fell back to a full attach.
+    ScreenMirrorMiss,
 }
 
-const COUNTER_ORDER: [Counter; 10] = [
+const COUNTER_ORDER: [Counter; 14] = [
     Counter::LegacyStatusForwarded,
     Counter::LegacyStatusSuppressed,
     Counter::RemoteEventStatusSuppressed,
@@ -32,6 +42,10 @@ const COUNTER_ORDER: [Counter; 10] = [
     Counter::ScreenLegacyThrottled,
     Counter::ScreenDiscontinuous,
     Counter::ScreenFull,
+    Counter::ScreenMirror,
+    Counter::ScreenPeerReplay,
+    Counter::ScreenWholeReplay,
+    Counter::ScreenMirrorMiss,
 ];
 
 struct Window {
@@ -43,7 +57,7 @@ struct Counters {
     snapshot_count: AtomicU64,
     snapshot_bytes: AtomicUsize,
     stream_count: AtomicU64,
-    events: [AtomicU64; 10],
+    events: [AtomicU64; COUNTER_ORDER.len()],
     window: Mutex<Window>,
 }
 
@@ -53,7 +67,7 @@ impl Counters {
             snapshot_count: AtomicU64::new(0),
             snapshot_bytes: AtomicUsize::new(0),
             stream_count: AtomicU64::new(0),
-            events: [const { AtomicU64::new(0) }; 10],
+            events: [const { AtomicU64::new(0) }; COUNTER_ORDER.len()],
             window: Mutex::new(Window {
                 started: Instant::now(),
                 attaches: HashMap::new(),
@@ -100,10 +114,10 @@ impl Counters {
             .map(|(id, count)| format!("{id}:{count}"))
             .collect::<Vec<_>>()
             .join(",");
-        let [forwarded, suppressed, remote_suppressed, unchanged, delta, whole, shortcut, throttled, discontinuous, full] =
+        let [forwarded, suppressed, remote_suppressed, unchanged, delta, whole, shortcut, throttled, discontinuous, full, mirror, peer_replay, whole_replay, mirror_miss] =
             events;
         Some(format!(
-            "daemon.perf window_ms={window_ms} legacy_attach_snapshot={snapshots}/{bytes} legacy_attach_stream={streams} legacy_status_forwarded={forwarded} legacy_status_suppressed={suppressed} remote_event_status_suppressed={remote_suppressed} screen_unchanged={unchanged} screen_delta={delta} screen_whole={whole} screen_whole_shortcut={shortcut} screen_legacy_throttled={throttled} screen_discontinuous={discontinuous} screen_full={full} top_sessions={top_sessions}\n"
+            "daemon.perf window_ms={window_ms} legacy_attach_snapshot={snapshots}/{bytes} legacy_attach_stream={streams} legacy_status_forwarded={forwarded} legacy_status_suppressed={suppressed} remote_event_status_suppressed={remote_suppressed} screen_unchanged={unchanged} screen_delta={delta} screen_whole={whole} screen_whole_shortcut={shortcut} screen_legacy_throttled={throttled} screen_discontinuous={discontinuous} screen_full={full} screen_mirror={mirror} screen_peer_replay={peer_replay} screen_whole_replay={whole_replay} screen_mirror_miss={mirror_miss} top_sessions={top_sessions}\n"
         ))
     }
 }
@@ -138,6 +152,12 @@ pub(crate) fn attaches_for_test(session_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The counter's running total, for tests proving a path did or did not execute.
+#[cfg(test)]
+pub(crate) fn counter_value(counter: Counter) -> u64 {
+    COUNTERS.events[counter as usize].load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +187,10 @@ mod tests {
             Counter::ScreenLegacyThrottled,
             Counter::ScreenDiscontinuous,
             Counter::ScreenFull,
+            Counter::ScreenMirror,
+            Counter::ScreenPeerReplay,
+            Counter::ScreenWholeReplay,
+            Counter::ScreenMirrorMiss,
         ] {
             counters.increment(counter);
         }
@@ -176,7 +200,7 @@ mod tests {
             .split_once(" legacy_attach_snapshot=")
             .unwrap();
         assert!(line.starts_with("daemon.perf window_ms="));
-        assert_eq!(fields, "2/40 legacy_attach_stream=1 legacy_status_forwarded=1 legacy_status_suppressed=1 remote_event_status_suppressed=1 screen_unchanged=1 screen_delta=1 screen_whole=1 screen_whole_shortcut=1 screen_legacy_throttled=1 screen_discontinuous=1 screen_full=1 top_sessions=session-a:2,session-b:1");
+        assert_eq!(fields, "2/40 legacy_attach_stream=1 legacy_status_forwarded=1 legacy_status_suppressed=1 remote_event_status_suppressed=1 screen_unchanged=1 screen_delta=1 screen_whole=1 screen_whole_shortcut=1 screen_legacy_throttled=1 screen_discontinuous=1 screen_full=1 screen_mirror=1 screen_peer_replay=1 screen_whole_replay=1 screen_mirror_miss=1 top_sessions=session-a:2,session-b:1");
         assert_eq!(counters.take_summary_line(), None);
     }
 

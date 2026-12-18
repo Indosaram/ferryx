@@ -479,6 +479,7 @@ impl LegacyPeer {
             after_sequence,
             control_only: false,
             binary_output: false,
+            history_as_segments: false,
         };
         let mut req_json = serde_json::to_string(&attach_req).map_err(|e| e.to_string())?;
         req_json.push('\n');
@@ -755,6 +756,7 @@ impl LegacyPeer {
             after_sequence,
             control_only: false,
             binary_output: false,
+            history_as_segments: false,
         };
         let mut req_json = serde_json::to_string(&attach_req).map_err(|e| e.to_string())?;
         req_json.push('\n');
@@ -866,6 +868,7 @@ impl LegacyPeer {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    history_as_segments: false,
                 };
                 let mut wire = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
                 wire.push(b'\n');
@@ -1363,6 +1366,7 @@ impl RemoteSessionBackend for SessionRouter {
                     running: ssh_projection_running(details.state),
                     cols: details.descriptor.cols,
                     rows: details.descriptor.rows,
+                    hub_owned: true,
                 });
             }
             if self.is_local_session(&session_id) {
@@ -1414,6 +1418,7 @@ impl RemoteSessionBackend for SessionRouter {
                     running,
                     cols,
                     rows,
+                    hub_owned: true,
                 })
             } else if let Some(peer) = self.find_legacy_peer_for_session(&session_id) {
                 let details = peer.describe_session(&session_id).await?;
@@ -1425,6 +1430,9 @@ impl RemoteSessionBackend for SessionRouter {
                     running: details.running,
                     cols: details.cols,
                     rows: details.rows,
+                    // A predecessor owns the session's hub, so its screen reads keep the
+                    // attach/replay path.
+                    hub_owned: false,
                 })
             } else {
                 Err(format!("Session '{session_id}' not found"))

@@ -36,14 +36,62 @@ fn retry_schedule_is_per_host_capped_and_resets_on_success() {
         "http://127.0.0.1:3".into(),
         DirectGuard::default()
     ));
-    routes.mark_disconnected("blocked", epoch, now);
+    // A route that held long enough resets the run: its loss is retried after the base.
+    let lost = now + DIRECT_STABLE_HOLD;
+    routes.mark_disconnected("blocked", epoch, lost);
     assert!(routes
-        .begin_attempt("blocked", now + Duration::from_secs(29))
+        .begin_attempt("blocked", lost + Duration::from_secs(29))
         .is_none());
     assert!(routes
-        .begin_attempt("blocked", now + Duration::from_secs(30))
+        .begin_attempt("blocked", lost + Duration::from_secs(30))
         .is_some());
     assert_eq!(backoff(u32::MAX), Duration::from_secs(1800));
+}
+
+/// A path that dies shortly after every punch (measured: up 40 s, then silent) used to be
+/// re-punched every `RETRY_BASE` forever, moving every open terminal each time. Its losses now
+/// escalate like failed attempts until one route holds for `DIRECT_STABLE_HOLD`.
+#[test]
+fn a_route_that_keeps_dying_young_backs_off_until_one_holds() {
+    let routes = DirectRoutes::new();
+    let mut now = Instant::now();
+    for seconds in [30, 60, 120, 240, 480, 960, 1800, 1800] {
+        let epoch = routes.begin_attempt("flapping", now).unwrap();
+        assert!(routes.publish(
+            "flapping",
+            epoch,
+            "http://127.0.0.1:6".into(),
+            DirectGuard::default()
+        ));
+        let lost = now + Duration::from_secs(40);
+        routes.mark_disconnected("flapping", epoch, lost);
+        let delay = Duration::from_secs(seconds);
+        assert!(
+            routes
+                .begin_attempt("flapping", lost + delay - Duration::from_nanos(1))
+                .is_none(),
+            "re-punched before {seconds}s"
+        );
+        now = lost + delay;
+    }
+    let epoch = routes.begin_attempt("flapping", now).unwrap();
+    assert!(routes.publish(
+        "flapping",
+        epoch,
+        "http://127.0.0.1:6".into(),
+        DirectGuard::default()
+    ));
+    let lost = now + DIRECT_STABLE_HOLD;
+    routes.mark_disconnected("flapping", epoch, lost);
+    assert!(routes
+        .begin_attempt("flapping", lost + RETRY_BASE - Duration::from_nanos(1))
+        .is_none());
+    assert!(
+        routes
+            .begin_attempt("flapping", lost + RETRY_BASE)
+            .is_some(),
+        "a route that held starts the next run from the base"
+    );
 }
 
 #[test]
@@ -248,4 +296,33 @@ async fn guard_drop_aborts_tracked_tasks() {
     guard.track(task.abort_handle());
     drop(guard);
     assert!(task.await.unwrap_err().is_cancelled());
+}
+
+/// `notify_waiters` leaves no permit, so a change that lands while a worker is negotiating
+/// (not yet waiting) must still end that worker's next wait at once.
+#[tokio::test]
+async fn a_network_change_during_negotiation_is_not_lost() {
+    let routes = DirectRoutes::new();
+    let mut seen = network_epoch();
+    routes.clear_backoff_all();
+    let woke = tokio::time::timeout(
+        Duration::from_secs(5),
+        sleep_unless_network_changed(RETRY_MAX, &mut seen),
+    )
+    .await
+    .expect("a change the worker missed ends its wait");
+    assert!(woke);
+}
+
+#[test]
+fn clearing_one_hosts_backoff_leaves_the_others() {
+    let routes = DirectRoutes::new();
+    let now = Instant::now();
+    for host in ["missed", "other"] {
+        let epoch = routes.begin_attempt(host, now).unwrap();
+        routes.fail(host, epoch, now);
+    }
+    routes.clear_backoff("missed");
+    assert!(routes.begin_attempt("missed", now).is_some());
+    assert!(routes.begin_attempt("other", now).is_none());
 }

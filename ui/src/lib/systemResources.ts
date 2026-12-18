@@ -70,28 +70,6 @@ export function resourceHosts(hosts: Readonly<Record<string, HostEndpoint>>): Ho
     .sort((a, b) => (a.displayName ?? a.name).localeCompare(b.displayName ?? b.name));
 }
 
-/**
- * An SSH host is sampled over its own connection instead of a paired gateway.
- *
- * A disabled host cannot be dialled, so it is left out rather than rendered as unreachable, and
- * a host whose machine is already paired is excluded: one machine must not appear twice with its
- * numbers split across two rows.
- */
-export function sshResourceHosts(
-  hosts: readonly SshHost[],
-  pairedNames: Iterable<string> = [],
-): SshHost[] {
-  const taken = new Set<string>();
-  for (const name of pairedNames) {
-    const normalized = name.trim().toLowerCase();
-    if (normalized !== "") taken.add(normalized);
-  }
-  return hosts
-    .filter((host) => !host.disabled && !taken.has(host.label.trim().toLowerCase()))
-    .slice()
-    .sort((a, b) => a.label.localeCompare(b.label));
-}
-
 /** Routes to `cmd_ssh_host_resources`; a host that fails is unknown, never idle. */
 export async function fetchSshResources(
   host: Pick<SshHost, "id">,

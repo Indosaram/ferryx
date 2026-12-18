@@ -35,7 +35,7 @@ const KIND_ICON: Record<ActionKind, { icon: LucideIcon; label: string; tone: str
  * One timeline entry: kind icon on the rail, the summary with its times, then Why (the basis,
  * folded) and Undo. The rail runs from this icon to the next entry's; the last entry has none.
  */
-function LogLine({ line, touch, onUndo }: { line: ActionLogLine; touch?: boolean; onUndo: (id: number) => void }) {
+export function LogLine({ line, touch, onUndo }: { line: ActionLogLine; touch?: boolean; onUndo: (id: number) => void }) {
   const [why, setWhy] = useState(false);
   const basisId = useId();
   const kind = KIND_ICON[line.kind];

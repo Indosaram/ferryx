@@ -9,6 +9,9 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
 pub const MAX_CONCURRENT_BRIDGE_STREAMS: usize = 128;
+/// How long a closed connection's TCP bridge waits for its streams to reset their peers before
+/// aborting the ones still stuck on a local write.
+const STREAM_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -106,6 +109,10 @@ pub fn bridge_tcp_listener_to_quic(
             tokio::select! {
                 _ = connection.closed() => {
                     tracing::debug!("QUIC connection closed, stopping TCP bridge listener");
+                    // Each stream sees the loss on its own and resets its TCP peer; dropping the
+                    // set first would abort them, and an aborted stream closes with a clean FIN.
+                    let drained = async { while join_set.join_next().await.is_some() {} };
+                    let _ = tokio::time::timeout(STREAM_DRAIN_BUDGET, drained).await;
                     break;
                 }
                 accept_res = listener.accept() => {
@@ -198,15 +205,32 @@ async fn forward_quic_to_tcp(
     Ok(())
 }
 
+/// Carries one local TCP connection over a new QUIC stream. When the QUIC side fails (the direct
+/// path died under the stream), the TCP peer gets a reset, not the clean FIN it gets when the far
+/// end finishes: a FIN reads as a complete, possibly empty, answer, while a reset is a transport
+/// error the local client fails over on.
 async fn forward_tcp_to_quic(
-    tcp_stream: TcpStream,
+    mut tcp_stream: TcpStream,
     connection: Connection,
+) -> Result<(), BridgeError> {
+    let result = pump_tcp_over_quic(&mut tcp_stream, &connection).await;
+    if result.is_err() {
+        if let Err(error) = tcp_stream.set_zero_linger() {
+            tracing::debug!(%error, "direct bridge could not arm a TCP reset");
+        }
+    }
+    result
+}
+
+async fn pump_tcp_over_quic(
+    tcp_stream: &mut TcpStream,
+    connection: &Connection,
 ) -> Result<(), BridgeError> {
     let (mut send_stream, mut recv_stream) = connection
         .open_bi()
         .await
         .map_err(|e| BridgeError::QuicStream(e.to_string()))?;
-    let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
+    let (mut tcp_read, mut tcp_write) = tcp_stream.split();
 
     let tcp_to_quic = async {
         let mut buf = [0u8; 16384];

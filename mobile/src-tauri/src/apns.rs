@@ -89,9 +89,10 @@ pub const NATIVE_PENDING_OPEN_URLS_KEY: &str = "__ferryxPendingOpenUrls";
 /// The window event carrying `{ captured: bool }` when screen recording or mirroring toggles.
 pub const SCREEN_CAPTURE_EVENT: &str = "ferryx:screen-capture-changed";
 
-const TAP_URL_PREFIXES: [&str; 3] = [
+const TAP_URL_PREFIXES: [&str; 4] = [
     "/?panel=decision&session=",
     "/?panel=session&session=",
+    "/?panel=chat&thread=",
     "/#/supervisor?session=",
 ];
 /// The hub's link that opens the decision panel without naming a card.
@@ -99,10 +100,11 @@ const PANEL_ONLY_TAP_URL: &str = "/?panel=decision";
 const MAX_TAP_URL_LEN: usize = 2048;
 
 /// Accepts only the relative links the hub mints (`push_policy::{decision,session}_deep_link`,
-/// plus the legacy `/#/supervisor?session=` form). The session value must be form-urlencoded
-/// ASCII whose escapes decode to printable ASCII, so a scheme (`javascript:`, `https://`), a
-/// protocol-relative `//host`, a raw or escaped control character, and any bidi override are all
-/// refused before the link reaches the page.
+/// `push_policy::supervisor_chat_deep_link`, plus the legacy `/#/supervisor?session=` form). The
+/// session or thread value must be form-urlencoded ASCII whose escapes decode to printable ASCII,
+/// so a scheme (`javascript:`, `https://`), a protocol-relative `//host`, a raw or escaped control
+/// character, and any bidi override are all refused before the link reaches the page. Hub thread
+/// ids (`thr-<uuid>`) and caller-chosen ones (percent-encoded by the hub) both pass that rule.
 pub fn validate_tap_url(raw: &str) -> Option<String> {
     if raw.len() > MAX_TAP_URL_LEN {
         return None;
@@ -110,11 +112,11 @@ pub fn validate_tap_url(raw: &str) -> Option<String> {
     if raw == PANEL_ONLY_TAP_URL {
         return Some(raw.to_owned());
     }
-    let session = TAP_URL_PREFIXES.iter().find_map(|prefix| raw.strip_prefix(prefix))?;
-    session_value_is_safe(session).then(|| raw.to_owned())
+    let value = TAP_URL_PREFIXES.iter().find_map(|prefix| raw.strip_prefix(prefix))?;
+    link_value_is_safe(value).then(|| raw.to_owned())
 }
 
-fn session_value_is_safe(value: &str) -> bool {
+fn link_value_is_safe(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -1015,6 +1017,9 @@ mod tests {
             "/?panel=session&session=mac%3As1",
             "/#/supervisor?session=mac%3As1",
             "/?panel=decision",
+            "/?panel=chat&thread=thr-123",
+            "/?panel=chat&thread=thr-0b8f6c2e-4d1a-4f7e-9c3b-5a2d7e1f8c90",
+            "/?panel=chat&thread=thr+a%2Fb",
         ] {
             assert_eq!(validate_tap_url(url).as_deref(), Some(url), "{url}");
         }
@@ -1031,6 +1036,14 @@ mod tests {
             "/?panel=decision&session=a%3",
             "/?panel=other&session=a%3Ab",
             " /?panel=decision&session=a%3Ab",
+            "/?panel=chat",
+            "/?panel=chat&thread=",
+            "/?panel=chat&session=mac%3As1",
+            "/?panel=chat&thread=thr-1&next=https://evil.test",
+            "/?panel=chat&thread=thr-1#https://evil.test",
+            "/?panel=chat&thread=thr%0A1",
+            "/?panel=chat&thread=thr\u{202e}1",
+            "//evil.test/?panel=chat&thread=thr-1",
         ] {
             assert_eq!(validate_tap_url(url), None, "{url:?}");
         }

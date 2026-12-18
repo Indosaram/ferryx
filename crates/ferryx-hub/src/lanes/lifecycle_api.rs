@@ -39,7 +39,8 @@ type Reply = (StatusCode, Json<Value>);
 /// Desktop IPC uses the same handlers and wire bodies as HTTP, against the daemon-owned pool.
 /// This is deliberately limited to the lifecycle surface, not a general HTTP proxy.
 pub async fn desktop_request(pool: SqlitePool, operation: &str, body: Value) -> (u16, Value) {
-    let state = State(HttpState::new(pool, std::path::PathBuf::new()));
+    let memory = crate::sync::MemoryStore::from_hub_pool(pool.clone());
+    let state = State(HttpState::new(pool, memory, std::path::PathBuf::new()));
     let reply = match operation {
         "read" => read(state).await,
         "apply" => match serde_json::from_value(body) {
@@ -362,7 +363,11 @@ mod tests {
     /// handlers. The Host guard needs a loopback Host; a POST with no Origin is same-origin and
     /// passes, which is exactly how the desktop's fetch arrives.
     fn mounted(pool: SqlitePool) -> Router {
-        crate::http::router(pool, std::env::temp_dir())
+        crate::http::router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool),
+            std::env::temp_dir(),
+        )
     }
 
     /// The prefix `crate::http::router` nests this surface at, and the same string the desktop's

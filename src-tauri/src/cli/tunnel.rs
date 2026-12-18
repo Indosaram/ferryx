@@ -135,6 +135,47 @@ fn report_err(json_mode: bool, code: &str, message: &str, exit_code: i32) -> i32
     exit_code
 }
 
+/// How long a forward waits after a failed accept before it accepts again.
+const ACCEPT_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// One forwarded connection that failed while the tunnel keeps running. It goes to stderr in
+/// both modes: with `--json`, stdout carries only the ready line.
+fn report_connection_error(json_mode: bool, code: &str, message: &str) {
+    if json_mode {
+        eprintln!(
+            "{}",
+            json!({ "ok": false, "event": "connection", "code": code, "message": message })
+        );
+    } else {
+        eprintln!("ferryx-cli tunnel ({code}): {message}");
+    }
+}
+
+/// The code and message of a forward attach the daemon refused, read from its structured
+/// answer; `None` when the attach succeeded.
+fn attach_failure(response: Result<DaemonResponse, String>) -> Option<(String, String)> {
+    match response {
+        Ok(DaemonResponse::PairedTcpForwardAttachOk) => None,
+        Ok(DaemonResponse::PairedHostOperationError { error }) => {
+            let message = error
+                .machine_error
+                .as_ref()
+                .map(|machine| machine.message.clone())
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| error.code.clone());
+            Some((error.code, message))
+        }
+        Ok(DaemonResponse::Error { message, code, .. }) => {
+            Some((code.unwrap_or_else(|| "INTERNAL".into()), message))
+        }
+        Ok(other) => Some((
+            "INTERNAL".into(),
+            format!("unexpected attach response: {other:?}"),
+        )),
+        Err(message) => Some(("INTERNAL".into(), message)),
+    }
+}
+
 async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
     let json_mode = cmd.json;
     let stream = match connect_daemon().await {
@@ -176,13 +217,9 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
         }
         Err(msg) => return report_err(json_mode, "INTERNAL", &msg, EXIT_FAILURE),
     };
-    let Some(host) = crate::cli::exec::resolve_host(&hosts, &cmd.host) else {
-        return report_err(
-            json_mode,
-            "NOT_FOUND",
-            &format!("no paired host named {}", cmd.host),
-            EXIT_NOT_FOUND,
-        );
+    let host = match crate::cli::host_ref::resolve_host(&hosts, &cmd.host) {
+        Ok(host) => host,
+        Err(miss) => return report_err(json_mode, miss.code, &miss.message, miss.exit_code()),
     };
     if host.auth_status != AuthStatus::Paired {
         return report_err(
@@ -298,20 +335,41 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
         let host = Arc::clone(&host);
         tasks.push(tokio::spawn(async move {
             loop {
-                let Ok((mut client_tcp, _)) = listener.accept().await else {
-                    break;
+                let (mut client_tcp, peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // A failed accept (a reset handshake, a full fd table) ends one client,
+                        // not the forward. The pause keeps a persistent failure from spinning.
+                        report_connection_error(
+                            json_mode,
+                            "ACCEPT_FAILED",
+                            &format!("accept on {}:{}: {error}", spec.bind_addr, spec.local_port),
+                        );
+                        tokio::time::sleep(ACCEPT_RETRY_PAUSE).await;
+                        continue;
+                    }
                 };
                 let _ = client_tcp.set_nodelay(true);
                 let host = Arc::clone(&host);
                 let remote_host = spec.remote_host.clone();
                 let remote_port = spec.remote_port;
                 tokio::spawn(async move {
-                    let Ok(daemon) = connect_daemon().await else {
-                        return;
+                    let target = format!("{peer} -> {remote_host}:{remote_port}");
+                    let daemon = match connect_daemon().await {
+                        Ok(daemon) => daemon,
+                        Err((value, _)) => {
+                            let code = value["code"].as_str().unwrap_or("NOT_FOUND");
+                            let detail = value["message"].as_str().unwrap_or("no daemon");
+                            let message = format!("{target}: {detail}");
+                            report_connection_error(json_mode, code, &message);
+                            return;
+                        }
                     };
                     let (read_half, mut write_half) = tokio::io::split(daemon);
                     let mut reader = tokio::io::BufReader::new(read_half);
-                    if handshake(&mut reader, &mut write_half).await.is_err() {
+                    if let Err(detail) = handshake(&mut reader, &mut write_half).await {
+                        let message = format!("{target}: {detail}");
+                        report_connection_error(json_mode, "INTERNAL", &message);
                         return;
                     }
                     let resp = exchange(
@@ -325,7 +383,9 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
                         },
                     )
                     .await;
-                    if !matches!(resp, Ok(DaemonResponse::PairedTcpForwardAttachOk)) {
+                    if let Some((code, detail)) = attach_failure(resp) {
+                        let message = format!("{target}: {detail}");
+                        report_connection_error(json_mode, &code, &message);
                         return;
                     }
                     let mut daemon_stream = tokio::io::join(reader.into_inner(), write_half);
@@ -367,5 +427,21 @@ mod tests {
         assert_eq!(two.remote_port, 3000);
 
         assert!(parse_forward_spec("8080:127.0.0.1:0").is_err());
+    }
+
+    #[test]
+    fn a_refused_attach_is_reported_with_its_code() {
+        assert_eq!(
+            attach_failure(Ok(DaemonResponse::PairedTcpForwardAttachOk)),
+            None
+        );
+        let refused = attach_failure(Ok(DaemonResponse::PairedHostOperationError {
+            error: crate::paired_host::client::ClientError::local("HOST_UNAVAILABLE"),
+        }));
+        let code = "HOST_UNAVAILABLE".to_string();
+        assert_eq!(refused, Some((code.clone(), code)));
+        let lost = attach_failure(Err("the daemon closed the connection".into()))
+            .expect("a lost daemon is a failure");
+        assert_eq!(lost.0, "INTERNAL");
     }
 }

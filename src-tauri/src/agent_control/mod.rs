@@ -548,8 +548,9 @@ impl TeamMachineOp {
 
 /// The capability a peer must advertise before this operation is sent.
 ///
-/// Local list/read/send/answer/stop stay on `agentControlV1`. Anything that crosses a host,
-/// or that reads the observer stream, requires `agentControlRemoteV1`.
+/// Local list/read/send/answer/stop stay on `agentControlV1`, anything that crosses a host
+/// requires `agentControlRemoteV1`, and the observer stream (`wait`, `events`) requires the
+/// epoch cursor wherever it runs.
 pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'static str {
     if let Some(team) = op.team_machine_op() {
         return team.capability();
@@ -579,12 +580,7 @@ pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'stat
     ) {
         return AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY;
     }
-    if host_id.is_some()
-        || matches!(
-            op,
-            AgentControlOp::Wait { .. } | AgentControlOp::Events { .. }
-        )
-    {
+    if host_id.is_some() {
         AGENT_CONTROL_REMOTE_CAPABILITY
     } else {
         AGENT_CONTROL_CAPABILITY
@@ -727,7 +723,8 @@ pub fn exit_code_for(code: &str) -> i32 {
         | "AGENT_NOT_INSTALLED"
         | "DAEMON_DRAINING"
         | "DAEMON_RETIRING"
-        | "HANDOVER_BUSY" => EXIT_REFUSED,
+        | "HANDOVER_BUSY"
+        | crate::cli::host_ref::AMBIGUOUS_HOST => EXIT_REFUSED,
         _ => EXIT_OTHER,
     }
 }

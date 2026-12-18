@@ -21,6 +21,9 @@ import {
   withoutDecisionParams,
 } from "./decisionDeepLink";
 
+const tauriCore = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => tauriCore);
+
 const ORIGIN = "https://phone.example.test";
 
 describe("parseDecisionLink", () => {
@@ -382,5 +385,116 @@ describe("foreground alerts", () => {
     worker.post({ type: "ferryx:open-url", url: "/?panel=decision" });
     expect(onAlert).toHaveBeenCalledTimes(1);
     expect(onAlert).toHaveBeenCalledWith({ title: "t", body: "b", state: "error", url: "/?panel=session&session=mac%3As1" });
+  });
+});
+
+describe("supervisor chat links", () => {
+  const CHAT = "/?panel=chat&thread=thr-123";
+  const host = window as unknown as Record<string, unknown>;
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/");
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, "serviceWorker");
+    Reflect.deleteProperty(host, NATIVE_PENDING_OPEN_URLS_KEY);
+    Reflect.deleteProperty(host, "__TAURI_INTERNALS__");
+    tauriCore.invoke.mockReset();
+    vi.restoreAllMocks();
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("reads the thread the hub's chat push names, and nothing else", () => {
+    expect(parseDecisionLink(CHAT, ORIGIN)).toEqual({ sessionRef: null, panel: "chat", threadId: "thr-123" });
+    // push_policy::supervisor_chat_deep_link form-encodes a caller-chosen id.
+    expect(parseDecisionLink("/?panel=chat&thread=thr+a%2Fb", ORIGIN)).toEqual({ sessionRef: null, panel: "chat", threadId: "thr a/b" });
+    for (const bad of [
+      "/?panel=chat",
+      "/?panel=chat&thread=",
+      "/?panel=chat&session=mac%3As1",
+      "/?panel=chat&thread=%20thr-1",
+      "/?panel=chat&thread=thr%0A1",
+      "/?panel=chat&thread=thr%E2%80%AE1",
+      "https://evil.example/?panel=chat&thread=thr-123",
+      "//evil.example/?panel=chat&thread=thr-123",
+    ]) {
+      expect(parseDecisionLink(bad, ORIGIN), bad).toBeNull();
+    }
+  });
+
+  it("strips the thread only from a chat link", () => {
+    expect(withoutDecisionParams("?panel=chat&thread=thr-123&keep=1")).toBe("?keep=1");
+    expect(withoutDecisionParams("?panel=decision&session=mac%3As1&thread=keep")).toBe("?thread=keep");
+  });
+
+  it("opens the thread a cold start was launched on from the tapped URL and strips the link", () => {
+    window.history.replaceState(null, "", `${CHAT}&keep=1`);
+    installWorker();
+    const onLink = vi.fn();
+    const { result } = renderHook(() => useDecisionDeepLink(onLink));
+    const focus = { sessionRef: null, seq: 1, panel: "chat", threadId: "thr-123" };
+    expect(result.current.focus).toEqual(focus);
+    expect(onLink).toHaveBeenCalledTimes(1);
+    expect(onLink).toHaveBeenCalledWith(focus);
+    expect(window.location.search).toBe("?keep=1");
+  });
+
+  it("opens the thread a cold-launch tap queued for the page before it listened", () => {
+    host[NATIVE_PENDING_OPEN_URLS_KEY] = [CHAT];
+    const { result } = renderHook(() => useDecisionDeepLink());
+    expect(result.current.focus).toEqual({ sessionRef: null, seq: 1, panel: "chat", threadId: "thr-123" });
+    expect(host[NATIVE_PENDING_OPEN_URLS_KEY]).toEqual([]);
+  });
+
+  it("opens the thread the native shell kept for a cold launch (take_pending_notification_url)", async () => {
+    host.__TAURI_INTERNALS__ = {};
+    tauriCore.invoke.mockResolvedValueOnce(CHAT);
+    let linked: (focus: unknown) => void = () => {};
+    const followed = new Promise((resolve) => {
+      linked = resolve;
+    });
+    const { result } = renderHook(() => useDecisionDeepLink((focus) => linked(focus)));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const focus = await act(() =>
+      Promise.race([
+        followed,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("no link followed")), 5_000);
+        }),
+      ]),
+    );
+    clearTimeout(timer);
+    expect(tauriCore.invoke).toHaveBeenCalledWith("take_pending_notification_url");
+    expect(focus).toEqual({ sessionRef: null, seq: 1, panel: "chat", threadId: "thr-123" });
+    expect(result.current.focus).toEqual(focus);
+  });
+
+  it("follows a warm tap from the native shell and the service worker through the one listener", () => {
+    const added = vi.spyOn(window, "addEventListener");
+    const worker = installWorker();
+    const onLink = vi.fn();
+    const { result } = renderHook(() => useDecisionDeepLink(onLink));
+    expect(added.mock.calls.filter(([type]) => type === NATIVE_OPEN_URL_EVENT)).toHaveLength(1);
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(NATIVE_OPEN_URL_EVENT, { detail: { url: CHAT } }));
+    });
+    expect(result.current.focus).toEqual({ sessionRef: null, seq: 1, panel: "chat", threadId: "thr-123" });
+    worker.post({ type: "ferryx:open-url", url: "/?panel=chat&thread=thr-456" });
+    expect(result.current.focus).toEqual({ sessionRef: null, seq: 2, panel: "chat", threadId: "thr-456" });
+    expect(onLink).toHaveBeenCalledTimes(2);
+  });
+
+  it("is never spent by the decision panel, which names no card for it", () => {
+    const acknowledge = vi.fn();
+    const focus = { sessionRef: null, seq: 3, panel: "chat" as const, threadId: "thr-123" };
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(DecisionFocusContext.Provider, { value: { focus, acknowledge } }, children);
+    const { result } = renderHook(() => useFocusedDecision(["mac:s1"]), { wrapper });
+    expect(result.current).toBeNull();
+    expect(acknowledge).not.toHaveBeenCalled();
+  });
+
+  it("keeps a chat link on an in-app alert chip", () => {
+    expect(parseForegroundAlert({ type: FOREGROUND_ALERT_MESSAGE, title: "Supervisor replied", body: "b", state: "finished", url: CHAT })?.url).toBe(CHAT);
   });
 });

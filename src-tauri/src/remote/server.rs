@@ -4,6 +4,12 @@ pub(crate) mod agent_control_service;
 mod machine_owner_socket;
 #[path = "supervisor_api.rs"]
 pub(crate) mod supervisor_api;
+#[path = "supervisor_chat_api.rs"]
+pub(crate) mod supervisor_chat_api;
+#[path = "supervisor_chat_peer_api.rs"]
+pub(crate) mod supervisor_chat_peer_api;
+#[path = "supervisor_memory_peer_api.rs"]
+pub(crate) mod supervisor_memory_peer_api;
 #[path = "voice_api.rs"]
 pub(crate) mod voice_api;
 use crate::remote::auth::{AuthError, DeviceAccessScope, DeviceInfo, DevicePermission};
@@ -1373,12 +1379,23 @@ async fn get_workspace_state(
 
     if let Some(services) = state.machine_services.as_ref() {
         for tab in active_context.terminal_tabs.iter_mut() {
+            let Some(session_id) = tab.session_id.as_deref() else {
+                continue;
+            };
+            if session_id.starts_with("standby:") {
+                continue;
+            }
             if tab.activity_state.is_none() {
-                if let Some(session_id) = tab.session_id.as_deref() {
-                    if !session_id.starts_with("standby:") {
-                        tab.activity_state = services.sessions.session_activity_state(session_id);
-                    }
-                }
+                tab.activity_state = services.sessions.session_activity_state(session_id);
+            }
+            // The desktop names a pane's agent only once its activity says so; the daemon
+            // already knows it from the process table. The phone's chat needs that name to read
+            // the agent's transcript, so an unnamed live pane takes the daemon's, and a name the
+            // daemon saw exit is dropped rather than left to show a stopped agent as running.
+            if services.sessions.session_agent_released(session_id) {
+                tab.agent_type = None;
+            } else if tab.agent_type.is_none() && tab.running != Some(false) {
+                tab.agent_type = services.sessions.session_agent_type(session_id);
             }
         }
     }
@@ -3605,6 +3622,8 @@ async fn handle_machine_terminal_socket(
     let send_mirror = mirror.clone();
     let send_grid_notify = Arc::clone(&grid_notify);
     let send = async {
+        // Output drained in one go; emptied before the next wait.
+        let mut batch = Vec::new();
         loop {
             let next = tokio::select! {
                 biased;
@@ -3665,7 +3684,14 @@ async fn handle_machine_terminal_socket(
             };
             match next {
                 Ok(charged) => {
-                    let chunk = &charged.value;
+                    // Output already queued joins this chunk: one authority check, and for a grid
+                    // viewer one frame, per batch instead of per chunk. Nothing waits for more
+                    // output, so echo latency is unchanged. An overflow or close met while
+                    // draining is reported by the next `recv`.
+                    batch.push(charged);
+                    while let Ok(Some(queued)) = output.try_recv() {
+                        batch.push(queued);
+                    }
                     if services
                         .sessions
                         .validate_machine_target(target)
@@ -3674,14 +3700,31 @@ async fn handle_machine_terminal_socket(
                     {
                         return;
                     }
-                    if chunk.replay_gap.is_none() && last.is_some_and(|last| chunk.sequence <= last)
-                    {
-                        continue;
-                    }
                     if let Some(mirror) = &send_mirror {
+                        // The mirror already holds every drained chunk; the chunks only decide
+                        // whether the frame is full and how far the viewer has read.
+                        let mut fresh = false;
+                        let mut full = false;
+                        for charged in &batch {
+                            let chunk = &charged.value;
+                            if chunk.replay_gap.is_none()
+                                && last.is_some_and(|last| chunk.sequence <= last)
+                            {
+                                continue;
+                            }
+                            fresh = true;
+                            full |= chunk.replay_gap.is_some();
+                            last = Some(chunk.sequence);
+                        }
+                        // The frame is charged on its own, so the chunks give their charges back
+                        // first.
+                        batch.clear();
+                        if !fresh {
+                            continue;
+                        }
                         let frame_res = {
                             let mut m = mirror.lock();
-                            if chunk.replay_gap.is_some() {
+                            if full {
                                 m.full_frame()
                             } else {
                                 m.frame()
@@ -3704,31 +3747,38 @@ async fn handle_machine_terminal_socket(
                         }
                         drop(_permit);
                     } else {
-                        let Ok(frame) = encode_frame(
-                            Metadata::Output {
-                                sequence: chunk.sequence,
-                                gap: chunk.replay_gap.as_ref().map(|g| ReplayGap {
-                                    requested_after_sequence: g.requested_after_sequence,
-                                    available_from_sequence: g.available_from_sequence,
-                                }),
-                            },
-                            &chunk.bytes,
-                            false,
-                        ) else {
-                            return;
-                        };
-                        let Ok(frame) = machine_frame(frame, chunk.bytes.len()) else {
-                            return;
-                        };
-                        if machine_send(&mut sender, frame, &mut termination)
-                            .await
-                            .is_err()
-                        {
-                            return;
+                        for charged in batch.drain(..) {
+                            let chunk = &charged.value;
+                            if chunk.replay_gap.is_none()
+                                && last.is_some_and(|last| chunk.sequence <= last)
+                            {
+                                continue;
+                            }
+                            let Ok(frame) = encode_frame(
+                                Metadata::Output {
+                                    sequence: chunk.sequence,
+                                    gap: chunk.replay_gap.as_ref().map(|g| ReplayGap {
+                                        requested_after_sequence: g.requested_after_sequence,
+                                        available_from_sequence: g.available_from_sequence,
+                                    }),
+                                },
+                                &chunk.bytes,
+                                false,
+                            ) else {
+                                return;
+                            };
+                            let Ok(frame) = machine_frame(frame, chunk.bytes.len()) else {
+                                return;
+                            };
+                            if machine_send(&mut sender, frame, &mut termination)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            last = Some(chunk.sequence);
                         }
                     }
-                    last = Some(chunk.sequence);
-                    drop(charged);
                 }
                 Err(crate::terminal::output_hub::machine_output::MachineOutputError::Overflow) => {
                     return
@@ -6367,6 +6417,7 @@ fn gateway_capability_names(
         capabilities.push(super::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(super::resources_api::RESOURCE_USAGE_CAPABILITY);
         capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
+        capabilities.push(GIT_ROOT_CHECKOUT_CAPABILITY);
         if terminal_ready {
             capabilities.push("terminalCreateV1");
             capabilities.push("terminalStreamV1");
@@ -6378,7 +6429,9 @@ fn gateway_capability_names(
             capabilities.push(super::dag_api::DAG_STREAM_CAPABILITY);
         }
         // The forwarded RPC socket needs nothing but the machine Control scope this branch
-        // already requires: it is the plainest route in the set, not the heaviest.
+        // already requires: it is the plainest route in the set, not the heaviest. Only a unix
+        // host has a socket to forward to; elsewhere the route only answers a close.
+        #[cfg(unix)]
         capabilities.push(super::cloud_socket::SOCKET_FORWARD_CAPABILITY);
         capabilities.push(super::exec_api::EXEC_CAPABILITY);
         capabilities.push(super::tcp_forward::TCP_FORWARD_CAPABILITY);
@@ -6396,11 +6449,16 @@ fn gateway_capability_names(
         capabilities.push(super::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
         // One browser command per request, on the same backend the remote UI already drives.
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
+        // A paired desktop opens Structured Chat beside one of this host's panes and drives it
+        // here; the routes already require this branch's machine Control scope for every write.
+        capabilities.push(super::structured_chat_forward::STRUCTURED_CHAT_CAPABILITY);
         if supervisor {
             capabilities.push(supervisor_api::SUPERVISOR_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+            capabilities.push(supervisor_api::SUPERVISOR_CHAT_PEER_CAPABILITY);
+            capabilities.push(supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY);
         }
     } else if control && terminal_ready {
         capabilities.extend(reference_chat_control_capabilities());
@@ -6557,6 +6615,24 @@ mod gateway_capability_name_tests {
         );
         assert!(
             !gateway_capability_names(true, false, true, true, true, true).contains(&capability)
+        );
+    }
+
+    #[test]
+    fn only_machine_control_is_offered_structured_chat_for_a_paired_pane() {
+        let capability = crate::remote::structured_chat_forward::STRUCTURED_CHAT_CAPABILITY;
+        assert_eq!(capability, "structuredChatV1");
+        assert!(
+            gateway_capability_names(true, true, true, false, false, false).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(true, true, false, true, true, true).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(true, false, true, true, true, true).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(false, true, true, true, true, true).contains(&capability)
         );
     }
 
@@ -7028,6 +7104,7 @@ async fn worktree_list_boundary(
                 crate::remote::machine_protocol::Worktree {
                     workspace_id: ws_id.clone(),
                     managed: identity.is_some(),
+                    root: row.path == manager_clone.repo_root(),
                     identity,
                     path: row.path.to_string_lossy().into_owned(),
                     head: row.head,
@@ -7062,6 +7139,8 @@ async fn worktree_list_boundary(
                 let worktrees = vec![crate::remote::machine_protocol::Worktree {
                     workspace_id: workspace_id.clone(),
                     managed: false,
+                    // An SSH project's checkout lives on another host: no local git write.
+                    root: false,
                     identity: None,
                     path: project.repo_root.clone(),
                     head: String::new(),
@@ -7826,6 +7905,7 @@ mod file_read_session_base_tests {
                     running: true,
                     cols: 80,
                     rows: 24,
+                    hub_owned: false,
                 })
             })
         }
@@ -9757,7 +9837,7 @@ impl reference_prompts::ReferenceAnswerScreenReader for ReferenceGatewayScreenRe
 }
 
 /// The HTTP status a frozen ScopeErrorCode maps to on this gateway.
-fn reference_chat_status(code: ScopeErrorCode) -> StatusCode {
+pub(crate) fn reference_chat_status(code: ScopeErrorCode) -> StatusCode {
     match code {
         ScopeErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
         ScopeErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
@@ -9777,7 +9857,7 @@ fn reference_chat_status(code: ScopeErrorCode) -> StatusCode {
 }
 
 /// The wire string a frozen ScopeErrorCode carries.
-fn reference_chat_wire_code(code: ScopeErrorCode) -> &'static str {
+pub(crate) fn reference_chat_wire_code(code: ScopeErrorCode) -> &'static str {
     match code {
         ScopeErrorCode::InvalidRequest => "INVALID_REQUEST",
         ScopeErrorCode::Unauthorized => "UNAUTHORIZED",
@@ -9840,7 +9920,8 @@ pub(crate) fn reference_chat_refusal_reply(
             message: error.message.clone(),
             retryable: error.retryable,
             request_id: uuid::Uuid::new_v4().to_string(),
-            details: serde_json::Map::new(),
+            // A forwarded refusal names the owning host and its cause here.
+            details: error.details.as_object().cloned().unwrap_or_default(),
         },
     };
     crate::daemon::protocol::DesktopReferenceChatReply {
@@ -12733,7 +12814,7 @@ use crate::structured_chat::{
 
 /// The largest structured-chat body a route reads off the wire. Text and attachment paths only;
 /// file bytes are never uploaded here.
-const STRUCTURED_CHAT_BODY_MAX: usize = 256 * 1024;
+pub(crate) const STRUCTURED_CHAT_BODY_MAX: usize = 256 * 1024;
 
 /// The store every structured-chat route shares, opened lazily on the async path.
 async fn structured_chat_store() -> Result<&'static Arc<StructuredChatStore>, Refusal> {
@@ -12744,6 +12825,15 @@ async fn structured_chat_store() -> Result<&'static Arc<StructuredChatStore>, Re
         .await
         // `Refusal` is pointer-sized, so the route handlers keep a small error type.
         .map_err(|error| Refusal::from(structured_chat_error(error)))
+}
+
+/// The store the routes share, for a test that stands a session in it without a provider.
+#[cfg(test)]
+pub(crate) async fn structured_chat_test_store() -> &'static Arc<StructuredChatStore> {
+    match structured_chat_store().await {
+        Ok(store) => store,
+        Err(_) => panic!("the structured-chat store must open"),
+    }
 }
 
 /// The HTTP status a structured-chat failure maps to.
@@ -12826,11 +12916,23 @@ async fn structured_chat_create(
     let mut body: CreateSessionBody = structured_chat_body(request).await?;
     structured_chat_bind_terminal(state.session_backend.as_ref(), &mut body).await?;
     let store = structured_chat_store().await?;
+    let extra_roots = structured_chat_workspace_roots(&state).await;
+    let summary = store
+        .create_session_with_roots(&body, &extra_roots)
+        .await
+        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
+    Ok(structured_chat_ok(
+        serde_json::to_value(summary).expect("summary serializes"),
+    ))
+}
+
+/// The registered workspace roots a structured chat may also run in, beside the user's home.
+async fn structured_chat_workspace_roots(state: &RemoteGatewayState) -> Vec<std::path::PathBuf> {
     let workspaces = state
         .machine_services
         .as_ref()
         .map(|services| Arc::clone(&services.workspaces));
-    let extra_roots: Vec<std::path::PathBuf> = match workspaces {
+    match workspaces {
         Some(workspaces) => crate::ipc::run_blocking(move || {
             Ok(workspaces
                 .catalog()
@@ -12853,14 +12955,185 @@ async fn structured_chat_create(
         .await
         .unwrap_or_default(),
         None => Vec::new(),
-    };
-    let summary = store
-        .create_session_with_roots(&body, &extra_roots)
+    }
+}
+
+/// POST /api/v1/structured-chat/sessions/open-for-pane
+///
+/// Opens the structured chat that sits beside one of THIS host's terminal panes, for a paired
+/// desktop that proxies the pane. The caller names the pane and the daemon incarnation it
+/// attached to, never a path: the directory is the pane's own live cwd on this host, and only its
+/// relative label goes back. A running session for the same provider in that directory is
+/// reused, so reopening never starts a second provider. A pane of another incarnation is
+/// `TARGET_EXPIRED`; an unknown or ended pane is `NOT_FOUND`.
+async fn structured_chat_open_for_pane(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Result<Response, Refusal> {
+    use super::structured_chat_forward::{OpenForPaneBody, OpenedForPane};
+    structured_chat_admit_mutation(&state, &headers).await?;
+    let body: OpenForPaneBody = structured_chat_body(request).await?;
+    let current = state
+        .daemon_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    if body.daemon_epoch.0 != current {
+        return Err(structured_chat_pane_expired(format!(
+            "the pane names daemon incarnation {}; this host is at {current}",
+            body.daemon_epoch.0
+        )));
+    }
+    structured_chat_pane_validate(&state, &body).await?;
+    let cwd =
+        structured_chat_terminal_cwd(state.session_backend.as_ref(), &body.pane_session_id).await?;
+    let extra_roots = structured_chat_workspace_roots(&state).await;
+    let (canonical, cwd_label) = {
+        let cwd = cwd.clone();
+        let roots = extra_roots.clone();
+        crate::ipc::run_blocking(move || {
+            let canonical =
+                std::fs::canonicalize(&cwd).unwrap_or_else(|_| std::path::PathBuf::from(&cwd));
+            let label = structured_chat_relative_label(&canonical, &roots);
+            Ok((canonical, label))
+        })
         .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
+        .map_err(|error| {
+            Refusal::from(structured_chat_error(
+                crate::structured_chat::StructuredChatError::Provider(error.to_string()),
+            ))
+        })?
+    };
+    // Opens for the same provider in the same directory run one at a time, so two racing for one
+    // pane cannot both find no session and start two providers. Opens for any other pane or
+    // provider never wait on this one, however long its provider takes to start.
+    let gate = open_for_pane_gate(&body.provider, &canonical);
+    let _opening = gate.lock().await;
+    let store = structured_chat_store().await?;
+    let summary = match store.running_session_for(&body.provider, &canonical).await {
+        Some(running) => running,
+        None => {
+            let create = CreateSessionBody {
+                provider: body.provider.clone(),
+                cwd,
+                terminal_session_id: Some(body.pane_session_id.clone()),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                execution_mode: None,
+                agent_name: None,
+                fast_mode: None,
+                additional_dirs: Vec::new(),
+            };
+            store
+                .create_session_with_roots(&create, &extra_roots)
+                .await
+                .map_err(|error| Refusal::from(structured_chat_error(error)))?
+        }
+    };
     Ok(structured_chat_ok(
-        serde_json::to_value(summary).expect("summary serializes"),
+        serde_json::to_value(OpenedForPane {
+            session_id: summary.session_id,
+            cwd_label,
+        })
+        .expect("an opened session serializes"),
     ))
+}
+
+/// The lock one open-for-pane holds for `provider` in the canonical directory `cwd`.
+///
+/// Every caller for the same pair gets the same lock while any of them still holds it; a pair
+/// nobody holds is dropped from the table, so the table only grows with opens in flight.
+pub(crate) fn open_for_pane_gate(provider: &str, cwd: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{LazyLock, PoisonError, Weak};
+    type Gates = std::collections::HashMap<(String, PathBuf), Weak<tokio::sync::Mutex<()>>>;
+    static GATES: LazyLock<std::sync::Mutex<Gates>> = LazyLock::new(Default::default);
+    let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    let key = (provider.to_owned(), cwd.to_path_buf());
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+/// The label a pane's directory is shown by off this host: its path under the deepest registered
+/// workspace root (`.` for the root itself), else only its final name. Never a host path.
+fn structured_chat_relative_label(
+    canonical: &std::path::Path,
+    roots: &[std::path::PathBuf],
+) -> String {
+    roots
+        .iter()
+        .filter_map(|root| {
+            let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            canonical
+                .strip_prefix(&root)
+                .ok()
+                .map(|rest| (root.components().count(), rest.to_path_buf()))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, rest)| {
+            let rest = rest.to_string_lossy().replace('\\', "/");
+            if rest.is_empty() {
+                ".".to_owned()
+            } else {
+                rest
+            }
+        })
+        .unwrap_or_else(|| {
+            canonical
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".to_owned())
+        })
+}
+
+/// The refusal a pane of another daemon incarnation earns: the caller re-attaches, never retries.
+fn structured_chat_pane_expired(message: String) -> Refusal {
+    let mut details = serde_json::Map::new();
+    details.insert("cause".into(), serde_json::Value::from("expired"));
+    Refusal::from(machine_error_with_details(
+        StatusCode::GONE,
+        "TARGET_EXPIRED",
+        &message,
+        details,
+    ))
+}
+
+/// This host's own fence: the pane must be live here in the named incarnation and owner.
+async fn structured_chat_pane_validate(
+    state: &Arc<RemoteGatewayState>,
+    body: &super::structured_chat_forward::OpenForPaneBody,
+) -> Result<(), Refusal> {
+    let services = state.machine_services.as_ref().ok_or_else(|| {
+        Refusal::from(machine_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MACHINE_SERVICE_UNAVAILABLE",
+        ))
+    })?;
+    let identity = load_gateway_identity(Arc::clone(state)).await?;
+    let target = crate::remote::machine_protocol::RemoteTerminalTarget {
+        machine_id: identity.machine_id,
+        daemon_epoch: body.daemon_epoch,
+        session_id: body.pane_session_id.clone(),
+    };
+    match services.sessions.validate_machine_target(&target).await {
+        Ok(_) => Ok(()),
+        Err(code) => Err(match code.as_str() {
+            "STALE_EPOCH" | "SESSION_OWNERSHIP_CHANGED" => structured_chat_pane_expired(format!(
+                "this host no longer serves that pane: {code}"
+            )),
+            "MACHINE_SERVICE_UNAVAILABLE" => Refusal::from(machine_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MACHINE_SERVICE_UNAVAILABLE",
+            )),
+            _ => Refusal::from(structured_chat_error(
+                crate::structured_chat::StructuredChatError::NotFound,
+            )),
+        }),
+    }
 }
 
 /// The directory a chat opened beside a host terminal runs in: the shell's live cwd, else the
@@ -13991,17 +14264,35 @@ async fn agent_history_search_route(
 fn worktree_write_target<T: serde::de::DeserializeOwned>(
     body: TeamBody,
 ) -> Result<(String, String, T), Response> {
+    match checkout_write_target(body)? {
+        (workspace_id, Some(slug), request) => Ok((workspace_id, slug, request)),
+        (_, None, _) => Err(machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST")),
+    }
+}
+
+/// Advertised by a host whose remote commit and push accept a body without `slug`: the write
+/// then targets the workspace's own root checkout.
+pub(crate) const GIT_ROOT_CHECKOUT_CAPABILITY: &str = "gitRootCheckout";
+
+/// [`worktree_write_target`] for a commit or push, which may also target the workspace's root
+/// checkout: an absent (or null) `slug` names that root, never any other path. An empty or
+/// non-string slug is still refused.
+fn checkout_write_target<T: serde::de::DeserializeOwned>(
+    body: TeamBody,
+) -> Result<(String, Option<String>, T), Response> {
     let invalid = || machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
     let Ok(Json(mut value)) = body else {
         return Err(invalid());
     };
     let fields = value.as_object_mut().ok_or_else(invalid)?;
-    let mut take = |name: &str| match fields.remove(name) {
-        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
-        _ => None,
+    let workspace_id = match fields.remove("workspaceId") {
+        Some(serde_json::Value::String(text)) if !text.is_empty() => text,
+        _ => return Err(invalid()),
     };
-    let (Some(workspace_id), Some(slug)) = (take("workspaceId"), take("slug")) else {
-        return Err(invalid());
+    let slug = match fields.remove("slug") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
+        Some(_) => return Err(invalid()),
     };
     let request = serde_json::from_value(value).map_err(|_| invalid())?;
     Ok((workspace_id, slug, request))
@@ -14020,7 +14311,8 @@ async fn companion_store() -> Result<Arc<super::companion_state::CompanionStateS
     .map_err(ipc_refusal)
 }
 
-/// `POST /api/v1/worktrees/commit`: a fenced commit in one managed worktree, with a receipt.
+/// `POST /api/v1/worktrees/commit`: a fenced commit in one managed worktree, or in the
+/// workspace's root checkout when the body names no slug, with a receipt.
 async fn worktree_commit_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -14029,7 +14321,7 @@ async fn worktree_commit_route(
     if let Err(response) = machine_control_device(&state, &headers) {
         return *response;
     }
-    let (workspace_id, slug, request) = match worktree_write_target(body) {
+    let (workspace_id, slug, request) = match checkout_write_target(body) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -14051,7 +14343,8 @@ async fn worktree_commit_route(
     }
 }
 
-/// `POST /api/v1/worktrees/push`: a fenced, never forced push of one managed worktree.
+/// `POST /api/v1/worktrees/push`: a fenced, never forced push of one managed worktree, or of
+/// the workspace's root checkout when the body names no slug.
 async fn worktree_push_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -14060,7 +14353,7 @@ async fn worktree_push_route(
     if let Err(response) = machine_control_device(&state, &headers) {
         return *response;
     }
-    let (workspace_id, slug, request) = match worktree_write_target(body) {
+    let (workspace_id, slug, request) = match checkout_write_target(body) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -14575,6 +14868,12 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 )),
         )
         .route(
+            "/api/v1/structured-chat/sessions/open-for-pane",
+            post(structured_chat_open_for_pane).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
+        )
+        .route(
             "/api/v1/structured-chat/sessions/{sessionId}/turns",
             post(structured_chat_turn).layer(axum::extract::DefaultBodyLimit::max(
                 STRUCTURED_CHAT_BODY_MAX,
@@ -14780,12 +15079,6 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route("/api/v1/supervisor/start", post(supervisor_api::http_start))
         .route(
-            "/api/v1/supervisor/move",
-            post(supervisor_api::http_move).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
-        )
-        .route(
             "/api/v1/supervisor/release-to",
             post(supervisor_api::http_release_to).layer(axum::extract::DefaultBodyLimit::max(
                 crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
@@ -14913,6 +15206,75 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                     crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
                 ),
             ),
+        )
+        // Supervisor chat (plan goat-supervisor-lease-chat-ui). The two peer routes are
+        // end-to-end only (`relay_server::E2E_ONLY_ROUTES`); the device routes below them are the
+        // phone's and CarPlay's, admitted by the relay's `allowed_http_route`.
+        .route(
+            "/api/v1/supervisor/peer/chat",
+            post(supervisor_chat_peer_api::http_peer_chat).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
+                ),
+            ),
+        )
+        .route(
+            "/api/v1/supervisor/peer/memory-sync",
+            post(supervisor_memory_peer_api::http_peer_memory_sync).layer(
+                axum::extract::DefaultBodyLimit::max(ferryx_hub::sync::EXCHANGE_BODY_MAX),
+            ),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads",
+            get(supervisor_chat_api::http_list_threads)
+                .post(supervisor_chat_api::http_create_thread),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}",
+            get(supervisor_chat_api::http_thread_detail),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}/children",
+            post(supervisor_chat_api::http_create_child_thread),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}/events",
+            get(supervisor_chat_api::http_thread_events),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}/turns",
+            post(supervisor_chat_api::http_send_turn).layer(axum::extract::DefaultBodyLimit::max(
+                ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
+            )),
+        )
+        .route(
+            "/api/v1/supervisor/chat/outbox",
+            get(supervisor_chat_api::http_outbox_list),
+        )
+        .route(
+            "/api/v1/supervisor/chat/outbox/{requestId}",
+            delete(supervisor_chat_api::http_outbox_discard),
+        )
+        .route(
+            "/api/v1/supervisor/harnesses",
+            get(supervisor_chat_api::http_list_harnesses),
+        )
+        .route(
+            "/api/v1/supervisor/harnesses/discover",
+            get(supervisor_chat_api::http_discover_harnesses),
+        )
+        .route(
+            "/api/v1/supervisor/runtime-stamps",
+            get(supervisor_chat_api::http_runtime_stamps),
+        )
+        .route(
+            "/api/v1/supervisor/memories",
+            get(supervisor_chat_api::http_query_memories)
+                .post(supervisor_chat_api::http_put_memory),
+        )
+        .route(
+            "/api/v1/supervisor/memories/{id}",
+            delete(supervisor_chat_api::http_forget_memory),
         )
         .route(
             "/api/v1/workspace/projects",
@@ -15270,11 +15632,15 @@ fn is_user_activity(method: &axum::http::Method, path: &str) -> bool {
 /// The supervisor POSTs a machine sends without its user (`paired_host::client::Operation`): a
 /// new lease holder raising its fence (`SupervisorFence`), a standby's observation reports
 /// (`SupervisorObserve`, from `hub_runtime::lease`) and its reads of the holder's supervisor
-/// (`SupervisorRead`, from `hub_runtime::holder_forward`).
+/// (`SupervisorRead`, from `hub_runtime::holder_forward`) and its synced-memory exchange rounds
+/// (`SupervisorPeerMemorySync`, from `hub_runtime::memory_sync`).
 fn is_automatic_supervisor_route(path: &str) -> bool {
     matches!(
         path,
-        "/api/v1/supervisor/fence" | "/api/v1/supervisor/observe" | "/api/v1/supervisor/peer/read"
+        "/api/v1/supervisor/fence"
+            | "/api/v1/supervisor/observe"
+            | "/api/v1/supervisor/peer/read"
+            | "/api/v1/supervisor/peer/memory-sync"
     )
 }
 
@@ -15294,6 +15660,7 @@ mod user_activity_tests {
             "/api/v1/supervisor/fence",
             "/api/v1/supervisor/observe",
             "/api/v1/supervisor/peer/read",
+            "/api/v1/supervisor/peer/memory-sync",
         ] {
             assert!(!is_user_activity(&Method::POST, path), "{path}");
         }
@@ -15301,6 +15668,7 @@ mod user_activity_tests {
         for path in [
             "/api/v1/supervisor/request",
             "/api/v1/supervisor/peer/converse",
+            "/api/v1/supervisor/peer/chat",
         ] {
             assert!(is_user_activity(&Method::POST, path), "{path}");
         }
@@ -18275,6 +18643,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_state_names_an_unnamed_pane_by_the_daemon_sighted_agent() {
+        // Given the desktop published panes without an agent name, when the daemon has sighted
+        // `claude` in one pane and seen it leave another, then the phone gets `claude` for the
+        // first only; a name the desktop published itself is kept while the agent runs and
+        // dropped once the daemon saw it exit.
+        let root = tempfile::tempdir().unwrap();
+        let server = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("data/config")),
+            Some(root.path().join("data/auth")),
+        );
+        let state = server.remote_state().clone();
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "agent-name")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let hub = state
+            .machine_services
+            .as_ref()
+            .expect("daemon services")
+            .sessions
+            .agent_state_hub();
+        for (session_id, origin) in [
+            (
+                "pty-observed",
+                crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
+            ),
+            (
+                "pty-released",
+                crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+            ),
+            (
+                "pty-named",
+                crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
+            ),
+            (
+                "pty-exited",
+                crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+            ),
+        ] {
+            hub.publish_canonical(crate::daemon::agent_state::AgentState {
+                session_id: session_id.into(),
+                state: "idle".into(),
+                agent: Some("claude".into()),
+                provider_session: None,
+                detail: None,
+                origin,
+                outcome: None,
+                kind: None,
+            });
+        }
+        let selection: RemoteActiveDesktopSelection = serde_json::from_value(serde_json::json!({
+            "workspaceId": "default",
+            "terminalTabs": [
+                { "id": "tab-observed", "label": "Claude Code", "sessionId": "pty-observed" },
+                { "id": "tab-released", "label": "zsh", "sessionId": "pty-released" },
+                {
+                    "id": "tab-named",
+                    "label": "codex",
+                    "sessionId": "pty-named",
+                    "agentType": "codex"
+                },
+                {
+                    "id": "tab-exited",
+                    "label": "Claude Code",
+                    "sessionId": "pty-exited",
+                    "agentType": "claude"
+                }
+            ]
+        }))
+        .expect("publication decodes");
+        state.set_active_selection(selection);
+
+        let workspace = get_workspace_state(State(Arc::clone(&state)), headers)
+            .await
+            .expect("workspace state")
+            .0;
+        let agent_of = |tab_id: &str| {
+            workspace
+                .active_context
+                .terminal_tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .unwrap_or_else(|| panic!("{tab_id} is listed"))
+                .agent_type
+                .clone()
+        };
+        assert_eq!(agent_of("tab-observed").as_deref(), Some("claude"));
+        assert_eq!(agent_of("tab-released"), None);
+        assert_eq!(agent_of("tab-named").as_deref(), Some("codex"));
+        assert_eq!(agent_of("tab-exited"), None);
+        drop(state);
+        drop(server);
+    }
+
+    #[tokio::test]
     async fn workspace_state_carries_exited_publication_and_live_registry_wins() {
         let pty = Arc::new(crate::terminal::PtyManager::new());
         let hub = Arc::new(TerminalOutputHub::default());
@@ -19574,6 +20046,7 @@ mod tests {
                     running: true,
                     cols: 80,
                     rows: 24,
+                    hub_owned: false,
                 })
             })
         }
@@ -19741,6 +20214,7 @@ mod tests {
                     running: true,
                     cols: 80,
                     rows: 24,
+                    hub_owned: false,
                 })
             })
         }

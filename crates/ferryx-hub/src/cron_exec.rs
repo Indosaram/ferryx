@@ -886,7 +886,7 @@ async fn run_script(
         command.current_dir(cwd);
     }
     // The script runs in its own process group so abandoning it can kill its whole tree; the
-    // guard below does that. `kill_on_drop` covers systems without process groups.
+    // `ProcessTree` guard below does that. `kill_on_drop` covers systems without process groups.
     #[cfg(unix)]
     command.process_group(0);
     command.kill_on_drop(true);
@@ -907,7 +907,10 @@ async fn run_script(
             .error(),
         }
     })?;
-    let mut tree = ScriptTree::arm(&child);
+    // `run_script` starts `sh -c <script>`, and `sh` starts the real program as a child: killing
+    // only `sh` would leave it running after the run is recorded failed, and a retry would run two
+    // copies of the job. Abandoning the future (timeout, batch abort, handover) kills the group.
+    let mut tree = crate::child_env::ProcessTree::arm(&child);
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs),
         child.wait_with_output(),
@@ -940,47 +943,6 @@ async fn run_script(
         )));
     }
     Ok(stdout)
-}
-
-/// Kills a cron script's whole process tree when the run is abandoned.
-///
-/// `run_script` starts `sh -c <script>`, and `sh` starts the real program as a child. Killing
-/// only `sh` leaves that child running after the hub has already recorded the run as failed, so
-/// a retry runs two copies of the same job at once. The script is therefore spawned in its own
-/// process group, and abandoning the future — timeout, batch abort, handover — kills the group.
-/// A script that exits normally disarms the guard, so a job that deliberately backgrounds work
-/// keeps it.
-struct ScriptTree {
-    #[cfg(unix)]
-    pgid: libc::pid_t,
-    armed: bool,
-}
-
-impl ScriptTree {
-    fn arm(#[cfg_attr(not(unix), allow(unused_variables))] child: &tokio::process::Child) -> Self {
-        Self {
-            // `process_group(0)` made the child a group leader, so its pid is the group id.
-            #[cfg(unix)]
-            pgid: child.id().map(|pid| pid as libc::pid_t).unwrap_or(0),
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ScriptTree {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if self.armed && self.pgid > 0 {
-            // Kill the group, not just the shell: `sh -c` runs the job as its child.
-            unsafe {
-                libc::killpg(self.pgid, libc::SIGKILL);
-            }
-        }
-    }
 }
 
 /// First line that reports a program the shell could not find, as sh, bash, zsh and bun print it.

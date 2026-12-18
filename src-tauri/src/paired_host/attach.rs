@@ -9,11 +9,49 @@ use crate::paired_host::path_select::{
 use crate::remote::attach_client::{
     attach_opaque_session, load_or_generate_client_attach_identity,
 };
-use crate::remote::attach_crypto::{SecureStream, WebSocketByteStream};
+use crate::remote::attach_crypto::{AttachError, SecureStream, WebSocketByteStream};
 use crate::remote::attach_identity::AttachIdentity;
 
 pub type RelayAttachedStream =
     SecureStream<WebSocketByteStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>;
+
+/// How long the Noise IK handshake may take once the attach socket is open. The machine answers
+/// it in one round trip, so a peer still silent after this never will; unbounded, one stalled
+/// handshake spent its caller's whole establishment budget and left nothing for a fallback.
+pub const ATTACH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// [`attach_opaque_session`] bounded by [`ATTACH_HANDSHAKE_TIMEOUT`]. Every attach path runs its
+/// handshake through here.
+pub(crate) async fn attach_handshake<S>(
+    stream: tokio_tungstenite::WebSocketStream<S>,
+    identity: &AttachIdentity,
+    machine_attach_public_key: &str,
+    machine_id: &str,
+    session_id: &str,
+    enrollment_epoch: &str,
+) -> Result<SecureStream<WebSocketByteStream<S>>, AttachError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(
+        ATTACH_HANDSHAKE_TIMEOUT,
+        attach_opaque_session(
+            stream,
+            identity,
+            machine_attach_public_key,
+            machine_id,
+            session_id,
+            enrollment_epoch,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(AttachError::HandshakeFailed(format!(
+            "no handshake answer within {}s",
+            ATTACH_HANDSHAKE_TIMEOUT.as_secs()
+        )))
+    })
+}
 
 /// The machine's direct attach endpoint (`remote::attach_router`) binds its Noise prologue to this
 /// fixed session id; the relay binds the prologue to the allocated opaque session id instead. A
@@ -82,7 +120,7 @@ async fn pin_attach(
     let (stream, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    attach_opaque_session(
+    attach_handshake(
         stream,
         identity,
         machine_attach_public_key,
@@ -375,7 +413,7 @@ pub async fn attach_paired_session_with_candidates_and_path(
                         .await
                         .map_err(|_| ())?;
                     let attached =
-                        attach_opaque_session(stream, &id_clone, &pk, &m, &prologue_session, &e)
+                        attach_handshake(stream, &id_clone, &pk, &m, &prologue_session, &e)
                             .await
                             .map_err(|error| {
                                 if matches!(
@@ -436,7 +474,7 @@ pub async fn attach_paired_session_with_candidates_and_path(
     };
 
     let (stream, _) = tokio_tungstenite::connect_async_with_config(url, None, true).await?;
-    let attached = attach_opaque_session(
+    let attached = attach_handshake(
         stream,
         &identity,
         machine_attach_public_key,

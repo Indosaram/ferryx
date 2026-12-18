@@ -8,7 +8,6 @@ import {
   fetchSupervisorConversation,
   fetchSupervisorMemory,
   fetchSupervisorSnapshot,
-  moveRemoteSupervisor,
   postSupervisorMemory,
   postSupervisorRequest,
   hasSupervisorCapability,
@@ -320,23 +319,6 @@ describe("useRemoteSupervisor", () => {
 });
 
 describe("unified supervisor remote calls", () => {
-  it("moves the supervisor to the machine it is called on", async () => {
-    const fetchLike = vi.fn<SupervisorFetch>(() => Promise.resolve(json(200, { moved: true })));
-    await expect(moveRemoteSupervisor(fetchLike, false)).resolves.toEqual({ kind: "ok", moved: true });
-    expect(fetchLike).toHaveBeenCalledWith("/api/v1/supervisor/move", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ force: false }) });
-  });
-
-  it("reads a force-required move's data-loss window from the error details", async () => {
-    const refused = json(409, { error: { code: "SUPERVISOR_FORCE_REQUIRED", message: "holder unreachable", details: { holderLabel: "Studio", checkpointAt: 1_790_000_000 } } });
-    await expect(moveRemoteSupervisor(() => Promise.resolve(refused), false)).resolves.toEqual({
-      kind: "force-required", holderLabel: "Studio", checkpointAt: 1_790_000_000_000, message: "holder unreachable",
-    });
-    const other = json(409, { error: { code: "SUPERVISOR_IDENTITY_MISMATCH", message: "force required for a different hub" } });
-    await expect(moveRemoteSupervisor(() => Promise.resolve(other), true)).resolves.toEqual({
-      kind: "error", code: "SUPERVISOR_IDENTITY_MISMATCH", message: "force required for a different hub", status: 409,
-    });
-  });
-
   it("names the holder of a SUPERVISOR_STANDBY refusal and nothing else", () => {
     const standby = json(409, { error: { code: "SUPERVISOR_STANDBY", message: "runs on Studio", details: { holderMachineId: "studio", holderLabel: "Studio" } } });
     expect(standbyHolderOf(standby)).toEqual({ holderMachineId: "studio", holderLabel: "Studio" });

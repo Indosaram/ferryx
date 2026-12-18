@@ -367,6 +367,34 @@ pub(super) fn spawn_supervisor_change_forwarder(
     })
 }
 
+/// Supervisor chat in a new generation (only the holder or an unleased daemon runs one): stamps
+/// turns with this machine's lease id, marks turns a dead generation left running as failed,
+/// takes the memory store the hub serves, and starts the chat event and push forwarders.
+async fn chat_runtime_on_generation_open(
+    launch: &HubLaunch,
+    supervisor: &ferryx_hub::supervisor::SupervisorRuntime,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> ferryx_hub::sync::MemoryStore {
+    use ferryx_hub::supervisor_chat::ops;
+    ops::install_machine_id(Some(super::lease_machine_id().await));
+    match ops::fail_interrupted_turns(&launch.hub.pool).await {
+        Ok(0) => {}
+        Ok(marked) => tracing::info!(marked, "interrupted supervisor chat turns marked failed"),
+        Err(failure) => {
+            tracing::debug!(code = %failure.code, "interrupted supervisor chat turns not swept")
+        }
+    }
+    let memory = super::memory_sync::on_generation_open(&launch.hub.pool).await;
+    tasks.push(super::chat_events::spawn(Arc::clone(
+        launch.server.remote_state(),
+    )));
+    tasks.push(super::chat_push::spawn(
+        launch.server.remote_state(),
+        supervisor,
+    ));
+    memory
+}
+
 /// `supervisor` is this generation's supervisor state, created by the caller right before the
 /// call: every task below acts in it, its bridge fences and re-checks sends with it, and it ends
 /// with them (`Generation::end`).
@@ -546,7 +574,12 @@ pub(super) async fn spawn_generation(
         .tracker_addr
         .clone()
         .unwrap_or_else(|| "127.0.0.1:9119".into());
-    let router = ferryx_hub::http::router(launch.hub.pool.clone(), ferryx_hub::http::web_root());
+    let memory = chat_runtime_on_generation_open(launch, &supervisor, &mut tasks).await;
+    let router = ferryx_hub::http::router(
+        launch.hub.pool.clone(),
+        memory,
+        ferryx_hub::http::web_root(),
+    );
     tasks.push(tokio::spawn(async move {
         // A draining predecessor may still hold the port; keep trying until it lets go.
         let listener = ferryx_hub::lifecycle::bind_tcp_with_retry(&addr, Default::default()).await;

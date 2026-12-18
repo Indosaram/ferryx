@@ -1844,6 +1844,9 @@ impl TerminalOutputHub {
         let mut hub = session_hub.write();
         const GAP_SEAM: &[u8] = b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
         let sequence = hub.buffer.push(GAP_SEAM.to_vec())?.sequence;
+        // Retained text coalesces across chunks; output after the seam starts its own record so
+        // retention past the gap floor stays addressable by sequence.
+        hub.buffer.retained.seal();
         let gap = ReplayGap {
             requested_after_sequence: sequence.saturating_sub(1),
             available_from_sequence: sequence + 1,
@@ -2133,6 +2136,24 @@ impl TerminalOutputHub {
             .grid_frame(subscriber.scrollback())
             .map_err(|e| e.to_string())?;
         Ok(subscriber.frame(frame))
+    }
+
+    /// The screen the hub's shared mirror renders for this session, plus its title.
+    ///
+    /// This is the read the reference-chat screen cache serves for a hub-owned session: no
+    /// attach, no retained-history replay and no private parser, just the frame every other
+    /// reader of the session already sees.
+    pub fn screen_frame(
+        &self,
+        session_id: &str,
+    ) -> Option<(super::screen_mirror::MirrorFrame, String, bool)> {
+        let session_hub = self.sessions.read().get(session_id).cloned()?;
+        let hub = session_hub.read();
+        let mut screen = hub.screen.as_ref()?.lock();
+        let frame = screen.grid_frame(0).ok()?;
+        let title = screen.title().1;
+        let incomplete = hub.history_incomplete();
+        Some((frame, title, incomplete))
     }
 
     /// The session's retained ring and a receiver for the output after it. A receiver that lags
@@ -4426,6 +4447,24 @@ mod tests {
             .subscribe_with_sequence("recovered", None)
             .expect("attach after reset");
         assert!(!after_reset.snapshot.history_incomplete);
+    }
+
+    #[test]
+    fn output_after_a_gap_seam_starts_its_own_retained_record() {
+        let hub = TerminalOutputHub::new(1024);
+        hub.register_session("gap-seal");
+        hub.publish("gap-seal", b"before\r\n".to_vec());
+        let boundary = hub.publish_gap("gap-seal").expect("publish gap");
+        hub.publish("gap-seal", b"after".to_vec());
+        hub.publish("gap-seal", b"-more".to_vec());
+
+        let sessions = hub.sessions.read();
+        let session_hub = sessions.get("gap-seal").expect("session").read();
+        let records = session_hub.buffer.retained.records();
+        let (sequence, bytes) = records.last().expect("post-gap record");
+        // Chunks after the seam still coalesce, but never into the seam's record.
+        assert_eq!(*sequence, boundary.sequence + 1);
+        assert_eq!(*bytes, b"after-more".as_slice());
     }
 
     #[test]

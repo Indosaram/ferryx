@@ -31,3 +31,29 @@ it("desktop rejects an older host generation after re-pair", () => {
   store.upsertHost({ ...legacy, deviceToken: null, generation: "8", name: "stale", displayName: "stale" });
   expect(store.getState().hosts[hostId]?.name).toBe("Fixture");
 });
+const publishedOrigins = [{ kind: "tailscale", origin: "https://100.64.0.12:8443", observedAt: 1_700_000_000_000 }];
+it("desktop setHosts keeps the ssh link and published origins", () => {
+  const store = createRemoteHostStore();
+  store.setHosts([{ ...legacy, sshHostId: "studio-mac", publishedOrigins }]);
+  const host = store.getState().hosts[hostId];
+  expect(host?.sshHostId).toBe("studio-mac");
+  expect(host?.publishedOrigins).toEqual(publishedOrigins);
+  // The route fields survive, but the browser-only bearer still never reaches desktop state.
+  expect(JSON.stringify(store.getState())).not.toContain(legacy.deviceToken);
+});
+it("desktop upsert keeps the ssh link and published origins across merges", () => {
+  const store = createRemoteHostStore();
+  store.upsertHost({ ...legacy, deviceToken: null, sshHostId: "studio-mac", publishedOrigins });
+  store.upsertHost({ ...legacy, deviceToken: null, sshHostId: "studio-mac", publishedOrigins, name: "Renamed", displayName: "Renamed" });
+  expect(store.getState().hosts[hostId]?.displayName).toBe("Renamed");
+  expect(store.getState().hosts[hostId]?.sshHostId).toBe("studio-mac");
+  expect(store.getState().hosts[hostId]?.publishedOrigins).toEqual(publishedOrigins);
+});
+it("desktop omits route fields the host did not report", () => {
+  const store = createRemoteHostStore();
+  store.setHosts([{ ...legacy, deviceToken: null, sshHostId: "", publishedOrigins: [] }]);
+  const host = store.getState().hosts[hostId];
+  expect(host).toBeDefined();
+  expect(Object.keys(host ?? {})).not.toContain("sshHostId");
+  expect(Object.keys(host ?? {})).not.toContain("publishedOrigins");
+});

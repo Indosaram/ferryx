@@ -1,11 +1,19 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { PhoneHomeView, type PhoneHomeViewProps } from "../home/PhoneHomeView";
+import { chatInputs, fakeMachine, json, THREAD } from "../supervisorChat/phoneChatTestUtils";
 import { PhoneSupervisorHome, type PhoneSupervisorHomeProps } from "./PhoneSupervisorHome";
+import { WidePanel } from "./WidePanel";
+
+vi.mock("../../components/supervisorChat/SupervisorChatSurface", () => ({
+  SupervisorChatSurface: (props: { threadId?: string | null; variant: string }) => (
+    <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-variant={props.variant} />
+  ),
+}));
 
 const NOW = Date.UTC(2026, 10, 2, 14, 17, 0);
 
@@ -48,7 +56,6 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     const options = within(cards[0]).getAllByRole("button").filter((b) => b.hasAttribute("data-recommended"));
     expect(options.map((option) => option.getAttribute("data-option-number"))).toEqual(["1", "2"]);
     expect(options.filter((option) => option.getAttribute("data-recommended") === "true")).toHaveLength(1);
-    expect(screen.getByTestId("supervisor-status-line")).toHaveTextContent("2 need you");
     expect(screen.getByTestId("decision-pager")).toHaveTextContent("Question 1 of 2");
 
     fireEvent.click(screen.getByRole("button", { name: "Next question" }));
@@ -282,5 +289,36 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(screen.getByTestId("phone-home-nav-supervisor-badge")).toHaveTextContent("2");
     fireEvent.click(screen.getByTestId("phone-panel-start-session"));
     expect(onSelectTab).toHaveBeenCalledWith("worktrees");
+  });
+
+  it("shows supervisor chat on home, opens a deep-linked thread and names the holder, with no move control", async () => {
+    const holder = fakeMachine("mach-holder", "Studio", {
+      "GET /api/v1/supervisor/chat/threads/thr-123": () => json(200, { thread: THREAD, turns: [], children: [] }),
+    });
+    renderHome({ chat: chatInputs([holder], "mach-holder"), chatThreadId: "thr-123" });
+    const panel = screen.getByTestId("phone-chat-panel");
+    expect(panel).toHaveAttribute("data-variant", "phone");
+    expect(within(panel).getByTestId("chat-surface")).toHaveAttribute("data-thread", "thr-123");
+    expect(within(panel).getByTestId("phone-chat-route")).toHaveTextContent("Running on Studio");
+    for (const button of within(panel).getAllByRole("button")) {
+      expect(button.className).toMatch(/min-h-11/);
+    }
+    expect(screen.queryByRole("button", { name: /move/i })).toBeNull();
+    await waitFor(() => expect(holder.requests).toContain("GET /api/v1/supervisor/chat/threads/thr-123"));
+  });
+
+  it("shows supervisor chat in the wide panel with the deep-linked thread", () => {
+    render(
+      <WidePanel
+        state={{ kind: "ready", snapshot: panelSnapshotFixture }}
+        now={NOW}
+        actions={actionsMock()}
+        chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
+        chatThreadId="thr-9"
+      />,
+    );
+    const panel = screen.getByTestId("phone-chat-panel");
+    expect(panel).toHaveAttribute("data-variant", "wide");
+    expect(within(panel).getByTestId("chat-surface")).toHaveAttribute("data-thread", "thr-9");
   });
 });

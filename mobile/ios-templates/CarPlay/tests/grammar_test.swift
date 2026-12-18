@@ -1,3 +1,5 @@
+// Run on macOS from mobile/ios-templates/CarPlay:
+//   swiftc UtteranceGrammar.swift CarPlayChat.swift tests/grammar_test.swift -o /tmp/carplay-tests && /tmp/carplay-tests
 #if !os(iOS)
 import Foundation
 
@@ -168,10 +170,94 @@ enum CarPlayGrammarTests {
         expectTrue(cappedLong.hasSuffix("More on your phone."), "long reply ends with More on your phone.")
         expectTrue(cappedLong.count <= 140, "long reply capped within 140 chars (got \(cappedLong.count))")
 
+        chatTests()
+
         print("CarPlayGrammarTests: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)
         }
+    }
+
+    private static func json(_ text: String) -> Data {
+        Data(text.utf8)
+    }
+
+    /// Supervisor chat over the device routes (`CarPlayChat.swift`).
+    private static func chatTests() {
+        let completed = json(#"{"threadId":"thr-1","requestId":"r1","status":"completed","replayed":false,"userTurn":{"content":"hi"},"assistantTurn":{"content":"Build is green."}}"#)
+        expectEqual(CarPlayChat.turnOutcome(status: 200, body: completed), .reply("Build is green."), "200 completed speaks the reply")
+        let failedTurn = json(#"{"threadId":"thr-1","requestId":"r1","status":"error","replayed":true,"assistantTurn":null,"error":"harness failed"}"#)
+        expectEqual(CarPlayChat.turnOutcome(status: 200, body: failedTurn), .failed, "200 error is a failed turn")
+        let queued = json(#"{"status":"queued","requestId":"r1","reason":"holder unreachable"}"#)
+        expectEqual(CarPlayChat.turnOutcome(status: 202, body: queued), .queued, "202 queued")
+        let running = json(#"{"status":"running","requestId":"r1"}"#)
+        expectEqual(CarPlayChat.turnOutcome(status: 202, body: running), .running, "202 running")
+        expectEqual(CarPlayChat.turnOutcome(status: 200, body: running), nil, "running is only a 202")
+        expectEqual(CarPlayChat.turnOutcome(status: 200, body: json("not json")), nil, "garbage is no outcome")
+
+        expectEqual(
+            CarPlayChat.speech(for: .queued),
+            "Queued. Your supervisor will run this when the main computer is reachable.",
+            "queued speech"
+        )
+        expectEqual(CarPlayChat.speech(for: .running), CarPlayChat.runningSpeech, "running speech is the short acknowledgement")
+        expectEqual(CarPlayChat.speech(for: .reply("  ")), CarPlayChat.emptySpeech, "an empty reply")
+        expectEqual(
+            CarPlayChat.speech(for: .reply("First. Second. Third.")),
+            "First. Second. More on your phone.",
+            "a long reply is capped like before"
+        )
+
+        let standby = json(#"{"error":{"code":"SUPERVISOR_STANDBY","message":"runs on Studio","retryable":false,"requestId":"x","details":{"holderMachineId":"studio","holderLabel":"Studio"}}}"#)
+        expectEqual(
+            CarPlayChat.refusal(standby),
+            CarPlayChatRefusal(code: "SUPERVISOR_STANDBY", holderMachineId: "studio", holderLabel: "Studio"),
+            "a standby refusal names the holder"
+        )
+        let inProgress = json(#"{"error":{"code":"TURN_IN_PROGRESS","message":"running","details":{}}}"#)
+        expectEqual(CarPlayChat.refusal(inProgress)?.code, "TURN_IN_PROGRESS", "a refusal without a holder")
+        expectEqual(CarPlayChat.refusal(inProgress)?.holderMachineId, nil, "no holder named")
+        expectEqual(CarPlayChat.refusal(completed), nil, "a success is no refusal")
+        expectEqual(CarPlayChat.turnRefusal(code: "TURN_IN_PROGRESS"), .running, "a send already running")
+        let unknown = json(#"{"error":{"code":"REFERENCE_OUTCOME_UNKNOWN","message":"answer lost","details":{}}}"#)
+        expectEqual(
+            CarPlayChat.turnRefusal(code: CarPlayChat.refusal(unknown)?.code),
+            .resend,
+            "a lost answer is resent with the same requestId, not spoken as a failure"
+        )
+        expectEqual(CarPlayChat.turnRefusal(code: "NOT_FOUND"), .threadGone, "a gone thread")
+        expectEqual(CarPlayChat.turnRefusal(code: "FORBIDDEN"), .error, "another refusal")
+        expectEqual(CarPlayChat.turnRefusal(code: nil), .error, "no refusal body")
+
+        let list = json(#"{"threads":[{"threadId":"thr-child","title":"CarPlay","parentThreadId":"thr-x"},{"threadId":"thr-other","title":"Release"},{"threadId":"thr-car","title":"CarPlay","parentThreadId":null}]}"#)
+        expectEqual(CarPlayChat.carPlayThreadId(inList: list), "thr-car", "the top-level CarPlay thread is reused")
+        expectEqual(CarPlayChat.carPlayThreadId(inList: json(#"{"threads":[]}"#)), nil, "no CarPlay thread yet")
+        expectEqual(CarPlayChat.createdThreadId(json(#"{"threadId":"thr-new","title":"CarPlay"}"#)), "thr-new", "a created thread")
+
+        expectEqual(CarPlayChat.turnsPath(threadId: "thr a/b"), "api/v1/supervisor/chat/threads/thr%20a%2Fb/turns", "the thread id is one path segment")
+        if let body = try? CarPlayChat.turnBody(prompt: "status?", requestId: "req-1", mentions: ["mac:s1"]),
+           let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+            expectEqual(object["prompt"] as? String, "status?", "turn body prompt")
+            expectEqual(object["requestId"] as? String, "req-1", "turn body requestId")
+            expectTrue((object["systemContext"] as? String)?.contains("mac:s1") == true, "turn body names the session")
+        } else {
+            expectTrue(false, "turn body encodes")
+        }
+
+        let relay = URL(string: "https://relay.example.test/host/mac-a")!
+        expectEqual(
+            CarPlayChat.holderBaseURL(relay, holderMachineId: "studio")?.absoluteString,
+            "https://relay.example.test/host/studio",
+            "a relay base is re-aimed at the holder"
+        )
+        expectEqual(
+            CarPlayChat.holderBaseURL(URL(string: "https://relay.example.test/host/mac-a/")!, holderMachineId: "studio")?.absoluteString,
+            "https://relay.example.test/host/studio/",
+            "a trailing slash is kept"
+        )
+        expectEqual(CarPlayChat.holderBaseURL(relay, holderMachineId: "mac-a"), nil, "already the holder: no retry")
+        expectEqual(CarPlayChat.holderBaseURL(URL(string: "https://192.168.1.5:9443")!, holderMachineId: "studio"), nil, "a direct host names no machine")
+        expectTrue(CarPlayChat.standbySpeech(holderLabel: "Studio").contains("Studio"), "standby speech names the holder")
     }
 }
 #endif
