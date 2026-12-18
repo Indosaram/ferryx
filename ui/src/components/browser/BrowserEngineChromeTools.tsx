@@ -30,7 +30,12 @@ type BrowserEngineChromeToolsProps = {
   /** Whether the pane overflow is drawn. Maho's minimal chrome has none: it keeps only the
    * chords' panels, so the shortcuts still answer there. */
   showOverflow?: boolean;
+  /** Whether this pane answers the tab's chords now (it owns the tab's surface): another pane
+   * showing the same tab must not open a second panel or pick in a page nobody sees. */
+  ownsChords?: () => boolean;
 };
+
+const ALWAYS_OWNS_CHORDS = () => true;
 
 /**
  * The Ferryx-toolbar features a pane without that toolbar would otherwise lose: a Chromium tab's
@@ -38,7 +43,7 @@ type BrowserEngineChromeToolsProps = {
  * pick and Ferryx's search suggestions are offered from a pane overflow menu (Chromium tabs) and
  * their shortcuts (`browser.showHistory`, `browser.pickElement`, `browser.searchSuggestions`).
  */
-export function BrowserEngineChromeTools({ tab, onNavigate, onFailure, designFeedbackTargets = [], openTabs = [], extraItems = [], showOverflow = true }: BrowserEngineChromeToolsProps) {
+export function BrowserEngineChromeTools({ tab, onNavigate, onFailure, designFeedbackTargets = [], openTabs = [], extraItems = [], showOverflow = true, ownsChords = ALWAYS_OWNS_CHORDS }: BrowserEngineChromeToolsProps) {
   const [panel, setPanel] = useState<EnginePanel | null>(null);
   const { settings } = useBrowserSettings();
   const recentHistory = useRecentBrowserHistory(settings.rememberBrowsingHistory);
@@ -62,6 +67,7 @@ export function BrowserEngineChromeTools({ tab, onNavigate, onFailure, designFee
   const onFailureRef = useRef(onFailure);
   onFailureRef.current = onFailure;
   shortcutRef.current = (action) => {
+    if (!ownsChords()) return;
     if (action === "show-history") togglePanel("history");
     else if (action === "pick-element") runPick();
     else if (action === "search-suggestions") setPanel("search");

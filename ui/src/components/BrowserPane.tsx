@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { dragDropPositionToLogical } from "./NativeTerminalPane";
@@ -177,6 +177,9 @@ export function BrowserPane({
   const surfaceIdRef = useRef<string | null>(null);
   if (surfaceIdRef.current === null) surfaceIdRef.current = nextSurfaceId();
   const viewportRef = useRef<BrowserViewportHandle | null>(null);
+  // Several panes can render one tab (the hidden Worktrees layout behind Browser mode); only the
+  // owner of its surface answers the tab's chords, here and in the chrome it renders.
+  const ownsChords = useCallback(() => viewportRef.current?.isOwner() !== false, []);
   // Read only when this pane claims (mount, or a different `tab.browserId`): a re-claim of the
   // same browser would release the old handle first, and that release would hide the surface
   // this pane is about to re-assert. A host that changes priority remounts the pane.
@@ -433,13 +436,13 @@ export function BrowserPane({
 
   useEffect(() => {
     const openFind = (action: BrowserShortcutAction) => {
+      if (!ownsChords()) return;
       if ((action === "back" || action === "forward") && chromiumEngineRef.current) {
         runHistoryStepRef.current(action === "forward");
         return;
       }
-      // Several panes can render one tab; only the surface owner flips the shared toggle.
       if (action === "reader-toggle") {
-        if (viewportRef.current?.isOwner() !== false) toggleBrowserReader(tab.browserId);
+        toggleBrowserReader(tab.browserId);
         return;
       }
       if (action !== "find") return;
@@ -449,6 +452,7 @@ export function BrowserPane({
     // Without the Ferryx toolbar (Maho's minimal chrome, or a Chromium tab) nothing else answers
     // the address and bookmark chords, so the pane routes them itself.
     const focusChromiumAddress = (action: BrowserShortcutAction) => {
+      if (!ownsChords()) return;
       if (action === "bookmark-page" && (!showBrandedChromeRef.current || isChromiumRef.current)) {
         void toggleBookmarkRef.current();
         return;
@@ -528,7 +532,7 @@ export function BrowserPane({
       downloadUpdateCleanup?.();
       window.removeEventListener(BROWSER_SHORTCUT_EVENT, handleDomShortcut);
     };
-  }, [tab.browserId]);
+  }, [ownsChords, tab.browserId]);
 
   useEffect(() => {
     const openLibrary = (event: Event) => {
@@ -945,7 +949,7 @@ export function BrowserPane({
         {/* A Chromium tab draws its own toolbar (address bar, extensions, menu) inside the pane;
             a minimal-chrome host draws its own chrome around it. */}
         {chromiumDrawsChrome || !showBrandedChrome ? null : (
-          <BrowserToolbar tab={liveTab} onNavigate={onNavigate} onReload={onReload} designFeedbackTargets={designFeedbackTargets} openTabs={openTabs} />
+          <BrowserToolbar tab={liveTab} onNavigate={onNavigate} onReload={onReload} designFeedbackTargets={designFeedbackTargets} openTabs={openTabs} ownsChords={ownsChords} />
         )}
         {chromiumDrawsChrome || !showBrandedChrome || !browserSettings.showBookmarkBar ? null : (
           <BrowserBookmarkBar tree={bookmarkTree} onOpen={onNavigate} />
@@ -994,6 +998,7 @@ export function BrowserPane({
         {chromiumDrawsChrome || !showBrandedChrome ? (
           <BrowserEngineChromeTools
             tab={liveTab}
+            ownsChords={ownsChords}
             onNavigate={onNavigate}
             designFeedbackTargets={designFeedbackTargets}
             openTabs={openTabs}

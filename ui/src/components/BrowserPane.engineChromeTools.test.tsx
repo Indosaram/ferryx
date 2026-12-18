@@ -1,9 +1,10 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserTab } from "../lib/types";
 import { BROWSER_SHORTCUT_EVENT, type BrowserShortcutAction } from "../lib/browserTauri";
 import { saveBrowserSettings, searchUrlFor } from "../lib/browserSettings";
+import { isBrowserReaderOpen, setBrowserReaderOpen } from "../lib/browserReader";
 import { browserStore } from "../state/browserStore";
 import { BrowserPane } from "./BrowserPane";
 
@@ -232,5 +233,53 @@ describe("BrowserPane in Maho's minimal chrome (Browser mode)", () => {
     await waitFor(() => expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1"));
     await act(async () => undefined);
     expect(browserMocks.focusBrowser).not.toHaveBeenCalled();
+  });
+});
+
+// Todo 50: Browser mode shows a tab that the hidden Worktrees layout also keeps mounted. A chord
+// is addressed by browser id only, so both panes answered it (two history menus; the hidden
+// pane's pick failed). Only the pane that owns the tab's surface - the one on screen - answers.
+describe("BrowserPane when two panes render the same tab", () => {
+  function renderBoth() {
+    render(
+      <>
+        <section data-testid="worktree-pane"><BrowserPane tab={chromiumTab} onNavigate={vi.fn()} onReload={() => undefined} /></section>
+        <section data-testid="browser-mode-pane"><BrowserPane tab={chromiumTab} chromeMode="maho-minimal" onNavigate={vi.fn()} onReload={() => undefined} /></section>
+      </>,
+    );
+    const worktree = within(screen.getByTestId("worktree-pane"));
+    const browserMode = within(screen.getByTestId("browser-mode-pane"));
+    return { worktree, browserMode };
+  }
+
+  afterEach(() => setBrowserReaderOpen("browser-1", false));
+
+  it("answers the forwarded history and pick chords in the pane that owns the surface only", async () => {
+    const { worktree, browserMode } = renderBoth();
+
+    await sendNativeShortcut("show-history");
+    expect(browserMode.getByRole("menu", { name: "Recent browsing history" })).toBeInTheDocument();
+    expect(worktree.queryByRole("menu", { name: "Recent browsing history" })).toBeNull();
+    expect(screen.getAllByRole("menu", { name: "Recent browsing history" })).toHaveLength(1);
+
+    await sendNativeShortcut("pick-element");
+    await waitFor(() => expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledTimes(1));
+    await act(async () => undefined);
+    expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens find and toggles the reader once for an app-focused chord", () => {
+    const { worktree, browserMode } = renderBoth();
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "find" } }));
+    });
+    expect(browserMode.getByLabelText("Find in page")).toBeInTheDocument();
+    expect(worktree.queryByLabelText("Find in page")).toBeNull();
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "reader-toggle" } }));
+    });
+    expect(isBrowserReaderOpen("browser-1")).toBe(true);
   });
 });
