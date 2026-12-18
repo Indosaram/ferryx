@@ -1315,8 +1315,8 @@ mod tests {
             .collect();
         let mut versions = Vec::new();
         for (manifest, signature) in fixtures {
-            let parsed = verify_manifest(manifest, signature, &shipped)
-                .expect("release signature verifies");
+            let parsed =
+                verify_manifest(manifest, signature, &shipped).expect("release signature verifies");
             assert!(
                 SUPPORTED_ENGINE_VERSIONS.contains(&parsed.version.as_str()),
                 "{}",
