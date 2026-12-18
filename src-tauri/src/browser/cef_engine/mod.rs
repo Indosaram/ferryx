@@ -977,16 +977,8 @@ pub fn ensure_running(
         || {
             let failed =
                 |error: std::io::Error| BrowserError::CreateFailed(format!("CEF engine: {error}"));
-            let mut command = Command::new(launch.engine_dir.join(ENGINE_EXE));
-            command.current_dir(launch.engine_dir);
             if let Some(cache_dir) = launch.cache_dir {
                 std::fs::create_dir_all(cache_dir).map_err(failed)?;
-                command.env("FERRYX_CEF_CACHE", cache_dir);
-            }
-            if launch.parent == HEADLESS_PARENT {
-                configure_headless(&mut command);
-            } else {
-                platform::configure(&mut command, launch.parent);
             }
             // Runs under `LAUNCHING`, so no other engine takes the fixed port in between.
             let mut takes_fixed_port = false;
@@ -1003,7 +995,7 @@ pub fn ensure_running(
                 debug_args = args;
                 takes_fixed_port = fixed;
             }
-            command.args(launch_switches(debug_args));
+            let command = engine_command(launch, debug_args);
             let relaunch = Relaunch {
                 engine_dir: launch.engine_dir.to_path_buf(),
                 cache_dir: launch.cache_dir.map(Path::to_path_buf),
@@ -1024,6 +1016,23 @@ pub fn ensure_running(
             Ok(())
         },
     )
+}
+
+/// The engine process `launch` starts: its directory, profile cache, parent (or headless) switches
+/// and [`launch_switches`] with `debug_args`. This is the whole command line Chromium sees.
+fn engine_command(launch: &EngineLaunch<'_>, debug_args: Vec<String>) -> Command {
+    let mut command = Command::new(launch.engine_dir.join(ENGINE_EXE));
+    command.current_dir(launch.engine_dir);
+    if let Some(cache_dir) = launch.cache_dir {
+        command.env("FERRYX_CEF_CACHE", cache_dir);
+    }
+    if launch.parent == HEADLESS_PARENT {
+        configure_headless(&mut command);
+    } else {
+        platform::configure(&mut command, launch.parent);
+    }
+    command.args(launch_switches(debug_args));
+    command
 }
 
 /// Forgets the profile's engine when it died since its last command, so it is replaced, not
@@ -1754,6 +1763,7 @@ pub fn set_visible(browser_id: &str, visible: bool) -> bool {
     if let Some(tab) = TABS.lock().get_mut(browser_id) {
         tab.visible = visible;
     }
+    VISIBILITY_CHANGED.notify_waiters();
     // An off-screen tab's surface goes before the engine hears of it (a drag must not see the
     // page over another pane for a moment), and comes back before the engine repaints it.
     #[cfg(target_os = "linux")]
@@ -1772,6 +1782,28 @@ pub fn set_visible(browser_id: &str, visible: bool) -> bool {
 /// capture of it never answers.
 pub fn is_hidden(browser_id: &str) -> bool {
     TABS.lock().get(browser_id).is_some_and(|tab| !tab.visible)
+}
+
+/// Woken whenever Ferryx shows or hides an engine tab.
+static VISIBILITY_CHANGED: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Waits until `browser_id` is no longer hidden, for at most `timeout`. True when it is shown
+/// (or is not an engine tab Ferryx hid).
+pub async fn wait_shown(browser_id: &str, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        // Subscribe before reading, so a show between the read and the wait is not lost.
+        let changed = VISIBILITY_CHANGED.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if !is_hidden(browser_id) {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, changed).await.is_err() {
+            return !is_hidden(browser_id);
+        }
+    }
 }
 
 /// Removes an off-screen tab's surface or headless frame copy, if it has one.
@@ -3198,6 +3230,47 @@ mod tests {
                 .any(|switch| switch.starts_with(&accelerators)),
             "{switches:?}"
         );
+    }
+
+    /// Todo 65: the whole command line a windowed or headless engine starts with carries exactly
+    /// one feature list, and on macOS it turns Chromium's notification bridge off, so no engine
+    /// ever asks macOS for notification permission. Nothing enables the bridge again.
+    #[test]
+    fn every_engine_command_line_keeps_the_notification_bridge_off_on_macos() {
+        let dir = Path::new("engine");
+        for parent in [7, HEADLESS_PARENT] {
+            let launch = EngineLaunch {
+                engine_dir: dir,
+                cache_dir: Some(Path::new("cache")),
+                parent,
+            };
+            let command = engine_command(&launch, Vec::new());
+            let args: Vec<String> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let lists = |prefix: &str| -> Vec<String> {
+                args.iter()
+                    .filter(|arg| arg.starts_with(prefix))
+                    .cloned()
+                    .collect()
+            };
+            let enabled = lists("--enable-features=");
+            assert!(
+                !enabled.iter().any(|list| list.contains("Notifications")),
+                "{args:?}"
+            );
+            if cfg!(target_os = "macos") {
+                assert_eq!(
+                    lists("--disable-features="),
+                    ["--disable-features=NativeNotifications"],
+                    "parent {parent}: {args:?}"
+                );
+            } else {
+                assert!(lists("--disable-features=").is_empty(), "{args:?}");
+            }
+            assert_eq!(command.get_program(), dir.join(ENGINE_EXE).as_os_str());
+        }
     }
 
     #[test]

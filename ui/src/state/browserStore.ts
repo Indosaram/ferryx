@@ -64,6 +64,8 @@ export type BrowserStoreTab = {
   order: number;
   lastActiveAt: number;
   worktreeTag?: BrowserWorktreeTag;
+  /** An agent is acting on the tab now (the backend's live lease or a live controller's grant);
+   * mirrored from the agent overview and never persisted, so a restart cannot resurrect it. */
   agentControlled?: boolean;
   private?: boolean;
   engine?: BrowserEngine;
@@ -281,8 +283,9 @@ function sortTabs(tabs: Iterable<BrowserStoreTab>): BrowserStoreTab[] {
 
 /**
  * Drops the fields that mirror the host's live session (navigation state, load state, a failed
- * hydration) before writing to disk: they describe a webview that will not exist after a restart,
- * so persisting them would restore a tab that claims to be loading - or broken - while healthy.
+ * hydration, an agent acting on the tab) before writing to disk: they describe a webview or a
+ * controller that will not exist after a restart, so persisting them would restore a tab that
+ * claims to be loading - or broken, or agent controlled - while it is not.
  */
 function withoutLiveState(tab: BrowserStoreTab): BrowserStoreTab {
   const persisted: BrowserStoreTab = { ...tab };
@@ -290,6 +293,7 @@ function withoutLiveState(tab: BrowserStoreTab): BrowserStoreTab {
   delete persisted.canGoBack;
   delete persisted.canGoForward;
   delete persisted.hydrationError;
+  delete persisted.agentControlled;
   return persisted;
 }
 
@@ -515,7 +519,8 @@ function normalizeTab(
     order: readFiniteNumber(record.order) ?? 0,
     lastActiveAt: readFiniteNumber(record.lastActiveAt) ?? fallbackTimestamp,
     private: record.private === true || isPrivateBrowserProfileId(readString(record.profileId)),
-    agentControlled: record.agentControlled === true,
+    // An older build persisted the mark; whoever was acting then is gone after a restart.
+    agentControlled: false,
     suspended: record.suspended === true,
     profileId: readString(record.profileId),
   };

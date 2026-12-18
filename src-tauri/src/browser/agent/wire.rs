@@ -35,6 +35,10 @@ pub enum AgentRequest {
     Controllers,
     /// The calling controller revokes itself.
     Revoke,
+    /// Held open by a long-running adapter (`ferryx browser mcp|pipe|repl`) for as long as its
+    /// process lives: when the connection closes, the app knows the controller's process is gone
+    /// ([`super::service::depart`]). Answered with [`AgentResponse::Present`].
+    Presence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +55,8 @@ pub enum AgentResponse {
         controllers: serde_json::Value,
     },
     Revoked,
+    /// The presence connection is registered; it stays open until the adapter exits.
+    Present,
     Error {
         code: String,
         message: String,
@@ -60,7 +66,7 @@ pub enum AgentResponse {
 }
 
 #[cfg(feature = "desktop")]
-fn error(error: crate::ipc::error::IpcError) -> AgentResponse {
+pub(crate) fn error(error: crate::ipc::error::IpcError) -> AgentResponse {
     let code = serde_json::to_value(&error.code)
         .ok()
         .and_then(|value| value.as_str().map(str::to_string))
@@ -135,6 +141,11 @@ pub async fn execute<R: tauri::Runtime>(
                     .map(|()| AgentResponse::Revoked),
                 Err(error) => Err(error),
             },
+            // Served by the connection handler, which holds the connection open.
+            AgentRequest::Presence => Err(crate::ipc::error::IpcError::new(
+                crate::ipc::error::IpcErrorCode::InvalidArgument,
+                "presence is held on its own connection",
+            )),
         };
     outcome.unwrap_or_else(error)
 }

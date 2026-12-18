@@ -71,7 +71,7 @@ function overview(pending: BrowserAgentApproval[] = []): BrowserAgentOverview {
   return {
     settings: { requirePairing: true },
     pending,
-    controllers: [{ id: controllerId, label: "qa-agent", revoked: false, grants: [] }],
+    controllers: [{ id: controllerId, label: "qa-agent", revoked: false, live: true, grants: [] }],
   };
 }
 
@@ -539,6 +539,29 @@ describe("task lifecycle", () => {
     const banner = await view.findByTestId("maho-agent-controlled-banner");
     await vi.waitFor(() => expect(banner).toHaveAttribute("data-state", "disconnected"));
     expect(view.getByTestId("maho-agent-banner-state")).toHaveTextContent("Disconnected");
+  });
+
+  // F3 r2 todo 68: a controller whose process exited is still paired and not revoked, but it
+  // acts on nothing; a tab another controller leases is still being acted on.
+  it("says Disconnected for a paired controller whose process exited unless a lease backs the tab", async () => {
+    const store = makeStore();
+    addTab(store, "docs", { title: "Docs", agentControlled: true });
+    const exited = { id: controllerId, label: "qa-agent", revoked: false, live: false, grants: [] };
+    host.overview = { settings: { requirePairing: true }, pending: [], controllers: [exited] };
+    const view = await mountSurfaces(store, "docs");
+
+    const banner = await view.findByTestId("maho-agent-controlled-banner");
+    await vi.waitFor(() => expect(banner).toHaveAttribute("data-state", "disconnected"));
+
+    // The same controller acts again from a one-shot command: its lease backs the tab.
+    host.overview = {
+      settings: { requirePairing: true },
+      pending: [],
+      controllers: [exited],
+      leases: [{ browserId: "docs", controllerId, expiresInMs: 9000 }],
+    };
+    act(() => host.approvalsHandler?.([]));
+    await vi.waitFor(() => expect(banner).toHaveAttribute("data-state", "acting"));
   });
 
   it("turns the chip into a strip: glyph and kill switch only", async () => {
