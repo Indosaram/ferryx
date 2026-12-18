@@ -184,10 +184,11 @@ async fn open_stream_evicts_a_dead_cached_mux_and_redials() {
     let (fresh_high, _fresh_high_rx) = mpsc::channel(OUTBOUND_HIGH_DEPTH);
     let (fresh_background, _fresh_background_rx) = mpsc::channel(OUTBOUND_BACKGROUND_DEPTH);
     let fresh_mux = idle_mux(fresh_high, fresh_background);
+    let fresh_for_cb = Arc::clone(&fresh_mux);
 
     let acquired = open_stream_with(key.clone(), || async move {
         dials_for_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Arc::clone(&fresh_mux))
+        Ok(fresh_for_cb)
     })
     .await
     .expect("must evict the dead cached mux and redial transparently");

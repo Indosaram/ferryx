@@ -839,6 +839,7 @@ impl RemoteRuntime {
     pub fn output_demand(&self, id: &str) -> Option<OutputDemand> {
         self.entry(id).ok().map(|e| *e.demand.borrow())
     }
+    #[cfg(any(test, feature = "local-split-qa"))]
     fn insert(
         &self,
         d: RemoteSessionDescriptor,

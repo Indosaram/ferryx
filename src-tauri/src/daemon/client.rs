@@ -11808,6 +11808,7 @@ mod tests {
                 history_segments: segments(),
                 remote_generation: None,
                 binary_output: false,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             })
             .unwrap();
             wire.push(b'\n');
