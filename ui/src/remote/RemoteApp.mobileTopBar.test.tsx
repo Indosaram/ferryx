@@ -193,6 +193,22 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
     });
   });
 
+  it("names the worktree, not a plain shell's own title, in the header", async () => {
+    const state = {
+      activeContext: {
+        ...baseState.activeContext,
+        terminalTabs: [{ id: "tab-1", sessionId: "sess-1", label: "indo@host:/Volumes/repo/src", worktreeLabel: "main" }],
+      },
+    };
+    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(state))));
+
+    render(<RemoteApp />);
+
+    const bar = await screen.findByTestId("mobile-top-bar");
+    await waitFor(() => expect(within(bar).getByText("main")).toBeInTheDocument());
+    expect(within(bar).queryByText("indo@host:/Volumes/repo/src")).toBeNull();
+  });
+
   it("keeps the terminal tab strip beside the terminal only, so chat has one header row", async () => {
     vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(baseState))));
 

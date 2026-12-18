@@ -8065,7 +8065,11 @@ export const RemoteHostConnection: React.FC<{
   const activeTerminalTab = terminalTabs.find(
     (tab) => tab.id === model.context.activeTabId,
   );
+  // A plain shell's tab label is its own OSC title (`user@host:/long/path`), which says nothing
+  // a phone header can use; the header names the worktree instead. An agent pane keeps its name.
+  const shellTitle = activeTerminalTab && !activeTerminalTab.agentType ? model.context.worktreeLabel : null;
   const mobileTitle =
+    shellTitle ??
     activeTerminalTab?.label ??
     model.context.activeTerminal?.title ??
     model.context.worktreeLabel ??
