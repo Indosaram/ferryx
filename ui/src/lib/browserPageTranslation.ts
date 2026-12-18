@@ -77,6 +77,7 @@ export function pageTranslationRuntime(freshCore: TranslatorCore, request: PageT
 
   const textNodes = (): Text[] => {
     const root = document.body ?? document.documentElement;
+    if (!root) return [];
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const text = node as Text;
@@ -97,8 +98,15 @@ export function pageTranslationRuntime(freshCore: TranslatorCore, request: PageT
   };
 
   const detect = async (generation: number) => {
+    // A bar opened while the page is still loading (a restored tab right after launch) would
+    // sample a document with no body yet, or no element at all; detection waits for the parsed
+    // document instead.
+    if (document.readyState === "loading") {
+      await new Promise<void>((resolve) => document.addEventListener("DOMContentLoaded", () => resolve(), { once: true }));
+      if (generation !== s.generation) return;
+    }
     const sample = textNodes().map((node) => node.data.trim()).join(" ").slice(0, 2000);
-    const detected = (await s.core.detectLanguage(sample)) ?? s.core.normalizeLang(document.documentElement.lang) ?? null;
+    const detected = (await s.core.detectLanguage(sample)) ?? s.core.normalizeLang(document.documentElement?.lang ?? "") ?? null;
     if (generation !== s.generation) return;
     s.sourceLang = detected;
     s.snapshot = detected
@@ -173,7 +181,14 @@ export function pageTranslationRuntime(freshCore: TranslatorCore, request: PageT
         s.snapshot = { phase: "unavailable", reason: "engine", sourceLang: null, targetLang: null };
         return reply();
       }
-      if (s.snapshot.phase !== "idle" || s.sourceLang) return reply();
+      // A detection that found no language (or failed before translating anything) is tried
+      // again: a later load end or a reopened bar must not keep that answer until a reload.
+      const undetected =
+        !s.sourceLang &&
+        (s.snapshot.phase === "idle" ||
+          (s.snapshot.phase === "unavailable" && s.snapshot.reason === "unknown-source") ||
+          (s.snapshot.phase === "failed" && !s.snapshot.restorable));
+      if (!undetected) return reply();
       const generation = ++s.generation;
       s.snapshot = { phase: "detecting" };
       void detect(generation).catch(fail(generation));

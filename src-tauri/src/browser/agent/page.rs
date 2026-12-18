@@ -997,6 +997,8 @@ mod tests {
             })
         });
         let state = session(&manager, &cdp.tab);
+        // A tab on screen: its click is the full move, press and release.
+        assert!(crate::browser::cef_engine::set_visible(&cdp.tab, true));
 
         let snapshot = browser_automation_snapshot(app.handle().clone(), &manager, cdp.tab.clone())
             .await

@@ -767,6 +767,24 @@ fn keep_or_discard_fresh_webview(session_exists: bool) -> Result<(), String> {
     }
 }
 
+/// Whether a new tab's webview takes keyboard focus as it is created. WebView2 creation moves
+/// focus with `ICoreWebView2Controller::MoveFocus`, which fails with E_INVALIDARG while the
+/// host window is minimized and aborts the whole creation, so a minimized host gets an
+/// unfocused webview (the user focuses the page when they restore the window).
+fn focus_new_webview(host_minimized: bool) -> bool {
+    !host_minimized
+}
+
+/// Tauri's `add_child` hands back a handle even when the engine failed to create the webview
+/// (tauri-runtime-wry only logs the error), and that tab would stay dead for good. On the main
+/// thread a bounds query for a webview that does not exist fails at once, so `probe` (the
+/// fresh handle's `bounds()`) tells a created webview from a dead handle.
+fn check_created_webview<T, E: std::fmt::Display>(probe: Result<T, E>) -> Result<(), String> {
+    probe.map(|_| ()).map_err(|error| {
+        format!("the browser engine did not create the tab's webview ({error})")
+    })
+}
+
 static CREATED_SESSION_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Re-checks the session once the platform bridge is installed. The 5 s creation timeout
@@ -1251,6 +1269,7 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
 
         let window_clone = host_window.clone();
         let run_result = host_window.run_on_main_thread(move || {
+            let host_minimized = window_clone.is_minimized().unwrap_or(false);
             let target_parsed: Option<tauri::Url> = target_url.parse().ok();
             let parsed_url: tauri::WebviewUrl = match "about:blank".parse() {
                 Ok(blank) => tauri::WebviewUrl::External(blank),
@@ -1260,6 +1279,7 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
             let builder = tauri::WebviewBuilder::new(label, parsed_url)
                 // OS file drops go to the page (drop zones, <input type=file>), not to Tauri's DragDrop event.
                 .disable_drag_drop_handler()
+                .focused(focus_new_webview(host_minimized))
                 .user_agent(crate::browser::default_desktop_user_agent())
                 .incognito(incognito)
                 .devtools(true)
@@ -1490,9 +1510,11 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                 },
             ) {
                 Ok(child) => {
-                    match keep_or_discard_fresh_webview(
-                        creation_manager.get_state(&browser_id).is_ok(),
-                    ) {
+                    match check_created_webview(child.bounds()).and_then(|()| {
+                        keep_or_discard_fresh_webview(
+                            creation_manager.get_state(&browser_id).is_ok(),
+                        )
+                    }) {
                         Ok(()) => 'kept: {
                             let _ = child.eval(&eval_bridge_script);
                             let _ = child.set_zoom(zoom_factor);
@@ -1611,8 +1633,9 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                             Ok(())
                         }
                         Err(message) => {
-                            // The async side already gave up and removed the
-                            // session; never leave a shown webview behind.
+                            // The engine failed to create the webview, or the async side
+                            // already gave up and removed the session; never leave a shown
+                            // webview behind.
                             let _ = child.close();
                             Err(message)
                         }
@@ -7731,6 +7754,28 @@ mod tests {
         let discarded = keep_or_discard_fresh_webview(false);
         assert!(discarded.is_err());
         assert!(discarded.unwrap_err().contains("session was abandoned"));
+    }
+
+    /// Todo 32: WebView2 refuses the creation-time focus move with E_INVALIDARG while the host
+    /// window is minimized, so a tab opened then must be created without focus.
+    #[test]
+    fn a_minimized_host_creates_the_tab_webview_without_focus() {
+        use super::focus_new_webview;
+
+        assert!(!focus_new_webview(true));
+        assert!(focus_new_webview(false));
+    }
+
+    /// Todo 32: a handle whose webview the engine failed to create answers no bounds query;
+    /// creation must then fail instead of reporting a dead tab as opened.
+    #[test]
+    fn a_tab_whose_webview_the_engine_did_not_create_is_not_reported_created() {
+        use super::check_created_webview;
+
+        assert!(check_created_webview(Ok::<_, tauri::Error>(())).is_ok());
+        let dead = check_created_webview(Err::<(), _>(tauri::Error::FailedToReceiveMessage))
+            .expect_err("a dead webview handle must fail the creation");
+        assert!(dead.contains("did not create"), "{dead}");
     }
 
     #[tokio::test]

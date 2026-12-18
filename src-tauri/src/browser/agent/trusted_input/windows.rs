@@ -89,10 +89,9 @@ pub fn messages(step: &Step) -> Vec<(&'static str, String)> {
 /// `messages` unchanged.
 pub fn calls(step: &Step, hidden: bool) -> Vec<(&'static str, String)> {
     match step {
-        Step::Click { x, y, count } if hidden => {
-            crate::browser::agent::cdp::mouse_click_events(*x, *y, *count)
+        Step::Click { x, y, count } => {
+            crate::browser::agent::cdp::click_events(*x, *y, *count, hidden)
                 .into_iter()
-                .filter(|event| event["type"] != "mouseMoved")
                 .map(|event| ("Input.dispatchMouseEvent", event.to_string()))
                 .collect()
         }

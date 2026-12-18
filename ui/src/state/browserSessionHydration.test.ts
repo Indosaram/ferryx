@@ -6,6 +6,7 @@ import { createBrowserPaneContent, type BrowserTab, type LayoutState, type Termi
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import { createLayoutState } from "./layout";
 import {
+  browserSessionOpening,
   browserSessionPendingOnShow,
   ensureBrowserSessionOnShow,
   hydrateRestoredBrowserSessions,
@@ -125,6 +126,30 @@ describe("browser session hydration", () => {
     expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(1);
     expect(browserMocks.ensureBrowser).toHaveBeenCalledWith(expect.objectContaining({ browserId: "split" }));
     expect(browserSessionPendingOnShow("split")).toBe(false);
+  });
+
+  it("exposes an on-screen tab's launch create while it is in flight, and nothing once it is done", async () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+    let answer = () => {};
+    const create = browserMocks.ensureBrowser.getMockImplementation()!;
+    browserMocks.ensureBrowser.mockImplementationOnce(async (request) => {
+      await new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      return create(request);
+    });
+    const state = workspaceWithLayout(createLayoutState([browserTab("shown")], "tab-shown"));
+
+    const restore = hydrateRestoredBrowserSessions(state, "workspace-1");
+    await vi.waitFor(() => expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(1));
+    const opening = browserSessionOpening("shown");
+    expect(opening).toBeInstanceOf(Promise);
+    expect(browserSessionOpening("other")).toBeUndefined();
+
+    answer();
+    await opening;
+    await restore;
+    expect(browserSessionOpening("shown")).toBeUndefined();
   });
 
   it("runs a deferred tab's restore work once when it is shown twice at the same time", async () => {

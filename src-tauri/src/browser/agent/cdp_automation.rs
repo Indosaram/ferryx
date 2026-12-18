@@ -737,7 +737,8 @@ pub async fn act_in_frame(
         let raw = eval_in_frame(tab, &route, &observe::point_script(inner, expect, true)).await?;
         if let Some((x, y)) = observe::parse_point(&raw)? {
             let (dx, dy) = frame_offset(tab, &route).await?;
-            for event in cdp::mouse_click_events(x + dx, y + dy, clicks) {
+            let hidden = cef_engine::is_hidden(tab);
+            for event in cdp::click_events(x + dx, y + dy, clicks, hidden) {
                 recheck_act(tab)?;
                 call_in(tab, None, "Input.dispatchMouseEvent", event).await?;
             }

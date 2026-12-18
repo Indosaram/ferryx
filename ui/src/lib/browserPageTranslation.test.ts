@@ -166,6 +166,41 @@ describe("page translation content script", () => {
     expectNoNetwork();
   });
 
+  it("waits for the parsed document when detection starts while the page is still loading", async () => {
+    // Windows GUI QA r4 (todo 34): a bar opened on a restored tab still loading sampled a
+    // document with no element yet, createTreeWalker threw, and the tab stayed undetectable.
+    installEngine("available");
+    const html = document.documentElement;
+    let readyState: DocumentReadyState = "loading";
+    Object.defineProperty(document, "readyState", { configurable: true, get: () => readyState });
+    document.removeChild(html);
+    try {
+      expect(runInPage({ op: "detect" })).toEqual({ phase: "detecting" });
+      await Promise.resolve();
+      expect(runInPage({ op: "status" })).toEqual({ phase: "detecting" });
+
+      document.appendChild(html);
+      readyState = "interactive";
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      expect(await settle("idle")).toEqual({ phase: "idle", sourceLang: "de" });
+    } finally {
+      if (!html.isConnected) document.appendChild(html);
+      Reflect.deleteProperty(document, "readyState");
+    }
+  });
+
+  it("detects again after a detection that found no language, instead of keeping it until a reload", async () => {
+    const engine = installEngine("available", "und");
+    runInPage({ op: "detect" });
+    expect(await settle("unavailable")).toEqual({ phase: "unavailable", reason: "unknown-source", sourceLang: null, targetLang: null });
+
+    engine.detected = "de";
+    runInPage({ op: "detect" });
+
+    expect(await settle("idle")).toEqual({ phase: "idle", sourceLang: "de" });
+  });
+
   it("refuses a target that is already the page language", async () => {
     installEngine("available");
     runInPage({ op: "detect" });

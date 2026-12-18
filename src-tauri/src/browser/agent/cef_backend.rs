@@ -490,7 +490,8 @@ pub async fn act_element(
         let raw =
             eval_isolated(browser_id, &observe::point_script(reference, expect, true)).await?;
         if let Some((x, y)) = observe::parse_point(&raw)? {
-            for event in cdp::mouse_click_events(x, y, clicks) {
+            let hidden = cef_engine::is_hidden(browser_id);
+            for event in cdp::click_events(x, y, clicks, hidden) {
                 recheck_act(browser_id)?;
                 call(browser_id, "Input.dispatchMouseEvent", event).await?;
             }
@@ -696,7 +697,8 @@ pub async fn native_input(
             }
             let count = click_count.unwrap_or(1).clamp(1, 3);
             recheck_act(browser_id)?;
-            for event in cdp::mouse_click_events(x, y, count) {
+            let hidden = cef_engine::is_hidden(browser_id);
+            for event in cdp::click_events(x, y, count, hidden) {
                 call(browser_id, "Input.dispatchMouseEvent", event).await?;
             }
             Ok(())
@@ -936,6 +938,8 @@ mod tests {
                 }
             })
         });
+        // A tab on screen keeps the hover move (the stand-in registers its tabs hidden).
+        assert!(cef_engine::set_visible(&cdp.tab, true));
         act_element(&cdp.tab, &click("d1.1"), SAVE).await.unwrap();
         let expressions = cdp.expressions();
         assert_eq!(
@@ -960,6 +964,7 @@ mod tests {
                 evaluated(json!({ "ok": true, "point": { "x": 1.0, "y": 2.0 } }))
             })
         });
+        assert!(cef_engine::set_visible(&double.tab, true));
         act_element(
             &double.tab,
             &BrowserAutomationAction::Dblclick {
@@ -976,6 +981,54 @@ mod tests {
             .map(|(_, params)| params)
             .collect();
         assert_eq!(mouse, cdp::mouse_click_events(1.0, 2.0, 2));
+    }
+
+    #[tokio::test]
+    async fn a_hidden_tab_click_commits_as_press_and_release_without_the_stalling_hover_move() {
+        // Windows GUI QA r4 (todo 33): a hidden engine tab answered the hover move only after
+        // Chromium's ~5 s input-ack timeout, so every hidden click failed untyped after 5 s and
+        // never pressed. The stand-in never answers a move; the click must still commit.
+        use crate::ipc::browser_cli::BrowserNativeInputAction as N;
+        let cdp = FakeCdp::start("click-hidden", |method, params| {
+            world(method, 3).unwrap_or_else(|| match method {
+                "Runtime.evaluate" => {
+                    evaluated(json!({ "ok": true, "point": { "x": 40.5, "y": 12.0 } }))
+                }
+                "Input.dispatchMouseEvent" if params["type"] == "mouseMoved" => Reply::Silent,
+                _ => Reply::Ok(json!({})),
+            })
+        });
+        assert!(cef_engine::set_visible(&cdp.tab, false));
+        act_element(&cdp.tab, &click("d1.1"), SAVE)
+            .await
+            .expect("a hidden tab's click commits");
+        native_input(
+            &cdp.tab,
+            &N::Click {
+                x: serde_json::Number::from(40),
+                y: serde_json::Number::from(60),
+                click_count: Some(2),
+            },
+        )
+        .await
+        .expect("a hidden tab's native click commits");
+        let kinds: Vec<String> = cdp
+            .calls()
+            .into_iter()
+            .filter(|(method, _)| method == "Input.dispatchMouseEvent")
+            .map(|(_, params)| params["type"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "mousePressed",
+                "mouseReleased",
+                "mousePressed",
+                "mouseReleased",
+                "mousePressed",
+                "mouseReleased"
+            ]
+        );
     }
 
     #[tokio::test]

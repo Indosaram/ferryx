@@ -10,6 +10,12 @@ const page = vi.hoisted(() => ({
 
 vi.mock("../lib/browserPageTranslation", () => ({ runPageTranslation: page.runPageTranslation }));
 
+const hydration = vi.hoisted(() => ({
+  browserSessionOpening: vi.fn<(browserId: string) => Promise<unknown> | undefined>(() => undefined),
+}));
+
+vi.mock("../state/browserSessionHydration", () => ({ browserSessionOpening: hydration.browserSessionOpening }));
+
 function answer(replies: Partial<Record<PageTranslationRequest["op"], PageTranslationSnapshot[]>>) {
   page.runPageTranslation.mockImplementation(async (_browserId, request) => {
     const queue = replies[request.op] ?? [];
@@ -50,6 +56,8 @@ describe("BrowserTranslateBar", () => {
 
   afterEach(() => {
     cleanup();
+    hydration.browserSessionOpening.mockReset();
+    hydration.browserSessionOpening.mockReturnValue(undefined);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -198,6 +206,34 @@ describe("BrowserTranslateBar", () => {
     expect(ops()).toEqual(["detect", "detect"]);
     expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("This page is in German.");
     expect(screen.getByRole("button", { name: "Translate" })).toBeEnabled();
+  });
+
+  it("waits for a session still being created instead of flashing BROWSER_NOT_FOUND, then detects", async () => {
+    // Windows GUI QA r4 (todo 34): an on-screen tab restored at launch is created while its pane
+    // already reports the session ready; a bar opened then showed "Translation failed:
+    // BROWSER_NOT_FOUND" until the page's load ended.
+    const session = { exists: false };
+    answerOnceSessionExists(session);
+    let created = () => {};
+    const opening = new Promise<void>((resolve) => {
+      created = resolve;
+    });
+    hydration.browserSessionOpening.mockImplementation((browserId) => (browserId === "b1" && !session.exists ? opening : undefined));
+    await renderBar();
+
+    expect(hydration.browserSessionOpening).toHaveBeenCalledWith("b1");
+    expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("Checking this page");
+    expect(screen.getByTestId("browser-translate-status")).not.toHaveTextContent("BROWSER_NOT_FOUND");
+
+    session.exists = true;
+    await act(async () => {
+      created();
+      await opening;
+    });
+    await act(async () => {});
+
+    expect(ops()).toEqual(["detect", "detect"]);
+    expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("This page is in German.");
   });
 
   it("closes from its close button", async () => {

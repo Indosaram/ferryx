@@ -8,6 +8,7 @@ import {
   type PageTranslationUnavailableReason,
 } from "../lib/browserPageTranslation";
 import { extractBrowserErrorCode } from "../lib/browserTauri";
+import { browserSessionOpening } from "../state/browserSessionHydration";
 import {
   getTranslationTargetLang,
   saveTranslationTargetLang,
@@ -78,7 +79,9 @@ export function BrowserTranslateToggle({ open, onToggle }: { open: boolean; onTo
  * off screen at launch, an unloaded tab): the bar waits instead of asking a missing session, and
  * detects once the session is there. It also detects again whenever a load ends (`loading` goes
  * false), because a restored tab's session and page arrive after the bar may already be open,
- * and a reload replaces the document whose translation state the bar showed.
+ * and a reload replaces the document whose translation state the bar showed. A BROWSER_NOT_FOUND
+ * answered while the tab's session is still being created (an on-screen tab restored at launch)
+ * is not shown: the bar waits for that create and asks again.
  */
 export function BrowserTranslateBar({
   browserId,
@@ -104,14 +107,31 @@ export function BrowserTranslateBar({
     (request: PageTranslationRequest) => {
       const id = ++requestRef.current;
       setErrorCode(null);
-      void runPageTranslation(browserId, request).then(
-        (next) => {
-          if (id === requestRef.current) setSnapshot(next);
-        },
-        (error: unknown) => {
-          if (id === requestRef.current) setErrorCode(extractBrowserErrorCode(error));
-        },
-      );
+      const send = () => {
+        void runPageTranslation(browserId, request).then(
+          (next) => {
+            if (id === requestRef.current) setSnapshot(next);
+          },
+          (error: unknown) => {
+            if (id !== requestRef.current) return;
+            const code = extractBrowserErrorCode(error);
+            const opening = code === "BROWSER_NOT_FOUND" ? browserSessionOpening(browserId) : undefined;
+            if (!opening) {
+              setErrorCode(code);
+              return;
+            }
+            void opening.then(
+              () => {
+                if (id === requestRef.current) send();
+              },
+              () => {
+                if (id === requestRef.current) setErrorCode(code);
+              },
+            );
+          },
+        );
+      };
+      send();
     },
     [browserId],
   );

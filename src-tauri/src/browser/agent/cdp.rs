@@ -68,6 +68,19 @@ pub fn mouse_click_events(x: f64, y: f64, click_count: u32) -> Vec<Value> {
     events
 }
 
+/// [`mouse_click_events`] for a tab that is `hidden` (another tab or pane is shown over it) or
+/// not. Chromium answers the hover move of a hidden widget only after its ~5 s input-ack timeout
+/// (WebView2: task-24 probe; the engine: Windows GUI QA r4, 5009-5021 ms), which outlasts every
+/// call timeout, while the press and release answer and commit at once. A hidden tab's click is
+/// therefore the press/release without the move, so it commits instead of timing out untyped.
+pub fn click_events(x: f64, y: f64, click_count: u32, hidden: bool) -> Vec<Value> {
+    let mut events = mouse_click_events(x, y, click_count);
+    if hidden {
+        events.retain(|event| event["type"] != "mouseMoved");
+    }
+    events
+}
+
 /// Key modifiers as CDP encodes them: Alt 1, Control 2, Meta 4, Shift 8.
 fn modifiers(keypress: &crate::ipc::browser::ParsedKeypress) -> u32 {
     u32::from(keypress.alt_key)
