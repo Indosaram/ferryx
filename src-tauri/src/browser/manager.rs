@@ -2330,7 +2330,6 @@ mod tests {
             worktree_path: None,
             profile: Some(BrowserProfileId::Default),
             zoom_factor: None,
-            engine: Some(BrowserEngine::Chromium),
         }
     }
 
@@ -2361,7 +2360,6 @@ mod tests {
         );
         let restored = &listed[1];
         assert_eq!(restored.url, "https://restored.test/a");
-        assert_eq!(restored.engine, BrowserEngine::Chromium);
         assert!(!restored.visible);
         // The index space of `tab switch` / `tab close --index` stays live sessions only.
         assert_eq!(manager.list_sessions().len(), 1);

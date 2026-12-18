@@ -51,7 +51,6 @@ export function BrowserEngineChromeTools({ tab, onNavigate, onFailure, designFee
     browserId: tab.browserId,
     designFeedbackTargets,
     onFailure,
-    focusPageOnArm: tab.engine === "chromium",
   });
   const navigate = (address: string) => onNavigate(normalizeBrowserAddress(address, settings));
 

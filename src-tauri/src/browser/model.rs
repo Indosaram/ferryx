@@ -222,9 +222,6 @@ pub struct SuspendedBrowser {
     pub profile: Option<BrowserProfileId>,
     #[serde(default)]
     pub zoom_factor: Option<f64>,
-    /// The engine the tab last ran on, when the UI knows it.
-    #[serde(default)]
-    pub engine: Option<BrowserEngine>,
 }
 
 impl SuspendedBrowser {
@@ -237,7 +234,8 @@ impl SuspendedBrowser {
             url: self.url.clone(),
             title: self.title.clone(),
             visible: false,
-            engine: self.engine.unwrap_or_default(),
+            // `ipc::browser::list_tabs` lists the engine its create would open it on.
+            engine: BrowserEngine::default(),
             zoom_factor: self.zoom_factor.unwrap_or_else(default_zoom_factor),
             suspended: true,
         }
