@@ -44,7 +44,10 @@ pub async fn wait(label: &str, timeout: Duration) -> bool {
     match tokio::time::timeout(timeout, receiver.wait_for(|ready| *ready)).await {
         Ok(_) => true,
         Err(_elapsed) => {
-            tracing::warn!(label, "the webview had not committed a page; evaluating anyway");
+            tracing::warn!(
+                label,
+                "the webview had not committed a page; evaluating anyway"
+            );
             false
         }
     }

@@ -4327,10 +4327,7 @@ pub async fn send_agent_request(
 }
 
 /// The two halves of a registered presence connection; dropping them is the adapter leaving.
-pub(crate) type AgentPresence<S> = (
-    BufReader<tokio::io::ReadHalf<S>>,
-    tokio::io::WriteHalf<S>,
-);
+pub(crate) type AgentPresence<S> = (BufReader<tokio::io::ReadHalf<S>>, tokio::io::WriteHalf<S>);
 
 /// Registers `auth`'s process with the app over `stream` ([`AgentRequest::Presence`]) and hands
 /// back the open connection once the app answered `present`.
@@ -8785,12 +8782,18 @@ mod tests {
         stream.flush().await.expect("flush await");
         drop(stream);
         until(&mut changes, || !open(awaited)).await;
-        assert!(open(held), "only the awaited card closes while the adapter runs");
+        assert!(
+            open(held),
+            "only the awaited card closes while the adapter runs"
+        );
 
         // The adapter process ends: its other card closes too.
         drop(presence);
         until(&mut changes, || !open(held)).await;
-        assert!(!live().await, "a controller whose process ended is not live");
+        assert!(
+            !live().await,
+            "a controller whose process ended is not live"
+        );
         let paired = with_state_for_test(|state| {
             state
                 .controllers()

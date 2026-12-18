@@ -680,7 +680,8 @@ impl AuthorityState {
             }
         }
         let leased = self.leases.len();
-        self.leases.retain(|_, lease| lease.controller != controller);
+        self.leases
+            .retain(|_, lease| lease.controller != controller);
         changed || self.leases.len() != leased
     }
 

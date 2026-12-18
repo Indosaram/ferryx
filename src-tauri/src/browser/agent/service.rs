@@ -1542,9 +1542,15 @@ mod tests {
         let soon = now + Duration::from_secs(5);
         let later = now + Duration::from_secs(9);
 
-        assert_eq!(watch.observe(vec![("b1".into(), a)], Some(later)), (true, Some(later)));
+        assert_eq!(
+            watch.observe(vec![("b1".into(), a)], Some(later)),
+            (true, Some(later))
+        );
         // A renewal changes nothing the chrome shows and needs no second wake-up.
-        assert_eq!(watch.observe(vec![("b1".into(), a)], Some(later)), (false, None));
+        assert_eq!(
+            watch.observe(vec![("b1".into(), a)], Some(later)),
+            (false, None)
+        );
         // An earlier expiry gets its own wake-up.
         assert_eq!(
             watch.observe(vec![("b1".into(), a), ("b2".into(), a)], Some(soon)),
