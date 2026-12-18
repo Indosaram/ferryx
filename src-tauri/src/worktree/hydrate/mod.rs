@@ -266,19 +266,19 @@ fn resolve_hydration_patterns(
                         }
                         Ok(None) => {}
                         Err(reason) => {
-                            let display = display_line(glob);
+                            let glob_display = display_line(glob);
                             tracing::warn!(
                                 config = %cfg.config_path,
-                                glob = %display,
+                                glob = %glob_display,
                                 reason,
                                 "skipping rejected external worktree copy glob"
                             );
                             rejected.push(HydrationIssue {
-                                path: display.clone(),
+                                path: glob_display.clone(),
                                 reason: reason.into(),
                             });
                             warnings.push(format!(
-                                "{}: rejected copy glob '{display}': {reason}",
+                                "{}: rejected copy glob '{glob_display}': {reason}",
                                 cfg.config_path
                             ));
                         }
@@ -816,15 +816,15 @@ impl Copier<'_> {
     /// Hydrates one matched entry. On failure only what this call created is removed and the
     /// failure is recorded; cancellation is the only error returned.
     fn hydrate_entry(&mut self, dest: &Path, rel: &[String]) -> Result<(), Cancelled> {
-        let display = rel.join("/");
+        let path_display = rel.join("/");
         if let Err(reason) = ensure_source_contained(self.primary, rel) {
             tracing::warn!(
-                path = %display,
+                path = %path_display,
                 reason = %reason,
                 "skipping worktree hydration entry: symlink escape"
             );
             self.report.rejected.push(HydrationIssue {
-                path: display,
+                path: path_display,
                 reason,
             });
             return Ok(());
@@ -846,7 +846,7 @@ impl Copier<'_> {
             });
         match result {
             Ok(()) => {
-                self.report.hydrated.push(display);
+                self.report.hydrated.push(path_display);
                 Ok(())
             }
             Err(error) => {
@@ -862,7 +862,7 @@ impl Copier<'_> {
                     NodeError::Cancelled => Err(Cancelled),
                     NodeError::Io(error) => {
                         self.report.failed.push(HydrationIssue {
-                            path: display,
+                            path: path_display,
                             reason: error.to_string(),
                         });
                         Ok(())
@@ -954,13 +954,13 @@ impl Copier<'_> {
                 .as_ref()
                 .is_some_and(|resolved| !resolved.starts_with(self.primary));
         if escapes {
-            let display = self.display(source);
+            let path_display = self.display(source);
             tracing::warn!(
-                path = %display,
+                path = %path_display,
                 "skipping worktree hydration symlink: target escapes primary checkout"
             );
             self.report.rejected.push(HydrationIssue {
-                path: display,
+                path: path_display,
                 reason: "symlink target escapes the primary checkout".into(),
             });
             return Ok(());
