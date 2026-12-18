@@ -128,30 +128,32 @@ async fn a_refused_release_keeps_the_lease_and_the_prompt_still_names_the_tab() 
     let output = transcript(
         &transport,
         Input::Script,
-        b"lease busy\nrelease\nstatus\nnavigate https://x.test/\n",
+        b"lease held\nrelease\nstatus\nnavigate https://x.test/\n",
     )
     .await;
-    assert_eq!(count(&output, "BROWSER_DRIVER_BUSY"), 1, "{output}");
-    assert!(!output.contains("released busy"), "{output}");
+    // The explicit release and the EOF retry are both refused.
+    assert_eq!(count(&output, "BROWSER_DRIVER_BUSY"), 2, "{output}");
+    assert!(output.contains("leased held"), "{output}");
+    assert!(!output.contains("released held"), "{output}");
     assert!(
-        output.contains("browser[busy]> status\n"),
+        output.contains("browser[held]> status\n"),
         "the prompt still names the tab the refused release left leased: {output}"
     );
-    assert!(output.contains("leased tab: busy (epoch 7)"), "{output}");
+    assert!(output.contains("leased tab: held (epoch 7)"), "{output}");
     assert!(
-        output.contains("browser[busy]> navigate https://x.test/\n"),
+        output.contains("browser[held]> navigate https://x.test/\n"),
         "{output}"
     );
     assert_eq!(
         *transport.seen.borrow(),
         vec![
-            lease_request("busy", "acquire", None),
-            lease_request("busy", "release", Some(7)),
+            lease_request("held", "acquire", None),
+            lease_request("held", "release", Some(7)),
             R::Navigate {
-                browser_id: "busy".into(),
+                browser_id: "held".into(),
                 url: "https://x.test/".into(),
             },
-            lease_request("busy", "release", Some(7)),
+            lease_request("held", "release", Some(7)),
         ],
         "the refused release keeps the lease, so later commands still act on it and EOF retries the release"
     );

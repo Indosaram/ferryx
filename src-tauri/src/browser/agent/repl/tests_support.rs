@@ -10,8 +10,9 @@ use crate::browser::model::{
 };
 use crate::ipc::browser_cli::{BrowserCliResponse, BrowserReadFormat};
 
-/// Two visible tabs, `b1` and `b2`; `busy` is leased by another controller and every granted
-/// lease has epoch 7. A navigate to a URL containing `hang` never answers, like a stalled load.
+/// Two visible tabs, `b1` and `b2`; `busy` is leased by another controller, `held` grants a
+/// lease but refuses every release, and every granted lease has epoch 7. A navigate to a URL
+/// containing `hang` never answers, like a stalled load.
 #[derive(Default)]
 pub(crate) struct AppTransport {
     pub(crate) seen: RefCell<Vec<R>>,
@@ -65,6 +66,13 @@ impl Transport for AppTransport {
         Ok(match request {
             R::List => BrowserCliResponse::List {
                 sessions: vec![tab("b1"), tab("b2")],
+            },
+            R::TabLease {
+                browser_id, action, ..
+            } if browser_id == "held" && action == "release" => BrowserCliResponse::Error {
+                code: "BROWSER_DRIVER_BUSY".into(),
+                message: "the tab is mid-action and cannot be released yet".into(),
+                details: None,
             },
             R::TabLease { browser_id, .. } if browser_id == "busy" => BrowserCliResponse::Error {
                 code: "BROWSER_DRIVER_BUSY".into(),
