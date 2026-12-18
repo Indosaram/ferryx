@@ -3327,27 +3327,8 @@ describe("remote terminal grid contract", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
       expect(createWebSocket).toHaveBeenCalledTimes(2);
 
-      // Explicit Retry starts a new attempt before another outcome can be accepted.
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-      });
-      expect(createWebSocket).toHaveBeenCalledTimes(3);
-      await sockets[2].waitForHandlers();
-
-      // 3. Non-authoritative outcome on the new attempt retains Recovery outcome unknown
-      const nonAuthFrame = {
-        type: "terminalOutcome",
-        target: { ...target, backendSessionId: sessionId },
-        incarnation: "inc-auth-1",
-        generation: null,
-        state: "uncertain_state",
-        blockedReason: null,
-        exitCode: null,
-      };
-      act(() => sockets[2].onmessage?.({ data: JSON.stringify(nonAuthFrame) }));
-      expect(screen.getByTestId("remote-terminal-outcome-unknown")).toHaveTextContent("Connection status is unclear. Retry to reconnect to this terminal.");
-      expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
-
+      // A finished shell offers no Retry: re-attaching it could only be refused.
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
       view.unmount();
     });
 
@@ -3920,21 +3901,8 @@ describe("remote terminal grid contract", () => {
       act(() => ws.onmessage?.({ data: JSON.stringify(exitFrame) }));
       expect(connectionStatus()).toHaveTextContent("Exited");
 
-      // A new explicit attempt may report a different authoritative outcome.
-      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
-      const next = sockets[1];
-      await next.waitForHandlers();
-      const blockedFrame = {
-        type: "terminalOutcome",
-        target: { sessionId: "session-machine-1", backendSessionId: "session-machine-1", daemonEpoch: "epoch-header-test" },
-        incarnation: "inc-1",
-        generation: "1",
-        state: "blocked",
-        blockedReason: "auth_revoked",
-        exitCode: null,
-      };
-      act(() => next.onmessage?.({ data: JSON.stringify(blockedFrame) }));
-      expect(connectionStatus()).toHaveTextContent("Blocked");
+      // A finished shell offers no Retry: re-attaching it could only be refused.
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     });
 
     it("renders replay gap indicator on current owner gap frame and resets on session/dial, ignoring stale gaps", async () => {
