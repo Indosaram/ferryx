@@ -11,6 +11,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub const ENGINE_EXE: &str = "ferryx_engine.exe";
 
+/// Switches only Windows engines get: none.
+pub const PLATFORM_SWITCHES: &[&str] = &[];
+
 pub fn configure(command: &mut std::process::Command, parent: isize) {
     command.arg(format!("--ferryx-parent-hwnd={parent}"));
 }

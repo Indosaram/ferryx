@@ -12,6 +12,9 @@ pub use super::wayland_osr::OffscreenUnavailable;
 
 pub const ENGINE_EXE: &str = "ferryx_engine";
 
+/// Switches only Linux engines get: none.
+pub const PLATFORM_SWITCHES: &[&str] = &[];
+
 /// The engine "parent" of a native Wayland session: no window, tabs paint off screen.
 pub const OFFSCREEN_PARENT: isize = 0;
 
