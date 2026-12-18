@@ -1783,7 +1783,7 @@ async fn open_cef_tab<R: tauri::Runtime>(
     let open_id = browser_id.clone();
     let visible = state.visible;
     let session_sequence = Some(state.session_sequence);
-    crate::ipc::run_blocking(move || {
+    let open = crate::ipc::run_blocking(move || {
         let launch = cef_engine::EngineLaunch {
             engine_dir: &engine_dir,
             cache_dir: cache_dir.as_deref(),
@@ -1800,6 +1800,10 @@ async fn open_cef_tab<R: tauri::Runtime>(
             session_sequence,
         )
         .map_err(IpcError::from)
+    });
+    open_within(open, ENGINE_OPEN_TIMEOUT, || {
+        // The open still runs; without its entry it opens nothing once it gets through.
+        cef_engine::close(&browser_id);
     })
     .await?;
     crate::window_registry::record_owner(app, &browser_id, host_window.label());
@@ -1808,6 +1812,36 @@ async fn open_cef_tab<R: tauri::Runtime>(
         place_offscreen_tab(&host_window, &browser_id, &bounds, visible);
     }
     Ok(())
+}
+
+/// How long a tab create waits for its engine to take the tab: past the up to 10 s a quitting
+/// engine of the profile gets before it is ended, and the launch queue behind it.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const ENGINE_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs `open` for at most `limit`. A stuck open is the typed `TIMEOUT` error with the reason
+/// `engine_open_timeout`, and `abandon` drops the tab's engine entry so the late open opens
+/// nothing; the create then fails instead of holding its caller and every create behind it.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn open_within(
+    open: impl std::future::Future<Output = Result<(), IpcError>>,
+    limit: std::time::Duration,
+    abandon: impl FnOnce(),
+) -> Result<(), IpcError> {
+    match tokio::time::timeout(limit, open).await {
+        Ok(opened) => opened,
+        Err(_) => {
+            abandon();
+            Err(IpcError::new(
+                IpcErrorCode::Timeout,
+                format!(
+                    "the Chromium engine did not take the tab within {} s",
+                    limit.as_secs()
+                ),
+            )
+            .with_details(serde_json::json!({ "reason": "engine_open_timeout" })))
+        }
+    }
 }
 
 /// Gives an off-screen tab its subsurface on `window` and places it over the pane: the
@@ -11474,6 +11508,37 @@ mod desktop_reclaim_tests {
 ))]
 mod engine_reload_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stuck_engine_open_is_the_typed_timeout_and_abandons_the_tab() {
+        // Task 24: an engine create that never got through held its caller for minutes and
+        // every create queued behind it. A zero limit stands in for the wait running out.
+        let abandoned = std::cell::Cell::new(false);
+        let error = open_within(
+            std::future::pending(),
+            std::time::Duration::ZERO,
+            || abandoned.set(true),
+        )
+        .await
+        .expect_err("an open that never ends times out");
+        assert_eq!(error.code, IpcErrorCode::Timeout);
+        assert_eq!(
+            error.details,
+            Some(serde_json::json!({ "reason": "engine_open_timeout" }))
+        );
+        assert!(abandoned.get(), "the late open must find no entry to open");
+
+        // An open that is through is never abandoned, whatever the limit.
+        let abandoned = std::cell::Cell::new(false);
+        open_within(
+            std::future::ready(Ok(())),
+            std::time::Duration::ZERO,
+            || abandoned.set(true),
+        )
+        .await
+        .expect("a finished open is kept");
+        assert!(!abandoned.get());
+    }
 
     fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
         let app = tauri::test::mock_builder()

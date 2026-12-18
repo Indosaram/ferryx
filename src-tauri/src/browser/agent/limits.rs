@@ -21,9 +21,10 @@ pub enum AutomationLimit {
     SystemWebview,
     /// The frame went away (navigated or detached) between the observe and this request.
     FrameGone,
-    /// The act needs the tab visible (a trusted click is hit-tested where it lands), and the
-    /// tab is hidden. Acts that commit on a hidden tab (CDP `Input.*`, keys, text insertion)
-    /// never see this reason; it exists only where the act provably cannot commit.
+    /// The act needs the tab visible, and the tab is hidden: a trusted click is hit-tested where
+    /// it lands, and a hidden WebView2 controller never answers a capture. Acts that commit on a
+    /// hidden tab (CDP `Input.*`, keys, text insertion, a WebView2 press/release) never see this
+    /// reason; it exists only where the act provably cannot commit.
     TabHidden,
     /// A trusted input step waited its full time for the tab's UI thread and the UI thread
     /// never picked it up. The step was withdrawn before it ran, so nothing was dispatched and
@@ -61,7 +62,7 @@ impl AutomationLimit {
                 "this tool needs a Chromium engine tab; the system webview has no equivalent"
             }
             Self::FrameGone => "the frame was navigated or removed since the observe; observe again",
-            Self::TabHidden => "the tab is hidden; show it before a trusted click",
+            Self::TabHidden => "the tab is hidden; show it first, this act needs it on screen",
             Self::UiThreadBusy => {
                 "the tab's UI thread did not take the trusted input in time; nothing was dispatched, retry"
             }
