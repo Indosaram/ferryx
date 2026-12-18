@@ -521,10 +521,16 @@ const HEALTHY_SESSION_UPTIME: Duration = Duration::from_secs(30);
 /// The relay's close reason when an owner's remote access is suspended.
 const REMOTE_SUSPENDED: &str = "REMOTE_SUSPENDED";
 
-/// A rejection that retrying soon cannot fix: the account is suspended or the relay refused
-/// this machine's credentials. The client keeps retrying, but at [`MAX_BACKOFF`].
+/// The relay's close reason when another live machine already holds this machine token.
+const MACHINE_TOKEN_IN_USE: &str = "MACHINE_TOKEN_IN_USE";
+
+/// A rejection that retrying soon cannot fix: the account is suspended, another machine holds
+/// this machine token, or the relay refused this machine's credentials. The client keeps
+/// retrying, but at [`MAX_BACKOFF`].
 fn is_terminal_rejection(reason: &str) -> bool {
-    reason.contains(REMOTE_SUSPENDED) || reason.contains("Relay authentication rejected")
+    reason.contains(REMOTE_SUSPENDED)
+        || reason.contains(MACHINE_TOKEN_IN_USE)
+        || reason.contains("Relay authentication rejected")
 }
 
 /// Text recorded for status when a control session fails.
@@ -2620,6 +2626,16 @@ mod tests {
             MAX_BACKOFF
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_shared_token_refusal_backs_off_to_the_maximum() {
+        let client = RelayClient::new("http://127.0.0.1:9", "tok");
+        client.record_close_reason(Some(MACHINE_TOKEN_IN_USE.into()));
+        assert_eq!(
+            client.backoff_after_session(Duration::from_secs(1), INITIAL_BACKOFF),
+            MAX_BACKOFF
+        );
     }
 
     #[tokio::test]

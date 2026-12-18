@@ -83,21 +83,21 @@
       "host": "omarchy",
       "kind": "run",
       "description": "copy the served remote web client from the primary",
-      "command": "rsync -a --delete '/home/indo/ferryx-relay-web/dist/' 'root@standby.example.net:/var/lib/ferryx/ui-dist/'"
+      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' --delete '/home/indo/ferryx-relay-web/dist/' 'root@standby.example.net:/var/lib/ferryx/ui-dist/'"
     },
     {
       "id": "copy-signing-key",
       "host": "omarchy",
       "kind": "run",
       "description": "same account signing key, so grants verify on both hosts",
-      "command": "rsync -a '/home/indo/.ferryx/account-data/account-signing-key.json' 'root@standby.example.net:/var/lib/ferryx/account-data/account-signing-key.json'"
+      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/home/indo/.ferryx/account-data/account-signing-key.json' 'root@standby.example.net:/var/lib/ferryx/account-data/account-signing-key.json'"
     },
     {
       "id": "copy-relay-keys",
       "host": "omarchy",
       "kind": "run",
       "description": "same durable machine key registry",
-      "command": "rsync -a '/home/indo/.ferryx/relay/machine_keys.json' 'root@standby.example.net:/var/lib/ferryx/relay/machine_keys.json'"
+      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/home/indo/.ferryx/relay/machine_keys.json' 'root@standby.example.net:/var/lib/ferryx/relay/machine_keys.json'"
     },
     {
       "id": "copy-binary",

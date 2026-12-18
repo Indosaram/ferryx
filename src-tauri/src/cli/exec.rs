@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::file_cp::{connect_daemon, exchange, handshake, map_service};
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
-use crate::paired_host::inventory::{AuthStatus, HostView};
+use crate::paired_host::inventory::AuthStatus;
 use crate::remote::exec_api::{
     ExecClientControl, ExecServerControl, ExecStartRequest, EXEC_CAPABILITY, EXEC_CHUNK_MAX_BYTES,
     EXEC_FRAME_STDERR, EXEC_FRAME_STDIN, EXEC_FRAME_STDOUT,
@@ -140,16 +140,6 @@ pub fn run_exec_cli(args: &[String]) -> i32 {
     }
 }
 
-/// The one rule for turning a host token into a paired host: host id, display label or
-/// machine id, first match in inventory order. The daemon's capability and browser
-/// forwarding use it too, so every `ferryx <host> ...` command accepts the same names.
-pub(crate) fn resolve_host(hosts: &[HostView], name: &str) -> Option<HostView> {
-    hosts
-        .iter()
-        .find(|h| h.host_id == name || h.display_label == name || h.machine_id == name)
-        .cloned()
-}
-
 fn report_err(json_mode: bool, code: &str, message: &str, exit_code: i32) -> i32 {
     if json_mode {
         println!(
@@ -274,13 +264,9 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
         }
         Err(msg) => return report_err(json_mode, "INTERNAL", &msg, EXIT_FAILURE),
     };
-    let Some(host) = resolve_host(&hosts, &cmd.host) else {
-        return report_err(
-            json_mode,
-            "NOT_FOUND",
-            &format!("no paired host named {}", cmd.host),
-            EXIT_NOT_FOUND,
-        );
+    let host = match crate::cli::host_ref::resolve_host(&hosts, &cmd.host) {
+        Ok(host) => host,
+        Err(miss) => return report_err(json_mode, miss.code, &miss.message, miss.exit_code()),
     };
     if host.auth_status != AuthStatus::Paired {
         return report_err(

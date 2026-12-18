@@ -594,7 +594,7 @@ pub struct GrantDeliveryRequest {
 
 /// How long a grant delivery waits for the daemon's acknowledgement before the caller is
 /// told the machine did not answer.
-const GRANT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const GRANT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]

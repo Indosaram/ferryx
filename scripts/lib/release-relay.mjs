@@ -635,10 +635,12 @@ async function localDigest(path) {
   return hash.digest("hex");
 }
 
-/** The host's staging files for one upload (src-tauri/src/paired_host/file_write.rs). */
+/**
+ * The host's staging file for one upload (src-tauri/src/paired_host/file_write.rs). Its
+ * completion receipt lives in the host daemon's runtime dir, which the daemon sweeps itself.
+ */
 function stagingPaths(remotePath, uploadId) {
-  const parent = dirname(remotePath);
-  return [`${parent}/.${uploadId}.ferryx-partial`, `${parent}/.${uploadId}.ferryx-ok`];
+  return [`${dirname(remotePath)}/.${uploadId}.ferryx-partial`];
 }
 
 /**

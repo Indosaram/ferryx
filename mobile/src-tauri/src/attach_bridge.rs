@@ -935,7 +935,10 @@ mod tests {
         let answer = probe_direct_route(store.path(), &device, &changed).await;
         assert_eq!(answer, NativeDirectProbeResponse::failed(BridgeError::Unreachable));
         assert_eq!(serde_json::to_value(&answer).expect("json")["code"], "UNREACHABLE");
-        assert_eq!(check_pin(store.path(), "m2", "7", &generate_attach_identity().public_key), Ok(()));
+        assert_eq!(
+            check_pin(store.path(), "m2", "7", &generate_attach_identity().public_key),
+            Ok(())
+        );
 
         // The first proven key is pinned: a request naming another key never dials.
         let other = generate_attach_identity();

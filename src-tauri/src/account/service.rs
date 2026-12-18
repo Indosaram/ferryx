@@ -91,6 +91,10 @@ const DEVICE_REQUEST_PER_IP_PER_WINDOW: usize = 10;
 /// `remote/relay_server.rs`): giving up first would roll back a grant the daemon has already
 /// installed and answer `GRANT_DELIVERY_FAILED` for a pairing that worked.
 const GRANT_DELIVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const _: () = assert!(
+    GRANT_DELIVERY_REQUEST_TIMEOUT.as_secs()
+        > crate::remote::relay_server::GRANT_DELIVERY_TIMEOUT.as_secs()
+);
 
 fn parse_signing_key(bytes: &[u8]) -> Result<SigningKey, String> {
     let record: AccountSigningKeyRecord = serde_json::from_slice(bytes)

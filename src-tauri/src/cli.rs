@@ -5773,6 +5773,8 @@ fn daemon_refusal(answer: String) -> HostRefusal {
         "RATE_LIMITED" => "RATE_LIMITED",
         "BROWSER_NOT_FOUND" => "BROWSER_NOT_FOUND",
         "BROWSER_DIALOG_BLOCKING" => "BROWSER_DIALOG_BLOCKING",
+        "NOT_FOUND" => "NOT_FOUND",
+        "AMBIGUOUS_HOST" => "AMBIGUOUS_HOST",
         _ => "BROWSER_CLI_FAILED",
     };
     // A paired host's answer carries no page text, only the dialog type in its details; name it
@@ -10861,7 +10863,12 @@ mod tests {
         assert_eq!(stale.code, "BROWSER_STALE_IDENTITY");
         assert!(!path.exists(), "a stale-identity lease file is removed");
 
-        for code in ["BROWSER_DRIVER_BUSY", "RATE_LIMITED"] {
+        for code in [
+            "BROWSER_DRIVER_BUSY",
+            "RATE_LIMITED",
+            "NOT_FOUND",
+            "AMBIGUOUS_HOST",
+        ] {
             let refusal =
                 daemon_refusal(format!(r#"{{"ok":false,"code":"{code}","message":"m"}}"#));
             assert_eq!(refusal.code, code);

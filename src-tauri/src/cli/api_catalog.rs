@@ -640,7 +640,7 @@ pub const CATALOG: &[Command] = &[
         )],
         exit_codes: &[
             ("0", "ok"),
-            ("1", "command or transport error"),
+            ("1", "a local or remote error before the command ran"),
             ("2", "usage error"),
             ("3", "the daemon or host was not found"),
             ("4", "the host refused, lacks execV1, or the host name is ambiguous"),

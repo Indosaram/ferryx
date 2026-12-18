@@ -250,14 +250,24 @@ pub async fn listen(
 /// Copies bytes between one accepted connection and the host's socket.
 ///
 /// The encrypted session is already established by `attach_socket_forward`, so this is a plain
-/// byte copy in both directions and ends when either side closes.
+/// byte copy in both directions. It ends when either side closes, or when the lease is
+/// cancelled: a revoke, forget or re-pair must not leave a connection running on a retired
+/// credential.
 #[cfg(unix)]
 async fn carry(local: tokio::net::UnixStream, forward: PairedSocketForward) -> std::io::Result<()> {
     use crate::remote::attach_crypto::WebSocketByteStream;
+    let mut cancelled = forward.lease.cancellation();
+    if *cancelled.borrow_and_update() {
+        return Ok(());
+    }
     let mut local = local;
     let mut remote = WebSocketByteStream::new(forward.socket);
-    tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
-    Ok(())
+    tokio::select! {
+        biased;
+        // A closed sender means the lease's host left the inventory: cancelled as well.
+        _ = cancelled.changed() => Ok(()),
+        copied = tokio::io::copy_bidirectional(&mut local, &mut remote) => copied.map(|_| ()),
+    }
 }
 
 /// Proves the forwarded socket answers RPC, not just that a socket exists.
