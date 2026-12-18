@@ -9409,6 +9409,19 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                         })),
                     })
                 }
+                "show" => {
+                    // The phone's "Show on computer" for a page the desktop is not showing (its
+                    // viewer is parked while hidden): the `browser focus` CLI step without moving
+                    // keyboard focus into the page.
+                    set_browser_session_visible(&self.app, &self.manager, &ctx.browser_id, true)
+                        .map_err(ipc_to_remote)?;
+                    present_browser_session_window(&self.app, &self.manager, &ctx.browser_id)
+                        .map_err(ipc_to_remote)?;
+                    Ok(BrowserCommandResult {
+                        success: true,
+                        value: None,
+                    })
+                }
                 "back" => {
                     history_navigation(&self.app, &self.manager, &ctx.browser_id, false)
                         .map_err(ipc_to_remote)?;
