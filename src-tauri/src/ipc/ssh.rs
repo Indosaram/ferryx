@@ -1848,6 +1848,7 @@ where
 //
 // `None` means the file could not be read at all, which is not the same as "the user has no
 // aliases": pruning config rows against an unreadable file would erase every imported alias.
+#[cfg(feature = "desktop")]
 fn system_ssh_config_for_sync() -> Option<Vec<SshHost>> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let text = std::fs::read_to_string(PathBuf::from(home).join(".ssh/config")).ok()?;
