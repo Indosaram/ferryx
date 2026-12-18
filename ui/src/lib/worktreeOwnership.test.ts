@@ -102,4 +102,14 @@ describe("resolveWorktreeOwnerId", () => {
 
     expect(resolveWorktreeOwnerId(row, projects, "fallback")).toBe("fallback");
   });
+
+  it("keeps an unstamped row on the local project whose root shares the remote root path", () => {
+    const projects = [
+      { workspaceId: "local", repoRoot: "/srv/repo", gitRoot: null },
+      remoteProject("ssh:remote", "/srv/repo", "build"),
+    ];
+
+    expect(resolveWorktreeOwnerId(worktree("/srv/repo", null), projects, "ssh:remote")).toBe("local");
+    expect(resolveWorktreeOwnerId({ ...worktree("/srv/repo", null), workspaceId: "ssh:remote" }, projects)).toBe("ssh:remote");
+  });
 });
