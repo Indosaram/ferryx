@@ -486,7 +486,7 @@ fn local_destination(local: &Path, remote: &str) -> Result<PathBuf, String> {
         return Ok(local.to_path_buf());
     }
     let name = remote
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .find(|part| !part.is_empty())
         .ok_or_else(|| format!("{remote} names no file"))?;
     local_child(local, name)

@@ -2127,7 +2127,7 @@ impl RelayState {
         let channel = {
             // One lock order everywhere: `control_channels` before `grant_channels`.
             let mut channels = self.inner.control_channels.lock();
-            if !admit(&*channels) {
+            if !admit(&channels) {
                 return None;
             }
             let mut grants = self.inner.grant_channels.lock();

@@ -3354,7 +3354,7 @@ mod tests {
 
         // Per recipient: the login budget (2 per hour here) also caps one address's device mail.
         for ip in ["198.51.100.1", "198.51.100.2"] {
-            device_request(
+            let _ = device_request(
                 State(state.clone()),
                 HeaderMap::new(),
                 from(ip),
@@ -3377,7 +3377,7 @@ mod tests {
 
         // Per address: one address cannot fan out across many recipients.
         for index in 0..DEVICE_REQUEST_PER_IP_PER_WINDOW {
-            device_request(
+            let _ = device_request(
                 State(state.clone()),
                 HeaderMap::new(),
                 from("203.0.113.9"),
@@ -6195,7 +6195,7 @@ mod tests {
         let peer = || peer_at("192.0.2.1");
         let body = |index: usize| Bytes::from(format!(r#"{{"machineId":"mach-{index}"}}"#));
         for index in 0..ENROLL_CHALLENGE_PER_IP_PER_WINDOW {
-            enroll_challenge(State(state.clone()), spoofed(index), peer(), body(index))
+            let _ = enroll_challenge(State(state.clone()), spoofed(index), peer(), body(index))
                 .await
                 .expect("within the address budget");
         }
@@ -6231,7 +6231,7 @@ mod tests {
         };
         let body = |index: usize| Bytes::from(format!(r#"{{"machineId":"mach-{index}"}}"#));
         for index in 0..ENROLL_CHALLENGE_PER_IP_PER_WINDOW {
-            enroll_challenge(
+            let _ = enroll_challenge(
                 State(state.clone()),
                 from("198.51.100.7"),
                 proxy(),
@@ -6250,7 +6250,7 @@ mod tests {
         .await
         .expect_err("that client is past its budget");
         assert_eq!(refused.code, "RATE_LIMITED");
-        enroll_challenge(
+        let _ = enroll_challenge(
             State(state.clone()),
             from("198.51.100.8"),
             proxy(),
