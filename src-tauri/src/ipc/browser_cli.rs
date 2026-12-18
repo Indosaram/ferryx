@@ -3136,14 +3136,21 @@ pub async fn cmd_browser_reader_read<R: tauri::Runtime>(
 /// A lease on a tab the UI holds without a session (restored off screen, or unloaded). The lease
 /// is claimed first, so the session that appears is the caller's to drive; then the tab is
 /// created hidden on its own id with its URL, profile and zoom, as the UI's restore would, and
-/// the UI is told it is live. A create that fails gives the lease back.
+/// the UI is told it is live. A create that fails gives the lease back. `create` is
+/// [`create_browser_session`] in the app.
 #[cfg(feature = "desktop")]
-async fn lease_suspended_tab<R: tauri::Runtime>(
+pub(crate) async fn lease_suspended_tab<R, F, Fut>(
     app: &AppHandle<R>,
     manager: &Arc<BrowserManager>,
     browser_id: &str,
     lease_epoch: Option<u64>,
-) -> BrowserCliResponse {
+    create: F,
+) -> BrowserCliResponse
+where
+    R: tauri::Runtime,
+    F: FnOnce(CreateBrowserRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::browser::BrowserState, IpcError>>,
+{
     use crate::browser::agent::service::execute_tab_lease;
 
     let acquired = match execute_tab_lease(browser_id, "acquire", lease_epoch) {
@@ -3154,7 +3161,7 @@ async fn lease_suspended_tab<R: tauri::Runtime>(
         // It came back on its own meanwhile (the UI showed it).
         return acquired;
     };
-    if let Err(error) = create_browser_session(app, manager, tab.create_request()).await {
+    if let Err(error) = create(tab.create_request()).await {
         // A concurrent restore of the same id (the UI showing the tab) may have won the create.
         if manager.get_state(browser_id).is_err() {
             let epoch = match &acquired {
@@ -4034,7 +4041,10 @@ async fn execute_request<R: tauri::Runtime>(
             action,
             lease_epoch,
         } if action == "acquire" && manager.suspended_tab(&browser_id).is_some() => {
-            lease_suspended_tab(app, manager, &browser_id, lease_epoch).await
+            lease_suspended_tab(app, manager, &browser_id, lease_epoch, |request| {
+                create_browser_session(app, manager, request)
+            })
+            .await
         }
         BrowserCliRequest::TabLease {
             browser_id,
