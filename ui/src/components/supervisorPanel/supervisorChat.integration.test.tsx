@@ -78,7 +78,7 @@ async function sendInThread(threadId: string, prompt: string) {
   const row = rows.find((entry) => entry.getAttribute("data-thread-id") === threadId);
   expect(row).toHaveTextContent("Release notes");
   fireEvent.click(row as HTMLElement);
-  fireEvent.change(screen.getByRole("textbox", { name: "Message the supervisor" }), { target: { value: prompt } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Supervisor" }), { target: { value: prompt } });
   await act(async () => {
     fireEvent.click(screen.getByTestId("chat-send"));
   });

@@ -1,0 +1,130 @@
+// QA-only: a fake supervisor chat seeded with the conversations a real owner would have, timed
+// around the panel fixture so turns and supervisor events interleave in the feed.
+import { createSupervisorChatClient, type SupervisorChatClient } from "../lib/supervisorChat";
+import { createFakeChatTransport } from "../lib/supervisorChatFake";
+import type { HarnessModelView, HarnessView, RuntimeStamp, SupervisorThread, SupervisorTurn } from "../lib/supervisorChatTypes";
+
+const MIN = 60_000;
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+export function seededSupervisorChat(nowMs: number, options: { readonly empty?: boolean } = {}): SupervisorChatClient {
+  const fake = createFakeChatTransport({ machineId: "mac-pro" });
+  const harness = (
+    id: string,
+    name: string,
+    kind: HarnessView["kind"],
+    model: string | null,
+    models: readonly HarnessModelView[] = [],
+    available = true,
+  ): HarnessView => ({
+    id,
+    name,
+    kind,
+    command: kind === "claude_code" ? "claude" : kind,
+    args: [],
+    defaultModel: model,
+    models,
+    byok: { provider: null, envVar: null, configured: false },
+    permissionMode: "supervised",
+    enabled: true,
+    available,
+    createdAt: iso(nowMs - 30 * 24 * 60 * MIN),
+    updatedAt: iso(nowMs - 30 * 24 * 60 * MIN),
+  });
+  const claudeEfforts = ["Low", "Medium", "High", "Max"];
+  const codexEfforts = ["Low", "Medium", "High", "Extra high"];
+  fake.state.harnesses = [
+    harness("claude", "Claude Code", "claude_code", "claude-opus-5", [
+      { id: "claude-opus-5", name: "Opus 5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts },
+      { id: "claude-sonnet-5", name: "Sonnet 5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts },
+      { id: "claude-opus-4-7", name: "Opus 4.7", contextTokens: 200_000, images: true, efforts: claudeEfforts },
+      { id: "claude-haiku-4-5", name: "Haiku 4.5", contextTokens: 200_000, images: true },
+    ]),
+    harness("codex", "Codex", "codex", "gpt-6", [
+      { id: "gpt-6", name: "GPT-6", contextTokens: 400_000, images: true, efforts: codexEfforts },
+      { id: "gpt-6-codex", name: "GPT-6 Codex", contextTokens: 400_000, efforts: codexEfforts },
+      { id: "gpt-6-mini", name: "GPT-6 mini", contextTokens: 128_000, images: true },
+    ]),
+    harness("cursor", "Cursor", "cursor", null, [], false),
+  ];
+  if (options.empty) return createSupervisorChatClient(fake);
+
+  const thread = (threadId: string, title: string, updatedMin: number, childCount = 0): SupervisorThread => ({
+    threadId,
+    parentThreadId: null,
+    title,
+    projectBinding: null,
+    workspacePath: null,
+    hostId: "mac-pro",
+    harnessId: "claude",
+    modelOverride: null,
+    permissionMode: "supervised",
+    status: "idle",
+    childCount,
+    createdAt: iso(nowMs - (updatedMin + 30) * MIN),
+    updatedAt: iso(nowMs - updatedMin * MIN),
+  });
+  fake.state.threads = [
+    thread("thr-release", "Release 11.2", 3, 1),
+    thread("thr-wintests", "Windows installer tests keep failing", 95),
+    thread("thr-relay", "Relay migration plan", 26 * 60),
+    thread("thr-notes", "Weekly summary for the team", 3 * 24 * 60),
+  ];
+  const stamp = (turnId: string, threadId: string, atMs: number): RuntimeStamp => ({
+    stampId: `stamp-${turnId}`,
+    threadId,
+    turnId,
+    harnessId: "claude",
+    harnessKind: "claude_code",
+    cliBinary: "claude",
+    cliVersion: "2.4.1",
+    model: "claude-opus-5",
+    hostId: "MacBook Pro",
+    byok: { provider: null, envVar: null, configured: false },
+    permissionMode: "supervised",
+    workspacePath: null,
+    createdAt: iso(atMs),
+  });
+  const turn = (turnId: string, threadId: string, role: SupervisorTurn["role"], minAgo: number, content: string, durationMs: number | null = null): SupervisorTurn => {
+    const atMs = nowMs - minAgo * MIN;
+    return {
+      turnId,
+      threadId,
+      role,
+      content,
+      status: "completed",
+      stampId: role === "assistant" ? `stamp-${turnId}` : null,
+      stamp: role === "assistant" ? stamp(turnId, threadId, atMs) : null,
+      recalledMemoryIds: [],
+      durationMs,
+      error: null,
+      createdAt: iso(atMs),
+    };
+  };
+  fake.state.turns = [
+    turn("t1", "thr-release", "user", 40, "Ship the 11.2 release notes once the Windows installer tests pass. Don't publish before that."),
+    turn(
+      "t2",
+      "thr-release",
+      "assistant",
+      40,
+      "Got it. I'll watch the Windows installer tests on maho-win and publish the release notes from omarchy as soon as they finish green. If they fail I'll ask you before doing anything.",
+      4_200,
+    ),
+    turn("t3", "thr-release", "user", 8, "How is it going? Anything stuck?"),
+    turn(
+      "t4",
+      "thr-release",
+      "assistant",
+      8,
+      "The Windows installer tests hit a proxy 502 and I'm retrying them on backoff. Release notes are drafted and tagged v2026.1102.1. Two sessions need a decision from you; I put them below.",
+      3_100,
+    ),
+    turn("w1", "thr-wintests", "user", 100, "Why do the Windows installer tests keep failing?"),
+    turn("w2", "thr-wintests", "assistant", 95, "The last three failures were proxy 502s from the package mirror, not test failures. I'm retrying on backoff and every 10 minutes after that.", 2_800),
+  ];
+  return createSupervisorChatClient(fake);
+}

@@ -101,6 +101,18 @@ export type SyncedSessionEvent = {
   readonly createdAt: string;
 };
 
+/** One model a harness can run, offered by the composer's model picker. */
+export type HarnessModelView = {
+  /** Sent as `modelOverride`. */
+  readonly id: string;
+  readonly name: string;
+  readonly contextTokens?: number;
+  /** Accepts image input. */
+  readonly images?: boolean;
+  /** Reasoning effort levels, lowest first. */
+  readonly efforts?: readonly string[];
+};
+
 export type HarnessView = {
   readonly id: string;
   readonly name: string;
@@ -108,6 +120,11 @@ export type HarnessView = {
   readonly command: string;
   readonly args: readonly string[];
   readonly defaultModel: string | null;
+  /**
+   * UI-side amendment: the hub does not list a harness's models yet. Absent, the picker offers only
+   * `defaultModel`.
+   */
+  readonly models?: readonly HarnessModelView[];
   readonly byok: ByokStatus;
   readonly permissionMode: PermissionMode;
   readonly enabled: boolean;

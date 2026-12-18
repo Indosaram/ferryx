@@ -177,7 +177,7 @@ function installWorker() {
 const feed = () => screen.findByRole("log", { name: "Turn feed" });
 
 async function send(prompt: string) {
-  fireEvent.change(screen.getByRole("textbox", { name: "Message the supervisor" }), { target: { value: prompt } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Supervisor" }), { target: { value: prompt } });
   await act(async () => {
     fireEvent.click(screen.getByTestId("chat-send"));
   });
