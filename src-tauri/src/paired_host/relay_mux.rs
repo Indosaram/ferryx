@@ -11,10 +11,15 @@ use crate::remote::relay_mux::{
     MuxHandshakeError, RelayMuxClient, RelayMuxStream, RELAY_MUX_PING_INTERVAL,
     RELAY_MUX_SILENCE_LIMIT,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+/// How long a transport failure during the mux handshake keeps a generation on the legacy
+/// tunnel before the mux is dialed again.
+const TRANSIENT_LEGACY_PIN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MuxKey {
@@ -35,10 +40,29 @@ enum DialOutcome {
     Failed(ClientError),
 }
 
+/// Why a generation is answered over the legacy per-stream tunnel without dialing the mux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyPin {
+    /// The daemon answered that it cannot multiplex; holds for the whole generation.
+    Unsupported,
+    /// The handshake broke in transport, which proves nothing about the daemon: the pin only
+    /// spares later requests the doomed dial for a while, then the mux is tried again.
+    Until(Instant),
+}
+
+impl LegacyPin {
+    fn holds(self, now: Instant) -> bool {
+        match self {
+            Self::Unsupported => true,
+            Self::Until(deadline) => now < deadline,
+        }
+    }
+}
+
 struct Registry {
     live: HashMap<MuxKey, MuxEntry>,
     dialing: HashMap<MuxKey, watch::Receiver<Option<DialOutcome>>>,
-    legacy_no_mux: HashSet<MuxKey>,
+    legacy_no_mux: HashMap<MuxKey, LegacyPin>,
 }
 
 impl Registry {
@@ -46,7 +70,7 @@ impl Registry {
         Self {
             live: HashMap::new(),
             dialing: HashMap::new(),
-            legacy_no_mux: HashSet::new(),
+            legacy_no_mux: HashMap::new(),
         }
     }
 }
@@ -72,7 +96,7 @@ pub fn active_path(host_id: &str) -> Option<AttachPath> {
 pub fn evict_host(host_id: &str) {
     let removed: Vec<MuxEntry> = {
         let mut reg = GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner());
-        reg.legacy_no_mux.retain(|k| k.host_id != host_id);
+        reg.legacy_no_mux.retain(|k, _| k.host_id != host_id);
         let keys: Vec<MuxKey> = reg
             .live
             .keys()
@@ -156,10 +180,12 @@ where
         reg.live.retain(|k, entry| {
             k.host_id != key.host_id || (k.generation == key.generation && entry.client.is_live())
         });
-        reg.legacy_no_mux
-            .retain(|k| k.host_id != key.host_id || k.generation == key.generation);
+        let now = Instant::now();
+        reg.legacy_no_mux.retain(|k, pin| {
+            (k.host_id != key.host_id || k.generation == key.generation) && pin.holds(now)
+        });
 
-        if reg.legacy_no_mux.contains(&key) {
+        if reg.legacy_no_mux.contains_key(&key) {
             OpenAction::Done(OpenChannelOutcome::UseLegacy)
         } else if let Some(stream) = reg.live.get(&key).and_then(|entry| {
             entry
@@ -250,7 +276,7 @@ where
         }
         Err(Ok(MuxHandshakeError::Unsupported)) => {
             let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
-            reg.legacy_no_mux.insert(key.clone());
+            reg.legacy_no_mux.insert(key.clone(), LegacyPin::Unsupported);
             reg.dialing.remove(key);
             DialOutcome::Unsupported
         }
@@ -258,8 +284,9 @@ where
             // A transport failure proves nothing about whether the daemon can multiplex: the
             // stream can break during the handshake on a host that would otherwise serve mux.
             // The legacy per-stream tunnel is known to work, so serve this request over it
-            // instead of failing, and remember the host for this generation so later requests
-            // skip the doomed dial. `evict_host` and a generation change clear the memory.
+            // instead of failing, and remember the host for a while so later requests skip the
+            // doomed dial. The memory expires after `TRANSIENT_LEGACY_PIN`; `evict_host`, a
+            // generation change and `evict_generation` clear it sooner.
             tracing::warn!(
                 host_id = %key.host_id,
                 generation = key.generation,
@@ -267,7 +294,10 @@ where
                 "relay mux handshake failed; falling back to the legacy per-stream tunnel"
             );
             let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
-            reg.legacy_no_mux.insert(key.clone());
+            reg.legacy_no_mux.insert(
+                key.clone(),
+                LegacyPin::Until(Instant::now() + TRANSIENT_LEGACY_PIN),
+            );
             reg.dialing.remove(key);
             DialOutcome::Unsupported
         }

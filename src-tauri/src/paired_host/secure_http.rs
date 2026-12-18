@@ -1084,6 +1084,58 @@ fn session_slot(host_id: &str, generation: u64) -> Slot {
     )
 }
 
+/// Drops the shared legacy sessions of a forgotten host (every generation) or of one revoked
+/// generation (`Some`). A request still holding a session finishes on it; the session closes
+/// when that request lets go of the retired slot.
+pub fn evict_sessions(host_id: &str, generation: Option<u64>) {
+    SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(id, current), _| {
+            id != host_id || generation.is_some_and(|retired| *current != retired)
+        });
+}
+
+/// A request that failed in transport may be sent again only when that is harmless: it is
+/// idempotent, or it provably never reached the host.
+fn may_replay(idempotent: bool, reached: bool) -> bool {
+    idempotent || !reached
+}
+
+/// The error for a request that failed in transport. A non-idempotent request that may already
+/// have reached the host has an unknown outcome: it is marked ambiguous so the caller
+/// reconciles instead of sending it again.
+fn transport_failure(mut error: ClientError, reached: bool, idempotent: bool) -> ClientError {
+    if error.code == "HOST_UNAVAILABLE" && !may_replay(idempotent, reached) {
+        error.ambiguous = true;
+    }
+    error
+}
+
+/// A WebSocket upgrade the gateway refuses with 401 or 403 is an auth decision about this
+/// credential and is mapped exactly like an operation's refusal; any other upgrade failure only
+/// says the host could not be reached.
+fn websocket_upgrade_error(error: tungstenite::Error) -> ClientError {
+    if let tungstenite::Error::Http(response) = &error {
+        let status = response.status().as_u16();
+        if let (401 | 403, Ok(status)) = (status, reqwest::StatusCode::from_u16(status)) {
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| reqwest::header::HeaderValue::from_bytes(value.as_bytes()).ok());
+            let body = response.body().as_deref().unwrap_or_default();
+            return super::client::map_operation_http_error(
+                status,
+                content_type.as_ref(),
+                None,
+                body,
+            );
+        }
+    }
+    tracing::warn!("paired host websocket upgrade failed: {error}");
+    ClientError::local("HOST_UNAVAILABLE")
+}
+
 async fn open_mux_channel(target: &SecureTarget<'_>) -> Result<OpenChannelOutcome, ClientError> {
     let key = MuxKey {
         host_id: target.host_id.to_owned(),
@@ -1183,7 +1235,7 @@ pub async fn shared_request(
                 Ok(response) => return Ok(response),
                 Err((error, reached)) if error.code == "HOST_UNAVAILABLE" => {
                     relay_mux::evict_generation(target.host_id, target.generation);
-                    if idempotent || !reached {
+                    if may_replay(idempotent, reached) {
                         // One fresh mux dial first when the channel had been reused: it is
                         // cheaper than a whole new legacy session, and the previous stream may
                         // simply have aged out.
@@ -1203,11 +1255,17 @@ pub async fn shared_request(
                                     .await
                                     {
                                         Ok(response) => return Ok(response),
-                                        Err((error, _)) if error.code == "HOST_UNAVAILABLE" => {
+                                        Err((error, sent)) if error.code == "HOST_UNAVAILABLE" => {
                                             relay_mux::evict_generation(
                                                 target.host_id,
                                                 target.generation,
                                             );
+                                            // The fresh channel may have carried the request
+                                            // to the host: never resend a mutation then.
+                                            let error = transport_failure(error, sent, idempotent);
+                                            if !may_replay(idempotent, sent) {
+                                                return Err(error);
+                                            }
                                             mux_error = Some(error);
                                         }
                                         Err((error, _)) => return Err(error),
@@ -1220,7 +1278,7 @@ pub async fn shared_request(
                             mux_error = Some(error);
                         }
                     } else {
-                        return Err(error);
+                        return Err(transport_failure(error, reached, idempotent));
                     }
                 }
                 Err((error, _)) => return Err(error),
@@ -1270,20 +1328,20 @@ pub async fn shared_request(
             Ok(response)
         }
         Err((error, reached))
-            if reused && error.code == "HOST_UNAVAILABLE" && (idempotent || !reached) =>
+            if reused && error.code == "HOST_UNAVAILABLE" && may_replay(idempotent, reached) =>
         {
             drop(session);
             let mut fresh = establish().await?;
             let (response, reusable) = fresh
                 .request(method, path_and_query, headers, body, limit)
                 .await
-                .map_err(|(error, _)| error)?;
+                .map_err(|(error, reached)| transport_failure(error, reached, idempotent))?;
             if reusable {
                 *guard = Some(fresh);
             }
             Ok(response)
         }
-        Err((error, _)) => Err(error),
+        Err((error, reached)) => Err(transport_failure(error, reached, idempotent)),
     }
 }
 
@@ -1327,9 +1385,8 @@ pub async fn open_secure_websocket(
             .await;
             match first {
                 Ok(Ok((socket, _))) => return Ok(socket),
-                Ok(Err(tungstenite::Error::Http(response))) => {
-                    tracing::warn!(status = %response.status(), "paired host mux websocket upgrade rejected");
-                    return Err(ClientError::local("HOST_UNAVAILABLE"));
+                Ok(Err(error @ tungstenite::Error::Http(_))) => {
+                    return Err(websocket_upgrade_error(error));
                 }
                 _ if reused => {
                     relay_mux::evict_generation(target.host_id, target.generation);
@@ -1347,18 +1404,12 @@ pub async fn open_secure_websocket(
                         )
                         .await
                         .map_err(|_| ClientError::local("TIMEOUT"))?
-                        .map_err(|error| {
-                            tracing::warn!("paired host mux websocket upgrade failed: {error}");
-                            ClientError::local("HOST_UNAVAILABLE")
-                        })?;
+                        .map_err(websocket_upgrade_error)?;
                         return Ok(socket);
                     }
                 }
                 Err(_) => return Err(ClientError::local("TIMEOUT")),
-                Ok(Err(error)) => {
-                    tracing::warn!("paired host mux websocket upgrade failed: {error}");
-                    return Err(ClientError::local("HOST_UNAVAILABLE"));
-                }
+                Ok(Err(error)) => return Err(websocket_upgrade_error(error)),
             }
         }
     }
@@ -1403,10 +1454,7 @@ pub async fn open_secure_websocket(
     )
     .await
     .map_err(|_| ClientError::local("TIMEOUT"))?
-    .map_err(|error| {
-        tracing::warn!("paired host e2e websocket upgrade failed: {error}");
-        ClientError::local("HOST_UNAVAILABLE")
-    })?;
+    .map_err(websocket_upgrade_error)?;
     Ok(socket)
 }
 
@@ -1825,5 +1873,64 @@ mod tests {
             (MACHINE_OFFLINE_INITIAL_PAUSE, true)
         );
         clear_machine_offline(&origin, machine);
+    }
+
+    #[test]
+    fn a_reached_mutation_is_never_replayed_and_its_outcome_is_unknown() {
+        assert!(may_replay(true, true));
+        assert!(may_replay(false, false));
+        assert!(!may_replay(false, true));
+
+        let unavailable = || ClientError::local("HOST_UNAVAILABLE");
+        let unknown = transport_failure(unavailable(), true, false);
+        assert_eq!(unknown.code, "HOST_UNAVAILABLE");
+        assert!(unknown.ambiguous);
+        // Unsent, idempotent, or answered by the host: nothing is uncertain.
+        assert!(!transport_failure(unavailable(), false, false).ambiguous);
+        assert!(!transport_failure(unavailable(), true, true).ambiguous);
+        let answered = ClientError::local("PAYLOAD_TOO_LARGE");
+        assert!(!transport_failure(answered, true, false).ambiguous);
+    }
+
+    #[test]
+    fn a_websocket_upgrade_auth_refusal_keeps_its_auth_code() {
+        let refusal = |status: u16| {
+            let response = tungstenite::http::Response::builder()
+                .status(status)
+                .body(None::<Vec<u8>>)
+                .unwrap();
+            websocket_upgrade_error(tungstenite::Error::Http(Box::new(response))).code
+        };
+        assert_eq!(refusal(401), "UNAUTHORIZED");
+        assert_eq!(refusal(403), "PERMISSION_DENIED");
+        assert_eq!(refusal(502), "HOST_UNAVAILABLE");
+        assert_eq!(
+            websocket_upgrade_error(tungstenite::Error::ConnectionClosed).code,
+            "HOST_UNAVAILABLE"
+        );
+    }
+
+    #[test]
+    fn forget_and_revoke_drop_the_legacy_session_slots() {
+        let held = |host: &str, generation: u64| {
+            SESSIONS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&(host.to_owned(), generation))
+        };
+        drop(session_slot("evict-sessions-host", 1));
+        drop(session_slot("evict-sessions-other", 1));
+
+        // A revoke of another generation leaves this one alone.
+        evict_sessions("evict-sessions-host", Some(2));
+        assert!(held("evict-sessions-host", 1));
+        evict_sessions("evict-sessions-host", Some(1));
+        assert!(!held("evict-sessions-host", 1));
+
+        drop(session_slot("evict-sessions-host", 3));
+        evict_sessions("evict-sessions-host", None);
+        assert!(!held("evict-sessions-host", 3));
+        assert!(held("evict-sessions-other", 1));
+        evict_sessions("evict-sessions-other", None);
     }
 }

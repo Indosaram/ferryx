@@ -149,6 +149,44 @@ async fn transport_failure_falls_back_to_legacy_and_caches_it() {
 }
 
 #[tokio::test]
+async fn transient_legacy_pin_expires_and_the_mux_is_dialed_again() {
+    // One transport blip during the handshake must not keep a mux-capable host on the legacy
+    // tunnel for the rest of the generation: the pin it leaves behind expires.
+    let registry = Mutex::new(Registry::new());
+    let key = MuxKey {
+        host_id: "flaky-host".into(),
+        generation: 1,
+    };
+
+    let first = open_channel_in(&registry, key.clone(), true, || async {
+        Err(Ok(MuxHandshakeError::Transport(AttachError::StreamClosed)))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(first, OpenChannelOutcome::UseLegacy));
+
+    // Age the pin to its deadline instead of waiting it out.
+    {
+        let mut reg = registry.lock().unwrap();
+        let pin = reg
+            .legacy_no_mux
+            .get_mut(&key)
+            .expect("a transport failure pins the generation");
+        assert!(matches!(pin, LegacyPin::Until(_)));
+        *pin = LegacyPin::Until(Instant::now());
+    }
+
+    let (mux, _srv) = make_mux_pair().await;
+    let second = open_channel_in(&registry, key.clone(), true, || async move {
+        Ok((mux, AttachPath::Relay))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(second, OpenChannelOutcome::Stream { reused: false, .. }));
+    assert!(!registry.lock().unwrap().legacy_no_mux.contains_key(&key));
+}
+
+#[tokio::test]
 async fn unsupported_host_caches_legacy_fallback_without_redialing() {
     let registry = Mutex::new(Registry::new());
     let dials = AtomicUsize::new(0);

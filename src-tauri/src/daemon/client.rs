@@ -4302,8 +4302,9 @@ impl DaemonClient {
                 // to a revoked state; otherwise a later same-generation cached
                 // event or list resurrects paired UI state without reauthentication.
                 // The daemon revokes only when its own Capabilities re-check confirms
-                // the rejection (`MachineClient::confirm_and_revoke`).
-                if error.code == "UNAUTHORIZED" {
+                // the rejection (`MachineClient::confirm_and_revoke`). An expired token is the
+                // same auth failure: the probe loop already revokes on it.
+                if error.code == "UNAUTHORIZED" || error.code == "TOKEN_EXPIRED" {
                     let _ = self
                         .paired_host_request(DaemonRequest::PairedHostRevoke {
                             host_id,

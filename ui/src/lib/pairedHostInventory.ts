@@ -442,8 +442,12 @@ export function createPairedHostInventory(store: RemoteHostStore, commands = nat
             }
           } catch {}
         }
+        // Only the daemon's own revoke carries the post-revoke host view, and only that
+        // confirmed revoke may fence the generation: a barrier from anything else would keep
+        // rejecting the paired rows the daemon still lists, with nothing left to lift it.
+        const confirmed = event.host?.authStatus === "revoked";
         const barrierGen = eventGen ?? existing?.generation;
-        if (barrierGen) {
+        if (confirmed && barrierGen) {
           try {
             const gen = BigInt(barrierGen);
             const current = revokedGenerations.get(event.hostId);
