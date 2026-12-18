@@ -1120,19 +1120,14 @@ mod publication_tests {
                 Some(root.path().join("config")),
                 Some(root.path().join("auth")),
             );
-            let workspace = server
+            let workspaces = &server
                 .remote_state()
                 .machine_services
                 .as_ref()
                 .unwrap()
-                .workspaces
-                .register_machine(repo.to_str().unwrap())
-                .unwrap();
-            let manager = server
-                .remote_state()
-                .workspace_registry
-                .manager(&workspace)
-                .unwrap();
+                .workspaces;
+            let workspace = workspaces.register_machine(repo.to_str().unwrap()).unwrap();
+            let manager = workspaces.worktree_manager(&workspace, false).unwrap();
             let path = manager.worktree_path_for(&workspace, "feat").unwrap();
             let options = CreateWorktreeOptions::new(&workspace, "feat", &path);
             manager.create_worktree(options).unwrap();
@@ -1233,7 +1228,10 @@ mod publication_tests {
         assert_eq!(listed[0]["path"], path.to_str().unwrap());
         assert_eq!(listed[0]["managed"], false);
         assert!(listed[0]["identity"].is_null());
-        assert!(listed[0]["root"].is_null(), "a plain folder is no git root checkout");
+        assert!(
+            listed[0]["root"].is_null(),
+            "a plain folder is no git root checkout"
+        );
         assert!(listed[0]["branch"].is_null());
         assert_eq!(listed[0]["head"], "");
         let repeated = read(

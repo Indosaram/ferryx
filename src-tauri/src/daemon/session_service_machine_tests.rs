@@ -49,7 +49,10 @@ async fn an_agent_the_daemon_saw_exit_is_no_longer_the_panes_agent() {
         });
     };
     publish(crate::daemon::protocol::AgentStateOrigin::ProcessObserved);
-    assert_eq!(service.session_agent_type("pty-agent").as_deref(), Some("claude"));
+    assert_eq!(
+        service.session_agent_type("pty-agent").as_deref(),
+        Some("claude")
+    );
     assert!(!service.session_agent_released("pty-agent"));
 
     publish(crate::daemon::protocol::AgentStateOrigin::ProcessReleased);

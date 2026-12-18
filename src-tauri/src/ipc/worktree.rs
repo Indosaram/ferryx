@@ -606,9 +606,11 @@ fn remote_checkout_path(
     }
     let manager = registry.manager(workspace_id).map_err(IpcError::from)?;
     if !manager.is_git_backed() {
-        return Err(IpcError::from(crate::worktree::WorktreeError::NotAGitRepository {
-            path: manager.repo_root().to_path_buf(),
-        }));
+        return Err(IpcError::from(
+            crate::worktree::WorktreeError::NotAGitRepository {
+                path: manager.repo_root().to_path_buf(),
+            },
+        ));
     }
     manager
         .canonical_allowed_path(manager.repo_root())
@@ -1012,9 +1014,7 @@ mod remote_git_write_tests {
         let root = fx.registry.repo_root("ws1").unwrap();
         let base = head(&root);
         let worktree_head = head(&fx.worktree);
-        std::fs::write(root.join("a.txt"), "base
-root
-").unwrap();
+        std::fs::write(root.join("a.txt"), "base\nroot\n").unwrap();
         let committed = commit_for_remote(
             fx.registry.clone(),
             Arc::clone(&fx.store),
@@ -1034,7 +1034,10 @@ root
         assert_eq!(committed.repo_id, "ws1/ws1");
         let root_head = head(&root);
         assert_ne!(root_head, base);
-        assert_eq!(committed.resulting_head.as_deref(), Some(root_head.as_str()));
+        assert_eq!(
+            committed.resulting_head.as_deref(),
+            Some(root_head.as_str())
+        );
         assert_eq!(head(&fx.worktree), worktree_head);
         // Staging everything in the root never sweeps the managed worktrees nested under it.
         let tracked = run_git(&root, &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap();
