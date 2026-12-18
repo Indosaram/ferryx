@@ -160,7 +160,11 @@ interface BrowserToolbarProps {
   designFeedbackTargets?: DesignFeedbackTarget[];
   /** Other open browser tabs, offered by the omnibox as "switch to tab". */
   openTabs?: Array<{ browserId: string; url: string; title: string | null }>;
+  /** Whether this toolbar's pane answers the tab's chords now (it owns the tab's surface). */
+  ownsChords?: () => boolean;
 }
+
+const ALWAYS_OWNS_CHORDS = () => true;
 
 export function BrowserToolbar({
   tab,
@@ -172,6 +176,7 @@ export function BrowserToolbar({
   elementPicking: elementPickingProp,
   designFeedbackTargets = [],
   openTabs = [],
+  ownsChords = ALWAYS_OWNS_CHORDS,
 }: BrowserToolbarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -361,6 +366,8 @@ export function BrowserToolbar({
   const shortcutHandlers = { onReload, goBack: handleGoBack, goForward: handleGoForward, toggleBookmark, zoomIn: handleZoomIn, zoomOut: handleZoomOut, zoomReset: handleZoomReset, showHistory: toggleHistory, pickElement };
   const shortcutHandlersRef = useRef(shortcutHandlers);
   shortcutHandlersRef.current = shortcutHandlers;
+  const ownsChordsRef = useRef(ownsChords);
+  ownsChordsRef.current = ownsChords;
 
   useEffect(() => {
     /** Returns true when this toolbar handled the action itself. */
@@ -368,6 +375,8 @@ export function BrowserToolbar({
       const handlers = shortcutHandlersRef.current;
       // A Control release only commits the Maho tab switcher; it is not a shortcut.
       if (action === "control-released") return false;
+      // Another pane showing the same tab answers it.
+      if (!ownsChordsRef.current()) return false;
       // Every shortcut but focus-address acts on the page (find, reload, history), so the
       // suggestion list from an earlier omnibox session closes first.
       if (action !== "focus-address" && action !== "search-suggestions") {
