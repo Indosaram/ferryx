@@ -983,7 +983,11 @@ fn check_image_args(kind: HarnessKind, paths: &[PathBuf], batch_script: bool) ->
                  point the temp dir (TMPDIR/TEMP) at a path without one"
             )));
         }
-        if batch_script && text.chars().any(|c| c.is_control() || "\"%!^&|<>".contains(c)) {
+        if batch_script
+            && text
+                .chars()
+                .any(|c| c.is_control() || "\"%!^&|<>".contains(c))
+        {
             return Err(HubError::message(format!(
                 "turn image path {text} holds a character cmd.exe would re-parse; \
                  point the temp dir (TEMP) at a plain path"
@@ -1287,17 +1291,29 @@ mod tests {
 
     #[test]
     fn image_paths_a_cli_argument_would_mangle_are_refused() {
-        let plain = [PathBuf::from(r"C:\Users\a b\Temp\ferryx-turn-images-1\image-1.png")];
+        let plain = [PathBuf::from(
+            r"C:\Users\a b\Temp\ferryx-turn-images-1\image-1.png",
+        )];
         assert!(check_image_args(HarnessKind::Codex, &plain, true).is_ok());
         let comma = [PathBuf::from("/tmp/a,b/ferryx-turn-images-1/image-1.png")];
         let split = check_image_args(HarnessKind::Codex, &comma, false).unwrap_err();
         assert!(split.to_string().contains("comma"));
         // Claude Code names its images in the prompt, where a comma is harmless.
         assert!(check_image_args(HarnessKind::ClaudeCode, &comma, false).is_ok());
-        for bad in [r"C:\a&b\image-1.png", r"C:\100%\image-1.png", "C:\\a\"b\\i.png"] {
+        for bad in [
+            r"C:\a&b\image-1.png",
+            r"C:\100%\image-1.png",
+            "C:\\a\"b\\i.png",
+        ] {
             let path = [PathBuf::from(bad)];
-            assert!(check_image_args(HarnessKind::Codex, &path, true).is_err(), "{bad}");
-            assert!(check_image_args(HarnessKind::Codex, &path, false).is_ok(), "{bad}");
+            assert!(
+                check_image_args(HarnessKind::Codex, &path, true).is_err(),
+                "{bad}"
+            );
+            assert!(
+                check_image_args(HarnessKind::Codex, &path, false).is_ok(),
+                "{bad}"
+            );
         }
     }
 
