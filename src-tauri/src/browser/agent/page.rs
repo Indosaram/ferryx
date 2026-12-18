@@ -954,6 +954,7 @@ mod tests {
             Reply::Ok(json!({ "data": data }))
         });
         session(&manager, &cdp.tab);
+        assert!(crate::browser::cef_engine::set_visible(&cdp.tab, true));
         let snapshot = capture(app.handle(), &manager, &cdp.tab, SnapshotOptions::png())
             .await
             .unwrap();
