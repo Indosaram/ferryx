@@ -18,6 +18,12 @@ use tokio::sync::broadcast;
 /// Retry backoff after a failed attempt or a lost connection.
 pub const RETRY_BASE: Duration = Duration::from_secs(30);
 pub const RETRY_MAX: Duration = Duration::from_secs(1800);
+/// A direct route has to stay up this long, counted from the attempt that published it, before
+/// its loss starts a fresh backoff run. A path that dies sooner keeps its streak, so it is
+/// re-punched after 30 s, 60 s, 120 s... instead of every 30 s for as long as it keeps dying.
+/// Every re-punch moves the open terminals: input sent while they move is refused, and the
+/// host may hand their size back to its own desktop.
+pub const DIRECT_STABLE_HOLD: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteState {
@@ -108,6 +114,8 @@ struct Entry {
     epoch: u64,
     failures: u32,
     retry_at: Option<Instant>,
+    /// When the current (or last) attempt began; a lost route's age is measured from here.
+    attempted_at: Option<Instant>,
     guard: Option<DirectGuard>,
 }
 
@@ -118,6 +126,7 @@ impl Default for Entry {
             epoch: 0,
             failures: 0,
             retry_at: None,
+            attempted_at: None,
             guard: None,
         }
     }
@@ -306,13 +315,15 @@ impl DirectRoutes {
                 .next_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             entry.state = RouteState::Attempting;
+            entry.attempted_at = Some(now);
             entry.epoch
         };
         self.emit(host_id, epoch, RouteState::Attempting);
         Some(epoch)
     }
 
-    /// Publishes a verified direct route. A stale epoch drops the guard.
+    /// Publishes a verified direct route. A stale epoch drops the guard. The failure streak is
+    /// kept until the route proves stable ([`DIRECT_STABLE_HOLD`]), see `settle`.
     pub fn publish(&self, host_id: &str, epoch: u64, origin: String, guard: DirectGuard) -> bool {
         let stale = {
             let mut map = self.entries.lock();
@@ -321,7 +332,6 @@ impl DirectRoutes {
                     entry.state = RouteState::Direct {
                         origin: origin.clone(),
                     };
-                    entry.failures = 0;
                     entry.retry_at = None;
                     entry.guard = Some(guard);
                     None
@@ -433,7 +443,15 @@ impl DirectRoutes {
                 return false;
             }
             entry.state = to;
-            entry.failures = entry.failures.saturating_add(1);
+            let stable = from_direct
+                && entry
+                    .attempted_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= DIRECT_STABLE_HOLD);
+            entry.failures = if stable {
+                1
+            } else {
+                entry.failures.saturating_add(1)
+            };
             entry.retry_at = Some(now + backoff(entry.failures));
             entry.guard.take()
         };
