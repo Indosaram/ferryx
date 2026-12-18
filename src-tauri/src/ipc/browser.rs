@@ -1053,7 +1053,7 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
         .or_else(|| crate::window_registry::focused_window(app));
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let cef_engine_dir = match create_engine(app, &request, is_popup).await {
+    let cef_engine_dir = match create_engine(app, &request, is_popup).await? {
         crate::browser::BrowserEngine::Chromium => default_engine_dir(app).await,
         crate::browser::BrowserEngine::System => None,
     };
@@ -6420,7 +6420,8 @@ pub async fn cmd_browser_list(
 /// Every tab `ferryx browser list` reports: live sessions on the engine they run on, then the
 /// suspended tabs, each on the engine its session would open on now, resolved exactly as the
 /// create (restore, lease) resolves it. What the tab last ran on is not that engine: a site
-/// pinned or unpinned since, or a changed profile, moves it.
+/// pinned or unpinned since, or a changed profile, moves it. A tab whose create would be refused
+/// ([`SystemEngineLacksProfile`]) is listed on the system engine its pin asks for.
 pub(crate) async fn list_tabs<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &BrowserManager,
@@ -6430,7 +6431,9 @@ pub(crate) async fn list_tabs<R: tauri::Runtime>(
     for summary in tabs.iter_mut().filter(|summary| summary.suspended) {
         if let Some(tab) = manager.suspended_tab(&summary.browser_id) {
             let request = tab.create_request();
-            summary.engine = create_engine(app, &request, creation_is_popup(&request, None)).await;
+            summary.engine = create_engine(app, &request, creation_is_popup(&request, None))
+                .await
+                .unwrap_or(crate::browser::BrowserEngine::System);
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -6466,45 +6469,77 @@ pub(crate) fn engine_data_dir<R: tauri::Runtime>(
 /// the engine is found.
 ///
 /// `chosen` is the user's engine choice for the tab or its site (the codec bar, the pane's engine
-/// menu, Settings); `named_profile_needs_chromium` is a named profile on macOS, which exists only
-/// in Chromium (WebKit keeps no named data store), so such a tab keeps Chromium whatever the
-/// choice rather than open in another cookie jar.
+/// menu, Settings). A pin to the system engine always wins, in the tab's own profile:
+/// `system_keeps_profile` says whether the system engine has a store for that profile. Windows and
+/// Linux give every profile its own system-webview folder; macOS WebKit has only the default
+/// store, so a named profile there cannot open a pinned site at all. That is refused
+/// ([`SystemEngineLacksProfile`]) rather than opened on Chromium against the pin or in another
+/// profile's cookie jar.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn requested_engine(
     is_popup: bool,
     chosen: Option<crate::browser::BrowserEngine>,
-    named_profile_needs_chromium: bool,
-) -> crate::browser::BrowserEngine {
-    let pinned_to_system =
-        chosen == Some(crate::browser::BrowserEngine::System) && !named_profile_needs_chromium;
-    if is_popup || pinned_to_system {
-        crate::browser::BrowserEngine::System
-    } else {
-        crate::browser::BrowserEngine::Chromium
+    system_keeps_profile: bool,
+) -> Result<crate::browser::BrowserEngine, SystemEngineLacksProfile> {
+    use crate::browser::BrowserEngine::{Chromium, System};
+    match (is_popup, chosen) {
+        (true, _) => Ok(System),
+        (false, Some(System)) if system_keeps_profile => Ok(System),
+        (false, Some(System)) => Err(SystemEngineLacksProfile),
+        (false, _) => Ok(Chromium),
     }
+}
+
+/// A site pinned to the system engine, in a profile the system engine keeps no store for.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SystemEngineLacksProfile;
+
+/// Whether the system engine keeps a store for `profile` on this platform.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn system_engine_keeps_profile(profile: Option<&BrowserProfileId>) -> bool {
+    !(cfg!(target_os = "macos") && profile.is_some_and(BrowserProfileId::is_named))
 }
 
 /// The engine a create of `request` asks for ([`requested_engine`]), with the user's choice for
 /// the tab or its site read now. Every create resolves its engine here, and so does the list
-/// for a suspended tab ([`list_tabs`]).
+/// for a suspended tab ([`list_tabs`]). A refusal is `BROWSER_PROFILE_ENGINE_UNAVAILABLE`, with
+/// the profile, site and engine in its details.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn create_engine<R: tauri::Runtime>(
     app: &AppHandle<R>,
     request: &CreateBrowserRequest,
     is_popup: bool,
-) -> crate::browser::BrowserEngine {
+) -> Result<crate::browser::BrowserEngine, IpcError> {
     let chosen = crate::browser::codec_fallback::chosen_engine(
         app,
         request.browser_id.as_deref(),
         &request.url,
     )
     .await;
-    let named_profile_needs_chromium = cfg!(target_os = "macos")
-        && request
+    requested_engine(
+        is_popup,
+        chosen,
+        system_engine_keeps_profile(request.profile.as_ref()),
+    )
+    .map_err(|SystemEngineLacksProfile| {
+        let profile = request
             .profile
             .as_ref()
-            .is_some_and(BrowserProfileId::is_named);
-    requested_engine(is_popup, chosen, named_profile_needs_chromium)
+            .map(BrowserProfileId::as_str)
+            .unwrap_or("default");
+        let site = url::Url::parse(&request.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| request.url.clone());
+        IpcError::new(
+            IpcErrorCode::BrowserProfileEngineUnavailable,
+            format!(
+                "{site} is set to open in the system engine, which has no store for the browser profile \"{profile}\" here; open it in the default profile or let the site use Chromium"
+            ),
+        )
+        .with_details(serde_json::json!({ "profile": profile, "site": site, "engine": "system" }))
+    })
 }
 
 /// The engine a Chromium tab opens with. A release build carries the engine in its resources, so
@@ -11804,22 +11839,99 @@ mod engine_reload_tests {
     #[test]
     fn only_popups_and_system_pinned_sites_ask_for_the_system_webview() {
         use crate::browser::BrowserEngine::{Chromium, System};
-        assert_eq!(requested_engine(false, None, false), Chromium);
-        assert_eq!(requested_engine(false, Some(Chromium), false), Chromium);
+        assert_eq!(requested_engine(false, None, true), Ok(Chromium));
+        assert_eq!(requested_engine(false, Some(Chromium), true), Ok(Chromium));
         assert_eq!(
-            requested_engine(true, None, false),
-            System,
+            requested_engine(true, None, true),
+            Ok(System),
             "a popup moved to Chromium"
         );
         assert_eq!(
-            requested_engine(false, Some(System), false),
-            System,
+            requested_engine(false, Some(System), true),
+            Ok(System),
             "a pinned site moved to Chromium"
         );
-        assert_eq!(requested_engine(true, Some(System), false), System);
-        // A named profile on macOS exists only in Chromium: the pin cannot move it.
-        assert_eq!(requested_engine(false, Some(System), true), Chromium);
-        assert_eq!(requested_engine(true, Some(Chromium), true), System);
+        assert_eq!(requested_engine(true, Some(System), true), Ok(System));
+        // Todo 66: a pin in a profile the system engine has no store for is refused, never
+        // opened on Chromium against the pin.
+        assert_eq!(
+            requested_engine(false, Some(System), false),
+            Err(SystemEngineLacksProfile)
+        );
+        assert_eq!(requested_engine(false, None, false), Ok(Chromium));
+        assert_eq!(requested_engine(false, Some(Chromium), false), Ok(Chromium));
+        assert_eq!(
+            system_engine_keeps_profile(Some(&BrowserProfileId::Named("qa".into()))),
+            !cfg!(target_os = "macos")
+        );
+        assert!(system_engine_keeps_profile(Some(&BrowserProfileId::Default)));
+        assert!(system_engine_keeps_profile(Some(&BrowserProfileId::Private)));
+        assert!(system_engine_keeps_profile(None));
+    }
+
+    /// Todo 66: a new tab in a named profile on a site pinned to the system engine opens on the
+    /// system engine where that engine keeps the profile (Windows, Linux) and is refused with a
+    /// typed error where it cannot (macOS), on the same resolver every create uses.
+    #[test]
+    fn a_pinned_site_in_a_named_profile_opens_on_the_system_engine_or_is_refused() {
+        use crate::browser::BrowserEngine::System;
+        let app = tauri::test::mock_app();
+        crate::browser::codec_fallback::set_tab_engine("pin-named-new", Some(System));
+        let request = CreateBrowserRequest {
+            browser_id: Some("pin-named-new".into()),
+            workspace_id: None,
+            worktree_path: None,
+            url: "http://127.0.0.1:18777/h264".into(),
+            profile: Some(BrowserProfileId::Named("qa".into())),
+            zoom_factor: None,
+            bounds: None,
+            visible: Some(false),
+        };
+        let resolved =
+            tauri::async_runtime::block_on(create_engine(app.handle(), &request, false));
+        crate::browser::codec_fallback::set_tab_engine("pin-named-new", None);
+        if cfg!(target_os = "macos") {
+            let error = resolved.expect_err("WebKit has no store for a named profile");
+            assert_eq!(error.code, IpcErrorCode::BrowserProfileEngineUnavailable);
+            let details = error.details.expect("typed details");
+            assert_eq!(details["profile"], "qa");
+            assert_eq!(details["site"], "127.0.0.1");
+            assert_eq!(details["engine"], "system");
+        } else {
+            assert_eq!(resolved.expect("the pin wins"), System);
+        }
+    }
+
+    /// Todo 66 on macOS: the create itself (GUI new tab, restore, lease, pipe) is refused before
+    /// any session or webview exists.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_create_leaves_no_session_behind() {
+        use crate::browser::BrowserEngine::System;
+        let app = tauri::test::mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        crate::browser::codec_fallback::set_tab_engine("pin-named-create", Some(System));
+        let request = CreateBrowserRequest {
+            browser_id: Some("pin-named-create".into()),
+            workspace_id: None,
+            worktree_path: None,
+            url: "http://127.0.0.1:18777/h264".into(),
+            profile: Some(BrowserProfileId::Named("qa".into())),
+            zoom_factor: None,
+            bounds: None,
+            visible: Some(false),
+        };
+        let created = tauri::async_runtime::block_on(create_browser_session_in_window(
+            app.handle(),
+            &manager,
+            request,
+            None,
+            None,
+        ));
+        crate::browser::codec_fallback::set_tab_engine("pin-named-create", None);
+        let error = created.expect_err("refused, not opened on Chromium");
+        assert_eq!(error.code, IpcErrorCode::BrowserProfileEngineUnavailable);
+        assert!(manager.get_state("pin-named-create").is_err());
     }
 
     /// Todo 54: a suspended tab is listed on the engine its restore would open it on, resolved
@@ -11856,12 +11968,8 @@ mod engine_reload_tests {
         };
         assert_eq!(engine_of("list-engine-pinned"), Some((System, true)));
         assert_eq!(engine_of("list-engine-plain"), Some((Chromium, true)));
-        let named = if cfg!(target_os = "macos") {
-            Chromium
-        } else {
-            System
-        };
-        assert_eq!(engine_of("list-engine-named"), Some((named, true)));
+        // On macOS its wake is refused (todo 66); the list still names the pinned engine.
+        assert_eq!(engine_of("list-engine-named"), Some((System, true)));
         for id in ["list-engine-pinned", "list-engine-named"] {
             crate::browser::codec_fallback::set_tab_engine(id, None);
         }
