@@ -312,15 +312,18 @@ async function resolveCreateProfileId(requested: string | null | undefined, sett
 }
 
 export async function createBrowser(request: CreateBrowserRequest): Promise<BrowserState> {
-  const settings = loadBrowserSettings();
-  const { browserStore } = await import("../state/browserStore");
-  const state = browserStore.getState();
-  const tab = request.browserId ? state.tabs[request.browserId] : undefined;
-  const profile = await resolveCreateProfileId(request.profile ?? tab?.profileId ?? state.spaces[tab?.spaceId ?? state.activeSpaceId]?.profileId ?? settings.defaultProfileId, settings);
-  const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
-  return trackCreate(request.browserId, () => invoke<BrowserState>("cmd_browser_create", {
-    request: { ...request, profile, zoomFactor },
-  }));
+  // Tracked from the first await, so a close arriving while the profile resolves waits for it.
+  return trackCreate(request.browserId, async () => {
+    const settings = loadBrowserSettings();
+    const { browserStore } = await import("../state/browserStore");
+    const state = browserStore.getState();
+    const tab = request.browserId ? state.tabs[request.browserId] : undefined;
+    const profile = await resolveCreateProfileId(request.profile ?? tab?.profileId ?? state.spaces[tab?.spaceId ?? state.activeSpaceId]?.profileId ?? settings.defaultProfileId, settings);
+    const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
+    return invoke<BrowserState>("cmd_browser_create", {
+      request: { ...request, profile, zoomFactor },
+    });
+  });
 }
 
 export async function ensureBrowser(request: CreateBrowserRequest & { browserId: string }): Promise<BrowserState> {
@@ -1032,13 +1035,16 @@ export async function createPopupBrowser(
   request: CreateBrowserRequest,
   opener: BrowserOpenerLink,
 ): Promise<BrowserState> {
-  const settings = loadBrowserSettings();
-  const profile = await resolveCreateProfileId(request.profile ?? settings.defaultProfileId, settings);
-  const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
-  return trackCreate(request.browserId, () => invoke<BrowserState>("cmd_browser_create", {
-    request: { ...request, profile, zoomFactor },
-    opener,
-  }));
+  // Tracked from the first await, so a close arriving while the profile resolves waits for it.
+  return trackCreate(request.browserId, async () => {
+    const settings = loadBrowserSettings();
+    const profile = await resolveCreateProfileId(request.profile ?? settings.defaultProfileId, settings);
+    const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
+    return invoke<BrowserState>("cmd_browser_create", {
+      request: { ...request, profile, zoomFactor },
+      opener,
+    });
+  });
 }
 
 /** The id of the browser tab showing `browserId`, so a host close request can close it. */
