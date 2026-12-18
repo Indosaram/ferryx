@@ -1390,8 +1390,11 @@ async fn get_workspace_state(
             }
             // The desktop names a pane's agent only once its activity says so; the daemon
             // already knows it from the process table. The phone's chat needs that name to read
-            // the agent's transcript, so an unnamed live pane takes the daemon's.
-            if tab.agent_type.is_none() && tab.running != Some(false) {
+            // the agent's transcript, so an unnamed live pane takes the daemon's, and a name the
+            // daemon saw exit is dropped rather than left to show a stopped agent as running.
+            if services.sessions.session_agent_released(session_id) {
+                tab.agent_type = None;
+            } else if tab.agent_type.is_none() && tab.running != Some(false) {
                 tab.agent_type = services.sessions.session_agent_type(session_id);
             }
         }
@@ -6414,6 +6417,7 @@ fn gateway_capability_names(
         capabilities.push(super::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(super::resources_api::RESOURCE_USAGE_CAPABILITY);
         capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
+        capabilities.push(GIT_ROOT_CHECKOUT_CAPABILITY);
         if terminal_ready {
             capabilities.push("terminalCreateV1");
             capabilities.push("terminalStreamV1");
@@ -7100,6 +7104,7 @@ async fn worktree_list_boundary(
                 crate::remote::machine_protocol::Worktree {
                     workspace_id: ws_id.clone(),
                     managed: identity.is_some(),
+                    root: row.path == manager_clone.repo_root(),
                     identity,
                     path: row.path.to_string_lossy().into_owned(),
                     head: row.head,
@@ -7134,6 +7139,8 @@ async fn worktree_list_boundary(
                 let worktrees = vec![crate::remote::machine_protocol::Worktree {
                     workspace_id: workspace_id.clone(),
                     managed: false,
+                    // An SSH project's checkout lives on another host: no local git write.
+                    root: false,
                     identity: None,
                     path: project.repo_root.clone(),
                     head: String::new(),
@@ -14257,17 +14264,35 @@ async fn agent_history_search_route(
 fn worktree_write_target<T: serde::de::DeserializeOwned>(
     body: TeamBody,
 ) -> Result<(String, String, T), Response> {
+    match checkout_write_target(body)? {
+        (workspace_id, Some(slug), request) => Ok((workspace_id, slug, request)),
+        (_, None, _) => Err(machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST")),
+    }
+}
+
+/// Advertised by a host whose remote commit and push accept a body without `slug`: the write
+/// then targets the workspace's own root checkout.
+pub(crate) const GIT_ROOT_CHECKOUT_CAPABILITY: &str = "gitRootCheckout";
+
+/// [`worktree_write_target`] for a commit or push, which may also target the workspace's root
+/// checkout: an absent (or null) `slug` names that root, never any other path. An empty or
+/// non-string slug is still refused.
+fn checkout_write_target<T: serde::de::DeserializeOwned>(
+    body: TeamBody,
+) -> Result<(String, Option<String>, T), Response> {
     let invalid = || machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
     let Ok(Json(mut value)) = body else {
         return Err(invalid());
     };
     let fields = value.as_object_mut().ok_or_else(invalid)?;
-    let mut take = |name: &str| match fields.remove(name) {
-        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
-        _ => None,
+    let workspace_id = match fields.remove("workspaceId") {
+        Some(serde_json::Value::String(text)) if !text.is_empty() => text,
+        _ => return Err(invalid()),
     };
-    let (Some(workspace_id), Some(slug)) = (take("workspaceId"), take("slug")) else {
-        return Err(invalid());
+    let slug = match fields.remove("slug") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
+        Some(_) => return Err(invalid()),
     };
     let request = serde_json::from_value(value).map_err(|_| invalid())?;
     Ok((workspace_id, slug, request))
@@ -14286,7 +14311,8 @@ async fn companion_store() -> Result<Arc<super::companion_state::CompanionStateS
     .map_err(ipc_refusal)
 }
 
-/// `POST /api/v1/worktrees/commit`: a fenced commit in one managed worktree, with a receipt.
+/// `POST /api/v1/worktrees/commit`: a fenced commit in one managed worktree, or in the
+/// workspace's root checkout when the body names no slug, with a receipt.
 async fn worktree_commit_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -14295,7 +14321,7 @@ async fn worktree_commit_route(
     if let Err(response) = machine_control_device(&state, &headers) {
         return *response;
     }
-    let (workspace_id, slug, request) = match worktree_write_target(body) {
+    let (workspace_id, slug, request) = match checkout_write_target(body) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -14317,7 +14343,8 @@ async fn worktree_commit_route(
     }
 }
 
-/// `POST /api/v1/worktrees/push`: a fenced, never forced push of one managed worktree.
+/// `POST /api/v1/worktrees/push`: a fenced, never forced push of one managed worktree, or of
+/// the workspace's root checkout when the body names no slug.
 async fn worktree_push_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -14326,7 +14353,7 @@ async fn worktree_push_route(
     if let Err(response) = machine_control_device(&state, &headers) {
         return *response;
     }
-    let (workspace_id, slug, request) = match worktree_write_target(body) {
+    let (workspace_id, slug, request) = match checkout_write_target(body) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -18619,7 +18646,8 @@ mod tests {
     async fn workspace_state_names_an_unnamed_pane_by_the_daemon_sighted_agent() {
         // Given the desktop published panes without an agent name, when the daemon has sighted
         // `claude` in one pane and seen it leave another, then the phone gets `claude` for the
-        // first only, and a name the desktop published itself is kept.
+        // first only; a name the desktop published itself is kept while the agent runs and
+        // dropped once the daemon saw it exit.
         let root = tempfile::tempdir().unwrap();
         let server = crate::daemon::server::DaemonServer::new_with_paths(
             Some(root.path().join("data/config")),
@@ -18658,6 +18686,10 @@ mod tests {
                 "pty-named",
                 crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
             ),
+            (
+                "pty-exited",
+                crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+            ),
         ] {
             hub.publish_canonical(crate::daemon::agent_state::AgentState {
                 session_id: session_id.into(),
@@ -18675,7 +18707,18 @@ mod tests {
             "terminalTabs": [
                 { "id": "tab-observed", "label": "Claude Code", "sessionId": "pty-observed" },
                 { "id": "tab-released", "label": "zsh", "sessionId": "pty-released" },
-                { "id": "tab-named", "label": "codex", "sessionId": "pty-named", "agentType": "codex" }
+                {
+                    "id": "tab-named",
+                    "label": "codex",
+                    "sessionId": "pty-named",
+                    "agentType": "codex"
+                },
+                {
+                    "id": "tab-exited",
+                    "label": "Claude Code",
+                    "sessionId": "pty-exited",
+                    "agentType": "claude"
+                }
             ]
         }))
         .expect("publication decodes");
@@ -18698,6 +18741,7 @@ mod tests {
         assert_eq!(agent_of("tab-observed").as_deref(), Some("claude"));
         assert_eq!(agent_of("tab-released"), None);
         assert_eq!(agent_of("tab-named").as_deref(), Some("codex"));
+        assert_eq!(agent_of("tab-exited"), None);
         drop(state);
         drop(server);
     }

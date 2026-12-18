@@ -60,6 +60,10 @@ tokio::task_local! { pub(super) static ADMISSION: Arc<Admission>; }
 pub(super) static AUTH_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
 
+/// How long a read waits for a busy project-read slot before it is refused as
+/// `CAPACITY_EXCEEDED` (which callers retry). Well below the 30 s a phone's tunnel request waits.
+const READ_SLOT_WAIT: Duration = Duration::from_secs(10);
+
 pub(super) async fn admit(
     state: Arc<RemoteGatewayState>,
     headers: HeaderMap,
@@ -116,9 +120,11 @@ pub(super) async fn admit_until(
         return Err(failure("MACHINE_SERVICE_UNAVAILABLE", id).into());
     };
     // A mutation is refused at once when its slots are full (a caller must not queue writes it
-    // cannot see). A read waits for a slot within its own deadline instead: one phone opening
-    // its worktree list sends the project, worktree and session reads together, and refusing
-    // the ones that found every slot busy failed that whole first load.
+    // cannot see). A read waits a short while for a slot instead: one phone opening its worktree
+    // list sends the project, worktree and session reads together, and refusing the ones that
+    // found every slot busy failed that whole first load. The wait stays well inside a client's
+    // own request timeout, so a read that still finds no slot gets the retryable refusal rather
+    // than no answer at all.
     let permit = if mutation {
         services
             .workspaces
@@ -127,15 +133,16 @@ pub(super) async fn admit_until(
             .try_acquire_owned()
             .map_err(|_| failure("CAPACITY_EXCEEDED", id))?
     } else {
+        let wait_until = deadline.min(Instant::now() + READ_SLOT_WAIT);
         match tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
+            tokio::time::Instant::from_std(wait_until),
             services.workspaces.project_reads.clone().acquire_owned(),
         )
         .await
         {
             Ok(Ok(permit)) => permit,
             Ok(Err(_)) => return Err(failure("MACHINE_SERVICE_UNAVAILABLE", id).into()),
-            Err(_) => return Err(failure("TIMEOUT", id).into()),
+            Err(_) => return Err(failure("CAPACITY_EXCEEDED", id).into()),
         }
     };
     Ok(Arc::new(Admission {
@@ -1250,9 +1257,84 @@ pub async fn list(state: State<Arc<RemoteGatewayState>>, headers: HeaderMap) -> 
     list_inventory(state, headers, ProjectListScope::All).await
 }
 
+/// The machine each SSH project of this host lives on, keyed by the project's workspace id: the
+/// paired host whose saved SSH host is the one the project uses (linked explicitly, or adopted
+/// once an SSH forward's attach handshake proved it reaches that machine). Never a hostname match.
+async fn ssh_project_owners(
+    state: &RemoteGatewayState,
+) -> std::collections::HashMap<String, String> {
+    let Some(hosts) = state.paired_hosts() else {
+        return Default::default();
+    };
+    let by_ssh_host: std::collections::HashMap<String, String> = match hosts.list().await {
+        Ok(views) => views
+            .into_iter()
+            .filter_map(|view| Some((view.ssh_host_id?, view.machine_id)))
+            .collect(),
+        Err(error) => {
+            tracing::debug!(?error, "sidebar SSH owners: paired hosts unreadable");
+            return Default::default();
+        }
+    };
+    if by_ssh_host.is_empty() {
+        return Default::default();
+    }
+    match super::ssh::projects(state).await {
+        Ok(projects) => projects
+            .into_iter()
+            .filter_map(|project| {
+                let owner = by_ssh_host.get(&project.host_id)?.clone();
+                Some((project.workspace_id, owner))
+            })
+            .collect(),
+        Err(error) => {
+            tracing::debug!(?error, "sidebar SSH owners: SSH projects unreadable");
+            Default::default()
+        }
+    }
+}
+
+/// Names the owning machine (`ownerMachineId`) on each SSH member of the published model whose
+/// machine is a known paired machine, so a phone can open that checkout on the machine itself.
+/// Every other member, and a member that already carries a value, is left as published.
+pub(super) fn annotate_ssh_owners(
+    model: &mut serde_json::Value,
+    owners: &std::collections::HashMap<String, String>,
+) {
+    let Some(projects) = model
+        .get_mut("projects")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for member in projects
+        .iter_mut()
+        .filter_map(|project| project.get_mut("members"))
+        .filter_map(serde_json::Value::as_array_mut)
+        .flatten()
+    {
+        if member.get("kind").and_then(serde_json::Value::as_str) != Some("ssh") {
+            continue;
+        }
+        let Some(owner) = member
+            .get("workspaceId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|workspace_id| owners.get(workspace_id))
+        else {
+            continue;
+        };
+        if let Some(fields) = member.as_object_mut() {
+            fields
+                .entry("ownerMachineId")
+                .or_insert_with(|| serde_json::Value::String(owner.clone()));
+        }
+    }
+}
+
 /// GET /api/v1/workspace/sidebar: the desktop model plus the owner's durable lifecycle read.
 /// Lifecycle state cannot depend on a desktop being connected to republish its cached snapshot.
 pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: HeaderMap) -> Response {
+    let ssh_owners = ssh_project_owners(&state).await;
     // The same owner permission as `panel.lanes`; other sidebar readers retain the old shape.
     let lifecycle =
         if super::server::agent_control_service::http_device_async(&state, &headers, true)
@@ -1289,7 +1371,12 @@ pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: Head
                     .as_ref()
                     .expect("authorized services");
                 // `lifecycle` is additive: absent (not null) when unreadable, keeping the legacy shape.
-                let mut body = serde_json::json!({"model": services.workspaces.sidebar.model()});
+                let model = services.workspaces.sidebar.model().map(|model| {
+                    let mut model = model.as_ref().clone();
+                    annotate_ssh_owners(&mut model, &ssh_owners);
+                    model
+                });
+                let mut body = serde_json::json!({ "model": model });
                 if let Some(lifecycle) = lifecycle {
                     body["lifecycle"] = lifecycle;
                 }
