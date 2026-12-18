@@ -2591,19 +2591,37 @@ mod tests {
         let start = tokio::time::Instant::now();
         let mut log = RecoveryFailureLog::default();
         assert_eq!(log.failed("HOST_UNAVAILABLE", start), Some(0));
-        assert_eq!(log.failed("HOST_UNAVAILABLE", start + Duration::from_secs(1)), None);
-        assert_eq!(log.failed("HOST_UNAVAILABLE", start + Duration::from_secs(2)), None);
+        assert_eq!(
+            log.failed("HOST_UNAVAILABLE", start + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            log.failed("HOST_UNAVAILABLE", start + Duration::from_secs(2)),
+            None
+        );
         // A different code is news and carries what was held back.
-        assert_eq!(log.failed("TIMEOUT", start + Duration::from_secs(3)), Some(2));
+        assert_eq!(
+            log.failed("TIMEOUT", start + Duration::from_secs(3)),
+            Some(2)
+        );
         assert_eq!(log.failed("TIMEOUT", start + Duration::from_secs(4)), None);
         // The same code is logged again once the interval has passed.
         assert_eq!(
-            log.failed("TIMEOUT", start + Duration::from_secs(3) + RECOVERY_LOG_INTERVAL),
+            log.failed(
+                "TIMEOUT",
+                start + Duration::from_secs(3) + RECOVERY_LOG_INTERVAL
+            ),
             Some(1)
         );
         assert_eq!(log.recovered(), 6);
         // A new streak starts fresh.
-        assert_eq!(log.failed("TIMEOUT", start + Duration::from_secs(5) + RECOVERY_LOG_INTERVAL), Some(0));
+        assert_eq!(
+            log.failed(
+                "TIMEOUT",
+                start + Duration::from_secs(5) + RECOVERY_LOG_INTERVAL
+            ),
+            Some(0)
+        );
         assert_eq!(log.recovered(), 1);
     }
 
