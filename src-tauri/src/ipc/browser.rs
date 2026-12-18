@@ -780,9 +780,9 @@ fn focus_new_webview(host_minimized: bool) -> bool {
 /// thread a bounds query for a webview that does not exist fails at once, so `probe` (the
 /// fresh handle's `bounds()`) tells a created webview from a dead handle.
 fn check_created_webview<T, E: std::fmt::Display>(probe: Result<T, E>) -> Result<(), String> {
-    probe.map(|_| ()).map_err(|error| {
-        format!("the browser engine did not create the tab's webview ({error})")
-    })
+    probe
+        .map(|_| ())
+        .map_err(|error| format!("the browser engine did not create the tab's webview ({error})"))
 }
 
 static CREATED_SESSION_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
