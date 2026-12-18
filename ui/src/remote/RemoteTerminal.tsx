@@ -3234,13 +3234,28 @@ export function RemoteTerminal({
                   ? terminalOutcomeCopy(terminalOutcome, canTakeOver)
                   : "Connection status is unclear. Retry to reconnect to this terminal."}
               </span>
-              <button
-                type="button"
-                onClick={retryTerminal}
-                className="min-h-11 rounded-md bg-chat-primary px-5 text-sm font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                Retry
-              </button>
+              {/* A shell that exited is finished: re-attaching it can only be refused, so the card offers
+                  the way out (back to chat, where a new terminal starts) instead of Retry. */}
+              {terminalOutcome?.state === "affirmative_exit" ? (
+                onBack ? (
+                  <button
+                    type="button"
+                    data-testid="remote-terminal-exit-back"
+                    onClick={onBack}
+                    className="min-h-11 rounded-md bg-chat-primary px-5 text-sm font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    Back to chat
+                  </button>
+                ) : null
+              ) : (
+                <button
+                  type="button"
+                  onClick={retryTerminal}
+                  className="min-h-11 rounded-md bg-chat-primary px-5 text-sm font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  Retry
+                </button>
+              )}
               {canTakeOver ? (
                 <button
                   type="button"

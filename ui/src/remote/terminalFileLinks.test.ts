@@ -16,11 +16,19 @@ describe("terminal file links", () => {
     ["docs/guide.md.", { path: "docs/guide.md" }],
     ["src/lib:", { path: "src/lib" }],
     ["C:\\repo\\a.ts:9", { path: "C:\\repo\\a.ts", line: 9 }],
+    ["Cargo.toml", { path: "Cargo.toml" }],
+    ["src/index.js", { path: "src/index.js" }],
+    ["./build.js", { path: "./build.js" }],
+    ["node_modules/@types/node/index.d.ts", { path: "node_modules/@types/node/index.d.ts" }],
   ])("reads %s as a file", (token, expected) => {
     expect(parseFileLinkToken(token)).toEqual(expected);
   });
 
-  it.each(["https://example.com/a.md", "~/notes.md", "1.2", "v1.2.3/", "error", "host:path/a.md", "..."])(
+  it.each([
+    "https://example.com/a.md", "~/notes.md", "1.2", "v1.2.3", "v1.2.3/", "error", "host:path/a.md", "...",
+    "github.com", "github.com/Indosaram/ferryx", "www.example.org/a.md", "e.g.", "i.e.", "node.js", "next.js",
+    "example.io", "me@example.com", "git@github.com:org/repo.git", "foo.bar",
+  ])(
     "does not read %s as a file",
     (token) => {
       expect(parseFileLinkToken(token)).toBeNull();
