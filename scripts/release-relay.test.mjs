@@ -12,6 +12,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  watch,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -298,6 +299,71 @@ test("runRelayScript: a timeout stops the remote run and reports ProcessTimeoutE
       return true;
     },
   );
+  assertCleanedUp(daemon);
+});
+
+/** Resolves once `path` exists; the watch is set up before the first check, so a file that appears in between is not missed. */
+function waitForFile(path, ms = 15000) {
+  return new Promise((resolveWait, rejectWait) => {
+    const watcher = watch(dirname(path), () => {
+      if (existsSync(path)) done();
+    });
+    const timer = setTimeout(() => {
+      watcher.close();
+      rejectWait(new Error(`timed out waiting for ${path}`));
+    }, ms);
+    function done() {
+      clearTimeout(timer);
+      watcher.close();
+      resolveWait();
+    }
+    if (existsSync(path)) done();
+  });
+}
+
+test("runRelayScript: a signal stops the remote run before its run directory is removed", async (t) => {
+  const daemon = await startFakeDaemon(t);
+  const marks = join(daemon.dir, "marks");
+  mkdirSync(marks);
+  const started = join(marks, "started");
+  const stopped = join(marks, "stopped");
+  // The remote run records that it began, then waits until it is signalled.
+  const script = [
+    `trap 'echo stopped > ${marks}/stopped.tmp && mv ${marks}/stopped.tmp ${stopped}; exit 143' TERM`,
+    `echo $$ > ${marks}/started.tmp && mv ${marks}/started.tmp ${started}`,
+    "sleep 600 &",
+    "wait $!",
+    "",
+  ].join("\n");
+  const driver = join(daemon.dir, "driver.mjs");
+  writeFileSync(
+    driver,
+    [
+      `import { runRelayScript } from ${JSON.stringify(new URL("./lib/release-relay.mjs", import.meta.url).href)};`,
+      "const [socketPath, runDirBase, script] = process.argv.slice(2);",
+      `await runRelayScript(${JSON.stringify(HOST)}, script, { socketPath, runDirBase, pollIntervalMs: 5, timeoutMs: 600000 });`,
+      "",
+    ].join("\n"),
+  );
+  const child = spawn(process.execPath, [driver, daemon.socketPath, daemon.runDirBase, script], {
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const exited = new Promise((resolveExit) => child.on("close", (code) => resolveExit(code)));
+  t.after(() => {
+    child.kill("SIGKILL");
+    if (existsSync(started) && !existsSync(stopped)) {
+      try {
+        process.kill(Number(readFileSync(started, "utf8")), "SIGKILL");
+      } catch {}
+    }
+  });
+
+  await waitForFile(started);
+  child.kill("SIGTERM");
+  assert.equal(await exited, 143, stderr);
+  await waitForFile(stopped);
   assertCleanedUp(daemon);
 });
 

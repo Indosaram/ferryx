@@ -4,8 +4,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
+  FORCE_UNFENCED,
   FailoverConfigError,
   STANDBY_MARKER,
+  applyHostPlan,
   cloudflarePlan,
   deployStandbyPlan,
   drillPlan,
@@ -66,6 +68,45 @@ test("promotion stops the standby relay before the marker goes and bumps the lea
   const before = ids.slice(0, ids.indexOf("bump-lease-epoch"));
   for (const id of before) {
     expect(steps.find((step) => step.id === id).command).not.toMatch(/(start|restart) ferryx-relay/);
+  }
+});
+
+test("a failed fence stops the promotion unless --force-unfenced is given", async () => {
+  const plan = promoteStandbyPlan(loadConfig(CONFIG));
+  expect(plan.steps.find((step) => step.id === "fence-primary").overridableBy).toBe(FORCE_UNFENCED);
+  const ran = [];
+  const execute = async (step) => {
+    ran.push(step.id);
+    if (step.id === "fence-primary") {
+      expect(step.allowFailure).toBe(true);
+      return { code: 255 };
+    }
+    return { code: 0 };
+  };
+  await expect(applyHostPlan(plan, { execute })).rejects.toThrow(/^FENCE_FAILED/);
+  expect(ran).toEqual(["fence-primary"]);
+  ran.length = 0;
+  await applyHostPlan(plan, { execute, forceUnfenced: true });
+  expect(ran).toEqual(plan.steps.map((step) => step.id));
+});
+
+test("--force-unfenced is refused outside promote-standby", () => {
+  const result = spawnSync(
+    process.execPath,
+    [join(SCRIPTS, "relay-failover.mjs"), "deploy-standby", FORCE_UNFENCED, "--config", CONFIG],
+    { encoding: "utf8" },
+  );
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain("USAGE");
+});
+
+test("files reach the standby's private directories as root and belong to its service user", () => {
+  const config = loadConfig(CONFIG);
+  const steps = deployStandbyPlan(config).steps;
+  for (const id of ["copy-ui", "copy-signing-key", "copy-relay-keys"]) {
+    const { command } = steps.find((step) => step.id === id);
+    expect(command).toContain("--rsync-path='sudo rsync'");
+    expect(command).toContain(`--chown='${config.standby.user}:${config.standby.user}'`);
   }
 });
 
