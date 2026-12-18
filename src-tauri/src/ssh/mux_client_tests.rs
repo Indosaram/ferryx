@@ -200,7 +200,11 @@ async fn open_stream_evicts_a_dead_cached_mux_and_redials() {
     let Acquired::Stream(stream) = acquired else {
         panic!("expected a live mux stream after redial");
     };
-    assert_ne!(stream.channel(), 0, "the redialed mux hands out a real channel");
+    assert_ne!(
+        stream.channel(),
+        0,
+        "the redialed mux hands out a real channel"
+    );
     assert!(matches!(
         existing_slot(&key),
         Some(ExistingSlot::Live(live)) if Arc::ptr_eq(&live, &fresh_mux)
