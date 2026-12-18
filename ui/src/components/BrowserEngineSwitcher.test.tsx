@@ -27,6 +27,12 @@ function item(label: string) {
   return found;
 }
 
+/** Picks a menu entry by id, as the native popup menu would; the menu must be open. */
+function choose(id: string) {
+  if (!menu.choose) throw new Error("the engine menu is not open");
+  menu.choose(id);
+}
+
 async function openMenu(choice: TabEngineChoice, onSwitch = vi.fn(async () => undefined)) {
   engine.getTabEngineChoice.mockResolvedValue(choice);
   render(<BrowserEngineSwitcher browserId="b1" engine={choice.engine} onSwitch={onSwitch} />);
@@ -56,24 +62,24 @@ describe("BrowserEngineSwitcher", () => {
   it("moves a Chromium tab to the system engine for this tab only", async () => {
     const onSwitch = await openMenu(chromiumTab);
     expect(item("Use Chromium for this tab").enabled).toBe(false);
-    menu.choose?.(item("Use the system engine for this tab").id);
+    choose(item("Use the system engine for this tab").id);
     expect(onSwitch).toHaveBeenCalledWith("system", "tab");
   });
 
   it("moves a system tab back to Chromium", async () => {
     const onSwitch = await openMenu({ ...chromiumTab, engine: "system", tabEngine: "system" });
-    menu.choose?.(item("Use Chromium for this tab").id);
+    choose(item("Use Chromium for this tab").id);
     expect(onSwitch).toHaveBeenCalledWith("chromium", "tab");
   });
 
   it("keeps a site's engine, reopening the tab only when it is on the other engine", async () => {
     const onSwitch = await openMenu(chromiumTab);
-    menu.choose?.(item("Always open video.test in the system engine").id);
+    choose(item("Always open video.test in the system engine").id);
     expect(onSwitch).toHaveBeenCalledWith("system", "site");
     menu.choose = null;
     cleanup();
     const unchanged = await openMenu({ ...chromiumTab, siteEngine: "system" });
-    menu.choose?.(item("Always open video.test in Chromium").id);
+    choose(item("Always open video.test in Chromium").id);
     expect(engine.setSiteEnginePin).toHaveBeenCalledWith("video.test", "chromium");
     expect(unchanged).not.toHaveBeenCalled();
   });
@@ -88,7 +94,7 @@ describe("BrowserEngineSwitcher", () => {
 
   it("forgets a site's engine choice", async () => {
     await openMenu({ ...chromiumTab, engine: "system", siteEngine: "system" });
-    menu.choose?.(item("Forget the engine choice for video.test").id);
+    choose(item("Forget the engine choice for video.test").id);
     expect(engine.forgetSiteEnginePin).toHaveBeenCalledWith("video.test");
   });
 
@@ -108,7 +114,7 @@ describe("BrowserEngineSwitcher", () => {
 
   it("shows the host's refusal code when a switch fails", async () => {
     await openMenu({ ...chromiumTab, engine: "system" }, vi.fn(async () => Promise.reject({ code: "INVALID_ARGUMENT" })));
-    menu.choose?.(item("Use Chromium for this tab").id);
+    choose(item("Use Chromium for this tab").id);
     expect(await screen.findByTestId("browser-engine-switch-error")).toHaveAttribute("data-error-code", "INVALID_ARGUMENT");
   });
 });
