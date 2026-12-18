@@ -1799,6 +1799,9 @@ export function createAccountConnection(params: {
   };
   let relayOpening: Promise<{ transport: TunnelTransport; close: () => void }> | null = null;
   let relayReopenFailed = false;
+  // The relay dropped the tunnel and no replacement has opened yet. The connection keeps reporting
+  // closed meanwhile, as it did while it still held the dead transport, so a resume replaces it.
+  let relayDropped = false;
   let standbyTimer: ReturnType<typeof setTimeout> | null = null;
 
   const clearStandby = () => {
@@ -1826,6 +1829,7 @@ export function createAccountConnection(params: {
       }
       relay = opened;
       relayReopenFailed = false;
+      relayDropped = false;
       return opened;
     })().then(
       (opened) => {
@@ -1848,6 +1852,7 @@ export function createAccountConnection(params: {
     if (relay && relay.transport.isClosed === true) {
       const dead = relay;
       relay = null;
+      relayDropped = true;
       dead.close();
     }
     return relay;
@@ -1949,7 +1954,7 @@ export function createAccountConnection(params: {
     get isClosed(): boolean {
       if (isClosed) return true;
       if (controller?.link) return false;
-      return relay ? relay.transport.isClosed === true : relayReopenFailed && relayOpening === null;
+      return relay ? relay.transport.isClosed === true : relayDropped || (relayReopenFailed && relayOpening === null);
     },
   };
 
