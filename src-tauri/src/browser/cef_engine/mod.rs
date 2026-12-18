@@ -22,7 +22,7 @@ use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -321,12 +321,62 @@ fn wait_and_reap(
 
 struct Engine {
     process: EngineProcess,
-    stdin: ChildStdin,
+    input: EngineInput,
     /// The Ferryx window the engine's windows sit in (Windows) or above (macOS).
     parent: isize,
     sink: EventSink,
     /// How to start this engine again after a crash; `None` never restarts it.
     relaunch: Option<Relaunch>,
+}
+
+/// An engine's command input: lines go through a queue to one writer thread that owns the
+/// engine's stdin, so a send never blocks its caller. An engine reads stdin only once its
+/// Chromium context is up (`on_context_initialized`); while it starts, its pipe fills, and a
+/// write straight to it then blocked under the [`ENGINES`] lock, which held up every other
+/// engine's commands, every tab create and the window close (task 24: a named-profile engine
+/// that took minutes to start froze the app for that long). Dropping it closes stdin once the
+/// queued lines are written, which tells the engine to quit.
+struct EngineInput {
+    lines: std::sync::mpsc::Sender<String>,
+}
+
+impl EngineInput {
+    fn spawn(
+        stdin: impl Write + Send + 'static,
+        profile: &str,
+        pid: u32,
+    ) -> std::io::Result<Self> {
+        let (lines, queued) = std::sync::mpsc::channel();
+        let profile = profile.to_string();
+        std::thread::Builder::new()
+            .name(format!("cef-engine-input-{profile}"))
+            .spawn(move || write_commands(stdin, queued, &profile, pid))?;
+        Ok(Self { lines })
+    }
+
+    /// Queues one command line; `false` once the writer stopped, because the engine stopped
+    /// taking commands.
+    fn send(&self, line: String) -> bool {
+        self.lines.send(line).is_ok()
+    }
+}
+
+/// Writes the queued command lines in order until the queue closes, then closes stdin.
+fn write_commands(
+    mut stdin: impl Write,
+    queued: std::sync::mpsc::Receiver<String>,
+    profile: &str,
+    pid: u32,
+) {
+    for line in queued {
+        if let Err(error) = writeln!(stdin, "{line}").and_then(|()| stdin.flush()) {
+            // The engine's helper processes can hold its stdout open after it died, so the
+            // reader may never see the end of it: a refused command is the engine's end too.
+            tracing::warn!(%profile, %error, "CEF engine stopped taking commands");
+            engine_gone(profile, pid);
+            return;
+        }
+    }
 }
 
 /// An owned [`EngineLaunch`]: what a crashed engine is restarted with.
@@ -641,25 +691,10 @@ fn send(profile: &str, command: &EngineCommand) -> bool {
     if let Some(sent) = fake::send(profile, command) {
         return sent;
     }
-    let result = {
-        let mut engines = ENGINES.lock();
-        let Some(engine) = engines.get_mut(profile) else {
-            return false;
-        };
-        writeln!(engine.stdin, "{}", command.to_line())
-            .and_then(|()| engine.stdin.flush())
-            .map_err(|error| (error, engine.process.pid()))
-    };
-    match result {
-        Ok(()) => true,
-        Err((error, pid)) => {
-            // The engine's helper processes can hold its stdout open after it died, so the
-            // reader may never see the end of it: a refused command is the engine's end too.
-            tracing::warn!(%profile, %error, "CEF engine stopped taking commands");
-            engine_gone(profile, pid);
-            false
-        }
-    }
+    ENGINES
+        .lock()
+        .get(profile)
+        .is_some_and(|engine| engine.input.send(command.to_line()))
 }
 
 /// How long a dead engine's process gets to report its own exit status before Ferryx kills it.
@@ -725,7 +760,7 @@ fn engine_gone(profile: &str, pid: u32) {
     };
     // Ferryx did not ask this engine to quit: an engine still running here stopped working.
     let exited = engine.process.wait_timeout(GONE_EXIT_WAIT);
-    drop(engine.stdin);
+    drop(engine.input);
     if !exited {
         engine.process.kill();
     }
@@ -882,15 +917,38 @@ pub fn is_running(profile: &str) -> bool {
 /// `--use-fake-device-for-media-stream`); release builds ignore it.
 pub const DEBUG_ENGINE_ARGS_ENV: &str = "FERRYX_ENGINE_EXTRA_ARGS";
 
+/// The Chromium switch that opens a DevTools port, up to its value.
+const DEBUG_PORT_SWITCH: &str = "--remote-debugging-port=";
+
+/// The engine that holds the fixed DevTools port of a [`DEBUG_ENGINE_ARGS_ENV`] value, kept
+/// until it exits. Engines run one per profile, and a port takes one listener: a second engine
+/// given the same fixed port failed its IPv4 bind and listened on `[::1]` only (task-24 QA
+/// log), so which engine a DevTools client on that port reached depended on the address it
+/// resolved (task 24: a named profile's engine inherited `--remote-debugging-port=9334` from the
+/// default profile's engine).
+static FIXED_DEBUG_PORT_HOLDER: Mutex<Option<EngineProcess>> = Mutex::new(None);
+
 /// The Chromium switches in a [`DEBUG_ENGINE_ARGS_ENV`] value: its whitespace-separated
-/// tokens that start with `--`; anything else is dropped.
-fn debug_engine_args(value: Option<&str>) -> Vec<String> {
-    value
+/// tokens that start with `--`; anything else is dropped. A fixed DevTools port is passed on
+/// only when `fixed_port_free` (no running engine holds it); otherwise the engine gets port 0,
+/// a free port Chromium picks and writes to `DevToolsActivePort` in the engine's profile dir.
+/// The flag is whether the switches name the fixed port.
+fn debug_engine_args(value: Option<&str>, fixed_port_free: bool) -> (Vec<String>, bool) {
+    let mut takes_fixed_port = false;
+    let args = value
         .unwrap_or_default()
         .split_whitespace()
         .filter(|token| token.starts_with("--"))
-        .map(str::to_owned)
-        .collect()
+        .map(|token| match token.strip_prefix(DEBUG_PORT_SWITCH) {
+            Some(port) if port != "0" && !fixed_port_free => format!("{DEBUG_PORT_SWITCH}0"),
+            Some(port) => {
+                takes_fixed_port |= port != "0";
+                token.to_owned()
+            }
+            None => token.to_owned(),
+        })
+        .collect();
+    (args, takes_fixed_port)
 }
 
 /// Starts the profile's engine when it is not running, without opening a tab.
@@ -928,10 +986,19 @@ pub fn ensure_running(
                     .collect::<Vec<_>>()
                     .join(",")
             ));
+            // Runs under `LAUNCHING`, so no other engine takes the fixed port in between.
+            let mut takes_fixed_port = false;
             if cfg!(debug_assertions) {
-                command.args(debug_engine_args(
+                let fixed_port_free = FIXED_DEBUG_PORT_HOLDER
+                    .lock()
+                    .as_ref()
+                    .is_none_or(EngineProcess::has_exited);
+                let (args, fixed) = debug_engine_args(
                     std::env::var(DEBUG_ENGINE_ARGS_ENV).ok().as_deref(),
-                ));
+                    fixed_port_free,
+                );
+                command.args(args);
+                takes_fixed_port = fixed;
             }
             let relaunch = Relaunch {
                 engine_dir: launch.engine_dir.to_path_buf(),
@@ -939,6 +1006,12 @@ pub fn ensure_running(
                 parent: launch.parent,
             };
             start(command, profile, launch.parent, sink, Some(relaunch)).map_err(failed)?;
+            if takes_fixed_port {
+                *FIXED_DEBUG_PORT_HOLDER.lock() = ENGINES
+                    .lock()
+                    .get(profile)
+                    .map(|engine| engine.process.clone());
+            }
             // A new engine follows the app theme before its first page paints.
             let appearance = APPEARANCE.lock().clone();
             if let Some(appearance) = appearance {
@@ -1109,9 +1182,9 @@ fn end_if_idle(profile: &str) {
     }
     let engine = ENGINES.lock().remove(profile);
     drop(tabs);
-    // Dropping stdin tells the engine to quit; its single waiter thread reaps it.
-    if let Some(Engine { process, stdin, .. }) = engine {
-        drop(stdin);
+    // Dropping the input tells the engine to quit; its single waiter thread reaps it.
+    if let Some(Engine { process, input, .. }) = engine {
+        drop(input);
         EXITING.lock().insert(profile.to_string(), process);
     }
 }
@@ -1157,11 +1230,19 @@ fn start(
         }
     };
     let pid = process.pid();
+    let input = match EngineInput::spawn(stdin, profile, pid) {
+        Ok(input) => input,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     ENGINES.lock().insert(
         profile.to_string(),
         Engine {
             process: process.clone(),
-            stdin,
+            input,
             parent,
             sink: Arc::clone(&sink),
             relaunch,
@@ -2479,14 +2560,130 @@ mod tests {
     fn debug_engine_args_keep_only_switches() {
         let value = " --remote-debugging-port=9222  stray\t--use-fake-device-for-media-stream -x ";
         assert_eq!(
-            debug_engine_args(Some(value)),
-            [
-                "--remote-debugging-port=9222",
-                "--use-fake-device-for-media-stream"
-            ]
+            debug_engine_args(Some(value), true),
+            (
+                vec![
+                    "--remote-debugging-port=9222".to_string(),
+                    "--use-fake-device-for-media-stream".to_string()
+                ],
+                true
+            )
         );
-        assert!(debug_engine_args(None).is_empty());
-        assert!(debug_engine_args(Some("  \t ")).is_empty());
+        assert_eq!(debug_engine_args(None, true), (Vec::new(), false));
+        assert_eq!(debug_engine_args(Some("  \t "), true), (Vec::new(), false));
+    }
+
+    #[test]
+    fn only_one_engine_gets_the_fixed_debugging_port() {
+        // Task 24: a named profile's engine inherited the default engine's fixed port. With the
+        // port held, every other engine gets port 0 and keeps its other switches.
+        let value = "--remote-debugging-port=9334 --use-fake-device-for-media-stream";
+        assert_eq!(
+            debug_engine_args(Some(value), false),
+            (
+                vec![
+                    "--remote-debugging-port=0".to_string(),
+                    "--use-fake-device-for-media-stream".to_string()
+                ],
+                false
+            )
+        );
+        // Port 0 is no fixed port: any number of engines may ask for it.
+        assert_eq!(
+            debug_engine_args(Some("--remote-debugging-port=0"), true),
+            (vec!["--remote-debugging-port=0".to_string()], false)
+        );
+    }
+
+    /// A writer that takes nothing until it is released, like the stdin pipe of an engine that
+    /// has not reached `on_context_initialized` yet. Dropping it reports the close.
+    struct StalledStdin {
+        release: Option<std::sync::mpsc::Receiver<()>>,
+        written: Arc<Mutex<Vec<u8>>>,
+        closed: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Write for StalledStdin {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(release) = self.release.take() {
+                let _ = release.recv();
+            }
+            self.written.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for StalledStdin {
+        fn drop(&mut self) {
+            let _ = self.closed.send(());
+        }
+    }
+
+    #[test]
+    fn a_stalled_engine_input_blocks_no_sender_and_keeps_the_command_order() {
+        // Task 24: an engine that read no stdin for minutes froze every tab create, every other
+        // engine's commands and the window close, because the write blocked under `ENGINES`.
+        let (release, released) = std::sync::mpsc::channel();
+        let (closed, stdin_closed) = std::sync::mpsc::channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let stdin = StalledStdin {
+            release: Some(released),
+            written: Arc::clone(&written),
+            closed,
+        };
+        let child = Command::new("sort")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("stand-in engine starts");
+        let process = EngineProcess::spawn_detached(child).expect("watch stand-in engine");
+        let profile = "stalled-input-profile";
+        let input = EngineInput::spawn(stdin, profile, process.pid()).expect("input writer");
+        let sink: EventSink = Arc::new(|_: &str, _: Event| {});
+        ENGINES.lock().insert(
+            profile.to_string(),
+            Engine {
+                process,
+                input,
+                parent: 0,
+                sink,
+                relaunch: None,
+            },
+        );
+
+        // Far more than a pipe buffer, sent while the engine takes nothing.
+        let commands: Vec<EngineCommand> = (0..2_000)
+            .map(|index| EngineCommand::Navigate {
+                tab: "stalled-tab".into(),
+                url: format!("https://example.test/{index}"),
+            })
+            .collect();
+        let lines: Vec<String> = commands.iter().map(EngineCommand::to_line).collect();
+        let (done, sent) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let all_sent = commands.iter().all(|command| send(profile, command));
+            let _ = done.send(all_sent);
+        });
+        assert_eq!(
+            sent.recv_timeout(Duration::from_secs(30)),
+            Ok(true),
+            "sends to a stalled engine must neither block nor fail"
+        );
+
+        // The engine starts reading: every line arrives, in order, before stdin closes.
+        release.send(()).expect("writer waits for the release");
+        let Engine { process, input, .. } = ENGINES.lock().remove(profile).expect("engine");
+        drop(input);
+        stdin_closed
+            .recv_timeout(Duration::from_secs(30))
+            .expect("stdin closes once the queue is written");
+        let expected: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        assert_eq!(String::from_utf8(written.lock().clone()).unwrap(), expected);
+        process.wait();
     }
 
     /// A stand-in process for an engine told to quit: one that exits at once, or one that
@@ -3336,12 +3533,13 @@ mod tests {
         let stdin = child.stdin.take().expect("stdin");
         let process = EngineProcess::spawn_detached(child).expect("watch print engine");
         let profile = "print-profile";
+        let input = EngineInput::spawn(stdin, profile, process.pid()).expect("input writer");
         let sink: EventSink = Arc::new(|_: &str, _: Event| {});
         ENGINES.lock().insert(
             profile.to_string(),
             Engine {
                 process,
-                stdin,
+                input,
                 parent: 0,
                 sink,
                 relaunch: None,
@@ -3366,8 +3564,8 @@ mod tests {
         system::print_pdf("print-tab", &pdf).expect("pdf reaches the engine");
 
         TABS.lock().remove("print-tab");
-        let Engine { process, stdin, .. } = ENGINES.lock().remove(profile).expect("engine");
-        drop(stdin);
+        let Engine { process, input, .. } = ENGINES.lock().remove(profile).expect("engine");
+        drop(input);
         assert!(process.wait().expect("stand-in exits").success());
         let mut lines: Vec<String> = std::fs::read_to_string(&received)
             .unwrap()

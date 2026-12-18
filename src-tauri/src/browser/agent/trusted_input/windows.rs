@@ -71,8 +71,9 @@ pub(crate) mod dispatch_impl {
     use crate::browser::BrowserError;
 
     /// Whether the tab's controller is hidden (what `webview.hide()` sets). A hidden host window
-    /// alone does not stall the hover move (measured), so only the controller is read.
-    fn is_hidden(controller: &ICoreWebView2Controller) -> ::windows::core::Result<bool> {
+    /// alone stalls neither the hover move nor a capture (measured), so only the controller is
+    /// read. The snapshot capture (`agent::platform::windows`) reads the same flag.
+    pub(crate) fn is_hidden(controller: &ICoreWebView2Controller) -> ::windows::core::Result<bool> {
         let mut visible = ::windows::core::BOOL::default();
         // SAFETY: a property read on the UI thread that owns the controller, into a live local.
         unsafe { controller.IsVisible(&mut visible)? };

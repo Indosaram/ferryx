@@ -10,6 +10,8 @@
 //! through [`SnapshotCallbackCoordinator`], so the existing timeout, late-callback fence and
 //! permit release apply unchanged. Nothing touches the filesystem.
 
+use crate::browser::agent::limits::AutomationLimit;
+use crate::browser::agent::trusted_input::windows::dispatch_impl::is_hidden;
 use crate::browser::snapshot_source::{
     await_coordinator_completion, clamp_capture_dimensions, BrowserSnapshot,
     SnapshotCallbackCoordinator, SnapshotFormat, SnapshotOptions, MAX_CAPTURE_EDGE,
@@ -149,6 +151,18 @@ pub fn preview_result(
         .and_then(|png| encode_preview(png, options))
 }
 
+/// Whether a capture of a tab whose controller is `hidden` may start. A hidden controller never
+/// answers CapturePreview, nor DevTools `Page.captureScreenshot` (task-24 probe: no answer in
+/// 12 s, while a visible one answers in about 50 ms), so the capture is the typed `tab_hidden`
+/// refusal at once instead of a generic timeout after the full wait. Showing the controller to
+/// capture it would paint the background tab over the one the user sees.
+pub fn capture_gate(hidden: bool) -> Result<(), IpcError> {
+    if hidden {
+        return Err(BrowserError::AutomationUnsupported(AutomationLimit::TabHidden).into());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------
 // COM glue (UI thread only).
 // ---------------------------------------------------------------------------------------
@@ -207,6 +221,9 @@ fn start_capture(
     coordinator: &SnapshotCallbackCoordinator,
     options: SnapshotOptions,
 ) -> Result<(), IpcError> {
+    let hidden = is_hidden(controller)
+        .map_err(|error| capture_error(format!("cannot read the tab's visibility: {error}")))?;
+    capture_gate(hidden)?;
     // SAFETY: called on the UI thread that owns `controller` (inside `with_webview`).
     let core = unsafe { controller.CoreWebView2() }
         .map_err(|error| capture_error(format!("WebView2 core is unavailable: {error}")))?;
@@ -401,6 +418,24 @@ mod tests {
         // SAFETY: as above.
         let empty = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }.expect("stream");
         assert!(read_stream_to_vec(&empty).expect("read empty").is_empty());
+    }
+
+    #[test]
+    fn a_hidden_tab_capture_is_the_typed_tab_hidden_refusal() {
+        // A hidden controller never answers CapturePreview (task-24 probe), so the capture must
+        // be refused with the same typed `tab_hidden` code a hidden-tab click gets on macOS and
+        // Linux, before CapturePreview is issued - not BROWSER_SCREENSHOT_FAILED after 10 s.
+        let refusal = capture_gate(true).expect_err("a hidden controller cannot be captured");
+        assert_eq!(refusal.code, IpcErrorCode::Unsupported);
+        assert_eq!(
+            refusal.details,
+            Some(serde_json::json!({ "reason": "tab_hidden" }))
+        );
+        assert_eq!(
+            AutomationLimit::from_details(refusal.details.as_ref()),
+            Some(AutomationLimit::TabHidden)
+        );
+        capture_gate(false).expect("a visible tab is captured");
     }
 
     #[test]

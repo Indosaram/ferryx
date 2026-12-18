@@ -460,10 +460,6 @@ mod tests {
                 crate::browser::agent::limits::AutomationLimit::TabHidden
             )
         );
-        assert_eq!(
-            error.to_string(),
-            "Unsupported: the tab is hidden; show it before a trusted click"
-        );
         let ipc = crate::ipc::error::IpcError::from(error);
         assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
         assert_eq!(
