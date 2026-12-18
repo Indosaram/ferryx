@@ -429,3 +429,67 @@ describe("browser viewport coordinator while the session is still being created"
     expect(visible).toHaveLength(2);
   });
 });
+
+// Todo 53: the same tab is the active tab of the Worktrees layout and of Browser mode. Browser
+// mode claimed the surface last; when it left, the layout pane was never made the owner again, so
+// its surface stayed hidden and its chords dead until a relaunch.
+describe("browser viewport coordinator when the owner leaves while another pane holds a claim", () => {
+  it("makes the remaining claim the owner, tells it, and lets it show the surface again", async () => {
+    const { ipc, setBounds, setVisible } = createImmediateIpc();
+    const coordinator = createBrowserViewportCoordinator(ipc);
+    const worktreeChanges = vi.fn();
+    const worktree = coordinator.claim("browser-1", "worktree", 0, worktreeChanges);
+    await worktree.syncBoundsAndShow(rect(0));
+    const browserMode = coordinator.claim("browser-1", "browser-mode", 0);
+    expect(worktreeChanges).toHaveBeenLastCalledWith(false);
+    await browserMode.syncBoundsAndShow(rect(5));
+    setBounds.mockClear();
+    setVisible.mockClear();
+
+    browserMode.release();
+
+    expect(worktree.isOwner()).toBe(true);
+    expect(coordinator.getOwner("browser-1")).toEqual({ surfaceId: "worktree", priority: 0 });
+    expect(worktreeChanges).toHaveBeenLastCalledWith(true);
+    // Hidden at the leaving pane's frame first; the new owner places and reveals it.
+    expect(setVisible.mock.calls).toEqual([["browser-1", false]]);
+    await expect(worktree.syncBoundsAndShow(rect(0))).resolves.toBe(true);
+    expect(setBounds).toHaveBeenCalledWith("browser-1", rect(0));
+    expect(setVisible.mock.calls).toEqual([["browser-1", false], ["browser-1", true]]);
+  });
+
+  it("promotes the highest priority claim, then the latest, and never a released one", () => {
+    const { ipc } = createImmediateIpc();
+    const coordinator = createBrowserViewportCoordinator(ipc);
+    const low = coordinator.claim("browser-1", "low", 0);
+    const high = coordinator.claim("browser-1", "high", 1);
+    const later = coordinator.claim("browser-1", "later", 0);
+    const gone = coordinator.claim("browser-1", "gone", 5);
+    const owner = coordinator.claim("browser-1", "owner", 0);
+    gone.release();
+
+    owner.release();
+    expect(high.isOwner()).toBe(true);
+    high.release();
+    expect(later.isOwner()).toBe(true);
+    later.release();
+    expect(low.isOwner()).toBe(true);
+    low.release();
+    expect(coordinator.getOwner("browser-1")).toBeNull();
+  });
+
+  it("does not tell a superseded claim anything when it is released", () => {
+    const { ipc, setVisible } = createImmediateIpc();
+    const coordinator = createBrowserViewportCoordinator(ipc);
+    const ownerChanges = vi.fn();
+    const older = coordinator.claim("browser-1", "older", 0);
+    const owner = coordinator.claim("browser-1", "owner", 0, ownerChanges);
+    setVisible.mockClear();
+
+    older.release();
+
+    expect(owner.isOwner()).toBe(true);
+    expect(ownerChanges).not.toHaveBeenCalled();
+    expect(setVisible).not.toHaveBeenCalled();
+  });
+});
