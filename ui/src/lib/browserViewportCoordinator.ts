@@ -8,6 +8,8 @@ import type { LogicalRect } from "./types";
  */
 export type BrowserViewportOperation = "bounds" | "visibility";
 export type BrowserViewportErrorHandler = (error: unknown, operation: BrowserViewportOperation) => void;
+/** Told when a claim gains (`true`) or loses (`false`) the surface after the claim call itself. */
+export type BrowserViewportOwnerListener = (owned: boolean) => void;
 
 /**
  * The two host calls whose order and ownership decide whether an opaque child webview paints
@@ -49,24 +51,28 @@ export interface BrowserViewportHandle {
    */
   surfaceReplaced(): void;
   /**
-   * Gives up ownership. Hides the surface only when no successor claimed it in the meantime:
-   * a handoff (new claim -> push bounds -> show -> old release) therefore emits no hide at all.
+   * Gives up the claim. A superseded claim's release says nothing: a handoff (new claim -> push
+   * bounds -> show -> old release) emits no hide. The owner's release hides the surface and, when
+   * another pane still holds a claim on the browser, makes that pane the owner and tells it, so it
+   * places and shows the surface again.
    */
   release(): void;
 }
 
 export interface BrowserViewportCoordinator {
-  claim(browserId: string, surfaceId: string, priority?: number): BrowserViewportHandle;
+  claim(browserId: string, surfaceId: string, priority?: number, onOwnerChange?: BrowserViewportOwnerListener): BrowserViewportHandle;
   getOwner(browserId: string): BrowserViewportOwner | null;
   reset(): void;
 }
 
-type OwnerState = BrowserViewportOwner & { token: symbol };
+type OwnerState = BrowserViewportOwner & { token: symbol; order: number; onOwnerChange?: BrowserViewportOwnerListener };
 
 type BrowserState = {
   /** Monotonic per browser, shared by every claim and handoff of that browser. */
   seq: number;
   owner: OwnerState | null;
+  /** Every claim not yet released, the owner included: the candidates when the owner leaves. */
+  claims: OwnerState[];
   /**
    * What the host last acknowledged for this surface, so a repeated reveal skips the calls that
    * would change nothing. `null` means unknown: every claim, release, hide and failure resets it,
@@ -103,7 +109,8 @@ function forgetAck(state: BrowserState): void {
  *
  * Several panes can render the same `browserId` over a session (a worktree split, then browser
  * fullscreen, then the transient mini pane). The native webview is one OS surface, so exactly one
- * of them may move and reveal it: whichever claimed last. Every geometry request also carries a
+ * of them may move and reveal it: whichever claimed last, and once it leaves, the pane that still
+ * holds a claim (see `release`). Every geometry request also carries a
  * per-browser monotonic sequence, so an acknowledgement that arrives after a newer request (or
  * from a surface that already lost ownership) is dropped instead of revealing the webview at a
  * stale frame.
@@ -114,7 +121,7 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
   const stateFor = (browserId: string): BrowserState => {
     let state = states.get(browserId);
     if (!state) {
-      state = { seq: 0, owner: null, ackBounds: null, ackVisible: false };
+      state = { seq: 0, owner: null, claims: [], ackBounds: null, ackVisible: false };
       states.set(browserId, state);
     }
     return state;
@@ -144,15 +151,21 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
     }
   };
 
+  let nextOrder = 0;
+
   return {
-    claim(browserId, surfaceId, priority = 0) {
+    claim(browserId, surfaceId, priority = 0, onOwnerChange) {
       const state = stateFor(browserId);
       const token = Symbol(`${browserId}:${surfaceId}`);
-      state.owner = { surfaceId, priority, token };
+      const previous = state.owner;
+      const entry: OwnerState = { surfaceId, priority, token, order: nextOrder++, onOwnerChange };
+      state.claims.push(entry);
+      state.owner = entry;
       // A new owner supersedes every in-flight request of the previous one: its bounds and its
       // pending reveal must not land on the surface this claim now drives.
       state.seq += 1;
       forgetAck(state);
+      previous?.onOwnerChange?.(false);
       let released = false;
       const ownsNow = () => !released && state.owner?.token === token;
 
@@ -217,15 +230,26 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
         release() {
           if (released) return;
           released = true;
+          state.claims = state.claims.filter((claim) => claim.token !== token);
           // A successor already owns the surface: saying anything here would hide its webview,
           // which is the split <-> fullscreen <-> mini flicker this coordinator exists to remove.
           if (state.owner?.token !== token) return;
-          state.owner = null;
+          // Another pane still renders this browser (the Worktrees layout behind Browser mode):
+          // it becomes the owner, or the surface would stay hidden and its pane blank and deaf to
+          // chords until it remounted. The highest priority wins, then the latest claim.
+          const successor = state.claims.reduce<OwnerState | null>(
+            (best, claim) => (!best || claim.priority > best.priority || (claim.priority === best.priority && claim.order > best.order) ? claim : best),
+            null,
+          );
+          state.owner = successor;
           state.seq += 1;
           forgetAck(state);
+          // Hidden first, so the surface never shows at the leaving pane's frame over whatever
+          // replaced it; the successor places it and shows it again once told.
           // Nothing is left listening for a failure here (the pane is unmounting), so a rejected
           // hide is dropped instead of surfacing as an unhandled rejection in React's cleanup.
           void ipc.setVisible(browserId, false).catch(() => undefined);
+          successor?.onOwnerChange?.(true);
         },
       };
     },
@@ -238,6 +262,7 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
       // it still drives a surface that no longer exists in this coordinator.
       for (const state of states.values()) {
         state.owner = null;
+        state.claims = [];
         state.seq += 1;
       }
       states.clear();

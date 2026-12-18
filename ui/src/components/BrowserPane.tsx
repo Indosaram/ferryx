@@ -177,6 +177,9 @@ export function BrowserPane({
   const surfaceIdRef = useRef<string | null>(null);
   if (surfaceIdRef.current === null) surfaceIdRef.current = nextSurfaceId();
   const viewportRef = useRef<BrowserViewportHandle | null>(null);
+  // Whether this pane owns the tab's surface. Another pane showing the same tab can take it, and
+  // hand it back when it leaves; the geometry effect places and shows the surface again then.
+  const [ownsSurface, setOwnsSurface] = useState(true);
   // Several panes can render one tab (the hidden Worktrees layout behind Browser mode); only the
   // owner of its surface answers the tab's chords, here and in the chrome it renders.
   const ownsChords = useCallback(() => viewportRef.current?.isOwner() !== false, []);
@@ -653,8 +656,10 @@ export function BrowserPane({
       tab.browserId,
       surfaceIdRef.current ?? "",
       surfacePriorityRef.current,
+      setOwnsSurface,
     );
     viewportRef.current = handle;
+    setOwnsSurface(true);
     return () => {
       if (viewportRef.current === handle) viewportRef.current = null;
       handle.release();
@@ -764,7 +769,7 @@ export function BrowserPane({
       // Hiding is the owner's release, not this effect's cleanup: an effect re-run must never
       // hide a surface another pane already claimed.
     };
-  }, [pageFailed, tab.browserId, maskAwareVisible]);
+  }, [pageFailed, tab.browserId, maskAwareVisible, ownsSurface]);
 
   // `ensureBrowser`, not a plain create: the host refuses to create an id it still has, and a
   // failure can outlive the session it described.
@@ -1196,7 +1201,7 @@ export function BrowserPane({
         }}
       >
         {offscreen ? <BrowserOffscreenInput browserId={tab.browserId} /> : null}
-        {readerOpen && !libraryView ? (
+        {readerOpen && ownsSurface && !libraryView ? (
           <BrowserReaderView
             browserId={tab.browserId}
             pageUrl={liveTab.url}

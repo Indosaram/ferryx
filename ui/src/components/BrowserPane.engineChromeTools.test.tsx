@@ -283,3 +283,47 @@ describe("BrowserPane when two panes render the same tab", () => {
     expect(isBrowserReaderOpen("browser-1")).toBe(true);
   });
 });
+
+// Todo 53: leaving Browser mode while the Worktrees layout shows the same tab. The layout pane
+// must become the surface owner again: place and show the page, answer chords, show the reader.
+describe("BrowserPane when the Browser-mode pane of a shared tab goes away", () => {
+  function Panes({ browserMode }: { browserMode: boolean }) {
+    return (
+      <>
+        <section data-testid="worktree-pane"><BrowserPane tab={chromiumTab} visible={!browserMode} onNavigate={vi.fn()} onReload={() => undefined} /></section>
+        {browserMode ? (
+          <section data-testid="browser-mode-pane"><BrowserPane tab={chromiumTab} chromeMode="maho-minimal" onNavigate={vi.fn()} onReload={() => undefined} /></section>
+        ) : null}
+      </>
+    );
+  }
+
+  afterEach(() => setBrowserReaderOpen("browser-1", false));
+
+  it("shows the page in the remaining pane and lets it answer the tab's chords", async () => {
+    const view = render(<Panes browserMode />);
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith("browser-1", true));
+    browserMocks.setBrowserVisible.mockClear();
+    browserMocks.setBrowserBounds.mockClear();
+
+    view.rerender(<Panes browserMode={false} />);
+
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith("browser-1", true));
+    expect(browserMocks.setBrowserBounds).toHaveBeenCalled();
+    await sendNativeShortcut("show-history");
+    expect(within(screen.getByTestId("worktree-pane")).getByRole("menu", { name: "Recent browsing history" })).toBeInTheDocument();
+  });
+
+  it("draws the reader once, in the pane that shows the tab, and moves it with the surface", async () => {
+    setBrowserReaderOpen("browser-1", true);
+    const view = render(<Panes browserMode />);
+
+    await waitFor(() => expect(screen.getAllByTestId("browser-reader")).toHaveLength(1));
+    expect(within(screen.getByTestId("browser-mode-pane")).getByTestId("browser-reader")).toBeInTheDocument();
+
+    view.rerender(<Panes browserMode={false} />);
+
+    await waitFor(() => expect(within(screen.getByTestId("worktree-pane")).getByTestId("browser-reader")).toBeInTheDocument());
+    expect(screen.getAllByTestId("browser-reader")).toHaveLength(1);
+  });
+});
