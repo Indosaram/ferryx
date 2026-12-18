@@ -1,14 +1,19 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserReaderRead } from "../../lib/browserReader";
 import { BrowserReaderView } from "./BrowserReaderView";
 
 const reader = vi.hoisted(() => ({ readBrowserArticle: vi.fn() }));
+const native = vi.hoisted(() => ({ focusAppWebview: vi.fn(), order: [] as string[] }));
 
 vi.mock("../../lib/browserReader", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/browserReader")>()),
   readBrowserArticle: reader.readBrowserArticle,
+}));
+vi.mock("../../lib/browserTauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/browserTauri")>()),
+  focusAppWebview: native.focusAppWebview,
 }));
 
 const PAGE_URL = "https://blog.test/posts/reader";
@@ -43,8 +48,50 @@ function renderReader() {
 describe("BrowserReaderView", () => {
   beforeEach(() => {
     reader.readBrowserArticle.mockReset();
+    native.order = [];
+    native.focusAppWebview.mockReset();
+    native.focusAppWebview.mockResolvedValue(undefined);
   });
   afterEach(cleanup);
+
+  // Todo 48: Mod+Alt+R from a focused page opens the reader while the page view keeps the OS
+  // keyboard; unless the app webview takes it back, the same chord (and Esc) never reaches Ferryx.
+  it("takes the keyboard back from the page view, then focuses itself, so the opening chord can close it", async () => {
+    reader.readBrowserArticle.mockReturnValue(new Promise(() => undefined));
+    let release: () => void = () => undefined;
+    native.focusAppWebview.mockImplementation(() => {
+      native.order.push("native");
+      return new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+    const focus = HTMLElement.prototype.focus;
+    const spy = vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement, options?: FocusOptions) {
+      if (this.dataset.testid === "browser-reader") native.order.push("reader");
+      focus.call(this, options);
+    });
+    try {
+      renderReader();
+
+      expect(native.focusAppWebview).toHaveBeenCalledOnce();
+      expect(native.order).toEqual(["native", "reader"]);
+      await act(async () => release());
+      expect(native.order).toEqual(["native", "reader", "reader"]);
+      expect(document.activeElement).toBe(screen.getByTestId("browser-reader"));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("still focuses itself when the app webview cannot take the keyboard", async () => {
+    reader.readBrowserArticle.mockReturnValue(new Promise(() => undefined));
+    native.focusAppWebview.mockRejectedValue({ code: "WEBVIEW_NOT_FOUND", message: "main" });
+
+    renderReader();
+    await act(async () => undefined);
+
+    expect(document.activeElement).toBe(screen.getByTestId("browser-reader"));
+  });
 
   it("shows an article's title, byline and content once the read lands", async () => {
     reader.readBrowserArticle.mockResolvedValue(ARTICLE);
