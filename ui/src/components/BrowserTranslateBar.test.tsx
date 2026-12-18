@@ -21,9 +21,18 @@ function answer(replies: Partial<Record<PageTranslationRequest["op"], PageTransl
 
 async function renderBar() {
   const onClose = vi.fn();
-  render(<BrowserTranslateBar browserId="b1" url="https://example.de/artikel" onClose={onClose} />);
+  render(<BrowserTranslateBar browserId="b1" url="https://example.de/artikel" loading={false} sessionReady onClose={onClose} />);
   await act(async () => {});
   return { onClose };
+}
+
+/** A tab whose session the host does not have yet answers every step BROWSER_NOT_FOUND. */
+function answerOnceSessionExists(session: { exists: boolean }) {
+  page.runPageTranslation.mockImplementation(async (_browserId, request) => {
+    if (!session.exists) throw Object.assign(new Error("browser session not found: b1"), { code: "BROWSER_NOT_FOUND" });
+    if (request.op !== "detect") throw new Error(`unexpected ${request.op}`);
+    return { phase: "idle", sourceLang: "de" };
+  });
 }
 
 function ops(): string[] {
@@ -152,6 +161,43 @@ describe("BrowserTranslateBar", () => {
     await act(async () => {});
 
     expect(ops()).toEqual(["detect", "translate", "restore"]);
+  });
+
+  it("waits for a restored tab's session and then detects, instead of failing BROWSER_NOT_FOUND for good", async () => {
+    // A tab restored after a restart gets its session only when it is first shown; a bar opened
+    // before that used to ask the missing session once and stay failed with Translate disabled.
+    const session = { exists: false };
+    answerOnceSessionExists(session);
+    const props = { browserId: "b1", url: "https://de.example/katze", loading: false, onClose: vi.fn() };
+    const { rerender } = render(<BrowserTranslateBar {...props} sessionReady={false} />);
+    await act(async () => {});
+    expect(page.runPageTranslation).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Translate" })).toBeDisabled();
+
+    session.exists = true;
+    rerender(<BrowserTranslateBar {...props} sessionReady />);
+    await act(async () => {});
+
+    expect(ops()).toEqual(["detect"]);
+    expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("This page is in German.");
+    expect(screen.getByRole("button", { name: "Translate" })).toBeEnabled();
+  });
+
+  it("detects again when a load ends, so a session that arrived after the bar opened recovers", async () => {
+    const session = { exists: false };
+    answerOnceSessionExists(session);
+    const props = { browserId: "b1", url: "https://de.example/katze", sessionReady: true, onClose: vi.fn() };
+    const { rerender } = render(<BrowserTranslateBar {...props} loading />);
+    await act(async () => {});
+    expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("Translation failed: BROWSER_NOT_FOUND");
+
+    session.exists = true;
+    rerender(<BrowserTranslateBar {...props} loading={false} />);
+    await act(async () => {});
+
+    expect(ops()).toEqual(["detect", "detect"]);
+    expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("This page is in German.");
+    expect(screen.getByRole("button", { name: "Translate" })).toBeEnabled();
   });
 
   it("closes from its close button", async () => {
