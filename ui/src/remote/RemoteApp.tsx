@@ -9046,6 +9046,8 @@ export const RemoteHostConnection: React.FC<{
               onTransportFailure={rollbackTransport}
               activeTabId={model.context.activeTabId}
               onBack={() => setViewMode("chat")}
+              // A path the terminal printed opens in the same read-only viewer as a chat file link.
+              onOpenFile={openChatFile}
               embedded
               onSwipePreviousTab={handleSwipePreviousTab}
               onSwipeNextTab={handleSwipeNextTab}
