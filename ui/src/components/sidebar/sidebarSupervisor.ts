@@ -24,6 +24,18 @@ export function isSameWorktreePath(pathA: string, pathB: string, caseInsensitive
   return normalizeWorktreePath(pathA, caseInsensitive) === normalizeWorktreePath(pathB, caseInsensitive);
 }
 
+export type SupervisorWorkspaceSection = "overview" | "automations";
+
+export const DEFAULT_SUPERVISOR_WORKSPACE_SECTION: SupervisorWorkspaceSection = "overview";
+
+export const SUPERVISOR_WORKSPACE_SECTIONS: readonly {
+  readonly id: SupervisorWorkspaceSection;
+  readonly label: string;
+}[] = [
+  { id: "overview", label: "Overview" },
+  { id: "automations", label: "Automations" },
+];
+
 /** True when a supervised lane rooted at this worktree was typed into within the acting window. */
 export function supervisorTypingIn(snapshot: SupervisorSnapshot, now: number, worktreePath: string): boolean {
   const acting = actingSessionIds(snapshot, now);
