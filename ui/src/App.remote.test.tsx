@@ -141,12 +141,12 @@ async function mount() { await act(async () => { render(<App />); }); }
 // The Activity Bar selects the sidebar's view; the project tree is one rail button away.
 async function showWorktrees() { await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "Worktrees" })); }); }
 // A project header only opens and closes its group (643a9440); a project is switched to by
-// selecting one of its worktrees, here the plain root row of the non-git local project.
+// selecting one of its worktrees, here the plain root row of a non-git local project.
 // A remote root can share the path, so the row must not be the SSH project's.
-async function selectLocalProject(repoRoot = "/local") {
+async function selectLocalProject(repoRoot = "/local", name = "local") {
   const localRoot = () => Array.from(document.querySelectorAll<HTMLButtonElement>(`button[data-shortcut-worktree-path="${repoRoot}"]`))
     .find((row) => !row.dataset.shortcutWorkspaceId?.startsWith("ssh:"));
-  if (!localRoot()) await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Expand local" })); });
+  if (!localRoot()) await act(async () => { fireEvent.click(screen.getByRole("button", { name: `Expand ${name}` })); });
   await act(async () => { fireEvent.click(localRoot()!); });
 }
 // 7e8fdfb7 uses detailed spawn for new tabs so their durable identity is available immediately.
@@ -687,7 +687,7 @@ describe("App SSH project lifecycle", () => {
 
     // When: the user switches project before the spawn returns, so the new tab is discarded.
     await showWorktrees();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "other" })); });
+    await selectLocalProject("/other", "other");
     await act(async () => {
       spawn.resolve({ sessionId: "late", daemonEpoch: "epoch", session: { sessionId: "late", incarnation: "life:late", cwd: "/local", cols: 80, rows: 24, running: true } });
       await spawn.promise;
@@ -710,7 +710,11 @@ describe("App SSH project lifecycle", () => {
       await registration.promise.catch(() => undefined);
     });
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
-    expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
+    // Selecting the local root row opens that workspace's own tab (643a9440); the late SSH
+    // failure must neither show its banner there nor route any terminal to the SSH project.
+    expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+    expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("local");
+    expect(native.spawnTerminalDetailed.mock.calls.every(([request]) => request.workspaceId === "local" && request.cwd === "/local")).toBe(true);
   });
 
   it("focuses the existing SSH terminal addressed by its backend identity", async () => {
