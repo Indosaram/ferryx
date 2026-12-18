@@ -2188,14 +2188,17 @@ pub fn fill(browser_id: &str, script: String) -> Result<(), BrowserError> {
 }
 
 /// The pane shortcuts of a Chromium tab (served by the pane's engine tools and the pane's reader
-/// view, since the engine draws its own toolbar). Their chords are claimed in the engine before
-/// the page or Chrome's own shortcuts see them, so they work while the page has keyboard focus:
-/// the engine is a separate process, so no Ferryx key source sees a key the page holds.
-const ACCELERATOR_ACTIONS: [&str; 4] = [
+/// view, since the engine draws its own toolbar), and the command palette. Their chords are
+/// claimed in the engine before the page or Chrome's own shortcuts see them, so they work while
+/// the page has keyboard focus: the engine is a separate process, so no Ferryx key source sees a
+/// key the page holds. Without the palette here, Mod+K on a focused page went to Chrome and only
+/// a press after Ferryx took the keyboard back opened the palette.
+const ACCELERATOR_ACTIONS: [&str; 5] = [
     "show-history",
     "pick-element",
     "search-suggestions",
     "reader-toggle",
+    "command-palette",
 ];
 
 /// The Windows virtual-key code CEF reports for `key` on every platform.
@@ -2900,6 +2903,18 @@ mod tests {
         .expect("Mod+Alt+R");
         assert!(accelerator_chords().contains(&reader));
         assert_eq!(accelerator_action(reader), Some("reader-toggle"));
+        // Mod+K opens the command palette: a page-focused engine tab hands it to Ferryx on the
+        // first press instead of letting Chrome take it.
+        let palette = engine_chord(Chord {
+            key: KeyId::Letter('k'),
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            alt: false,
+            shift: false,
+        })
+        .expect("Mod+K");
+        assert!(accelerator_chords().contains(&palette));
+        assert_eq!(accelerator_action(palette), Some("command-palette"));
     }
 
     #[test]

@@ -1,7 +1,9 @@
+import { useEffect, useRef } from "react";
 import { Download as DownloadIcon, History as HistoryIcon, Library as LibraryIcon } from "lucide-react";
 
 import { clearAllBrowserHistory, openBrowserLibrary, type HostHistoryEntry } from "../../lib/browserLibrary";
 import { useBrowserSettings } from "../../lib/browserSettings";
+import { focusAppWebview } from "../../lib/browserTauri";
 import { openBrowserLibraryView } from "../BrowserLibraryPanel";
 
 type BrowserHistoryMenuProps = {
@@ -12,15 +14,47 @@ type BrowserHistoryMenuProps = {
   onError: (action: string, error: unknown) => void;
 };
 
-/** The recent-history menu the Ferryx toolbar opens; a Chromium tab opens it from the pane. */
+/**
+ * The recent-history menu the Ferryx toolbar opens; a Chromium tab opens it from the pane. It
+ * floats over the page below the toolbar (positioned against the nearest positioned ancestor)
+ * instead of pushing the page down. A page view is a native surface drawn above the app, so the
+ * popover is an anchored occluder: the page view yields while the two boxes meet, as under any
+ * other popover. Escape closes it; it takes the keyboard back from the page view on open, which
+ * otherwise keeps every key (Escape included) when the menu was opened by a chord on the page.
+ */
 export function BrowserHistoryMenu({ browserId, entries, onNavigate, onClose, onError }: BrowserHistoryMenuProps) {
   const { settings, updateSettings } = useBrowserSettings();
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    popoverRef.current?.focus();
+    void focusAppWebview()
+      .catch(() => undefined)
+      .then(() => popoverRef.current?.focus());
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      onCloseRef.current();
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, []);
   const setRememberHistory = (remember: boolean) => {
     if (!remember) void clearAllBrowserHistory().catch((error: unknown) => onError("Clear history", error));
     updateSettings({ rememberBrowsingHistory: remember });
   };
   return (
-    <div role="menu" aria-label="Recent browsing history" data-native-terminal-yield="off" className="w-80 max-w-full overflow-hidden rounded-md border border-border bg-popover shadow-lg">
+    <div
+      ref={popoverRef}
+      role="dialog"
+      aria-label="Browsing history"
+      tabIndex={-1}
+      data-testid="browser-history-popover"
+      data-native-terminal-occlusion="rect"
+      className="absolute right-3 top-full z-30 mt-1 w-80 max-w-[calc(100%-1.5rem)] outline-none"
+    >
+    <div role="menu" aria-label="Recent browsing history" className="w-full overflow-hidden rounded-md border border-border bg-popover shadow-lg">
       <div className="border-b border-border px-3 py-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Recent History</div>
       <div className="max-h-64 overflow-y-auto py-1">
         {entries.length === 0 ? (
@@ -47,6 +81,7 @@ export function BrowserHistoryMenu({ browserId, entries, onNavigate, onClose, on
         <span>Remember browsing history</span>
         <input type="checkbox" aria-label="Remember browsing history" checked={settings.rememberBrowsingHistory} onChange={(event) => setRememberHistory(event.target.checked)} className="size-3.5 accent-foreground" />
       </label>
+    </div>
     </div>
   );
 }
