@@ -1,4 +1,5 @@
-import { setBrowserBounds, setBrowserVisible } from "./browserTauri";
+import { browserSessionOpening } from "../state/browserSessionHydration";
+import { extractBrowserErrorCode, setBrowserBounds, setBrowserVisible } from "./browserTauri";
 import type { LogicalRect } from "./types";
 
 /**
@@ -15,6 +16,11 @@ export type BrowserViewportErrorHandler = (error: unknown, operation: BrowserVie
 export interface BrowserViewportIpc {
   setBounds(browserId: string, bounds: LogicalRect): Promise<unknown>;
   setVisible(browserId: string, visible: boolean): Promise<unknown>;
+  /**
+   * The create of `browserId`'s session still in flight, if any (a launch restore or a first
+   * show): until it lands the host answers BROWSER_NOT_FOUND for a session the pane already drives.
+   */
+  sessionOpening?(browserId: string): Promise<unknown> | undefined;
 }
 
 export interface BrowserViewportOwner {
@@ -76,6 +82,7 @@ type BrowserState = {
 const defaultIpc: BrowserViewportIpc = {
   setBounds: (browserId, bounds) => setBrowserBounds(browserId, bounds),
   setVisible: (browserId, visible) => setBrowserVisible(browserId, visible),
+  sessionOpening: (browserId) => browserSessionOpening(browserId),
 };
 
 function copyBounds(bounds: LogicalRect): LogicalRect {
@@ -113,6 +120,30 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
     return state;
   };
 
+  /**
+   * Makes one host call for `browserId`. A BROWSER_NOT_FOUND while the session's create is still
+   * in flight is not a failure of the surface: the call is made again once that create landed,
+   * provided `current()` still holds (no newer request or owner took over meanwhile). Resolves
+   * `false` when it gave up for that reason; a create that failed leaves the call's own error.
+   */
+  const callOnSession = async (browserId: string, call: () => Promise<unknown>, current: () => boolean): Promise<boolean> => {
+    try {
+      await call();
+      return true;
+    } catch (error) {
+      const opening = extractBrowserErrorCode(error) === "BROWSER_NOT_FOUND" ? ipc.sessionOpening?.(browserId) : undefined;
+      if (!opening) throw error;
+      try {
+        await opening;
+      } catch {
+        throw error;
+      }
+      if (!current()) return false;
+      await call();
+      return true;
+    }
+  };
+
   return {
     claim(browserId, surfaceId, priority = 0) {
       const state = stateFor(browserId);
@@ -135,10 +166,11 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
           // the live owner's in-flight reveal.
           if (!ownsNow()) return false;
           const seq = ++state.seq;
+          const current = () => ownsNow() && state.seq === seq;
           const frame = copyBounds(bounds);
           if (!sameBounds(state.ackBounds, frame)) {
             try {
-              await ipc.setBounds(browserId, frame);
+              if (!(await callOnSession(browserId, () => ipc.setBounds(browserId, frame), current))) return false;
             } catch (error) {
               if (ownsNow() && state.seq === seq) {
                 forgetAck(state);
@@ -152,7 +184,7 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
           }
           if (state.ackVisible) return true;
           try {
-            await ipc.setVisible(browserId, true);
+            if (!(await callOnSession(browserId, () => ipc.setVisible(browserId, true), current))) return false;
           } catch (error) {
             if (ownsNow() && state.seq === seq) {
               forgetAck(state);
@@ -166,10 +198,12 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
         },
         async hide(onError) {
           if (!ownsNow()) return;
-          ++state.seq;
+          const seq = ++state.seq;
           forgetAck(state);
           try {
-            await ipc.setVisible(browserId, false);
+            // A launch restore can still be creating the session (and may create it shown), so a
+            // hide that finds no session yet is applied again once the session exists.
+            await callOnSession(browserId, () => ipc.setVisible(browserId, false), () => ownsNow() && state.seq === seq);
           } catch (error) {
             if (ownsNow()) onError?.(error, "visibility");
           }
