@@ -33,7 +33,13 @@ pub(super) async fn spawn(mode: DeploymentMode) -> Fixture {
     let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
         tmp.path().join("mail"),
     ));
-    let state = Arc::new(AccountState::new(tmp.path(), ORIGIN, mailer).with_deployment_mode(mode));
+    // The requests below arrive the way Cloudflare forwards them (`cf-connecting-ip`), so the
+    // fixture trusts that header as a Cloudflare-fronted deployment opts in to.
+    let state = Arc::new(
+        AccountState::new(tmp.path(), ORIGIN, mailer)
+            .with_deployment_mode(mode)
+            .with_proxy_headers(crate::account::machine_requests::ProxyHeaders::Cloudflare),
+    );
     let app = router(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
