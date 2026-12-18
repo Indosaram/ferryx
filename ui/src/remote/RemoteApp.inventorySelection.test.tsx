@@ -359,30 +359,37 @@ async function openContextPicker(): Promise<void> {
   await ensureSessionRowsVisible();
 }
 
-/* Session rows live in the terminal tab strip of the attached worktree, so the worktree row is
-   selected first; its sessions then render as strip tabs. */
+/* Session rows live in the top bar's Sessions sheet for the attached worktree (the same list as
+   the terminal tab strip, which a phone shows only beside the terminal), so the worktree row is
+   selected first when nothing is attached yet. */
 async function ensureSessionRowsVisible(): Promise<void> {
-  await openWorkspacePicker();
-  if (terminalStripTabs().length > 0) return;
-  const row = await findSidebarRow("ws-ferryx", "main");
-  await act(async () => { fireEvent.click(row); });
+  if (screen.queryByRole("dialog", { name: "Sessions" })) return;
+  if (!screen.queryByRole("button", { name: /^Sessions \(/ })) {
+    await openWorkspacePicker();
+    const row = await findSidebarRow("ws-ferryx", "main");
+    await act(async () => { fireEvent.click(row); });
+  }
+  const sessions = await screen.findByRole("button", { name: /^Sessions \(/ });
+  await act(async () => { fireEvent.click(sessions); });
 }
 
 function terminalStripTabs(): HTMLElement[] {
-  const strip = screen.queryByRole("tablist", { name: "Terminal tabs" });
-  return strip ? within(strip).queryAllByRole("tab") : [];
+  const sheet = screen.queryByRole("dialog", { name: "Sessions" });
+  return sheet
+    ? within(sheet).queryAllByRole("button").filter((element) => element.dataset.testid?.startsWith("session-switcher-tab-"))
+    : [];
 }
 
-/* Every session the remote offers: the strip tabs of the attached worktree. */
+/* Every session the remote offers: the Sessions sheet rows of the attached worktree. */
 function inventoryRowTexts(): string {
   return terminalStripTabs()
-    .map((element) => `${element.getAttribute("data-session-id") ?? ""} ${element.getAttribute("aria-label") ?? ""} ${element.textContent ?? ""}`)
+    .map((element) => `${element.dataset.testid ?? ""} ${element.textContent ?? ""}`)
     .join(" | ");
 }
 
 function sessionRow(needle: RegExp): HTMLElement | null {
   return terminalStripTabs().find((element) =>
-    needle.test(`${element.getAttribute("data-session-id") ?? ""} ${element.getAttribute("aria-label") ?? ""} ${element.textContent ?? ""}`)) ?? null;
+    needle.test(`${element.dataset.testid ?? ""} ${element.textContent ?? ""}`)) ?? null;
 }
 
 /* Rows are identified by their session id suffix: the title is display data that can

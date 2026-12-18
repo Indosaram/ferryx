@@ -43,6 +43,7 @@ import { MobileHostDrawer } from "./MobileHostDrawer";
 import {
   contextName,
   getRemoteDocumentTitle,
+  mirrorInventory,
   normalizeRemoteWorkspaceState,
   paneSelectionOption,
   RemoteWorkspaceMirror,
@@ -53,6 +54,7 @@ import {
   type RemoteWorkspaceModel,
 } from "./RemoteSessionList";
 import { BUILD_STAMP } from "../lib/buildStamp";
+import { stripTabs } from "./RemoteTerminalTabStrip";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
 import { isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
@@ -8062,6 +8064,38 @@ export const RemoteHostConnection: React.FC<{
 
   const terminalTabs =
     effectiveModel.context.terminalTabs ?? model.context.terminalTabs ?? [];
+  // The Sessions sheet lists exactly what the terminal tab strip lists - every desktop pane plus
+  // the running sessions of this worktree no pane shows - so the phone can hide the strip in Chat
+  // without losing a session, and a pick resolves to the same option either way.
+  const sessionStripTabs = stripTabs(mirrorInventory(effectiveModel, activeMachineId), model.context.activeTabId ?? null, {
+    workspaceId: model.context.workspaceId,
+    worktreeSlug: model.context.worktreeSlug,
+    worktreeLabel: model.context.worktreeLabel,
+    activeMachineId,
+  });
+  const sessionSheetTabs: RemoteTerminalTabInfo[] = sessionStripTabs.map((tab) => tab.pane ?? {
+    id: tab.key,
+    label: tab.label,
+    ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
+    ...(tab.agentType ? { agentType: tab.agentType } : {}),
+    ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),
+  });
+  const activeSessionSheetTab = sessionStripTabs.find((tab) => tab.active);
+  const activeSessionSheetId = activeSessionSheetTab ? (activeSessionSheetTab.pane?.id ?? activeSessionSheetTab.key) : null;
+  /** One pick from the worktree list, the tab strip or the Sessions sheet. */
+  const selectMirrorOption = (option: RemoteContextOption) => {
+    const accountOpt = (option as Partial<AccountWorktreeOption>).machineId
+      ? (option as AccountWorktreeOption)
+      : null;
+    if (accountOpt) {
+      void selectAccountOption(accountOpt).then((ok) => {
+        // Pre-selection failures are reported inside the reopened picker, not the body.
+        if (!ok) setSelectorOpen(true);
+      });
+      return;
+    }
+    void selectContext(option);
+  };
   const activeTerminalTab = terminalTabs.find(
     (tab) => tab.id === model.context.activeTabId,
   );
@@ -8539,7 +8573,7 @@ export const RemoteHostConnection: React.FC<{
           attention={mobileAttention}
           viewMode={viewMode === "chat" || viewMode === "terminal" ? viewMode : null}
           onViewModeChange={setViewMode}
-          sessionCount={terminalTabs.length >= 1 ? terminalTabs.length : undefined}
+          sessionCount={sessionSheetTabs.length >= 1 ? sessionSheetTabs.length : undefined}
           switcherOpen={switcherOpen}
           onOpenSwitcher={() => setSwitcherOpen(true)}
           menuOpen={menuOpen}
@@ -8767,19 +8801,7 @@ export const RemoteHostConnection: React.FC<{
             </>
           ) : accountPickerStatus
         }
-        onSelect={(option) => {
-          const accountOpt = (option as Partial<AccountWorktreeOption>).machineId
-            ? (option as AccountWorktreeOption)
-            : null;
-          if (accountOpt) {
-            void selectAccountOption(accountOpt).then((ok) => {
-              // Pre-selection failures are reported inside the reopened picker, not the body.
-              if (!ok) setSelectorOpen(true);
-            });
-            return;
-          }
-          void selectContext(option);
-        }}
+        onSelect={selectMirrorOption}
         onCreateTerminal={() => {
           if (!model.context.workspaceId) return;
           void selectContext({ workspaceId: model.context.workspaceId, worktreeSlug: model.context.worktreeSlug, worktreeLabel: model.context.worktreeLabel, worktreePath: model.context.worktreePath ?? null }, true);
@@ -9086,16 +9108,15 @@ export const RemoteHostConnection: React.FC<{
       <MobileSessionSwitcherSheet
         open={switcherOpen}
         onOpenChange={setSwitcherOpen}
-        tabs={terminalTabs}
-        activeTabId={model.context.activeTabId}
+        tabs={sessionSheetTabs}
+        activeTabId={activeSessionSheetId}
         worktreeLabel={model.context.worktreeLabel}
         pending={pending}
         disabled={pending !== null || !model.context.workspaceId}
-        onSelectTab={(tab) => {
-          const option = paneSelectionOption(model, tab);
-          if (option) {
-            void selectContext(option);
-          }
+        onSelectTab={(picked) => {
+          const tab = sessionStripTabs.find((candidate) => (candidate.pane?.id ?? candidate.key) === picked.id);
+          const option = tab ? (tab.pane ? paneSelectionOption(effectiveModel, tab.pane) : tab.option) : null;
+          if (option) selectMirrorOption(option);
           setSwitcherOpen(false);
         }}
         onNewTerminal={() => {

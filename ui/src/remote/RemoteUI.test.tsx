@@ -775,6 +775,8 @@ describe("Remote UI Components", () => {
     expect(within(row).getByText("long".repeat(100))).toHaveClass("min-w-0", "truncate");
     const header = screen.getByRole("button", { name: workspaceId });
     expect(within(header).getByText(workspaceId)).toHaveClass("min-w-0", "truncate");
+    // The phone keeps the tab strip, and its New terminal tab button, beside the terminal.
+    await switchToTerminalMode();
     expect(screen.getByRole("button", { name: "New terminal tab" })).toBeEnabled();
   });
 
@@ -921,6 +923,9 @@ describe("Remote UI Components", () => {
         "api-service / feature/remote-safe",
       );
     });
+    // Another worktree opens in Chat; the terminal stays one explicit switch away.
+    expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "true");
+    await switchToTerminalMode();
     expect(screen.queryByTestId("remote-terminal")).not.toBeInTheDocument();
     expect(screen.getByText("No focused terminal")).toBeInTheDocument();
     // The phone shows the mirror's one empty state (e81e38ea), with its own phone copy.
