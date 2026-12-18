@@ -72,6 +72,13 @@ impl AutomationLimit {
         }
     }
 
+    /// Whether a request refused with this limit provably did nothing, so it may be retried as
+    /// if it had never been sent. Only `input_unconfirmed` answers after its input was
+    /// dispatched; every other limit is decided before anything reaches the page.
+    pub const fn committed_nothing(self) -> bool {
+        !matches!(self, Self::InputUnconfirmed)
+    }
+
     /// Reads a wire token back; an unknown token is `None`, never a guess.
     pub fn from_token(token: &str) -> Option<Self> {
         [

@@ -261,6 +261,16 @@ pub struct AuthorityState {
     next_lease_epoch: u64,
 }
 
+/// A one-shot capability an admitted request used up: [`AuthorityState::enforce`] hands it to the
+/// dispatcher, which gives it back through [`AuthorityState::refund_capability`] when the tab
+/// refused the call before it did anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpentCapability {
+    controller: ControllerId,
+    tool: ToolId,
+    path: Option<String>,
+}
+
 impl ControllerDirectory for AuthorityState {
     fn standing(&self, id: &ControllerId) -> ControllerStanding {
         match self.controllers.get(id) {
@@ -525,10 +535,7 @@ impl AuthorityState {
         now: Instant,
     ) -> Result<ApprovalKind, AuthorityError> {
         self.expire(now);
-        let not_open = AuthorityError::Forbidden {
-            tool: None,
-            reason: "this approval request is no longer open",
-        };
+        let not_open = AuthorityError::ApprovalClosed;
         let pending = self
             .pending
             .get_mut(&approval)
@@ -1000,13 +1007,14 @@ impl AuthorityState {
 
     /// Enforces the obligations of an allowed request for a local controller. Desktop and
     /// remote principals are enforced by their own paths (implicit reclaim, driver broker).
+    /// Returns the one-shot capability the request used up, if it used one.
     pub fn enforce(
         &mut self,
         principal: &Principal,
         authorization: &Authorization,
         tab: Option<TabFacts<'_>>,
         now: Instant,
-    ) -> Result<(), AuthorityError> {
+    ) -> Result<Option<SpentCapability>, AuthorityError> {
         self.expire(now);
         let Principal::LocalController { id, session_epoch } = principal else {
             if let (Principal::DesktopUser, Some(tab)) = (principal, tab) {
@@ -1014,8 +1022,9 @@ impl AuthorityState {
                     self.reclaim(tab.browser_id);
                 }
             }
-            return Ok(());
+            return Ok(None);
         };
+        let mut spent = None;
         match self.standing(id) {
             ControllerStanding::Active {
                 session_epoch: current,
@@ -1083,6 +1092,11 @@ impl AuthorityState {
                             "this tool needs a one-time approval from the desktop user for this exact path",
                         ));
                     }
+                    spent = Some(SpentCapability {
+                        controller: *id,
+                        tool,
+                        path: Some(path.clone()),
+                    });
                 }
                 Obligation::NativeCapability => {
                     if self
@@ -1101,6 +1115,11 @@ impl AuthorityState {
                             "this tool needs a one-time approval from the desktop user",
                         ));
                     }
+                    spent = Some(SpentCapability {
+                        controller: *id,
+                        tool,
+                        path: None,
+                    });
                 }
                 // Listing filters and the remaining kinds are applied by the dispatcher.
                 Obligation::VaultGrant { .. }
@@ -1110,7 +1129,23 @@ impl AuthorityState {
                 | Obligation::NonBrowserPolicy => {}
             }
         }
-        Ok(())
+        Ok(spent)
+    }
+
+    /// Gives a one-shot capability back to its controller. The approval covers one call that
+    /// does what was approved; a call the tab refused before it did anything (a hidden tab while
+    /// the approval card was on screen) must not use it up. A revoked controller gets nothing.
+    pub fn refund_capability(&mut self, spent: SpentCapability) {
+        if !matches!(
+            self.standing(&spent.controller),
+            ControllerStanding::Active { .. }
+        ) {
+            return;
+        }
+        self.one_shot
+            .entry(spent.controller)
+            .or_default()
+            .insert((spent.tool, spent.path));
     }
 
     /// Whether a controller may see a tab in listings (granted origin, blank, or its lease).
@@ -1224,6 +1259,7 @@ mod tests {
             }),
             now,
         )
+        .map(|_| ())
     }
 
     #[test]
@@ -1424,6 +1460,66 @@ mod tests {
         assert!(act(&mut state, &second, page, expired).is_err());
         state.resume("b1");
         act(&mut state, &second, page, expired).unwrap();
+    }
+
+    #[test]
+    fn a_refunded_capability_admits_the_next_call_once_and_never_after_revoke() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, principal) = paired(&mut state, now);
+        grant(&mut state, id, &[GrantScope::Read], now);
+        let request = BrowserCliRequest::Screenshot {
+            browser_id: "b1".into(),
+            out_path: "/tmp/refund.png".into(),
+        };
+        let authorization = {
+            let ctx = PolicyContext {
+                controllers: &state,
+                platform: Platform::MacOs,
+            };
+            authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx).unwrap()
+        };
+        let tab = Some(TabFacts {
+            browser_id: "b1",
+            url: ORIGIN,
+        });
+        let approve = |state: &mut AuthorityState| {
+            let approval = state
+                .request_capability(id, ToolId::Screenshot, Some("/tmp/refund.png"), now)
+                .unwrap();
+            state
+                .resolve(approval, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+        };
+        approve(&mut state);
+        let spent = state
+            .enforce(&principal, &authorization, tab, now)
+            .unwrap()
+            .expect("the approved call spends the capability");
+        assert_eq!(
+            spent,
+            SpentCapability {
+                controller: id,
+                tool: ToolId::Screenshot,
+                path: Some("/tmp/refund.png".into()),
+            }
+        );
+        assert!(state.enforce(&principal, &authorization, tab, now).is_err());
+        state.refund_capability(spent);
+        let again = state
+            .enforce(&principal, &authorization, tab, now)
+            .unwrap()
+            .expect("the refunded capability admits the retry");
+        assert!(
+            state.enforce(&principal, &authorization, tab, now).is_err(),
+            "a refund restores one call, not a standing grant"
+        );
+        state.revoke(&id, now);
+        state.refund_capability(again);
+        assert!(
+            !state.one_shot.contains_key(&id),
+            "a revoked controller gets nothing back"
+        );
     }
 
     #[test]

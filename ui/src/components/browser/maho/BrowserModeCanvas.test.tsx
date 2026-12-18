@@ -255,6 +255,30 @@ describe("BrowserModeCanvas chrome", () => {
     expect(paneProps.calls[0].engine).toBe("chromium");
     // The engine draws its own toolbar, so Ferryx must not stack a second one on it.
     expect(screen.queryByTestId("ferryx-toolbar")).toBeNull();
+    // Nor a second back/forward/reload and address row in the contents header (todo 61: two
+    // address bars, Maho's strip above Chrome's toolbar); the strip keeps its own controls.
+    const header = within(pane).getByTestId("maho-contents-header");
+    expect(header.dataset.engineChrome).toBe("true");
+    for (const name of ["Back", "Forward", "Reload"]) {
+      expect(within(header).queryByRole("button", { name })).toBeNull();
+    }
+    expect(within(header).queryByRole("button", { name: /^Address:/ })).toBeNull();
+    expect(within(header).getByRole("button", { name: "Copy URL" })).toBeInTheDocument();
+  });
+
+  it("keeps the contents header's navigation and address on a system-engine tab", () => {
+    const store = makeStore();
+    addTab(store, "sys", { title: "System", engine: "system" });
+    store.touch("sys");
+
+    const { container } = render(canvas(store));
+
+    const header = within(panes(container)[0]).getByTestId("maho-contents-header");
+    expect(header.dataset.engineChrome).toBe("false");
+    for (const name of ["Back", "Forward", "Reload"]) {
+      expect(within(header).getByRole("button", { name })).toBeInTheDocument();
+    }
+    expect(within(header).getByRole("button", { name: /^Address:/ })).toBeInTheDocument();
   });
 
   it("mounts no panes while the mode is off screen", () => {

@@ -31,6 +31,9 @@ pub const BROWSER_CLI_REQUEST_INVALID: &str = "BROWSER_CLI_REQUEST_INVALID";
 pub const BROWSER_DRIVER_BUSY: &str = "BROWSER_DRIVER_BUSY";
 /// The presented tab-lease epoch is no longer the tab's current epoch.
 pub const BROWSER_STALE_LEASE: &str = "BROWSER_STALE_LEASE";
+/// The approval a desktop answer named is no longer open: it expired, was already answered, or
+/// its requester read the outcome. The card showing it is stale and only needs to close.
+pub const BROWSER_APPROVAL_CLOSED: &str = "BROWSER_APPROVAL_CLOSED";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -284,6 +287,9 @@ pub enum AuthorityError {
     TabLeaseNotHeld { lease_epoch: u64 },
     #[error("{} is unsupported on {}: {}", .0.tool, .0.platform, .0.reason)]
     Unsupported(Unsupported),
+    /// See [`BROWSER_APPROVAL_CLOSED`].
+    #[error("this approval request is no longer open")]
+    ApprovalClosed,
 }
 
 impl AuthorityError {
@@ -300,6 +306,7 @@ impl AuthorityError {
             Self::StaleTabLease { .. } | Self::TabLeaseNotHeld { .. } => BROWSER_STALE_LEASE,
             // Matches the existing screenshot refusal (`IpcErrorCode::Unsupported`).
             Self::Unsupported(_) => "UNSUPPORTED",
+            Self::ApprovalClosed => BROWSER_APPROVAL_CLOSED,
         }
     }
 
@@ -335,6 +342,7 @@ impl AuthorityError {
                 "tool": unsupported.tool,
                 "platform": unsupported.platform,
             }),
+            Self::ApprovalClosed => serde_json::Value::Null,
         }
     }
 }

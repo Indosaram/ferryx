@@ -20,9 +20,11 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
 use super::authority::{
-    AuthorityState, ControllerSummary, PendingApproval, PersistedRegistry, TabFacts,
+    AuthorityState, ControllerSummary, PendingApproval, PersistedRegistry, SpentCapability,
+    TabFacts,
 };
 use super::catalog::{GrantScope, Platform, ToolId};
+use super::limits::AutomationLimit;
 use super::policy::{
     authorize, classify_cli, Authorization, Caller, Classification, Obligation, PolicyContext,
     Target,
@@ -279,6 +281,9 @@ pub struct Admitted {
     /// [`ADMITTED_CONTROLLER`], so a request that reaches into an embedded frame checks that
     /// frame's own origin grant ([`frame_origin_granted`]).
     pub controller: Option<ControllerId>,
+    /// The one-shot capability admission used up; [`settle_spent_capability`] gives it back when
+    /// the tab refused the call before it did anything.
+    pub spent: Option<SpentCapability>,
 }
 
 /// The controller session and tab lease an act was admitted under.
@@ -511,7 +516,7 @@ fn decide(
     let facts = tab
         .as_ref()
         .map(|(browser_id, url)| TabFacts { browser_id, url });
-    state.enforce(principal, &authorization, facts, Instant::now())?;
+    let spent = state.enforce(principal, &authorization, facts, Instant::now())?;
     let Principal::LocalController { id, .. } = principal else {
         return Ok(Admitted::default());
     };
@@ -536,7 +541,30 @@ fn decide(
         ),
         resolved_tab: None,
         controller: Some(*id),
+        spent,
     })
+}
+
+/// Settles the one-shot capability an admitted request used up, once its dispatch answered.
+/// The approval covers one call that does what was approved: a call refused with a typed
+/// automation limit that committed nothing (the tab was hidden because the approval card itself
+/// covered it, a frame went away) gets the capability back for the caller's retry.
+pub fn settle_spent_capability(spent: Option<SpentCapability>, response: &BrowserCliResponse) {
+    if let Some(spent) = spent {
+        settle_spent(&mut SERVICE.lock().state, spent, response);
+    }
+}
+
+fn settle_spent(state: &mut AuthorityState, spent: SpentCapability, response: &BrowserCliResponse) {
+    let BrowserCliResponse::Error { code, details, .. } = response else {
+        return;
+    };
+    let refused_before_effect = IpcErrorCode::from_code_str(code) == IpcErrorCode::Unsupported
+        && AutomationLimit::from_details(details.as_ref())
+            .is_some_and(AutomationLimit::committed_nothing);
+    if refused_before_effect {
+        state.refund_capability(spent);
+    }
 }
 
 static CREDENTIAL_HANDLES: LazyLock<crate::browser::vault::grants::CredentialGrants> =
@@ -841,6 +869,7 @@ pub async fn request_pairing<R: tauri::Runtime>(
             .state
             .request_pairing(controller, label, secret, Instant::now())?;
     notify_approvals(app);
+    notify_when_expired(app);
     Ok(approval)
 }
 
@@ -882,7 +911,22 @@ pub async fn request_grant<R: tauri::Runtime>(
         }
     };
     notify_approvals(app);
+    notify_when_expired(app);
     Ok(approval)
+}
+
+/// Expiry happens by time alone, so nothing announced it: a card of a request nobody answered
+/// (its requester exited, or never waited) stayed on screen with Approve and Deny failing until
+/// a restart. The approvals event is sent again once a new request's lifetime has passed.
+fn notify_when_expired<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(after_approval_lifetime(move || notify_approvals(&app)));
+}
+
+async fn after_approval_lifetime(notify: impl FnOnce()) {
+    // `expire` closes a request once its lifetime has fully passed, which waking here ensures.
+    tokio::time::sleep(PAIRING_APPROVAL_TTL).await;
+    notify();
 }
 
 /// Waits (event driven, bounded by the approval lifetime) until the desktop user resolves the
@@ -1114,10 +1158,16 @@ pub async fn cmd_browser_agent_resolve<R: tauri::Runtime>(
     ensure_loaded().await?;
     let approval = ApprovalId::parse(&approval_id)
         .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, "unknown approval id"))?;
-    SERVICE
+    let resolved = SERVICE
         .lock()
         .state
-        .resolve(approval, resolution, Instant::now())?;
+        .resolve(approval, resolution, Instant::now());
+    // Every surface replaces its list from this event, so an answer to an approval that is no
+    // longer open (expired, answered elsewhere, its requester gone) still closes its card.
+    if resolved.is_err() {
+        notify_approvals(&app);
+    }
+    resolved?;
     persist().await?;
     notify_approvals(&app);
     Ok(())
@@ -1525,6 +1575,124 @@ mod tests {
         (state, id)
     }
 
+    /// An answer to an approval that expired (its requester exited and never waited) is the
+    /// typed `BROWSER_APPROVAL_CLOSED`, so the card closes instead of showing an error and
+    /// staying (todo 58), and the approvals event is sent again once the lifetime has passed.
+    #[test]
+    fn answering_an_expired_approval_is_the_typed_closed_refusal() {
+        let now = Instant::now();
+        let (mut state, id) = granted_state(now);
+        let approval = state
+            .request_origin_grant(id, "https://other.test", &[GrantScope::Read], now)
+            .unwrap();
+        let later = now + PAIRING_APPROVAL_TTL;
+        assert!(state.pending_approvals(later).is_empty(), "expired, so no card");
+        for resolution in [ApprovalResolution::Deny, ApprovalResolution::ApproveOnce] {
+            let error = state.resolve(approval, resolution, later).unwrap_err();
+            assert_eq!(error.code(), super::super::protocol::BROWSER_APPROVAL_CLOSED);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_approvals_event_is_sent_again_once_a_request_has_expired() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = fired.clone();
+        let notice = tokio::spawn(after_approval_lifetime(move || {
+            flag.store(true, Ordering::SeqCst)
+        }));
+        // Let the notice start its timer before the clock moves.
+        tokio::task::yield_now().await;
+        tokio::time::advance(PAIRING_APPROVAL_TTL - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!fired.load(Ordering::SeqCst), "not before the lifetime ends");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        notice.await.unwrap();
+        assert!(fired.load(Ordering::SeqCst));
+    }
+
+    /// The capability a tab refused before doing anything is given back (todo 57: the approval
+    /// card hid the tab, and the screenshot right after Approve was refused `tab_hidden`); an
+    /// answer that may have had an effect, or a success, keeps it spent.
+    #[test]
+    fn a_capability_comes_back_only_from_a_refusal_that_committed_nothing() {
+        let now = Instant::now();
+        let (mut state, id) = granted_state(now);
+        let principal = state.authenticate(&id.to_string(), SECRET).unwrap();
+        const PATH: &str = "/tmp/settle-capability.png";
+        let request = BrowserCliRequest::Screenshot {
+            browser_id: "granted".into(),
+            out_path: PATH.into(),
+        };
+        let classification = classify_cli(&request).expect("screenshot classifies");
+        let authorization = {
+            let ctx = PolicyContext {
+                controllers: &state,
+                platform: Platform::MacOs,
+            };
+            authorize(&Caller::Principal(principal.clone()), &classification, &ctx)
+                .expect("authorized")
+        };
+        let admit = |state: &mut AuthorityState| {
+            state.enforce(
+                &principal,
+                &authorization,
+                Some(TabFacts {
+                    browser_id: "granted",
+                    url: GRANTED,
+                }),
+                now,
+            )
+        };
+        let approve = |state: &mut AuthorityState| {
+            let approval = state
+                .request_capability(id, ToolId::Screenshot, Some(PATH), now)
+                .unwrap();
+            state
+                .resolve(approval, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+        };
+        let refusal = |reason: &str| BrowserCliResponse::Error {
+            code: "UNSUPPORTED".into(),
+            message: String::new(),
+            details: Some(serde_json::json!({ "reason": reason })),
+        };
+
+        approve(&mut state);
+        let spent = admit(&mut state).unwrap().expect("the approval is spent");
+        settle_spent(&mut state, spent, &refusal("tab_hidden"));
+        let spent = admit(&mut state)
+            .expect("a tab_hidden refusal gives the approval back")
+            .expect("spent again");
+        settle_spent(&mut state, spent, &refusal("input_unconfirmed"));
+        assert!(
+            admit(&mut state).is_err(),
+            "an input that may have landed keeps the approval spent"
+        );
+
+        approve(&mut state);
+        let spent = admit(&mut state).unwrap().expect("spent");
+        settle_spent(
+            &mut state,
+            spent,
+            &BrowserCliResponse::ScreenshotSaved { path: PATH.into() },
+        );
+        assert!(admit(&mut state).is_err(), "a success keeps it spent");
+
+        approve(&mut state);
+        let spent = admit(&mut state).unwrap().expect("spent");
+        let forbidden = BrowserCliResponse::Error {
+            code: "BROWSER_FORBIDDEN".into(),
+            message: String::new(),
+            details: Some(serde_json::json!({ "reason": "tab_hidden" })),
+        };
+        settle_spent(&mut state, spent, &forbidden);
+        assert!(
+            admit(&mut state).is_err(),
+            "only an UNSUPPORTED automation limit is a refusal before any effect"
+        );
+    }
+
     fn summary(browser_id: &str, url: &str) -> BrowserSessionSummary {
         BrowserSessionSummary {
             browser_id: browser_id.into(),
@@ -1813,7 +1981,8 @@ mod tests {
                 listing: None,
                 fence: None,
                 resolved_tab: None,
-                controller: None
+                controller: None,
+                spent: None,
             }))
         ));
         let off = AgentSettings {
@@ -1825,7 +1994,8 @@ mod tests {
                 listing: None,
                 fence: None,
                 resolved_tab: None,
-                controller: None
+                controller: None,
+                spent: None,
             }))
         ));
     }
@@ -1906,15 +2076,17 @@ mod tests {
                 };
                 authorize(&Caller::Principal(principal.clone()), &classification, &ctx)?
             };
-            state.enforce(
-                principal,
-                &authorization,
-                Some(TabFacts {
-                    browser_id: "b1",
-                    url,
-                }),
-                now,
-            )
+            state
+                .enforce(
+                    principal,
+                    &authorization,
+                    Some(TabFacts {
+                        browser_id: "b1",
+                        url,
+                    }),
+                    now,
+                )
+                .map(|_| ())
         }
 
         fn eval_request() -> BrowserCliRequest {

@@ -10,6 +10,12 @@ import type { ThemeDocumentV1 } from "../lib/themeDocument";
 import type { TerminalTab, Worktree } from "../lib/types";
 import { CommandPalette } from "./CommandPalette";
 
+const browserFocus = vi.hoisted(() => ({ focusAppWebview: vi.fn(async () => undefined) }));
+vi.mock("../lib/browserTauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/browserTauri")>()),
+  focusAppWebview: browserFocus.focusAppWebview,
+}));
+
 const worktrees: Worktree[] = [
   {
     path: "/repo/main",
@@ -61,6 +67,22 @@ describe("CommandPalette", () => {
   beforeEach(() => {
     localStorage.clear();
     clearThemeDraftPreview();
+    browserFocus.focusAppWebview.mockClear();
+  });
+
+  it("takes the keyboard back from a page view when it opens, then focuses its field", async () => {
+    // Mod+K forwarded by a focused Chromium page opens the palette while the engine window still
+    // holds OS keyboard focus; without this the field received no key (todo 60).
+    let release: () => void = () => undefined;
+    browserFocus.focusAppWebview.mockImplementationOnce(() => new Promise<undefined>((resolve) => {
+      release = () => resolve(undefined);
+    }));
+    render(<AppearancePalette />);
+    const input = screen.getByPlaceholderText("Search worktrees and terminal tabs");
+    expect(browserFocus.focusAppWebview).toHaveBeenCalledTimes(1);
+    input.blur();
+    release();
+    await vi.waitFor(() => expect(input).toHaveFocus());
   });
 
   it("filters appearance commands and preserves worktrees and tabs for an empty query", () => {
