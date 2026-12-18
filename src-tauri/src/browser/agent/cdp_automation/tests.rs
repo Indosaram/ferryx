@@ -581,8 +581,10 @@ mod matrix {
 
     /// The stand-in answers every CDP call an engine op needs: the isolated world, a minimal
     /// observe page with one button, the point of that button, and the network log off.
-    fn matrix_engine() -> FakeCdp {
-        FakeCdp::start("matrix", |method, params| {
+    /// `name` must be unique per test: engine state is process wide, so two tests sharing one
+    /// stand-in would record into, re-feature and tear down each other's tab.
+    fn matrix_engine(name: &str) -> FakeCdp {
+        FakeCdp::start(name, |method, params| {
             if let Some(reply) = world(method, 42) {
                 return reply;
             }
@@ -648,7 +650,7 @@ mod matrix {
     /// op answers `engine_update_required`.
     #[tokio::test]
     async fn a_current_cef_engine_commits_every_engine_served_row() {
-        let cdp = matrix_engine();
+        let cdp = matrix_engine("matrix-current");
         assert!(frames_supported(&cdp.tab), "a current engine stands in");
 
         // The eval row: one `Runtime.evaluate` commits and its value parses, the exact path
@@ -697,7 +699,7 @@ mod matrix {
     /// commits (T11's audit row).
     #[tokio::test]
     async fn an_old_engine_answers_its_gap_rows_with_engine_update_required() {
-        let cdp = matrix_engine();
+        let cdp = matrix_engine("matrix-old");
         cdp.set_features(&[FEATURE_CDP_SESSIONS]);
         let cell = Cell::Refused(AutomationLimit::EngineUpdateRequired);
 
@@ -812,8 +814,10 @@ mod matrix {
                 limit.as_token()
             );
             let annotated = AutomationLimit::annotate("Unsupported".into(), ipc.details.as_ref());
-            assert!(annotated.ends_with(limit.as_token()), "{annotated}");
-            assert!(annotated.ends_with(')'));
+            assert!(
+                annotated.ends_with(&format!("(reason: {})", limit.as_token())),
+                "{annotated}"
+            );
         }
     }
 }
