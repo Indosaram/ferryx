@@ -226,9 +226,13 @@ export async function readRemoteWorktreeHead(
   const listed = data?.worktrees;
   const rows: unknown[] = Array.isArray(listed) ? listed : [];
   for (const raw of rows) {
-    const row = raw as { identity?: { wsId?: unknown; slug?: unknown } | null; head?: unknown; branch?: unknown; path?: unknown };
-    // The root checkout is the row of this workspace whose identity names no slug.
-    if (row.identity?.wsId !== workspaceId || (row.identity?.slug ?? null) !== slug) continue;
+    const row = raw as { identity?: { wsId?: unknown; slug?: unknown } | null; root?: unknown; head?: unknown; branch?: unknown; path?: unknown };
+    // The root checkout is the row the host marks `root: true` (hosts advertising
+    // `gitRootCheckout`); a managed worktree is matched by its identity.
+    const matches = slug === null
+      ? row.root === true
+      : row.identity?.wsId === workspaceId && row.identity?.slug === slug;
+    if (!matches) continue;
     if (typeof row.head !== "string" || typeof row.path !== "string") break;
     const branch = typeof row.branch === "string" ? row.branch.replace(/^refs\/heads\//, "") : null;
     return { head: { head: row.head, branch }, worktreePath: row.path };

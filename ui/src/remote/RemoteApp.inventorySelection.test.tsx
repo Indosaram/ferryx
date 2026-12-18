@@ -25,6 +25,8 @@ const SID_FIRST = "s-1a-alpha";
 const SID_SECOND = "s-1b-beta";
 /** When set, the machine advertises a desktop-local snapshot and answers the scoped query with it. */
 let desktopScopedProjects: Array<{ workspaceId: string; availability: string }> | null = null;
+/** Worktrees of ws-ferryx the desktop publishes besides main (a second row to open). */
+let extraSidebarSlugs: string[] = [];
 
 type SessionRow = {
   workspaceId: string;
@@ -217,7 +219,10 @@ async function mountAccountHarness(initial: SessionRow[], chat?: {
     }
     if (path === SIDEBAR_PATH) {
       const workspaces = desktopScopedProjects?.map((project) => project.workspaceId) ?? ["ws-ferryx"];
-      return respond(JSON.parse(sidebarBody(workspaces.map((workspaceId) => ({ workspaceId, slug: "main" })))));
+      return respond(JSON.parse(sidebarBody([
+        ...workspaces.map((workspaceId) => ({ workspaceId, slug: "main" })),
+        ...extraSidebarSlugs.map((slug) => ({ workspaceId: "ws-ferryx", slug })),
+      ])));
     }
     if (path === "/api/v1/workspace/projects") {
       if (desktopScopedProjects) return respond({ revision: "1", completeness: "complete", desktopLocalSnapshotExists: true, projects: [], unavailableWorkspaceIds: [] });
@@ -460,6 +465,7 @@ describe("RemoteApp machine inventory selection", () => {
   afterEach(() => {
     cleanup();
     desktopScopedProjects = null;
+    extraSidebarSlugs = [];
     for (const dispose of r25Cleanups) dispose();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -646,6 +652,44 @@ describe("RemoteApp machine inventory selection", () => {
     const acknowledgement = `/api/v1/reference-chat/${SID_SECOND}/acknowledge-outcome?ownerId=r25-owner&epoch=${EPOCH}&backendSessionId=${SID_SECOND}&registryId=`;
     expect(harness.postPaths()).toEqual([...posts, acknowledgement, acknowledgement]);
     expect(reads.some((path) => path.includes("/prompt"))).toBe(true);
+  });
+
+  describe("D1: opening another worktree from the terminal", () => {
+    const featureSession = () => session("s-feat-1", "feature-shell", {
+      worktree: { wsId: "ws-ferryx", slug: "feature" },
+      target: { machineId: MACHINE_ID, sessionId: "s-feat-1", daemonEpoch: EPOCH },
+    });
+
+    async function attachMainInTerminal(rows: SessionRow[]) {
+      extraSidebarSlugs = ["feature"];
+      const harness = await mountAccountHarness(rows);
+      await openWorkspacePicker();
+      const main = await findSidebarRow("ws-ferryx", "main");
+      await act(async () => { fireEvent.click(main); });
+      await act(async () => { fireEvent.click(await screen.findByTestId("remote-view-mode-terminal")); });
+      expect(screen.getByTestId("remote-view-mode-terminal")).toHaveAttribute("aria-pressed", "true");
+      return harness;
+    }
+
+    it("lands in chat once the computer attaches the other worktree", async () => {
+      await attachMainInTerminal([session(SID_FIRST, "alpha-shell"), featureSession()]);
+      await openWorkspacePicker();
+      const feature = await findSidebarRow("ws-ferryx", "feature");
+      await act(async () => { fireEvent.click(feature); });
+      await waitFor(() => expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "true"));
+    });
+
+    it("keeps the terminal when the computer refuses the other worktree", async () => {
+      const harness = await attachMainInTerminal([session(SID_FIRST, "alpha-shell")]);
+      // No running session there and a partial listing: the open is refused, not attached.
+      harness.setSessions([session(SID_FIRST, "alpha-shell")], "partial");
+      await openWorkspacePicker();
+      const feature = await findSidebarRow("ws-ferryx", "feature");
+      await act(async () => { fireEvent.click(feature); });
+      await screen.findByText(/still listing its terminals/);
+      expect(screen.getByTestId("remote-view-mode-terminal")).toHaveAttribute("aria-pressed", "true");
+      expect(harness.sessionCreatePosts()).toEqual([]);
+    });
   });
 
   it("attaches to the second existing session by exact id without creating one", async () => {

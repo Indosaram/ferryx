@@ -546,6 +546,34 @@ describe("reference chat lane (task 12)", () => {
     expect(bubbles[0]).toHaveTextContent("what changed in the parser?");
   });
 
+  it("D4c: the no-agent banner stays on a plain shell after the person's own send", async () => {
+    setWidth(390);
+    const harness = installFetch({
+      state: () => ({
+        activeContext: {
+          ...remoteState.activeContext,
+          activeTerminal: { sessionId: SESSION_ID, title: "zsh", running: true },
+          terminalTabs: [{ id: "tab-main", sessionId: SESSION_ID, label: "zsh", activityState: "idle", worktreeLabel: "main" }],
+        },
+      }),
+    });
+    render(<RemoteApp />);
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-history-warning")).toHaveTextContent(/no chat to show/i);
+    });
+
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "ls" } });
+    const submitted = harness.whenCalled("/submit");
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("send-button"));
+    });
+    await submitted;
+
+    // The echo is the person's own text, not a reader: the banner still explains the empty chat.
+    expect(screen.getAllByTestId("user-message-bubble").at(-1)).toHaveTextContent("ls");
+    expect(screen.getByTestId("chat-history-warning")).toHaveTextContent(/no chat to show/i);
+  });
+
   it("a FORBIDDEN send on a plain shell pane names the View role, not the missing agent", async () => {
     setWidth(390);
     const harness = installFetch({

@@ -793,6 +793,39 @@ export function sidebarRowOption(model: RemoteWorkspaceModel, target: RemoteSide
   };
 }
 
+/**
+ * The same checkout under the paired machine that hosts it, for a row a machine lists through an
+ * SSH project: that machine can start a terminal there, the one reaching it over SSH cannot. The
+ * owner is the sidebar's `ownerMachineId` on the SSH member (never a hostname guess), and it is
+ * used only while the owner's own section is loaded and online; the row is matched by its path.
+ */
+export function sshOwnerTarget(
+  sections: readonly RemoteSidebarSection[],
+  sectionMachineId: string,
+  workspaceId: string,
+  worktreeSlug: string | null,
+  worktreePath?: string | null,
+): RemoteSidebarTarget | null {
+  const section = sections.find((candidate) => candidate.machineId === sectionMachineId);
+  const project = section?.model?.projects.find((candidate) =>
+    candidate.members.some((member) => member.workspaceId === workspaceId));
+  const member = project?.members.find((candidate) => candidate.workspaceId === workspaceId);
+  const ownerMachineId = member?.kind === "ssh" ? (member as { ownerMachineId?: unknown }).ownerMachineId : null;
+  if (typeof ownerMachineId !== "string" || ownerMachineId === sectionMachineId) return null;
+  const owner = sections.find((candidate) => candidate.machineId === ownerMachineId);
+  if (!owner?.model || owner.state !== "ok") return null;
+  const sourceNode = project?.worktrees.find((node) =>
+    node.workspaceId === workspaceId && (node.worktreeSlug ?? null) === (worktreeSlug ?? null)
+    && (!worktreePath || normalizeRemotePath(node.path) === normalizeRemotePath(worktreePath)));
+  const path = normalizeRemotePath(worktreePath ?? sourceNode?.path);
+  if (!path) return null;
+  for (const ownerProject of owner.model.projects) {
+    const node = ownerProject.worktrees.find((candidate) => normalizeRemotePath(candidate.path) === path);
+    if (node) return { machineId: ownerMachineId, project: ownerProject, node };
+  }
+  return null;
+}
+
 const PHONE_ACTION =
   "flex h-11 shrink-0 items-center gap-1.5 rounded-lg bg-chat-surface-raised px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
 
@@ -983,7 +1016,10 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           pending={pending ? { machineId: pending.machineId ?? null, workspaceId: pending.workspaceId, worktreeSlug: pending.worktreeSlug } : null}
           onSelect={(target) => {
             onSelectorOpenChange(false);
-            selectOption(sidebarRowOption(model, target));
+            const owned = sidebarSections
+              ? sshOwnerTarget(sidebarSections, target.machineId, target.node.workspaceId, target.node.worktreeSlug, target.node.path)
+              : null;
+            selectOption(sidebarRowOption(model, owned ?? target));
           }}
           view={inline || phoneDrawer ? "worktrees" : view}
           {...(inline || phoneDrawer ? {} : { onViewChange: changeView })}

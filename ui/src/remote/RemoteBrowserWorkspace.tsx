@@ -150,6 +150,10 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
       capabilities?.pointClickSupported
   );
   const [pointClickEnabled, setPointClickEnabled] = useState(true);
+  // "show" brings a page the computer hid forward; a host without it never gets the button.
+  const canShowOnComputer = Boolean(
+    hello?.supportedCommands?.includes("show") || capabilities?.supportedCommands?.includes("show"),
+  );
 
   // Mobile IME handling state
   const [imeText, setImeText] = useState("");
@@ -517,6 +521,7 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
         session={session}
         controls={controls}
         onPointClick={handlePointClick}
+        onShowOnComputer={canShowOnComputer ? () => surfaceAction(driver.show()) : undefined}
       />
     </div>
   );

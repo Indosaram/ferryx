@@ -47,6 +47,8 @@ import {
   normalizeRemoteWorkspaceState,
   paneSelectionOption,
   RemoteWorkspaceMirror,
+  sidebarRowOption,
+  sshOwnerTarget,
   useRemoteDesktopSidebar,
   type RemoteContextOption,
   type RemoteTerminalItem,
@@ -4180,9 +4182,6 @@ export const RemoteHostConnection: React.FC<{
     });
     const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication);
     if (!ok || source === "restore") return ok;
-    // A paired desktop (no account) is mirrored: the phone follows the desktop's own focus and the
-    // view stays the person's. Only an account phone opens contexts of its own.
-    if (!accountSessionTokenRef.current) return ok;
     // The desktop moving its focus within this worktree is not an open; another worktree is.
     if (source === "follow" && sameWorktree) return ok;
     const nextView = viewModeAfterOpen(viewModeRef.current, { sameWorktree, createTerminal });
@@ -8142,6 +8141,24 @@ export const RemoteHostConnection: React.FC<{
   });
   const activeSessionSheetTab = sessionStripTabs.find((tab) => tab.active);
   const activeSessionSheetId = activeSessionSheetTab ? (activeSessionSheetTab.pane?.id ?? activeSessionSheetTab.key) : null;
+  /** New terminal in the open worktree. An SSH project's checkout is started on the paired
+      machine that hosts it when that machine is online here (the computer reaching it over SSH
+      cannot spawn there); otherwise the refusal names the computer. */
+  const createTerminalHere = () => {
+    const { workspaceId, worktreeSlug, worktreeLabel } = model.context;
+    if (!workspaceId) return;
+    const owned = isAccountMode && activeMachineId && workspaceId.startsWith("ssh:")
+      ? sshOwnerTarget(sidebarSections, activeMachineId, workspaceId, worktreeSlug, model.context.worktreePath)
+      : null;
+    if (owned) {
+      const option = sidebarRowOption(effectiveModel, owned);
+      if ((option as Partial<AccountWorktreeOption>).machineId) {
+        void selectAccountOption(option as AccountWorktreeOption, "explicit", true);
+        return;
+      }
+    }
+    void selectContext({ workspaceId, worktreeSlug, worktreeLabel, worktreePath: model.context.worktreePath ?? null }, true);
+  };
   /** One pick from the worktree list, the tab strip or the Sessions sheet. */
   const selectMirrorOption = (option: RemoteContextOption) => {
     const accountOpt = (option as Partial<AccountWorktreeOption>).machineId
@@ -8863,10 +8880,7 @@ export const RemoteHostConnection: React.FC<{
           ) : accountPickerStatus
         }
         onSelect={selectMirrorOption}
-        onCreateTerminal={() => {
-          if (!model.context.workspaceId) return;
-          void selectContext({ workspaceId: model.context.workspaceId, worktreeSlug: model.context.worktreeSlug, worktreeLabel: model.context.worktreeLabel, worktreePath: model.context.worktreePath ?? null }, true);
-        }}
+        onCreateTerminal={createTerminalHere}
         onCreateWorktree={createWorktree}
         // No terminal to mirror: the mirror draws its own empty state with these actions.
         onBackToChat={() => setViewMode("chat")}
@@ -9182,35 +9196,13 @@ export const RemoteHostConnection: React.FC<{
           if (option) selectMirrorOption(option);
           setSwitcherOpen(false);
         }}
-        onNewTerminal={() => {
-          if (!model.context.workspaceId) return;
-          void selectContext(
-            {
-              workspaceId: model.context.workspaceId,
-              worktreeSlug: model.context.worktreeSlug,
-              worktreeLabel: model.context.worktreeLabel,
-              worktreePath: model.context.worktreePath ?? null,
-            },
-            true,
-          );
-        }}
+        onNewTerminal={createTerminalHere}
       />
 
       <MobileOverflowSheet
         open={menuOpen}
         onOpenChange={setMenuOpen}
-        onNewTerminal={() => {
-          if (!model.context.workspaceId) return;
-          void selectContext(
-            {
-              workspaceId: model.context.workspaceId,
-              worktreeSlug: model.context.worktreeSlug,
-              worktreeLabel: model.context.worktreeLabel,
-              worktreePath: model.context.worktreePath ?? null,
-            },
-            true,
-          );
-        }}
+        onNewTerminal={createTerminalHere}
         onNewWorktree={createWorktree}
         onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}
         onOpenBrowser={canOpenBrowser ? () => setViewMode("browser") : undefined}
