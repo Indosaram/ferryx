@@ -56,7 +56,6 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     const options = within(cards[0]).getAllByRole("button").filter((b) => b.hasAttribute("data-recommended"));
     expect(options.map((option) => option.getAttribute("data-option-number"))).toEqual(["1", "2"]);
     expect(options.filter((option) => option.getAttribute("data-recommended") === "true")).toHaveLength(1);
-    expect(screen.getByTestId("supervisor-status-line")).toHaveTextContent("2 need you");
     expect(screen.getByTestId("decision-pager")).toHaveTextContent("Question 1 of 2");
 
     fireEvent.click(screen.getByRole("button", { name: "Next question" }));

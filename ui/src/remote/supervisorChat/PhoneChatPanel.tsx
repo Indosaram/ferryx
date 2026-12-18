@@ -189,7 +189,7 @@ function PhoneChatView({ threadId, variant, feed, banner, composerActions, fill 
           {chatRouteText(routing)}
         </span>
         {fill ? (
-          <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={() => setSheet("harnesses")} className={cn(SHEET_BUTTON, "ml-auto min-h-8 bg-transparent px-2 text-chat-foreground-secondary")}>
+          <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={() => setSheet("harnesses")} className={cn(SHEET_BUTTON, "ml-auto bg-transparent px-2 text-chat-foreground-secondary")}>
             <Cpu aria-hidden className="size-4" />
           </button>
         ) : null}

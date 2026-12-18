@@ -450,8 +450,12 @@ describe("SupervisorChatSurface", () => {
 
   it("opens the memory sheet from the phone's thread list", async () => {
     const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
     render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="mobile" />);
-    fireEvent.click(await screen.findByTestId("chat-memory-button"));
+    // The phone lands in the latest chat; back leads to the thread list.
+    fireEvent.click(await screen.findByTestId("chat-back-to-threads"));
+    const list = await screen.findByTestId("chat-thread-list-panel");
+    fireEvent.click(within(list).getByTestId("chat-memory-button"));
     expect(await screen.findByTestId("synced-memory-drawer")).toHaveAttribute("data-variant", "mobile");
   });
 });

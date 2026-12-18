@@ -54,7 +54,8 @@ export function SupervisorHarnessSetting({ client }: { readonly client?: Supervi
             </span>
           ) : null}
           {error ? (
-            <span role="alert" data-testid="supervisor-harness-error" className="mt-1 block text-destructive">
+            // A status, not an alert: the hub may simply be parked when Settings opens.
+            <span role="status" data-testid="supervisor-harness-error" className="mt-1 block text-destructive">
               {error}
             </span>
           ) : null}

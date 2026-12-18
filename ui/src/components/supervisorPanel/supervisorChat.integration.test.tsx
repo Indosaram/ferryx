@@ -96,8 +96,8 @@ describe("supervisor chat in the desktop workspace (real surface, fake transport
         chat={{ client: createSupervisorChatClient(fake) }}
       />,
     );
-    const section = screen.getByTestId("supervisor-chat-section");
-    expect(within(section).getByTestId("supervisor-chat-surface")).toBeInTheDocument();
+    const section = screen.getByTestId("supervisor-chat-surface");
+    expect(within(section).getByTestId("chat-thread-sidebar")).toBeInTheDocument();
 
     await sendInThread("thr-1", "summarise the release");
 

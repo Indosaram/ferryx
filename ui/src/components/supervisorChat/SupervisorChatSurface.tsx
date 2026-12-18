@@ -708,7 +708,7 @@ export function SupervisorChatSurface({
             {turn.status === "running" ? (
               <span className="inline-flex items-center gap-1">
                 <StatusGlyph state="working" className="size-3.5" />
-                <span role="status" data-testid="chat-turn-status">Working…</span>
+                <span role="status" data-testid="chat-turn-status">Running…</span>
               </span>
             ) : null}
             {turn.status === "error" ? (
