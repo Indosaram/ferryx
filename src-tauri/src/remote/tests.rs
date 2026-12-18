@@ -2273,6 +2273,7 @@ impl RemoteSessionBackend for GapChunkTestBackend {
                 running: true,
                 cols: 80,
                 rows: 24,
+                hub_owned: false,
             })
         })
     }

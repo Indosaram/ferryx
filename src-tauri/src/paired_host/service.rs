@@ -811,6 +811,22 @@ impl PairedHostService {
     ) -> Result<std::collections::BTreeMap<String, String>> {
         self.run(|store| Ok(store.paired_machine_epochs())).await
     }
+    /// The rows this account's reconcile may forget: every paired host the inventory itself
+    /// says came from an account attach ([`inventory::Record::attach`] is set), which is how a
+    /// manual PIN pairing is never pruned. The snapshot's generation is the one `forget` must
+    /// name; a host re-paired between the snapshot and the forget fails that fence and stays.
+    pub(crate) async fn account_sourced_hosts(&self) -> Result<Vec<HostView>> {
+        self.run(|store| {
+            let attached: std::collections::HashSet<String> =
+                store.account_sourced_host_ids().into_iter().collect();
+            Ok(store
+                .list()
+                .into_iter()
+                .filter(|host| attached.contains(&host.host_id))
+                .collect())
+        })
+        .await
+    }
     /// Records the origins `host_id` reported for itself, under the generation that observed them.
     ///
     /// The caller is the machine's own gateway announcing where it can be reached, so the entries
@@ -1322,6 +1338,10 @@ impl PairedHostService {
         self.adopt_advertised_origins(host.host_id.clone(), host.generation, advertised_origins)
             .await;
         Ok(self.announce_paired(host).await)
+    }
+    #[cfg(test)]
+    pub(crate) async fn test_pair(&self, pairing: Pairing) -> Result<HostView> {
+        self.run(move |store| store.pair(&pairing)).await
     }
     #[cfg(test)]
     pub(crate) async fn test_pair_attached(

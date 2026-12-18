@@ -446,6 +446,7 @@ impl TestAttachStream {
             control_only: false,
             binary_output: false,
             handles_vt_queries: false,
+            history_as_segments: false,
         };
         let mut req_json = serde_json::to_string(&req)?;
         req_json.push('\n');

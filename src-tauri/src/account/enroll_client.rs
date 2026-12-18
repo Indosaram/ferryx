@@ -121,6 +121,8 @@ pub struct AccountEnrollmentRecord {
     pub relay_origin: String,
     pub enrollment_epoch: String,
     pub enrolled_at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_key_omitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,34 +213,128 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether an enrollment computes and sends this install's stable device key.
+///
+/// Every normal path computes: a reinstall of the same install then reuses its offline account
+/// record instead of stacking another. A daemon that lost its record to a takeover re-enrolls
+/// with `Omit`, so two installs of one device stop bouncing the record between them. `Compute`
+/// still answers `None` when the environment opts out (`FERRYX_ENROLL_DEVICE_KEY=0`, a Linux
+/// container, a cloud slot), which keeps pooled machines from merging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKeyPolicy {
+    Compute,
+    Omit,
+}
+
+impl DeviceKeyPolicy {
+    /// Computes the key to send for `account_origin`, or returns `None` for [`Self::Omit`] or
+    /// when the environment opts out. Offloads the blocking machine-id read onto
+    /// `crate::ipc::run_blocking`, so async callers simply `.await` it.
+    pub async fn compute(self, account_origin: &str) -> Option<String> {
+        self.compute_with(account_origin, crate::remote::device_key::device_key)
+            .await
+    }
+
+    pub(crate) async fn compute_with(
+        self,
+        account_origin: &str,
+        device_key: fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        match self {
+            DeviceKeyPolicy::Omit => None,
+            DeviceKeyPolicy::Compute => {
+                let origin = account_origin.to_owned();
+                crate::ipc::run_blocking(move || Ok(device_key(&origin)))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        }
+    }
+}
+
 pub async fn enroll_machine(
     account_origin: &str,
     enrollment_code: &str,
 ) -> Result<AccountEnrollmentRecord, Box<EnrollError>> {
-    enroll_machine_named(account_origin, enrollment_code, None).await
+    enroll_machine_named(
+        account_origin,
+        enrollment_code,
+        None,
+        DeviceKeyPolicy::Compute,
+    )
+    .await
 }
 
 /// [`enroll_machine`] with an optional display name that replaces the identity's own name in the
-/// account record (`ferryx-cli up --name`). The name is not part of the signed payload.
+/// account record (`ferryx-cli up --name`). The name is not part of the signed payload. The
+/// device key is unsigned either, like the display name.
 pub async fn enroll_machine_named(
     account_origin: &str,
     enrollment_code: &str,
     display_name: Option<&str>,
+    device_key_policy: DeviceKeyPolicy,
 ) -> Result<AccountEnrollmentRecord, Box<EnrollError>> {
-    let origin = account_origin.trim_end_matches('/');
     let dir = canonical_remote_dir().ok_or_else(|| {
         EnrollError::local(
             "ACCOUNT_IDENTITY_DIR_UNRESOLVED",
             "cannot resolve identity dir",
         )
     })?;
-    let identity = load_or_generate_machine_identity(&dir)
+    enroll_machine_named_impl(
+        &dir,
+        None,
+        account_origin,
+        enrollment_code,
+        display_name,
+        device_key_policy,
+        crate::remote::device_key::device_key,
+    )
+    .await
+}
+
+/// [`enroll_machine_named`] parameterized by the remote-state directory and device-key reader so
+/// tests drive the full HTTP enroll and record-write path without mutating process environment
+/// or depending on host container detection.
+pub(crate) async fn enroll_machine_named_in(
+    dir: &std::path::Path,
+    account_origin: &str,
+    enrollment_code: &str,
+    display_name: Option<&str>,
+    device_key_policy: DeviceKeyPolicy,
+    device_key_reader: fn(&str) -> Option<String>,
+) -> Result<AccountEnrollmentRecord, Box<EnrollError>> {
+    enroll_machine_named_impl(
+        dir,
+        Some(dir),
+        account_origin,
+        enrollment_code,
+        display_name,
+        device_key_policy,
+        device_key_reader,
+    )
+    .await
+}
+
+async fn enroll_machine_named_impl(
+    dir: &std::path::Path,
+    pin_dir: Option<&std::path::Path>,
+    account_origin: &str,
+    enrollment_code: &str,
+    display_name: Option<&str>,
+    device_key_policy: DeviceKeyPolicy,
+    device_key_reader: fn(&str) -> Option<String>,
+) -> Result<AccountEnrollmentRecord, Box<EnrollError>> {
+    let origin = account_origin.trim_end_matches('/');
+    let identity = load_or_generate_machine_identity(dir)
         .map_err(|error| EnrollError::local("ACCOUNT_IDENTITY_UNAVAILABLE", error))?;
-    let attach = load_or_generate_canonical_attach_identity()
+    let attach = crate::remote::attach_identity::load_or_generate_attach_identity(dir)
         .map_err(|error| EnrollError::local("ATTACH_IDENTITY_UNAVAILABLE", error))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+    let client_builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+    #[cfg(test)]
+    let client_builder = client_builder.no_proxy();
+    let client = client_builder
         .build()
         .map_err(|error| EnrollError::local("ACCOUNT_CLIENT_FAILED", error.to_string()))?;
 
@@ -272,6 +368,9 @@ pub async fn enroll_machine_named(
         timestamp,
     )
     .map_err(|error| EnrollError::local("ACCOUNT_SIGN_FAILED", error))?;
+    let device_key = device_key_policy
+        .compute_with(origin, device_key_reader)
+        .await;
 
     let request = AccountEnrollRequest {
         api_version: 1,
@@ -286,6 +385,7 @@ pub async fn enroll_machine_named(
         nonce,
         timestamp,
         signature,
+        device_key,
     };
 
     let enroll_url = format!("{origin}/api/account/v1/machines/enroll");
@@ -306,6 +406,8 @@ pub async fn enroll_machine_named(
     let enrolled: AccountEnrollResponse = serde_json::from_str(&body)
         .map_err(|error| EnrollError::local("ACCOUNT_BAD_RESPONSE", error.to_string()))?;
 
+    let device_key_omitted = matches!(device_key_policy, DeviceKeyPolicy::Omit)
+        || crate::remote::device_key::device_key_disabled_by_env();
     let record = AccountEnrollmentRecord {
         account_id: enrolled.account_id,
         machine_record_id: enrolled.machine_record_id,
@@ -313,18 +415,15 @@ pub async fn enroll_machine_named(
         relay_origin: enrolled.relay_origin,
         enrollment_epoch: enrolled.enrollment_epoch,
         enrolled_at: enrolled.enrolled_at,
+        device_key_omitted,
     };
-    let path = enrollment_record_path().ok_or_else(|| {
-        EnrollError::local(
-            "ACCOUNT_IDENTITY_DIR_UNRESOLVED",
-            "cannot resolve identity dir",
-        )
-    })?;
+    let path = dir.join(ACCOUNT_ENROLLMENT_FILE);
     write_private_json(&path, &record)
         .map_err(|error| EnrollError::local("ACCOUNT_ENROLLMENT_SAVE_FAILED", error.to_string()))?;
     // Pin the account public key now, over the channel enrollment just used, so the direct lease
     // and account auto-trust work without an operator env var. A failure here is retried lazily.
-    if let Err(error) = crate::remote::direct_lease::ensure_account_public_key(None, &client).await
+    if let Err(error) =
+        crate::remote::direct_lease::ensure_account_public_key(pin_dir, &client).await
     {
         tracing::warn!("account public key not pinned at enrollment: {error}");
     }
@@ -790,6 +889,7 @@ mod tests {
             relay_origin: "https://relay.ferryx.dev".into(),
             enrollment_epoch: "1".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         write_private_json(&remote.join(ACCOUNT_ENROLLMENT_FILE), &record).expect("write record");
 
@@ -849,6 +949,7 @@ mod tests {
             relay_origin: "https://relay.ferryx.dev".into(),
             enrollment_epoch: "2".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         write_private_json(&path, &record).expect("write");
         let round_tripped: AccountEnrollmentRecord =
@@ -954,6 +1055,49 @@ mod tests {
         assert_eq!(unknown.code, "ACCOUNT_BAD_RESPONSE");
     }
 
+    #[tokio::test]
+    async fn the_device_key_policy_computes_or_omits_the_key() {
+        fn key(origin: &str) -> Option<String> {
+            Some(format!("{:064x}", origin.len()))
+        }
+        let computed = DeviceKeyPolicy::Compute
+            .compute_with("https://account.example", key)
+            .await;
+        assert_eq!(computed.as_deref(), Some(format!("{:064x}", 23).as_str()));
+        // Omit never asks for a key, so a taken-over install cannot bounce the record.
+        let omitted = DeviceKeyPolicy::Omit
+            .compute_with("https://account.example", key)
+            .await;
+        assert_eq!(omitted, None);
+    }
+
+    #[test]
+    fn the_enroll_request_carries_the_computed_device_key_and_omits_it_otherwise() {
+        let base = AccountEnrollRequest {
+            api_version: 1,
+            enrollment_code: "code".into(),
+            machine_id: "machine-1".into(),
+            display_name: "Box".into(),
+            public_key: "public".into(),
+            attach_public_key: "attach".into(),
+            platform: Platform::Linux,
+            app_version: "1".into(),
+            nonce: "n".into(),
+            timestamp: 7,
+            signature: "sig".into(),
+            device_key: Some("ab".repeat(32)),
+        };
+        let wire = serde_json::to_value(&base).unwrap();
+        assert_eq!(wire["deviceKey"], serde_json::json!("ab".repeat(32)));
+        let keyless = AccountEnrollRequest {
+            device_key: None,
+            ..base
+        };
+        // An older account service must not meet a key it never learned; the field is absent.
+        let wire = serde_json::to_value(&keyless).unwrap();
+        assert!(wire.get("deviceKey").is_none(), "{wire}");
+    }
+
     #[test]
     fn machine_request_response_decodes_the_wire_shape() {
         let decoded: MachineRequestClientResponse = serde_json::from_str(
@@ -968,5 +1112,102 @@ mod tests {
         assert_eq!(decoded.interval, 3);
         assert_eq!(requested_display_name(Some("  ")), None);
         assert_eq!(requested_display_name(Some(" box ")), Some("box".into()));
+    }
+
+    #[test]
+    fn legacy_enrollment_record_without_device_key_omitted_defaults_to_false() {
+        let legacy_json = r#"{
+            "accountId": "acct-1",
+            "machineRecordId": "machine-record-1",
+            "accountOrigin": "https://account.example",
+            "relayOrigin": "https://relay.ferryx.dev",
+            "enrollmentEpoch": "1",
+            "enrolledAt": 42
+        }"#;
+        let decoded: AccountEnrollmentRecord =
+            serde_json::from_str(legacy_json).expect("decode legacy record");
+        assert!(
+            !decoded.device_key_omitted,
+            "pre-upgrade enrollment records must default device_key_omitted to false"
+        );
+        let wire = serde_json::to_value(&decoded).expect("serialize");
+        assert!(
+            wire.get("deviceKeyOmitted").is_none(),
+            "false deviceKeyOmitted is skipped on serialization: {wire}"
+        );
+
+        let omitted = AccountEnrollmentRecord {
+            device_key_omitted: true,
+            ..decoded
+        };
+        let omitted_wire = serde_json::to_value(&omitted).expect("serialize omitted");
+        assert_eq!(omitted_wire["deviceKeyOmitted"], serde_json::json!(true));
+        let round_tripped: AccountEnrollmentRecord =
+            serde_json::from_value(omitted_wire).expect("decode omitted");
+        assert!(round_tripped.device_key_omitted);
+    }
+
+    #[tokio::test]
+    async fn enroll_with_omit_policy_persists_device_key_omitted() {
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/api/account/v1/machines/enroll/challenge",
+                post(|| async { Json(serde_json::json!({ "nonce": "nonce-1" })) }),
+            )
+            .route(
+                "/api/account/v1/machines/enroll",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    assert!(
+                        body.get("deviceKey").is_none(),
+                        "DeviceKeyPolicy::Omit must not send deviceKey: {body}"
+                    );
+                    Json(serde_json::json!({
+                        "accountId": "acct-1",
+                        "machineRecordId": "rec-omitted",
+                        "relayOrigin": "https://relay.example",
+                        "enrollmentEpoch": "1",
+                        "enrolledAt": 77
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("temp");
+        fn fixed_key(_: &str) -> Option<String> {
+            Some("a".repeat(64))
+        }
+        let origin = format!("http://{addr}");
+        let record = enroll_machine_named_in(
+            dir.path(),
+            &origin,
+            "code-omit",
+            Some("box"),
+            DeviceKeyPolicy::Omit,
+            fixed_key,
+        )
+        .await
+        .expect("enroll");
+        assert!(record.device_key_omitted);
+
+        let persisted = load_enrollment_record_in(dir.path()).expect("persisted record");
+        assert!(
+            persisted.device_key_omitted,
+            "enrolling with DeviceKeyPolicy::Omit must persist deviceKeyOmitted=true"
+        );
+        let raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(ACCOUNT_ENROLLMENT_FILE)).expect("read"),
+        )
+        .expect("parse json");
+        assert_eq!(raw["deviceKeyOmitted"], serde_json::json!(true), "{raw}");
+
+        server.abort();
     }
 }

@@ -2478,6 +2478,7 @@ impl crate::remote::backend::RemoteSessionBackend for ScreenStubBackend {
                 running: true,
                 cols: self.cols,
                 rows: self.rows,
+                hub_owned: false,
             })
         })
     }
@@ -3831,6 +3832,7 @@ impl crate::remote::backend::RemoteSessionBackend for HubStubBackend {
                 running: true,
                 cols: 80,
                 rows: 24,
+                hub_owned: false,
             })
         })
     }

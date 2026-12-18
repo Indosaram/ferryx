@@ -187,6 +187,17 @@ impl AccountState {
         MachineViewResponse::from_record(record, online)
     }
 
+    /// Liveness for the device-key takeover at enroll. Only the relay's control-channel registry
+    /// is trusted here: `last_seen_at` can still look fresh for a machine that just went away.
+    /// Without that registry (a standalone `ferryx-account`) liveness is unknown, so every
+    /// record counts as live and no record is ever taken over.
+    pub fn is_machine_live_for_takeover(&self, machine: &MachineRecord) -> bool {
+        self.liveness_probe
+            .lock()
+            .as_ref()
+            .is_none_or(|probe| probe(&machine.machine_id))
+    }
+
     pub fn signing_key(&self) -> Result<Arc<SigningKey>, String> {
         let mut guard = self.signing_key.lock();
         if let Some(key) = guard.as_ref() {
@@ -586,6 +597,8 @@ pub struct MachineViewResponse {
     pub enrollment_epoch: u64,
     pub last_seen_at: u64,
     pub enrolled_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
 }
 
 impl MachineViewResponse {
@@ -602,6 +615,7 @@ impl MachineViewResponse {
             enrollment_epoch: record.enrollment_epoch,
             last_seen_at: record.last_seen_at,
             enrolled_at: record.enrolled_at,
+            device_key: record.device_key.clone(),
         }
     }
 }
@@ -680,22 +694,68 @@ pub fn try_enrolled_machine_by_id(
     })
 }
 
-pub fn touch_enrolled_machine(state: &AccountState, machine_id: &str) -> bool {
-    let now = now_secs();
-    state
-        .mutate(|store| {
-            if let Some(m) = store
-                .machines
-                .values_mut()
-                .find(|m| m.machine_id == machine_id)
-            {
-                m.last_seen_at = now;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        })
-        .unwrap_or(false)
+/// How often the relay refreshes `last_seen_at` while a machine's control channel stays open.
+pub const MACHINE_TOUCH_INTERVAL: Duration = Duration::from_secs(120);
+
+/// A machine whose `last_seen_at` is younger than this is not written again, so a reconnect
+/// storm does not become a write storm.
+pub const MACHINE_TOUCH_MIN_GAP_SECS: u64 = 60;
+
+/// Records that `machine_id` was seen at `now` with one targeted row update, never loading or
+/// rewriting the whole store. Returns whether a row changed (false for an unknown machine or one
+/// touched under [`MACHINE_TOUCH_MIN_GAP_SECS`] ago). A read-only replica refuses with
+/// `ACCOUNT_STORE_READ_ONLY`. Blocking: callers run it off the async runtime.
+pub fn touch_enrolled_machine(
+    state: &AccountState,
+    machine_id: &str,
+    now: u64,
+) -> Result<bool, String> {
+    super::store::store_sqlite::lease_transaction(&state.data_dir, |tx| {
+        tx.execute(
+            "UPDATE machines SET last_seen_at = ?1 WHERE machine_id = ?2 AND last_seen_at <= ?3",
+            rusqlite::params![
+                i64::try_from(now).unwrap_or(i64::MAX),
+                machine_id,
+                i64::try_from(now.saturating_sub(MACHINE_TOUCH_MIN_GAP_SECS)).unwrap_or(i64::MAX)
+            ],
+        )
+        .map(|changed| changed > 0)
+        .map_err(|error| format!("Failed to record machine last_seen_at: {error}"))
+    })
+}
+
+/// Backfills `device_key` on an already-enrolled machine record when that record has none
+/// (`device_key IS NULL`). Machines enrolled before device keys existed never re-enroll, so
+/// control-channel admission fills the column once and allows a later reinstall to take over
+/// that record instead of creating a duplicate.
+///
+/// Ignores malformed keys (via [`accepted_device_key`]), never overwrites a non-NULL key, and
+/// matches by `(machine_id, user_id, public_key)` so revoked records (removed from `machines`)
+/// and mismatched identities are never touched. Runs a targeted single-row `UPDATE` without
+/// reloading or rewriting the store. A read-only replica refuses with `ACCOUNT_STORE_READ_ONLY`.
+/// Blocking: callers run it off the async runtime.
+pub fn backfill_enrolled_machine_device_key(
+    state: &AccountState,
+    machine_id: &str,
+    owner_user_id: &str,
+    public_key: &str,
+    raw_device_key: &str,
+) -> Result<bool, String> {
+    let Some(device_key) = accepted_device_key(Some(raw_device_key)) else {
+        return Ok(false);
+    };
+    super::store::store_sqlite::lease_transaction(&state.data_dir, |tx| {
+        if !super::store::store_sqlite::codec::column_exists(tx, "machines", "device_key")? {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE machines SET device_key = ?1 \
+             WHERE machine_id = ?2 AND user_id = ?3 AND public_key = ?4 AND device_key IS NULL",
+            rusqlite::params![device_key, machine_id, owner_user_id, public_key],
+        )
+        .map(|changed| changed > 0)
+        .map_err(|error| format!("Failed to backfill machine device_key: {error}"))
+    })
 }
 
 pub(crate) async fn parse_json<T: for<'de> Deserialize<'de>>(body: Bytes) -> Result<T, ApiError> {
@@ -1484,23 +1544,72 @@ pub async fn revoke_machine(
                 .retain(|_, grant| grant.machine_record_id != record_id);
             // A supervisor lease held by the revoked machine would keep refusing its siblings
             // until the lease timed out; release it now so another machine can take over.
-            let now = now_secs();
-            for lease in store.supervisor_leases.values_mut() {
-                if lease.holder_machine_id == machine.machine_id && !lease.released {
-                    lease.released = true;
-                    lease.expires_at = now;
-                    lease.reserved_for = None;
-                    lease.reserved_fence = None;
-                    // The store only overwrites a lease row with a strictly newer update at the
-                    // same fence, so the release must not reuse a same-second timestamp.
-                    lease.updated_at = now.max(lease.updated_at.saturating_add(1));
-                }
-            }
+            release_supervisor_leases_of(store, &machine.machine_id, now_secs());
             Ok(())
         })
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Releases every un-released supervisor lease `machine_id` holds, so a sibling can take over
+/// at once instead of waiting for the lease to time out.
+fn release_supervisor_leases_of(store: &mut AccountStore, machine_id: &str, now: u64) {
+    for lease in store.supervisor_leases.values_mut() {
+        if lease.holder_machine_id == machine_id && !lease.released {
+            lease.released = true;
+            lease.expires_at = now;
+            lease.reserved_for = None;
+            lease.reserved_fence = None;
+            // The store only overwrites a lease row with a strictly newer update at the
+            // same fence, so the release must not reuse a same-second timestamp.
+            lease.updated_at = now.max(lease.updated_at.saturating_add(1));
+        }
+    }
+}
+
+/// The device key the account stores: exactly 64 lowercase hex characters. Any other shape
+/// is treated as absent, as if an older client had sent none.
+fn accepted_device_key(raw: Option<&str>) -> Option<String> {
+    raw.filter(|key| key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .map(str::to_owned)
+}
+
+/// Third enroll tier: a reinstall of the same device (same owner, same device key) takes back
+/// its own record, but only when no record of that device is live. A live one means a second
+/// install (a cloned VM, a copied disk) is running beside it, and the two must stay apart.
+/// Among offline candidates the most recently seen wins, ties broken by enrollment time and
+/// then record id so the choice is deterministic.
+fn device_key_takeover(
+    state: &AccountState,
+    store: &AccountStore,
+    owner_user_id: &str,
+    device_key: &str,
+) -> Option<MachineRecord> {
+    let same_device: Vec<&MachineRecord> = store
+        .machines
+        .values()
+        .filter(|machine| {
+            machine.owner_user_id == owner_user_id
+                && machine.device_key.as_deref() == Some(device_key)
+        })
+        .collect();
+    if same_device
+        .iter()
+        .any(|machine| state.is_machine_live_for_takeover(machine))
+    {
+        return None;
+    }
+    same_device
+        .into_iter()
+        .max_by(|a, b| {
+            (a.last_seen_at, a.enrolled_at, &a.machine_record_id).cmp(&(
+                b.last_seen_at,
+                b.enrolled_at,
+                &b.machine_record_id,
+            ))
+        })
+        .cloned()
 }
 
 pub async fn list_machines(
@@ -1920,6 +2029,14 @@ pub async fn enroll(
                     ));
                 }
             }
+            // Third tier, before the plan limit so a reinstall at the limit still enrolls.
+            let device_key = accepted_device_key(request_clone.device_key.as_deref());
+            let device_takeover = match (&existing, device_key.as_deref()) {
+                (None, Some(key)) => device_key_takeover(&state_clone, store, &user_id, key),
+                _ => None,
+            };
+            let taken_over = device_takeover.is_some();
+            let existing = existing.or(device_takeover);
 
             if state_clone.deployment_mode.is_billing_enabled() {
                 let entitlement = crate::account::billing::routes::entitlement_for_user_in_store(
@@ -1993,10 +2110,27 @@ pub async fn enroll(
                         enrollment_epoch: epoch,
                         enrolled_at: machine.enrolled_at,
                         last_seen_at: now,
+                        // An older client sends no key; it must not wipe the one on record.
+                        device_key: device_key.clone().or_else(|| machine.device_key.clone()),
                     };
                     // A re-key under a new machine id keeps the record (and its slot); rows that
                     // name the machine by its old id would otherwise point at nothing.
-                    if machine.machine_id != updated.machine_id {
+                    if taken_over {
+                        // A reinstall is a new daemon: the old install's supervisor lease is
+                        // released, as on revoke, instead of handed to a process that never held it.
+                        tracing::info!(
+                            machine_record_id = %machine.machine_record_id,
+                            old_machine_id = %machine.machine_id,
+                            new_machine_id = %updated.machine_id,
+                            "enroll took over an offline record of the same device"
+                        );
+                        release_supervisor_leases_of(store, &machine.machine_id, now);
+                        for pending in store.machine_requests.values_mut() {
+                            if pending.machine_id == machine.machine_id {
+                                pending.machine_id = updated.machine_id.clone();
+                            }
+                        }
+                    } else if machine.machine_id != updated.machine_id {
                         for lease in store.supervisor_leases.values_mut() {
                             if lease.holder_machine_id == machine.machine_id {
                                 lease.holder_machine_id = updated.machine_id.clone();
@@ -2027,6 +2161,7 @@ pub async fn enroll(
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key,
                     };
                     store
                         .machines
@@ -3033,6 +3168,7 @@ mod tests {
             enrollment_epoch: 1,
             enrolled_at: now,
             last_seen_at: now,
+            device_key: None,
         };
 
         state
@@ -3738,6 +3874,7 @@ mod tests {
             nonce: challenge.nonce,
             timestamp: now,
             signature,
+            device_key: None,
         }
     }
 
@@ -3760,6 +3897,7 @@ mod tests {
                     enrollment_epoch: 1,
                     enrolled_at: now,
                     last_seen_at: now,
+                    device_key: None,
                 },
             );
         }
@@ -4030,6 +4168,7 @@ mod tests {
                         enrollment_epoch: epoch,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 store.grants.insert(
@@ -4656,6 +4795,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 seed_filler_machines(
@@ -4770,6 +4910,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 // More machines owned by the user create an active over_limit violation on Free
@@ -4788,6 +4929,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 seed_filler_machines(
@@ -5177,6 +5319,7 @@ mod tests {
                             enrollment_epoch: 1,
                             enrolled_at: now,
                             last_seen_at: now,
+                            device_key: None,
                         },
                     );
                 }
@@ -5195,6 +5338,7 @@ mod tests {
                             enrollment_epoch: 1,
                             enrolled_at: now,
                             last_seen_at: now,
+                            device_key: None,
                         },
                     );
                 }
@@ -5281,6 +5425,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 Ok(())
@@ -5365,6 +5510,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 Ok(())

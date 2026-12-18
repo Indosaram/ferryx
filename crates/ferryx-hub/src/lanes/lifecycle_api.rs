@@ -40,6 +40,7 @@ type Reply = (StatusCode, Json<Value>);
 /// This is deliberately limited to the lifecycle surface, not a general HTTP proxy.
 pub async fn desktop_request(pool: SqlitePool, operation: &str, body: Value) -> (u16, Value) {
     let state = State(HttpState {
+        memory: crate::sync::MemoryStore::from_hub_pool(pool.clone()),
         pool,
         web_root: std::path::PathBuf::new(),
     });
@@ -365,7 +366,11 @@ mod tests {
     /// handlers. The Host guard needs a loopback Host; a POST with no Origin is same-origin and
     /// passes, which is exactly how the desktop's fetch arrives.
     fn mounted(pool: SqlitePool) -> Router {
-        crate::http::router(pool, std::env::temp_dir())
+        crate::http::router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool),
+            std::env::temp_dir(),
+        )
     }
 
     /// The prefix `crate::http::router` nests this surface at, and the same string the desktop's

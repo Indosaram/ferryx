@@ -87,6 +87,7 @@ fn seed_owner(fx: &Fixture) -> (String, String) {
                     enrollment_epoch: 1,
                     enrolled_at: 1,
                     last_seen_at: 0,
+                    device_key: None,
                 },
             );
             store.grants.insert(

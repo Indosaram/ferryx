@@ -100,7 +100,10 @@ fn loopback_start_uses_generated_redirect_and_identity_binding() {
         pending.expected_google_sub.as_deref(),
         Some("google-subject-42")
     );
-    assert!(pending.client_secret.is_empty());
+    assert_eq!(
+        pending.client_secret,
+        crate::oauth::resolve_client_secret("gmail", "")
+    );
 }
 
 #[test]

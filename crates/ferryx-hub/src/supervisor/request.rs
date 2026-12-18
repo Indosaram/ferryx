@@ -141,6 +141,8 @@ pub fn status_for_code(code: &str) -> u16 {
         | admission::LEGACY_TERMS_CHANGED
         | admission::LEGACY_GOAL_OFF
         | crate::holder::SUPERVISOR_STANDBY
+        | crate::supervisor_chat::ops::TURN_IN_PROGRESS
+        | crate::supervisor_chat::ops::CHAT_OUTBOX_FULL
         | crate::holder::SUPERVISOR_HOLDER_OUTDATED
         | crate::holder::SUPERVISOR_HOLDER_REPAIR_REQUIRED
         | "REMOTE_HOST_UNMAPPED"

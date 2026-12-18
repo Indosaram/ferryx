@@ -18,10 +18,13 @@ use crate::storage::now_rfc3339;
 #[derive(Clone)]
 pub struct HttpState {
     pub pool: SqlitePool,
+    /// The synced-memory store the memory and chat routes read and write (never `hub.sqlite`
+    /// once lane 7 hands the daemon's per-machine store to each generation).
+    pub memory: crate::sync::MemoryStore,
     pub web_root: PathBuf,
 }
 
-pub fn router(pool: SqlitePool, web_root: PathBuf) -> Router {
+pub fn router(pool: SqlitePool, memory: crate::sync::MemoryStore, web_root: PathBuf) -> Router {
     api::mark_started();
     Router::new()
         .route("/api/health", get(api::health))
@@ -86,9 +89,19 @@ pub fn router(pool: SqlitePool, web_root: PathBuf) -> Router {
             "/api/lanes/lifecycle",
             crate::lanes::lifecycle_api::router(),
         )
+        .nest("/api/supervisor", crate::harness::api::router())
+        .nest(
+            "/api/supervisor/chat",
+            crate::supervisor_chat::api::router(),
+        )
+        .nest("/api/sync", crate::sync::api::router())
         .fallback(static_or_missing)
         .layer(axum::middleware::from_fn(api::validate_host_and_origin))
-        .with_state(HttpState { pool, web_root })
+        .with_state(HttpState {
+            pool,
+            memory,
+            web_root,
+        })
 }
 
 pub fn web_root() -> PathBuf {
@@ -420,7 +433,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("index.html"), "<h1>tracker</h1>").unwrap();
-        let app = router(pool.clone(), root.clone());
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            root.clone(),
+        );
         let health = app
             .clone()
             .oneshot(
@@ -560,7 +577,11 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('omon-playstore-daily-publish','0 0 * * *','{}',0,'2099-01-01T00:00:00Z')")
             .execute(&pool).await.unwrap();
-        let app = router(pool.clone(), std::env::temp_dir());
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+        );
         for (id, want) in [
             ("omon-playstore-daily-publish", StatusCode::CONFLICT),
             ("missing", StatusCode::NOT_FOUND),
@@ -591,7 +612,11 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('paused','0 0 * * *','{\"command\":\"true\"}',0,'2099-01-01T00:00:00Z'), ('live','0 0 * * *','{\"command\":\"true\"}',1,'2099-01-01T00:00:00Z')")
             .execute(&pool).await.unwrap();
-        let app = router(pool.clone(), std::env::temp_dir());
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+        );
         for (id, want) in [("paused", StatusCode::CONFLICT), ("live", StatusCode::OK)] {
             let response = app
                 .clone()

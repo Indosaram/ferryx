@@ -69,6 +69,7 @@ fn allocate_render_pass_handles() -> Result<RenderPassHandles, NativeTerminalErr
         row_cells,
         row_iterator,
         render_state,
+        grid: Vec::new(),
     })
 }
 
@@ -76,7 +77,7 @@ pub fn capture_render_snapshot(
     term_ptr: GhosttyTerminal,
     handles_slot: &mut Option<RenderPassHandles>,
 ) -> Result<RenderSnapshot, NativeTerminalError> {
-    let snapshot = capture_shared_render_snapshot(term_ptr, handles_slot, None)?;
+    let snapshot = capture_shared_render_snapshot(term_ptr, handles_slot)?;
     Ok(RenderSnapshot {
         cols: snapshot.cols,
         rows: snapshot.rows,
@@ -90,17 +91,18 @@ pub fn capture_render_snapshot(
     })
 }
 
+/// Captures the terminal's render state. Rows Ghostty reports clean since the previous capture
+/// through the same handles are shared from that capture instead of extracted again.
 pub(crate) fn capture_shared_render_snapshot(
     term_ptr: GhosttyTerminal,
     handles_slot: &mut Option<RenderPassHandles>,
-    previous: Option<&[Arc<Vec<CellSnapshot>>]>,
 ) -> Result<SharedRenderSnapshot, NativeTerminalError> {
     let handles = match handles_slot.as_mut() {
         Some(existing) => existing,
         None => handles_slot.insert(allocate_render_pass_handles()?),
     };
 
-    match capture_render_snapshot_with_handles(term_ptr, handles, previous) {
+    match capture_render_snapshot_with_handles(term_ptr, handles) {
         Ok(snapshot) => Ok(snapshot),
         Err(err) => {
             *handles_slot = None;
@@ -112,7 +114,6 @@ pub(crate) fn capture_shared_render_snapshot(
 fn capture_render_snapshot_with_handles(
     term_ptr: GhosttyTerminal,
     handles: &mut RenderPassHandles,
-    previous: Option<&[Arc<Vec<CellSnapshot>>]>,
 ) -> Result<SharedRenderSnapshot, NativeTerminalError> {
     let state_ptr = handles.render_state.0.as_ptr();
 
@@ -206,6 +207,10 @@ fn capture_render_snapshot_with_handles(
     })?;
     handles.row_iterator.0 = populated_iter;
 
+    // Ghostty's row dirty flags are relative to the last capture through this render state, which
+    // is the grid these handles kept. On error the caller drops the handles, so a partial capture
+    // never becomes a baseline.
+    let previous = std::mem::take(&mut handles.grid);
     let mut grid = Vec::with_capacity(rows as usize);
     let mut dirty: std::ffi::c_int = 2;
     // SAFETY: state_ptr is valid and the DIRTY output is a C integer.
@@ -229,7 +234,7 @@ fn capture_render_snapshot_with_handles(
 
         if dirty != 2 {
             if let Some(row) = previous
-                .and_then(|old| old.get(grid.len()))
+                .get(grid.len())
                 .filter(|row| row.len() == usize::from(cols))
             {
                 let mut row_dirty = 1u8;
@@ -286,6 +291,7 @@ fn capture_render_snapshot_with_handles(
     // SAFETY: state_ptr is valid and every captured row has been copied or shared.
     let res = unsafe { ghostty_render_state_clean(state_ptr) };
     NativeTerminalError::from_c_result(res, "ghostty_render_state_clean")?;
+    handles.grid.clone_from(&grid);
     Ok(SharedRenderSnapshot {
         cols,
         rows,

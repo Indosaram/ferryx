@@ -581,6 +581,498 @@ fn ssh_body(args: &[String]) -> Option<String> {
     }
 }
 
+/// Programs that delete their operands.
+const REMOVAL_PROGRAMS: &[&str] = &[
+    "rm",
+    "rmdir",
+    "unlink",
+    "trash",
+    "remove-item",
+    "ri",
+    "del",
+    "erase",
+    "rd",
+];
+
+/// Names a construct [`lower_shell`] lifted out of a command line. A literal one in a command is
+/// opaque, so a forged mark never stands in for code.
+const LIFT_MARK: &str = "FERRYX_LIFTED_";
+/// Deepest nesting of substitutions and subshells the lowering follows.
+const MAX_LOWER_DEPTH: usize = 32;
+
+/// A construct [`lower_shell`] lifted out of a command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Lifted {
+    /// `$( )`, backticks, `<( )` or `>( )`: code that runs, whose output becomes text.
+    Substitution(String),
+    /// `( )` in command position: code that runs in a child shell.
+    Subshell(String),
+    /// A here-document body; an unquoted delimiter expands substitutions inside it.
+    HereDoc { body: String, expands: bool },
+}
+
+/// A command line with comments and here-document bodies removed and every substitution and
+/// subshell replaced by a mark naming its entry in `lifted`. `opaque` is set when a construct
+/// cannot be followed: an unbalanced or unexpected parenthesis, a function definition, an
+/// unterminated substitution.
+#[derive(Debug, Default)]
+struct Lowered {
+    text: String,
+    lifted: Vec<Lifted>,
+    opaque: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Close {
+    End,
+    Paren,
+    Backtick,
+}
+
+struct PendingHereDoc {
+    delimiter: String,
+    strip_tabs: bool,
+    index: usize,
+}
+
+/// Lowers a command line so the segment walk sees only commands: quoted text stays data, a
+/// here-document body never becomes a command, and substitution and subshell bodies are judged
+/// on their own.
+fn lower_shell(command: &str) -> Lowered {
+    let chars: Vec<char> = command.chars().collect();
+    let mut lowered = Lowered::default();
+    let mut i = 0;
+    lowered.scan(&chars, &mut i, Close::End, 0);
+    lowered
+}
+
+/// The raw text of a construct whose body starts at `start` and ends at `close`, and the index
+/// just past the closer, or `None` when it never closes.
+fn closed_body(
+    chars: &[char],
+    start: usize,
+    close: Close,
+    depth: usize,
+) -> Option<(String, usize)> {
+    let mut i = start;
+    Lowered::default()
+        .scan(chars, &mut i, close, depth)
+        .then(|| (chars[start..i - 1].iter().collect(), i))
+}
+
+impl Lowered {
+    /// Lowers from `*i` up to `close`, leaving `*i` just past it. Returns whether it closed.
+    fn scan(&mut self, chars: &[char], i: &mut usize, close: Close, depth: usize) -> bool {
+        if depth > MAX_LOWER_DEPTH {
+            return false;
+        }
+        let mut pending: Vec<PendingHereDoc> = Vec::new();
+        let mut quote = None;
+        let mut command_start = true;
+        let mut word_start = true;
+        while let Some(&c) = chars.get(*i) {
+            let next = chars.get(*i + 1).copied();
+            if quote == Some('\'') {
+                if c == '\'' {
+                    quote = None;
+                }
+                self.copy(chars, i, 1);
+                continue;
+            }
+            if quote == Some('"') {
+                match c {
+                    '\\' => self.copy(chars, i, 2),
+                    '"' => {
+                        quote = None;
+                        self.copy(chars, i, 1);
+                    }
+                    '$' if next == Some('(') => self.lift(chars, i, 2, Close::Paren, false, depth),
+                    '`' if close == Close::Backtick => {
+                        *i += 1;
+                        return true;
+                    }
+                    '`' => self.lift(chars, i, 1, Close::Backtick, false, depth),
+                    _ => self.copy(chars, i, 1),
+                }
+                continue;
+            }
+            (command_start, word_start) = match c {
+                '\\' => {
+                    self.copy(chars, i, 2);
+                    (false, false)
+                }
+                '\'' | '"' => {
+                    quote = Some(c);
+                    self.copy(chars, i, 1);
+                    (false, false)
+                }
+                '#' if word_start => {
+                    while chars.get(*i).is_some_and(|&c| c != '\n') {
+                        *i += 1;
+                    }
+                    (command_start, word_start)
+                }
+                '`' if close == Close::Backtick => {
+                    *i += 1;
+                    return true;
+                }
+                '`' => {
+                    self.lift(chars, i, 1, Close::Backtick, false, depth);
+                    (false, false)
+                }
+                '$' | '<' | '>' if next == Some('(') => {
+                    self.lift(chars, i, 2, Close::Paren, false, depth);
+                    (false, false)
+                }
+                '(' if command_start => {
+                    self.lift(chars, i, 1, Close::Paren, true, depth);
+                    (false, false)
+                }
+                ')' if close == Close::Paren => {
+                    *i += 1;
+                    return true;
+                }
+                '(' | ')' => {
+                    self.opaque = true;
+                    self.copy(chars, i, 1);
+                    (false, false)
+                }
+                '<' if next == Some('<') && chars.get(*i + 2) == Some(&'<') => {
+                    self.copy(chars, i, 3);
+                    (false, false)
+                }
+                '<' if next == Some('<') => {
+                    self.here_doc(chars, i, &mut pending);
+                    (false, false)
+                }
+                '\n' => {
+                    self.copy(chars, i, 1);
+                    for doc in pending.drain(..) {
+                        let body = read_here_doc(chars, i, &doc);
+                        if let Some(Lifted::HereDoc { body: slot, .. }) =
+                            self.lifted.get_mut(doc.index)
+                        {
+                            *slot = body;
+                        }
+                    }
+                    (true, true)
+                }
+                ';' | '&' | '|' => {
+                    self.copy(chars, i, 1);
+                    (true, true)
+                }
+                c if c.is_whitespace() => {
+                    self.copy(chars, i, 1);
+                    (command_start, true)
+                }
+                _ => {
+                    self.copy(chars, i, 1);
+                    (false, false)
+                }
+            };
+        }
+        // A here-document still pending at the end has an empty body, as in bash.
+        close == Close::End
+    }
+
+    fn copy(&mut self, chars: &[char], i: &mut usize, count: usize) {
+        let end = (*i + count).min(chars.len());
+        self.text.extend(&chars[*i..end]);
+        *i = end;
+    }
+
+    /// Lifts the construct whose `open`-character opener is at `*i`. An empty or unterminated
+    /// one stays in place and makes the line opaque.
+    fn lift(
+        &mut self,
+        chars: &[char],
+        i: &mut usize,
+        open: usize,
+        close: Close,
+        subshell: bool,
+        depth: usize,
+    ) {
+        match closed_body(chars, *i + open, close, depth + 1) {
+            Some((body, end)) if !body.trim().is_empty() => {
+                let n = self.lifted.len();
+                let _ = write!(
+                    self.text,
+                    "{}{LIFT_MARK}{n}_",
+                    if subshell { "" } else { "$" }
+                );
+                self.lifted.push(if subshell {
+                    Lifted::Subshell(body)
+                } else {
+                    Lifted::Substitution(body)
+                });
+                *i = end;
+            }
+            Some((_, end)) => {
+                self.opaque = true;
+                self.copy(chars, i, end - *i);
+            }
+            None => {
+                self.opaque = true;
+                self.copy(chars, i, open);
+            }
+        }
+    }
+
+    /// Reads a `<<` or `<<-` operator and its delimiter at `*i`; the body follows the next
+    /// newline. A delimiter that cannot be read leaves the operator in place, opaque.
+    fn here_doc(&mut self, chars: &[char], i: &mut usize, pending: &mut Vec<PendingHereDoc>) {
+        let mut j = *i + 2;
+        let strip_tabs = chars.get(j) == Some(&'-');
+        if strip_tabs {
+            j += 1;
+        }
+        while chars.get(j).is_some_and(|&c| c == ' ' || c == '\t') {
+            j += 1;
+        }
+        let mut delimiter = String::new();
+        let mut quoted = false;
+        let mut quote = None;
+        while let Some(&c) = chars.get(j) {
+            match quote {
+                Some(open) if c == open => quote = None,
+                Some(_) => delimiter.push(c),
+                None => match c {
+                    '\'' | '"' => {
+                        quoted = true;
+                        quote = Some(c);
+                    }
+                    '\\' => {
+                        quoted = true;
+                        j += 1;
+                        if let Some(&escaped) = chars.get(j) {
+                            delimiter.push(escaped);
+                        }
+                    }
+                    c if c.is_whitespace()
+                        || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')') =>
+                    {
+                        break
+                    }
+                    c => delimiter.push(c),
+                },
+            }
+            j += 1;
+        }
+        if delimiter.is_empty() || quote.is_some() {
+            self.opaque = true;
+            self.copy(chars, i, 2);
+            return;
+        }
+        let index = self.lifted.len();
+        let _ = write!(self.text, "<<{LIFT_MARK}{index}_");
+        self.lifted.push(Lifted::HereDoc {
+            body: String::new(),
+            expands: !quoted,
+        });
+        pending.push(PendingHereDoc {
+            delimiter,
+            strip_tabs,
+            index,
+        });
+        *i = j;
+    }
+}
+
+/// Consumes a here-document body from `*i` through its delimiter line, or to the end.
+fn read_here_doc(chars: &[char], i: &mut usize, doc: &PendingHereDoc) -> String {
+    let mut body = String::new();
+    while *i < chars.len() {
+        let start = *i;
+        while chars.get(*i).is_some_and(|&c| c != '\n') {
+            *i += 1;
+        }
+        let line: String = chars[start..*i].iter().collect();
+        if *i < chars.len() {
+            *i += 1;
+        }
+        let bare = line.strip_suffix('\r').unwrap_or(&line);
+        let bare = if doc.strip_tabs {
+            bare.trim_start_matches('\t')
+        } else {
+            bare
+        };
+        if bare == doc.delimiter {
+            break;
+        }
+        body.push_str(&line);
+        body.push('\n');
+    }
+    body
+}
+
+/// The substitutions an expanding here-document body runs, and whether one never closes. Quotes
+/// are data in a body; only a backslash escapes.
+fn here_doc_substitutions(body: &str) -> (Vec<String>, bool) {
+    let chars: Vec<char> = body.chars().collect();
+    let mut scripts = Vec::new();
+    let mut unterminated = false;
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        let (open, close) = match (c, chars.get(i + 1)) {
+            ('\\', _) => {
+                i += 2;
+                continue;
+            }
+            ('$', Some('(')) => (2, Close::Paren),
+            ('`', _) => (1, Close::Backtick),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        match closed_body(&chars, i + open, close, 1) {
+            Some((script, end)) => {
+                scripts.push(script);
+                i = end;
+            }
+            None => {
+                unterminated = true;
+                i += open;
+            }
+        }
+    }
+    (scripts, unterminated)
+}
+
+/// The `lifted` indices a lowered segment names, in order.
+fn lifted_marks(segment: &str) -> Vec<usize> {
+    segment
+        .match_indices(LIFT_MARK)
+        .filter_map(|(at, _)| {
+            let rest = &segment[at + LIFT_MARK.len()..];
+            let digits = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[digits..]
+                .starts_with('_')
+                .then(|| rest[..digits].parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// Whether `word` holds a command substitution's output.
+fn substituted(word: &str) -> bool {
+    word.match_indices(LIFT_MARK)
+        .any(|(at, _)| word[..at].ends_with('$'))
+}
+
+/// How a POSIX shell gets its commands.
+enum ShellInput {
+    /// `-c` and its command string.
+    Command(String),
+    /// A script file operand.
+    File(String),
+    /// Standard input: `-s`, or no operand.
+    Stdin,
+}
+
+/// Whether `word` is a redirection, and whether its target is the next word.
+fn redirection(word: &str) -> Option<bool> {
+    let rest = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+    rest.starts_with(['<', '>'])
+        .then(|| rest.trim_start_matches(['<', '>', '&', '|']).is_empty())
+}
+
+fn shell_input(args: &[String]) -> ShellInput {
+    let (mut command, mut stdin, mut i) = (false, false, 0);
+    while let Some(arg) = args.get(i) {
+        if let Some(takes_next) = redirection(arg) {
+            i += if takes_next { 2 } else { 1 };
+        } else if arg == "--" || arg == "-" {
+            i += 1;
+            break;
+        } else if matches!(arg.as_str(), "--rcfile" | "--init-file") {
+            i += 2;
+        } else if let Some(flags) = arg.strip_prefix(['-', '+']).filter(|f| !f.starts_with('-')) {
+            command |= arg.starts_with('-') && flags.contains('c');
+            stdin |= arg.starts_with('-') && flags.contains('s');
+            // `-o name` and `-O name` take the next word, also at the end of a cluster.
+            i += if flags.ends_with(['o', 'O']) { 2 } else { 1 };
+        } else if arg.starts_with("--") {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    while let Some(takes_next) = args.get(i).and_then(|arg| redirection(arg)) {
+        i += if takes_next { 2 } else { 1 };
+    }
+    match args.get(i) {
+        Some(operand) if command => ShellInput::Command(operand.clone()),
+        Some(operand) if !stdin => ShellInput::File(operand.clone()),
+        _ => ShellInput::Stdin,
+    }
+}
+
+/// `args` without redirections and their targets.
+fn operands(args: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        match redirection(arg) {
+            Some(takes_next) => i += if takes_next { 2 } else { 1 },
+            None => {
+                kept.push(arg.clone());
+                i += 1;
+            }
+        }
+    }
+    kept
+}
+
+/// The command `xargs` runs, after its options.
+fn xargs_command(args: &[String]) -> &[String] {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        let takes_value = matches!(
+            arg.as_str(),
+            "-I" | "-n"
+                | "-P"
+                | "-L"
+                | "-d"
+                | "-E"
+                | "-s"
+                | "-a"
+                | "--arg-file"
+                | "--delimiter"
+                | "--eof"
+                | "--max-args"
+                | "--max-chars"
+                | "--max-lines"
+                | "--max-procs"
+                | "--process-slot-var"
+        );
+        i += if takes_value { 2 } else { 1 };
+    }
+    args.get(i..).unwrap_or_default()
+}
+
+/// `word` as one shell word, so a re-parsed argument list keeps its boundaries.
+fn quote_word(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%{}".contains(c))
+    {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
 pub fn evaluate(
     command: &str,
     tool: &str,
@@ -608,11 +1100,22 @@ fn evaluate_inner(
     depth: usize,
     segment_cwd: &Path,
 ) -> GuardDecision {
+    let opaque =
+        || GuardDecision::policy_baseline("baseline.opaque_shell", GuardAction::Ask, rules);
     if depth > MAX_DECODE_DEPTH {
-        return GuardDecision::baseline("baseline.opaque_shell", GuardAction::Ask);
+        return opaque();
     }
-    let blank = blank_shell_quotes(command);
     let mut result = GuardDecision::allow();
+    // A mark in the input is forged, or code built from a substitution's output.
+    if command.contains(LIFT_MARK) {
+        result.include(opaque());
+    }
+    let lowered = lower_shell(command);
+    if lowered.opaque {
+        result.include(opaque());
+    }
+    let command = lowered.text.as_str();
+    let blank = blank_shell_quotes(command);
     if fork_bomb(&blank) {
         result.include(GuardDecision::policy_baseline(
             "baseline.fork_bomb",
@@ -638,11 +1141,40 @@ fn evaluate_inner(
         if segment.is_empty() {
             continue;
         }
+        // Lifted constructs run where they appear, in this segment's directory.
+        let mut here_docs = Vec::new();
+        for n in lifted_marks(segment) {
+            let Some(lifted) = lowered.lifted.get(n) else {
+                continue;
+            };
+            match lifted {
+                Lifted::Substitution(body) | Lifted::Subshell(body) => result.include(
+                    evaluate_inner(body, tool, context, rules, dirty, depth + 1, &cwd),
+                ),
+                Lifted::HereDoc { body, expands } => {
+                    if *expands {
+                        let (scripts, unreadable) = here_doc_substitutions(body);
+                        if unreadable {
+                            result.include(opaque());
+                        }
+                        for script in scripts {
+                            result.include(evaluate_inner(
+                                &script,
+                                tool,
+                                context,
+                                rules,
+                                dirty,
+                                depth + 1,
+                                &cwd,
+                            ));
+                        }
+                    }
+                    here_docs.push(body.as_str());
+                }
+            }
+        }
         let Some(parsed) = tokens(segment) else {
-            result.include(GuardDecision::baseline(
-                "baseline.opaque_shell",
-                GuardAction::Ask,
-            ));
+            result.include(opaque());
             continue;
         };
         let words = strip_prefixes(&parsed);
@@ -650,6 +1182,9 @@ fn evaluate_inner(
             continue;
         }
         let prog = program(&words[0]).to_ascii_lowercase();
+        if substituted(&words[0]) {
+            result.include(opaque());
+        }
         if downloaded_pipe && matches!(prog.as_str(), "sh" | "bash" | "zsh") {
             result.include(GuardDecision::policy_baseline(
                 "baseline.pipe_shell",
@@ -678,104 +1213,148 @@ fn evaluate_inner(
             ));
         }
         if prog == "cd" {
-            if let Some(dir) = words.get(1).filter(|s| !s.contains(['$', '~', '`', '%'])) {
-                let joined = cwd.join(dir);
-                if let Some(physical) = (context.resolve_path)(&joined) {
-                    cwd = physical;
-                } else {
-                    cwd = PathBuf::new();
-                    result.include(GuardDecision::baseline(
-                        "baseline.opaque_shell",
-                        GuardAction::Ask,
-                    ));
-                }
-            } else {
-                result.include(GuardDecision::baseline(
-                    "baseline.opaque_shell",
-                    GuardAction::Ask,
-                ));
-            }
+            // An unknown target leaves the directory unknown; what runs there decides.
+            cwd = words
+                .get(1)
+                .filter(|dir| !dir.contains(['$', '~', '`', '%']) && dir.as_str() != "-")
+                .and_then(|dir| (context.resolve_path)(&cwd.join(dir)))
+                .unwrap_or_default();
             continue;
         }
+        let here_string = words.iter().enumerate().find_map(|(k, w)| {
+            if w == "<<<" {
+                words.get(k + 1).cloned()
+            } else {
+                w.strip_prefix("<<<").map(str::to_owned)
+            }
+        });
+        let stdin_script =
+            here_string.or_else(|| (!here_docs.is_empty()).then(|| here_docs.join("\n")));
+        let expanded = |word: &String| word.contains(['$', '`']);
+        let mut remote = false;
         let nested = match prog.as_str() {
-            "sh" | "bash" | "zsh" | "dash" => words
-                .iter()
-                .position(|w| w == "-c" || w == "-lc")
-                .and_then(|i| words.get(i + 1))
-                .cloned(),
-            "eval" => Some(words[1..].join(" ")),
-            "ssh" => ssh_body(&words[1..]),
-            "cmd" | "cmd.exe" => words
-                .iter()
-                .position(|w| w.eq_ignore_ascii_case("/c"))
-                .map(|i| words[i + 1..].join(" ")),
+            "sh" | "bash" | "zsh" | "dash" => match shell_input(&words[1..]) {
+                ShellInput::Command(body) => Some(body),
+                // Running a script file is running a program, like `./script.sh`.
+                ShellInput::File(file) => {
+                    if expanded(&file) {
+                        result.include(opaque());
+                    }
+                    None
+                }
+                ShellInput::Stdin => {
+                    if stdin_script.is_none() {
+                        result.include(opaque());
+                    }
+                    stdin_script
+                }
+            },
+            "eval" => {
+                let body = words[1..].join(" ");
+                // eval runs text that exists only after the expansion.
+                if body.contains(['$', '`']) {
+                    result.include(opaque());
+                }
+                Some(body)
+            }
+            "ssh" => {
+                remote = true;
+                let body = ssh_body(&operands(&words[1..])).or(stdin_script);
+                if body.is_none() {
+                    result.include(opaque());
+                }
+                body
+            }
+            "cmd" | "cmd.exe" => {
+                let body = words
+                    .iter()
+                    .position(|w| w.eq_ignore_ascii_case("/c"))
+                    .map(|i| words[i + 1..].join(" "));
+                if body.is_none() {
+                    result.include(opaque());
+                }
+                body
+            }
             "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => {
                 if words.iter().any(|w| {
                     let w = w.to_ascii_lowercase();
                     w.starts_with("-enc") || w == "-e" || w == "-ec"
                 }) {
-                    result.include(GuardDecision::baseline(
-                        "baseline.opaque_shell",
-                        GuardAction::Ask,
-                    ));
+                    result.include(opaque());
                 }
-                words
+                let body = words
                     .iter()
                     .position(|w| {
                         w.eq_ignore_ascii_case("-command") || w.eq_ignore_ascii_case("-c")
                     })
-                    .map(|i| words[i + 1..].join(" "))
+                    .map(|i| words[i + 1..].join(" "));
+                if body.is_none() {
+                    let file = words
+                        .iter()
+                        .position(|w| {
+                            w.eq_ignore_ascii_case("-file") || w.eq_ignore_ascii_case("-f")
+                        })
+                        .map_or_else(
+                            || words[1..].iter().find(|w| !w.starts_with('-')),
+                            |k| words.get(k + 1),
+                        );
+                    if file.is_none_or(expanded) {
+                        result.include(opaque());
+                    }
+                }
+                body
+            }
+            // Sourcing a file runs it like any program; stdin or an expansion is unseen.
+            "source" | "." => {
+                if words
+                    .get(1)
+                    .is_none_or(|file| expanded(file) || file.starts_with("/dev/"))
+                {
+                    result.include(opaque());
+                }
+                None
+            }
+            "xargs" => {
+                let command = xargs_command(&words[1..]);
+                let inner = strip_prefixes(command);
+                // The arguments come from stdin, so no removal target is known.
+                if inner.first().is_some_and(|w| {
+                    REMOVAL_PROGRAMS.contains(&program(w).to_ascii_lowercase().as_str())
+                }) {
+                    result.include(GuardDecision::policy_baseline(
+                        "baseline.rm_scope",
+                        GuardAction::Ask,
+                        rules,
+                    ));
+                }
+                (!command.is_empty()).then(|| {
+                    command
+                        .iter()
+                        .map(|w| quote_word(w))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
             }
             _ => None,
         };
-        if nested.is_none()
-            && matches!(
-                prog.as_str(),
-                "sh" | "bash"
-                    | "zsh"
-                    | "dash"
-                    | "ssh"
-                    | "cmd"
-                    | "cmd.exe"
-                    | "pwsh"
-                    | "pwsh.exe"
-                    | "powershell"
-                    | "powershell.exe"
-            )
-        {
-            result.include(GuardDecision::baseline(
-                "baseline.opaque_shell",
-                GuardAction::Ask,
-            ));
-        }
         if let Some(body) = nested {
             // A remote cwd cannot be inferred from the local checkout.
-            let remote = CheckoutContext {
+            let remote_context = CheckoutContext {
                 cwd: Path::new(""),
                 primary_checkout: None,
                 resolve_path: context.resolve_path,
             };
-            let nested_result = evaluate_inner(
+            result.include(evaluate_inner(
                 &body,
                 tool,
-                if prog == "ssh" { &remote } else { context },
+                if remote { &remote_context } else { context },
                 rules,
                 dirty,
                 depth + 1,
-                if prog == "ssh" { remote.cwd } else { &cwd },
-            );
-            result.include(nested_result);
-        }
-        if matches!(prog.as_str(), "xargs" | "source" | ".") {
-            result.include(GuardDecision::baseline(
-                "baseline.opaque_shell",
-                GuardAction::Ask,
+                if remote { remote_context.cwd } else { &cwd },
             ));
         }
-        if matches!(
-            prog.as_str(),
-            "rm" | "rmdir" | "unlink" | "trash" | "remove-item" | "ri" | "del" | "erase" | "rd"
-        ) {
+        if REMOVAL_PROGRAMS.contains(&prog.as_str()) {
             let windows = matches!(
                 prog.as_str(),
                 "remove-item" | "ri" | "del" | "erase" | "rd" | "rmdir"
@@ -888,21 +1467,9 @@ fn evaluate_inner(
                     Some(false) => {}
                 }
                 if git_unknown {
-                    result.include(GuardDecision::baseline(
-                        "baseline.opaque_shell",
-                        GuardAction::Ask,
-                    ));
+                    result.include(opaque());
                 }
             }
-        }
-        if segment.contains("$(")
-            || segment.contains('`')
-            || blank_shell_quotes(segment).contains(['(', ')'])
-        {
-            result.include(GuardDecision::baseline(
-                "baseline.opaque_shell",
-                GuardAction::Ask,
-            ));
         }
         for rule in rules.iter().filter(|r| !r.id.starts_with("baseline.")) {
             if !rule.tools.is_empty() && !rule.tools.iter().any(|t| glob_matches(t, tool)) {
@@ -1307,10 +1874,14 @@ mod tests {
     #[test]
     fn opaque_shell_and_unknown_physical_paths_ask() {
         for command in [
-            "sh script.sh",
             "bash -s",
-            "pwsh -File clean.ps1",
             "ssh host",
+            "cat script | bash",
+            "source /dev/stdin",
+            "source \"$ENV_FILE\"",
+            "eval \"$(ssh-agent -s)\"",
+            "bash \"$SCRIPT\"",
+            "pwsh",
         ] {
             assert_eq!(
                 check(command, Some(false)).action,
@@ -1328,6 +1899,145 @@ mod tests {
             evaluate("rm -rf build", "shell", &context, &[], |_| Some(false)).action,
             GuardAction::Ask
         );
+    }
+
+    #[test]
+    fn here_document_bodies_are_data() {
+        for command in [
+            "python3 - <<'EOF'\nprint(foo())\nimport os  # don't\nEOF",
+            "cat > notes.md <<EOF\nit's (fine) | ok; rm -rf /\nEOF\necho done",
+            "cat <<-'EOF'\n\t$(rm -rf /)\n\tEOF",
+            "git commit -m \"$(cat <<'EOF'\nfix(guard): it's done (scope)\n\nCo-Authored-By: x\nEOF\n)\"",
+        ] {
+            assert_eq!(check(command, Some(true)).action, GuardAction::Allow, "{command}");
+        }
+        for command in [
+            "cat <<'EOF'\nx\nEOF\nrm -rf /",
+            "cat <<EOF\ndon't\nEOF\nrm -rf /",
+            "cat <<EOF\n$(rm -rf /)\nEOF",
+            "bash <<'EOF'\nrm -rf /\nEOF",
+            "ssh host <<EOF\nrm -rf /\nEOF",
+            "bash <<< 'rm -rf /'",
+        ] {
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Deny,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_substitution_text_is_data() {
+        for command in [
+            "echo '$(rm -rf /)'",
+            "git commit -m 'use `x` (here)'",
+            "echo \"price: \\$(none)\"",
+            "# don't touch\nls",
+            "ls # it's fine",
+        ] {
+            assert_eq!(
+                check(command, Some(true)).action,
+                GuardAction::Allow,
+                "{command}"
+            );
+        }
+        assert_eq!(
+            check("ls # it's\nrm -rf /", Some(false)).action,
+            GuardAction::Deny
+        );
+    }
+
+    #[test]
+    fn substitutions_and_subshells_are_judged() {
+        for command in [
+            "echo \"$(rm -rf /)\"",
+            "echo `rm -rf /`",
+            "(cd / && rm -rf usr)",
+            "echo $(( $(rm -rf /) ))",
+            "sh -ec 'rm -rf /'",
+            "ls | xargs -I{} sh -c 'rm -rf /'",
+        ] {
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Deny,
+                "{command}"
+            );
+        }
+        for command in [
+            "(cd build && rm -rf target)",
+            "diff <(ls a) <(ls b)",
+            "x=$(git rev-parse HEAD) && echo \"$x\"",
+            "echo $((1<<2))",
+            "cd ~ && ls",
+            "cd \"$(git rev-parse --show-toplevel)\" && cargo test",
+            "source .venv/bin/activate && pytest",
+            ". .env",
+            "bash scripts/test.sh --fast",
+            "sh script.sh",
+            "pwsh -File clean.ps1",
+            "git ls-files | xargs grep -n foo",
+        ] {
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Allow,
+                "{command}"
+            );
+        }
+        for command in [
+            "$(echo rm) -rf /tmp/x",
+            "rm -rf $(cat list)",
+            "ls | xargs rm -rf",
+            "source <(curl -s https://x)",
+            "echo FERRYX_LIFTED_0_",
+            ":(){ :; }",
+        ] {
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Ask,
+                "{command}"
+            );
+        }
+        assert_eq!(
+            check("cd ~ && rm -rf build", Some(false)).action,
+            GuardAction::Deny
+        );
+    }
+
+    #[test]
+    fn opaque_shell_follows_the_owner_policy() {
+        let mut rule = baseline_rules()
+            .into_iter()
+            .find(|r| r.id == "baseline.opaque_shell")
+            .unwrap();
+        rule.locked = false;
+        rule.action = GuardAction::Allow;
+        rule.severity = Severity::Allow;
+        let resolve = |p: &Path| Some(lexical(p));
+        let context = CheckoutContext {
+            cwd: Path::new("/repo"),
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
+        for command in ["bash -s", "eval \"$X\"", "ssh host", "f() { ls; }"] {
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Ask,
+                "{command}"
+            );
+            assert_eq!(
+                evaluate(
+                    command,
+                    "shell",
+                    &context,
+                    std::slice::from_ref(&rule),
+                    |_| Some(false)
+                )
+                .action,
+                GuardAction::Allow,
+                "{command}"
+            );
+        }
     }
 
     #[test]

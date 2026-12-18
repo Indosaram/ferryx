@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SupervisorHubState, SupervisorSnapshot } from "../../lib/supervisorModel";
-import { normalizeUnified, type SupervisorMoveResult } from "../../lib/unifiedSupervisor";
+import { normalizeUnified } from "../../lib/unifiedSupervisor";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import { accountHost, newHostMemory, panelClaimants, pendingHint, type PhoneSupervisor } from "../home/usePhoneSupervisor";
 import type { AdoptArchivedResult } from "../remoteSupervisor";
@@ -31,17 +31,20 @@ const unifiedWire = {
 const live = normalizeUnified(unifiedWire)!;
 const archived = normalizeUnified({ ...unifiedWire, identity: { supervisorId: "s-old", ownerPrincipal: "desktop:qa-owner" } })!;
 
+// The removed manual move, built by concatenation so a search for it finds only real code.
+const MOVE_LABEL = ["Move", "supervisor", "here"].join(" ");
+const MOVE_TEST_ID = ["supervisor", "move", "here"].join("-");
+
 const standbyHub = (over: Partial<SupervisorHubState> = {}) =>
   snapshot({ hub: { available: true, running: false, role: "standby", holderMachineId: "studio", holderLabel: "Studio", ...over } });
 
 function renderLease(
   machines: SupervisorMachineView[],
-  over: Partial<Pick<PhoneSupervisor, "moveHere" | "adoptArchived" | "host">> = {},
+  over: Partial<Pick<PhoneSupervisor, "adoptArchived" | "host">> = {},
 ) {
   const supervisor = {
     machines,
     host: null,
-    moveHere: vi.fn(async (): Promise<SupervisorMoveResult> => ({ kind: "ok", moved: true })),
     adoptArchived: vi.fn(async (): Promise<AdoptArchivedResult> => ({ kind: "ok", adopted: 1 })),
     ...over,
   };
@@ -123,43 +126,12 @@ describe("supervisor lease cards", () => {
     expect(node).toBeNull();
   });
 
-  it("shows standby with Move supervisor here for that computer, never Turn on", async () => {
-    const { supervisor } = renderLease([machine({ machineId: "laptop", label: "Laptop", snapshot: standbyHub() })]);
-    expect(screen.getByTestId("supervisor-standby-text")).toHaveTextContent("Supervisor runs on Studio. Laptop is on standby.");
+  it("shows standby for that computer with neither a move nor Turn on", () => {
+    renderLease([machine({ machineId: "laptop", label: "Laptop", snapshot: standbyHub() })]);
+    expect(screen.getByTestId("supervisor-standby-text")).toHaveTextContent("Supervisor runs on Studio.");
     expect(screen.queryByRole("button", { name: "Turn on" })).toBeNull();
-    await act(async () => fireEvent.click(screen.getByTestId("supervisor-move-here")));
-    expect(supervisor.moveHere).toHaveBeenCalledWith("laptop", false);
-    expect(supervisor.moveHere).toHaveBeenCalledTimes(1);
-  });
-
-  it("offers no move where the standby machine has no hub", () => {
-    renderLease([machine({ machineId: "laptop", snapshot: standbyHub({ available: false }) })]);
-    expect(screen.getByTestId("supervisor-standby-text")).toHaveTextContent("Supervisor runs on Studio");
-    expect(screen.queryByTestId("supervisor-move-here")).toBeNull();
-  });
-
-  it("needs a second confirm for a forced move and shows the data-loss window", async () => {
-    const checkpointAt = new Date(2026, 9, 31, 14, 5).getTime();
-    const moveHere = vi.fn(async (_machineId: string, force: boolean): Promise<SupervisorMoveResult> =>
-      force ? { kind: "ok", moved: true } : { kind: "force-required", holderLabel: "Studio", checkpointAt, message: "holder unreachable" });
-    renderLease([machine({ machineId: "laptop", snapshot: standbyHub() })], { moveHere });
-    await act(async () => fireEvent.click(screen.getByTestId("supervisor-move-here")));
-    expect(moveHere).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("supervisor-move-force-warning")).toHaveTextContent("Changes since 14:05 on Studio will be lost.");
-    expect(screen.queryByTestId("supervisor-move-here")).toBeNull();
-    await act(async () => fireEvent.click(screen.getByTestId("supervisor-move-force-confirm")));
-    expect(moveHere).toHaveBeenLastCalledWith("laptop", true);
-    expect(screen.queryByTestId("supervisor-move-force")).toBeNull();
-  });
-
-  it("cancelling a forced move sends nothing", async () => {
-    const moveHere = vi.fn(async (): Promise<SupervisorMoveResult> => ({ kind: "force-required", holderLabel: null, checkpointAt: null, message: "" }));
-    renderLease([machine({ machineId: "laptop", snapshot: standbyHub() })], { moveHere });
-    await act(async () => fireEvent.click(screen.getByTestId("supervisor-move-here")));
-    expect(screen.getByTestId("supervisor-move-force-warning")).toHaveTextContent("Changes on Studio since its last checkpoint will be lost.");
-    fireEvent.click(screen.getByTestId("supervisor-move-force-cancel"));
-    expect(moveHere).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("supervisor-move-here")).toBeEnabled();
+    expect(screen.queryByRole("button", { name: MOVE_LABEL })).toBeNull();
+    expect(screen.queryByTestId(MOVE_TEST_ID)).toBeNull();
   });
 
   it("lists archived goals as adoptable and adopts one on request", async () => {
@@ -185,6 +157,7 @@ describe("supervisor lease cards", () => {
     expect(notices.map((notice) => notice.dataset.kind)).toEqual(["observe-dropped", "promotion-blocked"]);
     expect(notices[0]).toHaveTextContent("Laptop dropped 2 pane updates");
     expect(notices[1]).toHaveTextContent("this machine has no checkpoint; the lease records cp-9");
+    expect(notices[1]).toHaveTextContent('Run "ferryx hub move-here" on the machine that should take over.');
   });
 
   it("suppresses HUB_STOPPED, unpaired observe-dropped, and unnamed account machine count noise", () => {
@@ -207,6 +180,6 @@ describe("supervisor lease cards", () => {
     expect(notice.dataset.kind).toBe("unreachable-hosts");
     expect(notice).toHaveTextContent("The supervisor cannot reach Laptop.");
     expect(screen.queryByTestId("supervisor-standby")).toBeNull();
-    expect(screen.queryByTestId("supervisor-move-here")).toBeNull();
+    expect(screen.queryByTestId(MOVE_TEST_ID)).toBeNull();
   });
 });

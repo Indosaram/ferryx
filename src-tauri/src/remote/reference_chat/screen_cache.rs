@@ -148,6 +148,42 @@ impl ReferenceScreenCache {
         self.read_with(backend, session_id, true).await
     }
 
+    fn hub_screen_snapshot(
+        &self,
+        backend: &dyn RemoteSessionBackend,
+        session_id: &str,
+    ) -> Option<ReferenceScreenSnapshot> {
+        let (frame, title, incomplete) = backend.grid_hub(session_id)?.screen_frame(session_id)?;
+        if incomplete {
+            let revision = super::screen::reference_screen_revision(frame.cols, frame.rows, "");
+            return Some(ReferenceScreenSnapshot {
+                title,
+                revision,
+                text: String::new(),
+                truncated: false,
+                gap: true,
+                cols: frame.cols,
+                rows: frame.rows,
+            });
+        }
+        let text = super::screen::render_mirror_frame_text(&frame);
+        let revision = super::screen::reference_screen_revision(frame.cols, frame.rows, &text);
+        let max_chars = super::screen::REFERENCE_SCREEN_MAX_CHARS
+            .max(usize::from(frame.cols) * usize::from(frame.rows) + usize::from(frame.rows));
+        let max_lines = super::screen::REFERENCE_SCREEN_MAX_LINES.max(usize::from(frame.rows));
+        let (text, truncated) =
+            super::screen::bound_reference_screen_text_within(&text, max_lines, max_chars);
+        Some(ReferenceScreenSnapshot {
+            title,
+            revision,
+            text,
+            truncated,
+            gap: false,
+            cols: frame.cols,
+            rows: frame.rows,
+        })
+    }
+
     async fn read_with(
         self: &Arc<Self>,
         backend: &dyn RemoteSessionBackend,
@@ -158,6 +194,18 @@ impl ReferenceScreenCache {
             .describe_session(session_id)
             .await
             .map_err(ReferenceScreenReadError::Describe)?;
+        // A hub-owned session's screen already lives in the hub's shared screen mirror: read
+        // that frame directly instead of attaching and replaying retained history into a
+        // private parser. A busy SSH session's resume is answered with a full attach that the
+        // replay path turned into a 10-15/s full-snapshot storm over the wire; the mirror read
+        // costs nothing per poll and never storms.
+        if details.hub_owned {
+            if let Some(snapshot) = self.hub_screen_snapshot(backend, session_id) {
+                increment(Counter::ScreenMirror);
+                return Ok(snapshot);
+            }
+            increment(Counter::ScreenPeerReplay);
+        }
         let geometry = (details.cols, details.rows);
         let slot = self.slot(session_id);
         let mut guard = slot.lock().await;
@@ -190,7 +238,7 @@ impl ReferenceScreenCache {
                     *guard = Some(cached);
                     return Ok(snapshot);
                 }
-                match classify_resume(history, end) {
+                match classify_resume(history, end, cached.snapshot.gap) {
                     Resume::Unchanged => {
                         increment(Counter::ScreenUnchanged);
                         let snapshot = cached.snapshot.clone();
@@ -205,6 +253,9 @@ impl ReferenceScreenCache {
                             *guard = Some(next);
                             return Ok(snapshot);
                         }
+                        // The cached read kept no mirror (it was gapped or resized back): the
+                        // delta cannot be replayed, so the read falls through to a full attach.
+                        increment(Counter::ScreenMirrorMiss);
                     }
                     Resume::Whole(history) => {
                         // Counts every whole-history answer, including the shortcut below.
@@ -220,6 +271,7 @@ impl ReferenceScreenCache {
                             return Ok(snapshot);
                         }
                         let mut next = self.full_replay(geometry, history).await?;
+                        increment(Counter::ScreenWholeReplay);
                         next.last_whole_at = Some(answered);
                         let snapshot = next.snapshot.clone();
                         *guard = Some(next);
@@ -312,8 +364,22 @@ fn sweep(slots: &mut HashMap<String, Slot>, now: Instant) {
     });
 }
 
-fn classify_resume(snapshot: AttachmentSnapshot, end: u64) -> Resume {
-    if snapshot.gap.is_some() || snapshot.history_incomplete {
+fn classify_resume(mut snapshot: AttachmentSnapshot, end: u64, cached_was_gapped: bool) -> Resume {
+    if snapshot.history_incomplete {
+        return Resume::Discontinuous;
+    }
+    let synthetic_whole_replay_gap = !cached_was_gapped
+        && snapshot.gap.as_ref().is_some_and(|gap| {
+            gap.requested_after_sequence == end
+                && snapshot
+                    .history_start_sequence
+                    .is_some_and(|start| start <= end && gap.available_from_sequence == start)
+        });
+    if synthetic_whole_replay_gap {
+        snapshot.gap = None;
+        return Resume::Whole(snapshot);
+    }
+    if snapshot.gap.is_some() {
         return Resume::Discontinuous;
     }
     match snapshot.history_start_sequence {
@@ -436,6 +502,7 @@ mod tests {
                     running: true,
                     cols,
                     rows,
+                    hub_owned: false,
                 })
             })
         }
@@ -827,6 +894,332 @@ mod tests {
         assert!(interactive.text.contains("line five"));
     }
 
+    /// A hub backend: `describe_session` answers `hub_owned: true`, so reads must be served
+    /// from the hub's shared screen mirror with no attach at all. Counts its attaches like
+    /// [`WholeHistoryBackend`]; any attach is a regression.
+    struct HubOwnedBackend {
+        inner: HubBackend,
+        hub: std::sync::Arc<TerminalOutputHub>,
+        attaches: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HubOwnedBackend {
+        fn new(cols: u16, rows: u16) -> Self {
+            Self {
+                inner: HubBackend::new(SESSION, cols, rows),
+                hub: std::sync::Arc::new(TerminalOutputHub::default()),
+                attaches: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn attaches(&self) -> usize {
+            self.attaches.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl RemoteSessionBackend for HubOwnedBackend {
+        fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
+            self.inner.list_sessions()
+        }
+        fn grid_hub(&self, _session_id: &str) -> Option<std::sync::Arc<TerminalOutputHub>> {
+            Some(std::sync::Arc::clone(&self.hub))
+        }
+        fn describe_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<RemoteSessionDetails, String>> {
+            Box::pin(async move {
+                let mut details = self.inner.describe_session(session_id).await?;
+                details.hub_owned = true;
+                Ok(details)
+            })
+        }
+        fn attach_with_sequence<'a>(
+            &'a self,
+            session_id: &'a str,
+            after_sequence: Option<u64>,
+        ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
+            self.attaches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.attach_with_sequence(session_id, after_sequence)
+        }
+        fn write_input<'a>(
+            &'a self,
+            _session_id: &'a str,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.inner.publish(data);
+            Box::pin(async { Ok(()) })
+        }
+        fn resize<'a>(
+            &'a self,
+            session_id: &'a str,
+            cols: u16,
+            rows: u16,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            RemoteSessionBackend::resize(&self.inner, session_id, cols, rows)
+        }
+        fn signal<'a>(
+            &'a self,
+            session_id: &'a str,
+            signal: TerminalSignal,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.inner.signal(session_id, signal)
+        }
+    }
+
+    /// The DERP regression: screen reads of a hub-owned session (an SSH pane's daemon-side
+    /// view) must come from the hub's shared screen mirror. Before this change every poll
+    /// attached and replayed, and a busy resume answered with a full attach: the
+    /// `screen_discontinuous`/`screen_full` storm that starved the focused pane's first
+    /// frame on a narrow link. A hub-owned read never attaches and never replays.
+    #[tokio::test]
+    async fn a_hub_owned_read_is_served_from_the_shared_mirror_without_an_attach() {
+        let backend = HubOwnedBackend::new(50, 10);
+        backend.hub.register_session(SESSION);
+        backend
+            .hub
+            .publish(
+                SESSION,
+                b"$ cargo build\r\n   Compiling ferryx\r\n> ".to_vec(),
+            )
+            .expect("published");
+        let cache = ReferenceScreenCache::new();
+        let discontinuous_before =
+            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous);
+        cache.read(&backend, SESSION).await.expect("hub read");
+
+        for _ in 0..100 {
+            backend
+                .hub
+                .publish(SESSION, b"\x1b[2K\x1b[1;1Hworking...\r\n> ".to_vec())
+                .expect("published");
+            let snapshot = cache.read(&backend, SESSION).await.expect("hub read");
+            assert!(
+                snapshot.text.contains("working..."),
+                "the mirror read missed the pane's live output: {:?}",
+                snapshot.text
+            );
+        }
+
+        assert_eq!(
+            backend.attaches(),
+            0,
+            "a hub-owned screen read attached to the session"
+        );
+        assert_eq!(
+            cache.mirrors_built(),
+            0,
+            "a hub-owned screen read replayed history into a private mirror"
+        );
+        assert_eq!(
+            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
+                - discontinuous_before,
+            0,
+            "a hub-owned screen read stormed screen_discontinuous"
+        );
+    }
+
+    /// The same-read-equality contract the interactive answer flow relies on: a hub-mirror
+    /// read equals what an uncached full replay would render, including titles and prompts.
+    #[tokio::test]
+    async fn a_hub_owned_read_matches_the_uncached_replay() {
+        let backend = HubOwnedBackend::new(60, 12);
+        backend.hub.register_session(SESSION);
+        backend
+            .hub
+            .publish(
+                SESSION,
+                b"\x1b]2;agent\x07$ make\r\nbuilding...\r\n".to_vec(),
+            )
+            .expect("published");
+        backend
+            .hub
+            .publish(
+                SESSION,
+                "Approve? \u{2502} 1. Yes  2. No\r\n> ".as_bytes().to_vec(),
+            )
+            .expect("published");
+        let cache = ReferenceScreenCache::new();
+        // The replay the cache would have built, over the same bytes, at the hub mirror's
+        // default registration size (the daemon registers every session at 80x24).
+        let mut expected_mirror = RemoteTerminalMirror::for_screen_reads(80, 24).expect("mirror");
+        let expected = super::super::screen::snapshot_reference_screen_segments(
+            &mut expected_mirror,
+            Some(
+                &backend
+                    .hub
+                    .subscribe_with_sequence(SESSION, None)
+                    .expect("attachment")
+                    .snapshot
+                    .history_segments,
+            ),
+        )
+        .expect("expected snapshot");
+
+        let snapshot = cache.read(&backend, SESSION).await.expect("hub read");
+
+        assert_eq!(snapshot, expected);
+        assert_eq!(snapshot.title, "agent");
+        assert!(!snapshot.gap);
+    }
+
+    /// A gapped hub history reports the mirror read as gapped, exactly as a replayed read
+    /// would, so an answer is never validated against an incomplete screen.
+    #[tokio::test]
+    async fn a_hub_owned_read_over_a_history_gap_stays_gapped() {
+        let backend = HubOwnedBackend::new(40, 8);
+        backend.hub.register_session(SESSION);
+        backend
+            .hub
+            .publish(SESSION, b"before gap\r\n".to_vec())
+            .expect("published");
+        backend.hub.publish_gap(SESSION).expect("gap");
+        backend
+            .hub
+            .publish(SESSION, b"after gap\r\n".to_vec())
+            .expect("published");
+        let cache = ReferenceScreenCache::new();
+
+        let snapshot = cache.read(&backend, SESSION).await.expect("hub read");
+
+        assert!(snapshot.gap, "an incomplete hub history must stay gapped");
+        assert_eq!(backend.attaches(), 0);
+    }
+
+    /// The DERP regression, end to end: many background sessions publishing at high frequency
+    /// must not starve the active pane's screen reads. Before the hub-mirror read, every one
+    /// of those polls was an attach + replay over the shared link; a busy resume answered with
+    /// a full attach each time, which is the storm that head-of-line blocked the active pane's
+    /// first frame on a narrow link. With 20 busy sessions plus the active one, hub-owned
+    /// reads must (a) never attach, (b) never build a replay mirror and (c) never count a
+    /// discontinuity, however much output the background sessions push.
+    #[tokio::test]
+    async fn busy_background_sessions_never_storm_the_active_panes_screen_reads() {
+        const BACKGROUND: usize = 20;
+        let hub = std::sync::Arc::new(TerminalOutputHub::default());
+        let mut backends = Vec::new();
+        for index in 0..BACKGROUND {
+            let id = format!("background-{index}");
+            hub.register_session(&id);
+            let backend = HubOwnedBackend::new(80, 24);
+            backend.hub.register_session(&id);
+            backends.push((id, backend));
+        }
+        let active = HubOwnedBackend::new(80, 24);
+        active.hub.register_session(SESSION);
+        let cache = ReferenceScreenCache::new();
+        let discontinuous_before =
+            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous);
+        let full_before = crate::daemon::perf_counters::counter_value(Counter::ScreenFull);
+
+        // 50 rounds: every background session publishes, then the active pane is read.
+        for round in 0..50 {
+            for (id, _) in &backends {
+                hub.publish(id, format!("bg {id} round {round}\\r\\n").into_bytes())
+                    .expect("published");
+            }
+            active
+                .hub
+                .publish(
+                    SESSION,
+                    format!("active round {round}\\r\\n> ").into_bytes(),
+                )
+                .expect("published");
+            let snapshot = cache.read(&active, SESSION).await.expect("active read");
+            assert!(
+                snapshot.text.contains("active round"),
+                "the active pane's read was starved by background output: {:?}",
+                snapshot.text
+            );
+        }
+
+        let background_attaches: usize = backends.iter().map(|(_, b)| b.attaches()).sum();
+        assert_eq!(
+            background_attaches, 0,
+            "a background hub-owned session was attached"
+        );
+        assert_eq!(active.attaches(), 0, "the active session was attached");
+        assert_eq!(
+            cache.mirrors_built(),
+            0,
+            "a hub-owned read replayed history into a private mirror"
+        );
+        assert_eq!(
+            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
+                - discontinuous_before,
+            0,
+            "screen_discontinuous stormed under background output"
+        );
+        assert_eq!(
+            crate::daemon::perf_counters::counter_value(Counter::ScreenFull) - full_before,
+            0,
+            "a full snapshot stormed under background output"
+        );
+    }
+
+    /// A hub-owned describe whose mirror is unavailable falls back to the attach/replay path
+    /// and counts it, so the regression is visible instead of silent.
+    #[tokio::test]
+    async fn a_hub_owned_read_without_a_hub_falls_back_to_the_replay_path() {
+        struct NoHubBackend(HubOwnedBackend);
+        impl RemoteSessionBackend for NoHubBackend {
+            fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
+                self.0.list_sessions()
+            }
+            fn describe_session<'a>(
+                &'a self,
+                session_id: &'a str,
+            ) -> BoxFuture<'a, Result<RemoteSessionDetails, String>> {
+                self.0.describe_session(session_id)
+            }
+            fn attach_with_sequence<'a>(
+                &'a self,
+                session_id: &'a str,
+                after_sequence: Option<u64>,
+            ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
+                self.0.attach_with_sequence(session_id, after_sequence)
+            }
+            fn write_input<'a>(
+                &'a self,
+                session_id: &'a str,
+                data: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), String>> {
+                self.0.write_input(session_id, data)
+            }
+            fn resize<'a>(
+                &'a self,
+                session_id: &'a str,
+                cols: u16,
+                rows: u16,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                self.0.resize(session_id, cols, rows)
+            }
+            fn signal<'a>(
+                &'a self,
+                session_id: &'a str,
+                signal: TerminalSignal,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                self.0.signal(session_id, signal)
+            }
+        }
+        let backend = NoHubBackend(HubOwnedBackend::new(40, 8));
+        backend.0.inner.publish(b"fallback path\r\n> ");
+        let cache = ReferenceScreenCache::new();
+        let peer_replay_before =
+            crate::daemon::perf_counters::counter_value(Counter::ScreenPeerReplay);
+
+        let snapshot = cache.read(&backend, SESSION).await.expect("fallback read");
+
+        assert!(!snapshot.gap);
+        assert!(snapshot.text.contains("fallback path"));
+        assert!(
+            crate::daemon::perf_counters::counter_value(Counter::ScreenPeerReplay)
+                > peer_replay_before,
+            "the fallback was not counted"
+        );
+    }
+
     /// The answer flow: a fresh read, a keystroke, then polls every 50 ms for up to 1.5 s until
     /// the form opens. On a legacy-owned session every one of those reads lands inside the
     /// throttle window of the read before it, and each must still show the pane as it is.
@@ -907,6 +1300,160 @@ mod tests {
             2,
             "a new geometry must not be throttled"
         );
+    }
+
+    /// Mimics `daemon/server.rs`'s `Attach` response for a remote/legacy-peer session where an
+    /// incremental `after_sequence = Some(end)` request falls back to a whole-history replay and
+    /// sets a synthetic `ReplayGap { requested_after_sequence: end, available_from_sequence: start }`
+    /// with `history_incomplete = false` and `start <= end`.
+    struct SyntheticGapPeerBackend {
+        inner: HubBackend,
+    }
+
+    impl SyntheticGapPeerBackend {
+        fn new(cols: u16, rows: u16) -> Self {
+            Self {
+                inner: HubBackend::new(SESSION, cols, rows),
+            }
+        }
+    }
+
+    impl RemoteSessionBackend for SyntheticGapPeerBackend {
+        fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
+            self.inner.list_sessions()
+        }
+        fn describe_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<RemoteSessionDetails, String>> {
+            self.inner.describe_session(session_id)
+        }
+        fn attach_with_sequence<'a>(
+            &'a self,
+            session_id: &'a str,
+            after_sequence: Option<u64>,
+        ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
+            let fut = self.inner.attach_with_sequence(session_id, None);
+            Box::pin(async move {
+                let mut att = fut.await?;
+                if let Some(after) = after_sequence {
+                    if let Some(start) = att.snapshot.history_start_sequence {
+                        if start <= after {
+                            att.snapshot.gap = Some(crate::terminal::ReplayGap {
+                                requested_after_sequence: after,
+                                available_from_sequence: start,
+                            });
+                            att.snapshot.history_incomplete = false;
+                        }
+                    }
+                }
+                Ok(att)
+            })
+        }
+        fn write_input<'a>(
+            &'a self,
+            session_id: &'a str,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.inner.write_input(session_id, data)
+        }
+        fn resize<'a>(
+            &'a self,
+            session_id: &'a str,
+            cols: u16,
+            rows: u16,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            RemoteSessionBackend::resize(&self.inner, session_id, cols, rows)
+        }
+        fn signal<'a>(
+            &'a self,
+            session_id: &'a str,
+            signal: TerminalSignal,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.inner.signal(session_id, signal)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn synthetic_whole_replay_gap_on_remote_peer_does_not_storm_discontinuous() {
+        let backend = SyntheticGapPeerBackend::new(80, 24);
+        backend.inner.publish(b"initial prompt $ \r\n");
+
+        let discontinuous_before =
+            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous);
+        let full_before = crate::daemon::perf_counters::counter_value(Counter::ScreenFull);
+
+        let cache = ReferenceScreenCache::new();
+        let first = cache.read_passive(&backend, SESSION).await.expect("first");
+        assert!(first.text.contains("initial prompt $"));
+        assert_eq!(
+            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
+                - discontinuous_before,
+            0
+        );
+
+        // Simulate 15 rapid polls (e.g. 10-15/sec from reference-chat) while output arrives on
+        // a remote/peer session whose daemon returns a whole-history replay tagged with a
+        // synthetic ReplayGap (requested_after_sequence == end, start <= end).
+        for i in 1..=15 {
+            backend
+                .inner
+                .publish(format!("stream line {i:02}\r\n").as_bytes());
+            let _ = cache.read_passive(&backend, SESSION).await.expect("poll");
+        }
+
+        let discontinuous_delta =
+            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
+                - discontinuous_before;
+        let full_delta =
+            crate::daemon::perf_counters::counter_value(Counter::ScreenFull) - full_before;
+        assert_eq!(
+            discontinuous_delta, 0,
+            "synthetic whole-replay gap on a non-gapped remote peer must classify as Whole, not Discontinuous"
+        );
+        // Passive whole-history throttle collapses the 15 rapid polls instead of rebuilding the
+        // full screen on every single call.
+        assert!(
+            full_delta <= 3,
+            "expected throttled full snapshots, got {full_delta}"
+        );
+        assert!(
+            cache.mirrors_built() <= 3,
+            "expected throttled mirror rebuilds, got {}",
+            cache.mirrors_built()
+        );
+
+        // After the throttle window passes, the latest line is reflected cleanly.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let latest = cache.read_passive(&backend, SESSION).await.expect("latest");
+        assert!(latest.text.contains("stream line 15"), "{:?}", latest.text);
+        assert_eq!(
+            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
+                - discontinuous_before,
+            0
+        );
+    }
+
+    #[test]
+    fn hub_screen_snapshot_incomplete_matches_empty_gapped_semantics() {
+        let backend = HubOwnedBackend::new(80, 24);
+        backend.hub.register_session(SESSION);
+        backend.hub.record_initial_size(SESSION, 80, 24);
+        backend
+            .hub
+            .publish(SESSION, b"before gap\r\n".to_vec())
+            .expect("published");
+        backend.hub.publish_gap(SESSION);
+        let cache = ReferenceScreenCache::new();
+        let screen = cache
+            .hub_screen_snapshot(&backend, SESSION)
+            .expect("hub snapshot");
+        assert!(screen.gap, "gapped session must report gap=true");
+        assert!(
+            screen.text.is_empty(),
+            "incomplete hub snapshot must return empty text like snapshot_reference_screen(..., None)"
+        );
+        assert!(!screen.truncated);
     }
 
     #[cfg(target_os = "linux")]

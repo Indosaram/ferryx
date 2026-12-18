@@ -2804,6 +2804,32 @@ fn every_supervisor_read_view_accepts_a_real_holder_panel() {
     }
 }
 
+/// A memory exchange carries one full page (up to `EXCHANGE_PAGE_BYTES`, about 145 memories at
+/// the content cap) each way: under the 64 KiB machine JSON default every round past that failed
+/// `PAYLOAD_TOO_LARGE` and holder-to-standby sync stalled. A chat answer carries up to 8 recalled
+/// memories of `MEMORY_CONTENT_MAX_BYTES` each.
+#[test]
+fn peer_memory_sync_and_chat_carry_a_full_page_and_a_full_recall() {
+    use ferryx_hub::sync::{EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, MEMORY_CONTENT_MAX_BYTES};
+    let pushed = "m".repeat(EXCHANGE_PAGE_BYTES);
+    let sync = Operation::SupervisorPeerMemorySync {
+        exchange: json!({ "fromMachineId": "mach-a", "pushed": [pushed], "pullSince": null }),
+    }
+    .route()
+    .expect("a full pushed page is sent, not refused PAYLOAD_TOO_LARGE");
+    assert_eq!(sync.response_limit, EXCHANGE_BODY_MAX);
+    assert!(sync.response_limit > EXCHANGE_PAGE_BYTES);
+    assert!(sync.response_limit > m::MACHINE_JSON_MAX_BYTES);
+
+    let chat = Operation::SupervisorPeerChat {
+        op: json!({ "op": "sendTurn", "threadId": "t", "input": { "prompt": "hi" } }),
+    }
+    .route()
+    .unwrap();
+    assert_eq!(chat.response_limit, m::SUPERVISOR_READ_JSON_MAX_BYTES);
+    assert!(chat.response_limit >= 2 * 8 * MEMORY_CONTENT_MAX_BYTES);
+}
+
 /// A pairing without the host's end-to-end attach key refuses a peer operation with
 /// `REPAIR_REQUIRED` before the capability probe: the holder receives no request at all.
 #[tokio::test]

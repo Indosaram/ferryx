@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 
 /// Read buffer per session. One read carries at most this much; the chunking clients see is
 /// unchanged from the per-thread reader.
-const READ_BUFFER: usize = 16 * 1024;
+pub(super) const READ_BUFFER: usize = 16 * 1024;
 
 /// Stack of a dedicated reader thread (Windows always, unix only on the fallback path).
 ///

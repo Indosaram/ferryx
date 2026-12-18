@@ -17,5 +17,7 @@ describe("native terminal platform transparency", () => {
     expect(css).toContain('html.platform-macos:has([data-testid="remote-desktop-pane"][data-rd-native="true"])');
     expect(css).toContain('html.platform-macos [data-testid="tab-group-body"]:has([data-testid="remote-desktop-pane"][data-rd-native="true"])');
     expect(css).toContain('html.platform-macos [data-testid="activity-canvas-remote-desktop"][data-active="true"]:has([data-testid^="rd-view-"]:not([hidden]) [data-testid="remote-desktop-pane"][data-rd-native="true"])');
+    // A transparent in-window fullscreen pane would otherwise show the app chrome, not the desktop.
+    expect(css).toContain('html.platform-macos #root:has([data-testid="remote-desktop-pane"][data-rd-native="true"][data-rd-fullscreen="true"])');
   });
 });

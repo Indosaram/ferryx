@@ -98,6 +98,34 @@ describe("sidebarDedup", () => {
     expect(deduplicateSidebarProjects(projects, sshHosts, explicitState).map((p) => p.workspaceId)).toEqual(["daemon:ferryx"]);
   });
 
+  it("maps only the linked tunnel, not another port on the same address", () => {
+    const tunnelHostId = "https://relay.ferryx.dev/host/machine-a";
+    const tunnelState: RemoteHostState = {
+      ...remoteState,
+      hosts: {
+        [tunnelHostId]: { ...remoteState.hosts[proHostId], hostId: tunnelHostId, machineId: "machine-a", name: "host-a", displayName: "host-a", sshHostId: "t1" },
+      },
+    };
+    const tunnels: SshHost[] = [
+      { id: "t1", label: "tunnel-a", hostname: "127.0.0.1", port: 2201, source: "manual", authMethod: "agent" },
+      { id: "t2", label: "tunnel-b", hostname: "127.0.0.1", port: 2202, source: "manual", authMethod: "agent" },
+    ];
+    expect([...resolveSshHostToPairedHost(tunnels, tunnelState)]).toEqual([["t1", tunnelHostId]]);
+    const projects: RegisteredProject[] = [
+      {
+        workspaceId: "daemon:app",
+        repoRoot: "/srv/app",
+        gitRoot: "/srv/app",
+        gitCommonDir: "/srv/app/.git",
+        target: { kind: "pairedDaemon", hostId: tunnelHostId },
+        remoteWorkspaceId: "w3",
+      },
+      project("ssh:t1-app", "/srv/app", { kind: "ssh", hostId: "t1" }),
+      project("ssh:t2-app", "/srv/app", { kind: "ssh", hostId: "t2" }),
+    ];
+    expect(deduplicateSidebarProjects(projects, tunnels, tunnelState).map((p) => p.workspaceId)).toEqual(["daemon:app", "ssh:t2-app"]);
+  });
+
   it("buildSidebarModel renders one merged row and displays the active route badge (SSH/Direct/Relay)", () => {
     const projects: RegisteredProject[] = [
       pairedProject("daemon:ferryx", "/Volumes/T9-Mac/project/ferryx", "w2"),

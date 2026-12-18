@@ -185,6 +185,37 @@ impl AgentStateSink for crate::daemon::agent_state::AgentStateHub {
     }
 }
 
+/// Output polling class for a managed remote SSH session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputDemand {
+    /// At least one visible/active viewer consumes this session's terminal output.
+    Active,
+    /// No visible viewer is currently displaying this session; poll output at low frequency
+    /// and low mux priority so background sessions cannot saturate narrow links (e.g. DERP).
+    Background,
+}
+
+impl OutputDemand {
+    fn stream_priority(self) -> crate::ssh::mux_client::StreamPriority {
+        match self {
+            Self::Active => crate::ssh::mux_client::StreamPriority::High,
+            Self::Background => crate::ssh::mux_client::StreamPriority::Background,
+        }
+    }
+}
+
+/// Long-poll wait for an active (visible/focused) remote SSH session.
+const ACTIVE_READ_WAIT_MS: u64 = 1000;
+/// Non-blocking drain for background (hidden) remote SSH sessions so quiet sessions release
+/// the shared background read slot in one RTT while busy sessions coalesce output across
+/// [`BACKGROUND_READ_COALESCE_INTERVAL`].
+const BACKGROUND_READ_WAIT_MS: u64 = 0;
+/// Cadence between background `pty.read` polls while no visible viewer is attached.
+pub(crate) const BACKGROUND_READ_COALESCE_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum concurrent connect/read operations in flight across all background SSH sessions.
+/// Active sessions bypass this gate completely.
+const MAX_CONCURRENT_BACKGROUND_READS: usize = 2;
+
 // Internal seam keeps deterministic tests at the actual controller boundary.
 pub(crate) trait Transport: Send + Sync {
     fn describe<'a>(&'a self, target: &'a TargetRef) -> Rpc<'a, DescribeResult>;
@@ -194,6 +225,16 @@ pub(crate) trait Transport: Send + Sync {
         cursor: RemoteCursor,
         agent_after_revision: RemoteCursor,
     ) -> Rpc<'a, ReadResult>;
+    fn read_with_wait<'a>(
+        &'a self,
+        target: &'a TargetRef,
+        cursor: RemoteCursor,
+        agent_after_revision: RemoteCursor,
+        _wait_ms: u64,
+    ) -> Rpc<'a, ReadResult> {
+        self.read(target, cursor, agent_after_revision)
+    }
+    fn set_priority(&self, _priority: crate::ssh::mux_client::StreamPriority) {}
     fn write<'a>(&'a self, target: &'a TargetRef, bytes: &'a [u8]) -> Rpc<'a, ()>;
     fn resize<'a>(&'a self, target: &'a TargetRef, cols: u16, rows: u16) -> Rpc<'a, ()>;
     fn stop<'a>(&'a self, target: &'a TargetRef) -> Rpc<'a, ()>;
@@ -214,7 +255,19 @@ impl Transport for SshBridgeClient {
         c: RemoteCursor,
         agent_after_revision: RemoteCursor,
     ) -> Rpc<'a, ReadResult> {
-        Box::pin(self.pty_read_with_agent_state(t, c, 1000, agent_after_revision))
+        self.read_with_wait(t, c, agent_after_revision, ACTIVE_READ_WAIT_MS)
+    }
+    fn read_with_wait<'a>(
+        &'a self,
+        t: &'a TargetRef,
+        c: RemoteCursor,
+        agent_after_revision: RemoteCursor,
+        wait_ms: u64,
+    ) -> Rpc<'a, ReadResult> {
+        Box::pin(self.pty_read_with_agent_state(t, c, wait_ms, agent_after_revision))
+    }
+    fn set_priority(&self, priority: crate::ssh::mux_client::StreamPriority) {
+        self.set_reader_priority(priority);
     }
     fn write<'a>(&'a self, t: &'a TargetRef, b: &'a [u8]) -> Rpc<'a, ()> {
         Box::pin(async move {
@@ -319,6 +372,7 @@ pub(crate) struct Entry {
     control: Arc<AsyncMutex<()>>,
     queue_tx: mpsc::UnboundedSender<RemoteCommand>,
     queue_permits: Arc<parking_lot::Mutex<QueuePermits>>,
+    demand: watch::Sender<OutputDemand>,
 }
 impl Entry {
     fn notify(s: &Session) {
@@ -361,6 +415,8 @@ pub struct RemoteRuntime {
     hub: Arc<TerminalOutputHub>,
     connector: Arc<dyn Connector>,
     agent_sink: Arc<parking_lot::RwLock<Option<Arc<dyn AgentStateSink>>>>,
+    background_read_slots: Arc<tokio::sync::Semaphore>,
+    background_coalesce_interval: Duration,
     #[cfg(feature = "local-split-qa")]
     transport_qa_audit: Arc<parking_lot::Mutex<HashMap<String, Vec<TransportQaOwnerEvent>>>>,
 }
@@ -436,9 +492,18 @@ impl RemoteRuntime {
             hub,
             connector,
             agent_sink: Arc::new(parking_lot::RwLock::new(None)),
+            background_read_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_BACKGROUND_READS,
+            )),
+            background_coalesce_interval: BACKGROUND_READ_COALESCE_INTERVAL,
             #[cfg(feature = "local-split-qa")]
             transport_qa_audit: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_background_coalesce_interval(mut self, interval: Duration) -> Self {
+        self.background_coalesce_interval = interval;
+        self
     }
     #[cfg(test)]
     pub(crate) fn with_connector_and_sink(
@@ -453,6 +518,10 @@ impl RemoteRuntime {
             hub,
             connector,
             agent_sink: Arc::new(parking_lot::RwLock::new(Some(sink))),
+            background_read_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_BACKGROUND_READS,
+            )),
+            background_coalesce_interval: BACKGROUND_READ_COALESCE_INTERVAL,
             #[cfg(feature = "local-split-qa")]
             transport_qa_audit: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
@@ -738,12 +807,50 @@ impl RemoteRuntime {
     }
     /// Registers persisted identity and reattaches; never spawns a PTY.
     pub fn restore(&self, descriptor: RemoteSessionDescriptor) -> Result<(), RemoteFailure> {
-        self.insert(descriptor, None)
+        self.insert_with_demand(descriptor, None, OutputDemand::Active)
+    }
+    /// Registers a persisted session in [`OutputDemand::Background`] so startup recovery of
+    /// hidden tabs does not saturate a shared SSH mux ahead of the active pane.
+    pub fn restore_background(
+        &self,
+        descriptor: RemoteSessionDescriptor,
+    ) -> Result<(), RemoteFailure> {
+        self.insert_with_demand(descriptor, None, OutputDemand::Background)
+    }
+    /// Updates whether `id` has an active/visible output viewer. Promoting a background session
+    /// wakes its reader immediately and raises its mux stream priority without reconnecting.
+    pub fn set_output_demand(&self, id: &str, demand: OutputDemand) -> bool {
+        let Ok(entry) = self.entry(id) else {
+            return false;
+        };
+        let changed = entry.demand.send_if_modified(|current| {
+            if *current == demand {
+                false
+            } else {
+                *current = demand;
+                true
+            }
+        });
+        if let Some(transport) = entry.state.lock().transport.as_ref() {
+            transport.set_priority(demand.stream_priority());
+        }
+        changed
+    }
+    pub fn output_demand(&self, id: &str) -> Option<OutputDemand> {
+        self.entry(id).ok().map(|e| *e.demand.borrow())
     }
     fn insert(
         &self,
         d: RemoteSessionDescriptor,
         transport: Option<Arc<dyn Transport>>,
+    ) -> Result<(), RemoteFailure> {
+        self.insert_with_demand(d, transport, OutputDemand::Active)
+    }
+    fn insert_with_demand(
+        &self,
+        d: RemoteSessionDescriptor,
+        transport: Option<Arc<dyn Transport>>,
+        initial_demand: OutputDemand,
     ) -> Result<(), RemoteFailure> {
         if d.target.host_id != d.config.host.id
             || d.backend_session_id.is_empty()
@@ -788,6 +895,7 @@ impl RemoteRuntime {
         };
         let (updates, _) = watch::channel(details.clone());
         let (status, _) = watch::channel(details.clone());
+        let (demand, _) = watch::channel(initial_demand);
         let (queue_tx, queue_rx) = mpsc::unbounded_channel();
         let permits = Arc::new(parking_lot::Mutex::new(QueuePermits {
             allocated_entries: 0,
@@ -807,6 +915,7 @@ impl RemoteRuntime {
             control: Arc::new(AsyncMutex::new(())),
             queue_tx,
             queue_permits: permits,
+            demand,
         });
         tokio::spawn(queue_worker(
             queue_rx,
@@ -1012,8 +1121,20 @@ impl RemoteRuntime {
         let hub = self.hub.clone();
         let connector = self.connector.clone();
         let sink = Arc::clone(&self.agent_sink);
+        let bg_slots = Arc::clone(&self.background_read_slots);
+        let bg_interval = self.background_coalesce_interval;
         state.task = Some(tokio::spawn(async move {
-            run(e, hub, connector, generation, initial, sink).await;
+            run(
+                e,
+                hub,
+                connector,
+                generation,
+                initial,
+                sink,
+                bg_slots,
+                bg_interval,
+            )
+            .await;
         }));
     }
     /// Explicit retry is deduplicated while reconnecting and only describes the stored target.
@@ -1085,6 +1206,9 @@ impl RemoteRuntime {
         size: Option<(u16, u16)>,
     ) -> Result<RemoteOperation, RemoteFailure> {
         let e = self.entry(id)?;
+        // Interactive input/resize always needs immediate output feedback even if a visibility
+        // update has not reached the daemon yet.
+        self.set_output_demand(id, OutputDemand::Active);
         Self::enqueue(&e, generation, bytes, size)
     }
     /// Admits one write or resize on `e` for `generation`; the queue worker dispatches it.
@@ -1425,6 +1549,7 @@ impl RemoteRuntime {
         };
         let (updates, _) = watch::channel(details.clone());
         let (status, _) = watch::channel(details.clone());
+        let (demand, _) = watch::channel(OutputDemand::Active);
         let (queue_tx, queue_rx) = mpsc::unbounded_channel();
         let permits = Arc::new(parking_lot::Mutex::new(QueuePermits {
             allocated_entries: 0,
@@ -1444,6 +1569,7 @@ impl RemoteRuntime {
             control: Arc::new(AsyncMutex::new(())),
             queue_tx,
             queue_permits: permits,
+            demand,
         });
         tokio::spawn(queue_worker(
             queue_rx,
@@ -1466,8 +1592,20 @@ impl RemoteRuntime {
         let hub = self.hub.clone();
         let connector = self.connector.clone();
         let sink = Arc::clone(&self.agent_sink);
+        let bg_slots = Arc::clone(&self.background_read_slots);
+        let bg_interval = self.background_coalesce_interval;
         state.task = Some(tokio::spawn(async move {
-            run_live(e, hub, connector, generation, client, sink).await;
+            run_live(
+                e,
+                hub,
+                connector,
+                generation,
+                client,
+                sink,
+                bg_slots,
+                bg_interval,
+            )
+            .await;
         }));
     }
 }
@@ -1608,6 +1746,24 @@ fn new_output(chunks: Vec<ReadChunk>, after: RemoteCursor) -> Option<Vec<u8>> {
     Some(output)
 }
 
+async fn acquire_background_slot(
+    slots: &Arc<tokio::sync::Semaphore>,
+    demand_rx: &mut watch::Receiver<OutputDemand>,
+    updates: &mut watch::Receiver<RemoteSessionDetails>,
+    generation: u64,
+    require_connected: bool,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, BridgeError> {
+    tokio::select! {
+        biased;
+        _ = updates.wait_for(|details| {
+            details.generation != generation
+                || (require_connected && details.state != RemoteConnectionState::Connected)
+        }) => Err(BridgeError::ConnectionClosed),
+        _ = demand_rx.wait_for(|d| *d == OutputDemand::Active) => Ok(None),
+        permit = Arc::clone(slots).acquire_owned() => Ok(permit.ok()),
+    }
+}
+
 async fn run(
     e: Arc<Entry>,
     hub: Arc<TerminalOutputHub>,
@@ -1615,8 +1771,11 @@ async fn run(
     mut generation: u64,
     mut initial: Option<Arc<dyn Transport>>,
     sink: Arc<parking_lot::RwLock<Option<Arc<dyn AgentStateSink>>>>,
+    bg_slots: Arc<tokio::sync::Semaphore>,
+    bg_interval: Duration,
 ) {
     let mut attempts = e.state.lock().details.attempts;
+    let mut demand_rx = e.demand.subscribe();
     loop {
         let d = {
             let mut s = e.state.lock();
@@ -1627,13 +1786,33 @@ async fn run(
             s.details.failure = None;
             s.details.descriptor.clone()
         };
+        let mut connect_updates = e.state.lock().updates.subscribe();
+        let _connect_bg_permit =
+            if initial.is_none() && *demand_rx.borrow_and_update() == OutputDemand::Background {
+                match acquire_background_slot(
+                    &bg_slots,
+                    &mut demand_rx,
+                    &mut connect_updates,
+                    generation,
+                    false,
+                )
+                .await
+                {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                }
+            } else {
+                None
+            };
         let connection = match initial.take() {
             Some(c) => Ok(c),
             None => connector.connect(&d).await,
         };
         let outcome = async {
             let client = connection?;
+            client.set_priority((*demand_rx.borrow_and_update()).stream_priority());
             let info = client.describe(&d.target).await?;
+            drop(_connect_bg_permit);
             if info.target != d.target {
                 return Err(BridgeError::TargetMismatch {
                     expected: Box::new(d.target.clone()),
@@ -1721,7 +1900,39 @@ async fn run(
             // Subscribe before observing state so control-side failures cannot be lost
             // while the independent reader is in a long poll.
             let mut updates = e.state.lock().updates.subscribe();
+            let mut next_background_read_at: Option<tokio::time::Instant> = None;
             loop {
+                let demand = *demand_rx.borrow_and_update();
+                client.set_priority(demand.stream_priority());
+                let _bg_permit = if demand == OutputDemand::Background {
+                    if let Some(deadline) = next_background_read_at {
+                        tokio::select! {
+                            biased;
+                            _ = updates.wait_for(|details| {
+                                details.generation != generation
+                                    || details.state != RemoteConnectionState::Connected
+                            }) => return Err(BridgeError::ConnectionClosed),
+                            _ = demand_rx.wait_for(|d| *d == OutputDemand::Active) => continue,
+                            _ = tokio::time::sleep_until(deadline) => {}
+                        }
+                    }
+                    let permit = acquire_background_slot(
+                        &bg_slots,
+                        &mut demand_rx,
+                        &mut updates,
+                        generation,
+                        true,
+                    )
+                    .await?;
+                    if permit.is_none() {
+                        // Promoted to Active while waiting for a background slot.
+                        continue;
+                    }
+                    permit
+                } else {
+                    next_background_read_at = None;
+                    None
+                };
                 let (cursor, agent_ack) = {
                     let s = e.state.lock();
                     if s.details.generation != generation {
@@ -1732,14 +1943,22 @@ async fn run(
                     }
                     (s.details.descriptor.remote_cursor, s.agent_ack)
                 };
+                let wait_ms = match demand {
+                    OutputDemand::Active => ACTIVE_READ_WAIT_MS,
+                    OutputDemand::Background => BACKGROUND_READ_WAIT_MS,
+                };
                 let read = tokio::select! {
                     biased;
                     _ = updates.wait_for(|details| {
                         details.generation != generation
                             || details.state != RemoteConnectionState::Connected
                     }) => return Err(BridgeError::ConnectionClosed),
-                    result = client.read(&d.target, cursor, agent_ack) => result?,
+                    result = client.read_with_wait(&d.target, cursor, agent_ack, wait_ms) => result?,
                 };
+                drop(_bg_permit);
+                if demand == OutputDemand::Background {
+                    next_background_read_at = Some(tokio::time::Instant::now() + bg_interval);
+                }
                 let mut s = e.state.lock();
                 if s.details.generation != generation {
                     return Ok(());
@@ -1849,6 +2068,8 @@ async fn run_live(
     generation: u64,
     client: Arc<dyn Transport>,
     sink: Arc<parking_lot::RwLock<Option<Arc<dyn AgentStateSink>>>>,
+    bg_slots: Arc<tokio::sync::Semaphore>,
+    bg_interval: Duration,
 ) {
     if !client.supports_agent_state() {
         tracing::info!(
@@ -1885,7 +2106,34 @@ async fn run_live(
     }
 
     let mut updates = e.state.lock().updates.subscribe();
+    let mut demand_rx = e.demand.subscribe();
+    let mut next_background_read_at: Option<tokio::time::Instant> = None;
     loop {
+        let demand = *demand_rx.borrow_and_update();
+        client.set_priority(demand.stream_priority());
+        let _bg_permit = if demand == OutputDemand::Background {
+            if let Some(deadline) = next_background_read_at {
+                tokio::select! {
+                    biased;
+                    _ = updates.wait_for(|details| {
+                        details.generation != generation
+                            || details.state != RemoteConnectionState::Connected
+                    }) => break,
+                    _ = demand_rx.wait_for(|d| *d == OutputDemand::Active) => continue,
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
+            match acquire_background_slot(&bg_slots, &mut demand_rx, &mut updates, generation, true)
+                .await
+            {
+                Ok(Some(permit)) => Some(permit),
+                Ok(None) => continue,
+                Err(_) => break,
+            }
+        } else {
+            next_background_read_at = None;
+            None
+        };
         let (cursor, agent_ack) = {
             let s = e.state.lock();
             if s.details.generation != generation {
@@ -1896,6 +2144,10 @@ async fn run_live(
             }
             (s.details.descriptor.remote_cursor, s.agent_ack)
         };
+        let wait_ms = match demand {
+            OutputDemand::Active => ACTIVE_READ_WAIT_MS,
+            OutputDemand::Background => BACKGROUND_READ_WAIT_MS,
+        };
         let read = tokio::select! {
             biased;
             _ = async {
@@ -1904,7 +2156,7 @@ async fn run_live(
                         || details.state != RemoteConnectionState::Connected
                 }).await;
             } => break,
-            result = client.read(&d.target, cursor, agent_ack) => match result {
+            result = client.read_with_wait(&d.target, cursor, agent_ack, wait_ms) => match result {
                 Ok(r) => r,
                 Err(error) => {
                     let mut s = e.state.lock();
@@ -1916,6 +2168,10 @@ async fn run_live(
                 }
             },
         };
+        drop(_bg_permit);
+        if demand == OutputDemand::Background {
+            next_background_read_at = Some(tokio::time::Instant::now() + bg_interval);
+        }
 
         let mut s = e.state.lock();
         if s.details.generation != generation {
@@ -1986,7 +2242,17 @@ async fn run_live(
         s.details.generation
     };
     connector.delay(0).await;
-    run(e, hub, connector, next_generation, None, sink).await;
+    run(
+        e,
+        hub,
+        connector,
+        next_generation,
+        None,
+        sink,
+        bg_slots,
+        bg_interval,
+    )
+    .await;
 }
 
 async fn queue_worker(
@@ -3127,6 +3393,7 @@ mod tests {
         let bridge = SshBridgeClient {
             control: Arc::new(tokio::sync::Mutex::new(ctrl)),
             reader: Arc::new(tokio::sync::Mutex::new(rdr)),
+            reader_priority: None,
             host_id: "test-host".into(),
             owner_id: "test-owner".into(),
             epoch: Epoch(1),
@@ -3194,6 +3461,7 @@ mod tests {
         let bridge = SshBridgeClient {
             control: Arc::new(tokio::sync::Mutex::new(ctrl)),
             reader: Arc::new(tokio::sync::Mutex::new(rdr)),
+            reader_priority: None,
             host_id: "test-host".into(),
             owner_id: "test-owner".into(),
             epoch: Epoch(1),

@@ -1083,6 +1083,7 @@ impl RemoteSessionBackend for SocketBackend {
                 running: true,
                 cols: 80,
                 rows: 24,
+                hub_owned: false,
             })
         })
     }

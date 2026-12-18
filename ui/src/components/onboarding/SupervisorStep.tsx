@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Loader2 } from "lucide-react";
 
+import type { ResolvedAgent } from "../../lib/agentsSettings";
 import { getSupervisorSnapshot, subscribeSupervisorSnapshot } from "../../lib/supervisor";
+import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from "../../lib/supervisorChat";
 import {
   actionFor,
   adoptAll,
@@ -18,24 +20,35 @@ import {
 import { MEMORY_IMPORT_LABEL } from "../supervisor/SupervisorSetupBanner";
 import { SetupChecklist } from "../supervisor/SetupChecklist";
 import { Button } from "../ui/button";
+import { HarnessSetup, useHarnessSetup } from "./HarnessSetup";
 import { WizardRowList, WizardStatus } from "./WizardPrimitives";
 
 export type SupervisorStepProps = {
   /** Registered local projects; every one is mapped unless unchecked. */
   projects: readonly SetupProject[];
-  /** Called once setup reports the supervisor running on its own. */
+  /** Called once a harness is registered or setup reports the supervisor running on its own. */
   onReady: () => void;
+  /** This machine's agent CLIs; on a standby they say whether it could take over the lease. */
+  localAgents?: readonly ResolvedAgent[];
+  /** The chat client harness discovery and registration go through; the desktop's by default. */
+  chat?: SupervisorChatClient;
 };
 
 type Notice = { tone: "error" | "info"; text: string };
 
 /**
- * Optional setup step: turn the bundled supervisor on, map projects, and (opt-in, default on)
- * learn from the person's own recent session turns. After "Turn on" it follows the live snapshot
- * until the supervisor is ready or blocked; there is no open-ended spinner, only the current step.
+ * Optional setup step: pick the agent CLI (BYO harness) the supervisor runs turns with, see whether
+ * its API key is set in this machine's shell and which machine holds the lease; then, while the
+ * daemon still reports legacy setup steps, turn the bundled supervisor on, map projects, and
+ * (opt-in) learn from the person's own recent session turns. It follows the live snapshot until
+ * the supervisor is ready or blocked; there is no open-ended spinner, only the current step.
+ * Nothing here takes a key: keys stay in the shell of each machine.
  */
-export function SupervisorStep({ projects, onReady }: SupervisorStepProps): JSX.Element {
+export function SupervisorStep({ projects, onReady, localAgents, chat }: SupervisorStepProps): JSX.Element {
   const snapshot = useSyncExternalStore(subscribeSupervisorSnapshot, getSupervisorSnapshot, getSupervisorSnapshot);
+  const client = useMemo(() => chat ?? createSupervisorChatClient(desktopChatTransport()), [chat]);
+  const harnessSetup = useHarnessSetup(client);
+  const harnessRegistered = (harnessSetup.harnesses ?? []).some((harness) => harness.enabled);
   const [fetched, setFetched] = useState<SetupStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [importMemory, setImportMemory] = useState(false);
@@ -66,10 +79,14 @@ export function SupervisorStep({ projects, onReady }: SupervisorStepProps): JSX.
   const finished = setupFinished(status);
 
   useEffect(() => {
-    if (!finished || reported.current) return;
+    if (!(finished || harnessRegistered) || reported.current) return;
     reported.current = true;
     onReadyRef.current();
-  }, [finished]);
+  }, [finished, harnessRegistered]);
+
+  const harness = (
+    <HarnessSetup setup={harnessSetup} role={snapshot.hub.role} holderLabel={snapshot.hub.holderLabel} localAgents={localAgents} />
+  );
 
   const turnOn = async () => {
     setRunning(true);
@@ -95,13 +112,16 @@ export function SupervisorStep({ projects, onReady }: SupervisorStepProps): JSX.
 
   if (!status) {
     return (
-      <div data-testid="onboarding-supervisor-unknown" className="space-y-2">
-        <p className="text-[12px] text-muted-foreground">
-          {loadError
-            ? "This version of the background service does not report supervisor setup yet. You can set it up later from the Supervisor panel."
-            : "Checking the supervisor..."}
-        </p>
-        {loadError ? <p className="font-mono text-[11px] text-muted-foreground">{loadError}</p> : null}
+      <div className="space-y-4">
+        {harness}
+        <div data-testid="onboarding-supervisor-unknown" className="space-y-2">
+          <p className="text-[12px] text-muted-foreground">
+            {loadError
+              ? "This version of the background service does not report supervisor setup yet. You can set it up later from the Supervisor panel."
+              : "Checking the supervisor..."}
+          </p>
+          {loadError ? <p className="font-mono text-[11px] text-muted-foreground">{loadError}</p> : null}
+        </div>
       </div>
     );
   }
@@ -126,6 +146,8 @@ export function SupervisorStep({ projects, onReady }: SupervisorStepProps): JSX.
         The supervisor takes requests from you (here, on your phone, or in Slack), runs them in your projects, and asks you
         when something needs a decision. It never types while you do.
       </p>
+
+      {harness}
 
       <div
         data-testid="onboarding-supervisor-status"
@@ -153,6 +175,7 @@ export function SupervisorStep({ projects, onReady }: SupervisorStepProps): JSX.
         </p>
         <SetupChecklist
           status={status}
+          harnesses={harnessSetup.harnesses}
           className="mt-2 border-t border-border/60 pt-1.5"
           earlierJobsAction={
             finished ? (

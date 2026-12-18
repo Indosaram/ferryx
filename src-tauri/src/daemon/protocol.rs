@@ -104,6 +104,8 @@ pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
 // the matching requests, so a client negotiates the name on the connection that would carry them
 // and never infers support from another capability. None of them bumps the protocol version.
 
+/// Supervisor chat ops (`DaemonRequest::SupervisorChatV1`).
+pub const SUPERVISOR_CHAT_CAPABILITY: &str = "supervisorChatV1";
 /// Agent guard rules (`AgentGuardRules{Get,Set}`) and the [`AgentGuardEvent`] stream.
 pub const AGENT_GUARD_V1: &str = "agentGuardV1";
 /// Inbox asks and answers (`agent_control::AskPayload`, `InboxAnswerPayload`, `InboxCancelPayload`).
@@ -405,6 +407,28 @@ pub struct HistorySegmentWire {
     pub rows: Option<u16>,
     #[serde(with = "base64_serde")]
     pub bytes: Bytes,
+}
+
+/// Rebuilds the flat history of an answer to `Attach { historyAsSegments: true }` (an `AttachOk`
+/// or a `replayGap` frame), which leaves `history` empty when the segments tile it, and points
+/// each segment into the rebuilt buffer so the replay is held once. An answer that carries its
+/// flat history (an older daemon, a legacy peer) is left as it is.
+pub fn restore_segmented_history(history: &mut Bytes, segments: &mut [HistorySegmentWire]) {
+    if !history.is_empty() || segments.is_empty() {
+        return;
+    }
+    let mut flat = BytesMut::with_capacity(segments.iter().map(|s| s.bytes.len()).sum());
+    for segment in segments.iter() {
+        flat.extend_from_slice(&segment.bytes);
+    }
+    let flat = flat.freeze();
+    let mut start = 0;
+    for segment in segments.iter_mut() {
+        let end = start + segment.bytes.len();
+        segment.bytes = flat.slice(start..end);
+        start = end;
+    }
+    *history = flat;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1756,6 +1780,12 @@ pub enum DaemonRequest {
         /// VT query replies and hands live query ownership to the native surface. Omitted when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         handles_vt_queries: bool,
+        /// Send the history once: `AttachOk` and every `replayGap` frame leave the flat
+        /// `history` empty when their segments tile it, and the client rebuilds it with
+        /// [`restore_segmented_history`]. An older daemon ignores the field and sends both.
+        /// Omitted from the wire when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        history_as_segments: bool,
     },
     #[serde(rename_all = "camelCase")]
     SaveSession {
@@ -1850,6 +1880,13 @@ pub enum DaemonRequest {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         question_id: Option<String>,
+    },
+    /// One supervisor chat op (`ferryx_hub::supervisor_chat::ops::ChatOp`), run on the holder,
+    /// forwarded there from a standby, or queued in a standby's outbox. Gated by
+    /// [`SUPERVISOR_CHAT_CAPABILITY`]; additive, so no protocol version bump.
+    #[serde(rename = "supervisorChatV1", rename_all = "camelCase")]
+    SupervisorChatV1 {
+        op: ferryx_hub::supervisor_chat::ops::ChatOp,
     },
     /// Automatic supervisor setup. Gated by `supervisorSetupV1`.
     #[serde(rename_all = "camelCase")]
@@ -2101,6 +2138,14 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     RemoteSetWindowFocused {
         focused: bool,
+    },
+    /// Hints whether a session currently has a visible desktop viewport. When false and no
+    /// other active viewer is attached, remote SSH sessions downgrade to low-frequency
+    /// coalesced background polling so hidden tabs cannot saturate narrow links.
+    #[serde(rename_all = "camelCase")]
+    SetSessionVisibility {
+        session_id: String,
+        visible: bool,
     },
     /// Mutes or unmutes phone push for one session; the panel still lists it.
     #[serde(rename_all = "camelCase")]
@@ -3023,6 +3068,11 @@ pub enum DaemonResponse {
     SupervisorConverseV1Ok {
         value: serde_json::Value,
     },
+    /// The answer of a `SupervisorChatV1` op.
+    #[serde(rename = "supervisorChatOk", rename_all = "camelCase")]
+    SupervisorChatOk {
+        value: serde_json::Value,
+    },
     /// The SetupStatus (status, run) or the adoption report (adoptAll).
     #[serde(rename_all = "camelCase")]
     SupervisorSetupOk {
@@ -3089,6 +3139,7 @@ pub enum DaemonResponse {
     },
     RemoteSetActiveSelectionOk,
     RemoteSetWindowFocusedOk,
+    SetSessionVisibilityOk,
     SessionMuteOk,
     #[serde(rename_all = "camelCase")]
     RemoteGetActiveSelectionOk {
@@ -5178,6 +5229,24 @@ mod tests {
                 request: SupervisorReadAction::Transcript { cursor: Some(4) }
             }
         ));
+        let chat: DaemonRequest = serde_json::from_value(serde_json::json!(
+            {"type": "supervisorChatV1", "op": {"op": "threadDetail", "threadId": "thr-1"}}
+        ))
+        .unwrap();
+        assert!(matches!(
+            chat,
+            DaemonRequest::SupervisorChatV1 {
+                op: ferryx_hub::supervisor_chat::ops::ChatOp::ThreadDetail { ref thread_id }
+            } if thread_id == "thr-1"
+        ));
+        let chat_ok = serde_json::to_string(&DaemonResponse::SupervisorChatOk {
+            value: serde_json::json!({"threads": []}),
+        })
+        .unwrap();
+        assert!(
+            chat_ok.contains(r#""type":"supervisorChatOk""#),
+            "{chat_ok}"
+        );
         let ok = DaemonResponse::SupervisorConverseV1Ok {
             value: serde_json::json!({"replayed": false}),
         };
@@ -5305,6 +5374,7 @@ mod tests {
             DaemonRequest::Attach {
                 binary_output: false,
                 control_only: false,
+                history_as_segments: false,
                 ..
             }
         ));
@@ -5314,16 +5384,18 @@ mod tests {
             control_only: false,
             binary_output: false,
             handles_vt_queries: false,
+            history_as_segments: false,
         };
-        assert!(!serde_json::to_string(&plain)
-            .unwrap()
-            .contains("binaryOutput"));
+        let plain_wire = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_wire.contains("binaryOutput"), "{plain_wire}");
+        assert!(!plain_wire.contains("historyAsSegments"), "{plain_wire}");
         let binary = DaemonRequest::Attach {
             session_id: "s".into(),
             after_sequence: Some(3),
             control_only: false,
             binary_output: true,
             handles_vt_queries: false,
+            history_as_segments: false,
         };
         let wire = serde_json::to_string(&binary).unwrap();
         assert!(wire.contains(r#""binaryOutput":true"#), "{wire}");
@@ -5334,6 +5406,48 @@ mod tests {
                 ..
             }
         ));
+        let segmented = DaemonRequest::Attach {
+            session_id: "s".into(),
+            after_sequence: None,
+            control_only: false,
+            binary_output: true,
+            handles_vt_queries: false,
+            history_as_segments: true,
+        };
+        let wire = serde_json::to_string(&segmented).unwrap();
+        assert!(wire.contains(r#""historyAsSegments":true"#), "{wire}");
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&wire).unwrap(),
+            DaemonRequest::Attach {
+                history_as_segments: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn segmented_history_is_rebuilt_only_when_the_flat_history_was_left_out() {
+        let segment = |cols, bytes: &'static [u8]| HistorySegmentWire {
+            cols: Some(cols),
+            rows: Some(24),
+            bytes: Bytes::from_static(bytes),
+        };
+        let mut history = Bytes::new();
+        let mut segments = vec![segment(80, b"before "), segment(120, b"after")];
+        restore_segmented_history(&mut history, &mut segments);
+        assert_eq!(history.as_ref(), b"before after");
+        assert_eq!(
+            segments,
+            vec![segment(80, b"before "), segment(120, b"after")]
+        );
+        // Each segment is now a view of the rebuilt history, not a second copy.
+        assert_eq!(segments[1].bytes.as_ptr(), history[7..].as_ptr());
+
+        // A legacy answer carries both; its flat history is kept as sent.
+        let mut history = Bytes::from_static(b"flat");
+        let mut segments = vec![segment(80, b"flat")];
+        restore_segmented_history(&mut history, &mut segments);
+        assert_eq!(history.as_ref(), b"flat");
     }
 
     fn decode_all(wire: &[u8], session_id: &str) -> Vec<DaemonStreamMessage<'static>> {

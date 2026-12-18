@@ -631,6 +631,7 @@ mod tests {
                             enrollment_epoch: 1,
                             enrolled_at: base_time,
                             last_seen_at: base_time,
+                            device_key: None,
                         },
                     );
                     store.machines.insert(
@@ -647,6 +648,7 @@ mod tests {
                             enrollment_epoch: 1,
                             enrolled_at: base_time,
                             last_seen_at: base_time,
+                            device_key: None,
                         },
                     );
                     for index in 0..FREE_HOSTS - 1 {
@@ -664,6 +666,7 @@ mod tests {
                                 enrollment_epoch: 1,
                                 enrolled_at: base_time,
                                 last_seen_at: base_time,
+                                device_key: None,
                             },
                         );
                     }
@@ -687,6 +690,7 @@ mod tests {
                 relay_origin: "https://relay.test".to_string(),
                 enrollment_epoch: "1".to_string(),
                 enrolled_at: base_time,
+                device_key_omitted: false,
             };
 
             let host_lease_state = Arc::new(HostLeaseState::new());

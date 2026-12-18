@@ -27,11 +27,36 @@ use super::SshHost;
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Mutex};
+
+/// Outbound scheduling class for a [`MuxStream`] on a shared [`HostMux`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StreamPriority {
+    High = 0,
+    Background = 1,
+}
+
+impl StreamPriority {
+    fn from_u8(raw: u8) -> Self {
+        if raw == Self::Background as u8 {
+            Self::Background
+        } else {
+            Self::High
+        }
+    }
+}
+
+/// Outbound queue depth for control frames (`Open`, `Close`, `Ping`) and high-priority streams.
+const OUTBOUND_HIGH_DEPTH: usize = 256;
+/// Separate bounded outbound queue for background streams so background backpressure never blocks
+/// control frames or active/focused streams on the same host mux.
+const OUTBOUND_BACKGROUND_DEPTH: usize = 64;
 
 /// The client pings this often; the helper's idle bound is far longer.
 pub const MUX_PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -43,9 +68,6 @@ pub const MUX_SILENCE_LIMIT: Duration = Duration::from_secs(45);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a host that answered without `bridge --mux` keeps the per-connection path.
 const LEGACY_RETRY: Duration = Duration::from_secs(600);
-/// Outbound queue depth in segments. A writer that falls this far behind applies backpressure
-/// to the writing stream rather than buffering without bound.
-const OUTBOUND_DEPTH: usize = 256;
 
 const MUX_HELLO_MAGIC: &str = "ferryx-mux";
 const MUX_PROTOCOL: u32 = 1;
@@ -363,7 +385,8 @@ struct Channels {
 }
 
 pub struct HostMux {
-    outbound: mpsc::Sender<MuxFrame>,
+    outbound_high: mpsc::Sender<MuxFrame>,
+    outbound_background: mpsc::Sender<MuxFrame>,
     channels: std::sync::Mutex<Channels>,
     /// Owns the `ssh` child; dropping it ends the transport.
     _transport: std::sync::Mutex<Option<BridgeConnection>>,
@@ -378,10 +401,8 @@ impl HostMux {
         if !self.is_alive() {
             return Err(BridgeError::ConnectionClosed);
         }
-        // Reserve an outbound slot before registering the channel so backpressure waits cleanly
-        // instead of falsely reporting ConnectionClosed or leaking an entry in `channels.inbound`.
         let permit = self
-            .outbound
+            .outbound_high
             .reserve()
             .await
             .map_err(|_| BridgeError::ConnectionClosed)?;
@@ -409,6 +430,7 @@ impl HostMux {
         Ok(MuxStream {
             mux: Arc::clone(self),
             channel: id,
+            priority: Arc::new(AtomicU8::new(StreamPriority::High as u8)),
             inbound: receiver,
             pending: Vec::new(),
             pending_at: 0,
@@ -436,9 +458,9 @@ impl HostMux {
             kind: MuxKind::Close,
             payload: Vec::new(),
         };
-        if let Err(mpsc::error::TrySendError::Full(frame)) = self.outbound.try_send(frame) {
+        if let Err(mpsc::error::TrySendError::Full(frame)) = self.outbound_high.try_send(frame) {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let outbound = self.outbound.clone();
+                let outbound = self.outbound_high.clone();
                 handle.spawn(async move {
                     let _ = outbound.send(frame).await;
                 });
@@ -510,9 +532,12 @@ impl HostMux {
         W: AsyncWrite + Unpin + Send + 'static,
         R: AsyncRead + Unpin + Send + 'static,
     {
-        let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_DEPTH);
+        let (outbound_high, outbound_high_rx) = mpsc::channel(OUTBOUND_HIGH_DEPTH);
+        let (outbound_background, outbound_background_rx) =
+            mpsc::channel(OUTBOUND_BACKGROUND_DEPTH);
         let mux = Arc::new(Self {
-            outbound,
+            outbound_high,
+            outbound_background,
             channels: std::sync::Mutex::new(Channels {
                 next_id: 1,
                 inbound: HashMap::new(),
@@ -523,7 +548,12 @@ impl HostMux {
             }),
             _transport: std::sync::Mutex::new(transport),
         });
-        tokio::spawn(write_task(writer, outbound_rx, Arc::downgrade(&mux)));
+        tokio::spawn(write_task(
+            writer,
+            outbound_high_rx,
+            outbound_background_rx,
+            Arc::downgrade(&mux),
+        ));
         tokio::spawn(read_task(reader, Arc::downgrade(&mux)));
         tokio::spawn(ping_task(Arc::downgrade(&mux)));
         mux
@@ -573,11 +603,49 @@ async fn read_frame_async<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Op
 
 async fn write_task<W: AsyncWrite + Unpin>(
     mut writer: W,
-    mut frames: mpsc::Receiver<MuxFrame>,
+    mut high: mpsc::Receiver<MuxFrame>,
+    mut background: mpsc::Receiver<MuxFrame>,
     mux: Weak<HostMux>,
 ) {
     use tokio::io::AsyncWriteExt;
-    while let Some(frame) = frames.recv().await {
+    let mut high_open = true;
+    let mut background_open = true;
+    while high_open || background_open {
+        let next = match high.try_recv() {
+            Ok(frame) => Some(frame),
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                high_open = false;
+                if !background_open {
+                    break;
+                }
+                match background.recv().await {
+                    Some(frame) => Some(frame),
+                    None => break,
+                }
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {
+                tokio::select! {
+                    biased;
+                    frame = high.recv(), if high_open => match frame {
+                        Some(frame) => Some(frame),
+                        None => {
+                            high_open = false;
+                            continue;
+                        }
+                    },
+                    frame = background.recv(), if background_open => match frame {
+                        Some(frame) => Some(frame),
+                        None => {
+                            background_open = false;
+                            continue;
+                        }
+                    },
+                }
+            }
+        };
+        let Some(frame) = next else {
+            break;
+        };
         if writer.write_all(&encode_mux_frame(&frame)).await.is_err()
             || writer.flush().await.is_err()
         {
@@ -645,7 +713,7 @@ async fn ping_task(mux: Weak<HostMux>) {
             return;
         }
         if mux
-            .outbound
+            .outbound_high
             .send(MuxFrame {
                 channel: 0,
                 kind: MuxKind::Ping,
@@ -665,6 +733,7 @@ type SendFuture = Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
 pub struct MuxStream {
     mux: Arc<HostMux>,
     channel: u32,
+    priority: Arc<AtomicU8>,
     inbound: mpsc::UnboundedReceiver<Vec<u8>>,
     pending: Vec<u8>,
     pending_at: usize,
@@ -677,6 +746,18 @@ pub struct MuxStream {
 impl MuxStream {
     pub fn channel(&self) -> u32 {
         self.channel
+    }
+
+    pub fn set_priority(&self, priority: StreamPriority) {
+        self.priority.store(priority as u8, Ordering::Relaxed);
+    }
+
+    pub fn priority(&self) -> StreamPriority {
+        StreamPriority::from_u8(self.priority.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn priority_handle(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.priority)
     }
 }
 
@@ -725,7 +806,10 @@ impl AsyncWrite for MuxStream {
                 kind: MuxKind::Data,
                 payload: data[..len].to_vec(),
             };
-            let outbound = self.mux.outbound.clone();
+            let outbound = match self.priority() {
+                StreamPriority::High => self.mux.outbound_high.clone(),
+                StreamPriority::Background => self.mux.outbound_background.clone(),
+            };
             self.sending = Some((
                 Box::pin(async move { outbound.send(frame).await.is_ok() }),
                 len,

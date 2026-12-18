@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createSupervisorChatClient } from "../../lib/supervisorChat";
+import { createFakeChatTransport } from "../../lib/supervisorChatFake";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
@@ -460,5 +462,69 @@ describe("DesktopSupervisorWorkspace", () => {
     expect(headings[0].id).not.toBe(headings[1].id);
     expect(regions[0].getAttribute("aria-labelledby")).toBe(headings[0].id);
     expect(regions[1].getAttribute("aria-labelledby")).toBe(headings[1].id);
+  });
+});
+
+describe("DesktopSupervisorWorkspace chat", () => {
+  async function chatFixture() {
+    const fake = createFakeChatTransport();
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan" } });
+    fake.calls.splice(0);
+    return { fake, chat: { client: createSupervisorChatClient(fake) } };
+  }
+
+  it("mounts supervisor chat in the workspace and sends through its client", async () => {
+    const { fake, chat } = await chatFixture();
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} />);
+
+    const section = screen.getByTestId("supervisor-chat-section");
+    expect(within(section).getByTestId("supervisor-chat-surface").dataset.variant).toBe("desktop");
+    fireEvent.click(await within(section).findByTestId("chat-thread-row"));
+    await within(section).findByTestId("chat-turns-empty");
+    fireEvent.change(within(section).getByTestId("chat-composer-input"), { target: { value: "status?" } });
+    fireEvent.click(within(section).getByTestId("chat-send"));
+
+    expect(await within(section).findByText("echo: status?")).toBeInTheDocument();
+    expect(fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(1);
+  });
+
+  it("keeps chat and memory usable in a read-only view but blocks new threads with the reason", async () => {
+    const { fake, chat } = await chatFixture();
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} readOnly />);
+
+    expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
+    const section = screen.getByTestId("supervisor-chat-section");
+    expect(await within(section).findByTestId("chat-new-thread")).toBeDisabled();
+    expect(within(section).getByTestId("chat-new-thread-reason")).toHaveTextContent("unreachable");
+
+    fireEvent.click(await within(section).findByTestId("chat-thread-row"));
+    await within(section).findByTestId("chat-turns-empty");
+    expect(within(section).getByTestId("chat-composer-input")).toBeEnabled();
+
+    fireEvent.click(within(section).getByTestId("chat-memory-button"));
+    await within(section).findByTestId("memory-empty");
+    fireEvent.change(within(section).getByTestId("memory-remember-input"), { target: { value: "Prefer short reviews" } });
+    fireEvent.click(within(section).getByTestId("memory-remember-submit"));
+    expect(await within(section).findByTestId("memory-row")).toHaveTextContent("Prefer short reviews");
+    expect(fake.calls.some((op) => op.op === "createThread")).toBe(false);
+  });
+
+  it("names the host's own reason for blocking new threads", async () => {
+    const { chat } = await chatFixture();
+    render(
+      <DesktopSupervisorWorkspace
+        snapshot={panelSnapshotFixture}
+        actions={actionsMock()}
+        nowMs={NOW}
+        chat={{ ...chat, holderUnavailableReason: "mac-studio is unreachable" }}
+      />,
+    );
+    expect(await screen.findByTestId("chat-new-thread-reason")).toHaveTextContent("mac-studio is unreachable");
+    expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
+  });
+
+  it("renders no chat section without a chat client", () => {
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} />);
+    expect(screen.queryByTestId("supervisor-chat-section")).toBeNull();
   });
 });

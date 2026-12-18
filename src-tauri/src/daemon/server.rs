@@ -38,7 +38,7 @@ use crate::worktree::WorktreeIdentity;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 #[cfg(unix)]
@@ -2448,6 +2448,12 @@ pub(crate) struct EffectiveReport {
 /// name. The inverse direction clears a launcher this daemon cannot prove, so a replayed or
 /// hand-written `maho`+`mhc` report cannot claim omo's store semantics on the strength of the field
 /// alone; admission re-derives it from the pane's own process when the pane really is `mhc`-owned.
+///
+/// When no process walk is available (a machine pane, or a walk that found no agent), an `omo`
+/// report carrying the `mhc` launcher is still `maho`'s: that pairing is what the Ferryx extension
+/// built into `mhc` sends, and omo's own extension never sends a launcher. The name moves, the
+/// unproven launcher is dropped exactly as for an unproven `maho` claim, and a walk that proved a
+/// different owner (a genuine `omo` parent) keeps the report's `omo`.
 pub(crate) fn effective_report(
     reported_agent: &str,
     provider: Option<AgentProviderSession>,
@@ -2460,6 +2466,17 @@ pub(crate) fn effective_report(
             agent: "maho".into(),
             provider: provider.map(with_mhc_launcher),
         },
+        "omo"
+            if owner == OwnerProof::None
+                && provider.as_ref().is_some_and(|provider| {
+                    provider.launcher == Some(crate::daemon::protocol::AgentLauncher::Mhc)
+                }) =>
+        {
+            EffectiveReport {
+                agent: "maho".into(),
+                provider: provider.map(without_launcher),
+            }
+        }
         "maho" if owns => EffectiveReport {
             agent,
             provider: provider.map(with_mhc_launcher),
@@ -5494,11 +5511,26 @@ pub(crate) struct SequencedStream {
     pub(crate) hub: Arc<TerminalOutputHub>,
 }
 
-/// What one attach stream asked for: no output frames, and binary instead of JSON framing.
+/// What one attach stream asked for: no output frames, binary instead of JSON framing, and
+/// replays without their flat history.
 #[derive(Clone, Copy)]
 struct StreamMode {
     control_only: bool,
     binary_output: bool,
+    history_as_segments: bool,
+}
+
+/// Whether `ranges` cover `[0, len)` end to end, so the segments sliced from them carry every byte
+/// of the flat history they were cut from.
+fn ranges_tile(ranges: &[crate::terminal::output_hub::HistoryRange], len: usize) -> bool {
+    let mut next = 0;
+    for range in ranges {
+        if range.start != next || range.end < range.start {
+            return false;
+        }
+        next = range.end;
+    }
+    next == len
 }
 
 /// What `pump_sequenced_stream_inner` streams besides the session output itself.
@@ -5513,6 +5545,9 @@ struct StreamOptions {
     control_only: bool,
     /// Write binary frames instead of JSON lines; set only for an attach whose `AttachOk` said so.
     binary_output: bool,
+    /// Leave a lag replay's flat history out when its segments tile it (see
+    /// `Attach::history_as_segments`).
+    history_as_segments: bool,
     /// Screen readings for a pane that renders the stream (see [`ScreenReadings`]).
     screen: Option<ScreenReadings>,
 }
@@ -5588,54 +5623,143 @@ impl ScreenReadings {
     }
 }
 
+#[derive(Default)]
+struct StreamAttachmentState {
+    counts: HashMap<String, crate::daemon::protocol::StreamAttachmentCounts>,
+    grid_viewers: HashMap<String, usize>,
+    /// Sessions whose desktop native surface is currently background-detached (hidden) while
+    /// keeping its daemon `Attach` stream alive for instant tab-switch reattach.
+    desktop_hidden: HashSet<String>,
+}
+
 /// Live local attach streams per session, split by whether they carry output. `DescribeSession`
 /// reports it so a client can prove how many output-carrying streams a session really has.
 #[derive(Default)]
-struct StreamAttachmentRegistry(
-    Mutex<HashMap<String, crate::daemon::protocol::StreamAttachmentCounts>>,
-);
+struct StreamAttachmentRegistry(Mutex<StreamAttachmentState>);
 
 impl StreamAttachmentRegistry {
-    fn track(&self, session_id: &str, control_only: bool) -> StreamAttachmentGuard<'_> {
-        let mut counts = self.0.lock();
-        let entry = counts.entry(session_id.to_owned()).or_default();
-        if control_only {
-            entry.control += 1;
-        } else {
-            entry.output += 1;
+    fn track<'a>(
+        &'a self,
+        server: &'a DaemonServer,
+        session_id: &str,
+        control_only: bool,
+    ) -> StreamAttachmentGuard<'a> {
+        {
+            let mut state = self.0.lock();
+            let entry = state.counts.entry(session_id.to_owned()).or_default();
+            if control_only {
+                entry.control += 1;
+            } else {
+                entry.output += 1;
+            }
+        }
+        if !control_only {
+            server.sync_remote_output_demand(session_id);
         }
         StreamAttachmentGuard {
-            registry: self,
+            server,
             session_id: session_id.to_owned(),
             control_only,
         }
     }
 
+    fn track_grid<'a>(&'a self, server: &'a DaemonServer, session_id: &str) -> GridViewerGuard<'a> {
+        {
+            let mut state = self.0.lock();
+            *state.grid_viewers.entry(session_id.to_owned()).or_insert(0) += 1;
+        }
+        server.sync_remote_output_demand(session_id);
+        GridViewerGuard {
+            server,
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    fn set_desktop_visibility(&self, session_id: &str, visible: bool) {
+        let mut state = self.0.lock();
+        if visible {
+            state.desktop_hidden.remove(session_id);
+        } else {
+            state.desktop_hidden.insert(session_id.to_owned());
+        }
+    }
+
+    fn clear_session(&self, session_id: &str) {
+        self.0.lock().desktop_hidden.remove(session_id);
+    }
+
+    fn has_active_viewer(&self, session_id: &str, active_selection: Option<&str>) -> bool {
+        if active_selection == Some(session_id) {
+            return true;
+        }
+        let state = self.0.lock();
+        if state.grid_viewers.get(session_id).copied().unwrap_or(0) > 0 {
+            return true;
+        }
+        let output_streams = state.counts.get(session_id).map(|c| c.output).unwrap_or(0);
+        if state.desktop_hidden.contains(session_id) {
+            output_streams > 1
+        } else {
+            output_streams > 0
+        }
+    }
+
     fn counts(&self, session_id: &str) -> crate::daemon::protocol::StreamAttachmentCounts {
-        self.0.lock().get(session_id).copied().unwrap_or_default()
+        self.0
+            .lock()
+            .counts
+            .get(session_id)
+            .copied()
+            .unwrap_or_default()
     }
 }
 
 /// Counts one attach stream for as long as its pump runs.
 struct StreamAttachmentGuard<'a> {
-    registry: &'a StreamAttachmentRegistry,
+    server: &'a DaemonServer,
     session_id: String,
     control_only: bool,
 }
 
 impl Drop for StreamAttachmentGuard<'_> {
     fn drop(&mut self) {
-        let mut counts = self.registry.0.lock();
-        if let Some(entry) = counts.get_mut(&self.session_id) {
-            if self.control_only {
-                entry.control = entry.control.saturating_sub(1);
-            } else {
-                entry.output = entry.output.saturating_sub(1);
-            }
-            if entry.output == 0 && entry.control == 0 {
-                counts.remove(&self.session_id);
+        {
+            let mut state = self.server.stream_attachments.0.lock();
+            if let Some(entry) = state.counts.get_mut(&self.session_id) {
+                if self.control_only {
+                    entry.control = entry.control.saturating_sub(1);
+                } else {
+                    entry.output = entry.output.saturating_sub(1);
+                }
+                if entry.output == 0 && entry.control == 0 {
+                    state.counts.remove(&self.session_id);
+                }
             }
         }
+        if !self.control_only {
+            self.server.sync_remote_output_demand(&self.session_id);
+        }
+    }
+}
+
+/// Counts one `SubscribeGrid` stream for as long as it runs.
+struct GridViewerGuard<'a> {
+    server: &'a DaemonServer,
+    session_id: String,
+}
+
+impl Drop for GridViewerGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.server.stream_attachments.0.lock();
+            if let Some(count) = state.grid_viewers.get_mut(&self.session_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.grid_viewers.remove(&self.session_id);
+                }
+            }
+        }
+        self.server.sync_remote_output_demand(&self.session_id);
     }
 }
 
@@ -6172,6 +6296,9 @@ impl DaemonServer {
                     });
                 }),
             ));
+            // Supervisor chat on every lease role: the memory store, the chat outbox driver and
+            // the memory exchange driver.
+            crate::hub_runtime::spawn_chat_runtime(&remote_state);
             // A session's state transition (a new session included) reaches the desktop panel as
             // `panel.session` with its fresh fleet entry, as owner machine sockets get it. It goes
             // straight to the desktop, not the owner channel, which machine sockets also forward.
@@ -6534,6 +6661,26 @@ impl DaemonServer {
         }
     }
 
+    fn sync_remote_output_demand(&self, session_id: &str) {
+        let active_selection = self
+            .remote_state
+            .active_selection
+            .read()
+            .as_ref()
+            .and_then(|sel| sel.session_id.clone());
+        let demand = if self
+            .stream_attachments
+            .has_active_viewer(session_id, active_selection.as_deref())
+        {
+            crate::terminal::remote::OutputDemand::Active
+        } else {
+            crate::terminal::remote::OutputDemand::Background
+        };
+        self.terminal_service
+            .remote()
+            .set_output_demand(session_id, demand);
+    }
+
     async fn capabilities(&self, is_local: bool) -> Vec<String> {
         let mut capabilities: Vec<String> = capability_vector(is_local, Target::current())
             .into_iter()
@@ -6572,6 +6719,7 @@ impl DaemonServer {
         }
         capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::SUPERVISOR_CHAT_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
@@ -7777,10 +7925,14 @@ impl DaemonServer {
                     )
                     .await;
                 drop(daemon);
-                if !report.paired.is_empty() || !report.skipped.is_empty() {
+                if !report.paired.is_empty()
+                    || !report.skipped.is_empty()
+                    || !report.forgotten.is_empty()
+                {
                     tracing::info!(
                         paired = ?report.paired,
                         skipped = ?report.skipped.iter().map(|skip| (&skip.machine_id, &skip.code)).collect::<Vec<_>>(),
+                        forgotten = ?report.forgotten,
                         "account machine reconcile"
                     );
                 }
@@ -10067,6 +10219,8 @@ impl DaemonServer {
                         req.as_ref(),
                         Ok(DaemonRequest::SupervisorRequestV1 { .. } | DaemonRequest::SupervisorConverseV1 { .. })
                     )
+                        // A pane process may read supervisor chat, never send or write as the owner.
+                        || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorChatV1 { op }) if op.mutates())
                         || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorDispatch { request }) if request.mutates())
                         || matches!(
                             req.as_ref(),
@@ -11124,6 +11278,7 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::Close { session_id }) => {
+                    self.stream_attachments.clear_session(&session_id);
                     #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                     let tok = super::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");
                     if self.session_router.is_local_session(&session_id) {
@@ -11247,6 +11402,7 @@ impl DaemonServer {
                     control_only,
                     binary_output,
                     handles_vt_queries,
+                    history_as_segments,
                 }) => {
                     // Correct a retained identity the pane's process contradicts before the
                     // subscriber's snapshot is taken, so a reloaded `mhc` pane is labelled correctly
@@ -11328,13 +11484,20 @@ impl DaemonServer {
                                         bytes: history_flat.slice(r.start..r.end),
                                     })
                                     .collect();
+                                // A client that asked for the history once gets it as the segments
+                                // alone, provided they carry every byte of it.
+                                let history = if history_as_segments && ranges_tile(&history_ranges, history_flat.len()) {
+                                    Bytes::new()
+                                } else {
+                                    history_flat
+                                };
                                 let resp = DaemonResponse::AttachOk {
                                     epoch: self.epoch,
                                     session_id: session_id.clone(),
                                     start_sequence: attachment.snapshot.history_start_sequence,
                                     end_sequence: attachment.snapshot.history_end_sequence,
                                     gap: attachment.snapshot.gap,
-                                    history: history_flat,
+                                    history,
                                     pty_cols,
                                     pty_rows,
                                     history_segments,
@@ -11344,7 +11507,7 @@ impl DaemonServer {
                                 };
                                 // Counted before the answer is written, so a client that has its attach
                                 // answer already sees this stream in `DescribeSession`.
-                                let _attachment_guard = self.stream_attachments.track(&session_id, control_only);
+                                let _attachment_guard = self.stream_attachments.track(self, &session_id, control_only);
                                 let _query_owner_guard = query_ownership._guard;
                                 let mut resp_json = serde_json::to_string(&resp).unwrap();
                                 resp_json.push('\n');
@@ -11369,7 +11532,7 @@ impl DaemonServer {
                                     Some(agent_subscription),
                                     Some(&mut reader),
                                     exit_status,
-                                    StreamMode { control_only, binary_output },
+                                    StreamMode { control_only, binary_output, history_as_segments },
                                 )
                                 .await;
                                 return;
@@ -12083,6 +12246,22 @@ impl DaemonServer {
                         },
                     }
                 }
+                Ok(DaemonRequest::SupervisorChatV1 { op }) => {
+                    match crate::hub_runtime::chat_dispatch::handle(
+                        self.remote_state(),
+                        op,
+                        ferryx_hub::supervisor_chat::ops::ChatCaller::Owner,
+                    )
+                    .await
+                    {
+                        Ok(value) => DaemonResponse::SupervisorChatOk { value },
+                        Err(failure) => DaemonResponse::Error {
+                            message: failure.message.clone(),
+                            code: Some(failure.code.clone()),
+                            details: Some(failure.to_json()),
+                        },
+                    }
+                }
                 Ok(DaemonRequest::SupervisorSetup { request }) => {
                     match crate::hub_runtime::supervisor_setup(self.remote_state(), request).await {
                         Ok(value) => DaemonResponse::SupervisorSetupOk { value },
@@ -12339,7 +12518,22 @@ impl DaemonServer {
                     if let Some(path) = ssh_store_path {
                         *self.remote_state.ssh_store_path.write() = Some(path);
                     }
+                    let prev_session_id = self
+                        .remote_state
+                        .active_selection
+                        .read()
+                        .as_ref()
+                        .and_then(|sel| sel.session_id.clone());
+                    let next_session_id = selection.as_ref().and_then(|sel| sel.session_id.clone());
                     self.remote_state.set_active_selection_opt(selection);
+                    if let Some(prev) = prev_session_id.as_deref() {
+                        if Some(prev) != next_session_id.as_deref() {
+                            self.sync_remote_output_demand(prev);
+                        }
+                    }
+                    if let Some(next) = next_session_id.as_deref() {
+                        self.sync_remote_output_demand(next);
+                    }
                     DaemonResponse::RemoteSetActiveSelectionOk
                 }
                 Ok(DaemonRequest::RemoteGetActiveSelection) => {
@@ -12349,6 +12543,12 @@ impl DaemonServer {
                 Ok(DaemonRequest::RemoteSetWindowFocused { focused }) => {
                     self.remote_state.set_desktop_window_focused(focused);
                     DaemonResponse::RemoteSetWindowFocusedOk
+                }
+                Ok(DaemonRequest::SetSessionVisibility { session_id, visible }) => {
+                    self.stream_attachments
+                        .set_desktop_visibility(&session_id, visible);
+                    self.sync_remote_output_demand(&session_id);
+                    DaemonResponse::SetSessionVisibilityOk
                 }
                 Ok(DaemonRequest::SessionMute { session_ref, muted }) => {
                     match self.remote_state.set_session_push_muted(&session_ref, muted).await {
@@ -12787,11 +12987,14 @@ impl DaemonServer {
                             }
                             return;
                         };
+                        let _grid_guard = self.stream_attachments.track_grid(self, &session_id);
                         let mut subscriber = crate::remote::mirror::GridSubscriber::new(cols, rows);
                         let Ok(mut ok) = serde_json::to_vec(&DaemonResponse::SubscribeGridOk) else { return; };
                         ok.push(b'\n');
                         if write_half.write_all(&ok).await.is_err() { return; }
                         let mut control = String::new();
+                        // The output stream closed after output this subscriber has not seen yet.
+                        let mut closed = false;
                         loop {
                             let frame = match hub.grid_frame(&session_id, &mut subscriber) {
                                 Ok(frame) => frame,
@@ -12800,6 +13003,7 @@ impl DaemonServer {
                             let Ok(mut json) = serde_json::to_vec(&frame) else { return; };
                             json.push(b'\n');
                             if write_half.write_all(&json).await.is_err() || write_half.flush().await.is_err() { return; }
+                            if closed { return; }
                             control.clear();
                             tokio::select! {
                                 read = reader.read_line(&mut control) => {
@@ -12809,7 +13013,19 @@ impl DaemonServer {
                                 }
                                 chunk = output.recv() => {
                                     match chunk {
-                                        Ok(_) => {},
+                                        // Output already queued is folded into the same frame: the
+                                        // mirror holds it all, so one frame covers the burst.
+                                        Ok(_) => loop {
+                                            match output.try_recv() {
+                                                Ok(_) => {}
+                                                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => subscriber.invalidate(),
+                                                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                                                    closed = true;
+                                                    break;
+                                                }
+                                            }
+                                        },
                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => subscriber.invalidate(),
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                                     }
@@ -14613,6 +14829,7 @@ impl DaemonServer {
                 status_source,
                 control_only: mode.control_only,
                 binary_output: mode.binary_output,
+                history_as_segments: mode.history_as_segments,
                 screen,
             },
         )
@@ -14641,6 +14858,7 @@ impl DaemonServer {
                 status_source: None,
                 control_only: false,
                 binary_output: false,
+                history_as_segments: false,
                 screen: None,
             },
         )
@@ -14664,6 +14882,7 @@ impl DaemonServer {
             mut status_source,
             control_only,
             binary_output,
+            history_as_segments,
             mut screen,
         } = options;
         let SequencedStream {
@@ -14671,7 +14890,21 @@ impl DaemonServer {
             mut rx,
             hub,
         } = stream;
-        let mut writer = BufWriter::new(writer);
+        // The drain below stops absorbing chunks once a batch reaches this many bytes.
+        const BATCH_FLUSH_BUDGET_BYTES: usize = 64 * 1024;
+        // A batch is at most the budget plus one more PTY read (16 KiB) and its binary frame
+        // prefix. Sized for that, the whole batch leaves in one write; the default 8 KiB buffer
+        // sent every chunk of 8 KiB or more as a header write plus a payload write and never
+        // coalesced a burst. A control stream writes no output, so it keeps the small buffer.
+        let writer_capacity = if control_only {
+            8 * 1024
+        } else {
+            BATCH_FLUSH_BUDGET_BYTES
+                + 16 * 1024
+                + crate::daemon::protocol::BINARY_STREAM_HEADER_BYTES
+                + 8
+        };
+        let mut writer = BufWriter::with_capacity(writer_capacity, writer);
         // Reused serialization buffer: one allocation serves the whole stream instead of a
         // fresh String per frame (audit H2: optimized payload encoding). Shrink back after a
         // large burst or lag-snapshot frame so one spike cannot pin megabytes per subscriber.
@@ -14996,7 +15229,6 @@ impl DaemonServer {
                     // chunks into the buffered writer before flushing, so a burst costs one
                     // flush per batch instead of one per chunk. Flushing when the queue is
                     // empty keeps interactive latency at a single batch interval.
-                    const BATCH_FLUSH_BUDGET_BYTES: usize = 64 * 1024;
                     let mut batched_bytes = first_bytes;
                     let mut write_failed = false;
                     while batched_bytes < BATCH_FLUSH_BUDGET_BYTES {
@@ -15080,13 +15312,22 @@ impl DaemonServer {
                                 bytes: lag_history.slice(r.start..r.end),
                             })
                             .collect();
+                        // A client that asked for the history once gets it as the segments alone,
+                        // provided they carry every byte of it.
+                        let history = if history_as_segments
+                            && ranges_tile(&history_ranges, lag_history.len())
+                        {
+                            Bytes::new()
+                        } else {
+                            lag_history
+                        };
                         let msg = DaemonStreamMessage::Lagged {
                             session_id: Cow::Borrowed(&session_id),
                             requested_after_sequence,
                             available_from_sequence,
                             start_sequence: att.snapshot.history_start_sequence,
                             end_sequence: att.snapshot.history_end_sequence,
-                            history: lag_history,
+                            history,
                             segments,
                             replay_is_delta: Some(
                                 requested_cursor.is_some() && att.snapshot.gap.is_none(),
@@ -17026,6 +17267,7 @@ mod tests {
                     control_only: false,
                     binary_output: false,
                     handles_vt_queries: false,
+                    history_as_segments: false,
                 },
             ] {
                 let attaching = matches!(request, DaemonRequest::Attach { .. });
@@ -17335,6 +17577,7 @@ mod tests {
                 status_source: None,
                 control_only: false,
                 binary_output: true,
+                history_as_segments: false,
                 screen: None,
             },
         ));
@@ -17382,6 +17625,72 @@ mod tests {
             .await
             .expect("pump completed")
             .expect("pump succeeded");
+    }
+
+    /// A burst of PTY reads leaves a binary stream in one write. With the default 8 KiB buffer
+    /// every 16 KiB chunk cost a header write plus a payload write, so the flush budget never
+    /// coalesced anything.
+    #[tokio::test]
+    async fn binary_stream_pump_writes_a_burst_in_one_write() {
+        struct CountingWriter(Arc<Mutex<Vec<usize>>>);
+        impl tokio::io::AsyncWrite for CountingWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.0.lock().push(buf.len());
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        const CHUNK: usize = 16 * 1024;
+        let hub = Arc::new(TerminalOutputHub::new(1024 * 1024));
+        let rx = hub.register_session("burst");
+        for _ in 0..4 {
+            hub.publish("burst", vec![b'x'; CHUNK]);
+        }
+        hub.remove_session("burst");
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        DaemonServer::pump_sequenced_stream_inner(
+            SequencedStream {
+                session_id: "burst".to_string(),
+                rx,
+                hub,
+            },
+            CountingWriter(Arc::clone(&writes)),
+            None,
+            None::<tokio::io::Empty>,
+            StreamOptions {
+                incarnation: None,
+                exit_status: None,
+                status_source: None,
+                control_only: false,
+                binary_output: true,
+                history_as_segments: false,
+                screen: None,
+            },
+        )
+        .await;
+
+        let writes = writes.lock();
+        // The four chunks in one write, then the exit frame.
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert!(writes[0] >= 4 * CHUNK, "{writes:?}");
     }
 
     #[tokio::test]
@@ -19315,6 +19624,7 @@ mod tests {
                     control_only: false,
                     binary_output: false,
                     handles_vt_queries: false,
+                    history_as_segments: false,
                 },
             ] {
                 let mut frame = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
@@ -20477,6 +20787,7 @@ mod tests {
             control_only: false,
             binary_output: false,
             handles_vt_queries: false,
+            history_as_segments: false,
         };
         let mut attach_json = serde_json::to_string(&attach).unwrap();
         attach_json.push('\n');
@@ -20554,6 +20865,7 @@ mod tests {
                 control_only: false,
                 binary_output: false,
                 handles_vt_queries: false,
+                history_as_segments: false,
             })
             .unwrap();
             attach_json.push('\n');
@@ -20655,6 +20967,7 @@ mod tests {
                     control_only: false,
                     binary_output: binary,
                     handles_vt_queries: false,
+                    history_as_segments: false,
                 },
             ] {
                 let mut json = serde_json::to_string(&request).unwrap();
@@ -20721,6 +21034,180 @@ mod tests {
                 .expect("attach task ends")
                 .expect("attach task succeeds");
         }
+    }
+
+    /// An attach that asks for its history once gets an empty flat history and segments that
+    /// carry all of it; an attach that does not ask (an older client) still gets both.
+    #[tokio::test]
+    async fn attach_leaves_the_flat_history_out_only_when_asked() {
+        let server = Arc::new(DaemonServer::new());
+        let repo = init_test_git_repo();
+        server
+            .handle_register_workspace("default", repo.path().to_str().unwrap())
+            .unwrap();
+        let session_id = server
+            .handle_spawn(
+                "req-history-as-segments",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: Some("/bin/sh".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // Two geometries, so the replay has two segments.
+        let hub = server.terminal_service().output_hub();
+        hub.publish(&session_id, b"SEGMENT-ONE\r\n".to_vec());
+        hub.record_resize(&session_id, 100, 30);
+        hub.publish(&session_id, b"SEGMENT-TWO\r\n".to_vec());
+
+        for once in [false, true] {
+            let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+            let server_clone = Arc::clone(&server);
+            let server_task = tokio::spawn(async move {
+                server_clone.handle_client(server_stream).await;
+            });
+            let (read_half, mut write_half) = tokio::io::split(client_stream);
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            for request in [
+                DaemonRequest::Handshake {
+                    version: DAEMON_PROTOCOL_VERSION,
+                    token: None,
+                },
+                DaemonRequest::Attach {
+                    session_id: session_id.clone(),
+                    after_sequence: None,
+                    control_only: false,
+                    binary_output: false,
+                    handles_vt_queries: false,
+                    history_as_segments: once,
+                },
+            ] {
+                let mut json = serde_json::to_string(&request).unwrap();
+                json.push('\n');
+                write_half.write_all(json.as_bytes()).await.unwrap();
+                write_half.flush().await.unwrap();
+                line.clear();
+                tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                    .await
+                    .expect("response within bound")
+                    .unwrap();
+            }
+            let response: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+            let (history, segments) = match response {
+                DaemonResponse::AttachOk {
+                    history,
+                    history_segments,
+                    ..
+                } => (history, history_segments),
+                _ => panic!("once={once}: {line}"),
+            };
+            let tiled: Vec<u8> = segments
+                .iter()
+                .flat_map(|segment| segment.bytes.iter().copied())
+                .collect();
+            let text = String::from_utf8_lossy(&tiled);
+            assert!(
+                text.contains("SEGMENT-ONE") && text.contains("SEGMENT-TWO"),
+                "once={once}: {line}"
+            );
+            assert!(segments.len() >= 2, "once={once}: {line}");
+            if once {
+                assert!(history.is_empty(), "{line}");
+            } else {
+                assert_eq!(history.as_ref(), tiled.as_slice(), "{line}");
+            }
+            drop(reader);
+            drop(write_half);
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("attach task ends")
+                .expect("attach task succeeds");
+        }
+        server
+            .terminal_service()
+            .close_session(&session_id)
+            .await
+            .unwrap();
+    }
+
+    /// Output queued behind a grid frame is folded into the next frame. One frame per chunk left
+    /// the subscriber still reading stale frames for the burst after newer output arrived.
+    #[tokio::test]
+    async fn subscribe_grid_folds_queued_output_into_one_frame() {
+        let server = Arc::new(DaemonServer::new_with_paths(None, None));
+        let hub = Arc::clone(server.terminal_service().output_hub());
+        hub.register_session("grid-burst");
+        let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+        let server_clone = Arc::clone(&server);
+        let server_task = tokio::spawn(async move {
+            server_clone.handle_client(server_stream).await;
+        });
+        let (read_half, mut write_half) = tokio::io::split(client_stream);
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        for request in [
+            DaemonRequest::Handshake {
+                version: DAEMON_PROTOCOL_VERSION,
+                token: None,
+            },
+            DaemonRequest::SubscribeGrid {
+                session_id: "grid-burst".into(),
+                cols: 80,
+                rows: 24,
+            },
+        ] {
+            let mut json = serde_json::to_string(&request).unwrap();
+            json.push('\n');
+            write_half.write_all(json.as_bytes()).await.unwrap();
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("response within bound")
+                .unwrap();
+        }
+        let response: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+        assert!(
+            matches!(response, DaemonResponse::SubscribeGridOk),
+            "{line}"
+        );
+        // The initial frame.
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("initial frame within bound")
+            .unwrap();
+
+        // The whole burst is queued before the daemon runs again.
+        for index in 0..5 {
+            hub.publish("grid-burst", format!("BURST-{index}\r\n").into_bytes());
+        }
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("burst frame within bound")
+            .unwrap();
+        assert!(line.contains("BURST-4"), "{line}");
+        hub.publish("grid-burst", b"AFTER-BURST\r\n".to_vec());
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("next frame within bound")
+            .unwrap();
+        assert!(line.contains("AFTER-BURST"), "{line}");
+
+        drop(reader);
+        drop(write_half);
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("grid task ends")
+            .expect("grid task succeeds");
     }
 
     /// Todo 27: the pane's agent state comes from the daemon. A scripted fake agent on a real PTY,
@@ -20795,6 +21282,7 @@ mod tests {
                 control_only: false,
                 binary_output: false,
                 handles_vt_queries: false,
+                history_as_segments: false,
             },
         ] {
             let mut json = serde_json::to_string(&request).unwrap();
@@ -22349,6 +22837,7 @@ mod instance_lock_deadline_tests {
                     StreamMode {
                         control_only: false,
                         binary_output: false,
+                        history_as_segments: false,
                     },
                 )
                 .await;
@@ -22444,6 +22933,32 @@ mod identity_admission_tests {
             assert_eq!(resolved.agent, "omo");
             assert_eq!(resolved.provider.unwrap().launcher, None);
         }
+        // A walk that proved a genuine omo owner keeps omo even when the report names mhc.
+        let omo_owned = effective_report(
+            "omo",
+            Some(report_provider(Some(AgentLauncher::Mhc))),
+            OwnerProof::Other("omo"),
+        );
+        assert_eq!(omo_owned.agent, "omo");
+    }
+
+    #[test]
+    fn an_unproven_omo_report_with_the_mhc_launcher_becomes_maho() {
+        // mhc's built-in Ferryx extension reports `omo` + launcher `mhc`; a machine pane has no
+        // local process walk, so the report itself is the only witness.
+        let resolved = effective_report(
+            "omo",
+            Some(report_provider(Some(AgentLauncher::Mhc))),
+            OwnerProof::None,
+        );
+        assert_eq!(resolved.agent, "maho");
+        assert_eq!(
+            resolved
+                .provider
+                .expect("the provider is preserved")
+                .launcher,
+            None
+        );
     }
 
     #[test]

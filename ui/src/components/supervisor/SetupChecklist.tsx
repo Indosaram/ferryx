@@ -5,12 +5,15 @@ import { AlertCircle, Check, Circle, Loader2 } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
-import { setupChecklist, type SetupChecklistState, type SetupStatus } from "../../lib/supervisorSetupModel";
+import type { HarnessView } from "../../lib/supervisorChatTypes";
+import { setupChecklist, type SetupChecklistRow, type SetupChecklistState, type SetupStatus } from "../../lib/supervisorSetupModel";
 
 export type SetupChecklistProps = {
   readonly status: SetupStatus;
   /** Shown at the end of the "Earlier jobs" row while jobs are waiting (the Adopt button). */
   readonly earlierJobsAction?: ReactNode;
+  /** The registered harnesses; with none, a row asks for an agent CLI and its key. Omit when unknown. */
+  readonly harnesses?: readonly HarnessView[] | null;
   readonly touch?: boolean;
   readonly className?: string;
 };
@@ -36,8 +39,18 @@ function StateIcon({ state, touch }: { state: SetupChecklistState; touch: boolea
   }
 }
 
-export function SetupChecklist({ status, earlierJobsAction, touch = false, className }: SetupChecklistProps) {
-  const rows = setupChecklist(status);
+type ChecklistRow = Omit<SetupChecklistRow, "id"> & { readonly id: SetupChecklistRow["id"] | "harness" };
+
+const HARNESS_ROW: ChecklistRow = {
+  id: "harness",
+  label: "Agent CLI",
+  state: "pending",
+  detail: "None registered; pick one and set its API key in this machine's shell",
+};
+
+export function SetupChecklist({ status, earlierJobsAction, harnesses, touch = false, className }: SetupChecklistProps) {
+  const noHarness = Array.isArray(harnesses) && !harnesses.some((harness) => harness.enabled);
+  const rows: readonly ChecklistRow[] = noHarness ? [...setupChecklist(status), HARNESS_ROW] : setupChecklist(status);
   return (
     <ul role="list" aria-label="Supervisor setup steps" data-testid="setup-checklist" className={cn("flex min-w-0 flex-col", className)}>
       {rows.map((row) => (

@@ -983,6 +983,7 @@ impl BridgeChildHandle {
 pub struct BridgeConnection {
     writer: Option<BufWriter<BridgeWriterStream>>,
     reader: Option<BufReader<BridgeReaderStream>>,
+    mux_priority: Option<Arc<std::sync::atomic::AtomicU8>>,
     child_guard: Option<BridgeChildGuard>,
     #[cfg(unix)]
     stderr_fd: Option<RawFd>,
@@ -1024,10 +1025,12 @@ impl BridgeConnection {
 
     /// One helper connection carried as a channel of the host's shared mux.
     pub(crate) fn from_mux_stream(stream: super::mux_client::MuxStream) -> Self {
+        let mux_priority = Some(stream.priority_handle());
         let (reader, writer) = tokio::io::split(stream);
         Self {
             writer: Some(BufWriter::new(BridgeWriterStream::Mux(writer))),
             reader: Some(BufReader::new(BridgeReaderStream::Mux(reader))),
+            mux_priority,
             child_guard: None,
             #[cfg(unix)]
             stderr_fd: None,
@@ -1300,6 +1303,7 @@ impl BridgeConnection {
         Ok(Self {
             writer: Some(BufWriter::new(BridgeWriterStream::Child(stdin))),
             reader: Some(BufReader::new(BridgeReaderStream::Child(stdout))),
+            mux_priority: None,
             child_guard: Some(guard()),
             #[cfg(unix)]
             stderr_fd,
@@ -1951,6 +1955,7 @@ impl BridgeConnection {
             Ok(Self {
                 writer: Some(BufWriter::new(BridgeWriterStream::Child(tokio_stdin))),
                 reader: Some(BufReader::new(stream)),
+                mux_priority: None,
                 child_guard: Some(child_guard),
                 stderr_fd: Some(stored_stderr_fd),
                 stderr_capture,
@@ -2051,6 +2056,7 @@ impl Drop for BridgeConnection {
 pub struct SshBridgeClient {
     pub(crate) control: Arc<Mutex<BridgeConnection>>,
     pub(crate) reader: Arc<Mutex<BridgeConnection>>,
+    pub(crate) reader_priority: Option<Arc<std::sync::atomic::AtomicU8>>,
     pub(crate) host_id: String,
     pub(crate) owner_id: String,
     pub(crate) epoch: Epoch,
@@ -2058,6 +2064,11 @@ pub struct SshBridgeClient {
 }
 
 impl SshBridgeClient {
+    pub fn set_reader_priority(&self, priority: super::mux_client::StreamPriority) {
+        if let Some(slot) = &self.reader_priority {
+            slot.store(priority as u8, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     /// Keeps both connections alive while they are quiet. A connection whose lock is held is
     /// carrying a request already (the reader's `pty.read` long poll, a control RPC), so it
     /// is skipped for that tick. The task ends with the last client clone or once a connection
@@ -2167,6 +2178,7 @@ impl SshBridgeClient {
             ));
         }
 
+        let reader_priority = reader.mux_priority.clone();
         let client = Self {
             host_id: handshake.host_id.clone(),
             owner_id: handshake.owner_id.clone(),
@@ -2174,6 +2186,7 @@ impl SshBridgeClient {
             handshake,
             control: Arc::new(Mutex::new(control)),
             reader: Arc::new(Mutex::new(reader)),
+            reader_priority,
         };
         client.start_keepalive();
         Ok(client)
@@ -2240,6 +2253,7 @@ impl SshBridgeClient {
             return Err(BridgeError::ConnectionClosed);
         }
 
+        let reader_priority = reader.mux_priority.clone();
         let client = Self {
             host_id: handshake.host_id.clone(),
             owner_id: handshake.owner_id.clone(),
@@ -2247,6 +2261,7 @@ impl SshBridgeClient {
             handshake,
             control: Arc::new(Mutex::new(control)),
             reader: Arc::new(Mutex::new(reader)),
+            reader_priority,
         };
         client.start_keepalive();
         Ok(client)
@@ -2524,6 +2539,7 @@ impl SshBridgeClient {
                 return Err(e);
             }
         };
+        let reader_priority = reader.mux_priority.clone();
         let client = Self {
             host_id: state.host_id,
             owner_id: state.owner_id,
@@ -2531,6 +2547,7 @@ impl SshBridgeClient {
             handshake: state.handshake,
             control: Arc::new(Mutex::new(control)),
             reader: Arc::new(Mutex::new(reader)),
+            reader_priority,
         };
         client.start_keepalive();
         Ok(client)
@@ -3052,6 +3069,7 @@ mod transfer_tests {
         let client = SshBridgeClient {
             control: Arc::new(Mutex::new(ctrl)),
             reader: Arc::new(Mutex::new(rdr)),
+            reader_priority: None,
             host_id: "test-host-id".into(),
             owner_id: "test-owner-id".into(),
             epoch: Epoch(12345),

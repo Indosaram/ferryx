@@ -1633,6 +1633,14 @@ pub mod viewer {
         ((ceiling / 2).max(ABR_MIN_BITRATE).min(ceiling), ceiling)
     }
 
+    pub fn abr_profile_for_route(route: &str) -> ferryx_rd_app::AbrProfile {
+        if route == "relay" {
+            ferryx_rd_app::AbrProfile::Relay
+        } else {
+            ferryx_rd_app::AbrProfile::Direct
+        }
+    }
+
     /// Route, host name and the frame channel for one session: the meta emitter shared by
     /// the Tauri commands and the bridge's route callback. Everything else it reports comes
     /// from [`ViewerShared`], so commands and the pipeline never hold two copies of a value.
@@ -3461,6 +3469,22 @@ pub mod viewer {
         }
 
         #[test]
+        fn route_selects_expected_abr_profile() {
+            assert_eq!(
+                abr_profile_for_route("relay"),
+                ferryx_rd_app::AbrProfile::Relay
+            );
+            assert_eq!(
+                abr_profile_for_route("direct"),
+                ferryx_rd_app::AbrProfile::Direct
+            );
+            assert_eq!(
+                abr_profile_for_route("ssh"),
+                ferryx_rd_app::AbrProfile::Direct
+            );
+        }
+
+        #[test]
         fn scale_permille_follows_mode_and_fits_the_viewport() {
             assert_eq!(
                 compute_scale_permille(5120, 2880, 1920, 1080, RdScaleMode::Fit),
@@ -4385,6 +4409,7 @@ pub mod commands {
         config.pairing_store_path = Some(store_path);
         let session = ClientSession::new(config)
             .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))?;
+        let _ = session.set_abr_profile(viewer::abr_profile_for_route(initial_route));
 
         let rd_session_id = uuid::Uuid::new_v4().to_string();
         let (bridge_stop, bridge_stopped) = tokio::sync::watch::channel(false);
@@ -4486,6 +4511,8 @@ pub mod commands {
                         host_id,
                         generation,
                         on_route: Some(Arc::new(move |route| {
+                            let _ = route_session
+                                .set_abr_profile(viewer::abr_profile_for_route(route.as_str()));
                             route_runtime.set_route(route.as_str());
                             route_runtime.emit_meta(&route_session);
                         })),

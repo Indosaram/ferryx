@@ -9,11 +9,9 @@ import {
   type SupervisorSnapshot,
 } from "../lib/supervisorModel";
 import {
-  moveRefusal,
   SUPERVISOR_STANDBY,
   type SupervisorCallResult,
   type SupervisorEnvelope,
-  type SupervisorMoveResult,
   type UnifiedSupervisorClient,
 } from "../lib/unifiedSupervisor";
 import {
@@ -73,17 +71,12 @@ function objectOf(value: unknown): Record<string, unknown> | null {
 }
 
 function errorOf(res: SupervisorHttpResponse): { code: string; message: string } {
-  const { code, message } = errorWithDetails(res);
-  return { code, message };
-}
-
-function errorWithDetails(res: SupervisorHttpResponse): { code: string; message: string; details: unknown } {
   const data = objectOf(decodeJson(res.body));
   // The machine API answers `{error: {code, message}}`; older routes answered `{code, message}`.
   const envelope = objectOf(data?.error) ?? data;
   const code = typeof envelope?.code === "string" && envelope.code ? envelope.code : (STATUS_CODES[res.status] ?? "HTTP_ERROR");
   const message = typeof envelope?.message === "string" && envelope.message ? envelope.message : `Supervisor request failed (${res.status})`;
-  return { code, message, details: envelope?.details ?? null };
+  return { code, message };
 }
 
 /** The holder a SUPERVISOR_STANDBY refusal names (`details` or the envelope itself). */
@@ -168,25 +161,6 @@ export async function startRemoteSupervisor(fetchLike: SupervisorFetch): Promise
   }
   if (res.status < 200 || res.status >= 300) return { kind: "error", ...errorOf(res), status: res.status };
   return { kind: "ok", started: objectOf(decodeJson(res.body))?.started === true };
-}
-
-/**
- * `POST /api/v1/supervisor/move` on the target machine, as `ferryx hub move-here [--force]` does:
- * the holder hands its checkpoint over and this machine becomes the account supervisor. A
- * refusal that only a forced move can pass carries the data-loss window in `details`.
- */
-export async function moveRemoteSupervisor(fetchLike: SupervisorFetch, force: boolean): Promise<SupervisorMoveResult> {
-  let res: SupervisorHttpResponse;
-  try {
-    res = await fetchLike("/api/v1/supervisor/move", postJson({ force }));
-  } catch (err) {
-    return { kind: "error", ...offline(err), status: null };
-  }
-  if (res.status < 200 || res.status >= 300) {
-    const { code, message, details } = errorWithDetails(res);
-    return moveRefusal(code, message, res.status, details);
-  }
-  return { kind: "ok", moved: objectOf(decodeJson(res.body))?.moved !== false };
 }
 
 export type AdoptArchivedResult =

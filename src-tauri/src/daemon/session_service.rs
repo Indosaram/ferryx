@@ -2301,18 +2301,29 @@ impl DaemonSessionService {
             if target.daemon_epoch.0 == 0 || target.daemon_epoch.0 > self.epoch {
                 return Err("STALE_EPOCH".into());
             }
-            let catalog = self
-                .workspace_service
-                .catalog
+            let catalog = &self.workspace_service.catalog;
+            if catalog
                 .try_lock_until(deadline)
                 .ok_or("MACHINE_SERVICE_UNAVAILABLE")?
-                .as_ref()
-                .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?
-                .clone();
-            let session = self.project_desktop_gui_session(
+                .is_err()
+            {
+                return Err("MACHINE_SERVICE_UNAVAILABLE".into());
+            }
+            // The projection reads one catalog row, so only that row is copied out under the
+            // lock; this check runs per output batch and per input frame, and used to clone the
+            // whole catalog each time.
+            let session = self.project_desktop_gui_session_with(
                 &target.session_id,
                 target.daemon_epoch,
-                &catalog,
+                |workspace_id| {
+                    let guard = catalog
+                        .try_lock_until(deadline)
+                        .ok_or("MACHINE_SERVICE_UNAVAILABLE")?;
+                    match &*guard {
+                        Ok(catalog) => Ok(catalog.workspaces.get(workspace_id).cloned()),
+                        Err(_) => Err("MACHINE_SERVICE_UNAVAILABLE".into()),
+                    }
+                },
             )?;
             if session.target != *target {
                 return Err("STALE_EPOCH".into());
@@ -2480,6 +2491,22 @@ impl DaemonSessionService {
         epoch: crate::scoped_contracts::Epoch,
         catalog: &crate::remote::workspace_catalog::Catalog,
     ) -> Result<crate::remote::machine_protocol::Session, String> {
+        self.project_desktop_gui_session_with(session_id, epoch, |workspace_id| {
+            Ok(catalog.workspaces.get(workspace_id).cloned())
+        })
+    }
+
+    /// [`Self::project_desktop_gui_session`] given only `catalog_row`, which returns the catalog
+    /// row of a workspace id.
+    fn project_desktop_gui_session_with<F>(
+        &self,
+        session_id: &str,
+        epoch: crate::scoped_contracts::Epoch,
+        catalog_row: F,
+    ) -> Result<crate::remote::machine_protocol::Session, String>
+    where
+        F: FnOnce(&str) -> Result<Option<crate::remote::workspace_catalog::CatalogRow>, String>,
+    {
         // Metadata publication is not loss of authority. The lock is only TRIED, never waited
         // on: this runs on the daemon's own runtime, and a contended read reports the typed
         // MACHINE_SERVICE_UNAVAILABLE the caller already treats as a partial inventory.
@@ -2587,10 +2614,9 @@ impl DaemonSessionService {
             });
         }
 
-        let catalog_row = catalog
-            .workspaces
-            .get(&meta.workspace_id)
-            .ok_or("SESSION_NOT_FOUND")?;
+        let Some(catalog_row) = catalog_row(&meta.workspace_id)? else {
+            return Err("SESSION_NOT_FOUND".into());
+        };
         if !matches!(
             catalog_row.availability,
             crate::remote::machine_protocol::Availability::Ready
@@ -2629,7 +2655,7 @@ impl DaemonSessionService {
         {
             path
         } else {
-            catalog_row.repo_root.clone()
+            catalog_row.repo_root
         };
 
         let canonical_cwd = std::fs::canonicalize(&meta.cwd).map_err(|_| "INVALID_PATH")?;
@@ -3598,7 +3624,11 @@ impl DaemonSessionService {
                 self.session_metadata.write().insert(id.clone(), meta);
             }
             let (restore_cols, restore_rows) = (record.descriptor.cols, record.descriptor.rows);
-            if let Err(error) = self.terminal_service.remote().restore(record.descriptor) {
+            if let Err(error) = self
+                .terminal_service
+                .remote()
+                .restore_background(record.descriptor)
+            {
                 tracing::warn!(%id, %error, "Skipping failed remote session restore");
                 self.session_router.remove_workspace(&id);
                 self.session_metadata.write().remove(&id);

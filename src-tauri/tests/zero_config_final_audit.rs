@@ -100,6 +100,7 @@ async fn authenticate(base: &str, id: &MachineIdentity) -> Ws {
         signature: sign_control_challenge(id, "relay", &challenge.nonce, challenge.timestamp)
             .unwrap(),
         timestamp: challenge.timestamp,
+        device_key: None,
     };
     socket
         .send(Message::Text(serde_json::to_string(&auth).unwrap().into()))

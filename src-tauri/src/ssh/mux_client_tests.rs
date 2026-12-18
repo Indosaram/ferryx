@@ -5,10 +5,14 @@ use std::time::Duration;
 
 const BOUND: Duration = Duration::from_secs(10);
 
-/// A mux with no transport behind it whose frames go to `outbound`.
-fn idle_mux(outbound: mpsc::Sender<MuxFrame>) -> Arc<HostMux> {
+/// A mux with no transport behind it whose frames go to the priority queues it is given.
+fn idle_mux(
+    outbound_high: mpsc::Sender<MuxFrame>,
+    outbound_background: mpsc::Sender<MuxFrame>,
+) -> Arc<HostMux> {
     Arc::new(HostMux {
-        outbound,
+        outbound_high,
+        outbound_background,
         channels: std::sync::Mutex::new(Channels {
             next_id: 1,
             inbound: HashMap::new(),
@@ -149,10 +153,67 @@ async fn callers_queued_behind_a_failed_dial_share_its_error() {
 }
 
 #[tokio::test]
+async fn open_stream_evicts_a_dead_cached_mux_and_redials() {
+    let key = test_key("dead-cached-mux");
+    // Construct a cached mux whose outbound channel is already closed while `dead` is still false:
+    // this reproduces the exact race where `is_alive()` returns true just before `open()` fails.
+    let (outbound_high, outbound_rx) = mpsc::channel(1);
+    let (outbound_background, _outbound_bg_rx) = mpsc::channel(1);
+    drop(outbound_rx);
+    let broken_mux = Arc::new(HostMux {
+        outbound_high,
+        outbound_background,
+        channels: std::sync::Mutex::new(Channels {
+            next_id: 1,
+            inbound: HashMap::new(),
+            open_streams: 0,
+            dead: false,
+            idle_since: None,
+            last_inbound: Instant::now(),
+        }),
+        _transport: std::sync::Mutex::new(None),
+    });
+    REGISTRY
+        .slots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key.clone(), Slot::Live(Arc::clone(&broken_mux)));
+
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dials_for_cb = Arc::clone(&dials);
+    let (fresh_high, _fresh_high_rx) = mpsc::channel(OUTBOUND_HIGH_DEPTH);
+    let (fresh_background, _fresh_background_rx) = mpsc::channel(OUTBOUND_BACKGROUND_DEPTH);
+    let fresh_mux = idle_mux(fresh_high, fresh_background);
+
+    let acquired = open_stream_with(key.clone(), || async move {
+        dials_for_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Arc::clone(&fresh_mux))
+    })
+    .await
+    .expect("must evict the dead cached mux and redial transparently");
+
+    assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        !broken_mux.alive(),
+        "evicted broken mux must be marked dead"
+    );
+    let Acquired::Stream(stream) = acquired else {
+        panic!("expected a live mux stream after redial");
+    };
+    assert_ne!(stream.channel(), 0, "the redialed mux hands out a real channel");
+    assert!(matches!(
+        existing_slot(&key),
+        Some(ExistingSlot::Live(live)) if Arc::ptr_eq(&live, &fresh_mux)
+    ));
+    invalidate_key(&key);
+}
+
+#[tokio::test]
 async fn open_waits_for_outbound_backpressure_and_release_delivers_close() {
-    let (outbound, mut outbound_rx) = mpsc::channel(1);
-    // Saturate the bounded outbound queue to simulate bursty traffic from other panes.
-    outbound
+    let (outbound_high, mut outbound_rx) = mpsc::channel(1);
+    let (outbound_background, _outbound_bg_rx) = mpsc::channel(1);
+    // Saturate the bounded high-priority outbound queue to simulate bursty traffic from active panes.
+    outbound_high
         .send(MuxFrame {
             channel: 99,
             kind: MuxKind::Data,
@@ -161,7 +222,7 @@ async fn open_waits_for_outbound_backpressure_and_release_delivers_close() {
         .await
         .unwrap();
 
-    let mux = idle_mux(outbound.clone());
+    let mux = idle_mux(outbound_high.clone(), outbound_background);
 
     let opener = {
         let mux = Arc::clone(&mux);
@@ -188,7 +249,7 @@ async fn open_waits_for_outbound_backpressure_and_release_delivers_close() {
     assert_eq!((open_frame.channel, open_frame.kind), (ch, MuxKind::Open));
 
     // Saturate outbound again before dropping the stream; release must still deliver Close.
-    outbound
+    outbound_high
         .send(MuxFrame {
             channel: 99,
             kind: MuxKind::Data,
@@ -214,10 +275,153 @@ async fn open_waits_for_outbound_backpressure_and_release_delivers_close() {
 }
 
 #[tokio::test]
+async fn high_priority_stream_jumps_ahead_of_24_saturating_background_streams_on_slow_link() {
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+    // A narrow-link writer that blocks every write behind a permit so frames back up in
+    // `HostMux`'s priority queues just like a congested DERP/SSH pipe.
+    struct GatedWriter {
+        inner: tokio::io::DuplexStream,
+        write_permits: Arc<tokio::sync::Semaphore>,
+        write_started: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncWrite for GatedWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let acquired = self
+                .write_permits
+                .try_acquire()
+                .map(|permit| permit.forget())
+                .is_ok();
+            if acquired {
+                self.write_started.notify_waiters();
+                return std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            }
+            // Park until the test releases a link permit.
+            let waker = cx.waker().clone();
+            let sem = Arc::clone(&self.write_permits);
+            tokio::spawn(async move {
+                let Ok(permit) = sem.acquire().await else {
+                    return;
+                };
+                // Return the permit so poll_write consumes it on wakeup.
+                drop(permit);
+                waker.wake();
+            });
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let (client_out, mut wire_in) = tokio::io::duplex(256 * 1024);
+    let (_wire_out, client_in) = tokio::io::duplex(64 * 1024);
+    let permits = Arc::new(tokio::sync::Semaphore::new(24));
+    let write_started = Arc::new(tokio::sync::Notify::new());
+    let writer = GatedWriter {
+        inner: client_out,
+        write_permits: Arc::clone(&permits),
+        write_started: Arc::clone(&write_started),
+    };
+
+    let mux = HostMux::start(writer, client_in, None);
+
+    // Open 24 background streams and drain their 24 initial Open frames through the link.
+    let mut bg_streams = Vec::with_capacity(24);
+    for _ in 0..24 {
+        let s = mux.open_stream().await.unwrap();
+        s.set_priority(StreamPriority::Background);
+        bg_streams.push(s);
+    }
+
+    async fn read_one_frame(reader: &mut tokio::io::DuplexStream) -> MuxFrame {
+        read_frame_async(reader).await.unwrap().expect("mux frame")
+    }
+
+    for _ in 0..24 {
+        let frame = tokio::time::timeout(BOUND, read_one_frame(&mut wire_in))
+            .await
+            .unwrap();
+        assert_eq!(frame.kind, MuxKind::Open);
+    }
+
+    // Link is now congested (0 permits). Saturate the background queue with 48 frames across all 24
+    // background streams (2 each); the first frame parks inside write_task, the rest fill outbound_background.
+    for (i, stream) in bg_streams.iter_mut().enumerate() {
+        stream
+            .write_all(format!("bg-{i}-frame-1").as_bytes())
+            .await
+            .unwrap();
+        stream
+            .write_all(format!("bg-{i}-frame-2").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    // While the 24 background streams are backed up behind the slow link, open an active
+    // High-priority stream and send its initial render request. Neither may block on outbound_background.
+    let mut active = tokio::time::timeout(BOUND, mux.open_stream())
+        .await
+        .unwrap()
+        .expect("active stream open must not be HoL-blocked by saturated background queue");
+    let active_ch = active.channel();
+    tokio::time::timeout(BOUND, active.write_all(b"active-initial-render"))
+        .await
+        .unwrap()
+        .expect("active stream write must not be HoL-blocked by saturated background queue");
+
+    // Allow just 3 frames across the congested link: at most 1 in-flight background frame that was
+    // already dequeued by write_task before `active` arrived, followed IMMEDIATELY by active's Open
+    // and active's Data frame — jumping ahead of all remaining 47 queued background frames!
+    permits.add_permits(3);
+    let mut first_three = Vec::with_capacity(3);
+    for _ in 0..3 {
+        first_three.push(
+            tokio::time::timeout(BOUND, read_one_frame(&mut wire_in))
+                .await
+                .unwrap(),
+        );
+    }
+    let active_open_pos = first_three
+        .iter()
+        .position(|f| f.channel == active_ch && f.kind == MuxKind::Open)
+        .expect("active stream Open must be delivered within first 3 frames ahead of 47 bg frames");
+    let active_data_pos = first_three
+        .iter()
+        .position(|f| {
+            f.channel == active_ch
+                && f.kind == MuxKind::Data
+                && f.payload == b"active-initial-render"
+        })
+        .expect("active stream Data must be delivered within first 3 frames ahead of 47 bg frames");
+    assert!(
+        active_open_pos < active_data_pos,
+        "active stream Open must precede its Data frame"
+    );
+}
+
+#[tokio::test]
 async fn invalidate_key_evicts_live_mux_and_preserves_legacy() {
     let live_key = test_key("invalidate-live");
-    let (outbound, _outbound_rx) = mpsc::channel(1);
-    let mux = idle_mux(outbound);
+    let (outbound_high, _outbound_high_rx) = mpsc::channel(1);
+    let (outbound_background, _outbound_background_rx) = mpsc::channel(1);
+    let mux = idle_mux(outbound_high, outbound_background);
     REGISTRY
         .slots
         .lock()

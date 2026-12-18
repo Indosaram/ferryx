@@ -60,6 +60,7 @@ impl RemoteSessionBackend for Sessions {
                 running: true,
                 cols: 80,
                 rows: 24,
+                hub_owned: false,
             })
         })
     }

@@ -249,17 +249,19 @@ final class CarPlayConversation {
                         }
                         setState(.thinking)
                         do {
-                            let rawReply = try await client.converse(
+                            let outcome = try await client.converse(
                                 text: cleaned,
                                 mentions: [decision.sessionRef]
                             )
-                            let spoken = UtteranceGrammar.capSpokenReply(rawReply)
                             setState(.speaking)
-                            await voice.speak(spoken.isEmpty ? "The supervisor had nothing to say." : spoken)
+                            await voice.speak(CarPlayChat.speech(for: outcome))
                         } catch CarPlayPanelError.notPermitted {
                             setState(.waiting)
                             await voice.speak("This phone can no longer act on Ferryx. Open the app to sign in again.")
                             return
+                        } catch CarPlayPanelError.standby(let holderLabel) {
+                            setState(.speaking)
+                            await voice.speak(CarPlayChat.standbySpeech(holderLabel: holderLabel))
                         } catch {
                             updateRootList()
                             setState(.waiting)

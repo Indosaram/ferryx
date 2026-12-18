@@ -184,14 +184,9 @@ impl Drop for NativeTerminal {
 impl NativeTerminal {
     pub(crate) fn shared_grid_snapshot(
         &self,
-        previous: Option<&[std::sync::Arc<Vec<super::snapshot::CellSnapshot>>]>,
     ) -> Result<super::render_pass::SharedRenderSnapshot, NativeTerminalError> {
         let mut handles = self.render_handles.lock();
-        super::render_pass::capture_shared_render_snapshot(
-            self.handle.as_ptr(),
-            &mut handles,
-            previous,
-        )
+        super::render_pass::capture_shared_render_snapshot(self.handle.as_ptr(), &mut handles)
     }
 
     /// Creates a new native virtual terminal with the specified cell dimensions.
@@ -2166,12 +2161,35 @@ mod tests {
 
     #[test]
     fn render_snapshot_reuses_cached_handles_across_updates_and_resets_cleanly() {
+        // Captures through the cached handles share the rows Ghostty reports clean; each one must
+        // equal a full capture from a fresh render state.
+        fn assert_matches_full_capture(
+            terminal: &NativeTerminal,
+            snap: &crate::native_terminal::snapshot::RenderSnapshot,
+        ) {
+            let full = super::capture_render_snapshot(terminal.handle.as_ptr(), &mut None)
+                .expect("full capture");
+            assert_eq!(
+                (snap.cols, snap.rows, &snap.cursor, &snap.grid),
+                (full.cols, full.rows, &full.cursor, &full.grid)
+            );
+        }
+        fn cached_row(
+            terminal: &NativeTerminal,
+            row: usize,
+        ) -> std::sync::Arc<Vec<crate::native_terminal::snapshot::CellSnapshot>> {
+            let guard = terminal.render_handles.lock();
+            std::sync::Arc::clone(&guard.as_ref().expect("cached handles").grid[row])
+        }
+
         let mut terminal = NativeTerminal::new(20, 4).expect("create native terminal");
         assert!(terminal.render_handles.lock().is_none());
 
         terminal.feed_str("hello").unwrap();
         let snap1 = terminal.render_snapshot().unwrap();
         assert_eq!(snap1.row_text(0).trim_end(), "hello");
+        assert_matches_full_capture(&terminal, &snap1);
+        let untouched_row = cached_row(&terminal, 3);
 
         let ptrs_after_first = {
             let guard = terminal.render_handles.lock();
@@ -2189,19 +2207,44 @@ mod tests {
         terminal.feed_str(" world").unwrap();
         let snap2 = terminal.render_snapshot().unwrap();
         assert_eq!(snap2.row_text(0).trim_end(), "hello world");
+        assert_matches_full_capture(&terminal, &snap2);
+        assert!(
+            std::sync::Arc::ptr_eq(&cached_row(&terminal, 3), &untouched_row),
+            "a row the edit did not touch is shared from the previous capture"
+        );
 
         terminal.resize(30, 6, 8, 16).unwrap();
         let snap3 = terminal.render_snapshot().unwrap();
         assert_eq!((snap3.cols, snap3.rows), (30, 6));
         assert_eq!(snap3.row_text(0).trim_end(), "hello world");
+        assert_matches_full_capture(&terminal, &snap3);
 
         terminal.feed(b"\x1b[?1049h\x1b[HALT").unwrap();
         let snap_alt = terminal.render_snapshot().unwrap();
         assert_eq!(snap_alt.row_text(0).trim_end(), "ALT");
+        assert_matches_full_capture(&terminal, &snap_alt);
 
         terminal.feed(b"\x1b[?1049l").unwrap();
         let snap_back = terminal.render_snapshot().unwrap();
         assert_eq!(snap_back.row_text(0).trim_end(), "hello world");
+        assert_matches_full_capture(&terminal, &snap_back);
+
+        for line in 0..12 {
+            terminal.feed_str(&format!("\r\nscroll {line}")).unwrap();
+        }
+        assert_matches_full_capture(&terminal, &terminal.render_snapshot().unwrap());
+        terminal
+            .scroll_viewport(crate::native_terminal::ScrollViewport::Top)
+            .unwrap();
+        let snap_top = terminal.render_snapshot().unwrap();
+        assert_eq!(snap_top.row_text(0).trim_end(), "hello world");
+        assert_matches_full_capture(&terminal, &snap_top);
+        terminal
+            .scroll_viewport(crate::native_terminal::ScrollViewport::Bottom)
+            .unwrap();
+        let snap_bottom = terminal.render_snapshot().unwrap();
+        assert_eq!(snap_bottom.row_text(5).trim_end(), "scroll 11");
+        assert_matches_full_capture(&terminal, &snap_bottom);
 
         let ptrs_after_reuse = {
             let guard = terminal.render_handles.lock();
@@ -2223,6 +2266,9 @@ mod tests {
         let snap_after_reset = terminal.render_snapshot().unwrap();
         assert_eq!(snap_after_reset.row_text(0).trim_end(), "");
         assert!(terminal.render_handles.lock().is_some());
+        assert_matches_full_capture(&terminal, &snap_after_reset);
+        terminal.feed_str("after reset").unwrap();
+        assert_matches_full_capture(&terminal, &terminal.render_snapshot().unwrap());
     }
 
     /// Base64 of the clipboard payload `Hello`, and the decoded text itself.

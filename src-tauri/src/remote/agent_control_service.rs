@@ -7021,6 +7021,7 @@ mod tests {
                     running: true,
                     cols: 100,
                     rows: 30,
+                    hub_owned: false,
                 })
             })
         }

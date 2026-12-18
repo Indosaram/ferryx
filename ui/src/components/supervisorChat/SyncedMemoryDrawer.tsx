@@ -1,0 +1,337 @@
+// Lane 10 (plan goat-supervisor-lease-chat-ui rev 4): search, scope filter, user-edited badge,
+// the remember form (a secret-blocked refusal shows its error and keeps the draft), forget, and
+// a refresh on every `memoryChanged` event. The props are frozen by task 1.
+import { X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+
+import { cn } from "../../lib/cn";
+import { MobileSheet } from "../../remote/chat/MobileSheet";
+import type { SupervisorChatClient } from "../../lib/supervisorChat";
+import type { MemoryScope, SyncedMemory } from "../../lib/supervisorChatTypes";
+
+export type SyncedMemoryDrawerProps = {
+  readonly client: SupervisorChatClient;
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  /** Scopes the list and the remember form to a project. */
+  readonly projectBinding?: string | null;
+  /** Offers `thread` scope for this thread. */
+  readonly threadId?: string | null;
+  readonly variant: "desktop" | "mobile";
+};
+
+const SCOPE_LABEL: Record<MemoryScope, string> = {
+  all_projects: "All projects",
+  project: "This project",
+  thread: "This thread",
+};
+
+/** The scopes the filter and the remember form may offer for this drawer. */
+export function availableMemoryScopes(threadId: string | null | undefined, projectBinding: string | null | undefined): MemoryScope[] {
+  const scopes: MemoryScope[] = ["all_projects"];
+  if (projectBinding) scopes.push("project");
+  if (threadId) scopes.push("thread");
+  return scopes;
+}
+
+/** The scope a stored memory belongs to, by its own binding fields. */
+function memoryScopeName(memory: SyncedMemory): string {
+  if (memory.scope === "thread" && memory.threadId) return "This thread";
+  if (memory.scope === "project") return memory.projectBinding ?? "This project";
+  return SCOPE_LABEL[memory.scope];
+}
+
+type LoadState = { readonly kind: "loading" } | { readonly kind: "ready"; readonly memories: readonly SyncedMemory[] } | { readonly kind: "error"; readonly message: string };
+
+export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding, threadId, variant }: SyncedMemoryDrawerProps) {
+  const mobile = variant === "mobile";
+  const scopes = availableMemoryScopes(threadId, projectBinding);
+  const [search, setSearch] = useState("");
+  const [filterScope, setFilterScope] = useState<MemoryScope>("all_projects");
+  const [load, setLoad] = useState<LoadState>({ kind: "loading" });
+  const [draft, setDraft] = useState("");
+  const [draftScope, setDraftScope] = useState<MemoryScope>("all_projects");
+  const [remembering, setRemembering] = useState(false);
+  const [rememberError, setRememberError] = useState<string | null>(null);
+  const [forgetError, setForgetError] = useState<string | null>(null);
+  const [forgettingId, setForgettingId] = useState<string | null>(null);
+  const requestRef = useRef(0);
+
+  const refresh = useCallback(async () => {
+    const ticket = ++requestRef.current;
+    const query = {
+      ...(filterScope !== "all_projects" ? { scope: filterScope } : {}),
+      ...(search.trim() ? { q: search.trim() } : {}),
+      ...(filterScope === "project" && projectBinding ? { projectBinding } : {}),
+      ...(filterScope === "thread" && threadId ? { threadId } : {}),
+    };
+    const result = await client.queryMemories(Object.keys(query).length > 0 ? query : undefined);
+    if (ticket !== requestRef.current) return;
+    if (result.ok) {
+      setLoad({ kind: "ready", memories: result.value.memories });
+    } else {
+      setLoad({ kind: "error", message: result.error.message });
+    }
+  }, [client, filterScope, projectBinding, search, threadId]);
+
+  // A new open (or a reopened drawer) starts clean and reads fresh state.
+  useEffect(() => {
+    if (!open) return;
+    setSearch("");
+    setFilterScope("all_projects");
+    setDraft("");
+    setRememberError(null);
+    setForgetError(null);
+    setDraftScope(projectBinding ? "project" : "all_projects");
+  }, [open, projectBinding, threadId]);
+
+  useEffect(() => {
+    if (!open) return;
+    void refresh();
+  }, [open, refresh]);
+
+  useEffect(() => {
+    if (!open) return;
+    return client.subscribe((event) => {
+      if (event.kind === "memoryChanged") void refresh();
+    });
+  }, [client, open, refresh]);
+
+  // Escape closes the desktop drawer (the mobile sheet owns its own Escape handling).
+  useEffect(() => {
+    if (!open || mobile) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onOpenChange(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobile, onOpenChange, open]);
+
+  const onRemember = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const content = draft.trim();
+    if (!content || remembering) return;
+    setRemembering(true);
+    setRememberError(null);
+    const result = await client.putMemory({
+      scope: draftScope,
+      content,
+      editedByUser: true,
+      ...(draftScope === "project" && projectBinding ? { projectBinding } : {}),
+      ...(draftScope === "thread" && threadId ? { threadId } : {}),
+    });
+    setRemembering(false);
+    if (result.ok) {
+      setDraft("");
+      await refresh();
+      return;
+    }
+    // A secret-blocked refusal keeps the draft and shows the refusal message verbatim.
+    setRememberError(result.error.message);
+  };
+
+  const onForget = async (memoryId: string) => {
+    if (forgettingId) return;
+    setForgettingId(memoryId);
+    setForgetError(null);
+    const result = await client.forgetMemory(memoryId);
+    setForgettingId(null);
+    if (result.ok) {
+      await refresh();
+      return;
+    }
+    setForgetError(result.error.message);
+  };
+
+  if (!open) return null;
+
+  const body = (
+    <div data-testid="synced-memory-drawer" data-variant={variant} className="flex min-h-0 flex-1 flex-col gap-3">
+      <div className="flex flex-col gap-2">
+        <label className="flex flex-col gap-1">
+          <span className={cn("text-chat-foreground-secondary", mobile ? "text-phone-label" : "text-xs")}>Search memories</span>
+          <input
+            type="search"
+            data-testid="memory-search"
+            aria-label="Search memories"
+            placeholder="Search memories"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            className={cn(
+              "w-full rounded-lg border border-chat-composer-border bg-chat-surface px-2.5 text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              mobile ? "min-h-11 text-base" : "min-h-8 text-[13px]",
+            )}
+          />
+        </label>
+        <div role="group" aria-label="Filter by scope" className="flex flex-wrap gap-1">
+          {scopes.map((scope) => (
+            <button
+              key={scope}
+              type="button"
+              data-testid={`memory-scope-${scope}`}
+              aria-pressed={filterScope === scope}
+              onClick={() => setFilterScope(scope)}
+              className={cn(
+                "rounded-md border px-2 transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                mobile ? "min-h-11 text-phone-label" : "min-h-7 text-xs",
+                filterScope === scope
+                  ? "border-chat-primary bg-chat-primary text-chat-primary-foreground"
+                  : "border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-row-hover",
+              )}
+            >
+              {SCOPE_LABEL[scope]}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {load.kind === "loading" ? (
+          <p role="status" className={cn("py-2 text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
+            Loading memories…
+          </p>
+        ) : load.kind === "error" ? (
+          <p role="alert" data-testid="memory-load-error" className={cn("py-2 text-chat-danger", mobile ? "text-sm" : "text-xs")}>
+            {load.message}
+          </p>
+        ) : load.memories.length === 0 ? (
+          <p data-testid="memory-empty" className={cn("py-2 text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
+            {search.trim() ? "No memories match this search." : "No memories remembered yet."}
+          </p>
+        ) : (
+          <ul className="flex flex-col gap-1.5">
+            {load.memories.map((memory) => (
+              <li
+                key={memory.memoryId}
+                data-testid="memory-row"
+                data-memory-id={memory.memoryId}
+                data-scope={memory.scope}
+                className={cn(
+                  "flex flex-col gap-1 rounded-lg border border-chat-border bg-chat-surface-raised",
+                  mobile ? "px-3 py-2.5" : "px-2.5 py-2",
+                )}
+              >
+                <p className={cn("whitespace-pre-wrap break-words text-chat-foreground", mobile ? "text-sm" : "text-[13px]")}>{memory.content}</p>
+                <div className={cn("flex flex-wrap items-center gap-2 text-chat-foreground-tertiary", mobile ? "text-xs" : "text-[11px]")}>
+                  <span className="truncate">{memoryScopeName(memory)}</span>
+                  {memory.editedByUser ? (
+                    <span data-testid="memory-edited-badge" className="rounded-md border border-chat-border px-1.5 text-chat-foreground-secondary">
+                      Edited by you
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    data-testid="memory-forget"
+                    disabled={forgettingId === memory.memoryId}
+                    onClick={() => void onForget(memory.memoryId)}
+                    className={cn(
+                      "ml-auto rounded-md border border-chat-border px-2 text-chat-danger transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                      mobile ? "min-h-11 text-phone-label" : "min-h-7 text-xs",
+                    )}
+                  >
+                    Forget
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+        {forgetError ? (
+          <p role="alert" data-testid="memory-forget-error" className={cn("pt-1 text-chat-danger", mobile ? "text-sm" : "text-xs")}>
+            {forgetError}
+          </p>
+        ) : null}
+      </div>
+
+      <form onSubmit={(event) => void onRemember(event)} className="flex shrink-0 flex-col gap-2 border-t border-chat-border pt-2">
+        <label className="flex flex-col gap-1">
+          <span className={cn("text-chat-foreground-secondary", mobile ? "text-phone-label" : "text-xs")}>Remember something</span>
+          <textarea
+            data-testid="memory-remember-input"
+            aria-label="Remember something"
+            placeholder="What should the supervisor remember?"
+            value={draft}
+            rows={2}
+            onChange={(event) => setDraft(event.target.value)}
+            className={cn(
+              "w-full resize-none rounded-lg border border-chat-composer-border bg-chat-surface px-2.5 py-1.5 text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              mobile ? "min-h-11 text-base" : "text-[13px]",
+            )}
+          />
+        </label>
+        <div className="flex items-center gap-2">
+          <select
+            data-testid="memory-remember-scope"
+            aria-label="Memory scope"
+            value={draftScope}
+            onChange={(event) => setDraftScope(event.target.value as MemoryScope)}
+            className={cn(
+              "rounded-lg border border-chat-composer-border bg-chat-surface px-2 text-chat-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              mobile ? "min-h-11 text-base" : "min-h-8 text-xs",
+            )}
+          >
+            {scopes.map((scope) => (
+              <option key={scope} value={scope}>
+                {SCOPE_LABEL[scope]}
+              </option>
+            ))}
+          </select>
+          <button
+            type="submit"
+            data-testid="memory-remember-submit"
+            disabled={!draft.trim() || remembering}
+            className={cn(
+              "ml-auto rounded-md bg-chat-primary px-3 font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+              mobile ? "min-h-11 text-phone-body" : "min-h-8 text-xs",
+            )}
+          >
+            Remember
+          </button>
+        </div>
+        {rememberError ? (
+          <p role="alert" data-testid="memory-error" className={cn("text-chat-danger", mobile ? "text-sm" : "text-xs")}>
+            {rememberError}
+          </p>
+        ) : null}
+      </form>
+    </div>
+  );
+
+  if (mobile) {
+    return (
+      <MobileSheet
+        open={open}
+        onOpenChange={onOpenChange}
+        title="Synced memory"
+        ariaLabel="Synced memory"
+        closeAriaLabel="Close synced memory"
+        testId="synced-memory-sheet"
+        fullHeight
+      >
+        {body}
+      </MobileSheet>
+    );
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-label="Synced memory"
+      className="flex flex-col gap-3 rounded-xl border border-chat-border bg-chat-surface p-3 text-chat-foreground"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-[13px] font-semibold text-chat-foreground">Synced memory</h3>
+        <button
+          type="button"
+          aria-label="Close synced memory"
+          data-testid="memory-close"
+          onClick={() => onOpenChange(false)}
+          className="flex size-7 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <X aria-hidden className="size-4" />
+        </button>
+      </div>
+      {body}
+    </div>
+  );
+}

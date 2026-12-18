@@ -179,6 +179,9 @@ pub struct MachineRecord {
     pub enrolled_at: u64,
     #[serde(default)]
     pub last_seen_at: u64,
+    /// Per-device fingerprint sent at enrollment; `None` for older clients and opted-out installs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -539,6 +542,7 @@ mod tests {
             enrollment_epoch: 1,
             enrolled_at: 1000,
             last_seen_at: 1005,
+            device_key: None,
         };
         initial_store
             .machines

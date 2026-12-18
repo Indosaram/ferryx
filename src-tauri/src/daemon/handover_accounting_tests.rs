@@ -167,6 +167,7 @@ async fn successor_dying_before_the_decision_leaves_the_predecessor_serving_and_
                 control_only: false,
                 binary_output: false,
                 handles_vt_queries: false,
+                history_as_segments: false,
             }
         )
         .await,
@@ -306,6 +307,7 @@ async fn successor_dying_after_the_decision_leaves_the_predecessor_unable_to_res
             control_only: false,
             binary_output: false,
             handles_vt_queries: false,
+            history_as_segments: false,
         },
         DaemonRequest::Write {
             session_id: session_id.clone(),
@@ -478,6 +480,7 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
             control_only: false,
             binary_output: false,
             handles_vt_queries: false,
+            history_as_segments: false,
         },
     )
     .await

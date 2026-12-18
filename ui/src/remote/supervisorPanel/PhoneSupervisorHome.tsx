@@ -51,6 +51,7 @@ import { useFocusedDecision } from "../decisionDeepLink";
 import { PullToRefreshIndicator } from "../home/PullToRefreshIndicator";
 import { useOverlayHistory } from "../home/usePhoneNavigation";
 import type { SealedSecretEnvelope } from "../secretSeal";
+import { PhoneChatPanel, type PhoneChatInputs } from "../supervisorChat/PhoneChatPanel";
 import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
 import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
 import type { PanelState } from "./usePhonePanel";
@@ -85,6 +86,10 @@ export type PhoneSupervisorHomeProps = {
   readonly machineId?: string | null;
   /** A session snooze ended: ask the host for a resync. Defaults to `onRefresh`. */
   readonly onSnoozeWake?: () => void;
+  /** Supervisor chat on the account's machines; omitted, no chat panel. */
+  readonly chat?: PhoneChatInputs | null;
+  /** A chat deep link's thread, opened in the chat panel. */
+  readonly chatThreadId?: string | null;
 };
 
 type PhoneSupervisorSubview = "home" | "sessions" | "activity" | "conversation" | "rules";
@@ -581,6 +586,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
         </nav>
 
         {prView ? <PrSection view={prView} actions={actions} touch /> : null}
+
+        {props.chat ? <PhoneChatPanel chat={props.chat} threadId={props.chatThreadId} variant="phone" /> : null}
       </>
     );
   };

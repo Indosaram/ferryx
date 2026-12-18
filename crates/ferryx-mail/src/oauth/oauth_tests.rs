@@ -221,10 +221,7 @@ fn start_oauth_registers_pending_entry_roundtrip() {
         .expect("pending entry registered");
     assert_eq!(entry.provider, "gmail");
     assert_eq!(entry.client_id, expected_client_id);
-    assert_eq!(
-        entry.client_secret,
-        option_env!("GMAIL_CLIENT_SECRET").unwrap_or("")
-    );
+    assert_eq!(entry.client_secret, resolve_client_secret("gmail", ""));
     assert_eq!(entry.redirect_uri, "http://localhost:1234");
     assert!(response
         .auth_url
@@ -273,9 +270,10 @@ fn start_trims_surrounding_expected_google_subject_before_capture() {
 #[test]
 fn resolve_client_id_ignores_caller_value_for_baked_providers() {
     // Security contract: a caller-supplied client_id must never override the
-    // baked identity for a known provider, otherwise the consent screen can be
-    // pointed at a third-party OAuth app. Where no identity is baked, the caller
-    // value is the only source and is still honored.
+    // resolved identity for a known provider, otherwise the consent screen can
+    // be pointed at a third-party OAuth app. The resolution order is first-party
+    // build-baked value, then the built-in Thunderbird identity; only a provider
+    // with no known identity honors the caller value.
     for provider in ["gmail", "outlook"] {
         let baked = match provider {
             "gmail" => option_env!("GMAIL_CLIENT_ID"),
@@ -283,16 +281,21 @@ fn resolve_client_id_ignores_caller_value_for_baked_providers() {
             _ => None,
         }
         .filter(|value| !value.is_empty());
+        let built_in = match provider {
+            "gmail" => super::DEFAULT_GMAIL_CLIENT_ID,
+            "outlook" => super::DEFAULT_OUTLOOK_CLIENT_ID,
+            _ => unreachable!(),
+        };
 
         let resolved = resolve_client_id(provider, "attacker-cid").unwrap();
         match baked {
             Some(id) => assert_eq!(
                 resolved, id,
-                "{provider}: baked client_id must win over the caller value"
+                "{provider}: baked client_id must win over the built-in identity"
             ),
             None => assert_eq!(
-                resolved, "attacker-cid",
-                "{provider}: with no baked identity the caller value is used"
+                resolved, built_in,
+                "{provider}: the built-in identity must win over the caller value"
             ),
         }
     }
@@ -322,38 +325,44 @@ fn start_oauth_rejects_non_loopback_redirect_uri() {
 }
 
 #[test]
-fn resolve_client_id_empty_without_baked_default_errors() {
-    // outlook has no OUTLOOK_CLIENT_ID baked in this workspace's mail/.env, so
-    // an empty client_id must surface a typed InvalidRequest (never a panic).
+fn resolve_client_id_empty_without_baked_default_uses_built_in() {
+    // With no first-party OUTLOOK_CLIENT_ID baked, the built-in Thunderbird
+    // identity is used so Outlook sign-in works out of the box; a first-party
+    // baked value still wins.
     match option_env!("OUTLOOK_CLIENT_ID") {
         Some(id) if !id.is_empty() => {
             assert_eq!(resolve_client_id("outlook", "").unwrap(), id);
         }
         _ => {
-            assert!(matches!(
-                resolve_client_id("outlook", ""),
-                Err(super::MailFfiError::InvalidRequest(_))
-            ));
+            assert_eq!(
+                resolve_client_id("outlook", "").unwrap(),
+                super::DEFAULT_OUTLOOK_CLIENT_ID
+            );
         }
     }
 }
 
 #[test]
-fn resolve_client_id_empty_gmail_uses_baked_default_when_present() {
+fn resolve_client_id_empty_gmail_uses_built_in_default() {
+    // With no first-party GMAIL_CLIENT_ID baked, the built-in Thunderbird
+    // identity is used so Gmail sign-in works out of the box; a first-party
+    // baked value still wins.
     match option_env!("GMAIL_CLIENT_ID") {
         Some(id) if !id.is_empty() => {
             assert_eq!(resolve_client_id("gmail", "").unwrap(), id);
-            let response = start_oauth("gmail", "", "http://localhost:1234").unwrap();
-            assert!(response.auth_url.contains(id));
-            let _ = state::pending_pkce().take(&response.state);
         }
         _ => {
-            assert!(matches!(
-                resolve_client_id("gmail", ""),
-                Err(super::MailFfiError::InvalidRequest(_))
-            ));
+            assert_eq!(
+                resolve_client_id("gmail", "").unwrap(),
+                super::DEFAULT_GMAIL_CLIENT_ID
+            );
         }
     }
+    // Either way the resolved identity reaches the authorization URL.
+    let response = start_oauth("gmail", "", "http://localhost:1234").unwrap();
+    let expected = resolve_client_id("gmail", "").unwrap();
+    assert!(response.auth_url.contains(&*expected));
+    let _ = state::pending_pkce().take(&response.state);
 }
 
 #[test]
@@ -420,14 +429,13 @@ fn complete_same_google_subject_creates_account_and_stores_only_mail_credentials
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    let expected_credential_types = match option_env!("GMAIL_CLIENT_SECRET") {
-        Some(secret) if !secret.is_empty() => vec![
-            "oauth2_access_token",
-            "oauth2_client_secret",
-            "oauth2_refresh_token",
-        ],
-        _ => vec!["oauth2_access_token", "oauth2_refresh_token"],
-    };
+    // Gmail always resolves a non-empty secret (first-party baked value, or the
+    // built-in Thunderbird secret), so the account stores all three credentials.
+    let expected_credential_types = vec![
+        "oauth2_access_token",
+        "oauth2_client_secret",
+        "oauth2_refresh_token",
+    ];
     assert_eq!(credential_types, expected_credential_types);
 }
 
@@ -914,7 +922,14 @@ fn manual_db_state_qa_artifact_same_sub_and_mismatch() {
 
 #[test]
 fn provider_oauth_uses_configured_secret_before_explicit_fallback() {
-    let gmail_secret = option_env!("GMAIL_CLIENT_SECRET").unwrap_or("");
+    // Resolution order: first-party build-baked secret, then the built-in
+    // Thunderbird secret for Gmail (a public desktop client); Outlook's built-in
+    // registration is a pure PKCE public client with no secret. A caller value is
+    // only a last-resort fallback, never an override.
+    let gmail_secret = match option_env!("GMAIL_CLIENT_SECRET") {
+        Some(value) if !value.is_empty() => value,
+        _ => super::DEFAULT_GMAIL_CLIENT_SECRET,
+    };
     let outlook_secret = option_env!("OUTLOOK_CLIENT_SECRET").unwrap_or("");
     assert_eq!(resolve_client_secret("gmail", ""), gmail_secret);
     assert_eq!(resolve_client_secret("outlook", ""), outlook_secret);

@@ -920,7 +920,48 @@ impl RelayClient {
         }
     }
 
+    /// Computes the per-install device key when this client is connecting to the relay for an
+    /// enrolled account, so the relay can backfill a pre-upgrade keyless record on admission.
+    async fn control_device_key(&self) -> Option<String> {
+        let record =
+            crate::ipc::run_blocking(
+                || Ok(crate::account::enroll_client::load_enrollment_record()),
+            )
+            .await
+            .ok()
+            .flatten()?;
+        self.control_device_key_for_record(&record, crate::remote::device_key::device_key)
+            .await
+    }
+
+    pub(crate) async fn control_device_key_for_record(
+        &self,
+        record: &crate::account::enroll_client::AccountEnrollmentRecord,
+        device_key_reader: fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        if record.device_key_omitted {
+            return None;
+        }
+        let account_origin = record.account_origin.trim();
+        if account_origin.is_empty() {
+            return None;
+        }
+        let primary_ws = to_ws_base(&self.relay_url).ok()?;
+        let enrolled_ws = to_ws_base(&record.relay_origin).ok()?;
+        if !primary_ws.eq_ignore_ascii_case(&enrolled_ws) {
+            return None;
+        }
+        crate::account::enroll_client::DeviceKeyPolicy::Compute
+            .compute_with(account_origin, device_key_reader)
+            .await
+    }
+
     async fn connect_control_unbounded(&self) -> anyhow::Result<(ControlSocket, Vec<String>)> {
+        let device_key = if self.identity.is_some() {
+            self.control_device_key().await
+        } else {
+            None
+        };
         let request = self.control_upgrade_request(ws_bridge_enabled(std::env::var_os(
             WS_BRIDGE_KILL_SWITCH_ENV,
         )))?;
@@ -951,6 +992,7 @@ impl RelayClient {
                     )
                     .map_err(anyhow::Error::msg)?,
                     timestamp: challenge.timestamp,
+                    device_key,
                 };
                 socket
                     .send(Message::Text(serde_json::to_string(&auth)?.into()))
@@ -3760,5 +3802,43 @@ mod tests {
         let error = bridge_result(bridge).await.unwrap_err();
         assert!(error.to_string().contains("401"), "{error}");
         gateway_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_device_key_respects_persisted_device_key_omitted() {
+        fn fixed_key(_: &str) -> Option<String> {
+            Some("c".repeat(64))
+        }
+
+        let client = RelayClient::new("https://relay.example.com", "");
+        let normal = crate::account::enroll_client::AccountEnrollmentRecord {
+            account_id: "acct-1".into(),
+            machine_record_id: "rec-1".into(),
+            account_origin: "https://account.example.com".into(),
+            relay_origin: "https://relay.example.com".into(),
+            enrollment_epoch: "1".into(),
+            enrolled_at: 1,
+            device_key_omitted: false,
+        };
+        assert_eq!(
+            client
+                .control_device_key_for_record(&normal, fixed_key)
+                .await
+                .as_deref(),
+            Some("c".repeat(64).as_str()),
+            "a normal enrollment computes its device key for control-channel backfill"
+        );
+
+        let omitted = crate::account::enroll_client::AccountEnrollmentRecord {
+            device_key_omitted: true,
+            ..normal
+        };
+        assert_eq!(
+            client
+                .control_device_key_for_record(&omitted, fixed_key)
+                .await,
+            None,
+            "a persisted device_key_omitted opt-out must suppress control-channel backfill"
+        );
     }
 }

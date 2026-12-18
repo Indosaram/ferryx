@@ -346,6 +346,8 @@ fn is_peer_operation(operation: &Operation) -> bool {
         Operation::SupervisorRead { .. }
             | Operation::SupervisorConverse { .. }
             | Operation::SupervisorControl { .. }
+            | Operation::SupervisorPeerChat { .. }
+            | Operation::SupervisorPeerMemorySync { .. }
     )
 }
 
@@ -989,6 +991,7 @@ pub(crate) mod tests {
             relay_origin: "https://relay.test".into(),
             enrollment_epoch: "1".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         crate::remote::auth::write_private_json(
             &dir.path()

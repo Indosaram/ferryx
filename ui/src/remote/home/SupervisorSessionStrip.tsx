@@ -1,6 +1,6 @@
 // The strip under the Session screen's top bar while the supervisor watches or drives that
 // session. Same priority as paneSupervision: paused > left-to-you > held > acting > watching.
-import { Bot, Eye, Hand, Keyboard, Pause, Play } from "lucide-react";
+import { Bot, Eye, Hand, Keyboard, MessageSquare, Pause, Play } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -16,7 +16,25 @@ export type SupervisorSessionStripProps = {
   readonly onSetPaused: (laneKey: string, paused: boolean) => Promise<LanePauseResult>;
   /** Hands the keyboard to the person: focuses the chat composer or the terminal input sink. */
   readonly onFocusInput: () => void;
+  /** The supervisor chat thread active on the phone, and its sends waiting in a standby's queue. */
+  readonly chat?: SessionStripChat | null;
 };
+
+export type SessionStripChat = {
+  readonly threadTitle: string | null;
+  readonly queued: number;
+  /** The standby holding the queued sends. */
+  readonly queueMachineLabel: string | null;
+};
+
+/** The strip's chat line, or null when there is no thread and nothing queued. */
+export function sessionStripChatText(chat: SessionStripChat | null | undefined): string | null {
+  if (!chat) return null;
+  const parts = [chat.threadTitle ? `Chat: ${chat.threadTitle}` : null];
+  if (chat.queued > 0) parts.push(`${chat.queued} queued${chat.queueMachineLabel ? ` on ${chat.queueMachineLabel}` : ""}`);
+  const text = parts.filter(Boolean).join(" · ");
+  return text || null;
+}
 
 const BUTTON =
   "flex h-11 shrink-0 items-center gap-1.5 rounded-lg bg-chat-surface-raised px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
@@ -43,8 +61,9 @@ function announcement(state: PaneSupervision): string {
   }
 }
 
-export function SupervisorSessionStrip({ state, now, onSetPaused, onFocusInput }: SupervisorSessionStripProps) {
+export function SupervisorSessionStrip({ state, now, onSetPaused, onFocusInput, chat }: SupervisorSessionStripProps) {
   const [busy, setBusy] = useState(false);
+  const chatText = sessionStripChatText(chat);
   const [takeOverFailed, setTakeOverFailed] = useState(false);
   const lane = state.lane;
 
@@ -81,6 +100,15 @@ export function SupervisorSessionStrip({ state, now, onSetPaused, onFocusInput }
       )}
     >
       <span role="status" className="sr-only">{announcement(state)}</span>
+      {chatText ? (
+        <span
+          data-testid="supervisor-strip-chat"
+          className="order-last flex min-h-7 max-w-[40%] shrink-0 items-center gap-1 truncate rounded-full bg-chat-surface-raised px-2 text-xs text-chat-foreground-secondary"
+        >
+          <MessageSquare aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="min-w-0 truncate">{chatText}</span>
+        </span>
+      ) : null}
       {state.kind === "acting" ? (
         <>
           <Bot aria-hidden="true" className="size-4 shrink-0" />

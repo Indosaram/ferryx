@@ -317,7 +317,6 @@ function QaStandbyApp({ layout, offline }: { readonly layout: "workspace" | "sid
       loadTranscript={async (cursor) => ({ messages: [], nextCursor: cursor, hasMore: false })}
       loadPrs={async () => ({ prs: [], outage: null, refreshedAtMs: QA_NOW })}
       refreshHub={async () => undefined}
-      moveHere={async () => ({ kind: "ok", moved: true })}
       adoptArchived={async () => ({ kind: "ok", value: {} })}
       projectMemory={{ list: async () => [], set: async () => [] }}
       visible

@@ -59,4 +59,35 @@ describe("SetupChecklist", () => {
     render(<SetupChecklist status={normalizeSetupStatus({ ...base, memoryImport: { enabled: false }, nextAction: "none" })!} />);
     expect(screen.queryByTestId("setup-checklist-memory")).toBeNull();
   });
+
+  it("asks for an agent CLI and key only when the registered harnesses are known and none is enabled", () => {
+    const status = normalizeSetupStatus({ ...base, nextAction: "none" })!;
+    const { rerender } = render(<SetupChecklist status={status} />);
+    expect(screen.queryByTestId("setup-checklist-harness")).toBeNull();
+
+    rerender(<SetupChecklist status={status} harnesses={[]} />);
+    const row = screen.getByTestId("setup-checklist-harness");
+    expect(row).toHaveAttribute("data-state", "pending");
+    expect(row).toHaveTextContent("Not yet:Agent CLI");
+    expect(screen.getByTestId("setup-checklist-harness-detail")).toHaveTextContent("set its API key in this machine's shell");
+
+    const harness = {
+      id: "claude",
+      name: "Claude Code",
+      kind: "claude_code" as const,
+      command: "claude",
+      args: [],
+      defaultModel: null,
+      byok: { provider: "anthropic", envVar: "ANTHROPIC_API_KEY", configured: true },
+      permissionMode: "supervised" as const,
+      enabled: true,
+      available: true,
+      createdAt: "2026-12-16T00:00:00Z",
+      updatedAt: "2026-12-16T00:00:00Z",
+    };
+    rerender(<SetupChecklist status={status} harnesses={[harness]} />);
+    expect(screen.queryByTestId("setup-checklist-harness")).toBeNull();
+    rerender(<SetupChecklist status={status} harnesses={[{ ...harness, enabled: false }]} />);
+    expect(screen.getByTestId("setup-checklist-harness")).toBeInTheDocument();
+  });
 });

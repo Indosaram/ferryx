@@ -2050,3 +2050,287 @@ async fn ssh_agent_state_released_when_remote_target_expires() {
         &["local-stable".to_string()]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn low_bandwidth_24_busy_background_sessions_do_not_block_active_pane() {
+    use crate::ssh::mux_client::StreamPriority;
+    use std::sync::atomic::AtomicU8;
+
+    struct NarrowLinkTransport {
+        session_id: String,
+        is_background_origin: bool,
+        priority: AtomicU8,
+        cursor: AtomicUsize,
+        reads: AtomicUsize,
+        last_wait_ms: parking_lot::Mutex<Vec<u64>>,
+        in_flight_bg: Arc<AtomicUsize>,
+        max_in_flight_bg: Arc<AtomicUsize>,
+        active_first_read_done: Arc<tokio::sync::Notify>,
+        bg_read_gate: Arc<tokio::sync::Notify>,
+        /// For background sessions, each read yields once to simulate a slow link RTT while
+        /// tracking concurrent in-flight background reads.
+        bg_reads_total: Arc<AtomicUsize>,
+    }
+
+    impl Transport for NarrowLinkTransport {
+        fn describe<'a>(&'a self, t: &'a TargetRef) -> Rpc<'a, DescribeResult> {
+            Box::pin(async move {
+                Ok(DescribeResult {
+                    target: t.clone(),
+                    pid: RemotePid(4242),
+                    cwd: "/project".into(),
+                    cols: 80,
+                    rows: 24,
+                    cursor: RemoteCursor(0),
+                    exited: false,
+                })
+            })
+        }
+        fn read<'a>(
+            &'a self,
+            t: &'a TargetRef,
+            cursor: RemoteCursor,
+            agent_after_revision: RemoteCursor,
+        ) -> Rpc<'a, ReadResult> {
+            self.read_with_wait(t, cursor, agent_after_revision, 1000)
+        }
+        fn read_with_wait<'a>(
+            &'a self,
+            t: &'a TargetRef,
+            cursor: RemoteCursor,
+            _agent_after_revision: RemoteCursor,
+            wait_ms: u64,
+        ) -> Rpc<'a, ReadResult> {
+            let t = t.clone();
+            Box::pin(async move {
+                self.last_wait_ms.lock().push(wait_ms);
+                let n = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.is_background_origin
+                    && self.priority.load(Ordering::SeqCst) == StreamPriority::Background as u8
+                {
+                    let cur = self.in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_in_flight_bg.fetch_max(cur, Ordering::SeqCst);
+                    self.bg_reads_total.fetch_add(1, Ordering::SeqCst);
+                    // Simulate slow link latency without blocking Active sessions.
+                    tokio::task::yield_now().await;
+                    self.in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                } else if !self.is_background_origin {
+                    if n == 1 {
+                        self.active_first_read_done.notify_waiters();
+                    } else {
+                        // Park subsequent active reads until the test explicitly steps them so
+                        // paused-time advances don't spin infinitely.
+                        self.bg_read_gate.notified().await;
+                    }
+                } else {
+                    // Promoted background session now running at High priority: return once, then park.
+                    if n > 2 {
+                        self.bg_read_gate.notified().await;
+                    }
+                }
+                let next_cursor = cursor.0.max(self.cursor.load(Ordering::SeqCst) as u64) + 1;
+                self.cursor.store(next_cursor as usize, Ordering::SeqCst);
+                let payload = if self.is_background_origin {
+                    format!("bg-burst-{}-{n}\r\n", self.session_id).into_bytes()
+                } else {
+                    format!("ACTIVE-INITIAL-FRAME-{n}\r\n").into_bytes()
+                };
+                Ok(ReadResult {
+                    target: t,
+                    pid: RemotePid(4242),
+                    cwd: "/project".into(),
+                    cursor: RemoteCursor(next_cursor),
+                    after_sequence: next_cursor,
+                    chunks: vec![ReadChunk {
+                        cursor: RemoteCursor(next_cursor),
+                        sequence: next_cursor,
+                        data_base64: String::new(),
+                        bytes: payload,
+                    }],
+                    gap: false,
+                    exited: false,
+                    agent_state: None,
+                })
+            })
+        }
+        fn set_priority(&self, priority: StreamPriority) {
+            self.priority.store(priority as u8, Ordering::SeqCst);
+        }
+        fn write<'a>(&'a self, _: &'a TargetRef, _: &'a [u8]) -> Rpc<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn resize<'a>(&'a self, _: &'a TargetRef, _: u16, _: u16) -> Rpc<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop<'a>(&'a self, _: &'a TargetRef) -> Rpc<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct FleetConnector {
+        transports: parking_lot::Mutex<std::collections::HashMap<String, Arc<NarrowLinkTransport>>>,
+        in_flight_bg: Arc<AtomicUsize>,
+        max_in_flight_bg: Arc<AtomicUsize>,
+        bg_reads_total: Arc<AtomicUsize>,
+        active_first_read_done: Arc<tokio::sync::Notify>,
+        bg_read_gate: Arc<tokio::sync::Notify>,
+    }
+
+    impl Connector for FleetConnector {
+        fn connect<'a>(&'a self, d: &'a RemoteSessionDescriptor) -> Rpc<'a, Arc<dyn Transport>> {
+            let id = d.backend_session_id.clone();
+            let is_bg = id.starts_with("bg-");
+            let t = Arc::new(NarrowLinkTransport {
+                session_id: id.clone(),
+                is_background_origin: is_bg,
+                priority: AtomicU8::new(StreamPriority::High as u8),
+                cursor: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+                last_wait_ms: parking_lot::Mutex::new(Vec::new()),
+                in_flight_bg: Arc::clone(&self.in_flight_bg),
+                max_in_flight_bg: Arc::clone(&self.max_in_flight_bg),
+                active_first_read_done: Arc::clone(&self.active_first_read_done),
+                bg_read_gate: Arc::clone(&self.bg_read_gate),
+                bg_reads_total: Arc::clone(&self.bg_reads_total),
+            });
+            self.transports.lock().insert(id, Arc::clone(&t));
+            Box::pin(async move { Ok(t as Arc<dyn Transport>) })
+        }
+        fn delay(&self, _: u32) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async {})
+        }
+    }
+
+    let hub = Arc::new(TerminalOutputHub::default());
+    let in_flight_bg = Arc::new(AtomicUsize::new(0));
+    let max_in_flight_bg = Arc::new(AtomicUsize::new(0));
+    let bg_reads_total = Arc::new(AtomicUsize::new(0));
+    let active_first_read_done = Arc::new(tokio::sync::Notify::new());
+    let bg_read_gate = Arc::new(tokio::sync::Notify::new());
+    let connector = Arc::new(FleetConnector {
+        transports: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        in_flight_bg: Arc::clone(&in_flight_bg),
+        max_in_flight_bg: Arc::clone(&max_in_flight_bg),
+        bg_reads_total: Arc::clone(&bg_reads_total),
+        active_first_read_done: Arc::clone(&active_first_read_done),
+        bg_read_gate: Arc::clone(&bg_read_gate),
+    });
+
+    let runtime = RemoteRuntime::with_connector(hub.clone(), connector.clone())
+        .with_background_coalesce_interval(Duration::from_secs(2));
+
+    let make_desc = |id: &str| {
+        let mut d = descriptor();
+        d.backend_session_id = id.to_owned();
+        d.client_request_id = format!("req-{id}");
+        d.target.backend_session_id = format!("remote-{id}");
+        d
+    };
+
+    // Restore 24 noisy background remote SSH sessions first (as happens at daemon startup).
+    for i in 0..24 {
+        runtime
+            .restore_background(make_desc(&format!("bg-{i}")))
+            .unwrap();
+    }
+
+    // Open 1 active remote pane that must render immediately without being starved by the 24 bg tabs.
+    runtime.restore(make_desc("active-pane")).unwrap();
+    let mut active_updates = runtime.subscribe("active-pane").unwrap();
+    state(&mut active_updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
+
+    // Wait for the active pane's initial frame to land in TerminalOutputHub.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(att) = hub.subscribe_with_sequence("active-pane", None) {
+                if String::from_utf8_lossy(&att.snapshot.history).contains("ACTIVE-INITIAL-FRAME-1")
+                {
+                    break;
+                }
+            }
+            active_first_read_done.notified().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("active pane must receive its initial render frame immediately");
+
+    // Let all 24 background sessions settle their initial single coalesced drain (without advancing time).
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(
+        max_in_flight_bg.load(Ordering::SeqCst) <= 2,
+        "at most 2 background SSH reads may be in flight concurrently, saw {}",
+        max_in_flight_bg.load(Ordering::SeqCst)
+    );
+    let active_transport = connector
+        .transports
+        .lock()
+        .get("active-pane")
+        .cloned()
+        .expect("active transport");
+    assert_eq!(
+        active_transport.priority.load(Ordering::SeqCst),
+        StreamPriority::High as u8
+    );
+    assert_eq!(active_transport.last_wait_ms.lock()[0], 1000);
+
+    // Every connected background session must run at Background priority with wait_ms = 0 and
+    // must NOT spin continuously during the 2s coalesce window.
+    let bg_reads_before_half_window = bg_reads_total.load(Ordering::SeqCst);
+    assert!(
+        bg_reads_before_half_window <= 24,
+        "each of the 24 background sessions should do at most 1 initial coalesced read, saw {bg_reads_before_half_window}"
+    );
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        bg_reads_total.load(Ordering::SeqCst),
+        bg_reads_before_half_window,
+        "no background reads may fire before the 2s coalesce interval expires"
+    );
+
+    // Promoting a hidden background session to Active must immediately cancel its coalesce sleep
+    // and flip its mux priority to High.
+    let promoted = connector
+        .transports
+        .lock()
+        .get("bg-7")
+        .cloned()
+        .expect("bg-7 transport");
+    assert_eq!(
+        promoted.priority.load(Ordering::SeqCst),
+        StreamPriority::Background as u8
+    );
+    assert_eq!(promoted.last_wait_ms.lock()[0], 0);
+    let reads_before_promote = promoted.reads.load(Ordering::SeqCst);
+
+    assert!(runtime.set_output_demand("bg-7", OutputDemand::Active));
+    for _ in 0..30 {
+        if promoted.reads.load(Ordering::SeqCst) > reads_before_promote {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        promoted.priority.load(Ordering::SeqCst),
+        StreamPriority::High as u8,
+        "promoted session must switch to High mux priority immediately"
+    );
+    assert!(
+        promoted.reads.load(Ordering::SeqCst) > reads_before_promote,
+        "promoted session must wake from background coalesce sleep immediately without waiting 2s"
+    );
+    assert_eq!(
+        *promoted.last_wait_ms.lock().last().unwrap(),
+        1000,
+        "promoted session must resume active long-poll wait_ms"
+    );
+}

@@ -188,6 +188,20 @@ describe("service worker push handling", () => {
     expect(postMessage).toHaveBeenCalledWith({ type: "ferryx:open-url", url: "/?panel=session" });
   });
 
+  it("routes a supervisor chat reply tap to its thread, never to a session named by the thread id", async () => {
+    const url = "/?panel=chat&thread=thr-123";
+    const data = { sessionId: "thr-123", state: "finished", url };
+    const postMessage = vi.fn();
+    const warm = loadServiceWorker([{ url: "https://phone.example.test/", focus: vi.fn(async () => undefined), postMessage }]);
+    await warm.dispatch("notificationclick", { notification: { close: vi.fn(), data } });
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledWith({ type: "ferryx:open-url", url });
+
+    const cold = loadServiceWorker([]);
+    await cold.dispatch("notificationclick", { notification: { close: vi.fn(), data } });
+    expect(cold.openWindow).toHaveBeenCalledWith("https://phone.example.test" + url);
+  });
+
   it("maps loudness to how hard the notification interrupts, not to its state", async () => {
     const sw = loadServiceWorker([]);
     await sw.dispatch("push", { data: pushData({ agent_id: "mac:s1", state: "finished", title: "t", body: "b", loudness: "passive" }) });
