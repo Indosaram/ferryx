@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { machineTabsFromInventory, sameRemoteWorktree, viewModeAfterOpen } from "./RemoteApp";
+import { machineTabsFromInventory, sameRemoteWorktree, SelectionFailure, selectionErrorMessage, viewModeAfterOpen } from "./RemoteApp";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 
 function entry(sessionId: string, running: boolean): RemoteSessionInventoryEntry {
@@ -61,5 +61,12 @@ describe("machineTabsFromInventory", () => {
   it("offers only sessions whose terminal is still running", () => {
     const tabs = machineTabsFromInventory([entry("live", true), entry("exited", false)], "ferryx", "feature", "feature");
     expect(tabs.map((tab) => tab.sessionId)).toEqual(["live"]);
+  });
+});
+
+describe("selectionErrorMessage", () => {
+  it("names the computer that cannot start a terminal on an SSH project", () => {
+    expect(selectionErrorMessage(new SelectionFailure("SSH_NO_TERMINAL"), "Indo MacBook Air")).toMatch(/^Indo MacBook Air reaches this project over SSH/);
+    expect(selectionErrorMessage(new SelectionFailure("SSH_NO_TERMINAL"), null)).toBe("No terminal is running in this SSH project. Open one on your computer first.");
   });
 });

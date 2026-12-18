@@ -216,7 +216,7 @@ export async function readRemoteWorktreeHead(
   baseUrl: string,
   token: string,
   workspaceId: string,
-  slug: string,
+  slug: string | null,
 ): Promise<RemoteWorktreeHead> {
   const res = await remoteFetchE2E(baseUrl, `${WORKTREE_LIST_PATH}?workspaceId=${encodeURIComponent(workspaceId)}`, {
     headers: { Authorization: `Bearer ${token}` },
@@ -227,7 +227,8 @@ export async function readRemoteWorktreeHead(
   const rows: unknown[] = Array.isArray(listed) ? listed : [];
   for (const raw of rows) {
     const row = raw as { identity?: { wsId?: unknown; slug?: unknown } | null; head?: unknown; branch?: unknown; path?: unknown };
-    if (row.identity?.wsId !== workspaceId || row.identity?.slug !== slug) continue;
+    // The root checkout is the row of this workspace whose identity names no slug.
+    if (row.identity?.wsId !== workspaceId || (row.identity?.slug ?? null) !== slug) continue;
     if (typeof row.head !== "string" || typeof row.path !== "string") break;
     const branch = typeof row.branch === "string" ? row.branch.replace(/^refs\/heads\//, "") : null;
     return { head: { head: row.head, branch }, worktreePath: row.path };
@@ -239,7 +240,8 @@ export interface PhoneGitActionSheetProps {
   readonly baseUrl: string;
   readonly token: string;
   readonly workspaceId: string;
-  readonly slug: string;
+  /** Null for the repository root checkout. */
+  readonly slug: string | null;
   readonly action: GitLandingAction;
   /** The computer accepts `stageAll` on a commit (`COMMIT_STAGE_ALL_CAPABILITY`). */
   readonly commitStageAllSupported?: boolean;

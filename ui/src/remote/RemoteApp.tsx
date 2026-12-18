@@ -398,8 +398,11 @@ type SelectionFailureCode =
   | "CREATE_FAILED"
   | "SELECT_FAILED";
 
+/** Host capability: git writes may target the repository root checkout (no slug). */
+export const GIT_ROOT_CHECKOUT_CAPABILITY = "gitRootCheckout";
+
 /** A selection refusal with its cause as a code; the status stays for diagnostics only. */
-class SelectionFailure extends Error {
+export class SelectionFailure extends Error {
   constructor(readonly code: SelectionFailureCode, readonly status?: number) {
     super(status === undefined ? code : `${code} (${status})`);
     this.name = "SelectionFailure";
@@ -419,7 +422,13 @@ const SELECTION_FAILURE_COPY: Record<SelectionFailureCode, string> = {
   SELECT_FAILED: "Your computer didn't accept that choice. Try again.",
 };
 
-function selectionErrorMessage(error: unknown): string {
+/** The refusal in plain words; an SSH project names the computer that reaches it, since that
+ * computer - not the one that hosts the checkout - is the one that cannot start the terminal. */
+export function selectionErrorMessage(error: unknown, machineName?: string | null): string {
+  const name = machineName?.trim();
+  if (error instanceof SelectionFailure && error.code === "SSH_NO_TERMINAL" && name) {
+    return `${name} reaches this project over SSH and can't start a terminal there. Open the project under the computer that hosts it, or start a terminal there first.`;
+  }
   if (error instanceof SelectionFailure) return SELECTION_FAILURE_COPY[error.code];
   return userFacingError(error, { action: "open this worktree" });
 }
@@ -3992,6 +4001,9 @@ export const RemoteHostConnection: React.FC<{
                 throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED", createRes.status);
               }
             }
+            // A computer that reaches the project over SSH cannot spawn there (the desktop answers
+            // INVALID_PATH or a 5xx); report that, not a retryable generic failure.
+            if (option.workspaceId.startsWith("ssh:")) throw new SelectionFailure("SSH_NO_TERMINAL", createRes.status);
             throw new SelectionFailure(createRes.status >= 500 ? "SERVER" : "CREATE_FAILED", createRes.status);
           }
         }
@@ -4130,7 +4142,7 @@ export const RemoteHostConnection: React.FC<{
     } catch (error) {
       if (!attemptIsCurrent()) return false;
       console.warn("Selection failed", error);
-      setCreationError(selectionErrorMessage(error));
+      setCreationError(selectionErrorMessage(error, activeTunnelConnection?.machine.displayName));
       clearPendingSelection();
       if (source === "restore") {
         const failure = continuityRestoreFailureFor(error instanceof SelectionFailure ? error : null);
@@ -4168,6 +4180,9 @@ export const RemoteHostConnection: React.FC<{
     });
     const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication);
     if (!ok || source === "restore") return ok;
+    // A paired desktop (no account) is mirrored: the phone follows the desktop's own focus and the
+    // view stays the person's. Only an account phone opens contexts of its own.
+    if (!accountSessionTokenRef.current) return ok;
     // The desktop moving its focus within this worktree is not an open; another worktree is.
     if (source === "follow" && sameWorktree) return ok;
     const nextView = viewModeAfterOpen(viewModeRef.current, { sameWorktree, createTerminal });
@@ -7697,9 +7712,17 @@ export const RemoteHostConnection: React.FC<{
   }, [token, transportBaseUrl]);
   const previewAccessScope: PreviewAccessScope = activeTunnelConnection ? "machine" : activeHost?.grantScope ?? "machine";
   const [gitAction, setGitAction] = useState<GitLandingAction | null>(null);
-  const gitWorktree = model.context.workspaceId && model.context.worktreeSlug
-    ? { workspaceId: model.context.workspaceId, slug: model.context.worktreeSlug }
-    : null;
+  // A managed worktree is addressed by its slug; the repository root checkout (no slug, no external
+  // path) only on a host that advertises root-checkout git writes, so an older host never offers
+  // a button it would refuse.
+  const gitRootCheckoutSupported = chatGateway?.capabilities.includes(GIT_ROOT_CHECKOUT_CAPABILITY) === true;
+  const gitWorktree: { workspaceId: string; slug: string | null } | null = !model.context.workspaceId
+    ? null
+    : model.context.worktreeSlug
+      ? { workspaceId: model.context.workspaceId, slug: model.context.worktreeSlug }
+      : gitRootCheckoutSupported && !model.context.worktreePath && !model.context.workspaceId.startsWith("ssh:")
+        ? { workspaceId: model.context.workspaceId, slug: null }
+        : null;
   const canRunGitActions = e2eChannelUp && gitWorktree !== null;
   const toggleStructuredChat = () => {
     if (chatStructuredMode) setChatStructuredMode(false);

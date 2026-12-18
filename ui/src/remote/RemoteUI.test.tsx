@@ -923,9 +923,6 @@ describe("Remote UI Components", () => {
         "api-service / feature/remote-safe",
       );
     });
-    // Another worktree opens in Chat; the terminal stays one explicit switch away.
-    expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "true");
-    await switchToTerminalMode();
     expect(screen.queryByTestId("remote-terminal")).not.toBeInTheDocument();
     expect(screen.getByText("No focused terminal")).toBeInTheDocument();
     // The phone shows the mirror's one empty state (e81e38ea), with its own phone copy.
