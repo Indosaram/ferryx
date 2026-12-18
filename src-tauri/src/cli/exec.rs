@@ -16,9 +16,13 @@ const EXIT_INVALID: i32 = 2;
 const EXIT_NOT_FOUND: i32 = 3;
 const EXIT_REFUSED: i32 = 4;
 const EXIT_FAILURE: i32 = 1;
+/// The command was given up on with a second Ctrl-C (128 + SIGINT, as a shell reports it).
+const EXIT_INTERRUPTED: i32 = 130;
+/// The connection ended without an exit status, like ssh's 255: never a remote command's code.
+const EXIT_TRANSPORT: i32 = 255;
 
 pub const EXEC_USAGE: &str =
-    "usage: ferryx-cli exec --host <id> [--cwd <dir>] [--workspace <id>] [-n|--no-stdin] [--json] -- <command> [args...]";
+    "usage: ferryx-cli exec --host <id> [--cwd <dir>] [--workspace <id>] [-n|--no-stdin] [--json] -- <command> [args...]\nexits with the remote command's status, or 255 when the connection is lost before it exits";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecCliCommand {
@@ -115,7 +119,13 @@ pub fn run_exec_cli(args: &[String]) -> i32 {
         .enable_all()
         .build()
     {
-        Ok(rt) => rt.block_on(execute_remote(command)),
+        Ok(rt) => {
+            let code = rt.block_on(execute_remote(command));
+            // Never wait for the detached stdin reader: it may be blocked on a pipe that
+            // never reaches EOF.
+            rt.shutdown_background();
+            code
+        }
         Err(err) => {
             if json_mode {
                 println!(
@@ -194,6 +204,33 @@ async fn read_uds_frame<R: tokio::io::AsyncRead + Unpin>(
         reader.read_exact(&mut payload).await?;
     }
     Ok(Some((kind, payload)))
+}
+
+/// Forwards local stdin as exec frames until EOF. It runs on a detached OS thread, not
+/// tokio's blocking pool: a blocking read cannot be cancelled and the runtime would wait for
+/// it at shutdown, so a stdin that never reaches EOF (an open pipe from a harness) would keep
+/// the CLI alive after the remote command exited.
+fn pump_stdin<R: std::io::Read>(mut input: R, tx: tokio::sync::mpsc::Sender<(u8, Vec<u8>)>) {
+    let mut buf = vec![0u8; EXEC_CHUNK_MAX_BYTES];
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => {
+                let eof = serde_json::to_vec(&ExecClientControl::StdinEof).unwrap_or_default();
+                let _ = tx.blocking_send((0x02, eof));
+                return;
+            }
+            Ok(n) => {
+                let mut frame = Vec::with_capacity(n + 1);
+                frame.push(EXEC_FRAME_STDIN);
+                frame.extend_from_slice(&buf[..n]);
+                if tx.blocking_send((0x01, frame)).is_err() {
+                    return;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 async fn execute_remote(cmd: ExecCliCommand) -> i32 {
@@ -310,33 +347,10 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
     }
 
     let (tx_in, mut rx_in) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(32);
-    let stdin_task = if cmd.no_stdin {
-        None
-    } else {
-        Some(tokio::spawn(async move {
-            let mut stdin = tokio::io::stdin();
-            let mut buf = vec![0u8; EXEC_CHUNK_MAX_BYTES];
-            loop {
-                match stdin.read(&mut buf).await {
-                    Ok(0) => {
-                        let eof =
-                            serde_json::to_vec(&ExecClientControl::StdinEof).unwrap_or_default();
-                        let _ = tx_in.send((0x02, eof)).await;
-                        break;
-                    }
-                    Ok(n) => {
-                        let mut frame = Vec::with_capacity(n + 1);
-                        frame.push(EXEC_FRAME_STDIN);
-                        frame.extend_from_slice(&buf[..n]);
-                        if tx_in.send((0x01, frame)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        }))
-    };
+    if !cmd.no_stdin {
+        let tx_stdin = tx_in.clone();
+        std::thread::spawn(move || pump_stdin(std::io::stdin(), tx_stdin));
+    }
 
     let writer_task = tokio::spawn(async move {
         while let Some((kind, payload)) = rx_in.recv().await {
@@ -349,64 +363,113 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
         }
     });
 
+    // Frames are read on their own task so the select below never cancels a half-read frame.
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(32);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(Some(frame)) = read_uds_frame(&mut uds_read).await {
+            if frame_tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // The first Ctrl-C is forwarded as SIGINT; a second one gives up on the remote command.
+    let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::channel::<()>(4);
+    let interrupt_task = tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if interrupt_tx.send(()).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
+    let mut exited = false;
     let mut exit_code: Option<i32> = None;
     let mut exit_signal: Option<i32> = None;
     let mut remote_err: Option<(String, String)> = None;
+    let mut interrupts = 0u32;
 
-    while let Ok(Some((kind, payload))) = read_uds_frame(&mut uds_read).await {
-        match kind {
-            0x01 => {
-                if let Some((&ch, body)) = payload.split_first() {
-                    if ch == EXEC_FRAME_STDOUT {
-                        if json_mode {
-                            stdout_buf.extend_from_slice(body);
-                        } else {
-                            let mut out = std::io::stdout().lock();
-                            let _ = out.write_all(body);
-                            let _ = out.flush();
-                        }
-                    } else if ch == EXEC_FRAME_STDERR {
-                        if json_mode {
-                            stderr_buf.extend_from_slice(body);
-                        } else {
-                            let mut err = std::io::stderr().lock();
-                            let _ = err.write_all(body);
-                            let _ = err.flush();
+    loop {
+        tokio::select! {
+            frame = frame_rx.recv() => {
+                let Some((kind, payload)) = frame else {
+                    break;
+                };
+                match kind {
+                    0x01 => {
+                        if let Some((&ch, body)) = payload.split_first() {
+                            if ch == EXEC_FRAME_STDOUT {
+                                if json_mode {
+                                    stdout_buf.extend_from_slice(body);
+                                } else {
+                                    let mut out = std::io::stdout().lock();
+                                    let _ = out.write_all(body);
+                                    let _ = out.flush();
+                                }
+                            } else if ch == EXEC_FRAME_STDERR {
+                                if json_mode {
+                                    stderr_buf.extend_from_slice(body);
+                                } else {
+                                    let mut err = std::io::stderr().lock();
+                                    let _ = err.write_all(body);
+                                    let _ = err.flush();
+                                }
+                            }
                         }
                     }
-                }
-            }
-            0x02 => {
-                if let Ok(ctrl) = serde_json::from_slice::<ExecServerControl>(&payload) {
-                    match ctrl {
-                        ExecServerControl::Exit {
+                    0x02 => match serde_json::from_slice::<ExecServerControl>(&payload) {
+                        Ok(ExecServerControl::Exit {
                             exit_code: code,
                             signal,
-                        } => {
+                        }) => {
+                            exited = true;
                             exit_code = code;
                             exit_signal = signal;
                             break;
                         }
-                        ExecServerControl::Error { code, message } => {
+                        // Before the command starts an error ends the stream; after it, the
+                        // server reports a rejected control frame and the command keeps running.
+                        Ok(ExecServerControl::Error { code, message }) => {
                             remote_err = Some((code, message));
-                            break;
                         }
-                    }
+                        Err(_) => {}
+                    },
+                    _ => {}
                 }
             }
-            _ => {}
+            Some(()) = interrupt_rx.recv() => {
+                interrupts += 1;
+                if interrupts > 1 {
+                    break;
+                }
+                let signal = ExecClientControl::Signal {
+                    signal: "INT".into(),
+                };
+                let ctrl = serde_json::to_vec(&signal).unwrap_or_default();
+                let _ = tx_in.send((0x02, ctrl)).await;
+            }
         }
     }
 
-    if let Some(t) = stdin_task {
-        t.abort();
-    }
+    reader_task.abort();
+    interrupt_task.abort();
     writer_task.abort();
 
+    if !exited {
+        if interrupts > 1 {
+            let message = "interrupted before the remote command exited";
+            return report_err(json_mode, "INTERRUPTED", message, EXIT_INTERRUPTED);
+        }
+        if let Some((code, message)) = remote_err {
+            return report_err(json_mode, &code, &message, EXIT_FAILURE);
+        }
+        let message = "connection to the remote host was lost before the command exited";
+        return report_err(json_mode, "TRANSPORT_LOST", message, EXIT_TRANSPORT);
+    }
     if let Some((code, message)) = remote_err {
-        return report_err(json_mode, &code, &message, EXIT_FAILURE);
+        eprintln!("ferryx-cli exec ({code}): {message}");
     }
 
     let final_code =
@@ -463,5 +526,22 @@ mod tests {
     fn rejects_missing_host_or_command() {
         assert!(parse_exec_cli(&argv(&["ferryx-cli", "exec", "--", "uname"])).is_err());
         assert!(parse_exec_cli(&argv(&["ferryx-cli", "exec", "--host", "bb0c"])).is_err());
+    }
+
+    #[test]
+    fn stdin_pump_forwards_chunks_then_one_eof_control() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        pump_stdin(std::io::Cursor::new(b"abc".to_vec()), tx);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (0x01, vec![EXEC_FRAME_STDIN, b'a', b'b', b'c'])
+        );
+        let (kind, eof) = rx.try_recv().unwrap();
+        assert_eq!(kind, 0x02);
+        assert_eq!(
+            serde_json::from_slice::<ExecClientControl>(&eof).unwrap(),
+            ExecClientControl::StdinEof
+        );
+        assert!(rx.try_recv().is_err());
     }
 }

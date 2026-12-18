@@ -6417,7 +6417,9 @@ fn gateway_capability_names(
             capabilities.push(super::dag_api::DAG_STREAM_CAPABILITY);
         }
         // The forwarded RPC socket needs nothing but the machine Control scope this branch
-        // already requires: it is the plainest route in the set, not the heaviest.
+        // already requires: it is the plainest route in the set, not the heaviest. Only a unix
+        // host has a socket to forward to; elsewhere the route only answers a close.
+        #[cfg(unix)]
         capabilities.push(super::cloud_socket::SOCKET_FORWARD_CAPABILITY);
         capabilities.push(super::exec_api::EXEC_CAPABILITY);
         capabilities.push(super::tcp_forward::TCP_FORWARD_CAPABILITY);
