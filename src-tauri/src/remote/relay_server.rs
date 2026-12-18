@@ -7844,7 +7844,10 @@ mod tests {
             assert_eq!(limit(Method::POST, voice), VOICE_RELAY_BODY_MAX, "{voice}");
         }
         assert_eq!(limit(Method::POST, "voice/other"), 64 * 1024);
-        assert_eq!(limit(Method::POST, "supervisor/voice/transcribe"), 64 * 1024);
+        assert_eq!(
+            limit(Method::POST, "supervisor/voice/transcribe"),
+            64 * 1024
+        );
     }
 
     #[test]
