@@ -188,7 +188,9 @@ pub fn paint_probe(params: &Value, entries: u64) -> Option<Reply> {
     if params["expression"] != super::cdp::PAINT_PROBE {
         return None;
     }
-    Some(Reply::Ok(json!({ "result": { "type": "number", "value": entries } })))
+    Some(Reply::Ok(
+        json!({ "result": { "type": "number", "value": entries } }),
+    ))
 }
 
 /// The main-frame and isolated-world answers every agent script in an engine tab needs first;

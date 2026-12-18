@@ -1135,7 +1135,9 @@ mod tests {
             "each act read the paint timing"
         );
         assert!(
-            !cdp.methods().iter().any(|method| method.starts_with("Input.")),
+            !cdp.methods()
+                .iter()
+                .any(|method| method.starts_with("Input.")),
             "no input reaches a document that would drop it: {:?}",
             cdp.methods()
         );
