@@ -336,18 +336,11 @@ function minimapVisible(): boolean {
   );
 }
 
-const CONTINUATION_REASON_TEXT: Record<string, string> = {
-  sourceWorking: "The source is still working. Continuation does not stop it.",
-  liveClaim: "A live claim already exists for this provider session.",
-  providerUnsupported: "This provider cannot continue that way.",
-  missingNativeHistory: "Native history for this pane is not available.",
-  remoteCapabilityAbsent: "This host does not advertise continuation.",
-};
-
-function continuationReasonText(reason: string): string {
-  return CONTINUATION_REASON_TEXT[reason] ?? reason;
-}
-
+/**
+ * Only the modes the reader can take are drawn. A mode the owner refused (its offer carries the
+ * reason) is not something the reader can act on, so nothing about it is shown: a row of
+ * "fork: ..." / "resume: ..." above the message box read as internal state, not as a control.
+ */
 function ContinuationStrip({
   offers,
   modes,
@@ -366,43 +359,29 @@ function ContinuationStrip({
   const rows = offers ?? (modes ?? []).map((mode) => ({ mode, available: true, reason: null as string | null }));
   if (!onContinue || rows.length === 0) return null;
   const available = rows.filter((row) => row.available);
+  if (available.length === 0) return null;
   return (
-    <div data-testid="continuation-strip" className="flex flex-col gap-1 px-3 pt-2">
-      {available.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          {available.map((row) => {
-            const label = available.length === 1 ? "Continue in new pane" : `Continue in new pane (${row.mode})`;
-            return (
-              <button
-                key={row.mode}
-                type="button"
-                data-testid={`continue-in-new-pane-${row.mode}`}
-                data-mode={row.mode}
-                aria-label={label}
-                title={label}
-                disabled={held}
-                onClick={() => {
-                  if (!held) onContinue(row.mode);
-                }}
-                className="flex h-11 shrink-0 items-center rounded-md px-3 text-sm text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
-      )}
-      {rows.filter((row) => !row.available && row.reason).map((row) => (
-        <p
-          key={row.mode}
-          data-testid={`continue-unavailable-${row.mode}`}
-          data-reason={row.reason ?? ""}
-          role="status"
-          className="text-xs text-chat-foreground-secondary"
-        >
-          {row.mode}: {continuationReasonText(row.reason ?? "")}
-        </p>
-      ))}
+    <div data-testid="continuation-strip" className="flex flex-wrap items-center gap-2 px-3 pt-2">
+      {available.map((row) => {
+        const label = available.length === 1 ? "Continue in new pane" : `Continue in new pane (${row.mode})`;
+        return (
+          <button
+            key={row.mode}
+            type="button"
+            data-testid={`continue-in-new-pane-${row.mode}`}
+            data-mode={row.mode}
+            aria-label={label}
+            title={label}
+            disabled={held}
+            onClick={() => {
+              if (!held) onContinue(row.mode);
+            }}
+            className="flex h-11 shrink-0 items-center rounded-md px-3 text-sm text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+          >
+            {label}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -899,7 +878,7 @@ const MobileChatWorkspaceBody: React.FC<
           <div
             data-testid="chat-history-warning"
             role="status"
-            className="mb-3 rounded-md border border-chat-border bg-chat-surface px-3 py-2 text-sm text-chat-foreground"
+            className="mb-3 rounded-lg bg-chat-surface px-3 py-2 text-xs leading-relaxed text-chat-foreground-secondary"
           >
             {warnings.join(" ")}
           </div>
