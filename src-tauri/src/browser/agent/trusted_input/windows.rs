@@ -176,7 +176,12 @@ mod tests {
             let expected: &[&str] = if count == 1 {
                 &["mousePressed", "mouseReleased"]
             } else {
-                &["mousePressed", "mouseReleased", "mousePressed", "mouseReleased"]
+                &[
+                    "mousePressed",
+                    "mouseReleased",
+                    "mousePressed",
+                    "mouseReleased",
+                ]
             };
             assert_eq!(kinds, expected, "count {count}");
             // The same press/release a visible tab gets, only the move is gone.

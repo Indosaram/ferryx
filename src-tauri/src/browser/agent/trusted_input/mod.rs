@@ -333,18 +333,27 @@ async fn await_ui_within(
     use std::sync::atomic::Ordering;
     use tokio::sync::oneshot::error::TryRecvError;
 
-    let UiWait { state, mut receiver } = wait;
-    let dropped = || {
-        BrowserError::AutomationFailed(format!("trusted {what} did not run on the UI thread"))
-    };
+    let UiWait {
+        state,
+        mut receiver,
+    } = wait;
+    let dropped =
+        || BrowserError::AutomationFailed(format!("trusted {what} did not run on the UI thread"));
     match tokio::time::timeout(limit, &mut receiver).await {
         Ok(answer) => answer.map_err(|_| dropped())?,
         Err(_) => {
             if state
-                .compare_exchange(UI_PENDING, UI_WITHDRAWN, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    UI_PENDING,
+                    UI_WITHDRAWN,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
-                return Err(BrowserError::AutomationUnsupported(AutomationLimit::UiThreadBusy));
+                return Err(BrowserError::AutomationUnsupported(
+                    AutomationLimit::UiThreadBusy,
+                ));
             }
             // The step began: an answer that arrived as the time ran out still counts.
             match receiver.try_recv() {
