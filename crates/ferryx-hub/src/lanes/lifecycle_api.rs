@@ -39,10 +39,7 @@ type Reply = (StatusCode, Json<Value>);
 /// Desktop IPC uses the same handlers and wire bodies as HTTP, against the daemon-owned pool.
 /// This is deliberately limited to the lifecycle surface, not a general HTTP proxy.
 pub async fn desktop_request(pool: SqlitePool, operation: &str, body: Value) -> (u16, Value) {
-    let state = State(HttpState {
-        pool,
-        web_root: std::path::PathBuf::new(),
-    });
+    let state = State(HttpState::new(pool, std::path::PathBuf::new()));
     let reply = match operation {
         "read" => read(state).await,
         "apply" => match serde_json::from_value(body) {

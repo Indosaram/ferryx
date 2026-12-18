@@ -1771,6 +1771,128 @@ pub fn web_root_from(
         .unwrap_or_else(|| std::path::PathBuf::from(".ferryx/hub/web"))
 }
 
+// ---------------------------------------------------------------------------------------
+// Inbound Webhooks (management CRUD — mounted inside validate_host_and_origin)
+// ---------------------------------------------------------------------------------------
+
+fn default_webhook_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateWebhookPayload {
+    pub name: String,
+    pub provider: String,
+    pub target_kind: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default = "default_webhook_enabled")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WebhookDeliveriesQuery {
+    pub limit: Option<i64>,
+}
+
+fn map_webhook_api_error(error: crate::webhooks::WebhookError) -> ApiError {
+    use crate::webhooks::WebhookError;
+    match error {
+        WebhookError::InvalidInput(msg) => ApiError::bad_request(msg),
+        WebhookError::NotFound(_) => ApiError::not_found("webhook"),
+        other => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+/// Lists all registered inbound webhooks. Never returns signing secrets.
+pub async fn list_webhooks(State(state): State<HttpState>) -> ApiResult<Json<Value>> {
+    let items = crate::webhooks::list_webhooks(&state.pool)
+        .await
+        .map_err(map_webhook_api_error)?;
+    let total = items.len();
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "webhooks": items,
+    })))
+}
+
+/// Registers a new inbound webhook and returns its signing secret once upon initial creation.
+pub async fn create_webhook(
+    State(state): State<HttpState>,
+    Json(payload): Json<CreateWebhookPayload>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let provider =
+        crate::webhooks::WebhookProvider::parse(&payload.provider).map_err(map_webhook_api_error)?;
+    let target_kind = crate::webhooks::WebhookTargetKind::parse(&payload.target_kind)
+        .map_err(map_webhook_api_error)?;
+    let created = crate::webhooks::create_webhook(
+        &state.pool,
+        &state.webhook_key,
+        crate::webhooks::CreateWebhookInput {
+            name: payload.name,
+            provider,
+            target_kind,
+            target_id: payload.target_id,
+            secret: payload.secret,
+            enabled: payload.enabled,
+        },
+    )
+    .await
+    .map_err(map_webhook_api_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "webhook": created.webhook,
+            "secret": created.secret,
+        })),
+    ))
+}
+
+/// Deletes a registered inbound webhook and cascades its delivery history.
+pub async fn delete_webhook(
+    State(state): State<HttpState>,
+    UrlPath(hook_id): UrlPath<String>,
+) -> ApiResult<Json<Value>> {
+    let deleted = crate::webhooks::delete_webhook(&state.pool, &hook_id)
+        .await
+        .map_err(map_webhook_api_error)?;
+    if !deleted {
+        return Err(ApiError::not_found("webhook"));
+    }
+    Ok(Json(json!({
+        "status": "deleted",
+        "id": hook_id,
+    })))
+}
+
+/// Lists recorded deliveries for `hook_id` (newest first). Never returns signing secrets.
+pub async fn list_webhook_deliveries(
+    State(state): State<HttpState>,
+    UrlPath(hook_id): UrlPath<String>,
+    Query(query): Query<WebhookDeliveriesQuery>,
+) -> ApiResult<Json<Value>> {
+    if crate::webhooks::get_webhook(&state.pool, &hook_id)
+        .await
+        .map_err(map_webhook_api_error)?
+        .is_none()
+    {
+        return Err(ApiError::not_found("webhook"));
+    }
+    let limit = query.limit.unwrap_or(50);
+    let items = crate::webhooks::list_deliveries(&state.pool, &hook_id, limit)
+        .await
+        .map_err(map_webhook_api_error)?;
+    let total = items.len();
+    Ok(Json(json!({
+        "hook_id": hook_id,
+        "items": items,
+        "total": total,
+        "deliveries": items,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
