@@ -323,6 +323,15 @@ function restoreLayoutTarget(workspaceId: string, target: BrowserRestoreTarget):
 }
 
 /**
+ * The create of this browser's session that is still in flight (a launch restore, or a first
+ * show), if any. A host call made meanwhile answers BROWSER_NOT_FOUND for a session that is
+ * about to exist; the caller waits for this and asks again.
+ */
+export function browserSessionOpening(browserId: string): Promise<unknown> | undefined {
+  return sessionTasks.get(browserId);
+}
+
+/**
  * Whether showing this browser has to create its webview first: a restored layout browser that
  * was off screen at launch, a store tab with no session (`suspended`), or one being unloaded.
  */
