@@ -18,26 +18,17 @@
 //! or one that navigated while hidden, took no click and no keydown, while `Input.insertText`
 //! still landed; the same tab committed once it had painted. So before a click or key on a
 //! hidden tab, `dispatch` reads the document's paint timing and refuses an unpainted one with
-//! the typed `tab_hidden`, never a silent no-op. Showing the tab to let it paint would put the
-//! background tab over the one the user sees.
+//! the typed `tab_hidden`, never a silent no-op. The probe and the decision are the ones the
+//! engine's click and key paths use (`cdp::PAINT_PROBE`, `cdp::paint_gate`).
 
 use serde_json::json;
 
 use super::Step;
-use crate::browser::agent::limits::AutomationLimit;
-use crate::browser::BrowserError;
+use crate::browser::agent::cdp;
 
-/// The page expression `dispatch` evaluates before a click or key on a hidden tab: how many
-/// paint timing entries the current document has. A document gets them only once a frame of it
-/// was presented, which is also when Chromium stops dropping its input.
-pub const PAINT_PROBE: &str = "performance.getEntriesByType('paint').length";
-
-/// The DevTools call that reads [`PAINT_PROBE`].
+/// The DevTools call that reads [`cdp::PAINT_PROBE`], as WebView2 takes it.
 pub fn paint_probe() -> (&'static str, String) {
-    (
-        "Runtime.evaluate",
-        json!({ "expression": PAINT_PROBE, "returnByValue": true }).to_string(),
-    )
+    ("Runtime.evaluate", cdp::paint_probe_params().to_string())
 }
 
 /// Whether a step on a tab whose controller is `hidden` needs the document to have painted:
@@ -46,31 +37,14 @@ pub fn needs_paint(step: &Step, hidden: bool) -> bool {
     hidden && !matches!(step, Step::InsertText(_))
 }
 
-/// Whether the document painted, read from the [`paint_probe`] answer; `None` when the answer
-/// carries no count (an exception, an unexpected shape).
+/// Whether the document painted, read from the WebView2 [`paint_probe`] answer text (see
+/// [`cdp::painted`]); `None` when the answer carries no count.
 pub fn painted(answer: &str) -> Option<bool> {
-    let value: serde_json::Value = serde_json::from_str(answer).ok()?;
-    value
-        .pointer("/result/value")
-        .and_then(serde_json::Value::as_u64)
-        .map(|entries| entries > 0)
-}
-
-/// The commit-or-typed-refusal decision for a click or key on a hidden tab: only a document
-/// known to have painted takes the input; an unpainted or unreadable one is the typed
-/// `tab_hidden` refusal, sent before any input so nothing can land later.
-pub fn paint_gate(painted: Option<bool>) -> Result<(), BrowserError> {
-    match painted {
-        Some(true) => Ok(()),
-        _ => Err(BrowserError::AutomationUnsupported(
-            AutomationLimit::TabHidden,
-        )),
-    }
+    cdp::painted(&serde_json::from_str(answer).ok()?)
 }
 
 /// The DevTools calls of one step, in order.
 pub fn messages(step: &Step) -> Vec<(&'static str, String)> {
-    use crate::browser::agent::cdp;
     match step {
         Step::Click { x, y, count } => cdp::mouse_click_events(*x, *y, *count)
             .into_iter()
@@ -89,12 +63,10 @@ pub fn messages(step: &Step) -> Vec<(&'static str, String)> {
 /// `messages` unchanged.
 pub fn calls(step: &Step, hidden: bool) -> Vec<(&'static str, String)> {
     match step {
-        Step::Click { x, y, count } => {
-            crate::browser::agent::cdp::click_events(*x, *y, *count, hidden)
-                .into_iter()
-                .map(|event| ("Input.dispatchMouseEvent", event.to_string()))
-                .collect()
-        }
+        Step::Click { x, y, count } => cdp::click_events(*x, *y, *count, hidden)
+            .into_iter()
+            .map(|event| ("Input.dispatchMouseEvent", event.to_string()))
+            .collect(),
         _ => messages(step),
     }
 }
@@ -118,9 +90,8 @@ pub(crate) mod dispatch_impl {
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Controller};
 
     use super::super::{await_ui, ui_channel, user_busy_error, UiReply};
-    use super::{
-        calls, needs_paint, paint_gate, paint_probe, painted, user_holds_a_mouse_button, Step,
-    };
+    use super::{calls, needs_paint, paint_probe, painted, user_holds_a_mouse_button, Step};
+    use crate::browser::agent::cdp::paint_gate;
     use crate::browser::bridge::windows::{cdp_call, cdp_chain, CdpMessage};
     use crate::browser::BrowserError;
 
@@ -201,6 +172,8 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::browser::agent::limits::AutomationLimit;
+    use crate::browser::BrowserError;
     use crate::ipc::browser::parse_keypress;
 
     fn parsed(messages: &[(&'static str, String)]) -> Vec<(&'static str, Value)> {
@@ -306,7 +279,7 @@ mod tests {
         let (method, params) = paint_probe();
         assert_eq!(method, "Runtime.evaluate");
         let params: Value = serde_json::from_str(&params).unwrap();
-        assert_eq!(params["expression"], PAINT_PROBE);
+        assert_eq!(params["expression"], cdp::PAINT_PROBE);
         assert_eq!(params["returnByValue"], true);
 
         let unpainted = r#"{"result":{"type":"number","value":0,"description":"0"}}"#;
@@ -318,9 +291,9 @@ mod tests {
         assert_eq!(painted(thrown), None);
         assert_eq!(painted("not json"), None);
 
-        assert_eq!(paint_gate(painted(painted_doc)), Ok(()));
+        assert_eq!(cdp::paint_gate(painted(painted_doc)), Ok(()));
         for answer in [unpainted, thrown, "not json"] {
-            let refusal = paint_gate(painted(answer)).expect_err(answer);
+            let refusal = cdp::paint_gate(painted(answer)).expect_err(answer);
             assert_eq!(
                 refusal,
                 BrowserError::AutomationUnsupported(AutomationLimit::TabHidden)

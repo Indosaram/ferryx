@@ -1,11 +1,13 @@
 //! Frames, the network log, drags and viewport emulation against a stand-in engine
 //! ([`FakeCdp`]) that answers CDP calls and forwards CDP events the way the real engine does.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use super::super::fake_cdp::{evaluated, op_of, world, FakeCdp, Reply};
+use super::super::fake_cdp::{evaluated, op_of, paint_probe, world, FakeCdp, Reply};
 use super::super::service::{with_state_for_test, ADMITTED_CONTROLLER};
 use super::super::{ApprovalResolution, ControllerId};
 use super::*;
@@ -183,6 +185,7 @@ async fn a_frame_origin_without_its_own_grant_is_listed_but_never_entered() {
 #[tokio::test]
 async fn a_click_in_a_frame_lands_at_its_point_plus_the_frame_offset_in_the_page() {
     let cdp = FakeCdp::start_in_sessions("frames-click", framed_page);
+    assert!(cef_engine::set_visible(&cdp.tab, true));
     observe_frames(&cdp.tab, 100, None)
         .await
         .expect("frames observed");
@@ -211,6 +214,52 @@ async fn a_click_in_a_frame_lands_at_its_point_plus_the_frame_offset_in_the_page
             .expect("point"),
         Some((105.0, 206.0))
     );
+}
+
+#[tokio::test]
+async fn a_frame_click_on_a_hidden_tab_needs_a_painted_document() {
+    // Todo 35: a click into a frame is input to the tab's own widget, which drops it while the
+    // hidden tab's document never painted. It is refused typed before any input; once the
+    // document painted the same click commits as press and release (no hover move).
+    let entries = Arc::new(AtomicU64::new(0));
+    let reported = Arc::clone(&entries);
+    let cdp = FakeCdp::start_in_sessions("frames-click-hidden", move |session, method, params| {
+        if session.is_none() {
+            if let Some(reply) = paint_probe(params, reported.load(Ordering::SeqCst)) {
+                return reply;
+            }
+        }
+        framed_page(session, method, params)
+    });
+    assert!(cef_engine::set_visible(&cdp.tab, false));
+    observe_frames(&cdp.tab, 100, None)
+        .await
+        .expect("frames observed");
+    let click = BrowserAutomationAction::Click {
+        reference: "f1:d.1".into(),
+    };
+    assert_eq!(
+        act_in_frame(&cdp.tab, "f1", "d.1", &click, "button\nbutton\nPay").await,
+        Err(BrowserError::AutomationUnsupported(
+            AutomationLimit::TabHidden
+        ))
+    );
+    assert!(!cdp
+        .methods()
+        .iter()
+        .any(|method| method.starts_with("Input.")));
+
+    entries.store(2, Ordering::SeqCst);
+    act_in_frame(&cdp.tab, "f1", "d.1", &click, "button\nbutton\nPay")
+        .await
+        .expect("a painted hidden tab's frame click commits");
+    let kinds: Vec<String> = cdp
+        .calls_in_sessions()
+        .into_iter()
+        .filter(|(session, method, _)| session.is_none() && method == "Input.dispatchMouseEvent")
+        .map(|(_, _, params)| params["type"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(kinds, ["mousePressed", "mouseReleased"]);
 }
 
 #[tokio::test]
@@ -593,7 +642,7 @@ mod matrix {
     /// `name` must be unique per test: engine state is process wide, so two tests sharing one
     /// stand-in would record into, re-feature and tear down each other's tab.
     fn matrix_engine(name: &str) -> FakeCdp {
-        FakeCdp::start(name, |method, params| {
+        let cdp = FakeCdp::start(name, |method, params| {
             if let Some(reply) = world(method, 42) {
                 return reply;
             }
@@ -609,7 +658,10 @@ mod matrix {
                 },
                 _ => Reply::Ok(json!({})),
             }
-        })
+        });
+        // Every row here is about a tab on screen (a hidden tab's gates have their own tests).
+        assert!(crate::browser::cef_engine::set_visible(&cdp.tab, true));
+        cdp
     }
 
     /// The typed refusal each gated op owes on its gap cell, looked up by name so a renamed
