@@ -314,6 +314,23 @@ describe("BrowserPane when the Browser-mode pane of a shared tab goes away", () 
     expect(within(screen.getByTestId("worktree-pane")).getByRole("menu", { name: "Recent browsing history" })).toBeInTheDocument();
   });
 
+  it("shows the page again in a remaining pane that never stopped being visible", async () => {
+    // No visibility change reruns the remaining pane's geometry here: only being made the owner does.
+    const both = (second: boolean) => (
+      <>
+        <section data-testid="worktree-pane"><BrowserPane tab={chromiumTab} onNavigate={vi.fn()} onReload={() => undefined} /></section>
+        {second ? <section data-testid="browser-mode-pane"><BrowserPane tab={chromiumTab} onNavigate={vi.fn()} onReload={() => undefined} /></section> : null}
+      </>
+    );
+    const view = render(both(true));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith("browser-1", true));
+    browserMocks.setBrowserVisible.mockClear();
+
+    view.rerender(both(false));
+
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith("browser-1", true));
+  });
+
   it("draws the reader once, in the pane that shows the tab, and moves it with the surface", async () => {
     setBrowserReaderOpen("browser-1", true);
     const view = render(<Panes browserMode />);
