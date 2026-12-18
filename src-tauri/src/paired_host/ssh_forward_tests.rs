@@ -669,11 +669,7 @@ async fn an_edited_or_removed_ssh_host_stops_its_forward() {
 
     state.retain_current_forwards(Some(previous.as_slice()), &[kept.clone(), moved]);
 
-    let left: HashSet<&str> = state
-        .forwards
-        .keys()
-        .map(|k| k.host_id.as_str())
-        .collect();
+    let left: HashSet<&str> = state.forwards.keys().map(|k| k.host_id.as_str()).collect();
     assert_eq!(left, HashSet::from(["ssh-kept", "ssh-probed"]));
     assert!(!state.origin_to_ssh.contains_key("http://127.0.0.1:2"));
     assert!(!state.origin_to_ssh.contains_key("http://127.0.0.1:3"));
@@ -686,7 +682,10 @@ async fn an_edited_or_removed_ssh_host_stops_its_forward() {
         assert!(ended.unwrap_err().is_cancelled());
     }
     let probed_task = tasks.next().unwrap();
-    assert!(!kept_task.is_finished(), "an unchanged host keeps its forward");
+    assert!(
+        !kept_task.is_finished(),
+        "an unchanged host keeps its forward"
+    );
     assert!(
         !probed_task.is_finished(),
         "a probed host no list named keeps its forward"
@@ -709,6 +708,9 @@ async fn an_ended_forward_is_forgotten_only_while_it_is_still_recorded() {
     assert!(state.forwards.contains_key(&key));
 
     state.forget_forward(&key, "http://127.0.0.1:5");
-    assert!(state.forwards.is_empty(), "no dead candidate stays recorded");
+    assert!(
+        state.forwards.is_empty(),
+        "no dead candidate stays recorded"
+    );
     assert!(state.origin_to_ssh.is_empty());
 }

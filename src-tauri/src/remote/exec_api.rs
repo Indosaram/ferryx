@@ -453,13 +453,15 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
     });
 
     let start_req = match tokio::time::timeout(EXEC_START_TIMEOUT, ws_rx.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<ExecStartRequest>(&text) {
-            Ok(req) => req,
-            Err(err) => {
-                let message = format!("Malformed exec request: {err}");
-                return reject(out_tx, writer_task, "INVALID_REQUEST", message).await;
+        Ok(Some(Ok(Message::Text(text)))) => {
+            match serde_json::from_str::<ExecStartRequest>(&text) {
+                Ok(req) => req,
+                Err(err) => {
+                    let message = format!("Malformed exec request: {err}");
+                    return reject(out_tx, writer_task, "INVALID_REQUEST", message).await;
+                }
             }
-        },
+        }
         Ok(_) => {
             let message = "Expected JSON exec start frame".into();
             return reject(out_tx, writer_task, "INVALID_REQUEST", message).await;
@@ -615,7 +617,10 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
     // the exit nor a slow client cuts off output a reader has already taken from its pipe.
     exited_tx.send_replace(true);
     let mut drained = true;
-    for task in [stdout_task.as_mut(), stderr_task.as_mut()].into_iter().flatten() {
+    for task in [stdout_task.as_mut(), stderr_task.as_mut()]
+        .into_iter()
+        .flatten()
+    {
         drained &= task.await.unwrap_or(true);
     }
     // Once the pipes are closed, whatever the command left running was detached on purpose
@@ -894,7 +899,11 @@ mod tests {
     async fn relative_cwd_without_workspace_is_rejected() {
         let fixture = Fixture::new().await;
         let mut ws = connect_exec(&fixture).await;
-        send_text(&mut ws, start_frame("true", &[], Some("relative/dir"), true)).await;
+        send_text(
+            &mut ws,
+            start_frame("true", &[], Some("relative/dir"), true),
+        )
+        .await;
         let control = next_control(&mut ws, &mut Vec::new()).await;
         assert!(
             matches!(&control, ExecServerControl::Error { code, .. } if code == "INVALID_PATH"),
@@ -925,7 +934,11 @@ mod tests {
             "{control:?}"
         );
         // `cat` was not signalled: it still runs and exits cleanly on stdin EOF.
-        send_text(&mut ws, serde_json::to_string(&ExecClientControl::StdinEof).unwrap()).await;
+        send_text(
+            &mut ws,
+            serde_json::to_string(&ExecClientControl::StdinEof).unwrap(),
+        )
+        .await;
         let control = next_control(&mut ws, &mut Vec::new()).await;
         assert_eq!(
             control,

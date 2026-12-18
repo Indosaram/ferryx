@@ -1174,7 +1174,8 @@ impl RelayClient {
     ) -> anyhow::Result<()> {
         let result = match self.connect_control_with_capabilities().await {
             Ok((socket, capabilities)) => {
-                self.serve_control_session(socket, &capabilities, sessions).await
+                self.serve_control_session(socket, &capabilities, sessions)
+                    .await
             }
             Err(err) => Err(err),
         };
@@ -2159,7 +2160,11 @@ mod tests {
         });
         let control = tokio::spawn({
             let client = client.clone();
-            async move { client.run_control_session(&mut tokio::task::JoinSet::new()).await }
+            async move {
+                client
+                    .run_control_session(&mut tokio::task::JoinSet::new())
+                    .await
+            }
         });
         // Allocation is refused outright while the relay is not connected; hold the flag
         // so the request queues for the control loop instead of racing its admission.
@@ -2258,7 +2263,11 @@ mod tests {
         let mut capability = client.subscribe_lease_capability();
         let control = tokio::spawn({
             let client = client.clone();
-            async move { client.run_control_session(&mut tokio::task::JoinSet::new()).await }
+            async move {
+                client
+                    .run_control_session(&mut tokio::task::JoinSet::new())
+                    .await
+            }
         });
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -2307,7 +2316,11 @@ mod tests {
         let mut capability = client.subscribe_lease_capability();
         let control = tokio::spawn({
             let client = client.clone();
-            async move { client.run_control_session(&mut tokio::task::JoinSet::new()).await }
+            async move {
+                client
+                    .run_control_session(&mut tokio::task::JoinSet::new())
+                    .await
+            }
         });
         tokio::time::timeout(Duration::from_secs(5), capability.wait_for(|c| c.is_some()))
             .await
@@ -2415,7 +2428,11 @@ mod tests {
         });
         let control = tokio::spawn({
             let client = client.clone();
-            async move { client.run_control_session(&mut tokio::task::JoinSet::new()).await }
+            async move {
+                client
+                    .run_control_session(&mut tokio::task::JoinSet::new())
+                    .await
+            }
         });
         let _connected = client.test_admit_control_channel();
         let caller = tokio::spawn({
@@ -2564,7 +2581,9 @@ mod tests {
         );
         let running = client.clone();
         let task = tokio::spawn(async move {
-            running.run_control_session(&mut tokio::task::JoinSet::new()).await
+            running
+                .run_control_session(&mut tokio::task::JoinSet::new())
+                .await
         });
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2613,10 +2632,13 @@ mod tests {
             while socket.next().await.is_some() {}
         });
         let mut sessions = tokio::task::JoinSet::new();
-        tokio::time::timeout(Duration::from_secs(5), client.run_control_session(&mut sessions))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.run_control_session(&mut sessions),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             client.last_control_close_reason().as_deref(),
             Some(REMOTE_SUSPENDED)
@@ -2759,7 +2781,9 @@ mod tests {
             }
         });
         let control = tokio::spawn(async move {
-            client.run_control_session(&mut tokio::task::JoinSet::new()).await
+            client
+                .run_control_session(&mut tokio::task::JoinSet::new())
+                .await
         });
         let generator = coordinator.clone();
         let generation =
@@ -3338,7 +3362,9 @@ mod tests {
         // Drive the daemon's control channel (and any sessions it spawns)
         // in the background.
         let client_task = tokio::spawn(async move {
-            let _ = client.run_control_session(&mut tokio::task::JoinSet::new()).await;
+            let _ = client
+                .run_control_session(&mut tokio::task::JoinSet::new())
+                .await;
         });
 
         let mut client_ws = tokio::time::timeout(Duration::from_secs(5), data_rx)
@@ -3596,7 +3622,9 @@ mod tests {
             gateway_addr.to_string(),
         );
         let client_task = tokio::spawn(async move {
-            let _ = client.run_control_session(&mut tokio::task::JoinSet::new()).await;
+            let _ = client
+                .run_control_session(&mut tokio::task::JoinSet::new())
+                .await;
         });
         let mut data = tokio::time::timeout(Duration::from_secs(5), data_rx)
             .await

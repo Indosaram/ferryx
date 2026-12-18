@@ -1346,7 +1346,10 @@ mod tests {
         for _ in 0..CONTROL_QUEUE_DEPTH {
             assert!(lane.send_control(Message::Text("control".into())));
         }
-        assert!(!lane.send_frame(RELAY_CHANNEL_TCP, Message::Binary(Bytes::from_static(b"tcp"))));
+        assert!(!lane.send_frame(
+            RELAY_CHANNEL_TCP,
+            Message::Binary(Bytes::from_static(b"tcp"))
+        ));
         tokio::time::timeout(Duration::from_secs(1), lane.closer.notified())
             .await
             .expect("overflow must ask the socket to close");

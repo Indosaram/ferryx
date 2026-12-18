@@ -282,7 +282,9 @@ async fn register(
         Ok(answer) => answer?,
         Err(_) => {
             let waited = read_deadline.as_millis();
-            return Err(format!("relay did not answer the registration within {waited} ms"));
+            return Err(format!(
+                "relay did not answer the registration within {waited} ms"
+            ));
         }
     };
     match answer {
@@ -291,7 +293,9 @@ async fn register(
         RelayControl::Error { code, message } => {
             Err(format!("relay refused the registration: {code}: {message}"))
         }
-        other => Err(format!("unexpected relay answer to registration: {other:?}")),
+        other => Err(format!(
+            "unexpected relay answer to registration: {other:?}"
+        )),
     }
 }
 

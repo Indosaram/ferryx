@@ -144,11 +144,7 @@ fn exit_code_for(code: &str) -> i32 {
         "NOT_FOUND" | "DIRECTORY_NOT_FOUND" | "TARGET_EXPIRED" | "HOST_UNAVAILABLE" => {
             EXIT_NOT_FOUND
         }
-        "UNAUTHORIZED"
-        | "FORBIDDEN"
-        | "PERMISSION_DENIED"
-        | "UNSUPPORTED"
-        | "UNSUPPORTED_PATH"
+        "UNAUTHORIZED" | "FORBIDDEN" | "PERMISSION_DENIED" | "UNSUPPORTED" | "UNSUPPORTED_PATH"
         | "REPAIR_REQUIRED" => EXIT_REFUSED,
         _ => EXIT_FAILURE,
     }

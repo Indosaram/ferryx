@@ -189,18 +189,36 @@ pub fn decode_relay_frame(input: &[u8]) -> Result<RelayFrame, CodecError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayControl {
-    Register { host_id: String, token: String },
-    Registered { host_id: String },
-    Connect { host_id: String, token: String },
-    Incoming { session_id: String },
-    Accept { session_id: String },
+    Register {
+        host_id: String,
+        token: String,
+    },
+    Registered {
+        host_id: String,
+    },
+    Connect {
+        host_id: String,
+        token: String,
+    },
+    Incoming {
+        session_id: String,
+    },
+    Accept {
+        session_id: String,
+    },
     Connected,
     Ping,
     Pong,
-    Error { code: String, message: String },
+    Error {
+        code: String,
+        message: String,
+    },
     /// Either side ends one relayed session: the host when it could not open or
     /// lost its local stream, the relay when the client went away.
-    SessionClosed { session_id: String, reason: String },
+    SessionClosed {
+        session_id: String,
+        reason: String,
+    },
 }
 
 pub type RelayControlMessage = RelayControl;

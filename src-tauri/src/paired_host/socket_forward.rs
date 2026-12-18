@@ -482,12 +482,20 @@ mod tests {
 
     #[test]
     fn only_a_dead_listening_socket_counts_as_closed() {
-        assert!(listener_closed(&std::io::Error::from(std::io::ErrorKind::InvalidInput)));
-        assert!(!listener_closed(&std::io::Error::from(std::io::ErrorKind::ConnectionAborted)));
+        assert!(listener_closed(&std::io::Error::from(
+            std::io::ErrorKind::InvalidInput
+        )));
+        assert!(!listener_closed(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionAborted
+        )));
         #[cfg(unix)]
         {
-            assert!(listener_closed(&std::io::Error::from_raw_os_error(libc::EBADF)));
-            assert!(!listener_closed(&std::io::Error::from_raw_os_error(libc::EMFILE)));
+            assert!(listener_closed(&std::io::Error::from_raw_os_error(
+                libc::EBADF
+            )));
+            assert!(!listener_closed(&std::io::Error::from_raw_os_error(
+                libc::EMFILE
+            )));
         }
     }
 }

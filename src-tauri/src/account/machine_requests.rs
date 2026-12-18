@@ -643,7 +643,10 @@ mod tests {
     }
 
     fn peer(ip: &str) -> Peer {
-        Some(Extension(ConnectInfo(SocketAddr::new(ip.parse().unwrap(), 443))))
+        Some(Extension(ConnectInfo(SocketAddr::new(
+            ip.parse().unwrap(),
+            443,
+        ))))
     }
 
     #[test]

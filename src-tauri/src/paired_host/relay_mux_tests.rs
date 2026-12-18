@@ -182,7 +182,10 @@ async fn transient_legacy_pin_expires_and_the_mux_is_dialed_again() {
     })
     .await
     .unwrap();
-    assert!(matches!(second, OpenChannelOutcome::Stream { reused: false, .. }));
+    assert!(matches!(
+        second,
+        OpenChannelOutcome::Stream { reused: false, .. }
+    ));
     assert!(!registry.lock().unwrap().legacy_no_mux.contains_key(&key));
 }
 

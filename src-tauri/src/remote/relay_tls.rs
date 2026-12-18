@@ -233,16 +233,17 @@ where
     loop {
         // `Listener::accept` already retries transient accept errors with a back-off.
         let (io, peer) = listener.accept().await;
-        tokio::spawn(serve_connection(io, peer, router.clone(), header_read_timeout));
+        tokio::spawn(serve_connection(
+            io,
+            peer,
+            router.clone(),
+            header_read_timeout,
+        ));
     }
 }
 
-async fn serve_connection<I>(
-    io: I,
-    peer: SocketAddr,
-    router: Router,
-    header_read_timeout: Duration,
-) where
+async fn serve_connection<I>(io: I, peer: SocketAddr, router: Router, header_read_timeout: Duration)
+where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let router = TowerToHyperService::new(router);

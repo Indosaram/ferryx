@@ -1127,7 +1127,10 @@ fn emailed_device_auth(
             ApiError::unauthorized("EMAIL_TOKEN_INVALID", "email token is invalid or expired")
         })?;
     if record.email_token_hash != email_token_hash {
-        return Err(ApiError::unauthorized("EMAIL_TOKEN_INVALID", "invalid email token"));
+        return Err(ApiError::unauthorized(
+            "EMAIL_TOKEN_INVALID",
+            "invalid email token",
+        ));
     }
     Ok((
         key.clone(),

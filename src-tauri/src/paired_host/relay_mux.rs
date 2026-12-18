@@ -276,7 +276,8 @@ where
         }
         Err(Ok(MuxHandshakeError::Unsupported)) => {
             let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
-            reg.legacy_no_mux.insert(key.clone(), LegacyPin::Unsupported);
+            reg.legacy_no_mux
+                .insert(key.clone(), LegacyPin::Unsupported);
             reg.dialing.remove(key);
             DialOutcome::Unsupported
         }

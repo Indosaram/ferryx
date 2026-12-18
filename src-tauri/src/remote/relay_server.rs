@@ -4627,8 +4627,7 @@ async fn exchange_http(
         .account_state()
         .filter(|account| account.deployment_mode.is_billing_enabled())
     {
-        if let Err(error) =
-            enrolled_owner_entitlement_gate(account, claim.machine_id.clone()).await
+        if let Err(error) = enrolled_owner_entitlement_gate(account, claim.machine_id.clone()).await
         {
             claim.rollback();
             return Ok(error.into_response());
@@ -6712,7 +6711,11 @@ async fn handle_control_socket(
             reason: MACHINE_TOKEN_IN_USE.into(),
         };
         if !matches!(
-            timeout(TRANSFER_TIMEOUT, socket.send(Message::Close(Some(close_frame)))).await,
+            timeout(
+                TRANSFER_TIMEOUT,
+                socket.send(Message::Close(Some(close_frame)))
+            )
+            .await,
             Ok(Ok(()))
         ) {
             tracing::debug!("relay shared-token refusal close failed or timed out");
@@ -17586,7 +17589,10 @@ mod tests {
             br#"{"status":"healthy"}"#,
         )
         .await;
-        assert_eq!(served, 0, "an unreadable billing store must not pass as \"not enrolled\"");
+        assert_eq!(
+            served, 0,
+            "an unreadable billing store must not pass as \"not enrolled\""
+        );
         let response = settled
             .expect("request task must not panic")
             .expect("proxy request must return a response");
@@ -17612,8 +17618,12 @@ mod tests {
         assert!(agent_control_wait_route(
             "/api/v1/agent-control/sessions/s1/wait?timeoutMs=60000"
         ));
-        assert!(agent_control_wait_route("/api/v1/agent-control/sessions/s1/wait"));
-        assert!(!agent_control_wait_route("/api/v1/agent-control/sessions/s1"));
+        assert!(agent_control_wait_route(
+            "/api/v1/agent-control/sessions/s1/wait"
+        ));
+        assert!(!agent_control_wait_route(
+            "/api/v1/agent-control/sessions/s1"
+        ));
         assert!(!agent_control_wait_route("/api/v1/worktree/status"));
     }
 

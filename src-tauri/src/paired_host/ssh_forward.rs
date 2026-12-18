@@ -118,8 +118,7 @@ impl SshLinkState {
             .keys()
             .filter(|key| match hosts.iter().find(|h| h.id == key.host_id) {
                 Some(host) => {
-                    host.disabled.unwrap_or(false)
-                        || ForwardKey::of(host, key.remote_port) != **key
+                    host.disabled.unwrap_or(false) || ForwardKey::of(host, key.remote_port) != **key
                 }
                 None => was_listed(key.host_id.as_str()),
             })

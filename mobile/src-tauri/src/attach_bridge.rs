@@ -741,6 +741,9 @@ pub async fn clear_machine_attach_pin(
         .map_err(|_| CommandError::from(BridgeError::StoreFailed))?
         .map_err(CommandError::from)
 }
+
+#[cfg(test)]
+pub(crate) mod test_machine {
     //! An in-process machine: a `127.0.0.1:0` websocket listener running the real
     //! `ferryx_attach_core` Noise IK responder, then handing each secure byte pipe to `serve`.
 

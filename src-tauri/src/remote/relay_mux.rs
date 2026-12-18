@@ -473,8 +473,7 @@ where
                                     break;
                                 }
                                 load.queued.fetch_sub(bytes.len(), Ordering::AcqRel);
-                                load.written
-                                    .fetch_add(bytes.len() as u64, Ordering::AcqRel);
+                                load.written.fetch_add(bytes.len() as u64, Ordering::AcqRel);
                             }
                             let _ = gw_tx.shutdown().await;
                         })
