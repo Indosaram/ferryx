@@ -606,7 +606,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
       ).toBe(true);
     });
 
-    // In desktop mode with existing active terminal, verify current desktop context and active socket target remain old session
+    // The view and the context stay on the old session until the desktop confirms the new one.
     expect(screen.getByTestId("remote-terminal-grid")).toBeDefined();
     expect(screen.getByTestId("remote-context-label").textContent).toBe("wsA / main");
     expect(MockTestWebSocket.instances.some((s) => s.url.includes("sess-new-wsB"))).toBe(false);
@@ -634,9 +634,15 @@ describe("RemoteApp - Account Session Phone Flow", () => {
       } as MessageEvent);
     });
 
+    // A confirmed open of another worktree lands in Chat (the chat-first rule); the new terminal
+    // is one explicit switch away and attaches only then.
+    await waitFor(() => {
+      expect(screen.getByTestId("remote-context-label").textContent).toBe("wsB / feature-b");
+      expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "true");
+    });
+    await switchToTerminalMode();
     await waitFor(() => {
       expect(screen.getByTestId("remote-terminal-grid")).toBeDefined();
-      expect(screen.getByTestId("remote-context-label").textContent).toBe("wsB / feature-b");
       expect(MockTestWebSocket.instances.some((s) => s.url.includes("sess-new-wsB"))).toBe(true);
     });
   });

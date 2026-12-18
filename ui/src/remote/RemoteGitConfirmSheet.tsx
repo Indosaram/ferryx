@@ -106,7 +106,8 @@ export async function issueRemoteApproval(baseUrl: string, token: string, reques
 export interface RemoteGitWriteInput {
   readonly action: GitLandingAction;
   readonly workspaceId: string;
-  readonly slug: string;
+  /** Null for the repository root checkout: the target then names the workspace alone. */
+  readonly slug: string | null;
   readonly requestId: string;
   readonly head: GitHeadState & { readonly branch: string };
   readonly commitMessage: string;
@@ -120,7 +121,7 @@ export interface RemoteGitWriteInput {
 
 /** The JSON body one write sends: ids, the fence and the confirmation; never a filesystem path. */
 export function remoteGitWriteBody(input: RemoteGitWriteInput): Record<string, unknown> {
-  const target = { workspaceId: input.workspaceId, slug: input.slug };
+  const target = input.slug === null ? { workspaceId: input.workspaceId } : { workspaceId: input.workspaceId, slug: input.slug };
   const fence = { requestId: input.requestId, expectedHead: input.head.head, expectedBranch: input.head.branch };
   const approval = input.approvalReceiptId ? { approvalReceiptId: input.approvalReceiptId } : {};
   switch (input.action) {
@@ -212,7 +213,7 @@ export interface RemoteGitConfirmSheetProps {
   baseUrl: string;
   token: string;
   workspaceId: string;
-  slug: string;
+  slug: string | null;
   action: GitLandingAction;
   /** HEAD and branch as the phone last read them. */
   head: GitHeadState;

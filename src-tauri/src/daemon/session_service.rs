@@ -2062,6 +2062,24 @@ impl DaemonSessionService {
         }
     }
 
+    /// The agent the daemon knows runs in this PTY: one that reported itself, or one the process
+    /// table sighted. `None` once the agent process has left the pane, so a shell that outlived
+    /// its agent is never served as that agent.
+    pub fn session_agent_type(&self, session_id: &str) -> Option<String> {
+        let current = self.agent_states.current(session_id)?;
+        if current.origin == crate::daemon::protocol::AgentStateOrigin::ProcessReleased {
+            return None;
+        }
+        current.agent.filter(|agent| !agent.trim().is_empty())
+    }
+
+    /// Whether the daemon saw the agent process leave this PTY (and none has owned it since).
+    pub fn session_agent_released(&self, session_id: &str) -> bool {
+        self.agent_states.current(session_id).is_some_and(|state| {
+            state.origin == crate::daemon::protocol::AgentStateOrigin::ProcessReleased
+        })
+    }
+
     /// Whether telemetry says the agent died mid-turn: the daemon released the pane after the
     /// agent's own last report still said `working`. Cleared when a new agent owns the pane.
     pub fn agent_control_failed(&self, session_id: &str) -> bool {
@@ -2540,11 +2558,13 @@ impl DaemonSessionService {
             }
         });
         // The provider an agent reported for this PTY, when one did: the same retained state
-        // session details and the inbox read.
-        let (agent_type, provider_session) = match self.agent_states.current(session_id) {
-            Some(state) => (state.agent.clone(), state.provider_session.clone()),
-            None => (None, None),
-        };
+        // session details and the inbox read. The agent name is the live sighting only, so a
+        // shell left behind after the agent exited is not served as that agent.
+        let agent_type = self.session_agent_type(session_id);
+        let provider_session = self
+            .agent_states
+            .current(session_id)
+            .and_then(|state| state.provider_session);
         let (start, end) = self
             .terminal_service
             .output_hub()

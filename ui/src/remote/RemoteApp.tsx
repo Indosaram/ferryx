@@ -43,9 +43,12 @@ import { MobileHostDrawer } from "./MobileHostDrawer";
 import {
   contextName,
   getRemoteDocumentTitle,
+  mirrorInventory,
   normalizeRemoteWorkspaceState,
   paneSelectionOption,
   RemoteWorkspaceMirror,
+  sidebarRowOption,
+  sshOwnerTarget,
   useRemoteDesktopSidebar,
   type RemoteContextOption,
   type RemoteTerminalItem,
@@ -53,6 +56,7 @@ import {
   type RemoteWorkspaceModel,
 } from "./RemoteSessionList";
 import { BUILD_STAMP } from "../lib/buildStamp";
+import { stripTabs } from "./RemoteTerminalTabStrip";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
 import { isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
@@ -396,8 +400,11 @@ type SelectionFailureCode =
   | "CREATE_FAILED"
   | "SELECT_FAILED";
 
+/** Host capability: git writes may target the repository root checkout (no slug). */
+export const GIT_ROOT_CHECKOUT_CAPABILITY = "gitRootCheckout";
+
 /** A selection refusal with its cause as a code; the status stays for diagnostics only. */
-class SelectionFailure extends Error {
+export class SelectionFailure extends Error {
   constructor(readonly code: SelectionFailureCode, readonly status?: number) {
     super(status === undefined ? code : `${code} (${status})`);
     this.name = "SelectionFailure";
@@ -417,16 +424,24 @@ const SELECTION_FAILURE_COPY: Record<SelectionFailureCode, string> = {
   SELECT_FAILED: "Your computer didn't accept that choice. Try again.",
 };
 
-function selectionErrorMessage(error: unknown): string {
+/** The refusal in plain words; an SSH project names the computer that reaches it, since that
+ * computer - not the one that hosts the checkout - is the one that cannot start the terminal. */
+export function selectionErrorMessage(error: unknown, machineName?: string | null): string {
+  const name = machineName?.trim();
+  if (error instanceof SelectionFailure && error.code === "SSH_NO_TERMINAL" && name) {
+    return `${name} reaches this project over SSH and can't start a terminal there. Open the project under the computer that hosts it, or start a terminal there first.`;
+  }
   if (error instanceof SelectionFailure) return SELECTION_FAILURE_COPY[error.code];
   return userFacingError(error, { action: "open this worktree" });
 }
 
-/** One plain sentence per picker failure cause; machine codes never reach the picker. */
-function pickerFailureMessage(status: { errorCode?: string; error?: string }): string {
+/** One plain sentence per picker failure cause, naming the computer that failed; machine codes
+ * never reach the picker. */
+function pickerFailureMessage(status: { errorCode?: string; machine: { displayName: string } }): string {
   const code = status.errorCode ?? null;
   if (code === "UNAUTHORIZED") return "You were signed out. Sign in again to see your worktrees.";
-  return userFacingError({ code: code ?? undefined }, { action: "load worktrees from your computer" });
+  const name = status.machine.displayName.trim();
+  return userFacingError({ code: code ?? undefined }, { action: `load worktrees from ${name || "your computer"}` });
 }
 
 /** The worktree name a typed label becomes: lowercase letters, numbers and single dashes. */
@@ -1805,6 +1820,14 @@ export const RemoteApp: React.FC = () => {
   // remount instead of being discarded with the component that held it. Nothing is persisted and
   // no store is involved - the owner is simply the first component that does not remount.
   const [viewMode, setViewMode] = useState<"chat" | "terminal" | "browser" | "mail">("chat");
+  // Opening another host is opening a new context: it lands in chat like a new worktree does.
+  // Adjusted during render so the new host's first frame never mounts the previous mode.
+  const openedHostKey = magicLinkOverridden ? null : state.activeHostId;
+  const [viewModeHostKey, setViewModeHostKey] = useState(openedHostKey);
+  if (viewModeHostKey !== openedHostKey) {
+    setViewModeHostKey(openedHostKey);
+    setViewMode("chat");
+  }
   // Hooks stay above every early return. The /approve route is fixed for the page's lifetime.
   const [approveRoute] = useState(() => isApproveRoute(window.location.pathname));
   // The /pair route is the desktop QR target: a phone exchanges a desktop pairing code there.
@@ -1977,9 +2000,40 @@ const normalizeRemoteWorktreePath = normalizeRemotePath;
 const isAbsoluteRemoteWorktreePath = isAbsoluteRemotePath;
 const isRemotePathWithinWorktree = isPathWithinWorktree;
 
-/** Tab strip for one machine worktree, built from the merged inventory so every session
- * the machine still reports is listed and each state stays attached to its own epoch. */
-function machineTabsFromInventory(
+type RemoteViewMode = "chat" | "terminal" | "browser" | "mail";
+
+type RemoteWorktreeRef = {
+  readonly workspaceId: string | null;
+  readonly worktreeSlug?: string | null;
+  readonly worktreePath?: string | null;
+};
+
+/** Whether two references name the same worktree; a root or external checkout is told apart by path. */
+export function sameRemoteWorktree(a: RemoteWorktreeRef, b: RemoteWorktreeRef): boolean {
+  if (a.workspaceId !== b.workspaceId) return false;
+  const slug = a.worktreeSlug ?? null;
+  if (slug !== (b.worktreeSlug ?? null)) return false;
+  return slug !== null || normalizeRemoteWorktreePath(a.worktreePath) === normalizeRemoteWorktreePath(b.worktreePath);
+}
+
+/**
+ * The view an explicit open lands in. Another worktree starts in Chat (or the Terminal the user
+ * just asked to create); within the same worktree the user's own Chat/Terminal switch stands, and
+ * a Browser or Mail view never carries over to the session the user picked.
+ */
+export function viewModeAfterOpen(
+  current: RemoteViewMode,
+  opened: { readonly sameWorktree: boolean; readonly createTerminal: boolean },
+): RemoteViewMode {
+  if (opened.sameWorktree && (current === "chat" || current === "terminal")) return current;
+  return opened.createTerminal ? "terminal" : "chat";
+}
+
+/** Tab strip for one machine worktree, built from the merged inventory so each state stays
+ * attached to its own epoch. Only live sessions are offered: selecting a stopped one can only be
+ * refused (`selectInventorySession` requires a running PTY), which the phone reported as "That
+ * terminal has closed". */
+export function machineTabsFromInventory(
   entries: readonly RemoteSessionInventoryEntry[],
   workspaceId: string | null,
   worktreeSlug: string | null,
@@ -1990,6 +2044,7 @@ function machineTabsFromInventory(
   const targetPath = slug === null ? normalizeRemoteWorktreePath(scope?.worktreePath) : null;
   const rootPath = slug === null ? normalizeRemoteWorktreePath(scope?.repoRoot) : null;
   return entries.flatMap((entry) => {
+    if (!entry.running) return [];
     if (workspaceId && entry.workspaceId !== workspaceId) return [];
     if ((entry.worktreeSlug ?? null) !== slug) return [];
     if (slug === null) {
@@ -2119,6 +2174,8 @@ export const RemoteHostConnection: React.FC<{
   const [localViewMode, setLocalViewMode] = useState<"chat" | "terminal" | "browser" | "mail">("chat");
   const viewMode = controlledViewMode ?? localViewMode;
   const setViewMode = onViewModeChange ?? setLocalViewMode;
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
   const [chatMessages, setChatMessages] = useState<MobileChatMessageProps[]>([]);
   const [chatWarnings, setChatWarnings] = useState<readonly string[]>([]);
   // The lane the chat speaks to: the owning target of the session in focus.
@@ -3702,7 +3759,7 @@ export const RemoteHostConnection: React.FC<{
     }, CONFIRMATION_TIMEOUT_MS);
   }, [clearPendingSelection]);
 
-  const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null): Promise<boolean> => {
+  const selectContextOnce = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null): Promise<boolean> => {
     if (!token || pendingSelectionRef.current) return false;
     const publication = source === "explicit" ? (capturedPublication === undefined ? beginContinuityPublication() : capturedPublication) : null;
     if (source === "explicit") {
@@ -3946,6 +4003,9 @@ export const RemoteHostConnection: React.FC<{
                 throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED", createRes.status);
               }
             }
+            // A computer that reaches the project over SSH cannot spawn there (the desktop answers
+            // INVALID_PATH or a 5xx); report that, not a retryable generic failure.
+            if (option.workspaceId.startsWith("ssh:")) throw new SelectionFailure("SSH_NO_TERMINAL", createRes.status);
             throw new SelectionFailure(createRes.status >= 500 ? "SERVER" : "CREATE_FAILED", createRes.status);
           }
         }
@@ -4084,7 +4144,7 @@ export const RemoteHostConnection: React.FC<{
     } catch (error) {
       if (!attemptIsCurrent()) return false;
       console.warn("Selection failed", error);
-      setCreationError(selectionErrorMessage(error));
+      setCreationError(selectionErrorMessage(error, activeTunnelConnection?.machine.displayName));
       clearPendingSelection();
       if (source === "restore") {
         const failure = continuityRestoreFailureFor(error instanceof SelectionFailure ? error : null);
@@ -4107,6 +4167,27 @@ export const RemoteHostConnection: React.FC<{
       return false;
     }
   }, [activeTunnelConnection, armConfirmationTimeout, clearPendingSelection, confirmSelection, model, token, transportBaseUrl, relayUrl, disconnect, beginContinuityPublication]);
+
+  /* Where an open lands is decided against the context it leaves, and applied only once the
+     selection succeeded: a refused pick (SESSION_GONE, a stale epoch) keeps the current view.
+     A pathless slugless pick that names a session of this checkout (an inventory row of the tab
+     strip or Sessions sheet) is this checkout, not the repository root. */
+  const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null): Promise<boolean> => {
+    const current = model.context;
+    const namesCurrentSession = Boolean(requestedOption.sessionId)
+      && (current.terminalTabs ?? []).some((tab) => tab.sessionId === requestedOption.sessionId && !tab.worktreeSlug);
+    const sameWorktree = sameRemoteWorktree(current, {
+      ...requestedOption,
+      worktreePath: requestedOption.worktreePath ?? (namesCurrentSession ? current.worktreePath : null),
+    });
+    const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication);
+    if (!ok || source === "restore") return ok;
+    // The desktop moving its focus within this worktree is not an open; another worktree is.
+    if (source === "follow" && sameWorktree) return ok;
+    const nextView = viewModeAfterOpen(viewModeRef.current, { sameWorktree, createTerminal });
+    if (nextView !== viewModeRef.current) setViewMode(nextView);
+    return ok;
+  }, [model.context, selectContextOnce, setViewMode]);
 
   // Account picker choices only record the target; the selection is issued here once the
   // committed token/connection for the chosen machine are visible to selectContext.
@@ -4783,6 +4864,8 @@ export const RemoteHostConnection: React.FC<{
       const paneEpoch = tab.daemonEpoch === null || tab.daemonEpoch === undefined ? null : String(tab.daemonEpoch);
       const entryEpoch = entry.daemonEpoch ?? null;
       if (paneEpoch && entryEpoch && paneEpoch !== entryEpoch) return tab;
+      // A row without an activity says nothing about it (a /sessions row never carries one), so the
+      // snapshot stands; the learned row value is cleared at its source when the agent goes idle.
       const observed = entry.activityState ?? null;
       const snapshot = tab.activityState ?? null;
       const nextActivity = observed ?? snapshot;
@@ -4816,7 +4899,14 @@ export const RemoteHostConnection: React.FC<{
     : model;
 
   const activeObservedTab = effectiveModel.context.terminalTabs?.find((tab) => tab.id === model.context.activeTabId);
-  const chatAgentType = activeObservedTab?.agentType ?? null;
+  // The pane's own agent first; a session no pane shows (an inventory row) or a pane published
+  // without one still names its agent through the machine's session row.
+  const activeChatSessionId = activeObservedTab?.sessionId ?? model.context.activeTerminal?.sessionId ?? null;
+  const chatAgentType = activeObservedTab?.agentType
+    ?? (activeChatSessionId
+      ? activeMachineInventory?.entries.find((entry) => entry.sessionId === activeChatSessionId)?.agentType
+      : null)
+    ?? null;
   const chatActivity = activeObservedTab?.activityState ?? null;
   // The gateway's own capabilities answer is the exact value the route compares a target
   // against, so it wins; the session row is the fallback for a host that publishes it there.
@@ -5934,6 +6024,13 @@ export const RemoteHostConnection: React.FC<{
         setChatStagedFiles((prev) => [...prev, ...restored]);
       }
       if (outcome.ok) {
+        // Accepted is delivered: the echo stops saying Sending even when no transcript read
+        // follows (a pane without a history reader never retires it against a turn), and even when
+        // the person switched sessions meanwhile - the id is this request's own, so it can only
+        // ever match this echo.
+        setChatMessages((prev) =>
+          prev.map((message) => (message.id === pending.id ? { ...message, pending: false } : message)),
+        );
         if (stillCurrent) {
           // The mentions this text carried were delivered: those files are the agent's now, not
           // staged ones the user may still remove or that count against the next turn.
@@ -7322,6 +7419,19 @@ export const RemoteHostConnection: React.FC<{
     if (!effectiveSessionId) return;
     setFileViewerTarget({ sessionId: effectiveSessionId, path, ...(line ? { line } : {}) });
   }, [effectiveSessionId]);
+  /* A path the terminal printed is relative to the shell's working directory, not the session
+     root: when the machine reports the session's cwd inside the known checkout, the link is
+     re-based onto it (still relative to the root the read route jails to). An unknown cwd keeps
+     the root. */
+  const openTerminalFile = useCallback((path: string, line?: number) => {
+    const root = normalizeRemoteWorktreePath(model.context.worktreePath);
+    const cwd = effectiveSessionId
+      ? normalizeRemoteWorktreePath(activeMachineInventory?.entries.find((entry) => entry.sessionId === effectiveSessionId)?.cwd)
+      : null;
+    const relativeCwd = root && cwd && cwd !== root && isRemotePathWithinWorktree(cwd, root) ? cwd.slice(root.length).replace(/^[\\/]+/, "") : "";
+    const isRelative = !/^([\\/]|[A-Za-z]:[\\/]|~)/.test(path);
+    openChatFile(isRelative && relativeCwd ? `${relativeCwd}/${path.replace(/^\.\//, "")}` : path, line);
+  }, [activeMachineInventory, effectiveSessionId, model.context.worktreePath, openChatFile]);
   const closeFileViewer = useCallback(() => setFileViewerTarget(null), []);
   const readWorktreeFile = useCallback(
     (body: string) => worktreeRequest(activeMachineId, WORKTREE_FILE_READ_ROUTE, { method: "POST", body }),
@@ -7601,10 +7711,22 @@ export const RemoteHostConnection: React.FC<{
   }, [token, transportBaseUrl]);
   const previewAccessScope: PreviewAccessScope = activeTunnelConnection ? "machine" : activeHost?.grantScope ?? "machine";
   const [gitAction, setGitAction] = useState<GitLandingAction | null>(null);
-  const gitWorktree = model.context.workspaceId && model.context.worktreeSlug
-    ? { workspaceId: model.context.workspaceId, slug: model.context.worktreeSlug }
-    : null;
+  // A managed worktree is addressed by its slug; the repository root checkout (no slug, no external
+  // path) only on a host that advertises root-checkout git writes, so an older host never offers
+  // a button it would refuse.
+  const gitRootCheckoutSupported = chatGateway?.capabilities.includes(GIT_ROOT_CHECKOUT_CAPABILITY) === true;
+  const gitWorktree: { workspaceId: string; slug: string | null } | null = !model.context.workspaceId
+    ? null
+    : model.context.worktreeSlug
+      ? { workspaceId: model.context.workspaceId, slug: model.context.worktreeSlug }
+      : gitRootCheckoutSupported && !model.context.worktreePath && !model.context.workspaceId.startsWith("ssh:")
+        ? { workspaceId: model.context.workspaceId, slug: null }
+        : null;
   const canRunGitActions = e2eChannelUp && gitWorktree !== null;
+  const toggleStructuredChat = () => {
+    if (chatStructuredMode) setChatStructuredMode(false);
+    else void openRemoteStructuredChat();
+  };
   // The Fleet destination: every account computer's resources and account switches, each over
   // that computer's own authenticated fetch.
   const fleetHosts = useMemo<PhoneFleetHost[]>(
@@ -7757,8 +7879,8 @@ export const RemoteHostConnection: React.FC<{
   // is shown and the body stays blank until an explicit choice.
   const accountPreselection = isAccountMode && !token;
 
-  // Aggregate inventory status only: the picker lists worktrees like the desktop and never
-  // names, groups, or offers a choice between machines.
+  // Inventory status, one sentence per failed computer: the host chips name every machine, so
+  // a failure that does not name its own leaves the person guessing which one to retry.
   const accountStatuses = Object.values(accountDiscovery.machineStatuses);
   const accountInventoryLoading =
     accountDiscovery.loading || accountStatuses.some((status) => status.status === "tunneling");
@@ -8001,27 +8123,72 @@ export const RemoteHostConnection: React.FC<{
 
   const terminalTabs =
     effectiveModel.context.terminalTabs ?? model.context.terminalTabs ?? [];
+  // The Sessions sheet lists exactly what the terminal tab strip lists - every desktop pane plus
+  // the running sessions of this worktree no pane shows - so the phone can hide the strip in Chat
+  // without losing a session, and a pick resolves to the same option either way.
+  const sessionStripTabs = stripTabs(mirrorInventory(effectiveModel, activeMachineId), model.context.activeTabId ?? null, {
+    workspaceId: model.context.workspaceId,
+    worktreeSlug: model.context.worktreeSlug,
+    worktreeLabel: model.context.worktreeLabel,
+    activeMachineId,
+  });
+  const sessionSheetTabs: RemoteTerminalTabInfo[] = sessionStripTabs.map((tab) => tab.pane ?? {
+    id: tab.key,
+    label: tab.label,
+    ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
+    ...(tab.agentType ? { agentType: tab.agentType } : {}),
+    ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),
+  });
+  const activeSessionSheetTab = sessionStripTabs.find((tab) => tab.active);
+  const activeSessionSheetId = activeSessionSheetTab ? (activeSessionSheetTab.pane?.id ?? activeSessionSheetTab.key) : null;
+  /** New terminal in the open worktree. An SSH project's checkout is started on the paired
+      machine that hosts it when that machine is online here (the computer reaching it over SSH
+      cannot spawn there); otherwise the refusal names the computer. */
+  const createTerminalHere = () => {
+    const { workspaceId, worktreeSlug, worktreeLabel } = model.context;
+    if (!workspaceId) return;
+    const owned = isAccountMode && activeMachineId && workspaceId.startsWith("ssh:")
+      ? sshOwnerTarget(sidebarSections, activeMachineId, workspaceId, worktreeSlug, model.context.worktreePath)
+      : null;
+    if (owned) {
+      const option = sidebarRowOption(effectiveModel, owned);
+      if ((option as Partial<AccountWorktreeOption>).machineId) {
+        void selectAccountOption(option as AccountWorktreeOption, "explicit", true);
+        return;
+      }
+    }
+    void selectContext({ workspaceId, worktreeSlug, worktreeLabel, worktreePath: model.context.worktreePath ?? null }, true);
+  };
+  /** One pick from the worktree list, the tab strip or the Sessions sheet. */
+  const selectMirrorOption = (option: RemoteContextOption) => {
+    const accountOpt = (option as Partial<AccountWorktreeOption>).machineId
+      ? (option as AccountWorktreeOption)
+      : null;
+    if (accountOpt) {
+      void selectAccountOption(accountOpt).then((ok) => {
+        // Pre-selection failures are reported inside the reopened picker, not the body.
+        if (!ok) setSelectorOpen(true);
+      });
+      return;
+    }
+    void selectContext(option);
+  };
   const activeTerminalTab = terminalTabs.find(
     (tab) => tab.id === model.context.activeTabId,
   );
-  const mobileTitle =
-    activeTerminalTab?.label ??
-    model.context.activeTerminal?.title ??
+  // A plain shell's tab label is its own OSC title (`user@host:/long/path`), which says nothing
+  // a phone header can use; the header names the worktree instead. An agent pane keeps its name.
+  // The same holds for a session no pane shows (its title is the OSC title too) and for a context
+  // without a worktree label: the checkout's own name - label, slug, path basename - stands in.
+  const checkoutName =
     model.context.worktreeLabel ??
-    model.context.workspaceId ??
-    "Ferryx";
+    model.context.worktreeSlug ??
+    (model.context.worktreePath ?? "").split(/[\\/]/).filter(Boolean).pop() ??
+    null;
+  const agentTitle = activeTerminalTab?.agentType ? activeTerminalTab.label : null;
+  const mobileTitle = agentTitle ?? checkoutName ?? model.context.workspaceId ?? "Ferryx";
   const mobileAgentType = activeTerminalTab?.agentType ?? null;
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
-  const mobileHostBadge = accountPreselection
-    ? undefined
-    : {
-        label:
-          activeTunnelConnection?.machine.displayName ||
-          CONNECTION_SHORT[transport.type] ||
-          transport.type,
-        transport: transport.type,
-        ariaLabel: `${CONNECTION_HEALTH_LABEL[connectionHealth]} ${CONNECTION_BADGE_LABEL[transport.type]}`,
-      };
   const mobileAttention = firstWaiting
     ? {
         label: firstWaiting.label,
@@ -8128,10 +8295,23 @@ export const RemoteHostConnection: React.FC<{
             },
           }
         : null;
+  /* The open context can outlive its worktree (deleted from this phone or on the computer). Once
+     the machine's own list names that project but not the worktree, the phone home stops showing
+     it and stops aiming New terminal and New worktree at it. An unknown list keeps it. */
+  const contextWorktreeListed = (() => {
+    const { workspaceId, worktreeSlug } = model.context;
+    if (!workspaceId || !worktreeSlug) return true;
+    const section = sidebarSections.find((candidate) => candidate.machineId === activeMachineId);
+    if (!section?.model || section.state !== "ok") return true;
+    const rows = section.model.projects
+      .flatMap((project) => project.worktrees)
+      .filter((node) => node.workspaceId === workspaceId);
+    return rows.length === 0 || rows.some((node) => node.worktreeSlug === worktreeSlug);
+  })();
   const phoneWorktreeTarget = (() => {
     const isEligible = (wsId: string | null | undefined): wsId is string => Boolean(wsId && !wsId.startsWith("ssh:"));
     const findInMachine = (machineId: string | null) => {
-      if (machineId && activeMachineId === machineId && isEligible(model.context.workspaceId)) {
+      if (machineId && activeMachineId === machineId && contextWorktreeListed && isEligible(model.context.workspaceId)) {
         return {
           machineId,
           machineDisplayName: activeTunnelConnection?.machine.displayName ?? "",
@@ -8189,7 +8369,7 @@ export const RemoteHostConnection: React.FC<{
       return null;
     };
     if (worktreeFilterMachineId !== "all") return findInMachine(worktreeFilterMachineId);
-    if (isEligible(model.context.workspaceId)) {
+    if (contextWorktreeListed && isEligible(model.context.workspaceId)) {
       return {
         machineId: activeMachineId,
         machineDisplayName: activeTunnelConnection?.machine.displayName ?? "",
@@ -8221,7 +8401,7 @@ export const RemoteHostConnection: React.FC<{
           <AccountButton onOpen={() => setAccountSheetOpen(true)} />
         </div>
       }
-      contextTitle={model.context.workspaceId ? contextName(model.context) : null}
+      contextTitle={model.context.workspaceId && contextWorktreeListed ? contextName(model.context) : null}
       loading={isAccountMode && accountInventoryLoading}
     >
       <RemoteWorkspaceMirror
@@ -8466,13 +8646,12 @@ export const RemoteHostConnection: React.FC<{
           agentType={mobileAgentType}
           activityState={mobileActivityState}
           contextLabel={contextName(model.context)}
-          hostBadge={mobileHostBadge}
           pickerOpen={selectorOpen}
           onTogglePicker={() => setSelectorOpen((open) => !open)}
           attention={mobileAttention}
           viewMode={viewMode === "chat" || viewMode === "terminal" ? viewMode : null}
           onViewModeChange={setViewMode}
-          sessionCount={terminalTabs.length >= 1 ? terminalTabs.length : undefined}
+          sessionCount={sessionSheetTabs.length >= 1 ? sessionSheetTabs.length : undefined}
           switcherOpen={switcherOpen}
           onOpenSwitcher={() => setSwitcherOpen(true)}
           menuOpen={menuOpen}
@@ -8700,26 +8879,14 @@ export const RemoteHostConnection: React.FC<{
             </>
           ) : accountPickerStatus
         }
-        onSelect={(option) => {
-          const accountOpt = (option as Partial<AccountWorktreeOption>).machineId
-            ? (option as AccountWorktreeOption)
-            : null;
-          if (accountOpt) {
-            void selectAccountOption(accountOpt).then((ok) => {
-              // Pre-selection failures are reported inside the reopened picker, not the body.
-              if (!ok) setSelectorOpen(true);
-            });
-            return;
-          }
-          void selectContext(option);
-        }}
-        onCreateTerminal={() => {
-          if (!model.context.workspaceId) return;
-          void selectContext({ workspaceId: model.context.workspaceId, worktreeSlug: model.context.worktreeSlug, worktreeLabel: model.context.worktreeLabel, worktreePath: model.context.worktreePath ?? null }, true);
-        }}
+        onSelect={selectMirrorOption}
+        onCreateTerminal={createTerminalHere}
         onCreateWorktree={createWorktree}
         // No terminal to mirror: the mirror draws its own empty state with these actions.
         onBackToChat={() => setViewMode("chat")}
+        // The phone switches panes from the top bar's session switcher; the strip stays only
+        // beside the terminal, where a tab bar is the terminal's own.
+        showTabStrip={desktopSidebar || viewMode === "terminal"}
         creationError={initialAccountTarget || accountPreselection ? null : creationError}
       >
         {planLimitNotice ? (
@@ -8758,7 +8925,10 @@ export const RemoteHostConnection: React.FC<{
             />
           ) : viewMode === "chat" ? renderLazy(
             <div className="flex-1 flex flex-col min-h-0 bg-chat-screen overflow-hidden">
-              {supportsRemoteStructured ? (
+              {/* A phone draws this bar only while there is a choice to make (or a refusal to
+                  read); switching an agent pane between its transcript and a structured session
+                  lives in the Actions sheet, so a live conversation keeps the whole screen. */}
+              {supportsRemoteStructured && (desktopSidebar || chatStructuredError !== null || (!normalizedChatProvider && !chatStructuredMode)) ? (
                 <div className="flex min-h-11 items-center justify-between gap-2 border-b border-chat-border bg-chat-surface px-3 py-1.5 text-xs text-chat-foreground-secondary">
                   <span className="min-w-0 truncate">
                     {chatStructuredMode && chatStructuredSessionId
@@ -8796,13 +8966,7 @@ export const RemoteHostConnection: React.FC<{
                         type="button"
                         data-testid="remote-chat-structured-toggle"
                         disabled={chatStructuredOpening}
-                        onClick={() => {
-                          if (chatStructuredMode) {
-                            setChatStructuredMode(false);
-                          } else {
-                            void openRemoteStructuredChat();
-                          }
-                        }}
+                        onClick={toggleStructuredChat}
                         className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
                       >
                         {chatStructuredMode
@@ -8846,7 +9010,9 @@ export const RemoteHostConnection: React.FC<{
                 agentType={chatAgentType}
                 onBack={() => setSelectorOpen(true)}
                 messages={chatTranscript}
-                warnings={chatWarnings}
+                // Only a message the pane itself produced proves a reader: the user's own optimistic echo
+                // (`pending-` ids) appears on a plain shell too, where the banner must stay.
+                warnings={chatTranscript.some((message) => !message.id.startsWith("pending-")) ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING) : chatWarnings}
                 isRunning={chatIsRunning}
                 activityState={chatActivity === "working" ? "thinking" : "idle"}
                 onSendMessage={handleChatComposerSend}
@@ -8983,6 +9149,8 @@ export const RemoteHostConnection: React.FC<{
               onTransportFailure={rollbackTransport}
               activeTabId={model.context.activeTabId}
               onBack={() => setViewMode("chat")}
+              // A path the terminal printed opens in the same read-only viewer as a chat file link.
+              onOpenFile={openTerminalFile}
               embedded
               onSwipePreviousTab={handleSwipePreviousTab}
               onSwipeNextTab={handleSwipeNextTab}
@@ -9017,47 +9185,24 @@ export const RemoteHostConnection: React.FC<{
       <MobileSessionSwitcherSheet
         open={switcherOpen}
         onOpenChange={setSwitcherOpen}
-        tabs={terminalTabs}
-        activeTabId={model.context.activeTabId}
+        tabs={sessionSheetTabs}
+        activeTabId={activeSessionSheetId}
         worktreeLabel={model.context.worktreeLabel}
         pending={pending}
         disabled={pending !== null || !model.context.workspaceId}
-        onSelectTab={(tab) => {
-          const option = paneSelectionOption(model, tab);
-          if (option) {
-            void selectContext(option);
-          }
+        onSelectTab={(picked) => {
+          const tab = sessionStripTabs.find((candidate) => (candidate.pane?.id ?? candidate.key) === picked.id);
+          const option = tab ? (tab.pane ? paneSelectionOption(effectiveModel, tab.pane) : tab.option) : null;
+          if (option) selectMirrorOption(option);
           setSwitcherOpen(false);
         }}
-        onNewTerminal={() => {
-          if (!model.context.workspaceId) return;
-          void selectContext(
-            {
-              workspaceId: model.context.workspaceId,
-              worktreeSlug: model.context.worktreeSlug,
-              worktreeLabel: model.context.worktreeLabel,
-              worktreePath: model.context.worktreePath ?? null,
-            },
-            true,
-          );
-        }}
+        onNewTerminal={createTerminalHere}
       />
 
       <MobileOverflowSheet
         open={menuOpen}
         onOpenChange={setMenuOpen}
-        onNewTerminal={() => {
-          if (!model.context.workspaceId) return;
-          void selectContext(
-            {
-              workspaceId: model.context.workspaceId,
-              worktreeSlug: model.context.worktreeSlug,
-              worktreeLabel: model.context.worktreeLabel,
-              worktreePath: model.context.worktreePath ?? null,
-            },
-            true,
-          );
-        }}
+        onNewTerminal={createTerminalHere}
         onNewWorktree={createWorktree}
         onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}
         onOpenBrowser={canOpenBrowser ? () => setViewMode("browser") : undefined}
@@ -9068,6 +9213,15 @@ export const RemoteHostConnection: React.FC<{
         onOpenPreview={token ? () => setPreviewOpen(true) : undefined}
         onOpenAppearance={() => setAppearanceOpen(true)}
         onOpenChatPreferences={() => setChatPreferencesOpen(true)}
+        structuredChat={
+          !desktopSidebar && viewMode === "chat" && supportsRemoteStructured && (Boolean(normalizedChatProvider) || chatStructuredMode)
+            ? {
+                label: chatStructuredMode ? "Use terminal chat" : chatStructuredOpening ? "Opening…" : "Use structured chat",
+                disabled: chatStructuredOpening,
+                onSelect: toggleStructuredChat,
+              }
+            : undefined
+        }
         onGitAction={canRunGitActions ? setGitAction : undefined}
         onSignOut={isAccountMode ? handleSignOut : undefined}
         connectionLabel={
