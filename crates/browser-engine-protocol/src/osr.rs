@@ -88,7 +88,7 @@ impl BufferLayout {
     /// A layout read from the wire: its stride must hold a row, and its size must fit in memory.
     pub fn checked(width: u32, height: u32, stride: u32, slots: u32) -> Option<Self> {
         let layout = Self::new(width, height, slots)?;
-        (stride >= layout.stride && stride % BYTES_PER_PIXEL == 0).then_some(())?;
+        (stride >= layout.stride && stride.is_multiple_of(BYTES_PER_PIXEL)).then_some(())?;
         let layout = Self { stride, ..layout };
         layout.total_len_checked()?;
         Some(layout)

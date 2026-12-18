@@ -1115,7 +1115,7 @@ mod tests {
                 let at = y * 16 + x * 4;
                 let inside = (1..3).contains(&x) && (1..3).contains(&y);
                 assert_eq!(
-                    &target[at..at + 4] == &source[at..at + 4],
+                    target[at..at + 4] == source[at..at + 4],
                     inside,
                     "pixel {x},{y}"
                 );
