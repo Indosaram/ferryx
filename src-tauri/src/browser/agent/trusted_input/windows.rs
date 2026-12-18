@@ -62,7 +62,9 @@ pub fn painted(answer: &str) -> Option<bool> {
 pub fn paint_gate(painted: Option<bool>) -> Result<(), BrowserError> {
     match painted {
         Some(true) => Ok(()),
-        _ => Err(BrowserError::AutomationUnsupported(AutomationLimit::TabHidden)),
+        _ => Err(BrowserError::AutomationUnsupported(
+            AutomationLimit::TabHidden,
+        )),
     }
 }
 
@@ -310,7 +312,8 @@ mod tests {
 
         let unpainted = r#"{"result":{"type":"number","value":0,"description":"0"}}"#;
         let painted_doc = r#"{"result":{"type":"number","value":2,"description":"2"}}"#;
-        let thrown = r#"{"result":{"type":"object","subtype":"error"},"exceptionDetails":{"text":"x"}}"#;
+        let thrown =
+            r#"{"result":{"type":"object","subtype":"error"},"exceptionDetails":{"text":"x"}}"#;
         assert_eq!(painted(unpainted), Some(false));
         assert_eq!(painted(painted_doc), Some(true));
         assert_eq!(painted(thrown), None);
