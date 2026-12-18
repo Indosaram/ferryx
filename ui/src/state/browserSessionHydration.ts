@@ -494,11 +494,16 @@ function applyHydratedSession(store: BrowserStore, browserId: string, browserSta
     if (url) next.url = url;
     if (title) next.title = title;
     if (engine) next.engine = engine;
+    // A tab saved without its profile (before tabs recorded it) keeps the one it opened in now,
+    // so a later change of the default profile cannot move it to another cookie jar. A recorded
+    // profile is never replaced: the host may have opened the tab elsewhere only for this run.
+    if (!current.profileId && browserState?.profileId) next.profileId = browserState.profileId;
     delete next.hydrationError;
     const unchanged =
       next.url === current.url &&
       next.title === current.title &&
       next.engine === current.engine &&
+      next.profileId === current.profileId &&
       current.hydrationError === undefined;
     return unchanged ? prev : { ...prev, tabs: { ...prev.tabs, [browserId]: next } };
   });
@@ -576,7 +581,6 @@ function suspendedBrowsers(store: BrowserStore): SuspendedBrowser[] {
       ...(tab.title ? { title: tab.title } : {}),
       ...(tab.worktreeTag ? { workspaceId: tab.worktreeTag.workspaceId, worktreePath: tab.worktreeTag.worktreePath } : {}),
       ...(tab.profileId ? { profile: tab.profileId } : {}),
-      ...(tab.engine ? { engine: tab.engine } : {}),
     });
   }
   for (const { workspaceId, target } of deferredLayoutRestores.values()) {

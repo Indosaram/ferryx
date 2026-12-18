@@ -1758,7 +1758,6 @@ mod tests {
                 worktree_path: None,
                 profile: Some(BrowserProfileId::Default),
                 zoom_factor: None,
-                engine: None,
             }
         }
 

@@ -162,21 +162,13 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
     expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1");
   });
 
-  it("hands the engine page focus once the picker is armed, so it receives the hover moves", async () => {
+  // Todo 56: the page's hover comes from the host (browser::pick_hover), not from handing the
+  // engine focus, which on macOS cannot activate the engine app and only moved the keyboard.
+  it("arms the Chromium picker from the overflow without moving focus into the page", async () => {
     renderPane(chromiumTab);
     fireEvent.click(screen.getByTestId("browser-pane-overflow"));
 
     fireEvent.click(overflowItem("pick-element"));
-
-    await waitFor(() => expect(browserMocks.focusBrowser).toHaveBeenCalledWith("browser-1"));
-    expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1");
-  });
-
-  it("leaves focus where it is when arming the picker fails", async () => {
-    browserMocks.injectBrowserElementPicker.mockRejectedValueOnce({ code: "BROWSER_NOT_AVAILABLE" });
-    renderPane(chromiumTab);
-
-    await sendNativeShortcut("pick-element");
 
     await waitFor(() => expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1"));
     await act(async () => undefined);

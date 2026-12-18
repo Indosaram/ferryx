@@ -6,7 +6,6 @@ import type {
   BrowserActOutcome,
   BrowserAutomationRequest,
   BrowserAutomationSnapshot,
-  BrowserEngine,
   BrowserSessionSummary,
   BrowserState,
   CreateBrowserRequest,
@@ -766,7 +765,6 @@ export async function listBrowsers(): Promise<BrowserSessionSummary[]> {
 export type SuspendedBrowser = CreateBrowserRequest & {
   browserId: string;
   title?: string;
-  engine?: BrowserEngine;
 };
 
 /** Replaces the host's list of tabs without a session (`ferryx browser list` shows them). */

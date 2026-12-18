@@ -5,7 +5,6 @@ import {
   deliverDesignFeedback,
   extractBrowserErrorCode,
   finishBrowserElementPick,
-  focusBrowser,
   getBrowserSnapshotCapability,
   injectBrowserElementPicker,
   onBrowserElementPicked,
@@ -26,13 +25,6 @@ type ElementPickOptions = {
   /** A parent that drives the armed state (the toolbar's `elementPicking` prop). */
   picking?: boolean;
   onToggle?: () => void;
-  /**
-   * Hand the page keyboard focus once the picker is armed. A Chromium engine tab needs it: on
-   * macOS its page is a window of the engine app, and Chromium drops mouse-moved events for a
-   * window that is neither key nor main, so while Ferryx (where the user just chose "Select
-   * element") stays active the page never sees `mouseover` and draws no hover outline.
-   */
-  focusPageOnArm?: boolean;
 };
 
 export type ElementPick = {
@@ -47,7 +39,7 @@ export type ElementPick = {
  * pick listener and the feedback popover. The Ferryx toolbar and a Chromium tab's pane tools
  * (whose engine hides that toolbar) share it.
  */
-export function useBrowserElementPick({ browserId, designFeedbackTargets, onFailure, picking: pickingProp, onToggle, focusPageOnArm = false }: ElementPickOptions): ElementPick {
+export function useBrowserElementPick({ browserId, designFeedbackTargets, onFailure, picking: pickingProp, onToggle }: ElementPickOptions): ElementPick {
   const [snapshotCapability, setSnapshotCapability] = useState<BrowserSnapshotCapability | null>(null);
   const [picking, setPicking] = useState(pickingProp ?? false);
   const [designSnapshot, setDesignSnapshot] = useState<BrowserDesignSnapshot | null>(null);
@@ -152,13 +144,7 @@ export function useBrowserElementPick({ browserId, designFeedbackTargets, onFail
     const request = picking ? removeBrowserElementPicker(browserId) : injectBrowserElementPicker(browserId);
     setPicking(nextPicking);
     void request
-      .then(() => {
-        onFailureRef.current(null);
-        if (!nextPicking || !focusPageOnArm) return;
-        return focusBrowser(browserId).catch((error: unknown) => {
-          onFailureRef.current({ action: "Element picker focus", error });
-        });
-      })
+      .then(() => onFailureRef.current(null))
       .catch((error: unknown) => {
         // The page kept its previous picker state, so the control does too.
         setPicking(!nextPicking);

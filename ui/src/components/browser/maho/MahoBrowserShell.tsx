@@ -142,7 +142,11 @@ function watchKeyboardMove(): () => boolean {
   };
 }
 
-/** Registers a freshly created backend session as a store tab in the active Space. */
+/**
+ * Registers a freshly created backend session as a store tab in the active Space. The tab keeps
+ * the profile it was asked for, else the one the host opened it in (the default profile at the
+ * time): a restore must reopen it in that same cookie jar after the default profile changes.
+ */
 function registerNewTab(
   store: BrowserStore,
   browserId: string,
@@ -150,12 +154,13 @@ function registerNewTab(
   created: BrowserState | undefined,
   profile?: string,
 ): boolean {
+  const profileId = profile || created?.profileId;
   const upserted = store.upsertTab({
     browserId,
     url: created?.url?.trim() || url,
     title: created?.title ?? "",
     spaceId: store.getState().activeSpaceId,
-    ...(profile ? { profileId: profile } : {}),
+    ...(profileId ? { profileId } : {}),
   });
   if (!upserted.ok) {
     void closeBrowser(browserId).catch(() => undefined);
