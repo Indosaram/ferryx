@@ -75,7 +75,6 @@ export function FeatureTipDialog(props: {
         role="dialog"
         aria-modal="true"
         aria-labelledby={HEADING_ID}
-        data-native-terminal-yield="off"
         className="flex max-h-[min(36rem,90vh)] w-full max-w-md flex-col overflow-hidden rounded-lg border border-border bg-card shadow-lg"
       >
         <div className="flex items-start justify-between gap-4 px-6 pt-5">

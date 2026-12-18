@@ -10,20 +10,28 @@ const MESSAGE: Record<BrowserMediaUnsupported["kind"], string> = {
 
 /**
  * Offers the system engine, which plays platform codecs and DRM, when a Chromium tab reports
- * media it cannot play. Choosing it is remembered for the site by the host.
+ * media it cannot play. Choosing it is remembered for the site by the host. A report belongs to
+ * the page it came from: the bar drops it when the tab's address changes.
  */
 export function BrowserCodecFallbackBar({
   browserId,
+  url,
   chromium,
   onOpenInSystemEngine,
 }: {
   browserId: string;
+  url: string;
   chromium: boolean;
   onOpenInSystemEngine: () => Promise<void>;
 }) {
   const [report, setReport] = useState<BrowserMediaUnsupported | null>(null);
   const [opening, setOpening] = useState(false);
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setReport(null);
+    setFailed(false);
+  }, [url]);
 
   useEffect(() => {
     setReport(null);

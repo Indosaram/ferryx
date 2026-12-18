@@ -988,13 +988,16 @@ export function BrowserPane({
           <BrowserMediaCaptureIndicator browserId={tab.browserId} />
         </div>
         {/* The Chromium tab's own toolbar has no entry for Ferryx's history, element pick and
-            suggestions; the pane offers them (and further pane actions) from its overflow. */}
-        {chromiumDrawsChrome && showBrandedChrome ? (
+            suggestions; the pane offers them (and further pane actions) from its overflow. Maho's
+            minimal chrome has no Ferryx toolbar on either engine, so the pane answers those
+            chords itself there, without an overflow row. */}
+        {chromiumDrawsChrome || !showBrandedChrome ? (
           <BrowserEngineChromeTools
             tab={liveTab}
             onNavigate={onNavigate}
             designFeedbackTargets={designFeedbackTargets}
             openTabs={openTabs}
+            showOverflow={showBrandedChrome}
             extraItems={[{
               id: "reader-view",
               label: "Reader view",
@@ -1089,6 +1092,7 @@ export function BrowserPane({
         <BrowserEngineFallbackNotice browserId={tab.browserId} />
         <BrowserCodecFallbackBar
           browserId={tab.browserId}
+          url={liveTab.url}
           chromium={liveTab.engine === "chromium"}
           onOpenInSystemEngine={reopenInSystemEngine}
         />
