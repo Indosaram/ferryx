@@ -105,6 +105,28 @@ describe("MobileKeyDock", () => {
     expect(ctrlC.className).not.toMatch(/destructive/);
   });
 
+  it("keeps the soft keyboard's field focused through a key press, so the first tap is not lost", () => {
+    const onSendKey = vi.fn();
+    render(
+      <>
+        <textarea aria-label="terminal input" />
+        <MobileKeyDock onSendKey={onSendKey} keyboardOpen />
+      </>,
+    );
+    const field = screen.getByLabelText("terminal input");
+    act(() => field.focus());
+
+    const esc = button("Esc");
+    expect(fireEvent.pointerDown(esc)).toBe(false);
+    expect(fireEvent.mouseDown(esc)).toBe(false);
+    expect(field).toHaveFocus();
+    fireEvent.mouseUp(esc);
+    fireEvent.click(esc);
+
+    expect(onSendKey).toHaveBeenCalledWith("esc");
+    expect(field).toHaveFocus();
+  });
+
   describe("hold to repeat", () => {
     it("sends on press, repeats after the delay at the interval, and stops on pointercancel", () => {
       useFakeTimers();

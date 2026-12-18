@@ -225,8 +225,8 @@ describe("remoteAppChatFrames", () => {
     fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "OPTIMISTIC_A_MARKER" } });
     fireEvent.click(screen.getByTestId("send-button"));
     expect(await screen.findByText("OPTIMISTIC_A_MARKER")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Change workspace context/i }));
-    fireEvent.click(within(screen.getByRole("tablist", { name: /terminal tabs/i })).getByRole("tab", { name: /second/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Sessions \(/ }));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "Sessions" })).getByRole("button", { name: /second/i }));
     await screen.findByText("B1");
     expect(document.body.textContent).not.toContain("OPTIMISTIC_A_MARKER");
     fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "B_DRAFT_MARKER" } });
@@ -412,11 +412,11 @@ describe("remoteAppChatFrames", () => {
     expect(await screen.findByText("A0")).toBeInTheDocument();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Change workspace context/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^Sessions \(/ }));
     });
-    const sheet = screen.getByRole("tablist", { name: /terminal tabs/i });
+    const sheet = screen.getByRole("dialog", { name: "Sessions" });
     await act(async () => {
-      fireEvent.click(within(sheet).getByRole("tab", { name: /second/i }));
+      fireEvent.click(within(sheet).getByRole("button", { name: /second/i }));
     });
 
     await waitFor(() => {

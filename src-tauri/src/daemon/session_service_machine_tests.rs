@@ -24,6 +24,44 @@ fn served_session_cwd_falls_back_when_the_stored_value_is_probe_output() {
     );
 }
 
+#[tokio::test]
+async fn an_agent_the_daemon_saw_exit_is_no_longer_the_panes_agent() {
+    // Given the process table sighted `claude` in a pane, then the pane's agent is `claude`;
+    // when the daemon sees that process leave, then the pane has no agent (the retained frame
+    // still carries the old name) and the release is reported.
+    let root = tempfile::tempdir().unwrap();
+    let owner = DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    );
+    let service = owner.session_service.clone();
+    let hub = service.agent_state_hub();
+    let publish = |origin| {
+        hub.publish_canonical(crate::daemon::agent_state::AgentState {
+            session_id: "pty-agent".into(),
+            state: "idle".into(),
+            agent: Some("claude".into()),
+            provider_session: None,
+            detail: None,
+            origin,
+            outcome: None,
+            kind: None,
+        });
+    };
+    publish(crate::daemon::protocol::AgentStateOrigin::ProcessObserved);
+    assert_eq!(
+        service.session_agent_type("pty-agent").as_deref(),
+        Some("claude")
+    );
+    assert!(!service.session_agent_released("pty-agent"));
+
+    publish(crate::daemon::protocol::AgentStateOrigin::ProcessReleased);
+    assert_eq!(service.session_agent_type("pty-agent"), None);
+    assert!(service.session_agent_released("pty-agent"));
+    drop(service);
+    drop(owner);
+}
+
 #[cfg(target_os = "macos")]
 #[path = "session_service_crash_tests.rs"]
 mod crash;

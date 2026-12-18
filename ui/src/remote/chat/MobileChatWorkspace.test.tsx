@@ -265,6 +265,49 @@ describe("MobileChatWorkspace", () => {
     expect(screen.getByTestId("user-message-sending")).toHaveTextContent("Sending");
   });
 
+  it("stops saying Sending once the owner marks the echo delivered, before the transcript carries it", () => {
+    render(
+      <MobileChatWorkspace
+        messages={[{ id: "pending-r1", role: "user", content: "please review", timestamp: 1, pending: false }]}
+        onSendMessage={vi.fn()}
+      />
+    );
+    expect(screen.getByText("please review")).toBeInTheDocument();
+    expect(screen.queryByTestId("user-message-sending")).not.toBeInTheDocument();
+  });
+
+  it("drops Thinking and Stop/Interrupt the moment the owner reports the turn ended", () => {
+    const messages = [
+      { id: "u1", role: "user" as const, content: "hi", timestamp: 1 },
+      { id: "a1", role: "assistant" as const, content: "limit reached", timestamp: 2 },
+    ];
+    const { rerender } = render(
+      <MobileChatWorkspace
+        messages={messages}
+        onSendMessage={vi.fn()}
+        onStopExecution={vi.fn()}
+        onInterrupt={vi.fn()}
+        isRunning
+        activityState="thinking"
+      />
+    );
+    expect(screen.getByTestId("stop-button")).toBeInTheDocument();
+    expect(screen.getAllByText(/Thinking/).length).toBeGreaterThan(0);
+    rerender(
+      <MobileChatWorkspace
+        messages={messages}
+        onSendMessage={vi.fn()}
+        onStopExecution={vi.fn()}
+        onInterrupt={vi.fn()}
+        isRunning={false}
+        activityState="idle"
+      />
+    );
+    expect(screen.queryByTestId("stop-button")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("interrupt-button")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Thinking/)).not.toBeInTheDocument();
+  });
+
   it("10. header degrades safely when optional header props are absent", () => {
     render(<MobileChatWorkspace messages={[]} onSendMessage={vi.fn()} />);
 
@@ -588,7 +631,7 @@ describe("MobileChatWorkspace", () => {
     expect(screen.queryByTestId("chat-empty-starter")).not.toBeInTheDocument();
   });
 
-  it("hides composer controls without capabilities and shows typed continuation reasons", () => {
+  it("hides composer controls without capabilities and offers only continuation modes the reader can take", () => {
     const onContinue = vi.fn();
     render(
       <MobileChatWorkspace
@@ -604,8 +647,25 @@ describe("MobileChatWorkspace", () => {
     expect(screen.queryByTestId("composer-model-control")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("continue-in-new-pane-fork"));
     expect(onContinue).toHaveBeenCalledWith("fork");
-    expect(screen.getByTestId("continue-unavailable-resume")).toHaveAttribute("data-reason", "liveClaim");
+    expect(screen.queryByTestId("continue-unavailable-resume")).not.toBeInTheDocument();
+    expect(screen.queryByText(/live claim/i)).not.toBeInTheDocument();
     expect(screen.queryByTestId("continue-in-new-pane-resume")).not.toBeInTheDocument();
+  });
+
+  it("draws no continuation strip when every mode is refused", () => {
+    render(
+      <MobileChatWorkspace
+        messages={[]}
+        onSendMessage={vi.fn()}
+        continuationOffers={[
+          { mode: "fork", available: false, reason: "sourceWorking" },
+          { mode: "resume", available: false, reason: "sourceWorking" },
+        ]}
+        onContinueInNewPane={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("continuation-strip")).not.toBeInTheDocument();
+    expect(screen.queryByText(/still working/i)).not.toBeInTheDocument();
   });
 
   it("draft hero names the project like t3code's DraftHeroProjectHeading", () => {

@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { writeRepoId } from "../lib/gitWriteTypes";
 import { APPROVAL_ISSUE_PATH, COMMIT_STAGE_ALL_UNSUPPORTED, remoteGitWriteBody, RemoteGitConfirmSheet, type RemoteGitConfirmSheetProps } from "./RemoteGitConfirmSheet";
 
 const transport = vi.hoisted(() => ({
@@ -306,5 +307,14 @@ describe("RemoteGitConfirmSheet", () => {
       expectedHead: HEAD,
       expectedBranch: BRANCH,
     });
+    // The root checkout is addressed by workspace alone (hosts advertising gitRootCheckout).
+    expect(remoteGitWriteBody({ ...base, slug: null, action: "push" })).toEqual({
+      workspaceId: "ws-1",
+      requestId: "req-1",
+      expectedHead: HEAD,
+      expectedBranch: BRANCH,
+    });
+    expect(writeRepoId("ws-1", null)).toBe("ws-1/ws-1");
+    expect(writeRepoId("ws-1", "feature")).toBe("ws-1/ws-1/feature");
   });
 });

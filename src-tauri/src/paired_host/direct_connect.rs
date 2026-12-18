@@ -288,7 +288,8 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 metrics.record_rtt(DirectSide::Client, host_id, conn.rtt());
                 hold_direct_route(routes, host_id, epoch, &conn).await;
                 // The route worked, so the next failure is the first of a new run and is
-                // reported at info. The pause before re-punching stays one base backoff.
+                // reported at info. When to re-punch is the route cache's call: a route that
+                // died before `DIRECT_STABLE_HOLD` keeps its streak there and backs off further.
                 failures = 0;
                 if sleep_unless_network_changed(RETRY_BASE, &mut network_seen).await {
                     routes.clear_backoff(host_id);

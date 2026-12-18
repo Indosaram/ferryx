@@ -536,6 +536,83 @@ describe("mobile terminal input lifecycle", () => {
       expect(sent()).toEqual(["echo f3 > proof.txt\r"]);
       expect(line).toHaveValue("");
     });
+
+    it("submits on a software keyboard's send key that reports only a line-break insertion", () => {
+      localStorage.setItem("ferryx.remote.terminalInputMode", "line");
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const line = screen.getByTestId("remote-terminal-line-input") as HTMLTextAreaElement;
+      fireEvent.change(line, { target: { value: "echo 한글" } });
+
+      const insertion = new InputEvent("beforeinput", { inputType: "insertLineBreak", bubbles: true, cancelable: true });
+      act(() => { line.dispatchEvent(insertion); });
+
+      expect(insertion.defaultPrevented).toBe(true);
+      expect(sent()).toEqual(["echo 한글\r"]);
+      expect(line).toHaveValue("");
+    });
+
+    it("keeps the line break a Shift+Enter asked for instead of submitting", () => {
+      localStorage.setItem("ferryx.remote.terminalInputMode", "line");
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const line = screen.getByTestId("remote-terminal-line-input") as HTMLTextAreaElement;
+      fireEvent.change(line, { target: { value: "ls" } });
+
+      fireEvent.keyDown(line, { key: "Enter", shiftKey: true });
+      const insertion = new InputEvent("beforeinput", { inputType: "insertLineBreak", bubbles: true, cancelable: true });
+      act(() => { line.dispatchEvent(insertion); });
+
+      expect(insertion.defaultPrevented).toBe(false);
+      expect(Socket.latest.send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("file links", () => {
+    const showLine = (text: string) => {
+      act(() => Socket.latest.onmessage?.({ data: JSON.stringify({
+        type: "grid", cols: 80, rows: 20,
+        cursor: { x: 0, y: 1, visible: true, blinking: false, wideTail: false, visualStyle: "block" },
+        lines: [{ index: 0, runs: [{ text, fg: null, bg: null, attrs: 4 }] }],
+      }) } as MessageEvent));
+    };
+    const tapCell = (col: number, row: number) => {
+      const at = [{ clientX: col * 10 + 5, clientY: row * 20 + 10 }];
+      fireEvent.touchStart(grid(), { touches: at });
+      fireEvent.touchEnd(grid(), { touches: [], changedTouches: at });
+    };
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        const cell = this.hasAttribute("data-terminal-cell-measure");
+        return { left: 0, top: 0, width: cell ? 10 : 800, height: cell ? 20 : 400 } as DOMRect;
+      });
+    });
+
+    it("opens a tapped file path in the viewer instead of summoning the keyboard", () => {
+      const onOpenFile = vi.fn();
+      render(<RemoteTerminal sessionId="a" token="token-a" onOpenFile={onOpenFile} />);
+      establishReady();
+      showLine("error at src/main.rs:42:7 and README.md");
+      sink().blur();
+
+      tapCell(12, 0);
+      expect(onOpenFile).toHaveBeenLastCalledWith("src/main.rs", 42);
+      tapCell(34, 0);
+      expect(onOpenFile).toHaveBeenLastCalledWith("README.md", undefined);
+      expect(document.activeElement).not.toBe(sink());
+    });
+
+    it("still focuses the input when the tap is not on a path", () => {
+      const onOpenFile = vi.fn();
+      render(<RemoteTerminal sessionId="a" token="token-a" onOpenFile={onOpenFile} />);
+      establishReady();
+      showLine("error at src/main.rs");
+      sink().blur();
+
+      tapCell(2, 0);
+      expect(onOpenFile).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(sink());
+    });
   });
 
   describe("keep screen on", () => {

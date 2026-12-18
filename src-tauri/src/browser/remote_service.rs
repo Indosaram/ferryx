@@ -26,7 +26,6 @@ pub enum RemoteServiceError {
     StaleSnapshot,
     SnapshotMapMismatch,
     BrowserNotFound(String),
-    Unsupported(&'static str),
     Internal(String),
     DesktopReclaimed,
 }
@@ -41,7 +40,6 @@ impl std::fmt::Display for RemoteServiceError {
             Self::StaleSnapshot => write!(f, "stale snapshot reference"),
             Self::SnapshotMapMismatch => write!(f, "snapshot target map revision mismatch"),
             Self::BrowserNotFound(id) => write!(f, "browser session not found: {}", id),
-            Self::Unsupported(msg) => write!(f, "unsupported: {}", msg),
             Self::Internal(msg) => write!(f, "internal error: {}", msg),
             Self::DesktopReclaimed => write!(f, "control reclaimed by desktop owner"),
         }
@@ -365,16 +363,12 @@ impl BrowserRemoteService {
         viewer_instance_id: &str,
         requested_profile: Option<NegotiatedCaptureProfile>,
     ) -> Result<(String, NegotiatedCaptureProfile), RemoteServiceError> {
-        // Ensure browser exists and is visible
-        if !self
-            .manager
+        // A hidden session is admitted, not refused: its producer parks while it is hidden and
+        // its state reports `paused` with reason `hidden`, so the viewer resumes on its own
+        // when the desktop shows the page again.
+        self.manager
             .is_visible(browser_id)
-            .map_err(|e| RemoteServiceError::BrowserNotFound(e.to_string()))?
-        {
-            return Err(RemoteServiceError::Unsupported(
-                "browser is not visible; screencast requires visible session",
-            ));
-        }
+            .map_err(|e| RemoteServiceError::BrowserNotFound(e.to_string()))?;
 
         let mut subs_map = self.subscribers_per_browser.lock();
         let mut active_map = self.producer_active.lock();
@@ -1038,6 +1032,26 @@ mod tests {
         assert!(service.unsubscribe(&b1, &sub2));
         assert!(!service.is_producer_active(&b1));
         assert_eq!(service.active_capture_count(), 0);
+    }
+
+    #[test]
+    fn hidden_browser_subscription_is_admitted_as_paused_not_refused() {
+        // Given a browser the desktop is not showing, when a phone subscribes, then the viewer
+        // is admitted (its producer parks while hidden) instead of failing the whole stream; an
+        // unknown browser is still refused.
+        let (service, b1) = create_test_service();
+        service.manager.set_visible(&b1, false).unwrap();
+
+        let sub = service
+            .subscribe(&b1, "dev1", "v1")
+            .expect("a hidden browser is admitted");
+        assert_eq!(service.subscriber_count(&b1), 1);
+        assert!(service.unsubscribe(&b1, &sub));
+
+        assert!(matches!(
+            service.subscribe("missing", "dev1", "v1"),
+            Err(RemoteServiceError::BrowserNotFound(_))
+        ));
     }
 
     #[test]

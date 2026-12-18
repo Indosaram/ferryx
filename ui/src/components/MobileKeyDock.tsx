@@ -600,6 +600,10 @@ function KeyButton({
         e.preventDefault();
         onPress?.();
       }}
+      // WebKit on iOS still moves focus on the compatibility mousedown it synthesizes after the
+      // tap, even with pointerdown prevented. That blur closes the soft keyboard, the dock jumps
+      // down with it, and the click lands on nothing, so the first key after typing was lost.
+      onMouseDown={(e) => e.preventDefault()}
       onPointerUp={onRelease}
       onPointerCancel={onRelease}
       onPointerLeave={onRelease}

@@ -1379,12 +1379,23 @@ async fn get_workspace_state(
 
     if let Some(services) = state.machine_services.as_ref() {
         for tab in active_context.terminal_tabs.iter_mut() {
+            let Some(session_id) = tab.session_id.as_deref() else {
+                continue;
+            };
+            if session_id.starts_with("standby:") {
+                continue;
+            }
             if tab.activity_state.is_none() {
-                if let Some(session_id) = tab.session_id.as_deref() {
-                    if !session_id.starts_with("standby:") {
-                        tab.activity_state = services.sessions.session_activity_state(session_id);
-                    }
-                }
+                tab.activity_state = services.sessions.session_activity_state(session_id);
+            }
+            // The desktop names a pane's agent only once its activity says so; the daemon
+            // already knows it from the process table. The phone's chat needs that name to read
+            // the agent's transcript, so an unnamed live pane takes the daemon's, and a name the
+            // daemon saw exit is dropped rather than left to show a stopped agent as running.
+            if services.sessions.session_agent_released(session_id) {
+                tab.agent_type = None;
+            } else if tab.agent_type.is_none() && tab.running != Some(false) {
+                tab.agent_type = services.sessions.session_agent_type(session_id);
             }
         }
     }
@@ -6410,6 +6421,7 @@ fn gateway_capability_names(
         capabilities.push(super::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(super::resources_api::RESOURCE_USAGE_CAPABILITY);
         capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
+        capabilities.push(GIT_ROOT_CHECKOUT_CAPABILITY);
         if terminal_ready {
             capabilities.push("terminalCreateV1");
             capabilities.push("terminalStreamV1");
@@ -7097,6 +7109,7 @@ async fn worktree_list_boundary(
                 crate::remote::machine_protocol::Worktree {
                     workspace_id: ws_id.clone(),
                     managed: identity.is_some(),
+                    root: row.path == manager_clone.repo_root(),
                     identity,
                     path: row.path.to_string_lossy().into_owned(),
                     head: row.head,
@@ -7131,6 +7144,8 @@ async fn worktree_list_boundary(
                 let worktrees = vec![crate::remote::machine_protocol::Worktree {
                     workspace_id: workspace_id.clone(),
                     managed: false,
+                    // An SSH project's checkout lives on another host: no local git write.
+                    root: false,
                     identity: None,
                     path: project.repo_root.clone(),
                     head: String::new(),
@@ -14256,17 +14271,35 @@ async fn agent_history_search_route(
 fn worktree_write_target<T: serde::de::DeserializeOwned>(
     body: TeamBody,
 ) -> Result<(String, String, T), Response> {
+    match checkout_write_target(body)? {
+        (workspace_id, Some(slug), request) => Ok((workspace_id, slug, request)),
+        (_, None, _) => Err(machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST")),
+    }
+}
+
+/// Advertised by a host whose remote commit and push accept a body without `slug`: the write
+/// then targets the workspace's own root checkout.
+pub(crate) const GIT_ROOT_CHECKOUT_CAPABILITY: &str = "gitRootCheckout";
+
+/// [`worktree_write_target`] for a commit or push, which may also target the workspace's root
+/// checkout: an absent (or null) `slug` names that root, never any other path. An empty or
+/// non-string slug is still refused.
+fn checkout_write_target<T: serde::de::DeserializeOwned>(
+    body: TeamBody,
+) -> Result<(String, Option<String>, T), Response> {
     let invalid = || machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
     let Ok(Json(mut value)) = body else {
         return Err(invalid());
     };
     let fields = value.as_object_mut().ok_or_else(invalid)?;
-    let mut take = |name: &str| match fields.remove(name) {
-        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
-        _ => None,
+    let workspace_id = match fields.remove("workspaceId") {
+        Some(serde_json::Value::String(text)) if !text.is_empty() => text,
+        _ => return Err(invalid()),
     };
-    let (Some(workspace_id), Some(slug)) = (take("workspaceId"), take("slug")) else {
-        return Err(invalid());
+    let slug = match fields.remove("slug") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
+        Some(_) => return Err(invalid()),
     };
     let request = serde_json::from_value(value).map_err(|_| invalid())?;
     Ok((workspace_id, slug, request))
@@ -14285,7 +14318,8 @@ async fn companion_store() -> Result<Arc<super::companion_state::CompanionStateS
     .map_err(ipc_refusal)
 }
 
-/// `POST /api/v1/worktrees/commit`: a fenced commit in one managed worktree, with a receipt.
+/// `POST /api/v1/worktrees/commit`: a fenced commit in one managed worktree, or in the
+/// workspace's root checkout when the body names no slug, with a receipt.
 async fn worktree_commit_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -14294,7 +14328,7 @@ async fn worktree_commit_route(
     if let Err(response) = machine_control_device(&state, &headers) {
         return *response;
     }
-    let (workspace_id, slug, request) = match worktree_write_target(body) {
+    let (workspace_id, slug, request) = match checkout_write_target(body) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -14316,7 +14350,8 @@ async fn worktree_commit_route(
     }
 }
 
-/// `POST /api/v1/worktrees/push`: a fenced, never forced push of one managed worktree.
+/// `POST /api/v1/worktrees/push`: a fenced, never forced push of one managed worktree, or of
+/// the workspace's root checkout when the body names no slug.
 async fn worktree_push_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -14325,7 +14360,7 @@ async fn worktree_push_route(
     if let Err(response) = machine_control_device(&state, &headers) {
         return *response;
     }
-    let (workspace_id, slug, request) = match worktree_write_target(body) {
+    let (workspace_id, slug, request) = match checkout_write_target(body) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -18700,6 +18735,110 @@ mod tests {
         assert!(s.running);
 
         let _ = terminal_service.close_session(&session_id).await;
+    }
+
+    #[tokio::test]
+    async fn workspace_state_names_an_unnamed_pane_by_the_daemon_sighted_agent() {
+        // Given the desktop published panes without an agent name, when the daemon has sighted
+        // `claude` in one pane and seen it leave another, then the phone gets `claude` for the
+        // first only; a name the desktop published itself is kept while the agent runs and
+        // dropped once the daemon saw it exit.
+        let root = tempfile::tempdir().unwrap();
+        let server = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("data/config")),
+            Some(root.path().join("data/auth")),
+        );
+        let state = server.remote_state().clone();
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "agent-name")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let hub = state
+            .machine_services
+            .as_ref()
+            .expect("daemon services")
+            .sessions
+            .agent_state_hub();
+        for (session_id, origin) in [
+            (
+                "pty-observed",
+                crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
+            ),
+            (
+                "pty-released",
+                crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+            ),
+            (
+                "pty-named",
+                crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
+            ),
+            (
+                "pty-exited",
+                crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+            ),
+        ] {
+            hub.publish_canonical(crate::daemon::agent_state::AgentState {
+                session_id: session_id.into(),
+                state: "idle".into(),
+                agent: Some("claude".into()),
+                provider_session: None,
+                detail: None,
+                origin,
+                outcome: None,
+                kind: None,
+            });
+        }
+        let selection: RemoteActiveDesktopSelection = serde_json::from_value(serde_json::json!({
+            "workspaceId": "default",
+            "terminalTabs": [
+                { "id": "tab-observed", "label": "Claude Code", "sessionId": "pty-observed" },
+                { "id": "tab-released", "label": "zsh", "sessionId": "pty-released" },
+                {
+                    "id": "tab-named",
+                    "label": "codex",
+                    "sessionId": "pty-named",
+                    "agentType": "codex"
+                },
+                {
+                    "id": "tab-exited",
+                    "label": "Claude Code",
+                    "sessionId": "pty-exited",
+                    "agentType": "claude"
+                }
+            ]
+        }))
+        .expect("publication decodes");
+        state.set_active_selection(selection);
+
+        let workspace = get_workspace_state(State(Arc::clone(&state)), headers)
+            .await
+            .expect("workspace state")
+            .0;
+        let agent_of = |tab_id: &str| {
+            workspace
+                .active_context
+                .terminal_tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .unwrap_or_else(|| panic!("{tab_id} is listed"))
+                .agent_type
+                .clone()
+        };
+        assert_eq!(agent_of("tab-observed").as_deref(), Some("claude"));
+        assert_eq!(agent_of("tab-released"), None);
+        assert_eq!(agent_of("tab-named").as_deref(), Some("codex"));
+        assert_eq!(agent_of("tab-exited"), None);
+        drop(state);
+        drop(server);
     }
 
     #[tokio::test]
