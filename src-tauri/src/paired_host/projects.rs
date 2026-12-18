@@ -88,27 +88,53 @@ pub fn store_path(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("paired_projects.json")
 }
 
+/// Serializes every read-modify-write of the store in this process, so two concurrent saves
+/// cannot each read the old map and drop the other's entry.
+static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The stored projects, empty when the store does not exist yet.
+///
+/// An unreadable or unparsable store is an error, not an empty map: a save built on an empty
+/// map would replace every project registered before.
 pub fn read_stored_projects(
     data_dir: &std::path::Path,
-) -> std::collections::BTreeMap<String, Project> {
-    let path = store_path(data_dir);
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => std::collections::BTreeMap::new(),
+) -> Result<std::collections::BTreeMap<String, Project>, std::io::Error> {
+    match std::fs::read(store_path(data_dir)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::from),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(std::collections::BTreeMap::new())
+        }
+        Err(error) => Err(error),
     }
 }
 
 pub fn save_stored_project(data_dir: &std::path::Path, p: Project) -> Result<(), std::io::Error> {
-    let mut map = read_stored_projects(data_dir);
+    let _serialized = STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut map = read_stored_projects(data_dir)?;
     map.insert(p.metadata.workspace_id.clone(), p);
-    let path = store_path(data_dir);
     let bytes = serde_json::to_vec_pretty(&map)?;
-    std::fs::write(path, bytes)
+    std::fs::create_dir_all(data_dir)?;
+    // Written beside the store and renamed over it, so a crash mid-write leaves the previous
+    // store intact instead of a truncated one.
+    let mut staged = tempfile::NamedTempFile::new_in(data_dir)?;
+    std::io::Write::write_all(&mut staged, &bytes)?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist(store_path(data_dir))
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 pub fn resolve_stored_project(data_dir: &std::path::Path, workspace_id: &str) -> Option<Project> {
-    let map = read_stored_projects(data_dir);
-    map.get(workspace_id).cloned()
+    match read_stored_projects(data_dir) {
+        Ok(map) => map.get(workspace_id).cloned(),
+        Err(error) => {
+            tracing::warn!(%error, "paired project store is unreadable; treating it as empty");
+            None
+        }
+    }
 }
 #[cfg(all(test, feature = "desktop"))]
 #[path = "projects_tests.rs"]

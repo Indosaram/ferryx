@@ -589,6 +589,19 @@ struct Route {
     /// the relay's plaintext proxy or a direct origin.
     e2e_only: bool,
 }
+impl Route {
+    /// The HTTP budget of one attempt, and the whole budget of a direct attempt plus its relay
+    /// retry. Read-only machine operations ride the relay tunnel, whose round trips can
+    /// legitimately exceed 10s under tunnel churn; the mutation budget is larger because remote
+    /// git/filesystem calls on enterprise repos can take tens of seconds. `wait` overrides it:
+    /// its caller timeout is clamped to five minutes.
+    fn budget(&self) -> Duration {
+        Duration::from_secs(
+            self.budget_secs
+                .unwrap_or(if self.body.is_some() { 60 } else { 45 }),
+        )
+    }
+}
 impl Operation {
     pub fn is_mutation(&self) -> bool {
         if let Self::AgentControl { op, .. } = self {
@@ -2558,6 +2571,9 @@ impl MachineClient {
                 .http_relay(host, base.url, lease, route, directory)
                 .await;
         }
+        // The relay retry spends only what the direct attempt left of the route's budget, so
+        // both attempts together stay inside the budget the caller's outer deadline counts.
+        let deadline = tokio::time::Instant::now() + route.budget();
         let first = self.http_at(base.url, lease, route, directory).await;
         match (first, base.direct_epoch) {
             (Err(error), Some(epoch)) if super::direct_client::is_transport_failure(&error) => {
@@ -2567,7 +2583,12 @@ impl MachineClient {
                 }
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                self.http_relay(host, relay, lease, route, directory).await
+                tokio::time::timeout_at(
+                    deadline,
+                    self.http_relay(host, relay, lease, route, directory),
+                )
+                .await
+                .map_err(|_| ClientError::local("TIMEOUT"))?
             }
             (result, _) => result,
         }
@@ -2628,9 +2649,7 @@ impl MachineClient {
         } else {
             route.response_limit
         };
-        let budget = route
-            .budget_secs
-            .unwrap_or(if route.body.is_some() { 60 } else { 45 });
+        let budget = route.budget();
         let relay_origin = crate::remote::relay_client::live_relay_url(&host.relay_origin);
         let target = super::secure_http::SecureTarget {
             http: &self.http,
@@ -2649,7 +2668,7 @@ impl MachineClient {
         let response = tokio::select! { biased;
             _ = cancellation.changed() => return Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result = tokio::time::timeout(
-                Duration::from_secs(budget),
+                budget,
                 super::secure_http::shared_request(
                     &target,
                     route.method.as_str(),
@@ -2735,17 +2754,11 @@ impl MachineClient {
                 .body(body.clone());
         }
         let mut cancellation = lease.cancellation();
-        // Read-only machine operations ride the relay tunnel, whose round trips can
-        // legitimately exceed 10s under tunnel churn; mutation budget is larger because
-        // remote git/filesystem calls on enterprise repos can take tens of seconds.
-        // `wait` overrides this: its caller timeout is clamped to five minutes.
-        let budget = route
-            .budget_secs
-            .unwrap_or(if route.body.is_some() { 60 } else { 45 });
-        request = request.timeout(Duration::from_secs(budget));
+        let budget = route.budget();
+        request = request.timeout(budget);
         tokio::select! { biased;
             _=cancellation.changed()=>Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
-            result=tokio::time::timeout(Duration::from_secs(budget),async {
+            result=tokio::time::timeout(budget,async {
                 let mut response=request.send().await.map_err(|e| ClientError::transport_unavailable(format!("request send failed: {e}")))?;
                 let status=response.status();
                 if status.is_redirection() { return Err(ClientError::local("PAIRED_HOST_REDIRECT_REJECTED")); }
@@ -2765,7 +2778,7 @@ impl MachineClient {
                     .get(crate::remote::server::ROTATED_TOKEN_HEADER)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                let bytes=tokio::time::timeout(Duration::from_secs(budget),async {
+                let bytes=tokio::time::timeout(budget,async {
                     let mut bytes=Vec::new();
                     while let Some(chunk)=response.chunk().await.map_err(|e| ClientError::transport_unavailable(format!("response body read failed: {e}")))? {
                         if bytes.len()+chunk.len()>limit { return Err(ClientError::local("PAYLOAD_TOO_LARGE")); } bytes.extend_from_slice(&chunk);

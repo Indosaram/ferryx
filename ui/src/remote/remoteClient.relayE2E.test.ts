@@ -5,7 +5,9 @@ import type { TunnelTransport, TunnelWebSocket } from "./attachTunnel";
 import {
   allocateE2ESession,
   CLIENT_BUILD_HEADER,
+  directCandidateKeepsTrafficPrivate,
   E2E_UNSUPPORTED,
+  isPermanentRelayE2EFailure,
   openRelayE2ETransport,
   RELAY_E2E_AWARE_HEADER,
   RelayE2EError,
@@ -279,6 +281,55 @@ describe("relay end-to-end encryption", () => {
       expect(globalFetch).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ["UNAUTHORIZED", () => new Response(JSON.stringify({ code: "UNAUTHORIZED" }), {
+      status: 401,
+      headers: { "content-type": "application/json", [RELAY_E2E_AWARE_HEADER]: "1" },
+    })],
+    [E2E_UNSUPPORTED, () => new Response("not found", { status: 404 })],
+  ])("stops allocating after a permanent %s refusal instead of re-POSTing every retry", async (code, answer) => {
+    // Given a transport whose relay refuses allocation for good
+    const allocate = vi.fn(async () => answer());
+    const connection = openRelayE2ETransport({
+      relayOrigin: RELAY,
+      machineId: MACHINE,
+      enrollmentEpoch: "7",
+      machineAttachPublicKey: "key",
+      attachKey: { publicKey: "pub", privateKey: "priv" },
+      bearer: "device-token",
+      deps: { fetch: allocate as unknown as typeof fetch, openTunnel: vi.fn() },
+    });
+    unregister.push(() => connection.close());
+
+    // When the first request and a socket retry both run
+    const first = await connection.fetchLike("/api/v1/health").then(() => null, (err: unknown) => err);
+    const retry = await connection.openWebSocket("/api/v1/events").then(() => null, (err: unknown) => err);
+
+    // Then both carry the typed code a caller branches on, and the relay was asked only once
+    expect(first).toMatchObject({ code });
+    expect(retry).toMatchObject({ code });
+    expect(isPermanentRelayE2EFailure(first)).toBe(true);
+    expect(allocate).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats offline and rate-limited allocation failures as retryable", () => {
+    expect(isPermanentRelayE2EFailure(new RelayE2EError("MACHINE_OFFLINE", "offline", 409))).toBe(false);
+    expect(isPermanentRelayE2EFailure(new RelayE2EError("RATE_LIMITED", "slow down", 429))).toBe(false);
+    expect(isPermanentRelayE2EFailure(new Error("UNAUTHORIZED"))).toBe(false);
+  });
+
+  it("keeps a relay-paired host off a cleartext http direct candidate", () => {
+    // A relay-paired host: only TLS or a Tailscale overlay address may carry WebView traffic
+    expect(directCandidateKeepsTrafficPrivate(true, { type: "lan", url: "http://192.168.1.20:7777", priority: 2 })).toBe(false);
+    expect(directCandidateKeepsTrafficPrivate(true, { type: "lan", url: "http://ferryx-mac.local:7777", priority: 2 })).toBe(false);
+    // A LAN address labelled as Tailscale is still cleartext
+    expect(directCandidateKeepsTrafficPrivate(true, { type: "tailscale", url: "http://192.168.1.20:7777", priority: 1 })).toBe(false);
+    expect(directCandidateKeepsTrafficPrivate(true, { type: "tailscale", url: "http://100.101.2.3:7777", priority: 1 })).toBe(true);
+    expect(directCandidateKeepsTrafficPrivate(true, { type: "lan", url: "https://192.168.1.20:7777", priority: 2 })).toBe(true);
+    // A host paired without a relay has no encrypted relay path to keep
+    expect(directCandidateKeepsTrafficPrivate(false, { type: "lan", url: "http://192.168.1.20:7777", priority: 2 })).toBe(true);
+  });
 
   it("keeps an old relay on e2e and fails typed instead of downgrading", async () => {
     const globalFetch = vi.fn(async () => jsonResponse(200, { ok: true }));

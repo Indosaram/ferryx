@@ -9,6 +9,8 @@ export const SUPERVISOR_CHAT_FRAME = "supervisorChat";
 export const SUPERVISOR_STANDBY = "SUPERVISOR_STANDBY";
 export const TURN_IN_PROGRESS = "TURN_IN_PROGRESS";
 export const CHAT_OUTBOX_FULL = "CHAT_OUTBOX_FULL";
+/** A send with images while the holder is unreachable: images are never queued. */
+export const CHAT_ATTACHMENTS_NOT_QUEUEABLE = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
 /** The transport threw before any answer arrived. */
 export const CHAT_OFFLINE = "OFFLINE";
 /** The op has no route on this transport (harness writes on the phone). */
@@ -101,6 +103,20 @@ export type SyncedSessionEvent = {
   readonly createdAt: string;
 };
 
+/** One model a harness can run, offered by the composer's model picker (hub `HarnessModel`). */
+export type HarnessModelView = {
+  /** Sent as `modelOverride`. */
+  readonly id: string;
+  readonly name: string;
+  readonly contextTokens?: number;
+  /** Accepts image input: the composer offers attaching images only for such a model. */
+  readonly images?: boolean;
+  /** Reasoning effort levels, lowest first, spelled as the CLI takes them (sent as `effortOverride`). */
+  readonly efforts?: readonly string[];
+  /** The level the model runs at when no effort is picked. */
+  readonly defaultEffort?: string | null;
+};
+
 export type HarnessView = {
   readonly id: string;
   readonly name: string;
@@ -108,6 +124,12 @@ export type HarnessView = {
   readonly command: string;
   readonly args: readonly string[];
   readonly defaultModel: string | null;
+  /**
+   * The models the harness's kind runs, from the hub's per-kind catalog (Claude Code and Codex). Empty
+   * (or absent, from an older hub) for a kind it has no catalog for: the picker then offers only
+   * `defaultModel`.
+   */
+  readonly models?: readonly HarnessModelView[];
   readonly byok: ByokStatus;
   readonly permissionMode: PermissionMode;
   readonly enabled: boolean;
@@ -171,11 +193,27 @@ export type SendTurnInput = {
   readonly requestId?: string;
   readonly harnessId?: string;
   readonly modelOverride?: string;
+  /** One of the model's `efforts`. */
+  readonly effortOverride?: string;
   readonly permissionOverride?: PermissionMode;
   readonly systemContext?: string;
   readonly timeoutSecs?: number;
   readonly recallMemories?: boolean;
+  /** Images for this reply (at most MAX_TURN_IMAGES, each at most MAX_TURN_IMAGE_BYTES, `image/*`). */
+  readonly attachments?: readonly TurnAttachment[];
 };
+
+/** One image sent with a turn (hub `TurnAttachment`). */
+export type TurnAttachment = {
+  readonly name: string;
+  readonly mime: string;
+  /** Standard base64 of the bytes, without a `data:` prefix. */
+  readonly data: string;
+};
+
+/** The hub's limits on a turn's images (supervisor_chat MAX_TURN_IMAGES / MAX_TURN_IMAGE_BYTES). */
+export const MAX_TURN_IMAGES = 8;
+export const MAX_TURN_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export type HarnessUpsert = {
   readonly id?: string;

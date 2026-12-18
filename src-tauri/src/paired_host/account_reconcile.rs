@@ -5,7 +5,7 @@
 //! serialization; a hook would make a second owner and would redeem twice with two windows open.
 //!
 //! Nothing here polls or sleeps: a retryable failure waits for the next observed event, and a
-//! terminal one parks that machine for the daemon's lifetime.
+//! terminal one parks that machine until the next sign-in or daemon restart.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -36,6 +36,11 @@ pub struct AccountMachine {
     /// stores it as text, so it is read as either and normalized by [`AccountMachine::epoch`].
     #[serde(default)]
     pub enrollment_epoch: Option<serde_json::Value>,
+    /// Whether the signed-in account owns this machine. A team admin's list also carries its
+    /// teammates' machines, which grants refuse, so those (`false`) are never paired. Absent from
+    /// an account service that predates the field, where every listed machine is tried.
+    #[serde(default)]
+    pub owned_by_caller: Option<bool>,
 }
 
 impl AccountMachine {
@@ -138,6 +143,9 @@ fn classify(code: &str) -> Class {
         // An outage (or the account throttling us) is never terminal: self-heal must survive
         // the account being down, or one bad pass would park a removed machine forever.
         "ACCOUNT_UNREACHABLE" | "ENROLLMENT_CODE_REFUSED" => Class::Retryable,
+        // A suspended account (402) recovers when the owner pays, which the daemon never
+        // observes, so the machine is asked again on the next periodic pass instead of parked.
+        "REMOTE_SUSPENDED" => Class::Retryable,
         _ => Class::Terminal,
     }
 }
@@ -170,6 +178,12 @@ impl ReconcileState {
 
     async fn park(&self, machine_id: &str) {
         self.parked.lock().await.insert(machine_id.to_owned());
+    }
+
+    /// Forgets every parked machine. A new sign-in may be another account or a changed plan, so a
+    /// refusal recorded under the previous credential no longer decides anything.
+    async fn unpark_all(&self) {
+        self.parked.lock().await.clear();
     }
 
     async fn claim(&self, machine_id: &str) -> Option<InFlight<'_>> {
@@ -605,6 +619,11 @@ impl PairedHostService {
                 if Some(machine.machine_id.as_str()) == local {
                     return report;
                 }
+                // A teammate's machine is listed for a team admin to manage, but grants are
+                // owner-only: asking would only earn a 404 on every pass.
+                if machine.owned_by_caller == Some(false) {
+                    return report;
+                }
                 if self.reconcile_state.is_parked(&machine.machine_id).await {
                     return report;
                 }
@@ -682,6 +701,7 @@ impl PairedHostService {
                         ..ReconcileReport::default()
                     };
                 }
+                self.reconcile_state.unpark_all().await;
                 if let Err(code) = self.ensure_enrollment(&origin, token.trim()).await {
                     tracing::warn!(%code, "silent enrollment of this machine did not complete");
                     return ReconcileReport {
@@ -711,10 +731,13 @@ impl PairedHostService {
         self.reconcile_account_machines().await
     }
 
-    /// Enrolls this machine into `origin` when the account does not already hold a record for
-    /// it. The enrollment code is minted from the signed-in session, so the user never sees
-    /// one. The same claim the periodic reconcile holds guards it, so a sign-in and a pass can
-    /// never enroll this machine concurrently.
+    /// Enrolls this machine into `origin` when it holds no local enrollment there. The enrollment
+    /// code is minted from the signed-in session, so the user never sees one. A local record only
+    /// shows this machine enrolled at `origin`; whether the signed-in account still lists it is
+    /// settled by the reconcile pass that follows (`heal_own_enrollment`), which re-enrolls a
+    /// machine missing from that account's list - also one enrolled there under another account.
+    /// The same claim the periodic reconcile holds guards it, so a sign-in and a pass can never
+    /// enroll this machine concurrently.
     async fn ensure_enrollment(&self, origin: &str, token: &str) -> Result<(), String> {
         if crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
             .await
@@ -866,6 +889,7 @@ impl PairedHostService {
         if !response.status().is_success() {
             return Err(match response.status().as_u16() {
                 401 | 403 => "UNAUTHORIZED",
+                402 => "REMOTE_SUSPENDED",
                 404 => "MACHINE_NOT_FOUND",
                 409 => "ENROLLMENT_EPOCH_STALE",
                 429 => "RATE_LIMITED",
@@ -948,6 +972,117 @@ mod tests {
         for machine_id in ["missing-a", "missing-b", "missing-c"] {
             assert!(service.reconcile_state.is_parked(machine_id).await);
         }
+    }
+
+    /// A team admin's list carries teammates' machines (`ownedByCaller: false`). Grants refuse
+    /// them, so the batch never asks for one, reports nothing for it and never parks it, while
+    /// owned and unmarked (older service) rows are still tried.
+    #[tokio::test]
+    async fn machine_batch_skips_machines_the_account_does_not_own() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = PairedHostService::open(directory.path().to_owned());
+        let credential = Credential {
+            origin: String::new(),
+            token: String::new(),
+        };
+        let machines = machines_of(&serde_json::json!([
+            { "machineId": "teammate", "ownedByCaller": false },
+            { "machineId": "mine", "ownedByCaller": true },
+            { "machineId": "unmarked" }
+        ]));
+
+        let report = service
+            .reconcile_machine_batch(
+                &credential,
+                machines,
+                &std::collections::BTreeMap::new(),
+                None,
+                &ReconcileEnv::production(),
+            )
+            .await;
+
+        assert_eq!(
+            report.skipped,
+            ["mine", "unmarked"]
+                .into_iter()
+                .map(|machine_id| ReconcileSkip {
+                    machine_id: machine_id.to_owned(),
+                    code: "MACHINE_RECORD_MISSING".into(),
+                })
+                .collect::<Vec<_>>()
+        );
+        assert!(!service.reconcile_state.is_parked("teammate").await);
+    }
+
+    /// A suspended account answers 402. It recovers when the owner pays, which the daemon never
+    /// observes, so the machine is skipped as `REMOTE_SUSPENDED`, never parked, and asked again
+    /// on the next pass.
+    #[tokio::test]
+    async fn a_suspended_account_does_not_park_the_machine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grant_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = Arc::clone(&grant_requests);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().route(
+            "/api/account/v1/machines/rec-1/grants",
+            axum::routing::post(move || {
+                let requests = Arc::clone(&requests);
+                async move {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::PAYMENT_REQUIRED,
+                        axum::Json(serde_json::json!({
+                            "code": "REMOTE_SUSPENDED",
+                            "message": "remote access is suspended for this account"
+                        })),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let remote_dir = tmp.path().join("remote");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        let env = ReconcileEnv {
+            remote_dir: Some(remote_dir),
+            device_key_reader: fixed_device_key,
+        };
+        let service = PairedHostService::open_test_loopback(tmp.path().join("inventory"));
+
+        for pass in 1..=2 {
+            // The previous pass released its claim from a spawned task (Drop cannot await).
+            for _ in 0..64 {
+                if !service.reconcile_state.is_claimed("machine-s").await {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(!service.reconcile_state.is_claimed("machine-s").await);
+            let report = service
+                .reconcile_machine_batch(
+                    &credential(&origin),
+                    vec![machine("machine-s", &origin, "rec-1", 1)],
+                    &std::collections::BTreeMap::new(),
+                    None,
+                    &env,
+                )
+                .await;
+            assert_eq!(
+                report.skipped,
+                vec![ReconcileSkip {
+                    machine_id: "machine-s".into(),
+                    code: "REMOTE_SUSPENDED".into(),
+                }]
+            );
+            assert!(!service.reconcile_state.is_parked("machine-s").await);
+            assert_eq!(
+                grant_requests.load(std::sync::atomic::Ordering::SeqCst),
+                pass
+            );
+        }
+        server.abort();
     }
 
     #[test]
@@ -1042,6 +1177,7 @@ mod tests {
             "UNAUTHORIZED",
             "ENROLLMENT_EPOCH_STALE",
             "MACHINE_NOT_FOUND",
+            "REMOTE_SUSPENDED",
         ] {
             assert!(matches!(classify(code), Class::Retryable), "{code}");
         }

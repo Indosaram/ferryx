@@ -6422,7 +6422,9 @@ fn gateway_capability_names(
             capabilities.push(super::dag_api::DAG_STREAM_CAPABILITY);
         }
         // The forwarded RPC socket needs nothing but the machine Control scope this branch
-        // already requires: it is the plainest route in the set, not the heaviest.
+        // already requires: it is the plainest route in the set, not the heaviest. Only a unix
+        // host has a socket to forward to; elsewhere the route only answers a close.
+        #[cfg(unix)]
         capabilities.push(super::cloud_socket::SOCKET_FORWARD_CAPABILITY);
         capabilities.push(super::exec_api::EXEC_CAPABILITY);
         capabilities.push(super::tcp_forward::TCP_FORWARD_CAPABILITY);
@@ -15184,7 +15186,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/supervisor/peer/chat",
             post(supervisor_chat_peer_api::http_peer_chat).layer(
                 axum::extract::DefaultBodyLimit::max(
-                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                    ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
                 ),
             ),
         )
@@ -15214,7 +15216,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/supervisor/chat/threads/{id}/turns",
             post(supervisor_chat_api::http_send_turn).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
             )),
         )
         .route(

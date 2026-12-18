@@ -14,7 +14,7 @@ use tokio::sync::broadcast;
 
 use crate::error::{HubError, Result};
 use crate::harness::{
-    self, HarnessTurnRequest, PermissionMode, RuntimeStamp, DEFAULT_TURN_TIMEOUT,
+    self, HarnessTurnRequest, PermissionMode, RuntimeStamp, TurnImage, DEFAULT_TURN_TIMEOUT,
 };
 use crate::storage::{now_rfc3339, WriteTx};
 use crate::supervisor::request::RequestFailure;
@@ -152,12 +152,106 @@ pub struct SendTurnInput {
     pub request_id: Option<String>,
     pub harness_id: Option<String>,
     pub model_override: Option<String>,
+    /// Reasoning effort for this reply, spelled as the model's `HarnessModel.efforts` lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_override: Option<String>,
     pub permission_override: Option<PermissionMode>,
     pub system_context: Option<String>,
     pub host_id: Option<String>,
     pub timeout_secs: Option<u64>,
     #[serde(default = "default_recall_memories")]
     pub recall_memories: bool,
+    /// Images for this reply: at most [`MAX_TURN_IMAGES`], each `image/*` and at most
+    /// [`MAX_TURN_IMAGE_BYTES`] decoded. The thread keeps only the prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<TurnAttachment>,
+}
+
+/// One image sent with a turn.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnAttachment {
+    /// The file name the sender picked it as; shown only, never used as a path.
+    pub name: String,
+    pub mime: String,
+    /// The image bytes, standard base64 without a `data:` prefix.
+    pub data: String,
+}
+
+impl std::fmt::Debug for TurnAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnAttachment")
+            .field("name", &self.name)
+            .field("mime", &self.mime)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
+/// Most images one turn carries.
+pub const MAX_TURN_IMAGES: usize = 8;
+/// Largest one image may be, decoded.
+pub const MAX_TURN_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Room a send-turn body needs: every image at its base64 size, plus the prompt and context.
+pub const SEND_TURN_BODY_MAX: usize =
+    MAX_TURN_IMAGES * MAX_TURN_IMAGE_BYTES.div_ceil(3) * 4 + 4 * 1024 * 1024;
+
+fn invalid(message: String) -> RequestFailure {
+    RequestFailure::new("INVALID_REQUEST", message)
+}
+
+/// The effort as sent, trimmed; refused unless it is a short lowercase token.
+fn checked_effort(effort: Option<&str>) -> std::result::Result<Option<String>, RequestFailure> {
+    let Some(effort) = effort.map(str::trim).filter(|e| !e.is_empty()) else {
+        return Ok(None);
+    };
+    let token = effort
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !token || effort.len() > 32 {
+        return Err(invalid(format!("invalid effortOverride '{effort}'")));
+    }
+    Ok(Some(effort.to_owned()))
+}
+
+/// Decodes a turn's attachments, refusing more than [`MAX_TURN_IMAGES`], a type other than
+/// `image/*`, data that is not base64, or an image over [`MAX_TURN_IMAGE_BYTES`].
+fn decode_attachments(
+    attachments: &[TurnAttachment],
+) -> std::result::Result<Vec<TurnImage>, RequestFailure> {
+    use base64::Engine as _;
+
+    if attachments.len() > MAX_TURN_IMAGES {
+        return Err(invalid(format!(
+            "a turn carries at most {MAX_TURN_IMAGES} images, not {}",
+            attachments.len()
+        )));
+    }
+    let mut images = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let name = &attachment.name;
+        let mime = attachment.mime.trim().to_ascii_lowercase();
+        if !mime.starts_with("image/") {
+            return Err(invalid(format!("image '{name}' is {mime}, not an image")));
+        }
+        let too_large = format!("image '{name}' is over {} MB", MAX_TURN_IMAGE_BYTES >> 20);
+        // Refuse an oversized image before decoding it.
+        if attachment.data.len() > MAX_TURN_IMAGE_BYTES.div_ceil(3) * 4 {
+            return Err(invalid(too_large));
+        }
+        let engine = base64::engine::general_purpose::STANDARD;
+        let bytes = engine
+            .decode(attachment.data.trim())
+            .map_err(|error| invalid(format!("image '{name}' is not base64: {error}")))?;
+        if bytes.len() > MAX_TURN_IMAGE_BYTES {
+            return Err(invalid(too_large));
+        }
+        if bytes.is_empty() {
+            return Err(invalid(format!("image '{name}' is empty")));
+        }
+        images.push(TurnImage { mime, bytes });
+    }
+    Ok(images)
 }
 
 fn default_recall_memories() -> bool {
@@ -550,7 +644,7 @@ pub async fn send_turn(
     pool: &SqlitePool,
     memory: &MemoryStore,
     thread_id: &str,
-    input: SendTurnInput,
+    mut input: SendTurnInput,
     origin_machine_id: &str,
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
     ops::require_holder()?;
@@ -568,6 +662,14 @@ pub async fn send_turn(
             "prompt must not be empty",
         ));
     }
+    input.effort_override = checked_effort(input.effort_override.as_deref())?;
+    let attachments = std::mem::take(&mut input.attachments);
+    // Decoding up to 80 MB of base64 is CPU work: off the async workers.
+    let decode = tokio::task::spawn_blocking(move || decode_attachments(&attachments));
+    let images = match decode.await {
+        Ok(images) => images?,
+        Err(join) => return Err(RequestFailure::new("INTERNAL", join.to_string())),
+    };
     let thread = get_thread(pool, thread_id)
         .await
         .map_err(hub_failure)?
@@ -597,7 +699,7 @@ pub async fn send_turn(
             &thread,
             &request_id,
             user_turn,
-            input,
+            ClaimedSend { input, images },
             &origin_machine_id,
         )
         .await;
@@ -818,6 +920,12 @@ async fn replay(
     })
 }
 
+/// A claimed send: its input and the images decoded from its attachments.
+struct ClaimedSend {
+    input: SendTurnInput,
+    images: Vec<TurnImage>,
+}
+
 /// Everything after the claim: session event, memory recall, the lease re-check, the harness and
 /// the stored outcome.
 async fn run_claimed_turn(
@@ -826,9 +934,10 @@ async fn run_claimed_turn(
     thread: &SupervisorThread,
     request_id: &str,
     user_turn: SupervisorTurn,
-    input: SendTurnInput,
+    send: ClaimedSend,
     origin_machine_id: &str,
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
+    let ClaimedSend { input, images } = send;
     let thread_id = thread.thread_id.as_str();
     let machine_id = ops::installed_machine_id();
     let prompt = user_turn.content.clone();
@@ -915,10 +1024,12 @@ async fn run_claimed_turn(
             prompt: prompt.clone(),
             system_context,
             model_override: effective_model,
+            effort_override: input.effort_override.clone(),
             permission_override: Some(effective_permission),
             workspace_path: thread.workspace_path.clone(),
             host_id: machine_id.clone(),
             timeout,
+            images,
         },
     )
     .await
@@ -1109,6 +1220,146 @@ mod tests {
             .expect("open in-memory memory store")
     }
 
+    fn attachment(name: &str, mime: &str, bytes: &[u8]) -> TurnAttachment {
+        use base64::Engine as _;
+        TurnAttachment {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        }
+    }
+
+    #[test]
+    fn turn_attachments_and_effort_are_checked_at_the_hub_boundary() {
+        let png = attachment("a.png", "image/PNG", b"PNG");
+        let images = decode_attachments(std::slice::from_ref(&png)).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime, "image/png");
+        assert_eq!(images[0].bytes, b"PNG");
+
+        let nine = vec![png.clone(); MAX_TURN_IMAGES + 1];
+        let refusal = decode_attachments(&nine).unwrap_err();
+        assert_eq!(refusal.code, "INVALID_REQUEST");
+        assert!(refusal.message.contains("at most 8 images"));
+
+        let pdf = attachment("a.pdf", "application/pdf", b"%PDF");
+        let refusal = decode_attachments(&[pdf]).unwrap_err();
+        assert!(refusal.message.contains("not an image"));
+
+        let mut garbled = png;
+        garbled.data = "not base64!".to_owned();
+        let refusal = decode_attachments(&[garbled]).unwrap_err();
+        assert!(refusal.message.contains("not base64"));
+
+        let big = vec![0_u8; MAX_TURN_IMAGE_BYTES + 1];
+        let refusal = decode_attachments(&[attachment("big.png", "image/png", &big)]);
+        assert!(refusal.unwrap_err().message.contains("is over 10 MB"));
+        let at_limit = vec![0_u8; MAX_TURN_IMAGE_BYTES];
+        let fits = decode_attachments(&[attachment("max.png", "image/png", &at_limit)]);
+        assert!(fits.is_ok());
+        let all_images = MAX_TURN_IMAGES * MAX_TURN_IMAGE_BYTES * 4 / 3;
+        assert!(SEND_TURN_BODY_MAX > all_images);
+
+        let xhigh = checked_effort(Some(" xhigh ")).unwrap();
+        assert_eq!(xhigh.as_deref(), Some("xhigh"));
+        assert_eq!(checked_effort(Some("  ")).unwrap(), None);
+        assert!(checked_effort(Some("high; rm -rf")).is_err());
+        assert!(checked_effort(Some("HIGH")).is_err());
+    }
+
+    #[test]
+    fn a_send_input_reads_effort_and_attachments_in_camel_case() {
+        let input: SendTurnInput = serde_json::from_value(serde_json::json!({
+            "prompt": "look",
+            "effortOverride": "high",
+            "attachments": [{ "name": "a.png", "mime": "image/png", "data": "UE5H" }]
+        }))
+        .unwrap();
+        assert_eq!(input.effort_override.as_deref(), Some("high"));
+        assert_eq!(input.attachments.len(), 1);
+        assert_eq!(input.attachments[0].data, "UE5H");
+        let bare = serde_json::json!({ "prompt": "x" });
+        let bare: SendTurnInput = serde_json::from_value(bare).unwrap();
+        assert!(bare.effort_override.is_none() && bare.attachments.is_empty());
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(json.get("attachments").is_none());
+        assert!(json.get("effortOverride").is_none());
+    }
+
+    /// A send's effort and images reach a Codex-kind harness as `-c model_reasoning_effort` and
+    /// `--image=<file>`; a send over the image limit is refused before any turn is stored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_send_carries_effort_and_images_to_the_harness_and_limits_are_enforced() {
+        let pool = test_pool().await;
+        let memory = test_memory().await;
+        // Prints its arguments, then the bytes of each `--image` file.
+        let script = "printf '%s ' \"$@\"; while [ $# -gt 0 ]; do \
+                      case \"$1\" in --image=*) cat \"${1#--image=}\";; esac; shift; done";
+        harness::upsert_harness(
+            &pool,
+            HarnessUpsert {
+                id: Some("codex-args".to_owned()),
+                name: "Codex args".to_owned(),
+                kind: HarnessKind::Codex,
+                command: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
+                default_model: Some("gpt-6-luna".to_owned()),
+                byok_provider: None,
+                byok_env_var: None,
+                permission_mode: PermissionMode::Supervised,
+                enabled: true,
+            },
+        )
+        .await
+        .expect("register harness");
+        let thread = create_thread(
+            &pool,
+            CreateThreadInput {
+                harness_id: Some("codex-args".to_owned()),
+                ..CreateThreadInput::default()
+            },
+        )
+        .await
+        .expect("create thread");
+        let send = |attachments: Vec<TurnAttachment>| SendTurnInput {
+            request_id: None,
+            prompt: "what is this".to_owned(),
+            harness_id: None,
+            model_override: None,
+            effort_override: Some("high".to_owned()),
+            permission_override: None,
+            system_context: None,
+            host_id: None,
+            timeout_secs: Some(10),
+            recall_memories: false,
+            attachments,
+        };
+
+        let png = attachment("a.png", "image/png", b"PNG");
+        let too_many = vec![png; MAX_TURN_IMAGES + 1];
+        let thread_id = thread.thread_id.as_str();
+        let refused = send_turn(&pool, &memory, thread_id, send(too_many), "mac-studio")
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "INVALID_REQUEST");
+        let detail = get_thread_detail(&pool, thread_id).await.unwrap().unwrap();
+        assert!(detail.turns.is_empty(), "a refused send stores no turn");
+
+        let one = vec![attachment("shot.png", "image/png", b"PIXELS")];
+        let res = send_turn(&pool, &memory, thread_id, send(one), "mac-studio")
+            .await
+            .expect("send with an image");
+        assert_eq!(res.status, TurnStatus::Completed, "{:?}", res.error);
+        let reply = res.assistant_turn.expect("assistant turn").content;
+        let flags = "-m gpt-6-luna -c model_reasoning_effort=high -s read-only --image=";
+        assert!(reply.starts_with(flags), "{reply}");
+        assert!(reply.contains("image-1.png"), "{reply}");
+        assert!(reply.ends_with("PIXELS"), "{reply}");
+        // The thread keeps the prompt, not the image.
+        assert_eq!(res.user_turn.content, "what is this");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn supervisor_chat_runs_byo_harness_injects_memory_and_folds_child_threads() {
@@ -1177,11 +1428,13 @@ mod tests {
                 prompt: "Check release readiness".to_owned(),
                 harness_id: None,
                 model_override: None,
+                effort_override: None,
                 permission_override: None,
                 system_context: None,
                 host_id: None,
                 timeout_secs: Some(10),
                 recall_memories: true,
+                attachments: vec![],
             },
             "mac-studio",
         )
@@ -1232,11 +1485,13 @@ mod tests {
                 prompt: "Child audit task".to_owned(),
                 harness_id: None,
                 model_override: None,
+                effort_override: None,
                 permission_override: None,
                 system_context: None,
                 host_id: None,
                 timeout_secs: Some(10),
                 recall_memories: false,
+                attachments: vec![],
             },
             "mac-studio",
         )
@@ -1432,11 +1687,13 @@ mod tests {
                 prompt: "hello".to_owned(),
                 harness_id: None,
                 model_override: None,
+                effort_override: None,
                 permission_override: None,
                 system_context: None,
                 host_id: None,
                 timeout_secs: Some(60),
                 recall_memories: false,
+                attachments: vec![],
             }
         }
 

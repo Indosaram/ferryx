@@ -7,6 +7,7 @@ import {
   CHAT_OP_UNAVAILABLE,
   createSupervisorChatClient,
   desktopChatTransport,
+  encodeTurnAttachment,
   isDeferredTurn,
   newRequestId,
   phoneChatRoute,
@@ -223,5 +224,28 @@ describe("fake transport", () => {
     expect(first).toMatchObject({ ok: false, error: { code: SUPERVISOR_STANDBY, holderMachineId: "m2" } });
     expect(second.ok).toBe(true);
     expect(fake.calls.map((call) => call.op)).toEqual(["queryMemories", "queryMemories"]);
+  });
+});
+
+describe("turn attachments", () => {
+  it("encodes an image file as name, type and bare base64", async () => {
+    const file = new File(["PNG"], "shot.png", { type: "image/png" });
+    await expect(encodeTurnAttachment(file)).resolves.toEqual({ name: "shot.png", mime: "image/png", data: btoa("PNG") });
+  });
+
+  it("refuses more images than the hub takes, and a file that is not an image, like the hub", async () => {
+    const fake = createFakeChatTransport();
+    await fake.run({ op: "createThread", input: { threadId: "t1" } });
+    const png = { name: "a.png", mime: "image/png", data: btoa("PNG") };
+    const tooMany = await fake.run({ op: "sendTurn", threadId: "t1", input: { prompt: "x", attachments: Array(9).fill(png) } });
+    expect(tooMany.ok ? null : tooMany.error.code).toBe("INVALID_REQUEST");
+    const pdf = await fake.run({
+      op: "sendTurn",
+      threadId: "t1",
+      input: { prompt: "x", attachments: [{ name: "a.pdf", mime: "application/pdf", data: "" }] },
+    });
+    expect(pdf.ok ? null : pdf.error.code).toBe("INVALID_REQUEST");
+    const one = await fake.run({ op: "sendTurn", threadId: "t1", input: { prompt: "x", effortOverride: "high", attachments: [png] } });
+    expect(one.ok).toBe(true);
   });
 });

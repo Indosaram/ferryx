@@ -40,6 +40,7 @@ pub const CLI_GROUPS: &[&str] = &[
     "ask",
     "why",
     "run",
+    "cloud",
 ];
 
 /// A positional argument.
@@ -145,6 +146,7 @@ const GENERATION: Flag = required!("--generation");
 const REF: Flag = required!("--ref");
 const PIN: Arg = arg!("pin", "string");
 const ACCESS: Flag = value!("--access");
+const CLOUD_NAME: Arg = arg!("name", "cloud-machine");
 
 const DAEMON_JSON_EXIT_CODES: &[(&str, &str)] = &[
     ("0", "ok"),
@@ -154,9 +156,12 @@ const DAEMON_JSON_EXIT_CODES: &[(&str, &str)] = &[
     ),
     (
         "3",
-        "not found (no daemon, unknown session or target expired)",
+        "not found (no daemon, unknown host, session or path, or target expired)",
     ),
-    ("4", "refused (unauthorized, conflict or unsupported)"),
+    (
+        "4",
+        "refused (unauthorized, conflict, unsupported or an ambiguous host name)",
+    ),
     ("5", "other failure (timeout, outcome unknown, internal)"),
 ];
 
@@ -583,7 +588,9 @@ pub const CATALOG: &[Command] = &[
         ],
         exit_codes: &[
             ("0", "ok"),
-            ("1", "failure (link rejected, account unreachable, or service not installed)"),
+            ("1", "failure (malformed link, account unreachable, or service not installed)"),
+            ("2", "usage error or invalid account origin"),
+            ("3", "the link's install key was rejected (used, expired or revoked)"),
             ("4", "machine request denied"),
             ("5", "approval request expired"),
             ("6", "plan limit reached or remote suspended"),
@@ -633,10 +640,12 @@ pub const CATALOG: &[Command] = &[
         )],
         exit_codes: &[
             ("0", "ok"),
-            ("1", "command or transport error"),
+            ("1", "a local or remote error before the command ran"),
             ("2", "usage error"),
             ("3", "the daemon or host was not found"),
-            ("4", "the host refused or lacks execV1"),
+            ("4", "the host refused, lacks execV1, or the host name is ambiguous"),
+            ("130", "interrupted by a second Ctrl-C before the command exited"),
+            ("255", "the connection was lost before the command exited"),
         ],
     },
     Command {
@@ -653,7 +662,7 @@ pub const CATALOG: &[Command] = &[
             ("1", "bind or transport error"),
             ("2", "usage error"),
             ("3", "the daemon or host was not found"),
-            ("4", "the host refused or lacks tcp_forward_v1"),
+            ("4", "the host refused, lacks tcp_forward_v1, or the host name is ambiguous"),
         ],
     },
     Command {
@@ -711,7 +720,7 @@ pub const CATALOG: &[Command] = &[
         exit_codes: &[
             ("0", "ok"),
             ("3", "the daemon or host was not found"),
-            ("4", "the host refused or the target is unsupported"),
+            ("4", "the host refused, the target is unsupported, or the host name is ambiguous"),
         ],
     },
     Command {
@@ -809,6 +818,60 @@ pub const CATALOG: &[Command] = &[
             ("75", "no window was granted before the timeout"),
             ("126", "the command could not be executed"),
             ("127", "the command was not found"),
+        ],
+    },
+    Command {
+        name: "cloud",
+        summary: "Create, drive and delete cloud sandbox machines, and run one command on one",
+        output: "text or json (--json); exec and mhc pass the remote command's output through",
+        subcommands: &[
+            sub!(
+                "acquire",
+                &[],
+                &[value!("--provider"), value!("--ttl"), value!("--owner-pid"), value!("--task-id"), JSON],
+            ),
+            sub!(
+                "release",
+                &[CLOUD_NAME],
+                &[value!("--lease"), switch!("--delete"), switch!("--force")],
+            ),
+            sub!("sync-in", &[CLOUD_NAME], &[required!("--local-cwd"), required!("--task-id"), JSON]),
+            sub!(
+                "sync-out",
+                &[CLOUD_NAME],
+                &[required!("--task-id"), required!("--patch-out"), switch!("--cleanup"), JSON],
+            ),
+            sub!(
+                "run",
+                &[],
+                &[
+                    value!("--provider"),
+                    value!("--name"),
+                    value!("--ttl"),
+                    value!("--cwd"),
+                    value!("--model"),
+                    switch!("--keep"),
+                    JSON,
+                    required!("--prompt"),
+                ],
+            ),
+            sub!("providers", &[], &[JSON]),
+            sub!("create", &[], &[required!("--provider"), required!("--name"), value!("--ttl"), JSON]),
+            sub!("list", &[], &[JSON]),
+            sub!("stop", &[CLOUD_NAME], &[]),
+            sub!("resume", &[CLOUD_NAME], &[]),
+            sub!("delete", &[CLOUD_NAME], &[]),
+            sub!("socket", &[CLOUD_NAME], &[]),
+            sub!("mhc", &[CLOUD_NAME, arg!("args", "argv after --")], &[]),
+            sub!("exec", &[CLOUD_NAME, arg!("command", "argv after --")], &[value!("--timeout")]),
+            sub!("reconcile", &[], &[]),
+        ],
+        exit_codes: &[
+            ("0", "ok; exec and mhc pass the remote command's exit code through"),
+            ("1", "failure"),
+            ("2", "usage error, or a provider this build does not have or has no key for"),
+            ("3", "no cloud machine of that name is in the catalog"),
+            ("4", "refused: the verb is unavailable in this dispatch mode, or every relay slot is leased"),
         ],
     },
 ];
@@ -1054,6 +1117,47 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!({ "name": "--route", "takesValue": true, "required": true })));
+    }
+
+    #[test]
+    fn cloud_documents_every_exit_code_it_returns() {
+        use crate::cloud_host::cli as cloud;
+        let entry = describe_json("cloud").unwrap();
+        for code in [
+            cloud::EXIT_OK,
+            cloud::EXIT_FAILURE,
+            cloud::EXIT_USAGE,
+            cloud::EXIT_NOT_FOUND,
+            cloud::EXIT_REFUSED,
+            cloud::EXIT_NO_RELAY_SLOT,
+        ] {
+            assert!(
+                entry["exitCodes"][code.to_string()].is_string(),
+                "cloud exit code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_documents_every_exit_code_a_redeem_returns() {
+        use crate::cli::{
+            UP_EXIT_APPROVAL_EXPIRED, UP_EXIT_DENIED, UP_EXIT_KEY_REJECTED, UP_EXIT_OTHER,
+            UP_EXIT_PLAN_LIMIT, UP_EXIT_USAGE,
+        };
+        let entry = describe_json("join").unwrap();
+        for code in [
+            UP_EXIT_OTHER,
+            UP_EXIT_USAGE,
+            UP_EXIT_KEY_REJECTED,
+            UP_EXIT_DENIED,
+            UP_EXIT_APPROVAL_EXPIRED,
+            UP_EXIT_PLAN_LIMIT,
+        ] {
+            assert!(
+                entry["exitCodes"][code.to_string()].is_string(),
+                "join exit code {code}"
+            );
+        }
     }
 
     #[test]

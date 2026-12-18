@@ -306,4 +306,37 @@ describe("AccountConnection closed state", () => {
     conn.close();
     expect(conn.isClosed).toBe(true);
   });
+
+  it("reopens a relay tunnel the relay dropped instead of reusing the dead transport", async () => {
+    const originalFetch = globalThis.fetch;
+    const allocation = vi.fn(async (_input: RequestInfo | URL) => {
+      throw new TypeError("offline");
+    });
+    globalThis.fetch = allocation as unknown as typeof fetch;
+    try {
+      const transport = { fetchLike: vi.fn(), openWebSocket: vi.fn(), close: vi.fn(), isClosed: false };
+      const httpClose = vi.fn();
+      const conn = createAccountConnection({
+        relayUrl: "https://relay.ferryx.dev",
+        accountSessionToken: "acct",
+        machine,
+        deviceToken: "dev",
+        httpTransport: transport,
+        httpClose,
+        attachKey: { publicKey: "pub", privateKey: "priv" },
+        directPath: false,
+      });
+
+      // When the relay closes the idle tunnel and the next request is made
+      transport.isClosed = true;
+      await expect(conn.transport.fetchLike("/api/v1/sessions")).rejects.toBeDefined();
+
+      // Then the dead tunnel is released and a fresh relay session is allocated for the request
+      expect(transport.fetchLike).not.toHaveBeenCalled();
+      expect(httpClose).toHaveBeenCalledTimes(1);
+      expect(String(allocation.mock.calls[0]?.[0])).toContain("/api/v1/attach/session");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

@@ -1,3 +1,4 @@
+import type { CandidateEndpoint } from "../lib/directPathUpgrade";
 import type { HostEndpoint } from "../state/remoteHostStore";
 import type { AttachKeyPair } from "./accountAttach";
 import type { OpenTunnelParams } from "./accountSession";
@@ -314,6 +315,17 @@ const E2E_ALLOCATION_TIMEOUT_MS = 15_000;
 export const E2E_ALLOCATION_BACKOFF_INITIAL_MS = 2_000;
 export const E2E_ALLOCATION_BACKOFF_MAX_MS = 30_000;
 const BACKOFF_CODES = new Set(["MACHINE_OFFLINE", "RATE_LIMITED"]);
+/**
+ * Allocation refusals no retry can fix: a revoked device token (re-pair) or a relay too old to
+ * carry ciphertext (update the relay). The transport caches them for its lifetime, and a caller
+ * stops reconnecting and shows the reason instead.
+ */
+const PERMANENT_CODES: ReadonlySet<string> = new Set(["UNAUTHORIZED", E2E_UNSUPPORTED]);
+
+/** True for a typed allocation failure that retrying cannot fix (see PERMANENT_CODES). */
+export function isPermanentRelayE2EFailure(error: unknown): error is RelayE2EError {
+  return error instanceof RelayE2EError && PERMANENT_CODES.has(error.code);
+}
 
 /** `POST {relay}/api/v1/attach/session?e2e=1`; failures are typed and bounded by a deadline. */
 export async function allocateE2ESession(
@@ -426,7 +438,10 @@ export function openRelayE2ETransport(params: OpenRelayE2ETransportParams): Rela
       allocationFailure = null;
       return sessionId;
     } catch (error) {
-      if (error instanceof RelayE2EError && BACKOFF_CODES.has(error.code)) {
+      if (isPermanentRelayE2EFailure(error)) {
+        allocationBlockedUntil = Number.POSITIVE_INFINITY;
+        allocationFailure = error;
+      } else if (error instanceof RelayE2EError && BACKOFF_CODES.has(error.code)) {
         allocationBackoffMs = allocationBackoffMs === 0
           ? E2E_ALLOCATION_BACKOFF_INITIAL_MS
           : Math.min(allocationBackoffMs * 2, E2E_ALLOCATION_BACKOFF_MAX_MS);
@@ -542,6 +557,32 @@ export function openRelayE2ETransport(params: OpenRelayE2ETransportParams): Rela
       return closed;
     },
   };
+}
+
+/**
+ * Whether a relay-paired host's WebView traffic may move to an authenticated direct route.
+ * The native probe proves the machine key on its own socket only; the WebView's own requests,
+ * bearer included, then travel outside the Noise channel. So such a host leaves the encrypted
+ * relay path only for a TLS origin or a Tailscale (WireGuard) overlay address; a plain http://
+ * LAN origin would carry the bearer in cleartext. A host paired without a relay keeps its route.
+ */
+export function directCandidateKeepsTrafficPrivate(relayPaired: boolean, candidate: CandidateEndpoint): boolean {
+  if (!relayPaired) return true;
+  let url: URL;
+  try {
+    url = new URL(candidate.url);
+  } catch {
+    return false;
+  }
+  if (url.protocol === "https:") return true;
+  return candidate.type === "tailscale" && isTailscaleAddress(url.hostname);
+}
+
+/** A literal IPv4 address in Tailscale's 100.64.0.0/10 range. */
+function isTailscaleAddress(hostname: string): boolean {
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return false;
+  const [a, b] = hostname.split(".").map(Number);
+  return a === 100 && b >= 64 && b <= 127;
 }
 
 /**

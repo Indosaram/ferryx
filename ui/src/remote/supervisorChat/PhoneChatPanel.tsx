@@ -4,20 +4,21 @@
 // the read-only harness list, the synced memory and a thread's folded children. There is no
 // control here that moves the supervisor; `ferryx hub move-here` stays the only way.
 import { Brain, Cpu, GitBranch } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
 import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPill";
-import { SupervisorChatSurface } from "../../components/supervisorChat/SupervisorChatSurface";
+import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { SyncedMemoryDrawer } from "../../components/supervisorChat/SyncedMemoryDrawer";
 import { cn } from "../../lib/cn";
+import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { FoldedChildSummary, HarnessView, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
 import { MobileSheet } from "../chat/MobileSheet";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import type { SupervisorFetch } from "../remoteSupervisor";
 import { publishPhoneChatPresence } from "./phoneChatPresence";
-import { usePhoneChatTransport, type PhoneChatRoute } from "./usePhoneChatTransport";
+import { usePhoneChatTransport, type PhoneChatRoute, type PhoneChatRouting } from "./usePhoneChatTransport";
 
 /** What the phone needs to reach supervisor chat on the account's machines. */
 export type PhoneChatInputs = {
@@ -28,11 +29,25 @@ export type PhoneChatInputs = {
   readonly bus: Pick<SupervisorFrameBus, "subscribe">;
 };
 
+/** A chat client already routed to the holder (the QA harness), named by the holder's label. */
+export type PhoneChatDirect = { readonly direct: { readonly client: SupervisorChatClient; readonly holderLabel: string } };
+
+export type PhoneChatSource = PhoneChatInputs | PhoneChatDirect;
+
 export type PhoneChatPanelProps = {
-  readonly chat: PhoneChatInputs;
+  readonly chat: PhoneChatSource;
   /** A chat deep link's thread: opened when set. */
   readonly threadId?: string | null;
   readonly variant: "phone" | "wide";
+  /** Supervisor events drawn in the conversation (questions, live handling, automatic actions). */
+  readonly feed?: readonly ChatFeedEntry[];
+  /** Notices under the thread's top bar. */
+  readonly banner?: ReactNode;
+  /** Extra composer controls beside Send (the voice button). */
+  readonly composerActions?: ReactNode;
+  /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
+  readonly fill?: boolean;
+  readonly nowMs?: number;
 };
 
 type Sheet = "harnesses" | "memory" | "children";
@@ -56,8 +71,27 @@ function latestStamp(turns: readonly SupervisorTurn[]): { stamp: RuntimeStamp; d
   return null;
 }
 
-export function PhoneChatPanel({ chat, threadId, variant }: PhoneChatPanelProps) {
-  const routing = usePhoneChatTransport(chat);
+export function PhoneChatPanel(props: PhoneChatPanelProps) {
+  const { chat } = props;
+  if ("direct" in chat) {
+    const routing: PhoneChatRouting = {
+      client: chat.direct.client,
+      holder: { machineId: "direct", label: chat.direct.holderLabel },
+      holderReachable: true,
+      queueMachine: null,
+      queued: 0,
+    };
+    return <PhoneChatView {...props} routing={routing} />;
+  }
+  return <RoutedPhoneChat {...props} chat={chat} />;
+}
+
+function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChatInputs }) {
+  const routing = usePhoneChatTransport(props.chat);
+  return <PhoneChatView {...props} routing={routing} />;
+}
+
+function PhoneChatView({ threadId, variant, feed, banner, composerActions, fill = false, nowMs, routing }: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
   const { client } = routing;
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId ?? null);
   const [sheet, setSheet] = useState<Sheet | null>(null);
@@ -122,9 +156,9 @@ export function PhoneChatPanel({ chat, threadId, variant }: PhoneChatPanelProps)
       aria-label="Supervisor chat"
       data-testid="phone-chat-panel"
       data-variant={variant}
-      className={cn("flex min-w-0 flex-col gap-2", variant === "wide" ? "mt-3" : null)}
+      className={cn("flex min-w-0 flex-col gap-2", variant === "wide" ? "mt-3" : null, fill && "min-h-0 flex-1 gap-0")}
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
+      <div className={cn("flex min-w-0 flex-wrap items-center gap-2", fill && "hidden")}>
         <h2 className="min-w-0 flex-1 truncate px-1 text-phone-title font-semibold text-chat-foreground">Chat</h2>
         <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={() => setSheet("harnesses")} className={SHEET_BUTTON}>
           <Cpu aria-hidden className="size-4" />
@@ -145,7 +179,7 @@ export function PhoneChatPanel({ chat, threadId, variant }: PhoneChatPanelProps)
           </button>
         ) : null}
       </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-2 px-1">
+      <div className={cn("flex min-w-0 flex-wrap items-center gap-2 px-1", fill && "px-4 pb-1")}>
         <span
           role="status"
           data-testid="phone-chat-route"
@@ -154,7 +188,12 @@ export function PhoneChatPanel({ chat, threadId, variant }: PhoneChatPanelProps)
         >
           {chatRouteText(routing)}
         </span>
-        {stamp ? (
+        {fill ? (
+          <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={() => setSheet("harnesses")} className={cn(SHEET_BUTTON, "ml-auto bg-transparent px-2 text-chat-foreground-secondary")}>
+            <Cpu aria-hidden className="size-4" />
+          </button>
+        ) : null}
+        {stamp && !fill ? (
           <span data-testid="phone-chat-stamp" className="min-w-0 max-w-full">
             <RuntimeStampPill stamp={stamp.stamp} durationMs={stamp.durationMs} compact />
           </span>
@@ -163,10 +202,15 @@ export function PhoneChatPanel({ chat, threadId, variant }: PhoneChatPanelProps)
       <SupervisorChatSurface
         client={client}
         variant="mobile"
-        threadId={activeThreadId}
+        threadId={activeThreadId ?? undefined}
         onThreadChange={setActiveThreadId}
         holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. New threads wait until it's back.`}
         queueMachineLabel={routing.queueMachine?.label ?? null}
+        feed={feed}
+        banner={banner}
+        composerActions={composerActions}
+        nowMs={nowMs}
+        className={fill ? "min-h-0 flex-1" : undefined}
       />
 
       <MobileSheet open={sheet === "harnesses"} onOpenChange={closeSheet} title="Harnesses" ariaLabel="Harnesses" testId="phone-chat-harness-sheet">

@@ -65,12 +65,9 @@ fn main() -> std::process::ExitCode {
     {
         std::process::exit(ferryx_lib::cli::why::run_commit_owner_cli(&args));
     }
-    // `cloud` dispatches by name rather than through `group`: `CLI_GROUPS` is pinned to the api
-    // catalog in `cli/api_catalog.rs` by `every_cli_group_is_described`, and that file is outside
-    // this task's audit path list. Name-matching keeps the verbs reachable without a group that
-    // `api list` cannot describe; the catalog entry is recorded as a follow-up in the evidence.
-    // It runs before the host prefix: `cloud` is not a group, so `cloud exec <name> -- ...` would
-    // otherwise read as `<host=cloud> exec` and fail with "no paired host named cloud".
+    // `cloud` dispatches by name, before the host prefix: `cloud exec <name> -- ...` must not be
+    // read as `<host=cloud> exec`. It is still a catalogued group, so `api describe cloud` and
+    // the refusal of `ferryx <host> cloud` both know it.
     if args.get(1).map(String::as_str) == Some("cloud") {
         match ferryx_lib::cloud_host::cli::parse_cloud_cli(&args) {
             Ok(command) => std::process::exit(ferryx_lib::cloud_host::cli::run_cloud_cli(command)),
@@ -198,8 +195,9 @@ fn main() -> std::process::ExitCode {
         match ferryx_lib::cli::run_capabilities_cli(&host) {
             Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(refusal) => {
+                let exit_code = ferryx_lib::cli::host_ref::refusal_exit_code(refusal.code);
                 ferryx_lib::cli::print_browser_cli_error(refusal.code, refusal.message);
-                std::process::exit(ferryx_lib::cli::host_ref::EXIT_REFUSED);
+                std::process::exit(exit_code);
             }
         }
     }
@@ -297,11 +295,18 @@ fn main() -> std::process::ExitCode {
                 .filter(|arg| arg.as_str() != "--json")
                 .cloned(),
         );
-        match parse_join_cli(rest).and_then(|command| run_join_cli(command, json)) {
-            Ok(()) => return std::process::ExitCode::SUCCESS,
+        let command = match parse_join_cli(rest) {
+            Ok(command) => command,
             Err(error) => {
                 eprintln!("{error}");
-                std::process::exit(1);
+                std::process::exit(ferryx_lib::cli::UP_EXIT_USAGE);
+            }
+        };
+        match run_join_cli(command, json) {
+            Ok(()) => return std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", error.message);
+                std::process::exit(error.exit_code);
             }
         }
     }

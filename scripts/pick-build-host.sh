@@ -20,6 +20,9 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/build-host-claims.sh" || { echo "picker: claim library missing: $HERE/lib/build-host-claims.sh" >&2; exit 2; }
+# The revision the local daemon's handshake must name: DAEMON_PROTOCOL_VERSION in
+# src-tauri/src/daemon/protocol.rs. Change both together.
+FX_DAEMON_PROTOCOL_VERSION=6
 MIN_FREE_GB=${MIN_FREE_GB:-8}
 MIN_DISK_GB=${MIN_DISK_GB:-15}
 MAX_LOAD_PER_CORE=${MAX_LOAD_PER_CORE:-0.5}
@@ -63,10 +66,35 @@ fx_pid_alive "$OWNER" || {
 }
 NO_CLOUD=${FERRYX_BUILD_NO_CLOUD:-}
 
-# relay_os <host>: the OS of a relay host, asked through the same `ferryx-cli exec` channel
-# build-remote.sh runs commands on. Prints nothing when the host cannot be asked.
+# relay_os <cli> <target>: the OS of a relay host, asked through the same `ferryx-cli exec`
+# channel build-remote.sh runs commands on, with the same ferryx-cli and host name it uses.
+# Prints nothing when the host cannot be asked.
 relay_os() {
-  fx_uname_os "$(tmo 30 ferryx-cli exec --host "$1" -n -- /bin/sh -c 'uname -s' </dev/null 2>/dev/null | tr -d '\r' | tail -1)"
+  fx_uname_os "$(tmo 30 "$1" exec --host "$2" -n -- /bin/sh -c 'uname -s' </dev/null 2>/dev/null | tr -d '\r' | tail -1)"
+}
+
+# relay_builds <cli> <target> <platform>: how many cargo/rustc/zig processes run on a relay
+# host, asked through `ferryx-cli exec` because the resources call lists no processes.
+# Prints `?` when the host cannot be asked (no execV1), which keeps it from reading as idle.
+relay_builds() {
+  local n
+  case "$3" in
+    windows) n=$(tmo 30 "$1" exec --host "$2" -n -- powershell -NoProfile -NonInteractive -Command '@(Get-Process -Name cargo,rustc,zig -ErrorAction SilentlyContinue).Count' </dev/null 2>/dev/null) ;;
+    *) n=$(tmo 30 "$1" exec --host "$2" -n -- /bin/sh -c 'pgrep -x "cargo|rustc|zig" | wc -l' </dev/null 2>/dev/null) ;;
+  esac || n=
+  n=$(printf '%s' "$n" | tr -d '\r ' | tail -1)
+  case "$n" in ''|*[!0-9]*) n='?' ;; esac
+  printf '%s\n' "$n"
+}
+
+# relay_probe_line <cli> <target>: turns the relay resources line on stdin
+# (<cores> <load> <freeRAM> <freeDisk> <runs> <platform>) into a probe line, with the
+# build count from relay_builds. Prints nothing when the resources call failed.
+relay_probe_line() {
+  local pc pl pm pd pr pp
+  read -r pc pl pm pd pr pp || return 1
+  [ -n "${pp:-}" ] || return 1
+  echo "$pc $pl $pm $pd $(relay_builds "$1" "$2" "$pp") $pr"
 }
 
 PROBE_UNIX='c=$(nproc 2>/dev/null || sysctl -n hw.ncpu); l=$(uptime | sed "s/.*load average[s]*: *//; s/[ ,].*//"); 
@@ -76,10 +104,11 @@ n=$(date +%s); r=; for f in $(ls '"$FX_RUN_DIR"' 2>/dev/null); do t=$(cat '"$FX_
 echo "$c $l $m $d $b ${r:--}"'
 
 probe() {
-  # <transport> <target> <host> <slots>. The roster lives in HOSTS_FILE, outside the repo:
-  # it is one person's infrastructure, not part of the product.
+  # <transport> <target> <host> <slots> <cli>. The roster lives in HOSTS_FILE, outside the
+  # repo: it is one person's infrastructure, not part of the product.
   # Prints: <cores> <load> <freeRAM> <freeDisk> <builds> <runs> [headroom], where <runs> is
   # the comma-terminated list of claim names with a fresh heartbeat on the host, or `-`.
+  # <load> or <builds> is `?` when the host cannot report it.
   case "$1" in
     ssh-unix)   tmo 12 ssh -n -o ConnectTimeout=5 -o BatchMode=yes -o ClearAllForwardings=yes "$2" "$PROBE_UNIX" 2>/dev/null ;;
     ssh-darwin) tmo 12 ssh -n -o ConnectTimeout=5 -o BatchMode=yes -o ClearAllForwardings=yes "$2" "zsh -lc '$PROBE_UNIX'" 2>/dev/null ;;
@@ -130,10 +159,11 @@ PWSH
       echo "0 0 0 $((q - u)) 1 - headroom"
       ;;
     relay|ferryx-relay)
-      tmo 15 python3 - "$2" "$3" "$4" "$FX_RUN_DIR" "$FX_RUN_FRESH" <<'PY' 2>/dev/null
+      tmo 15 python3 - "$2" "$3" "$4" "$FX_RUN_DIR" "$FX_RUN_FRESH" "$FX_DAEMON_PROTOCOL_VERSION" <<'PY' 2>/dev/null | relay_probe_line "$5" "$2"
 import base64, json, os, socket, sys, time, uuid
 
 target, claim, slots, run_dir, fresh = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+protocol = int(sys.argv[6])
 rdir = os.environ.get("FERRYX_RUNTIME_DIR") or f"/tmp/ferryx-{os.getuid()}"
 sock_path = os.path.join(rdir, "daemon.sock")
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -149,7 +179,7 @@ def rpc(req):
         raise RuntimeError("eof")
     return json.loads(line)
 
-if rpc({"type": "handshake", "version": 6, "token": None}).get("type") != "handshakeOk":
+if rpc({"type": "handshake", "version": protocol, "token": None}).get("type") != "handshakeOk":
     sys.exit(1)
 hosts = rpc({"type": "pairedHostList"}).get("hosts", [])
 host = next(
@@ -166,7 +196,15 @@ if res.get("type") != "pairedHostOperationOk":
     sys.exit(1)
 d = res["response"]["result"]["data"]
 cores = int(d.get("cpuCount") or 0)
-load = float(d.get("loadAverage1m") or 0.0)
+# Windows reports no load average; its CPU share times the cores is on the same scale (the
+# ssh-win32 probe does the same). A host that reports neither has an unknown load.
+load_avg, cpu_share = d.get("loadAverage1m"), d.get("cpuUtilization")
+if load_avg is not None:
+    load = f"{float(load_avg):.2f}"
+elif cpu_share is not None and cores > 0:
+    load = f"{float(cpu_share) * cores:.2f}"
+else:
+    load = "?"
 mem_total = int(d.get("memoryTotalBytes") or 0)
 mem_used = int(d.get("memoryUsedBytes") or 0)
 free_ram = max(0, (mem_total - mem_used) // 1073741824)
@@ -189,7 +227,7 @@ for k in range(1, slots + 1):
     beat = base64.b64decode(rd["response"]["result"]["data"].get("data", "")).decode("ascii", "replace").strip()
     if beat.isdigit() and time.time() - int(beat) < fresh:
         runs += name + ","
-print(f"{cores} {load:.2f} {free_ram} {free_disk} 0 {runs or '-'}")
+print(f"{cores} {load} {free_ram} {free_disk} {runs or '-'} {d.get('platform') or 'unknown'}")
 PY
       ;;
     *) return 1 ;;
@@ -256,18 +294,21 @@ while read -r h transport target f4 f5 _rest; do
     if [ "$nslots" = 1 ]; then echo "$h: claimed ($(cat "$lock"))" >&2; else echo "$h: claimed (all $nslots slots)" >&2; fi
     continue
   fi
+  # The ferryx-cli that drives this line, chosen as build-remote.sh chooses it: FERRYX_CLI,
+  # else the line's cli=<path>, else ferryx-cli on PATH.
+  lcli=ferryx-cli
+  for tok in ${f4:-} ${f5:-} ${_rest:-}; do
+    case "$tok" in cli=?*) lcli=${tok#cli=} ;; esac
+  done
+  lcli=${FERRYX_CLI:-$lcli}
   # A cloud line is a fresh sandbox per run, not a machine to probe: it is the fallback
   # taken below only when no real host is idle, and its slots cap concurrent boxes.
   if [ "$transport" = cloud ]; then
-    ccli=ferryx-cli
-    for tok in ${f4:-} ${f5:-} ${_rest:-}; do
-      case "$tok" in cli=?*) ccli=${tok#cli=} ;; esac
-    done
-    cloud_hosts+=("$h $target $nslots ${FERRYX_CLI:-$ccli}")
+    cloud_hosts+=("$h $target $nslots $lcli")
     continue
   fi
   if [ -n "$WANT_OS" ] && [ -z "$los" ]; then
-    los=$(relay_os "$h")
+    los=$(relay_os "$lcli" "$target")
     if [ -z "$los" ]; then
       echo "$h: OS probe (uname -s via ferryx-cli exec) failed; skipped (FERRYX_BUILD_OS=$WANT_OS)" >&2
       continue
@@ -277,7 +318,7 @@ while read -r h transport target f4 f5 _rest; do
       continue
     fi
   fi
-  read -r cores load ram disk busy runs extra < <(probe "$transport" "$target" "$h" "$nslots") || true
+  read -r cores load ram disk busy runs extra < <(probe "$transport" "$target" "$h" "$nslots" "$lcli") || true
   if [ -z "${cores:-}" ]; then echo "$h: unreachable" >&2; continue; fi
   if [ "${extra:-}" = headroom ]; then
     echo "$h: not a shell target (SaladCloud org; $disk of quota free) - listed for reference, never auto-picked" >&2
@@ -306,10 +347,14 @@ while read -r h transport target f4 f5 _rest; do
   # With a sibling slot live, the running cargo/rustc/zig are its build, and that one
   # build saturates every core, so neither the build count nor the load may gate a free
   # slot; the RAM and disk floors apply either way.
-  sh=0; slotinfo=""
+  # A load or build count the probe could not read (`?`) never passes those checks: an
+  # unknown is not idle.
+  sh=0; slotinfo=""; known=1
   [ "$shared" = 1 ] && sh=1
   [ "$nslots" -gt 1 ] && slotinfo=" slots=$held/$nslots"
-  ok=$(awk -v c="$cores" -v l="$load" -v r="$ram" -v d="$disk" -v b="$busy" -v mr="$mr" -v md="$md" -v ml="$MAX_LOAD_PER_CORE" -v sh="$sh" 'BEGIN{print (c>0 && r>=mr && d>=md && (sh==1 || (l/c<ml && b==0)))?1:0}')
+  case "$load" in ''|*[!0-9.]*) known=0 ;; esac
+  case "$busy" in ''|*[!0-9]*) known=0 ;; esac
+  ok=$(awk -v c="$cores" -v l="$load" -v r="$ram" -v d="$disk" -v b="$busy" -v mr="$mr" -v md="$md" -v ml="$MAX_LOAD_PER_CORE" -v sh="$sh" -v k="$known" 'BEGIN{print (c>0 && r>=mr && d>=md && (sh==1 || (k==1 && l/c<ml && b==0)))?1:0}')
   echo "$h: cores=$cores load=$load freeRAM=${ram}G/min=${mr}G freeDisk=${disk}G/min=${md}G builds=$busy prio=$prio$slotinfo idle=$ok" >&2
   if [ "$ok" = 1 ]; then
     s=$(awk -v c="$cores" -v l="$load" 'BEGIN{printf "%d", l/c*1000}')

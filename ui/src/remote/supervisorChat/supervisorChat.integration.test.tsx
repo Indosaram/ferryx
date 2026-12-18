@@ -177,7 +177,7 @@ function installWorker() {
 const feed = () => screen.findByRole("log", { name: "Turn feed" });
 
 async function send(prompt: string) {
-  fireEvent.change(screen.getByRole("textbox", { name: "Message the supervisor" }), { target: { value: prompt } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Message Supervisor" }), { target: { value: prompt } });
   await act(async () => {
     fireEvent.click(screen.getByTestId("chat-send"));
   });
@@ -278,19 +278,19 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
 
   it("opens the thread a warm window is told about by the service worker", async () => {
     const holder = machine("mach-studio", "Mac Studio");
-    seedThread(holder.fake, "thr-123", "Release notes");
     seedThread(holder.fake, "thr-456", "Other thread");
+    seedThread(holder.fake, "thr-123", "Release notes");
     const worker = installWorker();
     render(<DeepLinkedWidePanel chat={inputs([holder], holder.machineId)} />);
-    expect(await screen.findAllByTestId("chat-thread-row")).toHaveLength(2);
-    expect(screen.queryByTestId("chat-main-panel")).toBeNull();
-    expect(holder.fake.calls.some((op) => op.op === "threadDetail")).toBe(false);
+    // The window lands in the latest chat, not the linked one, until the worker names it.
+    const main = await screen.findByTestId("chat-main-panel");
+    await waitFor(() => expect(within(main).getByRole("heading", { level: 2 })).toHaveTextContent("Other thread"));
+    expect(holder.fake.calls.some((op) => op.op === "threadDetail" && op.threadId === "thr-123")).toBe(false);
 
     worker.post({ type: "ferryx:open-url", url: CHAT_LINK });
 
+    await waitFor(() => expect(within(screen.getByTestId("chat-main-panel")).getByRole("heading", { level: 2 })).toHaveTextContent("Release notes"));
+    await waitFor(() => expect(holder.fake.calls.some((op) => op.op === "threadDetail" && op.threadId === "thr-123")).toBe(true));
     await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
-    const details = holder.fake.calls.filter((op) => op.op === "threadDetail");
-    expect(details.length).toBeGreaterThan(0);
-    expect(details.every((op) => op.op === "threadDetail" && op.threadId === "thr-123")).toBe(true);
   });
 });

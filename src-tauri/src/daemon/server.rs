@@ -16917,37 +16917,57 @@ async fn bridge_paired_exec_stream<R, W>(
     let (mut ws_tx, mut ws_rx) = stream.socket.split();
     let _lease = stream.lease;
 
-    let inbound = tokio::spawn(async move {
+    // Resolves to true when the CLI side ended (EOF, a read error, a close frame or a bad
+    // frame). That always closes the socket, so the remote job and this lease end now rather
+    // than at the next output.
+    let mut inbound = tokio::spawn(async move {
         let mut header = [0u8; 5];
-        loop {
+        let cli_ended = loop {
             if uds_read.read_exact(&mut header).await.is_err() {
-                break;
+                break true;
             }
             let kind = header[0];
             let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
             if kind == 0x00 || len > crate::remote::attach_crypto::MAX_ATTACH_FRAME {
-                let _ = ws_tx.send(WsMessage::Close(None)).await;
-                break;
+                break true;
             }
             let mut payload = vec![0u8; len];
             if uds_read.read_exact(&mut payload).await.is_err() {
-                break;
+                break true;
             }
             let msg = match kind {
                 0x01 => WsMessage::Binary(payload.into()),
                 0x02 => match String::from_utf8(payload) {
                     Ok(text) => WsMessage::Text(text.into()),
-                    Err(_) => break,
+                    Err(_) => break true,
                 },
-                _ => break,
+                _ => break true,
             };
             if ws_tx.send(msg).await.is_err() {
-                break;
+                break false;
             }
-        }
+        };
+        let _ = ws_tx.send(WsMessage::Close(None)).await;
+        cli_ended
     });
 
-    while let Some(msg) = ws_rx.next().await {
+    let mut inbound_done = false;
+    loop {
+        let msg = tokio::select! {
+            msg = ws_rx.next() => msg,
+            cli_ended = &mut inbound, if !inbound_done => {
+                // With the CLI gone nobody reads further output. A failed upstream send only
+                // means the socket is closing: keep reading so its exit frame still arrives.
+                if matches!(cli_ended, Ok(true)) {
+                    return;
+                }
+                inbound_done = true;
+                continue;
+            }
+        };
+        let Some(msg) = msg else {
+            break;
+        };
         let (kind, payload): (u8, Vec<u8>) = match msg {
             Ok(WsMessage::Binary(bytes)) => (0x01, bytes.to_vec()),
             Ok(WsMessage::Text(text)) => (0x02, text.as_bytes().to_vec()),

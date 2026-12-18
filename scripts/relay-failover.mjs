@@ -10,13 +10,14 @@
 // Invariant: exactly one host writes the account database. The standby carries the marker
 // `<dataDir>/standby.readonly`, which makes ferryx-relay refuse every account write with
 // ACCOUNT_STORE_READ_ONLY, and it runs no Litestream replicator. `promote-standby` fences the
-// old primary first, stops the standby's relay before the marker goes (a running relay turns
-// writable the instant the marker is removed), bumps the supervisor lease epoch, then starts
-// replication and the relay.
+// old primary first and stops there if that fails (an unreachable primary is powered off in
+// the provider console, then the promotion is rerun with --force-unfenced), stops the
+// standby's relay before the marker goes (a running relay turns writable the instant the
+// marker is removed), bumps the supervisor lease epoch, then starts replication and the relay.
 //
 // Usage:
 //   bun scripts/relay-failover.mjs deploy-standby  --config <file> [--apply]
-//   bun scripts/relay-failover.mjs promote-standby --config <file> [--apply]
+//   bun scripts/relay-failover.mjs promote-standby --config <file> [--apply] [--force-unfenced]
 //   bun scripts/relay-failover.mjs demote <primary|standby> --config <file> [--apply]
 //   bun scripts/relay-failover.mjs cloudflare      --config <file> [--apply]
 //   bun scripts/relay-failover.mjs drill           --config <file> [--apply]
@@ -31,6 +32,8 @@ export const RETIRED_HOSTNAME = "relay.checka.cc";
 export const STANDBY_MARKER = "standby.readonly";
 export const DB_FILENAME = "account-store.sqlite3";
 const HOST_PLACEHOLDER = "<standby-ssh-host>";
+/** The operator's statement that the old primary is down for good although fencing it failed. */
+export const FORCE_UNFENCED = "--force-unfenced";
 
 export class FailoverConfigError extends Error {
   constructor(code, message) {
@@ -188,6 +191,10 @@ export function deployStandbyPlan(config) {
   const ph = hostTarget(config, "primary");
   const vars = unitVars(config, s);
   const marker = `${s.dataDir}/${STANDBY_MARKER}`;
+  // The standby's data directories are 0700 and owned by the service user, which the ssh login
+  // is not, so rsync writes as root there (as every other standby step does through sudo) and
+  // hands the files to the service user.
+  const pushToStandby = `rsync -a --rsync-path=${q("sudo rsync")} --chown=${q(`${s.user}:${s.user}`)}`;
   return {
     command: "deploy-standby",
     publicHostname: config.publicHostname,
@@ -210,9 +217,9 @@ export function deployStandbyPlan(config) {
           `sudo install -d -m 0755 -o ${q(s.user)} -g ${q(s.user)} ${q(s.uiDistDir)}`,
       ),
       run(sh, "standby-marker", "mark the data directory read-only before any database exists", `sudo -u ${q(s.user)} touch ${q(marker)}`),
-      run(ph, "copy-ui", "copy the served remote web client from the primary", `rsync -a --delete ${q(`${p.uiDistDir}/`)} ${q(`${sh}:${s.uiDistDir}/`)}`),
-      run(ph, "copy-signing-key", "same account signing key, so grants verify on both hosts", `rsync -a ${q(`${p.dataDir}/account-signing-key.json`)} ${q(`${sh}:${s.dataDir}/account-signing-key.json`)}`),
-      run(ph, "copy-relay-keys", "same durable machine key registry", `rsync -a ${q(`${p.relayDataDir}/machine_keys.json`)} ${q(`${sh}:${s.relayDataDir}/machine_keys.json`)}`),
+      run(ph, "copy-ui", "copy the served remote web client from the primary", `${pushToStandby} --delete ${q(`${p.uiDistDir}/`)} ${q(`${sh}:${s.uiDistDir}/`)}`),
+      run(ph, "copy-signing-key", "same account signing key, so grants verify on both hosts", `${pushToStandby} ${q(`${p.dataDir}/account-signing-key.json`)} ${q(`${sh}:${s.dataDir}/account-signing-key.json`)}`),
+      run(ph, "copy-relay-keys", "same durable machine key registry", `${pushToStandby} ${q(`${p.relayDataDir}/machine_keys.json`)} ${q(`${sh}:${s.relayDataDir}/machine_keys.json`)}`),
       local("copy-binary", "ship the release binary", `scp src-tauri/target/release/ferryx-relay ${q(`${sh}:/tmp/ferryx-relay`)}`),
       run(sh, "install-binary", "install the relay binary", `sudo install -m 0755 /tmp/ferryx-relay ${q(s.binary)}`),
       litestreamInstall("standby-install-litestream", sh, config.litestream.version),
@@ -242,7 +249,9 @@ export function deployStandbyPlan(config) {
 }
 
 /**
- * Failover: fence the old primary, catch up, then make the standby writable. The standby's
+ * Failover: fence the old primary, catch up, then make the standby writable. A fence that fails
+ * stops the promotion unless the operator passes --force-unfenced: an old primary that comes back
+ * would otherwise be a second writable account database behind the load balancer. The standby's
  * relay is stopped before the marker is removed and started only after the supervisor lease
  * epoch is bumped, so it never grants a lease from the restored epoch.
  */
@@ -258,9 +267,9 @@ export function promoteStandbyPlan(config) {
       run(
         ph,
         "fence-primary",
-        "stop the old primary's relay and replicator; if it is unreachable, power it off in the provider console before continuing",
+        "stop the old primary's relay and replicator; if it is unreachable, power it off in the provider console and rerun with --force-unfenced",
         "sudo systemctl disable --now ferryx-relay.service litestream.service",
-        { allowFailure: true },
+        { overridableBy: FORCE_UNFENCED },
       ),
       run(sh, "stop-restore-timer", "stop refreshing from the replica", "sudo systemctl disable --now ferryx-standby-restore.timer"),
       run(sh, "final-restore", "take the newest replicated state", "sudo systemctl start ferryx-standby-restore.service"),
@@ -470,11 +479,29 @@ function execStep(step) {
   return exec("ssh", [step.host, step.command], { allowFailure });
 }
 
-async function applyHostPlan(plan) {
+/**
+ * Runs a host plan step by step and stops at the first failure. A step with `overridableBy`
+ * (the old primary's fence) stops the plan too, unless the operator gave that flag, in which
+ * case its failure is reported and the plan goes on. `execute` runs one step and resolves
+ * `{ code }`; it is replaceable for tests.
+ */
+export async function applyHostPlan(plan, { forceUnfenced = false, execute = execStep } = {}) {
   if (plan.blockedOn) throw new FailoverConfigError("STANDBY_HOST_MISSING", plan.blockedOn);
   for (const step of plan.steps) {
     console.error(`[${step.id}] ${step.host}: ${step.description}`);
-    await execStep(step);
+    if (!step.overridableBy) {
+      await execute(step);
+      continue;
+    }
+    const { code } = await execute({ ...step, allowFailure: true });
+    if (code === 0) continue;
+    if (!forceUnfenced) {
+      throw new Error(
+        `FENCE_FAILED: ${step.id} exited ${code}; the old primary may still serve and write. ` +
+          `Power it off in the provider console, then rerun with ${step.overridableBy}`,
+      );
+    }
+    console.error(`[${step.id}] exited ${code}; continuing because ${step.overridableBy} was given`);
   }
 }
 
@@ -521,11 +548,15 @@ async function applyDrill(plan) {
 export async function main(argv) {
   const args = [...argv];
   const apply = args.includes("--apply");
+  const forceUnfenced = args.includes(FORCE_UNFENCED);
   const configIndex = args.indexOf("--config");
   if (configIndex < 0 || !args[configIndex + 1]) throw new FailoverConfigError("USAGE", "--config <file> is required");
   const config = loadConfig(resolve(args[configIndex + 1]));
   const positional = args.filter((arg, i) => !arg.startsWith("--") && args[i - 1] !== "--config");
   const [command, arg] = positional;
+  if (forceUnfenced && command !== "promote-standby") {
+    throw new FailoverConfigError("USAGE", `${FORCE_UNFENCED} applies only to promote-standby`);
+  }
   const plan = planFor(command, config, arg);
   if (!apply) {
     console.log(JSON.stringify({ dryRun: true, ...plan }, null, 2));
@@ -533,7 +564,7 @@ export async function main(argv) {
   }
   if (command === "cloudflare") return applyCloudflare(plan);
   if (command === "drill") return applyDrill(plan);
-  return applyHostPlan(plan);
+  return applyHostPlan(plan, { forceUnfenced });
 }
 
 if (import.meta.main) {

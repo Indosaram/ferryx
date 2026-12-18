@@ -39,6 +39,12 @@ pub const CLIENT_BUILD: &str = concat!("ferryx/", env!("CARGO_PKG_VERSION"));
 pub const CLIENT_BUILD_HEADER: &str = "x-ferryx-client-build";
 /// Bound on one allocation + tunnel dial + handshake.
 pub const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The deadline of one establishment that starts now. A caller that may establish more than once
+/// for one request (the mux, then the legacy tunnel) passes the same deadline to every attempt.
+pub fn establish_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + ESTABLISH_TIMEOUT
+}
 /// Bound on a response status line plus headers.
 const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// Bound on an allocation answer.
@@ -659,7 +665,7 @@ async fn dial_direct_attach(
     let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
         .await
         .map_err(|error| format!("direct dial failed: {error}"))?;
-    crate::remote::attach_client::attach_opaque_session(
+    super::attach::attach_handshake(
         ws,
         identity,
         machine_attach_public_key,
@@ -676,6 +682,8 @@ struct StreamTarget<'a> {
     kind: SessionKind,
     display_label: &'a str,
     ssh_host_id: Option<&'a str>,
+    /// When this establishment gives up (see [`establish_deadline`]).
+    deadline: tokio::time::Instant,
 }
 
 async fn establish_stream(
@@ -747,10 +755,16 @@ async fn establish_stream_with_path(
         kind,
         display_label,
         ssh_host_id,
+        deadline,
     } = target;
+    // A caller whose budget is already spent (a mux attempt that timed out before this legacy
+    // fallback) gets TIMEOUT now instead of a fresh dial it cannot wait for.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(ClientError::local("TIMEOUT"));
+    }
     let relay_origin = crate::remote::relay_client::live_relay_url(relay_origin).into_owned();
     let dir = client_attach_dir()?;
-    tokio::time::timeout(ESTABLISH_TIMEOUT, async {
+    tokio::time::timeout_at(deadline, async {
         let mut candidates = attach_candidates(
             host_id,
             &relay_origin,
@@ -803,7 +817,8 @@ async fn establish_stream_with_path(
 
         for candidate in &mut candidates {
             if candidate.path == AttachPath::Relay {
-                candidate.probe_budget = Some(ESTABLISH_TIMEOUT);
+                candidate.probe_budget =
+                    Some(deadline.saturating_duration_since(tokio::time::Instant::now()));
             }
         }
         let identity = Arc::new(
@@ -881,7 +896,7 @@ async fn establish_stream_with_path(
                                     format!("relay tunnel dial failed: {error}"),
                                 );
                             })?;
-                        let attached = crate::remote::attach_client::attach_opaque_session(
+                        let attached = super::attach::attach_handshake(
                             ws,
                             &identity,
                             &pub_key,
@@ -1002,6 +1017,7 @@ impl SecureHttpSession {
                 kind: SessionKind::Http,
                 display_label: "",
                 ssh_host_id: None,
+                deadline: establish_deadline(),
             },
             published_origins,
         )
@@ -1084,12 +1100,69 @@ fn session_slot(host_id: &str, generation: u64) -> Slot {
     )
 }
 
-async fn open_mux_channel(target: &SecureTarget<'_>) -> Result<OpenChannelOutcome, ClientError> {
+/// Drops the shared legacy sessions of a forgotten host (every generation) or of one revoked
+/// generation (`Some`). A request still holding a session finishes on it; the session closes
+/// when that request lets go of the retired slot.
+pub fn evict_sessions(host_id: &str, generation: Option<u64>) {
+    SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(id, current), _| {
+            id != host_id || generation.is_some_and(|retired| *current != retired)
+        });
+}
+
+/// A request that failed in transport may be sent again only when that is harmless: it is
+/// idempotent, or it provably never reached the host.
+fn may_replay(idempotent: bool, reached: bool) -> bool {
+    idempotent || !reached
+}
+
+/// The error for a request that failed in transport. A non-idempotent request that may already
+/// have reached the host has an unknown outcome: it is marked ambiguous so the caller
+/// reconciles instead of sending it again.
+fn transport_failure(mut error: ClientError, reached: bool, idempotent: bool) -> ClientError {
+    if error.code == "HOST_UNAVAILABLE" && !may_replay(idempotent, reached) {
+        error.ambiguous = true;
+    }
+    error
+}
+
+/// A WebSocket upgrade the gateway refuses with 401 or 403 is an auth decision about this
+/// credential and is mapped exactly like an operation's refusal; any other upgrade failure only
+/// says the host could not be reached.
+fn websocket_upgrade_error(error: tungstenite::Error) -> ClientError {
+    if let tungstenite::Error::Http(response) = &error {
+        let status = response.status().as_u16();
+        if let (401 | 403, Ok(status)) = (status, reqwest::StatusCode::from_u16(status)) {
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| reqwest::header::HeaderValue::from_bytes(value.as_bytes()).ok());
+            let body = response.body().as_deref().unwrap_or_default();
+            return super::client::map_operation_http_error(
+                status,
+                content_type.as_ref(),
+                None,
+                body,
+            );
+        }
+    }
+    tracing::warn!("paired host websocket upgrade failed: {error}");
+    ClientError::local("HOST_UNAVAILABLE")
+}
+
+/// Opens one channel on the host's shared mux, dialing it when absent. Waiting on another
+/// caller's dial, the dial itself and the mux handshake all end at `deadline`.
+async fn open_mux_channel(
+    target: &SecureTarget<'_>,
+    deadline: tokio::time::Instant,
+) -> Result<OpenChannelOutcome, ClientError> {
     let key = MuxKey {
         host_id: target.host_id.to_owned(),
         generation: target.generation,
     };
-    relay_mux::open_channel_with(key, || async {
+    let open = relay_mux::open_channel_with(key, || async {
         let (secure, path) = establish_stream_with_path(
             target.http,
             Some(target.host_id),
@@ -1101,15 +1174,21 @@ async fn open_mux_channel(target: &SecureTarget<'_>) -> Result<OpenChannelOutcom
                 kind: SessionKind::Http,
                 display_label: target.display_label,
                 ssh_host_id: target.ssh_host_id,
+                deadline,
             },
             target.published_origins,
         )
         .await
         .map_err(Err)?;
-        let mux = relay_mux::handshake_stream(secure).await.map_err(Ok)?;
+        let mux = tokio::time::timeout_at(deadline, relay_mux::handshake_stream(secure))
+            .await
+            .map_err(|_| Err(ClientError::local("TIMEOUT")))?
+            .map_err(Ok)?;
         Ok((mux, path))
-    })
-    .await
+    });
+    tokio::time::timeout_at(deadline, open)
+        .await
+        .unwrap_or_else(|_| Err(ClientError::local("TIMEOUT")))
 }
 
 pub(crate) async fn mux_http_request(
@@ -1173,8 +1252,13 @@ pub async fn shared_request(
     // so the next caller dials fresh, and answer this request through the legacy per-stream
     // tunnel instead of failing it. A request that may already have reached the host is
     // replayed only when it is idempotent.
+    //
+    // Every establishment below - the mux, its one fresh redial and the legacy tunnel - shares
+    // ONE deadline: a fallback that started its own 30 s after a mux attempt had spent 30 s
+    // outlasted every caller's budget, which then saw TIMEOUT having waited for nothing.
+    let deadline = establish_deadline();
     let mut mux_error: Option<ClientError> = None;
-    match open_mux_channel(target).await {
+    match open_mux_channel(target, deadline).await {
         Ok(OpenChannelOutcome::Stream {
             mut stream, reused, ..
         }) => {
@@ -1183,12 +1267,12 @@ pub async fn shared_request(
                 Ok(response) => return Ok(response),
                 Err((error, reached)) if error.code == "HOST_UNAVAILABLE" => {
                     relay_mux::evict_generation(target.host_id, target.generation);
-                    if idempotent || !reached {
+                    if may_replay(idempotent, reached) {
                         // One fresh mux dial first when the channel had been reused: it is
                         // cheaper than a whole new legacy session, and the previous stream may
                         // simply have aged out.
                         if reused {
-                            match open_mux_channel(target).await {
+                            match open_mux_channel(target, deadline).await {
                                 Ok(OpenChannelOutcome::Stream {
                                     stream: mut fresh, ..
                                 }) => {
@@ -1203,11 +1287,17 @@ pub async fn shared_request(
                                     .await
                                     {
                                         Ok(response) => return Ok(response),
-                                        Err((error, _)) if error.code == "HOST_UNAVAILABLE" => {
+                                        Err((error, sent)) if error.code == "HOST_UNAVAILABLE" => {
                                             relay_mux::evict_generation(
                                                 target.host_id,
                                                 target.generation,
                                             );
+                                            // The fresh channel may have carried the request
+                                            // to the host: never resend a mutation then.
+                                            let error = transport_failure(error, sent, idempotent);
+                                            if !may_replay(idempotent, sent) {
+                                                return Err(error);
+                                            }
                                             mux_error = Some(error);
                                         }
                                         Err((error, _)) => return Err(error),
@@ -1220,7 +1310,7 @@ pub async fn shared_request(
                             mux_error = Some(error);
                         }
                     } else {
-                        return Err(error);
+                        return Err(transport_failure(error, reached, idempotent));
                     }
                 }
                 Err((error, _)) => return Err(error),
@@ -1243,17 +1333,28 @@ pub async fn shared_request(
         );
     }
     let slot = session_slot(target.host_id, target.generation);
-    let mut guard = slot.lock().await;
-    let establish = || {
-        SecureHttpSession::establish(
+    // Queueing behind another request's legacy establishment spends the same budget.
+    let mut guard = tokio::time::timeout_at(deadline, slot.lock())
+        .await
+        .map_err(|_| ClientError::local("TIMEOUT"))?;
+    let establish = || async {
+        establish_stream(
             target.http,
             Some(target.host_id),
             target.relay_origin,
             target.bearer,
             target.machine_id,
-            target.attach,
+            StreamTarget {
+                attach: target.attach,
+                kind: SessionKind::Http,
+                display_label: "",
+                ssh_host_id: None,
+                deadline,
+            },
             target.published_origins,
         )
+        .await
+        .map(|stream| SecureHttpSession { stream })
     };
     let (mut session, reused) = match guard.take() {
         Some(session) => (session, true),
@@ -1270,20 +1371,20 @@ pub async fn shared_request(
             Ok(response)
         }
         Err((error, reached))
-            if reused && error.code == "HOST_UNAVAILABLE" && (idempotent || !reached) =>
+            if reused && error.code == "HOST_UNAVAILABLE" && may_replay(idempotent, reached) =>
         {
             drop(session);
             let mut fresh = establish().await?;
             let (response, reusable) = fresh
                 .request(method, path_and_query, headers, body, limit)
                 .await
-                .map_err(|(error, _)| error)?;
+                .map_err(|(error, reached)| transport_failure(error, reached, idempotent))?;
             if reusable {
                 *guard = Some(fresh);
             }
             Ok(response)
         }
-        Err((error, _)) => Err(error),
+        Err((error, reached)) => Err(transport_failure(error, reached, idempotent)),
     }
 }
 
@@ -1313,8 +1414,11 @@ pub async fn open_secure_websocket(
         Ok(request)
     };
 
+    let deadline = establish_deadline();
     if target.session_kind != SessionKind::RemoteDesktop {
-        if let OpenChannelOutcome::Stream { stream, reused, .. } = open_mux_channel(target).await? {
+        if let OpenChannelOutcome::Stream { stream, reused, .. } =
+            open_mux_channel(target, deadline).await?
+        {
             let request = build_request()?;
             let first = tokio::time::timeout(
                 ESTABLISH_TIMEOUT,
@@ -1327,14 +1431,13 @@ pub async fn open_secure_websocket(
             .await;
             match first {
                 Ok(Ok((socket, _))) => return Ok(socket),
-                Ok(Err(tungstenite::Error::Http(response))) => {
-                    tracing::warn!(status = %response.status(), "paired host mux websocket upgrade rejected");
-                    return Err(ClientError::local("HOST_UNAVAILABLE"));
+                Ok(Err(error @ tungstenite::Error::Http(_))) => {
+                    return Err(websocket_upgrade_error(error));
                 }
                 _ if reused => {
                     relay_mux::evict_generation(target.host_id, target.generation);
                     if let OpenChannelOutcome::Stream { stream, .. } =
-                        open_mux_channel(target).await?
+                        open_mux_channel(target, deadline).await?
                     {
                         let request = build_request()?;
                         let (socket, _) = tokio::time::timeout(
@@ -1347,18 +1450,12 @@ pub async fn open_secure_websocket(
                         )
                         .await
                         .map_err(|_| ClientError::local("TIMEOUT"))?
-                        .map_err(|error| {
-                            tracing::warn!("paired host mux websocket upgrade failed: {error}");
-                            ClientError::local("HOST_UNAVAILABLE")
-                        })?;
+                        .map_err(websocket_upgrade_error)?;
                         return Ok(socket);
                     }
                 }
                 Err(_) => return Err(ClientError::local("TIMEOUT")),
-                Ok(Err(error)) => {
-                    tracing::warn!("paired host mux websocket upgrade failed: {error}");
-                    return Err(ClientError::local("HOST_UNAVAILABLE"));
-                }
+                Ok(Err(error)) => return Err(websocket_upgrade_error(error)),
             }
         }
     }
@@ -1374,6 +1471,7 @@ pub async fn open_secure_websocket(
             kind: target.session_kind,
             display_label: target.display_label,
             ssh_host_id: target.ssh_host_id,
+            deadline,
         },
         target.published_origins,
     )
@@ -1403,10 +1501,7 @@ pub async fn open_secure_websocket(
     )
     .await
     .map_err(|_| ClientError::local("TIMEOUT"))?
-    .map_err(|error| {
-        tracing::warn!("paired host e2e websocket upgrade failed: {error}");
-        ClientError::local("HOST_UNAVAILABLE")
-    })?;
+    .map_err(websocket_upgrade_error)?;
     Ok(socket)
 }
 
@@ -1825,5 +1920,161 @@ mod tests {
             (MACHINE_OFFLINE_INITIAL_PAUSE, true)
         );
         clear_machine_offline(&origin, machine);
+    }
+
+    #[test]
+    fn a_reached_mutation_is_never_replayed_and_its_outcome_is_unknown() {
+        assert!(may_replay(true, true));
+        assert!(may_replay(false, false));
+        assert!(!may_replay(false, true));
+
+        let unavailable = || ClientError::local("HOST_UNAVAILABLE");
+        let unknown = transport_failure(unavailable(), true, false);
+        assert_eq!(unknown.code, "HOST_UNAVAILABLE");
+        assert!(unknown.ambiguous);
+        // Unsent, idempotent, or answered by the host: nothing is uncertain.
+        assert!(!transport_failure(unavailable(), false, false).ambiguous);
+        assert!(!transport_failure(unavailable(), true, true).ambiguous);
+        let answered = ClientError::local("PAYLOAD_TOO_LARGE");
+        assert!(!transport_failure(answered, true, false).ambiguous);
+    }
+
+    #[test]
+    fn a_websocket_upgrade_auth_refusal_keeps_its_auth_code() {
+        let refusal = |status: u16| {
+            let response = tungstenite::http::Response::builder()
+                .status(status)
+                .body(None::<Vec<u8>>)
+                .unwrap();
+            websocket_upgrade_error(tungstenite::Error::Http(Box::new(response))).code
+        };
+        assert_eq!(refusal(401), "UNAUTHORIZED");
+        assert_eq!(refusal(403), "PERMISSION_DENIED");
+        assert_eq!(refusal(502), "HOST_UNAVAILABLE");
+        assert_eq!(
+            websocket_upgrade_error(tungstenite::Error::ConnectionClosed).code,
+            "HOST_UNAVAILABLE"
+        );
+    }
+
+    #[test]
+    fn forget_and_revoke_drop_the_legacy_session_slots() {
+        let held = |host: &str, generation: u64| {
+            SESSIONS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&(host.to_owned(), generation))
+        };
+        drop(session_slot("evict-sessions-host", 1));
+        drop(session_slot("evict-sessions-other", 1));
+
+        // A revoke of another generation leaves this one alone.
+        evict_sessions("evict-sessions-host", Some(2));
+        assert!(held("evict-sessions-host", 1));
+        evict_sessions("evict-sessions-host", Some(1));
+        assert!(!held("evict-sessions-host", 1));
+
+        drop(session_slot("evict-sessions-host", 3));
+        evict_sessions("evict-sessions-host", None);
+        assert!(!held("evict-sessions-host", 3));
+        assert!(held("evict-sessions-other", 1));
+        evict_sessions("evict-sessions-other", None);
+    }
+
+    /// An attach socket that opens and then never answers the Noise handshake fails after the
+    /// handshake bound, not after the caller's whole establishment budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_attach_peer_fails_the_handshake_within_its_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (held_tx, mut held_rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            // Kept open by the test and never answered.
+            held_tx.send(socket).await.unwrap();
+        });
+        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let _silent_peer = held_rx.recv().await.unwrap();
+        let client_dir = tempfile::tempdir().unwrap();
+        let machine_dir = tempfile::tempdir().unwrap();
+        let client = crate::remote::attach_client::load_or_generate_client_attach_identity(
+            client_dir.path(),
+        )
+        .unwrap();
+        let machine = crate::remote::attach_client::load_or_generate_client_attach_identity(
+            machine_dir.path(),
+        )
+        .unwrap();
+
+        let started = tokio::time::Instant::now();
+        let error = super::super::attach::attach_handshake(
+            socket,
+            &client,
+            &machine.public_key,
+            "machine-silent",
+            "session-silent",
+            "1",
+        )
+        .await
+        .err()
+        .expect("a silent peer never completes the handshake");
+        let waited = started.elapsed();
+
+        assert!(matches!(
+            error,
+            crate::remote::attach_crypto::AttachError::HandshakeFailed(_)
+        ));
+        assert!(
+            waited >= super::super::attach::ATTACH_HANDSHAKE_TIMEOUT && waited < ESTABLISH_TIMEOUT,
+            "waited {waited:?}"
+        );
+    }
+
+    /// The legacy fallback shares the mux attempt's deadline: once it is spent, establishing
+    /// answers TIMEOUT at once and never asks the relay for a session it cannot wait for.
+    #[tokio::test]
+    async fn a_spent_establishment_deadline_times_out_without_dialing() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/api/v1/attach/session",
+            axum::routing::post(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let attach = HostAttach {
+            machine_attach_public_key: "unused".to_owned(),
+            enrollment_epoch: "1".to_owned(),
+        };
+
+        let error = establish_stream(
+            &http,
+            None,
+            &origin,
+            "token",
+            "machine-spent",
+            StreamTarget {
+                attach: &attach,
+                kind: SessionKind::Http,
+                display_label: "",
+                ssh_host_id: None,
+                deadline: tokio::time::Instant::now(),
+            },
+            &[],
+        )
+        .await
+        .err()
+        .expect("no budget is left");
+
+        assert_eq!(error.code, "TIMEOUT");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

@@ -165,31 +165,16 @@ pub fn emit_paired_host_inventory_changed<R: tauri::Runtime>(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub async fn paired_host_operation<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
+pub async fn paired_host_operation(
     daemon: State<'_, Arc<DaemonClient>>,
     request: crate::paired_host::client::OperationRequest,
 ) -> std::result::Result<
     crate::paired_host::client::OperationResponse,
     crate::paired_host::client::ClientError,
 > {
-    let host_id = request.host_id.clone();
-    let generation = request.generation;
-    let res = daemon.paired_host_operation(request).await;
-    if let Err(ref err) = res {
-        if err.code == "UNAUTHORIZED" {
-            let _ = emit_paired_host_inventory_changed(
-                &app,
-                &InventoryChangeEvent {
-                    r#type: "revoke".into(),
-                    host: None,
-                    host_id: Some(host_id),
-                    generation: Some(generation.0.to_string()),
-                },
-            );
-        }
-    }
-    res
+    // An auth failure is not announced here: the daemon re-checks it and publishes the
+    // `revoke` inventory event itself only when the revoke is confirmed.
+    daemon.paired_host_operation(request).await
 }
 
 #[cfg(feature = "desktop")]

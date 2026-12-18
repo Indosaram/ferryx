@@ -184,7 +184,7 @@ function InboxAskCard({
       </p>
       {guard ? <GuardBanner guard={guard} touch={touch} /> : null}
       {options.length > 0 ? (
-        <div className="flex flex-wrap gap-2 pt-0.5">
+        <div className={cn("flex gap-2 pt-0.5", touch && options.length > 2 ? "flex-col" : "flex-wrap")}>
           {options.map((label, i) => (
             <button
               key={i}
@@ -397,7 +397,7 @@ export function DecisionCard({
           </button>
         </div>
       ) : (
-        <div className="flex flex-wrap gap-2 pt-0.5">
+        <div className={cn("flex gap-2 pt-0.5", touch && options.length > 2 ? "flex-col" : "flex-wrap")}>
           {options.map((label, i) => {
             const primary = i === recommendation.index;
             return (

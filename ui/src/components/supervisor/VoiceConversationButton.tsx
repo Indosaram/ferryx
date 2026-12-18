@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import { Loader2, Mic, Square } from "lucide-react";
+import { AudioLines, Loader2, Mic, Square } from "lucide-react";
 import { cn } from "../../lib/cn";
 import type { VoiceCallPort, VoiceCallStatus } from "../../lib/voiceCall";
 import { conversationAvailability, runConversationTurn, type ConversationTurn, type ConversationHost } from "../../lib/voiceConversation";
@@ -74,15 +74,22 @@ export function VoiceConversationButton({
         onClick={() => (phase === "recording" || phase === "playing" ? stop() : void start())}
         className={cn(
           "flex size-11 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
-          phase === "recording" ? "bg-chat-danger text-chat-screen" : "text-chat-foreground hover:bg-chat-surface-hover",
+          // A slot marked `group/voice data-voice="primary"` (the supervisor composer) draws it as its round primary Live button.
+          "group-data-[voice=primary]/voice:size-[var(--voice-size,2rem)]",
+          phase === "recording"
+            ? "bg-chat-danger text-chat-screen"
+            : "text-chat-foreground hover:bg-chat-surface-hover group-data-[voice=primary]/voice:bg-chat-primary group-data-[voice=primary]/voice:text-chat-primary-foreground group-data-[voice=primary]/voice:hover:bg-chat-primary/90",
         )}
       >
         {phase === "working" ? (
-          <Loader2 aria-hidden="true" className="size-5 animate-spin" />
+          <Loader2 aria-hidden="true" className="size-5 animate-spin group-data-[voice=primary]/voice:size-4" />
         ) : phase === "recording" ? (
-          <Square aria-hidden="true" className="size-3.5 fill-current" />
+          <Square aria-hidden="true" className="size-3.5 fill-current group-data-[voice=primary]/voice:size-3" />
         ) : (
-          <Mic aria-hidden="true" className="size-5" />
+          <>
+            <Mic aria-hidden="true" className="size-5 group-data-[voice=primary]/voice:hidden" />
+            <AudioLines aria-hidden="true" className="hidden size-4 group-data-[voice=primary]/voice:block" />
+          </>
         )}
       </button>
       {error !== null && (

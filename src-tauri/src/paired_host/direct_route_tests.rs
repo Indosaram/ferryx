@@ -249,3 +249,32 @@ async fn guard_drop_aborts_tracked_tasks() {
     drop(guard);
     assert!(task.await.unwrap_err().is_cancelled());
 }
+
+/// `notify_waiters` leaves no permit, so a change that lands while a worker is negotiating
+/// (not yet waiting) must still end that worker's next wait at once.
+#[tokio::test]
+async fn a_network_change_during_negotiation_is_not_lost() {
+    let routes = DirectRoutes::new();
+    let mut seen = network_epoch();
+    routes.clear_backoff_all();
+    let woke = tokio::time::timeout(
+        Duration::from_secs(5),
+        sleep_unless_network_changed(RETRY_MAX, &mut seen),
+    )
+    .await
+    .expect("a change the worker missed ends its wait");
+    assert!(woke);
+}
+
+#[test]
+fn clearing_one_hosts_backoff_leaves_the_others() {
+    let routes = DirectRoutes::new();
+    let now = Instant::now();
+    for host in ["missed", "other"] {
+        let epoch = routes.begin_attempt(host, now).unwrap();
+        routes.fail(host, epoch, now);
+    }
+    routes.clear_backoff("missed");
+    assert!(routes.begin_attempt("missed", now).is_some());
+    assert!(routes.begin_attempt("other", now).is_none());
+}

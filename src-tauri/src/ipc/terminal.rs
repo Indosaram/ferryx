@@ -5382,14 +5382,24 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                             if let Some(mut updated_project) = stored_project.clone() {
                                 updated_project.remote_workspace_id = current_id.clone();
                                 let dir = data_dir.clone();
-                                let _ = run_blocking(move || {
-                                    let _ = crate::paired_host::projects::save_stored_project(
+                                let saved = run_blocking(move || {
+                                    crate::paired_host::projects::save_stored_project(
                                         &dir,
                                         updated_project,
-                                    );
-                                    Ok::<_, IpcError>(())
+                                    )
+                                    .map_err(|error| IpcError::internal(error.to_string()))
                                 })
                                 .await;
+                                if let Err(error) = saved {
+                                    // The session itself is fine; only the next spawn has to
+                                    // recover the rotated id again.
+                                    tracing::warn!(
+                                        code = %error.code,
+                                        %error,
+                                        workspace_id = %request.workspace_id,
+                                        "Could not store the recovered paired workspace id"
+                                    );
+                                }
                             }
                             let recovery_request_id = uuid::Uuid::new_v4().to_string();
                             active_request_id = recovery_request_id.clone();
@@ -5592,11 +5602,21 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                     host_id: host_id.clone(),
                 },
             };
-            let _ = run_blocking(move || {
-                let _ = crate::paired_host::projects::save_stored_project(&dir, p);
-                Ok::<_, IpcError>(())
+            let saved = run_blocking(move || {
+                crate::paired_host::projects::save_stored_project(&dir, p)
+                    .map_err(|error| IpcError::internal(error.to_string()))
             })
             .await;
+            if let Err(error) = saved {
+                // The remote session is already running and attached, so failing the spawn here
+                // would strand it; the store is what a later spawn of this workspace resolves.
+                tracing::warn!(
+                    code = %error.code,
+                    %error,
+                    workspace_id = %request.workspace_id,
+                    "Could not store the paired project for later sessions"
+                );
+            }
         }
 
         // The attach fence proves identity by comparing the pane binding's incarnation with the

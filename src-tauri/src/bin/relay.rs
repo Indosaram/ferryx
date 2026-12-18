@@ -371,11 +371,19 @@ async fn main() {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| origin.clone());
     let data_dir = account_data_dir_or_exit();
+    let proxy_headers = match ferryx_lib::account::machine_requests::ProxyHeaders::from_env() {
+        Ok(proxy_headers) => proxy_headers,
+        Err(err) => {
+            eprintln!("ferryx-relay: {err}");
+            std::process::exit(2);
+        }
+    };
     let mailer = ferryx_lib::account::mailer::create_production_mailer(Some(data_dir.join("mail")));
     let account_state = Arc::new(
         ferryx_lib::account::service::AccountState::new(&data_dir, &origin, mailer)
             .with_relay_origin(relay_origin)
-            .with_deployment_mode(config.deployment_mode),
+            .with_deployment_mode(config.deployment_mode)
+            .with_proxy_headers(proxy_headers),
     );
 
     let account_public_key = config.account_public_key.or_else(|| {
@@ -437,17 +445,12 @@ async fn main() {
     }
 
     tracing::info!("ferryx-relay listening on {addr}");
-    // Nagle off for every accepted socket, as on the TLS path; the tap still yields the peer
-    // address to `ConnectInfo` (axum implements `Connected` for `TapIo`).
+    // Nagle off for every accepted socket, as on the TLS path. Both paths share one HTTP server,
+    // which bounds every request head (relay_tls::serve_http).
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
     });
-    if let Err(err) = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    {
+    if let Err(err) = relay_tls::serve_http(listener, router).await {
         eprintln!("ferryx-relay: server error: {err}");
         std::process::exit(1);
     }

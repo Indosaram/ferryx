@@ -1,14 +1,17 @@
-// Lane 10 (plan goat-supervisor-lease-chat-ui rev 4): thread list, turn feed (queued / running
-// / completed / error, queued sends drawn from the outbox), harness selector, runtime stamp pills,
-// folded children, the synced memory drawer, and a composer that creates a requestId per send
-// and reuses it on retry. The props are frozen by task 1; the desktop workspace and the phone
-// panel both render this component.
-import { ArrowLeft, Brain, Plus, Send } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+// The supervisor chat: thread list, a feed that merges turns with the host's supervisor events
+// (questions, live handling, automatic actions) by time, runtime stamp pills, folded children, the
+// synced memory drawer, and the GOAT-style composer that creates a requestId per send and reuses it
+// on retry. New threads run on the harness chosen in Settings > Agents > Supervisor; the composer
+// picks the access mode, the next reply's model and effort, and images for models that read them.
+// Desktop draws the threads as a fixed left column beside the chat; the phone shows the list, then
+// one thread. The desktop workspace and the phone panel both render it.
+import { ArrowLeft, Brain, Plus } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
-import { newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
+import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
 import {
+  CHAT_ATTACHMENTS_NOT_QUEUEABLE,
   CHAT_OFFLINE,
   CHAT_OUTBOX_FULL,
   chatEventTouchesThread,
@@ -18,13 +21,19 @@ import {
   type ChatError,
   type HarnessView,
   type OutboxList,
+  type PermissionMode,
   type SupervisorThread,
   type ThreadDetail,
+  type TurnAttachment,
 } from "../../lib/supervisorChatTypes";
+import { readSupervisorHarnessId, resolveSupervisorHarness } from "../../lib/supervisorHarnessSetting";
+import { clockTime, elapsedLabel } from "../../lib/supervisorPanel/timeFormat";
 import { StatusGlyph } from "../supervisorPanel/StatusGlyph";
+import { SupervisorMark } from "../supervisorPanel/StatusLine";
 import { Button } from "../ui/button";
 import { FoldedChildrenSection } from "./FoldedChildrenSection";
 import { RuntimeStampPill } from "./RuntimeStampPill";
+import { harnessModels, resolveEffort, SupervisorComposer, type StagedImage } from "./SupervisorComposer";
 import { SyncedMemoryDrawer } from "./SyncedMemoryDrawer";
 
 export type SupervisorChatSurfaceProps = {
@@ -41,14 +50,45 @@ export type SupervisorChatSurfaceProps = {
   readonly queueMachineLabel?: string | null;
   /** The workspace is read-only (a stale view): nothing can be sent. */
   readonly readOnly?: boolean;
+  /** Supervisor events (questions, live handling, automatic actions) merged into the feed by time. */
+  readonly feed?: readonly ChatFeedEntry[];
+  /** Desktop: the top of the thread column (who the supervisor is and how it is doing). */
+  readonly sidebarHeader?: ReactNode;
+  /** Desktop: extra controls at the end of the chat's top bar. */
+  readonly headerActions?: ReactNode;
+  /** Notices under the top bar (paused, read-only, a stalled session). */
+  readonly banner?: ReactNode;
+  /** Desktop: room left of the thread column's header for the window controls. */
+  readonly sidebarInsetPx?: number;
+  /** The Live (voice conversation) control, drawn as the composer's primary button while the draft is empty. */
+  readonly composerActions?: ReactNode;
+  /** The clock thread ages and turn times are read against; defaults to now. */
+  readonly nowMs?: number;
   readonly className?: string;
+};
+
+/** One supervisor event drawn in the feed at its time. */
+export type ChatFeedEntry = {
+  readonly key: string;
+  readonly atMs: number;
+  readonly node: ReactNode;
+  /**
+   * Still open (a question, a live retry): shown in every thread. Anything else is history and
+   * shows only in a thread that already existed when it happened.
+   */
+  readonly open?: boolean;
 };
 
 type PendingSend = {
   readonly requestId: string;
   readonly prompt: string;
   readonly threadId: string;
-  readonly harnessId: string | null;
+  readonly modelOverride: string | null;
+  readonly effortOverride: string | null;
+  readonly permissionOverride: PermissionMode | null;
+  readonly attachments: readonly TurnAttachment[];
+  /** The staged images the attachments were read from; a settled send clears them. */
+  readonly imageIds: readonly string[];
 };
 
 type DeferredQueuedRow = {
@@ -60,6 +100,22 @@ type DeferredQueuedRow = {
 };
 
 const QUEUED_COPY = "Queued, will be delivered automatically";
+/** Composer choices made before any thread is open, carried into the thread the first send starts. */
+const NEW_THREAD_KEY = "";
+
+/** A new thread is named after the first message, cut at a word near 60 characters. */
+function threadTitleFrom(prompt: string): string {
+  const line = prompt.split("\n")[0]?.trim() ?? "";
+  if (line.length <= 60) return line;
+  const cut = line.slice(0, 60);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > 30 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
+function parsedMs(iso: string): number {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
 
 /** What a refused send tells the person, chosen by the refusal's code. */
 function sendErrorCopy(error: ChatError): string {
@@ -68,6 +124,8 @@ function sendErrorCopy(error: ChatError): string {
       return "The supervisor is still answering in this thread. Try again when it finishes.";
     case CHAT_OUTBOX_FULL:
       return "Too many messages are waiting to be delivered. Discard one or wait for the supervisor to come back.";
+    case CHAT_ATTACHMENTS_NOT_QUEUEABLE:
+      return "Images can't be queued while the supervisor is unreachable. Send again when it's back.";
     case SUPERVISOR_STANDBY:
       return error.holderLabel
         ? `The supervisor now runs on ${error.holderLabel}. Try again to send it there.`
@@ -88,6 +146,13 @@ export function SupervisorChatSurface({
   holderUnavailableReason,
   queueMachineLabel,
   readOnly = false,
+  feed = [],
+  sidebarHeader,
+  headerActions,
+  banner,
+  sidebarInsetPx = 0,
+  composerActions,
+  nowMs,
   className,
 }: SupervisorChatSurfaceProps) {
   const mobile = variant === "mobile";
@@ -104,11 +169,14 @@ export function SupervisorChatSurface({
   const [detailError, setDetailError] = useState<string | null>(null);
   const [harnesses, setHarnesses] = useState<readonly HarnessView[]>([]);
   const [harnessError, setHarnessError] = useState<string | null>(null);
-  const [harnessId, setHarnessId] = useState<string | null>(null);
+  const [accessByThread, setAccessByThread] = useState<Readonly<Record<string, PermissionMode>>>({});
+  const [modelByThread, setModelByThread] = useState<Readonly<Record<string, string>>>({});
+  const [effortByThread, setEffortByThread] = useState<Readonly<Record<string, string>>>({});
   const [outbox, setOutbox] = useState<OutboxList | null>(null);
   const [outboxError, setOutboxError] = useState<string | null>(null);
   const [discardingId, setDiscardingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [images, setImages] = useState<readonly StagedImage[]>([]);
   const [pending, setPending] = useState<PendingSend | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -146,6 +214,14 @@ export function SupervisorChatSurface({
     setSendError(null);
   }, [applySelection, threadId]);
 
+  // Read through refs so a thread switch does not re-create the loader and refetch everything.
+  const threadIdProp = useRef(threadId);
+  threadIdProp.current = threadId;
+  const onThreadChangeRef = useRef(onThreadChange);
+  onThreadChangeRef.current = onThreadChange;
+  // The first list lands in the latest conversation once; after that, going back stays back.
+  const autoOpened = useRef(false);
+
   const reloadThreads = useCallback(async () => {
     const ticket = ++threadsTicket.current;
     const result = await client.listThreads({ topLevelOnly: true, ...(projectBinding ? { projectBinding } : {}) });
@@ -154,10 +230,17 @@ export function SupervisorChatSurface({
     if (result.ok) {
       setThreads(result.value.threads);
       setThreadsError(null);
+      // Lands in the latest conversation unless the host opens a thread itself.
+      const latest = result.value.threads[0];
+      if (!autoOpened.current && threadIdProp.current === undefined && selectedRef.current === null && latest) {
+        autoOpened.current = true;
+        applySelection(latest.threadId);
+        onThreadChangeRef.current?.(latest.threadId);
+      }
     } else {
       setThreadsError(result.error.message);
     }
-  }, [client, projectBinding]);
+  }, [applySelection, client, projectBinding]);
 
   const reloadDetail = useCallback(
     async (id: string) => {
@@ -203,11 +286,6 @@ export function SupervisorChatSurface({
       if (result.ok) {
         setHarnesses(result.value.harnesses);
         setHarnessError(null);
-        setHarnessId(
-          (current) =>
-            current ??
-            (result.value.harnesses.find((h) => h.enabled && h.available)?.id ?? result.value.harnesses[0]?.id ?? null),
-        );
       } else {
         setHarnessError(result.error.message);
       }
@@ -248,22 +326,52 @@ export function SupervisorChatSurface({
     });
   }, [client, reloadDetail, reloadOutbox, reloadThreads]);
 
-  const createThread = async () => {
-    if (creating || readOnly || holderUnavailableReason) return;
+  const threadKey = selectedId ?? NEW_THREAD_KEY;
+  const defaultHarness = resolveSupervisorHarness(harnesses, readSupervisorHarnessId());
+  const threadHarness =
+    selectedId === null ? defaultHarness : detail ? (harnesses.find((harness) => harness.id === detail.thread.harnessId) ?? null) : null;
+  const threadAccess = selectedId === null ? defaultHarness?.permissionMode : detail?.thread.permissionMode;
+  const accessMode: PermissionMode = accessByThread[threadKey] ?? threadAccess ?? "supervised";
+  // The thread keeps its stored mode (no op changes it); a different choice rides on every send.
+  const permissionOverride = selectedId !== null && accessMode !== threadAccess ? accessMode : null;
+  // The model the hub runs a reply on when the send names none; without one the composer shows the
+  // harness's first listed model, and sends it so the reply runs on what is shown.
+  const hubModel = (selectedId === null ? null : detail?.thread.modelOverride) ?? threadHarness?.defaultModel ?? null;
+  const threadModel = hubModel ?? harnessModels(threadHarness)[0]?.id ?? null;
+  const modelId = modelByThread[threadKey] ?? threadModel;
+  const composerModel = harnessModels(threadHarness).find((model) => model.id === modelId) ?? null;
+  const nextModelOverride = (key: string) => modelByThread[key] ?? (hubModel === null ? modelId : null);
+
+  // A staged image's preview URL is released once the image leaves the composer, and on unmount.
+  const stagedRef = useRef(images);
+  useEffect(() => {
+    const kept = new Set(images.map((image) => image.url));
+    for (const old of stagedRef.current) if (!kept.has(old.url)) URL.revokeObjectURL(old.url);
+    stagedRef.current = images;
+  }, [images]);
+  useEffect(() => () => stagedRef.current.forEach((image) => URL.revokeObjectURL(image.url)), []);
+
+  const createThread = async (title?: string): Promise<string | null> => {
+    if (creating || readOnly || holderUnavailableReason) return null;
     setCreating(true);
     setCreateError(null);
+    const harnessId = resolveSupervisorHarness(harnesses, readSupervisorHarnessId())?.id;
+    const permissionMode = accessByThread[NEW_THREAD_KEY];
     const result = await client.createThread({
       ...(projectBinding ? { projectBinding } : {}),
       ...(harnessId ? { harnessId } : {}),
+      ...(permissionMode ? { permissionMode } : {}),
+      ...(title ? { title } : {}),
     });
     setCreating(false);
     if (!result.ok) {
       setCreateError(result.error.message);
-      return;
+      return null;
     }
     const thread = result.value;
     setThreads((current) => [thread, ...current.filter((t) => t.threadId !== thread.threadId)]);
     selectThread(thread.threadId);
+    return thread.threadId;
   };
 
   const runSend = async (send: PendingSend) => {
@@ -275,7 +383,10 @@ export function SupervisorChatSurface({
     const result = await client.sendTurn(send.threadId, {
       prompt: send.prompt,
       requestId: send.requestId,
-      ...(send.harnessId ? { harnessId: send.harnessId } : {}),
+      ...(send.modelOverride ? { modelOverride: send.modelOverride } : {}),
+      ...(send.effortOverride ? { effortOverride: send.effortOverride } : {}),
+      ...(send.permissionOverride ? { permissionOverride: send.permissionOverride } : {}),
+      ...(send.attachments.length > 0 ? { attachments: send.attachments } : {}),
     });
     sendingRef.current = false;
     setSending(false);
@@ -294,6 +405,9 @@ export function SupervisorChatSurface({
     // A settled send (completed, or a turn that errored) spent its key and is never retried.
     setPending(null);
     setDraft((current) => (current.trim() === send.prompt ? "" : current));
+    if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
+    // The model choice was for this reply only: the next one runs on the thread's model again.
+    if (send.modelOverride) setModelByThread(({ [send.threadId]: _spent, ...rest }) => rest);
     if (!settled && answer.status === "queued") {
       setDeferredQueued({
         requestId: answer.requestId,
@@ -307,17 +421,67 @@ export function SupervisorChatSurface({
     void reloadOutbox();
   };
 
-  const onSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!selectedId || sending || readOnly) return;
+  const submit = async () => {
+    if (sending || readOnly) return;
     const prompt = draft.trim();
     if (!prompt) return;
-    // Re-sending the refused prompt is a retry of the same send, not a new one.
-    const send: PendingSend =
-      pending !== null && pending.threadId === selectedId && pending.prompt === prompt
-        ? pending
-        : { requestId: newRequestId(), prompt, threadId: selectedId, harnessId };
-    void runSend(send);
+    const staged = images;
+    if (staged.length > 0 && !composerModel?.images) return;
+    const imageIds = staged.map((image) => image.id);
+    const effortOverride = resolveEffort(composerModel, effortByThread[threadKey] ?? null);
+    // Re-sending the refused prompt with the same images is a retry of the same send, not a new one.
+    if (
+      selectedId &&
+      pending !== null &&
+      pending.threadId === selectedId &&
+      pending.prompt === prompt &&
+      pending.imageIds.join("\n") === imageIds.join("\n")
+    ) {
+      void runSend(pending);
+      return;
+    }
+    let attachments: readonly TurnAttachment[];
+    try {
+      attachments = await Promise.all(staged.map((image) => encodeTurnAttachment(image.file)));
+    } catch {
+      setSendError("Couldn't read an attached image. Remove it and try again.");
+      return;
+    }
+    if (!selectedId) {
+      // Sending with no thread open starts one named after the message.
+      const modelOverride = nextModelOverride(NEW_THREAD_KEY);
+      const created = await createThread(threadTitleFrom(prompt));
+      if (!created) return;
+      setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
+      setModelByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
+      setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
+      void runSend({
+        requestId: newRequestId(),
+        prompt,
+        threadId: created,
+        modelOverride,
+        effortOverride,
+        permissionOverride: null,
+        attachments,
+        imageIds,
+      });
+      return;
+    }
+    void runSend({
+      requestId: newRequestId(),
+      prompt,
+      threadId: selectedId,
+      modelOverride: nextModelOverride(selectedId),
+      effortOverride,
+      permissionOverride,
+      attachments,
+      imageIds,
+    });
+  };
+
+  const onSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    void submit();
   };
 
   const discardOutbox = async (requestId: string) => {
@@ -337,10 +501,9 @@ export function SupervisorChatSurface({
     await reloadOutbox();
   };
 
-  const showList = !mobile || selectedId === null;
-  const showMain = !mobile || selectedId !== null;
+  const now = nowMs ?? Date.now();
   const selectedThreadInList = selectedId ? (threads.find((t) => t.threadId === selectedId) ?? null) : null;
-  const title = detail?.thread.title ?? selectedThreadInList?.title ?? "Supervisor chat";
+  const title = detail?.thread.title ?? selectedThreadInList?.title ?? (selectedId ? "" : "New chat");
   const threadOutbox = selectedId && outbox ? outbox.entries.filter((entry) => entry.threadId === selectedId) : [];
   const queuedEntries = threadOutbox.filter((entry) => entry.state === "queued");
   const failedEntries = threadOutbox.filter((entry) => entry.state === "failed");
@@ -353,6 +516,157 @@ export function SupervisorChatSurface({
   const queueLabel = queueMachineLabel ?? outbox?.machineId ?? null;
   const newThreadDisabled = creating || readOnly || Boolean(holderUnavailableReason);
   const parentThreadId = detail?.thread.parentThreadId ?? null;
+  // The phone opens the empty conversation when there are no chats yet: the first message starts one.
+  const noChats = !threadsLoading && threads.length === 0 && !threadsError;
+  const showList = !mobile || (selectedId === null && !noChats);
+  const showMain = !mobile || selectedId !== null || noChats;
+  const turns = useMemo(() => (selectedId !== null && detail ? detail.turns : []), [detail, selectedId]);
+
+  // Turns and supervisor events in one timeline; equal times keep turns first.
+  const timeline = useMemo(() => {
+    const rows: { key: string; atMs: number; order: number; turn?: (typeof turns)[number]; node?: ReactNode }[] = [];
+    turns.forEach((turn, index) => rows.push({ key: "turn:" + turn.turnId, atMs: parsedMs(turn.createdAt), order: index, turn }));
+    const since = detail && selectedId !== null ? parsedMs(detail.thread.createdAt) : Number.POSITIVE_INFINITY;
+    feed.forEach((entry, index) => {
+      if (entry.open || entry.atMs >= since) rows.push({ key: "feed:" + entry.key, atMs: entry.atMs, order: turns.length + index, node: entry.node });
+    });
+    return rows.sort((a, b) => a.atMs - b.atMs || a.order - b.order);
+  }, [turns, feed, detail, selectedId]);
+
+  // Opening a thread or a new entry arriving lands on the latest message.
+  const feedRef = useRef<HTMLDivElement>(null);
+  const lastKey = timeline[timeline.length - 1]?.key ?? null;
+  const detailReady = detail !== null;
+  useEffect(() => {
+    const element = feedRef.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [lastKey, selectedId, detailReady]);
+
+  const textSm = mobile ? "text-sm" : "text-xs";
+
+  const newThreadButton = (
+    <Button
+      type="button"
+      size="sm"
+      variant={mobile ? "default" : "outline"}
+      data-testid="chat-new-thread"
+      disabled={newThreadDisabled}
+      onClick={() => void createThread()}
+      className={cn(
+        mobile
+          ? "min-h-11 bg-chat-primary text-phone-body text-chat-primary-foreground hover:bg-chat-primary/90"
+          : "h-8 w-full justify-start gap-2 border-chat-border bg-transparent px-2.5 text-[13px] font-medium text-chat-foreground hover:bg-chat-row-hover",
+      )}
+    >
+      <Plus aria-hidden className="size-4" />
+      {creating ? "Starting…" : "New chat"}
+    </Button>
+  );
+
+  const threadNotices = (
+    <>
+      {holderUnavailableReason ? (
+        <p role="status" data-testid="chat-new-thread-reason" className={cn("text-chat-foreground-secondary", textSm)}>
+          {holderUnavailableReason}
+        </p>
+      ) : null}
+      {readOnly ? (
+        <p role="status" data-testid="chat-readonly" className={cn("text-chat-foreground-secondary", textSm)}>
+          Read-only view: sending is disabled.
+        </p>
+      ) : null}
+      {createError ? (
+        <p role="alert" data-testid="chat-create-error" className={cn("text-chat-danger", textSm)}>
+          {createError}
+        </p>
+      ) : null}
+      {threadsError ? (
+        <div className="flex flex-col gap-1">
+          <p role="alert" data-testid="chat-threads-error" className={cn("text-chat-danger", textSm)}>
+            {threadsError}
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="chat-threads-retry"
+            onClick={() => void reloadThreads()}
+            className={cn("self-start border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-row-hover", mobile && "min-h-11 text-phone-body")}
+          >
+            Try again
+          </Button>
+        </div>
+      ) : null}
+    </>
+  );
+
+  const threadRows = (
+    <>
+      {threadsLoading && threads.length === 0 && !threadsError ? (
+        <div role="status" aria-label="Loading threads" className="flex flex-col gap-1.5 px-1">
+          {[0, 1, 2].map((i) => (
+            <span key={i} className="h-7 animate-pulse rounded-md bg-chat-surface-raised motion-reduce:animate-none" />
+          ))}
+        </div>
+      ) : null}
+      {!threadsLoading && threads.length === 0 && !threadsError ? (
+        <p data-testid="chat-threads-empty" className={cn("px-2 text-chat-foreground-secondary", textSm)}>
+          No chats yet. Your first message starts one.
+        </p>
+      ) : null}
+      {threads.length > 0 ? (
+        <ul data-testid="chat-thread-list" aria-label="Threads" className="flex min-h-0 flex-col gap-0.5">
+          {threads.map((thread) => {
+            const selected = selectedId === thread.threadId;
+            const age = now - parsedMs(thread.updatedAt);
+            return (
+              <li key={thread.threadId}>
+                <button
+                  type="button"
+                  data-testid="chat-thread-row"
+                  data-thread-id={thread.threadId}
+                  aria-current={selected ? "true" : undefined}
+                  onClick={() => selectThread(thread.threadId)}
+                  className={cn(
+                    "flex w-full min-w-0 items-center gap-2 rounded-md px-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                    mobile ? "min-h-12 text-phone-body" : "min-h-8 text-[13px]",
+                    selected ? "bg-chat-surface-raised font-medium text-chat-foreground" : "text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground",
+                  )}
+                >
+                  <span className="min-w-0 flex-1 truncate">{thread.title}</span>
+                  {age > 0 ? (
+                    <span className={cn("shrink-0 tabular-nums text-chat-foreground-tertiary", mobile ? "text-xs" : "text-[11px]")}>
+                      {age < 60_000 ? "now" : elapsedLabel(age)}
+                    </span>
+                  ) : null}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </>
+  );
+
+  const memoryButton = (
+    <Button
+      type="button"
+      size="sm"
+      variant="ghost"
+      data-testid="chat-memory-button"
+      aria-label="Synced memory"
+      title="Synced memory"
+      aria-expanded={memoryOpen}
+      onClick={() => setMemoryOpen((value) => !value)}
+      className={cn(
+        "shrink-0 gap-1.5 text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground",
+        mobile ? "min-h-11 min-w-11 text-phone-body" : "h-8 px-2 text-xs",
+      )}
+    >
+      <Brain aria-hidden className="size-4" />
+      <span className={mobile ? "sr-only" : ""}>Memory</span>
+    </Button>
+  );
 
   const memoryDrawer = (
     <SyncedMemoryDrawer
@@ -365,308 +679,125 @@ export function SupervisorChatSurface({
     />
   );
 
-  return (
-    <section
-      data-testid="supervisor-chat-surface"
-      data-variant={variant}
-      aria-label="Supervisor chat"
-      className={cn(
-        "min-h-0 text-chat-foreground",
-        mobile ? "flex flex-col gap-3 text-phone-body" : "flex flex-row gap-3 text-[13px]",
-        className,
-      )}
-    >
-      {showList ? (
-        <div
-          data-testid="chat-thread-list-panel"
-          className={cn("flex min-w-0 flex-col gap-2", mobile ? "flex-1" : "w-48 shrink-0 border-r border-chat-border pr-3")}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <h3 className={cn("font-semibold text-chat-foreground", mobile ? "text-phone-title" : "text-[13px]")}>Threads</h3>
-            <div className="flex items-center gap-1.5">
-              {!showMain ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  data-testid="chat-memory-button"
-                  aria-label="Synced memory"
-                  aria-expanded={memoryOpen}
-                  onClick={() => setMemoryOpen((value) => !value)}
-                  className={cn(
-                    "border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-row-hover",
-                    mobile && "min-h-11 text-phone-body",
-                  )}
-                >
-                  <Brain aria-hidden className="size-4" />
-                  <span className="sr-only">Memory</span>
-                </Button>
-              ) : null}
-              <Button
-                type="button"
-                size="sm"
-                data-testid="chat-new-thread"
-                disabled={newThreadDisabled}
-                onClick={() => void createThread()}
-                className={cn(
-                  "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90",
-                  mobile && "min-h-11 text-phone-body",
-                )}
-              >
-                <Plus aria-hidden className="size-4" />
-                {creating ? "Creating…" : "New thread"}
-              </Button>
-            </div>
+  const renderTurn = (turn: (typeof turns)[number]) => {
+    const user = turn.role === "user";
+    const at = parsedMs(turn.createdAt);
+    if (user) {
+      return (
+        <li key={turn.turnId} data-testid="chat-turn" data-role="user" data-status={turn.status} className="flex flex-col items-end gap-1">
+          <p
+            className={cn(
+              "max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-chat-user-bubble px-3.5 py-2 text-chat-foreground",
+              mobile ? "text-phone-body" : "text-[13.5px] leading-relaxed",
+            )}
+          >
+            {turn.content}
+          </p>
+          {at > 0 ? <span className="px-1 text-[11px] tabular-nums text-chat-foreground-tertiary">{clockTime(at)}</span> : null}
+        </li>
+      );
+    }
+    return (
+      <li key={turn.turnId} data-testid="chat-turn" data-role="assistant" data-status={turn.status} className={cn("flex min-w-0", mobile ? "flex-col gap-1" : "gap-3")}>
+        {mobile ? null : <SupervisorMark className="mt-0.5 size-6 rounded-lg" />}
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-chat-foreground-secondary">
+            {mobile ? <SupervisorMark className="size-5 rounded-md" /> : null}
+            <span className="font-semibold text-chat-foreground">Supervisor</span>
+            {at > 0 ? <span className="tabular-nums text-chat-foreground-tertiary">{clockTime(at)}</span> : null}
+            {turn.status === "running" ? (
+              <span className="inline-flex items-center gap-1">
+                <StatusGlyph state="working" className="size-3.5" />
+                <span role="status" data-testid="chat-turn-status">Running…</span>
+              </span>
+            ) : null}
+            {turn.status === "error" ? (
+              <span className="inline-flex items-center gap-1">
+                <StatusGlyph state="failed" className="size-3.5" />
+                <span data-testid="chat-turn-status" className="text-chat-danger">Failed</span>
+              </span>
+            ) : null}
           </div>
-          {holderUnavailableReason ? (
-            <p role="status" data-testid="chat-new-thread-reason" className={cn("text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
-              {holderUnavailableReason}
+          {turn.content ? (
+            <p className={cn("whitespace-pre-wrap break-words text-chat-foreground", mobile ? "text-phone-body" : "text-[13.5px] leading-relaxed")}>{turn.content}</p>
+          ) : null}
+          {turn.status === "error" && turn.error ? (
+            <p role="alert" className={cn("text-chat-danger", textSm)}>
+              {turn.error}
             </p>
           ) : null}
-          {readOnly ? (
-            <p role="status" data-testid="chat-readonly" className={cn("text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
-              Read-only view: sending is disabled.
-            </p>
-          ) : null}
-          {createError ? (
-            <p role="alert" data-testid="chat-create-error" className={cn("text-chat-danger", mobile ? "text-sm" : "text-xs")}>
-              {createError}
-            </p>
-          ) : null}
-          {threadsError ? (
-            <div className="flex flex-col gap-1">
-              <p role="alert" data-testid="chat-threads-error" className={cn("text-chat-danger", mobile ? "text-sm" : "text-xs")}>
-                {threadsError}
-              </p>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                data-testid="chat-threads-retry"
-                onClick={() => void reloadThreads()}
-                className={cn("self-start border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-row-hover", mobile && "min-h-11 text-phone-body")}
-              >
-                Try again
-              </Button>
+          {turn.stamp ? (
+            <div className="pt-0.5">
+              <RuntimeStampPill stamp={turn.stamp} durationMs={turn.durationMs} compact={mobile} />
             </div>
-          ) : null}
-          {threadsLoading && threads.length === 0 && !threadsError ? (
-            <p role="status" className={cn("text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
-              Loading threads…
-            </p>
-          ) : null}
-          {!threadsLoading && threads.length === 0 && !threadsError ? (
-            <p data-testid="chat-threads-empty" className={cn("text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
-              No threads yet. Create one to start the conversation.
-            </p>
-          ) : null}
-          {threads.length > 0 ? (
-            <ul data-testid="chat-thread-list" className="flex min-h-0 flex-col gap-0.5 overflow-y-auto">
-              {threads.map((thread) => {
-                const selected = selectedId === thread.threadId;
-                return (
-                  <li key={thread.threadId}>
-                    <button
-                      type="button"
-                      data-testid="chat-thread-row"
-                      data-thread-id={thread.threadId}
-                      aria-current={selected ? "true" : undefined}
-                      onClick={() => selectThread(thread.threadId)}
-                      className={cn(
-                        "flex w-full min-w-0 items-center gap-2 rounded-lg px-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                        mobile ? "min-h-11 text-phone-body" : "min-h-8 text-[13px]",
-                        selected ? "bg-chat-surface-raised text-chat-foreground" : "text-chat-foreground-secondary hover:bg-chat-row-hover",
-                      )}
-                    >
-                      <span className="min-w-0 flex-1 truncate">{thread.title}</span>
-                      {thread.childCount > 0 ? (
-                        <span className={cn("shrink-0 tabular-nums text-chat-foreground-tertiary", mobile ? "text-xs" : "text-[11px]")}>
-                          {thread.childCount}
-                        </span>
-                      ) : null}
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
           ) : null}
         </div>
+      </li>
+    );
+  };
+
+  const queuedRow = (key: string, requestId: string, prompt: string) => (
+    <li key={key} data-testid="chat-queued-turn" data-request-id={requestId} className="flex flex-col items-end gap-1">
+      <p className={cn("max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-chat-user-bubble/60 px-3.5 py-2 text-chat-foreground", mobile ? "text-phone-body" : "text-[13.5px]")}>
+        {prompt}
+      </p>
+      <span className="inline-flex items-center gap-1.5 px-1 text-[11px] text-chat-foreground-secondary">
+        <StatusGlyph state="idle" className="size-3" />
+        <span role="status">{QUEUED_COPY}</span>
+        {queueLabel ? <span>· {queueLabel}</span> : null}
+      </span>
+    </li>
+  );
+
+  const emptyIntro =
+    selectedId === null && timeline.length === 0 ? (
+      <div data-testid="chat-no-thread" className="flex flex-col items-center gap-3 px-6 pt-[18vh] text-center">
+        <SupervisorMark className="size-10 rounded-xl" />
+        <p className={cn("font-semibold text-chat-foreground", mobile ? "text-phone-title" : "text-base")}>What should the supervisor do?</p>
+        <p className={cn("max-w-sm text-chat-foreground-secondary", textSm)}>
+          It watches your agents on every computer, answers what it can and asks you here when it can't.
+        </p>
+      </div>
+    ) : null;
+
+  const feedColumn = (
+    <div ref={feedRef} className={cn("min-h-0 flex-1 overflow-y-auto scrollbar-sleek", mobile ? "px-3" : "px-6")} data-testid="chat-feed">
+      {emptyIntro}
+      {selectedId !== null && detail === null && !detailError ? (
+        <div role="status" aria-label="Loading conversation" className="mx-auto flex max-w-[672px] flex-col gap-4 py-6">
+          {[0, 1].map((i) => (
+            <span key={i} className={cn("h-12 animate-pulse rounded-xl bg-chat-surface-raised motion-reduce:animate-none", i === 0 ? "ml-auto w-1/2" : "w-3/4")} />
+          ))}
+        </div>
       ) : null}
-
-      {showMain ? (
-        <div data-testid="chat-main-panel" className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
-          <div className="flex items-start justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              {mobile && selectedId ? (
-                <button
-                  type="button"
-                  data-testid="chat-back-to-threads"
-                  aria-label="Back to threads"
-                  onClick={() => selectThread(null)}
-                  className="flex size-11 shrink-0 items-center justify-center rounded-lg text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <ArrowLeft aria-hidden className="size-5" />
-                </button>
-              ) : null}
-              <h3 className={cn("min-w-0 truncate font-semibold text-chat-foreground", mobile ? "text-phone-title" : "text-[13px]")}>{title}</h3>
-              {parentThreadId ? (
-                <button
-                  type="button"
-                  data-testid="chat-open-parent"
-                  onClick={() => selectThread(parentThreadId)}
-                  className={cn(
-                    "shrink-0 rounded-md border border-chat-border px-2 text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                    mobile ? "min-h-11 text-phone-label" : "min-h-7 text-xs",
-                  )}
-                >
-                  Parent thread
-                </button>
-              ) : null}
-            </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              data-testid="chat-memory-button"
-              aria-label="Synced memory"
-              aria-expanded={memoryOpen}
-              onClick={() => setMemoryOpen((value) => !value)}
-              className={cn(
-                "shrink-0 border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-row-hover",
-                mobile && "min-h-11 text-phone-body",
-              )}
-            >
-              <Brain aria-hidden className="size-4" />
-              <span className={mobile ? "sr-only" : ""}>Memory</span>
-            </Button>
-          </div>
-
-          {mobile ? null : memoryDrawer}
-
-          {detailError ? (
-            <p role="alert" data-testid="chat-detail-error" className={cn("text-chat-danger", mobile ? "text-sm" : "text-xs")}>
-              {detailError}
+      {timeline.length > 0 || localQueued || queuedEntries.length > 0 || (selectedId !== null && detail) ? (
+        <div className={cn("mx-auto flex w-full max-w-[672px] flex-col gap-5", mobile ? "py-4" : "py-6")}>
+          {selectedId !== null && detail && detail.turns.length === 0 && queuedEntries.length === 0 && failedEntries.length === 0 && localQueued === null ? (
+            <p data-testid="chat-turns-empty" className={cn("text-center text-chat-foreground-tertiary", textSm)}>
+              No messages in this chat yet.
             </p>
           ) : null}
-
-          {selectedId === null ? (
-            <p data-testid="chat-no-thread" className={cn("text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
-              Select a thread or create one to send a message.
-            </p>
-          ) : detail === null && !detailError ? (
-            <p role="status" className={cn("text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
-              Loading conversation…
-            </p>
-          ) : null}
-
-          {selectedId !== null && detail ? (
-            detail.turns.length > 0 ? (
-              <ol role="log" aria-label="Turn feed" data-testid="chat-turns" className="flex min-h-0 flex-col gap-2 overflow-y-auto">
-                {detail.turns.map((turn) => {
-                  const user = turn.role === "user";
-                  return (
-                    <li
-                      key={turn.turnId}
-                      data-testid="chat-turn"
-                      data-role={turn.role}
-                      data-status={turn.status}
-                      className={cn(
-                        "flex max-w-full flex-col gap-1 break-words px-3 py-2",
-                        user
-                          ? cn("self-end bg-chat-user-bubble", mobile ? "max-w-[85%] rounded-[20px]" : "max-w-[85%] rounded-xl")
-                          : cn("self-start bg-chat-surface-raised", mobile ? "max-w-full rounded-xl" : "max-w-full rounded-xl"),
-                      )}
-                    >
-                      <div className={cn("flex items-center gap-1.5 text-chat-foreground-secondary", mobile ? "text-xs" : "text-[11px]")}>
-                        <span className="font-medium">{user ? "You" : "Supervisor"}</span>
-                        {turn.status === "running" ? (
-                          <>
-                            <StatusGlyph state="working" className="size-3.5" />
-                            <span role="status" data-testid="chat-turn-status">Running…</span>
-                          </>
-                        ) : null}
-                        {turn.status === "error" ? (
-                          <>
-                            <StatusGlyph state="failed" className="size-3.5" />
-                            <span data-testid="chat-turn-status" className="text-chat-danger">Failed</span>
-                          </>
-                        ) : null}
-                      </div>
-                      <p className={cn("whitespace-pre-wrap text-chat-foreground", mobile ? "text-sm" : "text-[13px]")}>{turn.content}</p>
-                      {turn.status === "error" && turn.error ? (
-                        <p role="alert" className={cn("text-chat-danger", mobile ? "text-sm" : "text-xs")}>
-                          {turn.error}
-                        </p>
-                      ) : null}
-                      {!user && turn.stamp ? (
-                        <RuntimeStampPill stamp={turn.stamp} durationMs={turn.durationMs} compact={mobile} />
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ol>
-            ) : queuedEntries.length === 0 && failedEntries.length === 0 && localQueued === null ? (
-              <p data-testid="chat-turns-empty" className={cn("text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
-                No messages yet. Send the first one.
-              </p>
-            ) : null
-          ) : null}
-
-          {selectedId !== null && detail && detail.children.length > 0 ? (
-            <FoldedChildrenSection items={detail.children} onOpenChild={selectThread} variant={variant} />
-          ) : null}
-
-          {selectedId !== null && (localQueued || queuedEntries.length > 0 || failedEntries.length > 0 || outboxError) ? (
-            <div data-testid="chat-outbox" className="flex shrink-0 flex-col gap-1.5">
-              {localQueued ? (
-                <div
-                  data-testid="chat-queued-turn"
-                  data-request-id={localQueued.requestId}
-                  className={cn(
-                    "flex flex-col gap-1 rounded-lg border border-chat-border bg-chat-surface px-3 py-2",
-                    mobile && "rounded-xl",
-                  )}
-                >
-                  <p className={cn("whitespace-pre-wrap break-words text-chat-foreground", mobile ? "text-sm" : "text-[13px]")}>{localQueued.prompt}</p>
-                  <div className={cn("flex items-center gap-1.5 text-chat-foreground-secondary", mobile ? "text-xs" : "text-[11px]")}>
-                    <StatusGlyph state="idle" className="size-3.5" />
-                    <span role="status">{QUEUED_COPY}</span>
-                    {queueLabel ? <span>· {queueLabel}</span> : null}
-                  </div>
-                </div>
-              ) : null}
-              {queuedEntries.map((entry) => (
-                <div
-                  key={entry.requestId}
-                  data-testid="chat-queued-turn"
-                  data-request-id={entry.requestId}
-                  className={cn(
-                    "flex flex-col gap-1 rounded-lg border border-chat-border bg-chat-surface px-3 py-2",
-                    mobile && "rounded-xl",
-                  )}
-                >
-                  <p className={cn("whitespace-pre-wrap break-words text-chat-foreground", mobile ? "text-sm" : "text-[13px]")}>{entry.prompt}</p>
-                  <div className={cn("flex items-center gap-1.5 text-chat-foreground-secondary", mobile ? "text-xs" : "text-[11px]")}>
-                    <StatusGlyph state="idle" className="size-3.5" />
-                    <span role="status">{QUEUED_COPY}</span>
-                    {queueLabel ? <span>· {queueLabel}</span> : null}
-                  </div>
-                </div>
-              ))}
+          <ol role="log" aria-label="Turn feed" data-testid="chat-turns" className="flex flex-col gap-5">
+            {timeline.map((row) =>
+              row.turn ? (
+                renderTurn(row.turn)
+              ) : (
+                <li key={row.key} data-testid="chat-feed-event" className="min-w-0">
+                  {row.node}
+                </li>
+              ),
+            )}
+            {localQueued ? queuedRow("local", localQueued.requestId, localQueued.prompt) : null}
+            {queuedEntries.map((entry) => queuedRow(entry.requestId, entry.requestId, entry.prompt))}
+          </ol>
+          {failedEntries.length > 0 || (outboxError && !threadsError) ? (
+            <div data-testid="chat-outbox" className="flex flex-col gap-1.5">
               {failedEntries.map((entry) => (
-                <div
-                  key={entry.requestId}
-                  data-testid="chat-outbox-failed"
-                  data-request-id={entry.requestId}
-                  className={cn(
-                    "flex flex-col gap-1 rounded-lg border border-chat-border bg-chat-surface px-3 py-2",
-                    mobile && "rounded-xl",
-                  )}
-                >
-                  <p className={cn("whitespace-pre-wrap break-words text-chat-foreground", mobile ? "text-sm" : "text-[13px]")}>{entry.prompt}</p>
-                  <div className="flex flex-wrap items-center gap-2">
+                <div key={entry.requestId} data-testid="chat-outbox-failed" data-request-id={entry.requestId} className="ml-auto flex max-w-[85%] flex-col items-end gap-1">
+                  <p className={cn("whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-chat-user-bubble/60 px-3.5 py-2 text-chat-foreground", mobile ? "text-phone-body" : "text-[13.5px]")}>{entry.prompt}</p>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
                     <StatusGlyph state="failed" className="size-3.5" />
-                    <p role="alert" data-testid="chat-outbox-error" className={cn("min-w-0 flex-1 text-chat-danger", mobile ? "text-sm" : "text-xs")}>
+                    <p role="alert" data-testid="chat-outbox-error" className={cn("text-chat-danger", textSm)}>
                       {entry.lastError ?? "The queued send failed."}
                     </p>
                     <button
@@ -684,95 +815,171 @@ export function SupervisorChatSurface({
                   </div>
                 </div>
               ))}
-              {outboxError ? (
-                <p role="alert" data-testid="chat-outbox-list-error" className={cn("text-chat-danger", mobile ? "text-sm" : "text-xs")}>
+              {outboxError && !threadsError ? (
+                <p role="alert" data-testid="chat-outbox-list-error" className={cn("text-chat-danger", textSm)}>
                   {outboxError}
                 </p>
               ) : null}
             </div>
           ) : null}
-
-          <form onSubmit={onSubmit} className="flex shrink-0 flex-col gap-2 border-t border-chat-border pt-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="flex items-center gap-1.5">
-                <span className={cn("text-chat-foreground-secondary", mobile ? "text-phone-label" : "text-xs")}>Harness</span>
-                <select
-                  data-testid="chat-harness-select"
-                  aria-label="Harness"
-                  value={harnessId ?? ""}
-                  onChange={(event) => setHarnessId(event.target.value || null)}
-                  className={cn(
-                    "rounded-lg border border-chat-composer-border bg-chat-surface px-2 text-chat-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                    mobile ? "min-h-11 text-base" : "min-h-8 text-xs",
-                  )}
-                >
-                  <option value="">Default harness</option>
-                  {harnesses.map((harness) => (
-                    <option key={harness.id} value={harness.id} disabled={!harness.enabled || !harness.available}>
-                      {harness.name}
-                      {!harness.enabled || !harness.available ? " (unavailable)" : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {harnessError ? (
-                <span role="alert" data-testid="chat-harness-error" className={cn("text-chat-danger", mobile ? "text-sm" : "text-xs")}>
-                  {harnessError}
-                </span>
-              ) : null}
-            </div>
-            <label className="flex flex-col gap-1">
-              <span className="sr-only">Message the supervisor</span>
-              <textarea
-                data-testid="chat-composer-input"
-                aria-label="Message the supervisor"
-                placeholder={selectedId ? "Ask the supervisor…" : "Select or create a thread to send a message"}
-                value={draft}
-                rows={2}
-                disabled={readOnly || sending}
-                onChange={(event) => setDraft(event.target.value)}
-                className={cn(
-                  "w-full resize-none rounded-lg border border-chat-composer-border bg-chat-surface px-2.5 py-1.5 text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60",
-                  mobile ? "min-h-11 text-base" : "text-[13px]",
-                )}
-              />
-            </label>
-            {sendError ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <p role="alert" data-testid="chat-send-error" className={cn("min-w-0 flex-1 text-chat-danger", mobile ? "text-sm" : "text-xs")}>
-                  {sendError}
-                </p>
-                {pending && !sending && !readOnly ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    data-testid="chat-retry"
-                    onClick={() => void runSend(pending)}
-                    className={cn("shrink-0 border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-row-hover", mobile && "min-h-11 text-phone-body")}
-                  >
-                    Retry
-                  </Button>
-                ) : null}
-              </div>
-            ) : null}
-            <div className="flex items-center justify-end">
-              <Button
-                type="submit"
-                size="sm"
-                data-testid="chat-send"
-                disabled={!draft.trim() || sending || readOnly || !selectedId}
-                className={cn("bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90", mobile && "min-h-11 text-phone-body")}
-              >
-                <Send aria-hidden className="size-4" />
-                {sending ? "Sending…" : "Send"}
-              </Button>
-            </div>
-          </form>
+          {selectedId !== null && detail && detail.children.length > 0 ? (
+            <FoldedChildrenSection items={detail.children} onOpenChild={selectThread} variant={variant} />
+          ) : null}
         </div>
       ) : null}
+    </div>
+  );
+
+  const composer = (
+    <form onSubmit={onSubmit} className={cn("shrink-0", mobile ? "px-3 pb-3 pt-2" : "px-6 pb-5 pt-2")}>
+      <div className={cn("mx-auto flex w-full flex-col gap-1.5", !mobile && "max-w-[672px]")}>
+        {sendError ? (
+          <div className="flex flex-wrap items-center gap-2 px-1">
+            <p role="alert" data-testid="chat-send-error" className={cn("min-w-0 flex-1 text-chat-danger", textSm)}>
+              {sendError}
+            </p>
+            {pending && !sending && !readOnly ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="chat-retry"
+                onClick={() => void runSend(pending)}
+                className={cn("shrink-0 border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-row-hover", mobile && "min-h-11 text-phone-body")}
+              >
+                Retry
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        {harnessError && !threadsError ? (
+          <p role="alert" data-testid="chat-harness-error" className={cn("px-1 text-chat-danger", textSm)}>
+            {harnessError}
+          </p>
+        ) : null}
+        <SupervisorComposer
+          variant={variant}
+          draft={draft}
+          onDraftChange={setDraft}
+          images={images}
+          onImagesChange={setImages}
+          onSend={() => void submit()}
+          sending={sending}
+          readOnly={readOnly}
+          sendBlocked={selectedId === null && newThreadDisabled}
+          accessMode={accessMode}
+          onAccessModeChange={(mode) => setAccessByThread((current) => ({ ...current, [threadKey]: mode }))}
+          harness={threadHarness}
+          modelId={modelId}
+          onModelChange={(id) =>
+            setModelByThread(({ [threadKey]: _previous, ...rest }) => (id === threadModel ? rest : { ...rest, [threadKey]: id }))
+          }
+          effort={effortByThread[threadKey] ?? null}
+          onEffortChange={(effort) => setEffortByThread((current) => ({ ...current, [threadKey]: effort }))}
+          liveAction={composerActions}
+          dictationFence={threadKey}
+        />
+      </div>
+    </form>
+  );
+
+  const topBar = (
+    <div className={cn("flex shrink-0 items-center gap-2 border-b border-chat-border", mobile ? "px-2 py-1.5" : "h-12 px-4")}>
+      {mobile && selectedId ? (
+        <button
+          type="button"
+          data-testid="chat-back-to-threads"
+          aria-label="Back to threads"
+          onClick={() => selectThread(null)}
+          className="flex size-11 shrink-0 items-center justify-center rounded-lg text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <ArrowLeft aria-hidden className="size-5" />
+        </button>
+      ) : null}
+      <h2 className={cn("min-w-0 flex-1 truncate font-semibold text-chat-foreground", mobile ? "text-phone-title" : "text-sm")}>{title}</h2>
+      {parentThreadId ? (
+        <button
+          type="button"
+          data-testid="chat-open-parent"
+          onClick={() => selectThread(parentThreadId)}
+          className={cn(
+            "shrink-0 rounded-md px-2 text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            mobile ? "min-h-11 text-phone-label" : "h-8 text-xs",
+          )}
+        >
+          Parent thread
+        </button>
+      ) : null}
+      {memoryButton}
+      {headerActions}
+    </div>
+  );
+
+  const main = (
+    <div data-testid="chat-main-panel" className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
+      {topBar}
+      {mobile ? null : memoryDrawer}
+      {banner ? <div className={cn("shrink-0", mobile ? "px-3 pt-2" : "px-6 pt-3")}><div className={cn("mx-auto flex w-full flex-col gap-2", !mobile && "max-w-[672px]")}>{banner}</div></div> : null}
+      {detailError ? (
+        <p role="alert" data-testid="chat-detail-error" className={cn("shrink-0 px-6 pt-3 text-chat-danger", textSm)}>
+          {detailError}
+        </p>
+      ) : null}
+      {feedColumn}
+      {composer}
+    </div>
+  );
+
+  if (!mobile) {
+    return (
+      <section
+        data-testid="supervisor-chat-surface"
+        data-variant={variant}
+        aria-label="Supervisor chat"
+        className={cn("flex h-full min-h-0 min-w-0 flex-1 text-[13px] text-chat-foreground", className)}
+      >
+        <aside
+          data-testid="chat-thread-sidebar"
+          aria-label="Chats"
+          className="flex w-[264px] shrink-0 flex-col border-r border-chat-border bg-worktree-sidebar"
+        >
+          <div data-tauri-drag-region="true" className="shrink-0 pr-3 pt-2.5" style={{ paddingLeft: sidebarInsetPx + 12 + "px" }}>
+            {sidebarHeader}
+          </div>
+          <div className="flex shrink-0 flex-col gap-2 px-3 pb-2 pt-3">
+            {newThreadButton}
+            {threadNotices}
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 scrollbar-sleek">{threadRows}</div>
+        </aside>
+        {main}
+      </section>
+    );
+  }
+
+  return (
+    <section
+      data-testid="supervisor-chat-surface"
+      data-variant={variant}
+      aria-label="Supervisor chat"
+      className={cn("flex h-full min-h-0 flex-col text-phone-body text-chat-foreground", className)}
+    >
+      {showList ? (
+        <div data-testid="chat-thread-list-panel" className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto px-4 pb-4 pt-2">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-phone-title font-semibold text-chat-foreground">Chats</h3>
+            <div className="flex items-center gap-1.5">
+              {memoryButton}
+              {newThreadButton}
+            </div>
+          </div>
+          {threadNotices}
+          {threadRows}
+        </div>
+      ) : null}
+      {showMain ? main : null}
       {/* The phone's sheet opens from the thread list as well as from a thread. */}
-      {mobile ? memoryDrawer : null}
+      {memoryDrawer}
     </section>
   );
 }

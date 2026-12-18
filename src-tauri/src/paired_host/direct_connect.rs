@@ -31,7 +31,9 @@ use super::direct::stun::{
     NAT_PROBE_TIMEOUT,
 };
 use super::direct_metrics::{DirectFailureReason, DirectSide};
-use super::direct_route::{DirectGuard, DirectRoutes, RETRY_BASE};
+use super::direct_route::{
+    network_epoch, sleep_unless_network_changed, DirectGuard, DirectRoutes, RETRY_BASE,
+};
 use super::direct_wire::{
     check_answer, check_answer_v2, offer_session_id, offer_v2_enabled, unix_now_ms,
     DirectAnswerEnvelope, DirectAnswerEnvelopeV2, DirectOfferEnvelope, DirectOfferEnvelopeV2,
@@ -261,12 +263,17 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
     let host_id = attempt.host_id.as_str();
     let metrics = routes.metrics();
     let mut failures: u32 = 0;
+    let mut network_seen = network_epoch();
     loop {
         let Some(epoch) = routes.begin_attempt(host_id, Instant::now()) else {
-            tokio::time::sleep(RETRY_BASE).await;
+            if sleep_unless_network_changed(RETRY_BASE, &mut network_seen).await {
+                failures = 0;
+            }
             continue;
         };
-        let outcome = tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt)).await;
+        let phase = Phase::default();
+        let outcome =
+            tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt, &phase)).await;
         // A symmetric-NAT skip is a predicted relay outcome (D1.14), not an attempt: M5 counts
         // it apart from real failures.
         if !matches!(outcome, Ok(Err(DirectConnectError::SymmetricNat))) {
@@ -279,8 +286,14 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 }
                 metrics.record_success(DirectSide::Client, host_id);
                 metrics.record_rtt(DirectSide::Client, host_id, conn.rtt());
-                failures = 0;
                 hold_direct_route(routes, host_id, epoch, &conn).await;
+                // The route worked, so the next failure is the first of a new run and is
+                // reported at info. The pause before re-punching stays one base backoff.
+                failures = 0;
+                if sleep_unless_network_changed(RETRY_BASE, &mut network_seen).await {
+                    routes.clear_backoff(host_id);
+                }
+                continue;
             }
             Ok(Err(err @ (DirectConnectError::Unsupported | DirectConnectError::SymmetricNat))) => {
                 let reason = DirectFailureReason::from_connect_error(&err);
@@ -303,21 +316,23 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 routes.fail(host_id, epoch, Instant::now());
             }
             Err(_) => {
+                let step = phase.current();
                 metrics.record_failure(DirectSide::Client, host_id, DirectFailureReason::Timeout);
                 log_attempt_failure(
                     host_id,
-                    &transport("whole negotiation timed out"),
+                    &transport(format!("whole negotiation timed out during {step}")),
                     failures.saturating_add(1),
                 );
                 routes.fail(host_id, epoch, Instant::now());
             }
         }
         failures = failures.saturating_add(1);
-        // A network change (the relay link came back after a drop) ends the wait early: the
-        // failures above may have been caused by the old network, not by this host.
-        tokio::select! {
-            _ = tokio::time::sleep(worker_backoff(failures)) => {}
-            _ = super::direct_route::NETWORK_CHANGED.notified() => failures = 0,
+        // A network change (the relay link came back after a drop) ends the wait early, and so
+        // does one that came while this attempt was negotiating: the failures above may have
+        // been caused by the old network, not by this host.
+        if sleep_unless_network_changed(worker_backoff(failures), &mut network_seen).await {
+            failures = 0;
+            routes.clear_backoff(host_id);
         }
     }
 }
@@ -356,7 +371,8 @@ pub(crate) async fn connect_once(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
 ) -> Result<(String, DirectGuard), (DirectFailureReason, String)> {
-    match tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt)).await {
+    let phase = Phase::default();
+    match tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt, &phase)).await {
         Ok(Ok((origin, _conn, guard))) => Ok((origin, guard)),
         Ok(Err(error)) => Err((
             DirectFailureReason::from_connect_error(&error),
@@ -364,8 +380,23 @@ pub(crate) async fn connect_once(
         )),
         Err(_) => Err((
             DirectFailureReason::Timeout,
-            "whole negotiation timed out".to_owned(),
+            format!("whole negotiation timed out during {}", phase.current()),
         )),
+    }
+}
+
+/// The step a negotiation is in, so an attempt that runs out of [`DIRECT_ATTEMPT_BUDGET`] names
+/// the step that was still running instead of a bare timeout.
+#[derive(Default)]
+struct Phase(Mutex<&'static str>);
+
+impl Phase {
+    fn enter(&self, step: &'static str) {
+        *self.0.lock() = step;
+    }
+
+    fn current(&self) -> &'static str {
+        *self.0.lock()
     }
 }
 
@@ -438,14 +469,27 @@ async fn host_direct_capabilities(
     if !response.status().is_success() {
         return None;
     }
+    let body = read_capped(&mut response, MAX_CAPABILITIES_BYTES)
+        .await
+        .ok()
+        .flatten()?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// Reads a response body of at most `limit` bytes; `Ok(None)` when it is longer. A relay or
+/// host answer is untrusted, so no body is read past its bound.
+async fn read_capped(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len() + chunk.len() > MAX_CAPABILITIES_BYTES {
-            return None;
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Ok(None);
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).ok()
+    Ok(Some(body))
 }
 
 async fn stun_servers() -> Vec<SocketAddr> {
@@ -467,22 +511,29 @@ async fn stun_servers() -> Vec<SocketAddr> {
 async fn negotiate(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
+    phase: &Phase,
 ) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
+    phase.enter("capabilities");
     match select_offer_version(http, attempt, offer_v2_enabled()).await {
-        OfferVersion::V1 => negotiate_v1(http, attempt).await,
-        OfferVersion::V2 { host_nat_class } => negotiate_v2(http, attempt, host_nat_class).await,
+        OfferVersion::V1 => negotiate_v1(http, attempt, phase).await,
+        OfferVersion::V2 { host_nat_class } => {
+            negotiate_v2(http, attempt, host_nat_class, phase).await
+        }
     }
 }
 
 async fn negotiate_v1(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
+    phase: &Phase,
 ) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
+    phase.enter("bind");
     let socket = crate::paired_host::direct::bind_direct_socket(
         crate::paired_host::direct::preferred_local_port(),
     )
     .await
     .map_err(transport)?;
+    phase.enter("stun");
     let public_endpoint = discover_public_endpoint(&socket, &stun_servers().await)
         .await
         .map_err(transport)?;
@@ -502,10 +553,12 @@ async fn negotiate_v1(
         ),
     };
 
+    phase.enter("offer");
     let answer: DirectAnswerEnvelope = post_offer(http, attempt, &envelope).await?;
     check_answer(&envelope.offer, &answer, &attempt.host_key)
         .map_err(|_| DirectConnectError::Untrusted)?;
     let peer: SocketAddrV4 = answer.answer.public_endpoint;
+    phase.enter("punch");
     execute_nonce_punch(
         &socket,
         peer,
@@ -516,6 +569,7 @@ async fn negotiate_v1(
     .await
     .map_err(transport)?;
 
+    phase.enter("quic");
     let endpoint = create_quic_endpoint(
         socket.into_std().map_err(transport)?,
         &cert,
@@ -528,6 +582,7 @@ async fn negotiate_v1(
         .map_err(transport)?
         .await
         .map_err(transport)?;
+    phase.enter("loopback");
     expose_on_loopback(conn, endpoint).await
 }
 
@@ -538,7 +593,9 @@ async fn negotiate_v2(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
     host_nat_class: NatClass,
+    phase: &Phase,
 ) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
+    phase.enter("bind");
     let socket = crate::paired_host::direct::bind_direct_socket(
         crate::paired_host::direct::preferred_local_port(),
     )
@@ -549,6 +606,7 @@ async fn negotiate_v2(
         .iter()
         .map(|name| (*name).to_owned())
         .collect();
+    phase.enter("gather");
     let gathered =
         gather_candidates(&socket, socket_v6.as_ref(), &stun, CANDIDATE_GATHER_BUDGET).await;
     check_nat_pair(gathered.nat_class, host_nat_class)?;
@@ -572,9 +630,11 @@ async fn negotiate_v2(
         ),
     };
 
+    phase.enter("offer");
     let answer: DirectAnswerEnvelopeV2 = post_offer(http, attempt, &envelope).await?;
     check_answer_v2(&envelope.offer, &answer, &attempt.host_key)
         .map_err(|_| DirectConnectError::Untrusted)?;
+    phase.enter("punch");
     let sockets: Vec<tokio::net::UdpSocket> = std::iter::once(socket).chain(socket_v6).collect();
     let (conn, endpoint) = punch_and_handshake(
         sockets,
@@ -590,6 +650,7 @@ async fn negotiate_v2(
     )
     .await
     .map_err(transport)?;
+    phase.enter("loopback");
     expose_on_loopback(conn, endpoint).await
 }
 
@@ -645,10 +706,14 @@ where
         // The relay names the reason in the body (REMOTE_SUSPENDED vs PLAN_LIMIT_REACHED) along
         // with the plan and grace deadline. Dropping it left the operator with a bare status code
         // and no way to tell a suspended account from an exhausted plan.
-        let body = response.text().await.unwrap_or_default();
+        let body = read_capped(&mut response, MAX_DIRECT_BODY_BYTES)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         tracing::warn!(
             %status,
-            detail = %body.chars().take(512).collect::<String>(),
+            detail = %String::from_utf8_lossy(&body).chars().take(512).collect::<String>(),
             "relay refused the direct offer; staying on relay"
         );
         return Err(DirectConnectError::Unsupported);
@@ -676,20 +741,20 @@ where
     if !status.is_success() {
         return Err(transport(format!("offer rejected: {status}")));
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(transport)? {
-        if body.len() + chunk.len() > MAX_DIRECT_BODY_BYTES {
-            return Err(DirectConnectError::Untrusted);
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_capped(&mut response, MAX_DIRECT_BODY_BYTES)
+        .await
+        .map_err(transport)?
+        .ok_or(DirectConnectError::Untrusted)?;
     serde_json::from_slice(&body).map_err(|_| DirectConnectError::Untrusted)
 }
 
 /// The machine error code (`error.code`) of a refusal body, if it has one.
-async fn error_code(response: reqwest::Response) -> Option<String> {
-    let body = response.text().await.ok()?;
-    let value = serde_json::from_str::<serde_json::Value>(&body).ok()?;
+async fn error_code(mut response: reqwest::Response) -> Option<String> {
+    let body = read_capped(&mut response, MAX_DIRECT_BODY_BYTES)
+        .await
+        .ok()
+        .flatten()?;
+    let value = serde_json::from_slice::<serde_json::Value>(&body).ok()?;
     value["error"]["code"].as_str().map(str::to_owned)
 }
 

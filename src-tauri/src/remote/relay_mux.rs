@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -39,7 +39,19 @@ pub const RELAY_MUX_MAX_CHANNELS: usize = 1024;
 pub const RELAY_MUX_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const RELAY_MUX_PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const RELAY_MUX_SILENCE_LIMIT: Duration = Duration::from_secs(45);
-const CHANNEL_INBOUND_SLOTS: usize = 256;
+/// Bytes buffered toward one gateway connection before it counts as behind. A gateway that is
+/// behind keeps its channel while it still drains (a large paste into a slow reader); one that
+/// takes nothing for `CHANNEL_INBOUND_STALL`, or falls `CHANNEL_INBOUND_MAX` behind, has
+/// stopped reading and its channel is reset. The mux read loop never waits on either, so Pong
+/// and every other channel keep flowing.
+const CHANNEL_INBOUND_BUDGET: usize = 4 * 1024 * 1024;
+/// Hard per-channel bound on bytes queued toward a gateway; reaching it resets the channel.
+const CHANNEL_INBOUND_MAX: usize = 2 * CHANNEL_INBOUND_BUDGET;
+/// How long a gateway over `CHANNEL_INBOUND_BUDGET` may go without taking any bytes.
+const CHANNEL_INBOUND_STALL: Duration = Duration::from_secs(10);
+/// Bytes one channel may hold in the outbound queue before its gateway reader waits for the
+/// writer to drain them, so a slow relay cannot grow the daemon's memory without bound.
+const CHANNEL_OUTBOUND_BUDGET: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -88,9 +100,23 @@ pub enum MuxHandshakeError {
     Transport(AttachError),
 }
 
+#[derive(Default)]
+struct ChannelQueue {
+    frames: VecDeque<Vec<u8>>,
+    /// Sum of the lengths of `frames`.
+    bytes: usize,
+}
+
+impl ChannelQueue {
+    fn push(&mut self, frame: Vec<u8>) {
+        self.bytes += frame.len();
+        self.frames.push_back(frame);
+    }
+}
+
 struct FairQueueState {
     control: VecDeque<Vec<u8>>,
-    channels: HashMap<u32, VecDeque<Vec<u8>>>,
+    channels: HashMap<u32, ChannelQueue>,
     order: VecDeque<u32>,
     dead: bool,
 }
@@ -98,6 +124,8 @@ struct FairQueueState {
 struct FairQueue {
     state: Mutex<FairQueueState>,
     notify: Notify,
+    /// Woken whenever a channel frame leaves the queue or the queue dies.
+    drained: Notify,
 }
 
 impl FairQueue {
@@ -110,6 +138,7 @@ impl FairQueue {
                 dead: false,
             }),
             notify: Notify::new(),
+            drained: Notify::new(),
         })
     }
 
@@ -130,7 +159,7 @@ impl FairQueue {
             return false;
         }
         let existed = state.channels.contains_key(&channel);
-        state.channels.entry(channel).or_default().push_back(frame);
+        state.channels.entry(channel).or_default().push(frame);
         if !existed {
             state.order.push_back(channel);
         }
@@ -150,7 +179,7 @@ impl FairQueue {
         let existed = state.channels.contains_key(&channel);
         let queue = state.channels.entry(channel).or_default();
         for chunk in payload.chunks(RELAY_MUX_SEGMENT) {
-            queue.push_back(encode_mux_frame(channel, MuxKind::Data, chunk));
+            queue.push(encode_mux_frame(channel, MuxKind::Data, chunk));
         }
         if !existed {
             state.order.push_back(channel);
@@ -168,6 +197,28 @@ impl FairQueue {
         state.order.clear();
         drop(state);
         self.notify.notify_waiters();
+        self.drained.notify_waiters();
+    }
+
+    /// Waits until `channel` holds less than [`CHANNEL_OUTBOUND_BUDGET`] queued bytes.
+    /// Returns `false` once the queue is dead, so a reader whose writer died stops at once.
+    async fn wait_for_budget(&self, channel: u32) -> bool {
+        loop {
+            // Registered before the check, so a drain between the check and the await wakes it.
+            let mut drained = std::pin::pin!(self.drained.notified());
+            drained.as_mut().enable();
+            {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.dead {
+                    return false;
+                }
+                let queued = state.channels.get(&channel).map_or(0, |queue| queue.bytes);
+                if queued < CHANNEL_OUTBOUND_BUDGET {
+                    return true;
+                }
+            }
+            drained.await;
+        }
     }
 
     async fn pop_next(&self) -> Option<Vec<u8>> {
@@ -178,20 +229,21 @@ impl FairQueue {
                     return Some(frame);
                 }
                 while let Some(channel) = state.order.pop_front() {
-                    let next = state
-                        .channels
-                        .get_mut(&channel)
-                        .and_then(|queue| queue.pop_front());
-                    let has_more = state
-                        .channels
-                        .get(&channel)
-                        .is_some_and(|queue| !queue.is_empty());
-                    if has_more {
-                        state.order.push_back(channel);
-                    } else {
+                    let Some(queue) = state.channels.get_mut(&channel) else {
+                        continue;
+                    };
+                    let next = queue.frames.pop_front();
+                    if let Some(frame) = &next {
+                        queue.bytes -= frame.len();
+                    }
+                    if queue.frames.is_empty() {
                         state.channels.remove(&channel);
+                    } else {
+                        state.order.push_back(channel);
                     }
                     if let Some(frame) = next {
+                        drop(state);
+                        self.drained.notify_waiters();
                         return Some(frame);
                     }
                 }
@@ -243,6 +295,76 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// One open server-side channel: the input to its gateway connection and the task serving it.
+struct InboundChannel {
+    sender: mpsc::UnboundedSender<Vec<u8>>,
+    load: Arc<InboundLoad>,
+    /// While over budget: the `written` total last seen and when it was first seen.
+    behind_since: Option<(u64, Instant)>,
+    task: Option<tokio::task::AbortHandle>,
+}
+
+/// Bytes queued toward one gateway connection and the total it has taken so far.
+#[derive(Default)]
+struct InboundLoad {
+    queued: AtomicUsize,
+    written: AtomicU64,
+}
+
+impl InboundChannel {
+    fn new(sender: mpsc::UnboundedSender<Vec<u8>>, load: Arc<InboundLoad>) -> Self {
+        Self {
+            sender,
+            load,
+            behind_since: None,
+            task: None,
+        }
+    }
+
+    /// Whether `len` more bytes may be queued at `now`; false means the gateway stopped
+    /// reading and the channel must be reset.
+    fn admit(&mut self, len: usize, now: Instant) -> bool {
+        let queued = self.load.queued.load(Ordering::Acquire) + len;
+        if queued > CHANNEL_INBOUND_MAX {
+            return false;
+        }
+        if queued <= CHANNEL_INBOUND_BUDGET {
+            self.behind_since = None;
+            return true;
+        }
+        let written = self.load.written.load(Ordering::Acquire);
+        match self.behind_since {
+            Some((seen, since)) if seen == written => {
+                now.saturating_duration_since(since) < CHANNEL_INBOUND_STALL
+            }
+            // Newly behind, or the gateway took bytes since the last look: it is draining.
+            _ => {
+                self.behind_since = Some((written, now));
+                true
+            }
+        }
+    }
+}
+
+type InboundChannels = Arc<Mutex<HashMap<u32, InboundChannel>>>;
+
+/// Ends a served mux on every exit, including when its future is dropped: channel inputs
+/// close and the outbound queue refuses further frames.
+struct MuxTeardown {
+    queue: Arc<FairQueue>,
+    channels: InboundChannels,
+}
+
+impl Drop for MuxTeardown {
+    fn drop(&mut self) {
+        self.channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.queue.mark_dead();
+    }
+}
+
 pub async fn serve_mux<S, G, F, Fut>(
     secure: SecureStream<S>,
     connect_gateway: F,
@@ -264,9 +386,15 @@ where
     ));
     let _writer_abort = AbortOnDrop(writer_task.abort_handle());
 
-    let channels: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let channels: InboundChannels = Arc::new(Mutex::new(HashMap::new()));
     let connect_gateway = Arc::new(connect_gateway);
+    let teardown = MuxTeardown {
+        queue: Arc::clone(&queue),
+        channels: Arc::clone(&channels),
+    };
+    // Channel tasks live only as long as the mux: dropping the set aborts each of them, and
+    // with it the gateway connection (and any exec child) the channel was serving.
+    let mut channel_tasks = tokio::task::JoinSet::new();
 
     let read_result = loop {
         let raw = match tokio::time::timeout(
@@ -303,13 +431,15 @@ where
                 if channel == 0 {
                     continue;
                 }
-                let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CHANNEL_INBOUND_SLOTS);
+                while channel_tasks.try_join_next().is_some() {}
+                let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                let load = Arc::new(InboundLoad::default());
                 let admitted = {
                     let mut map = channels.lock().unwrap_or_else(|p| p.into_inner());
                     if map.len() >= RELAY_MUX_MAX_CHANNELS || map.contains_key(&channel) {
                         false
                     } else {
-                        map.insert(channel, tx);
+                        map.insert(channel, InboundChannel::new(tx, Arc::clone(&load)));
                         true
                     }
                 };
@@ -321,65 +451,88 @@ where
                     continue;
                 }
                 let connect = Arc::clone(&connect_gateway);
-                let queue = Arc::clone(&queue);
-                let channels = Arc::clone(&channels);
-                tokio::spawn(async move {
+                let task_queue = Arc::clone(&queue);
+                let task_channels = Arc::clone(&channels);
+                let task = channel_tasks.spawn(async move {
                     let Ok(gateway) = connect().await else {
-                        channels
+                        task_channels
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .remove(&channel);
-                        queue.push_channel_frame(
+                        task_queue.push_channel_frame(
                             channel,
                             encode_mux_frame(channel, MuxKind::Close, &[]),
                         );
                         return;
                     };
                     let (mut gw_rx, mut gw_tx) = tokio::io::split(gateway);
-                    let to_gateway = tokio::spawn(async move {
-                        while let Some(bytes) = rx.recv().await {
-                            if gw_tx.write_all(&bytes).await.is_err() {
-                                break;
+                    let to_gateway = AbortOnDrop(
+                        tokio::spawn(async move {
+                            while let Some(bytes) = rx.recv().await {
+                                if gw_tx.write_all(&bytes).await.is_err() {
+                                    break;
+                                }
+                                load.queued.fetch_sub(bytes.len(), Ordering::AcqRel);
+                                load.written.fetch_add(bytes.len() as u64, Ordering::AcqRel);
                             }
-                        }
-                        let _ = gw_tx.shutdown().await;
-                    });
+                            let _ = gw_tx.shutdown().await;
+                        })
+                        .abort_handle(),
+                    );
                     let mut buf = vec![0u8; RELAY_MUX_SEGMENT];
-                    loop {
+                    // The gateway is read only while this channel's queued output is under
+                    // budget, so a slow relay pushes back on the gateway instead of the heap.
+                    while task_queue.wait_for_budget(channel).await {
                         match gw_rx.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if !queue.push_data(channel, &buf[..n]) {
+                                if !task_queue.push_data(channel, &buf[..n]) {
                                     break;
                                 }
                             }
                         }
                     }
-                    to_gateway.abort();
-                    channels
+                    drop(to_gateway);
+                    task_channels
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&channel);
-                    queue.push_channel_frame(
+                    task_queue.push_channel_frame(
                         channel,
                         encode_mux_frame(channel, MuxKind::Close, &[]),
                     );
                 });
-            }
-            MuxKind::Data => {
-                let sender = channels
+                if let Some(entry) = channels
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&channel)
-                    .cloned();
-                if let Some(sender) = sender {
-                    if sender.send(payload.to_vec()).await.is_err() {
-                        channels
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove(&channel);
-                    }
+                    .get_mut(&channel)
+                {
+                    entry.task = Some(task);
                 }
+            }
+            MuxKind::Data => {
+                let mut map = channels.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(entry) = map.get_mut(&channel) else {
+                    continue;
+                };
+                if entry.admit(payload.len(), Instant::now()) {
+                    entry.load.queued.fetch_add(payload.len(), Ordering::AcqRel);
+                    if entry.sender.send(payload.to_vec()).is_err() {
+                        map.remove(&channel);
+                    }
+                    continue;
+                }
+                // The gateway stopped reading this channel. Waiting for it here would stall
+                // Pong and every other channel, so only this channel is reset.
+                if let Some(task) = map.remove(&channel).and_then(|entry| entry.task) {
+                    task.abort();
+                }
+                drop(map);
+                tracing::warn!(
+                    channel,
+                    "relay mux channel reset: its gateway stopped reading"
+                );
+                queue.push_channel_frame(channel, encode_mux_frame(channel, MuxKind::Close, &[]));
             }
             MuxKind::Close => {
                 // Dropping the sender lets `to_gateway` flush and half-close `gw_tx` cleanly.
@@ -391,8 +544,7 @@ where
         }
     };
 
-    channels.lock().unwrap_or_else(|p| p.into_inner()).clear();
-    queue.mark_dead();
+    drop(teardown);
     let _ = writer_task.await;
     read_result
 }

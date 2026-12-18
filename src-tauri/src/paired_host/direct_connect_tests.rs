@@ -94,6 +94,36 @@ async fn unpaid_relay_offer_means_unsupported_not_transport() {
 }
 
 #[tokio::test]
+async fn an_oversized_refusal_body_is_not_read_past_its_bound() {
+    let router = Router::new().route(
+        "/host/abc/api/v1/direct/offer",
+        post(|| async {
+            (
+                StatusCode::PAYMENT_REQUIRED,
+                "x".repeat(MAX_DIRECT_BODY_BYTES * 4),
+            )
+        }),
+    );
+    let base = serve(router).await;
+    let mut response = reqwest::Client::new()
+        .post(offer_url(&base).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        read_capped(&mut response, MAX_DIRECT_BODY_BYTES)
+            .await
+            .unwrap(),
+        None
+    );
+    let err =
+        post_offer::<_, DirectAnswerEnvelope>(&reqwest::Client::new(), &attempt(base), &envelope())
+            .await
+            .unwrap_err();
+    assert_eq!(err, DirectConnectError::Unsupported);
+}
+
+#[tokio::test]
 async fn garbage_answer_is_untrusted() {
     let router = Router::new().route(
         "/host/abc/api/v1/direct/offer",

@@ -28,6 +28,7 @@ import {
   type SendTurnInput,
   type SupervisorChatTransport,
   type ThreadListQuery,
+  type TurnAttachment,
 } from "./supervisorChatTypes";
 
 export * from "./supervisorChatTypes";
@@ -291,6 +292,19 @@ export function phoneChatTransport({ fetch, machineId, bus, pollIntervalMs = PHO
 export function newRequestId(): string {
   const random = globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return `req-${random}`;
+}
+
+/** An image file as a send's attachment: its name, type and bytes as standard base64. */
+export function encodeTurnAttachment(file: File): Promise<TurnAttachment> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error ?? new Error(`Couldn't read ${file.name}`));
+    reader.onload = () => {
+      const url = typeof reader.result === "string" ? reader.result : "";
+      resolve({ name: file.name, mime: file.type, data: url.slice(url.indexOf(",") + 1) });
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 /** The typed client every chat surface uses, over either transport. */

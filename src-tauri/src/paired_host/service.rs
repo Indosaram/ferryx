@@ -761,6 +761,7 @@ impl PairedHostService {
         for (host_id, generation) in &change.superseded {
             stop_direct(&GLOBAL_DIRECT_ROUTES, host_id, generation.0);
             super::relay_mux::evict_generation(host_id, generation.0);
+            super::secure_http::evict_sessions(host_id, Some(generation.0));
             self.drop_reachability(host_id);
             if let Ok(mut platform) = self.platform.lock() {
                 platform.remove(host_id);
@@ -914,6 +915,7 @@ impl PairedHostService {
         // Synchronously drop the forgotten credential's direct worker and route.
         stop_direct(&GLOBAL_DIRECT_ROUTES, &host_id_clone, expected.0);
         super::relay_mux::evict_host(&host_id_clone);
+        super::secure_http::evict_sessions(&host_id_clone, None);
         self.drop_reachability(&host_id_clone);
         self.authority_changed(&host_id_clone);
         if let Some(sink) = &self.event_sink {
@@ -974,6 +976,7 @@ impl PairedHostService {
             // Only the revoked (captured) generation is stopped; a newer worker survives.
             stop_direct(&GLOBAL_DIRECT_ROUTES, &host_id, generation.0);
             super::relay_mux::evict_generation(&host_id, generation.0);
+            super::secure_http::evict_sessions(&host_id, Some(generation.0));
             let generation = view.generation.0.to_string();
             if let Some(sink) = &self.event_sink {
                 sink(InventoryChangeEvent {

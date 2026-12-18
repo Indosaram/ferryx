@@ -83,6 +83,81 @@ fn published_name(_path: &Path) -> Option<PublishedName> {
     None
 }
 
+/// Removes `path` only while it still names the socket `published` recorded.
+///
+/// A newer forward for the same name re-binds the path to a fresh inode, and that listener is
+/// the one a caller reaches; removing by name would orphan it.
+fn unpublish(path: &Path, published: Option<PublishedName>) {
+    let still_published_here = match published {
+        Some(published) => published_name(path) == Some(published),
+        None => true,
+    };
+    if still_published_here {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Whether a failed `accept` means the listening socket itself is unusable, rather than one
+/// connection that could not be taken (EMFILE, ENFILE, ENOBUFS, ECONNABORTED, EINTR, ...).
+fn listener_closed(error: &std::io::Error) -> bool {
+    // EINVAL: the socket is no longer listening.
+    if error.kind() == std::io::ErrorKind::InvalidInput {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK))
+    }
+    #[cfg(windows)]
+    {
+        // WSAEBADF, WSAENOTSOCK
+        matches!(error.raw_os_error(), Some(10009 | 10038))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Accepts connections until the listener is really closed.
+///
+/// A failed `accept` usually loses only that one connection: EMFILE clears as soon as another
+/// connection closes, and ECONNABORTED is a peer that gave up in the backlog. Ending the loop on
+/// it would leave the published name or origin in place with nothing serving it, so later callers
+/// would connect and hang. The listener is left alone for a pause that grows to 640 ms instead
+/// of spinning on a descriptor shortage, and the first failure of a run (and every power of two
+/// after it) is logged. Returns only when `listener_closed` says the socket itself is gone.
+pub(crate) async fn accept_until_closed<S, A, Fut, C>(
+    forward: &'static str,
+    mut accept: A,
+    mut on_connection: C,
+) where
+    A: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<S>>,
+    C: FnMut(S),
+{
+    let mut failures: u32 = 0;
+    loop {
+        match accept().await {
+            Ok(stream) => {
+                failures = 0;
+                on_connection(stream);
+            }
+            Err(error) if listener_closed(&error) => {
+                tracing::warn!(forward, %error, "forward listener closed; no longer accepting");
+                return;
+            }
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                if failures == 1 || failures.is_power_of_two() {
+                    tracing::warn!(forward, %error, failures, "forward accept failed; retrying");
+                }
+                tokio::time::sleep(Duration::from_millis(10u64 << failures.min(6))).await;
+            }
+        }
+    }
+}
+
 /// A listening local socket, removed when this value drops.
 ///
 /// The listener task is aborted on drop, so a caller that abandons the forward does not leave a
@@ -104,16 +179,7 @@ impl SocketForward {
 impl Drop for SocketForward {
     fn drop(&mut self) {
         self.task.abort();
-        // A newer forward for the same name has re-bound the path by now, and that listener is
-        // the one a caller reaches. Removing by name would orphan it, so the entry goes only if
-        // it still resolves to the socket bound here.
-        let still_published_here = match self.published {
-            Some(published) => published_name(&self.path) == Some(published),
-            None => true,
-        };
-        if still_published_here {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        unpublish(&self.path, self.published);
     }
 }
 
@@ -146,26 +212,33 @@ pub async fn listen(
     // from one a later forward for the same name has since published.
     let published = published_name(&path);
 
+    let task_path = path.clone();
     let task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let client = client.clone();
-            let service = service.clone();
-            let host_id = host_id.clone();
-            tokio::spawn(async move {
-                // Every accepted connection gets its own authenticated session: one wedged
-                // caller must not stall the next, and a revocation cancels all of them at once.
-                let Ok(forward) = client
-                    .attach_socket_forward(&service, host_id, generation)
-                    .await
-                else {
-                    return;
-                };
-                let _ = carry(stream, forward).await;
-            });
-        }
+        let bound = &listener;
+        accept_until_closed(
+            "cloud-socket",
+            move || async move { bound.accept().await.map(|(stream, _)| stream) },
+            move |stream| {
+                let client = client.clone();
+                let service = service.clone();
+                let host_id = host_id.clone();
+                tokio::spawn(async move {
+                    // Every accepted connection gets its own authenticated session: one wedged
+                    // caller must not stall the next, and a revocation cancels all of them at
+                    // once.
+                    let Ok(forward) = client
+                        .attach_socket_forward(&service, host_id, generation)
+                        .await
+                    else {
+                        return;
+                    };
+                    let _ = carry(stream, forward).await;
+                });
+            },
+        )
+        .await;
+        // Nothing serves the name any more: a caller must get a refused connect, not a hang.
+        unpublish(&task_path, published);
     });
     Ok(SocketForward {
         path,
@@ -177,14 +250,24 @@ pub async fn listen(
 /// Copies bytes between one accepted connection and the host's socket.
 ///
 /// The encrypted session is already established by `attach_socket_forward`, so this is a plain
-/// byte copy in both directions and ends when either side closes.
+/// byte copy in both directions. It ends when either side closes, or when the lease is
+/// cancelled: a revoke, forget or re-pair must not leave a connection running on a retired
+/// credential.
 #[cfg(unix)]
 async fn carry(local: tokio::net::UnixStream, forward: PairedSocketForward) -> std::io::Result<()> {
     use crate::remote::attach_crypto::WebSocketByteStream;
+    let mut cancelled = forward.lease.cancellation();
+    if *cancelled.borrow_and_update() {
+        return Ok(());
+    }
     let mut local = local;
     let mut remote = WebSocketByteStream::new(forward.socket);
-    tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
-    Ok(())
+    tokio::select! {
+        biased;
+        // A closed sender means the lease's host left the inventory: cancelled as well.
+        _ = cancelled.changed() => Ok(()),
+        copied = tokio::io::copy_bidirectional(&mut local, &mut remote) => copied.map(|_| ()),
+    }
 }
 
 /// Proves the forwarded socket answers RPC, not just that a socket exists.
@@ -370,5 +453,49 @@ mod tests {
         let reply = probe(&path).await.expect("a JSON reply is ready");
         assert!(reply.contains("protocol"));
         server.await.unwrap();
+    }
+
+    /// EMFILE or a peer that gave up in the backlog loses one connection, not the forward: the
+    /// loop must keep serving after it and stop only once the listener itself is gone.
+    #[tokio::test(start_paused = true)]
+    async fn an_accept_error_keeps_the_forward_serving_until_the_listener_closes() {
+        let mut script = vec![
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+            Err(std::io::Error::other("too many open files")),
+            Ok(7u32),
+            Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        ]
+        .into_iter();
+        let mut accepted = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            accept_until_closed(
+                "test",
+                || std::future::ready(script.next().expect("the loop must stop")),
+                |stream| accepted.push(stream),
+            ),
+        )
+        .await
+        .expect("a closed listener ends the loop");
+        assert_eq!(accepted, vec![7]);
+    }
+
+    #[test]
+    fn only_a_dead_listening_socket_counts_as_closed() {
+        assert!(listener_closed(&std::io::Error::from(
+            std::io::ErrorKind::InvalidInput
+        )));
+        assert!(!listener_closed(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionAborted
+        )));
+        #[cfg(unix)]
+        {
+            assert!(listener_closed(&std::io::Error::from_raw_os_error(
+                libc::EBADF
+            )));
+            assert!(!listener_closed(&std::io::Error::from_raw_os_error(
+                libc::EMFILE
+            )));
+        }
     }
 }

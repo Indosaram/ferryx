@@ -72,8 +72,9 @@ async fn forward_browser_context(
             };
         }
     };
-    let Some(host) = crate::cli::exec::resolve_host(&known, &host_id) else {
-        return unknown_host(&host_id);
+    let host = match crate::cli::host_ref::resolve_host(&known, &host_id) {
+        Ok(host) => host,
+        Err(miss) => return host_miss(miss),
     };
     let request = crate::paired_host::client::OperationRequest {
         host_id: host.host_id,
@@ -215,14 +216,16 @@ fn browser_operation(ctx: BrowserCommandContext) -> crate::paired_host::client::
     }
 }
 
-/// The refusal for a token that names no paired host. The token is resolved by
-/// `cli::exec::resolve_host` (host id, display label or machine id), so `ferryx <name>
-/// capabilities` and `ferryx-cli exec --host <name>` accept the same names.
-fn unknown_host(name: &str) -> DaemonResponse {
+/// The refusal for a token that names no single paired host. The token is resolved by
+/// `cli::host_ref::resolve_host` (host id, display label or machine id), so `ferryx <name>
+/// capabilities` and `ferryx-cli exec --host <name>` accept the same names; an ambiguous name
+/// carries its candidates in the details.
+fn host_miss(miss: crate::cli::host_ref::HostMiss) -> DaemonResponse {
+    let details = miss.details();
     DaemonResponse::Error {
-        code: Some("NOT_FOUND".into()),
-        message: format!("no paired host is named {name}"),
-        details: None,
+        code: Some(miss.code.into()),
+        message: miss.message,
+        details,
     }
 }
 
@@ -247,8 +250,9 @@ pub(crate) async fn forward_capabilities(
             }
         }
     };
-    let Some(host) = crate::cli::exec::resolve_host(&known, &host_id) else {
-        return unknown_host(&host_id);
+    let host = match crate::cli::host_ref::resolve_host(&known, &host_id) {
+        Ok(host) => host,
+        Err(miss) => return host_miss(miss),
     };
     let request = crate::paired_host::client::OperationRequest {
         host_id: host.host_id,
@@ -348,10 +352,10 @@ mod tests {
             host("h-2", "maho-mac", "m-2"),
         ];
         for name in ["h-2", "maho-mac", "m-2"] {
-            let found = crate::cli::exec::resolve_host(&known, name).expect(name);
+            let found = crate::cli::host_ref::resolve_host(&known, name).expect(name);
             assert_eq!(found.host_id, "h-2", "{name}");
         }
-        assert!(crate::cli::exec::resolve_host(&known, "nobody").is_none());
+        assert!(crate::cli::host_ref::resolve_host(&known, "nobody").is_err());
     }
 
     /// 12a: an unknown name still answers NOT_FOUND with the message it had before.

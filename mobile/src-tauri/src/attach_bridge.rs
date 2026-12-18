@@ -7,8 +7,9 @@
 //!   deleted. Host builds (unit tests) keep a `0600` file in the data directory. Only its public
 //!   half ever leaves Rust (`get_client_attach_public_key`, for account device registration).
 //! - The machine attach pin store (`machine-attach-pins.json`, `0600`): the first proven key for a
-//!   machine is kept, and a later request naming a different key fails with `MACHINE_KEY_CHANGED`
-//!   before anything is dialed.
+//!   machine is kept with its enrollment epoch. A later request naming a different key fails with
+//!   `MACHINE_KEY_CHANGED` before anything is dialed, unless it comes with a strictly newer epoch
+//!   (a re-enrollment), as the page's own pin (`verifyMachineAttachKeyPin`) allows.
 //! - [`open_authenticated_stream`]: dials the relay's opaque tunnel (`wss://<relay>/tunnel/opaque/
 //!   <session>`) or a direct route and completes the real `ferryx_attach_core` Noise IK handshake.
 //! - `native_direct_probe`: the authenticated route race of `ui/src/remote/attachTunnel.ts`.
@@ -340,11 +341,45 @@ mod platform {
     }
 }
 
+/// One machine's pin: the attach key a handshake proved, and the enrollment epoch it was proven at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MachinePin {
+    enrollment_epoch: String,
+    attach_public_key: String,
+}
+
+/// A stored pin. Before pins carried an epoch the file held a bare key: such an entry is read as a
+/// pin of unknown epoch (no epoch is newer than it) and rewritten with the epoch of the next
+/// handshake that proves the same key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredPin {
+    Current(MachinePin),
+    Legacy(String),
+}
+
+impl StoredPin {
+    fn key(&self) -> &str {
+        match self {
+            Self::Current(pin) => &pin.attach_public_key,
+            Self::Legacy(key) => key,
+        }
+    }
+
+    fn epoch(&self) -> Option<&str> {
+        match self {
+            Self::Current(pin) => Some(&pin.enrollment_epoch),
+            Self::Legacy(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PinStore {
     #[serde(default)]
-    pins: BTreeMap<String, String>,
+    pins: BTreeMap<String, StoredPin>,
 }
 
 fn read_pins(path: &Path) -> Result<PinStore, BridgeError> {
@@ -355,28 +390,77 @@ fn read_pins(path: &Path) -> Result<PinStore, BridgeError> {
     }
 }
 
-/// Refuses a key that differs from the one already pinned for `machine_id`.
-pub fn check_pin(dir: &Path, machine_id: &str, key: &str) -> Result<(), BridgeError> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    match read_pins(&dir.join(PINS_FILE))?.pins.get(machine_id) {
-        Some(pinned) if pinned != key => Err(BridgeError::MachineKeyChanged),
-        _ => Ok(()),
+/// Whether `next` is a strictly newer enrollment epoch than `pinned`: numerically for canonical
+/// decimals, otherwise any different value (the rule of `isNewerEpoch` in `accountSession.ts`).
+fn is_newer_epoch(next: &str, pinned: &str) -> bool {
+    fn decimal(value: &str) -> bool {
+        !value.is_empty()
+            && value.bytes().all(|byte| byte.is_ascii_digit())
+            && (value == "0" || !value.starts_with('0'))
+    }
+    if decimal(next) && decimal(pinned) {
+        return (next.len(), next) > (pinned.len(), pinned);
+    }
+    next != pinned
+}
+
+/// Whether `key` proven at `epoch` may stand in for what is pinned: the same key always may, a
+/// different one only with a strictly newer epoch than the pin's.
+fn pin_allows(pinned: Option<&StoredPin>, epoch: &str, key: &str) -> bool {
+    match pinned {
+        None => true,
+        Some(pin) if pin.key() == key => true,
+        Some(pin) => pin.epoch().is_some_and(|pinned_epoch| is_newer_epoch(epoch, pinned_epoch)),
     }
 }
 
-/// Pins a key the handshake just proved (trust on first use); an existing different pin wins.
-pub fn record_pin(dir: &Path, machine_id: &str, key: &str) -> Result<(), BridgeError> {
+/// Refuses a key that differs from the one pinned for `machine_id` unless `epoch` is newer.
+pub fn check_pin(dir: &Path, machine_id: &str, epoch: &str, key: &str) -> Result<(), BridgeError> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if pin_allows(read_pins(&dir.join(PINS_FILE))?.pins.get(machine_id), epoch, key) {
+        Ok(())
+    } else {
+        Err(BridgeError::MachineKeyChanged)
+    }
+}
+
+/// Pins a key the handshake just proved at `epoch` (trust on first use). An existing different
+/// pin wins unless `epoch` is newer; the same key keeps the newest epoch it was proven at.
+pub fn record_pin(dir: &Path, machine_id: &str, epoch: &str, key: &str) -> Result<(), BridgeError> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let path = dir.join(PINS_FILE);
     let mut store = read_pins(&path)?;
-    match store.pins.get(machine_id) {
-        Some(pinned) if pinned == key => return Ok(()),
-        Some(_) => return Err(BridgeError::MachineKeyChanged),
-        None => {}
+    let pinned = store.pins.get(machine_id);
+    if !pin_allows(pinned, epoch, key) {
+        return Err(BridgeError::MachineKeyChanged);
     }
-    store.pins.insert(machine_id.to_owned(), key.to_owned());
-    let bytes = serde_json::to_vec_pretty(&store).map_err(|_| BridgeError::StoreFailed)?;
-    write_private(&path, &bytes).map_err(|_| BridgeError::StoreFailed)
+    let unchanged = matches!(
+        pinned,
+        Some(StoredPin::Current(pin))
+            if pin.attach_public_key == key && !is_newer_epoch(epoch, &pin.enrollment_epoch)
+    );
+    if unchanged {
+        return Ok(());
+    }
+    let pin = MachinePin { enrollment_epoch: epoch.to_owned(), attach_public_key: key.to_owned() };
+    store.pins.insert(machine_id.to_owned(), StoredPin::Current(pin));
+    write_pins(&path, &store)
+}
+
+/// Forgets the pin for `machine_id`, so the next proven key is trusted on first use again.
+pub fn clear_pin(dir: &Path, machine_id: &str) -> Result<(), BridgeError> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = dir.join(PINS_FILE);
+    let mut store = read_pins(&path)?;
+    if store.pins.remove(machine_id).is_none() {
+        return Ok(());
+    }
+    write_pins(&path, &store)
+}
+
+fn write_pins(path: &Path, store: &PinStore) -> Result<(), BridgeError> {
+    let bytes = serde_json::to_vec_pretty(store).map_err(|_| BridgeError::StoreFailed)?;
+    write_private(path, &bytes).map_err(|_| BridgeError::StoreFailed)
 }
 
 /// Where a tunnel goes and which machine identity it must prove.
@@ -589,7 +673,12 @@ pub async fn probe_direct_route(
     identity: &AttachIdentity,
     request: &NativeDirectProbeRequest,
 ) -> NativeDirectProbeResponse {
-    if let Err(error) = check_pin(store_dir, &request.machine_id, &request.machine_attach_public_key) {
+    if let Err(error) = check_pin(
+        store_dir,
+        &request.machine_id,
+        &request.enrollment_epoch,
+        &request.machine_attach_public_key,
+    ) {
         return NativeDirectProbeResponse::failed(error);
     }
     let params = StreamParams {
@@ -606,7 +695,12 @@ pub async fn probe_direct_route(
         Ok(mut secure) => {
             let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let _ = secure.inner.shutdown().await;
-            if let Err(error) = record_pin(store_dir, &request.machine_id, &request.machine_attach_public_key) {
+            if let Err(error) = record_pin(
+                store_dir,
+                &request.machine_id,
+                &request.enrollment_epoch,
+                &request.machine_attach_public_key,
+            ) {
                 return NativeDirectProbeResponse::failed(error);
             }
             NativeDirectProbeResponse {
@@ -629,6 +723,23 @@ pub async fn native_direct_probe(
         Ok((dir, identity)) => probe_direct_route(&dir, &identity, &request).await,
         Err(error) => NativeDirectProbeResponse::failed(error),
     }
+}
+
+/// Forgets this phone's pin for `machine_id`. The page calls it only when the user chooses to
+/// sign in again after `MACHINE_KEY_CHANGED`, which is their decision to trust the machine anew.
+#[tauri::command]
+pub async fn clear_machine_attach_pin(
+    app: tauri::AppHandle,
+    machine_id: String,
+) -> Result<(), CommandError> {
+    if !is_identifier(&machine_id) {
+        return Err(BridgeError::InvalidRequest.into());
+    }
+    let dir = attach_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || clear_pin(&dir, &machine_id))
+        .await
+        .map_err(|_| CommandError::from(BridgeError::StoreFailed))?
+        .map_err(CommandError::from)
 }
 
 #[cfg(test)]
@@ -697,12 +808,63 @@ mod tests {
     #[test]
     fn a_pinned_machine_key_never_silently_changes() {
         let dir = tempfile::tempdir().expect("temp");
-        assert_eq!(check_pin(dir.path(), "m1", "key-a"), Ok(()));
-        record_pin(dir.path(), "m1", "key-a").expect("pin");
-        assert_eq!(check_pin(dir.path(), "m1", "key-a"), Ok(()));
-        assert_eq!(check_pin(dir.path(), "m1", "key-b"), Err(BridgeError::MachineKeyChanged));
-        assert_eq!(record_pin(dir.path(), "m1", "key-b"), Err(BridgeError::MachineKeyChanged));
-        assert_eq!(check_pin(dir.path(), "m2", "key-b"), Ok(()));
+        assert_eq!(check_pin(dir.path(), "m1", "1", "key-a"), Ok(()));
+        record_pin(dir.path(), "m1", "1", "key-a").expect("pin");
+        assert_eq!(check_pin(dir.path(), "m1", "1", "key-a"), Ok(()));
+        assert_eq!(check_pin(dir.path(), "m1", "1", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(record_pin(dir.path(), "m1", "1", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(check_pin(dir.path(), "m2", "1", "key-b"), Ok(()));
+    }
+
+    #[test]
+    fn a_new_key_is_accepted_only_with_a_strictly_newer_enrollment_epoch() {
+        let dir = tempfile::tempdir().expect("temp");
+        record_pin(dir.path(), "m1", "9", "key-a").expect("pin");
+
+        // The same or an older epoch never replaces the key, and decimals compare by value.
+        assert_eq!(check_pin(dir.path(), "m1", "9", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(check_pin(dir.path(), "m1", "8", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(record_pin(dir.path(), "m1", "8", "key-b"), Err(BridgeError::MachineKeyChanged));
+
+        // A re-enrollment (epoch 10 > 9) may bring a new key, which then becomes the pin.
+        assert_eq!(check_pin(dir.path(), "m1", "10", "key-b"), Ok(()));
+        record_pin(dir.path(), "m1", "10", "key-b").expect("re-pin");
+        assert_eq!(check_pin(dir.path(), "m1", "10", "key-a"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(check_pin(dir.path(), "m1", "10", "key-b"), Ok(()));
+
+        // The same key proven at an older epoch keeps the newer one.
+        record_pin(dir.path(), "m1", "3", "key-b").expect("same key");
+        assert_eq!(check_pin(dir.path(), "m1", "10", "key-c"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(check_pin(dir.path(), "m1", "11", "key-c"), Ok(()));
+    }
+
+    #[test]
+    fn a_legacy_bare_key_pin_is_migrated_and_cleared_on_request() {
+        let dir = tempfile::tempdir().expect("temp");
+        let legacy = br#"{ "pins": { "m1": "key-a" } }"#;
+        write_private(&dir.path().join(PINS_FILE), legacy).expect("legacy store");
+
+        // A pin of unknown epoch: no epoch can replace its key, but the same key still works.
+        assert_eq!(check_pin(dir.path(), "m1", "99", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(check_pin(dir.path(), "m1", "4", "key-a"), Ok(()));
+
+        // Proving the same key rewrites the entry with its epoch, which later re-enrollments beat.
+        record_pin(dir.path(), "m1", "4", "key-a").expect("migrate");
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(PINS_FILE)).expect("read"))
+                .expect("json");
+        assert_eq!(
+            stored["pins"]["m1"],
+            serde_json::json!({ "enrollmentEpoch": "4", "attachPublicKey": "key-a" })
+        );
+        assert_eq!(check_pin(dir.path(), "m1", "5", "key-b"), Ok(()));
+
+        // Signing in again forgets the pin, so the next proven key is trusted on first use.
+        record_pin(dir.path(), "m2", "1", "key-x").expect("pin m2");
+        clear_pin(dir.path(), "m2").expect("clear");
+        assert_eq!(check_pin(dir.path(), "m2", "1", "key-y"), Ok(()));
+        assert_eq!(check_pin(dir.path(), "m1", "4", "key-b"), Err(BridgeError::MachineKeyChanged));
+        clear_pin(dir.path(), "absent").expect("clearing an absent pin is a no-op");
     }
 
     #[test]
@@ -776,7 +938,10 @@ mod tests {
         let answer = probe_direct_route(store.path(), &device, &changed).await;
         assert_eq!(answer, NativeDirectProbeResponse::failed(BridgeError::Unreachable));
         assert_eq!(serde_json::to_value(&answer).expect("json")["code"], "UNREACHABLE");
-        assert_eq!(check_pin(store.path(), "m2", &generate_attach_identity().public_key), Ok(()));
+        assert_eq!(
+            check_pin(store.path(), "m2", "7", &generate_attach_identity().public_key),
+            Ok(())
+        );
 
         // The first proven key is pinned: a request naming another key never dials.
         let other = generate_attach_identity();
