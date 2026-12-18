@@ -7436,23 +7436,6 @@ mod tests {
         }
     }
 
-    /// The runtime the test daemon serves on. `handle_client`'s unoptimized poll frame is over a
-    /// megabyte, so served on the test's own 2 MiB thread a deep request such as a terminal spawn
-    /// overflows it. The daemon runs the loop on [`DAEMON_WORKER_STACK_BYTES`] workers, and so
-    /// does this fixture.
-    #[cfg(unix)]
-    fn test_daemon_runtime() -> &'static tokio::runtime::Runtime {
-        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-        RUNTIME.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_stack_size(DAEMON_WORKER_STACK_BYTES)
-                .enable_all()
-                .build()
-                .expect("test daemon runtime")
-        })
-    }
-
     /// A daemon serving `config_path` on a private test socket, and an existing-only client of it.
     #[cfg(unix)]
     async fn up_test_daemon(
@@ -7463,15 +7446,13 @@ mod tests {
         tokio::task::JoinHandle<()>,
     ) {
         let socket_path = dir.join("daemon.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
         let server = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
             Some(dir.join("remote-config.json")),
             Some(dir.join("remote-auth.json")),
         ));
         let serving = Arc::clone(&server);
-        let task = test_daemon_runtime().spawn(async move {
-            let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 tokio::spawn(Arc::clone(&serving).handle_client(stream));
             }
