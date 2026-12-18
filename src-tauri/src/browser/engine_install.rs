@@ -2001,8 +2001,13 @@ mod tests {
         assert_eq!(active_dir(data.path()), Some(installed));
     }
 
+    /// `InstallGuard` is process-wide, so every test that can take it holds this first; parallel
+    /// tests would otherwise see each other's install as `Busy`.
+    static INSTALL_SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn only_one_install_runs_at_a_time() {
+        let _serial = INSTALL_SERIAL.lock();
         let guard = InstallGuard::acquire().expect("first");
         assert!(matches!(InstallGuard::acquire(), Err(InstallError::Busy)));
         drop(guard);
@@ -2086,6 +2091,7 @@ mod tests {
 
     #[test]
     fn a_bundled_payload_installs_without_a_network_call() {
+        let _serial = INSTALL_SERIAL.lock();
         let data = tempfile::tempdir().expect("tempdir");
         let zip = zip_of(&[("engine.exe", b"bin"), ("locales/en-US.pak", b"pak")]);
         let (_root, resources) = bundle_root(&zip);
@@ -2109,6 +2115,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_or_stale_bundled_payload_is_refused_and_installs_nothing() {
+        let _serial = INSTALL_SERIAL.lock();
         let zip = zip_of(&[("engine.exe", b"bin")]);
         // A payload whose bytes no longer match the signed manifest's sha256: the bundle was
         // tampered with after staging.
@@ -2161,6 +2168,7 @@ mod tests {
 
     #[test]
     fn a_removed_engine_stays_removed_until_an_explicit_install() {
+        let _serial = INSTALL_SERIAL.lock();
         // Given: a fresh install (no engine, no marker) and a build carrying the bundled engine.
         let data = tempfile::tempdir().expect("tempdir");
         let (_root, resources) = bundle_root(&zip_of(&[("engine.exe", b"bin")]));
@@ -2206,6 +2214,7 @@ mod tests {
 
     #[test]
     fn a_bundled_payload_never_replaces_an_active_engine() {
+        let _serial = INSTALL_SERIAL.lock();
         let data = tempfile::tempdir().expect("tempdir");
         let installed = unpack(
             &zip_of(&[("engine.exe", b"v1")]),
