@@ -10927,10 +10927,12 @@ impl DaemonServer {
                         if startup.is_some() {
                             daemon_error("Local split does not accept agent startup")
                         } else {
-                            match self.session_service.create_split(&client_request_id,
+                            // Box::pin keeps the spawn futures out of the request-loop frame: inline they are
+                            // moved through its stack, which overflowed a 2 MiB Windows debug test thread.
+                            match Box::pin(self.session_service.create_split(&client_request_id,
                                 &workspace_id,
                                 super::session_service::SpawnOptions { worktree, cwd, cols, rows, shell },
-                                envelope, self.epoch).await {
+                                envelope, self.epoch)).await {
                                 Ok(crate::daemon::protocol::SplitOperationResult::Created {
                                     session_id, daemon_epoch, session, ..
                                 }) => DaemonResponse::SpawnOk { session_id, epoch: daemon_epoch, session: *session },
@@ -10940,15 +10942,14 @@ impl DaemonServer {
                             }
                         }
                     } else {
-                    let res = self.session_service
-                        .handle_spawn_requested(
-                            &client_request_id,
-                            &workspace_id,
-                            super::session_service::SpawnOptions { worktree, cwd, cols, rows, shell },
-                            startup,
-                            requested_session_id,
-                        )
-                        .await;
+                    let res = Box::pin(self.session_service.handle_spawn_requested(
+                        &client_request_id,
+                        &workspace_id,
+                        super::session_service::SpawnOptions { worktree, cwd, cols, rows, shell },
+                        startup,
+                        requested_session_id,
+                    ))
+                    .await;
                     match res {
                         Ok(session_id) => match self.handle_describe_session(&session_id) {
                             DaemonResponse::DescribeSessionOk { session, .. } => {
