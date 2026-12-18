@@ -28,12 +28,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { hostTriple } from "../fetch-mhc.mjs";
-import { assetUrl, engineVersion, platformKey, sha256File, verifyManifestSignature, REPO_ROOT } from "./release-engine.mjs";
+import { assetUrl, engineVersion, platformKey, sha256File, trustedManifestKeys, verifyManifestSignature, REPO_ROOT } from "./release-engine.mjs";
 
 export const RESOURCE_DIR = join(REPO_ROOT, "src-tauri", "resources", "browser-engine");
 export const PAYLOAD_ROOT = join(RESOURCE_DIR, "payload");
-/** The release key, TRUSTED_MANIFEST_KEYS in engine_install.rs; the private half never ships. */
-export const PUBLIC_KEY = "E4hDSjwJ9pydchacNAataX+j2/nWHaZ3csiXV7VrTKs=";
 export const MANIFEST_PLATFORMS = Object.freeze(["macos-aarch64", "windows-x86_64", "linux-x86_64", "linux-aarch64"]);
 
 /** The manifest platform key for a cargo target triple. */
@@ -94,13 +92,17 @@ async function asBytes(fetched) {
   throw new Error("fetchImpl must return a Buffer or a Response-like");
 }
 
-/** Downloads and ed25519-verifies the published manifest; returns the parsed manifest. */
-export async function fetchManifest(version, { fetchImpl = fetchBytes, publicKey = PUBLIC_KEY } = {}) {
+/**
+ * Downloads and ed25519-verifies the published manifest; returns the parsed manifest. The
+ * signature has to verify with one of the keys the app compiles in (TRUSTED_MANIFEST_KEYS in
+ * engine_install.rs, read from the source so the two never drift apart across a key rotation).
+ */
+export async function fetchManifest(version, { fetchImpl = fetchBytes, publicKeys = trustedManifestKeys() } = {}) {
   const url = assetUrl(version, "manifest.json");
   const bytes = await asBytes(await fetchImpl(url));
   const signature = (await asBytes(await fetchImpl(`${url}.sig`))).toString("utf8");
-  if (!verifyManifestSignature(bytes, signature, publicKey)) {
-    throw new Error("manifest.json.sig does not verify with the bundled release key");
+  if (!publicKeys.some((publicKey) => verifyManifestSignature(bytes, signature, publicKey))) {
+    throw new Error("manifest.json.sig does not verify with any key in TRUSTED_MANIFEST_KEYS");
   }
   const manifest = JSON.parse(bytes.toString("utf8"));
   // The staging target dir is gitignored; only the record the bootstrap verifies is written.
@@ -138,9 +140,9 @@ async function downloadTo(url, dest, artifact, fetchImpl = fetchBytes) {
  * the signed manifest is kept (idempotent re-runs of a release assemble); anything else is
  * replaced. `check` re-verifies what is staged and stages nothing.
  */
-export async function stageEngine({ platform, dest = PAYLOAD_ROOT, check = false, fetchImpl, publicKey } = {}) {
+export async function stageEngine({ platform, dest = PAYLOAD_ROOT, check = false, fetchImpl, publicKeys } = {}) {
   const version = engineVersion();
-  const manifest = await fetchManifest(version, { fetchImpl, publicKey });
+  const manifest = await fetchManifest(version, { fetchImpl, publicKeys });
   if (manifest.version !== version) {
     throw new Error(`engine manifest is for ${manifest.version}, this build needs ${version}`);
   }

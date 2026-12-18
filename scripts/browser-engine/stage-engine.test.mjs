@@ -110,7 +110,7 @@ test("stageEngine stages a zip that matches the signed manifest and writes the r
     platform: "linux-x86_64",
     dest: scratch.dir,
     fetchImpl: fetchFor({ manifest, signature, archives: { "linux-x86_64": zip } }),
-    publicKey: TEST_PUBLIC_KEY,
+    publicKeys: [TEST_PUBLIC_KEY],
   });
   const { zip: stagedZip, record } = payloadFiles(result.dir);
   assert.equal(result.staged, true);
@@ -136,7 +136,7 @@ test("stageEngine refuses a download that does not match the signed manifest's s
       platform: "macos-aarch64",
       dest: scratch.dir,
       fetchImpl: fetchFor({ manifest, signature, archives: { "macos-aarch64": served } }),
-      publicKey: TEST_PUBLIC_KEY,
+      publicKeys: [TEST_PUBLIC_KEY],
     }),
     /sha256/,
   );
@@ -155,7 +155,35 @@ test("stageEngine refuses a manifest whose signature does not verify", async () 
       platform: "windows-x86_64",
       dest: scratch.dir,
       fetchImpl: fetchFor({ manifest, signature: Buffer.alloc(64).toString("base64"), archives: {} }),
-      publicKey: TEST_PUBLIC_KEY,
+      publicKeys: [TEST_PUBLIC_KEY],
+    }),
+    /does not verify/,
+  );
+});
+
+test("stageEngine accepts a manifest signed by any trusted key, as the app does across a key rotation", async () => {
+  const zip = zipBytes("rotated");
+  const { manifest, signature } = signedManifest({
+    platforms: { "windows-x86_64": artifact("windows-x86_64", zip) },
+  });
+  const otherKey = (() => {
+    const der = generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" });
+    return der.subarray(der.length - 32).toString("base64");
+  })();
+  using scratch = tempDir();
+  const result = await stageEngine({
+    platform: "windows-x86_64",
+    dest: scratch.dir,
+    fetchImpl: fetchFor({ manifest, signature, archives: { "windows-x86_64": zip } }),
+    publicKeys: [otherKey, TEST_PUBLIC_KEY],
+  });
+  assert.equal(result.staged, true);
+  await assert.rejects(
+    stageEngine({
+      platform: "windows-x86_64",
+      dest: scratch.dir,
+      fetchImpl: fetchFor({ manifest, signature, archives: { "windows-x86_64": zip } }),
+      publicKeys: [otherKey],
     }),
     /does not verify/,
   );
@@ -176,7 +204,7 @@ test("stageEngine keeps a staged payload that still matches the signed manifest"
     if (url.endsWith(".zip")) archiveFetches += 1;
     return fetchFor({ manifest, signature, archives: {} })(url);
   };
-  const result = await stageEngine({ platform: "linux-aarch64", dest: scratch.dir, fetchImpl, publicKey: TEST_PUBLIC_KEY });
+  const result = await stageEngine({ platform: "linux-aarch64", dest: scratch.dir, fetchImpl, publicKeys: [TEST_PUBLIC_KEY] });
   assert.equal(result.staged, false);
   assert.equal(archiveFetches, 0, "no re-download when the staged payload already matches");
 });
@@ -196,7 +224,7 @@ test("stageEngine replaces a stale staged payload instead of keeping it", async 
     platform: "linux-x86_64",
     dest: scratch.dir,
     fetchImpl: fetchFor({ manifest, signature, archives: { "linux-x86_64": fresh } }),
-    publicKey: TEST_PUBLIC_KEY,
+    publicKeys: [TEST_PUBLIC_KEY],
   });
   assert.equal(result.staged, true);
   assert.deepEqual(readFileSync(join(dir, "engine.zip")), fresh);
@@ -221,7 +249,7 @@ test("stageEngine refuses a manifest for another engine version", async () => {
       platform: "linux-x86_64",
       dest: scratch.dir,
       fetchImpl,
-      publicKey: TEST_PUBLIC_KEY,
+      publicKeys: [TEST_PUBLIC_KEY],
     }),
     /this build needs/,
   );

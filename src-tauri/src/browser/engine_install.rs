@@ -47,10 +47,16 @@ pub const MANIFEST_URL: &str =
 /// `scripts/browser-engine/release-engine.mjs keygen` prints the line to add here; the private
 /// key never enters the repository. Keep the previous key listed for one release when rotating.
 ///
-/// The release key (2026-11-02): private half at
-/// `~/ferryx-releases/engine-signing/engine-release-ed25519.pem` on the owner's Mac; SHA-256 of
-/// the 32 raw public key bytes `0ea02f0520f6f2554d110ad9e5c236919642b62fbb034280a6578f0b95f2465c`.
-pub const TRUSTED_MANIFEST_KEYS: &[&str] = &["E4hDSjwJ9pydchacNAataX+j2/nWHaZ3csiXV7VrTKs="];
+/// - The release key (2026-12-18), which signs `156.2.0-ferryx.3` on: private half at
+///   `~/.config/ferryx/engine-key/engine-manifest.key` on the owner's Mac; SHA-256 of the 32 raw
+///   public key bytes `ac996e2a089a5d6fd26dec3334c17fb6f28e4f4379c33187c40591e62e2721df`.
+/// - The previous release key (2026-11-02), which signed the published `ferryx.1` and `ferryx.2`
+///   manifests; its private half is lost, so it signs nothing new. SHA-256 of its public key
+///   bytes `0ea02f0520f6f2554d110ad9e5c236919642b62fbb034280a6578f0b95f2465c`.
+pub const TRUSTED_MANIFEST_KEYS: &[&str] = &[
+    "jz0m4medX7T8ZT1GUl9Un/jZDhvuRkPogbHeeV4m56M=",
+    "E4hDSjwJ9pydchacNAataX+j2/nWHaZ3csiXV7VrTKs=",
+];
 
 /// A debug build may trust one more key from this variable, so QA can install an engine signed
 /// with a throwaway key. Release builds ignore it.
@@ -1290,30 +1296,43 @@ mod tests {
 
     #[test]
     fn a_manifest_signed_with_the_release_key_verifies_with_the_shipped_key() {
-        // The published browser-engine-156.2.0-ferryx.2 manifest, signed by `release-engine.mjs
-        // manifest` with the release private key (which stays off the repository); checked
-        // against the compiled-in public key only.
-        let manifest = include_bytes!("fixtures/engine-release/manifest.json");
-        let signature = include_str!("fixtures/engine-release/manifest.json.sig");
+        // Published manifests signed by `release-engine.mjs manifest` with a release private key
+        // (which stays off the repository), checked against the compiled-in public keys only:
+        // browser-engine-156.2.0-ferryx.3 (current key) and ferryx.2 (previous key, still listed).
+        let fixtures: [(&[u8], &str); 2] = [
+            (
+                include_bytes!("fixtures/engine-release/manifest.json"),
+                include_str!("fixtures/engine-release/manifest.json.sig"),
+            ),
+            (
+                include_bytes!("fixtures/engine-release-previous/manifest.json"),
+                include_str!("fixtures/engine-release-previous/manifest.json.sig"),
+            ),
+        ];
         let shipped: Vec<VerifyingKey> = TRUSTED_MANIFEST_KEYS
             .iter()
             .filter_map(|key| parse_public_key(key))
             .collect();
-        let parsed =
-            verify_manifest(manifest, signature, &shipped).expect("release signature verifies");
-        // The fixture is a published engine's manifest; it may predate this build's engine.
-        assert!(
-            SUPPORTED_ENGINE_VERSIONS.contains(&parsed.version.as_str()),
-            "{}",
-            parsed.version
-        );
-        assert!(!parsed.platforms.is_empty());
-        let mut tampered = manifest.to_vec();
-        tampered.push(b'\n');
-        assert_eq!(
-            verify_manifest(&tampered, signature, &shipped),
-            Err(InstallError::BadSignature)
-        );
+        let mut versions = Vec::new();
+        for (manifest, signature) in fixtures {
+            let parsed = verify_manifest(manifest, signature, &shipped)
+                .expect("release signature verifies");
+            assert!(
+                SUPPORTED_ENGINE_VERSIONS.contains(&parsed.version.as_str()),
+                "{}",
+                parsed.version
+            );
+            assert!(!parsed.platforms.is_empty());
+            let mut tampered = manifest.to_vec();
+            tampered.push(b'\n');
+            assert_eq!(
+                verify_manifest(&tampered, signature, &shipped),
+                Err(InstallError::BadSignature)
+            );
+            versions.push(parsed.version);
+        }
+        // The current fixture is the manifest this build installs.
+        assert_eq!(versions[0], ENGINE_VERSION);
     }
 
     #[test]
