@@ -39,6 +39,12 @@ pub const CLIENT_BUILD: &str = concat!("ferryx/", env!("CARGO_PKG_VERSION"));
 pub const CLIENT_BUILD_HEADER: &str = "x-ferryx-client-build";
 /// Bound on one allocation + tunnel dial + handshake.
 pub const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The deadline of one establishment that starts now. A caller that may establish more than once
+/// for one request (the mux, then the legacy tunnel) passes the same deadline to every attempt.
+pub fn establish_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + ESTABLISH_TIMEOUT
+}
 /// Bound on a response status line plus headers.
 const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// Bound on an allocation answer.
@@ -659,7 +665,7 @@ async fn dial_direct_attach(
     let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
         .await
         .map_err(|error| format!("direct dial failed: {error}"))?;
-    crate::remote::attach_client::attach_opaque_session(
+    super::attach::attach_handshake(
         ws,
         identity,
         machine_attach_public_key,
@@ -676,6 +682,8 @@ struct StreamTarget<'a> {
     kind: SessionKind,
     display_label: &'a str,
     ssh_host_id: Option<&'a str>,
+    /// When this establishment gives up (see [`establish_deadline`]).
+    deadline: tokio::time::Instant,
 }
 
 async fn establish_stream(
@@ -747,10 +755,16 @@ async fn establish_stream_with_path(
         kind,
         display_label,
         ssh_host_id,
+        deadline,
     } = target;
+    // A caller whose budget is already spent (a mux attempt that timed out before this legacy
+    // fallback) gets TIMEOUT now instead of a fresh dial it cannot wait for.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(ClientError::local("TIMEOUT"));
+    }
     let relay_origin = crate::remote::relay_client::live_relay_url(relay_origin).into_owned();
     let dir = client_attach_dir()?;
-    tokio::time::timeout(ESTABLISH_TIMEOUT, async {
+    tokio::time::timeout_at(deadline, async {
         let mut candidates = attach_candidates(
             host_id,
             &relay_origin,
@@ -803,7 +817,8 @@ async fn establish_stream_with_path(
 
         for candidate in &mut candidates {
             if candidate.path == AttachPath::Relay {
-                candidate.probe_budget = Some(ESTABLISH_TIMEOUT);
+                candidate.probe_budget =
+                    Some(deadline.saturating_duration_since(tokio::time::Instant::now()));
             }
         }
         let identity = Arc::new(
@@ -881,7 +896,7 @@ async fn establish_stream_with_path(
                                     format!("relay tunnel dial failed: {error}"),
                                 );
                             })?;
-                        let attached = crate::remote::attach_client::attach_opaque_session(
+                        let attached = super::attach::attach_handshake(
                             ws,
                             &identity,
                             &pub_key,
@@ -1002,6 +1017,7 @@ impl SecureHttpSession {
                 kind: SessionKind::Http,
                 display_label: "",
                 ssh_host_id: None,
+                deadline: establish_deadline(),
             },
             published_origins,
         )
@@ -1136,12 +1152,17 @@ fn websocket_upgrade_error(error: tungstenite::Error) -> ClientError {
     ClientError::local("HOST_UNAVAILABLE")
 }
 
-async fn open_mux_channel(target: &SecureTarget<'_>) -> Result<OpenChannelOutcome, ClientError> {
+/// Opens one channel on the host's shared mux, dialing it when absent. Waiting on another
+/// caller's dial, the dial itself and the mux handshake all end at `deadline`.
+async fn open_mux_channel(
+    target: &SecureTarget<'_>,
+    deadline: tokio::time::Instant,
+) -> Result<OpenChannelOutcome, ClientError> {
     let key = MuxKey {
         host_id: target.host_id.to_owned(),
         generation: target.generation,
     };
-    relay_mux::open_channel_with(key, || async {
+    let open = relay_mux::open_channel_with(key, || async {
         let (secure, path) = establish_stream_with_path(
             target.http,
             Some(target.host_id),
@@ -1153,15 +1174,21 @@ async fn open_mux_channel(target: &SecureTarget<'_>) -> Result<OpenChannelOutcom
                 kind: SessionKind::Http,
                 display_label: target.display_label,
                 ssh_host_id: target.ssh_host_id,
+                deadline,
             },
             target.published_origins,
         )
         .await
         .map_err(Err)?;
-        let mux = relay_mux::handshake_stream(secure).await.map_err(Ok)?;
+        let mux = tokio::time::timeout_at(deadline, relay_mux::handshake_stream(secure))
+            .await
+            .map_err(|_| Err(ClientError::local("TIMEOUT")))?
+            .map_err(Ok)?;
         Ok((mux, path))
-    })
-    .await
+    });
+    tokio::time::timeout_at(deadline, open)
+        .await
+        .unwrap_or_else(|_| Err(ClientError::local("TIMEOUT")))
 }
 
 pub(crate) async fn mux_http_request(
@@ -1225,8 +1252,13 @@ pub async fn shared_request(
     // so the next caller dials fresh, and answer this request through the legacy per-stream
     // tunnel instead of failing it. A request that may already have reached the host is
     // replayed only when it is idempotent.
+    //
+    // Every establishment below - the mux, its one fresh redial and the legacy tunnel - shares
+    // ONE deadline: a fallback that started its own 30 s after a mux attempt had spent 30 s
+    // outlasted every caller's budget, which then saw TIMEOUT having waited for nothing.
+    let deadline = establish_deadline();
     let mut mux_error: Option<ClientError> = None;
-    match open_mux_channel(target).await {
+    match open_mux_channel(target, deadline).await {
         Ok(OpenChannelOutcome::Stream {
             mut stream, reused, ..
         }) => {
@@ -1240,7 +1272,7 @@ pub async fn shared_request(
                         // cheaper than a whole new legacy session, and the previous stream may
                         // simply have aged out.
                         if reused {
-                            match open_mux_channel(target).await {
+                            match open_mux_channel(target, deadline).await {
                                 Ok(OpenChannelOutcome::Stream {
                                     stream: mut fresh, ..
                                 }) => {
@@ -1301,17 +1333,28 @@ pub async fn shared_request(
         );
     }
     let slot = session_slot(target.host_id, target.generation);
-    let mut guard = slot.lock().await;
-    let establish = || {
-        SecureHttpSession::establish(
+    // Queueing behind another request's legacy establishment spends the same budget.
+    let mut guard = tokio::time::timeout_at(deadline, slot.lock())
+        .await
+        .map_err(|_| ClientError::local("TIMEOUT"))?;
+    let establish = || async {
+        establish_stream(
             target.http,
             Some(target.host_id),
             target.relay_origin,
             target.bearer,
             target.machine_id,
-            target.attach,
+            StreamTarget {
+                attach: target.attach,
+                kind: SessionKind::Http,
+                display_label: "",
+                ssh_host_id: None,
+                deadline,
+            },
             target.published_origins,
         )
+        .await
+        .map(|stream| SecureHttpSession { stream })
     };
     let (mut session, reused) = match guard.take() {
         Some(session) => (session, true),
@@ -1371,8 +1414,11 @@ pub async fn open_secure_websocket(
         Ok(request)
     };
 
+    let deadline = establish_deadline();
     if target.session_kind != SessionKind::RemoteDesktop {
-        if let OpenChannelOutcome::Stream { stream, reused, .. } = open_mux_channel(target).await? {
+        if let OpenChannelOutcome::Stream { stream, reused, .. } =
+            open_mux_channel(target, deadline).await?
+        {
             let request = build_request()?;
             let first = tokio::time::timeout(
                 ESTABLISH_TIMEOUT,
@@ -1391,7 +1437,7 @@ pub async fn open_secure_websocket(
                 _ if reused => {
                     relay_mux::evict_generation(target.host_id, target.generation);
                     if let OpenChannelOutcome::Stream { stream, .. } =
-                        open_mux_channel(target).await?
+                        open_mux_channel(target, deadline).await?
                     {
                         let request = build_request()?;
                         let (socket, _) = tokio::time::timeout(
@@ -1425,6 +1471,7 @@ pub async fn open_secure_websocket(
             kind: target.session_kind,
             display_label: target.display_label,
             ssh_host_id: target.ssh_host_id,
+            deadline,
         },
         target.published_origins,
     )
@@ -1932,5 +1979,102 @@ mod tests {
         assert!(!held("evict-sessions-host", 3));
         assert!(held("evict-sessions-other", 1));
         evict_sessions("evict-sessions-other", None);
+    }
+
+    /// An attach socket that opens and then never answers the Noise handshake fails after the
+    /// handshake bound, not after the caller's whole establishment budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_attach_peer_fails_the_handshake_within_its_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (held_tx, mut held_rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            // Kept open by the test and never answered.
+            held_tx.send(socket).await.unwrap();
+        });
+        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let _silent_peer = held_rx.recv().await.unwrap();
+        let client_dir = tempfile::tempdir().unwrap();
+        let machine_dir = tempfile::tempdir().unwrap();
+        let client = crate::remote::attach_client::load_or_generate_client_attach_identity(
+            client_dir.path(),
+        )
+        .unwrap();
+        let machine = crate::remote::attach_client::load_or_generate_client_attach_identity(
+            machine_dir.path(),
+        )
+        .unwrap();
+
+        let started = tokio::time::Instant::now();
+        let error = super::super::attach::attach_handshake(
+            socket,
+            &client,
+            &machine.public_key,
+            "machine-silent",
+            "session-silent",
+            "1",
+        )
+        .await
+        .err()
+        .expect("a silent peer never completes the handshake");
+        let waited = started.elapsed();
+
+        assert!(matches!(
+            error,
+            crate::remote::attach_crypto::AttachError::HandshakeFailed(_)
+        ));
+        assert!(
+            waited >= super::super::attach::ATTACH_HANDSHAKE_TIMEOUT && waited < ESTABLISH_TIMEOUT,
+            "waited {waited:?}"
+        );
+    }
+
+    /// The legacy fallback shares the mux attempt's deadline: once it is spent, establishing
+    /// answers TIMEOUT at once and never asks the relay for a session it cannot wait for.
+    #[tokio::test]
+    async fn a_spent_establishment_deadline_times_out_without_dialing() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/api/v1/attach/session",
+            axum::routing::post(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let attach = HostAttach {
+            machine_attach_public_key: "unused".to_owned(),
+            enrollment_epoch: "1".to_owned(),
+        };
+
+        let error = establish_stream(
+            &http,
+            None,
+            &origin,
+            "token",
+            "machine-spent",
+            StreamTarget {
+                attach: &attach,
+                kind: SessionKind::Http,
+                display_label: "",
+                ssh_host_id: None,
+                deadline: tokio::time::Instant::now(),
+            },
+            &[],
+        )
+        .await
+        .err()
+        .expect("no budget is left");
+
+        assert_eq!(error.code, "TIMEOUT");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
