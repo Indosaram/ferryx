@@ -5,9 +5,45 @@
 //! Chromium engine's profiles, the library and the window state. Without it nothing moves:
 //! roots stay at the app data dir, and the webviews keep the platform default folder
 //! (`%LOCALAPPDATA%\<identifier>` for WebView2, the identifier's dir for WebKitGTK).
+//!
+//! A named profile on the system engine is a profile of its own on Windows and Linux: its own
+//! data folder ([`named_profile_dir`]), so its cookies and storage are apart from the default
+//! profile's and from its Chromium engine profile ([`cef_profile_dir`]). On Windows that folder
+//! is its own WebView2 environment, so its browser arguments (gesture-gated autoplay) never meet
+//! the app environment's. macOS has no named WebKit store, so a named profile opens on Chromium
+//! there (`ipc::browser::requested_engine`).
+//!
+//! WebView2 lets `WEBVIEW2_USER_DATA_FOLDER` replace the folder of every environment the process
+//! creates. Left in place it puts every profile in one folder, where the first environment with
+//! other arguments fails with `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)` (0x8007139F) and the
+//! profiles would share cookies anyway. The Windows app therefore takes it out of its
+//! environment at startup ([`adopt_webview2_folder_override`]) and keeps the folder it named for
+//! the app webview and the default profile, where WebView2 had put them before.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// WebView2's process-wide user data folder override.
+pub const WEBVIEW2_USER_DATA_FOLDER_VAR: &str = "WEBVIEW2_USER_DATA_FOLDER";
+
+static ADOPTED_WEBVIEW2_FOLDER: OnceLock<PathBuf> = OnceLock::new();
+
+/// Removes [`WEBVIEW2_USER_DATA_FOLDER_VAR`] from this process's environment and returns the
+/// folder it named (`None` when unset or empty).
+pub fn take_webview2_folder_override() -> Option<PathBuf> {
+    let folder = std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_VAR).filter(|dir| !dir.is_empty());
+    std::env::remove_var(WEBVIEW2_USER_DATA_FOLDER_VAR);
+    folder.map(PathBuf::from)
+}
+
+/// Called once at app startup, before any webview exists: the override's folder becomes the
+/// shared webview folder ([`shared_webview_dir`]) and stops overriding the profiles' own.
+pub fn adopt_webview2_folder_override() {
+    if let Some(folder) = take_webview2_folder_override() {
+        let _ = ADOPTED_WEBVIEW2_FOLDER.set(folder);
+    }
+}
 
 /// The isolation override, ignored when empty.
 pub fn isolated_root(env: Option<&OsStr>) -> Option<PathBuf> {
@@ -34,15 +70,26 @@ pub fn private_webview_dir(root: &Path) -> PathBuf {
     root.join("browser-private-webview")
 }
 
+/// Serializes the tests that change WebView2's environment variables.
+#[cfg(test)]
+pub(crate) static WEBVIEW2_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A profile's Chromium engine user data.
 pub fn cef_profile_dir(root: &Path, profile_id: &str) -> PathBuf {
     root.join("browser-cef").join(profile_id)
 }
 
-/// The data folder of the app webview and of the default and private page webviews. `None`
-/// (no isolation) keeps the platform default so existing installs keep their data.
+/// The data folder of the app webview and of the default page webviews (and of private ones
+/// off Windows): an adopted WebView2 folder override, else the isolated root's. `None` keeps the
+/// platform default so existing installs keep their data.
 pub fn shared_webview_dir(env: Option<&OsStr>) -> Option<PathBuf> {
-    isolated_root(env).map(|root| root.join("webview"))
+    shared_webview_dir_in(ADOPTED_WEBVIEW2_FOLDER.get().map(PathBuf::as_path), env)
+}
+
+fn shared_webview_dir_in(adopted: Option<&Path>, env: Option<&OsStr>) -> Option<PathBuf> {
+    adopted
+        .map(Path::to_path_buf)
+        .or_else(|| isolated_root(env).map(|root| root.join("webview")))
 }
 
 /// The window-state file. `None` keeps the plugin's default under the app config dir.
@@ -100,6 +147,45 @@ mod tests {
 
     fn env(value: &str) -> Option<OsString> {
         Some(OsString::from(value))
+    }
+
+    #[test]
+    fn the_webview2_folder_override_leaves_the_environment_and_keeps_its_folder() {
+        let _env = WEBVIEW2_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved = std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_VAR);
+        let forced = std::env::temp_dir().join("ferryx-forced-webview2");
+        std::env::set_var(WEBVIEW2_USER_DATA_FOLDER_VAR, &forced);
+        let taken = take_webview2_folder_override();
+        let left = std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_VAR);
+        std::env::set_var(WEBVIEW2_USER_DATA_FOLDER_VAR, "");
+        let empty = take_webview2_folder_override();
+        let left_empty = std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_VAR);
+        if let Some(value) = saved {
+            std::env::set_var(WEBVIEW2_USER_DATA_FOLDER_VAR, value);
+        }
+        assert_eq!(taken, Some(forced.clone()));
+        assert_eq!(
+            left, None,
+            "WebView2 would still force every profile into one folder"
+        );
+        assert_eq!(empty, None);
+        assert_eq!(left_empty, None);
+
+        let isolated = env("isolated");
+        assert_eq!(
+            shared_webview_dir_in(Some(&forced), isolated.as_deref()),
+            Some(forced.clone())
+        );
+        assert_eq!(
+            shared_webview_dir_in(None, isolated.as_deref()),
+            Some(PathBuf::from("isolated").join("webview"))
+        );
+        assert_ne!(
+            Some(named_profile_dir(Path::new("isolated"), "qa")),
+            shared_webview_dir_in(Some(&forced), isolated.as_deref())
+        );
     }
 
     #[test]

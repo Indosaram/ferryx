@@ -60,6 +60,7 @@ pub mod system;
 #[cfg(all(test, feature = "desktop"))]
 pub mod tests;
 pub mod vault;
+pub mod webview2_host;
 #[cfg(feature = "desktop")]
 pub mod webview_download;
 
