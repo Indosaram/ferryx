@@ -596,6 +596,7 @@ function suspendedBrowsers(store: BrowserStore): SuspendedBrowser[] {
 
 let suspendedReport: Promise<void> | null = null;
 let suspendedReportStale = false;
+let suspendedReportStore: BrowserStore = browserStore;
 let reportedSuspended: string | null = null;
 
 /**
@@ -606,21 +607,27 @@ let reportedSuspended: string | null = null;
  */
 export function reportSuspendedBrowsers(store: BrowserStore = browserStore): Promise<void> {
   suspendedReportStale = true;
-  if (suspendedReport) return suspendedReport;
-  const task = (async () => {
+  suspendedReportStore = store;
+  suspendedReport ??= sendSuspendedReports();
+  return suspendedReport;
+}
+
+async function sendSuspendedReports(): Promise<void> {
+  // Yields first, so the caller has stored this task before the `finally` below clears it.
+  await Promise.resolve();
+  try {
     while (suspendedReportStale) {
       suspendedReportStale = false;
-      const tabs = suspendedBrowsers(store);
+      const tabs = suspendedBrowsers(suspendedReportStore);
       const report = JSON.stringify(tabs);
       if (report === reportedSuspended) continue;
       await setSuspendedBrowsers(await Promise.all(tabs.map((tab) => resolveCreateRequest(tab))));
       reportedSuspended = report;
     }
-  })().finally(() => {
+  } finally {
+    // Cleared in the same step that saw no newer change, so a change after it starts a new task.
     suspendedReport = null;
-  });
-  suspendedReport = task;
-  return task;
+  }
 }
 
 /** `browser_state_changed` as the store consumes it: the payload plus the fields the toolbar needs. */

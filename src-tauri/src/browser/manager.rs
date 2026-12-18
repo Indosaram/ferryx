@@ -1726,7 +1726,10 @@ impl BrowserManager {
             .filter_map(|mut tab| {
                 tab.url = validate_url(&tab.url).ok()?;
                 let restorable = is_valid_browser_id(&tab.browser_id)
-                    && !tab.profile.as_ref().is_some_and(BrowserProfileId::is_private)
+                    && !tab
+                        .profile
+                        .as_ref()
+                        .is_some_and(BrowserProfileId::is_private)
                     && seen.insert(tab.browser_id.clone());
                 restorable.then_some(tab)
             })
@@ -2350,7 +2353,11 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec![("live-1", false), ("restored-1", true), ("restored-2", true)]
+            vec![
+                ("live-1", false),
+                ("restored-1", true),
+                ("restored-2", true)
+            ]
         );
         let restored = &listed[1];
         assert_eq!(restored.url, "https://restored.test/a");

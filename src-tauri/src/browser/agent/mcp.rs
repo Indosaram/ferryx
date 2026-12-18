@@ -1541,11 +1541,21 @@ mod tests {
 
             let wait = call(2, "browser_await_approval", json!({ "approval_id": "a1" }));
             send_line(&mut stdin, wait).await;
-            send_line(&mut stdin, json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" })).await;
+            send_line(
+                &mut stdin,
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
+            )
+            .await;
             send_line(&mut stdin, call(4, "browser_list", json!({}))).await;
             // The approval is still open: the calls sent after the wait are answered first.
-            assert_eq!(next_answer(&mut stdout).await.expect("ping answered")["id"], 3);
-            assert_eq!(next_answer(&mut stdout).await.expect("list answered")["id"], 4);
+            assert_eq!(
+                next_answer(&mut stdout).await.expect("ping answered")["id"],
+                3
+            );
+            assert_eq!(
+                next_answer(&mut stdout).await.expect("list answered")["id"],
+                4
+            );
 
             gate.resolved.notify_one();
             let resolved = next_answer(&mut stdout).await.expect("wait answered");
@@ -1739,27 +1749,41 @@ mod tests {
             assert_eq!(tool_code(&again), stale, "{again}");
         }
 
-        /// A tab the app restored without a session (off screen at launch, or unloaded) is
-        /// listed with `suspended`, and a lease brings its session back on its own id, hidden,
-        /// at its URL, so the same tab can then be driven.
-        #[tokio::test]
-        async fn mcp_lists_a_suspended_tab_and_a_lease_restores_its_session() {
-            let app = tauri::test::mock_builder()
-                .build(tauri::test::mock_context(tauri::test::noop_assets()))
-                .expect("mock app");
-            let manager = Arc::new(BrowserManager::new());
-            let tab = "restored-tab-45";
-            let url = format!("{ORIGIN}/restored");
-            manager.set_suspended(vec![crate::browser::SuspendedBrowser {
-                browser_id: tab.into(),
-                url: url.clone(),
+        fn suspended_tab(browser_id: &str) -> crate::browser::SuspendedBrowser {
+            crate::browser::SuspendedBrowser {
+                browser_id: browser_id.into(),
+                url: format!("{ORIGIN}/restored"),
                 title: Some("Restored".into()),
                 workspace_id: Some("mcp-restored".into()),
                 worktree_path: None,
                 profile: Some(BrowserProfileId::Default),
                 zoom_factor: None,
                 engine: None,
-            }]);
+            }
+        }
+
+        fn listed_tab(response: &Value, browser_id: &str) -> Vec<Value> {
+            response["result"]["structuredContent"]["sessions"]
+                .as_array()
+                .expect("sessions")
+                .iter()
+                .filter(|session| session["browserId"] == browser_id)
+                .cloned()
+                .collect()
+        }
+
+        /// A tab the app restored without a session (off screen at launch, or unloaded) is
+        /// listed with `suspended`, and a lease on it goes to restoring its session rather than
+        /// answering that the tab does not exist. This mock app has no host window, so the
+        /// create fails: the lease is given back and the tab stays listed as suspended.
+        #[tokio::test]
+        async fn mcp_lists_a_suspended_tab_and_a_lease_tries_to_restore_it() {
+            let app = tauri::test::mock_builder()
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .expect("mock app");
+            let manager = Arc::new(BrowserManager::new());
+            let tab = "restored-tab-45";
+            manager.set_suspended(vec![suspended_tab(tab)]);
             let temp_dir = tempfile::tempdir().expect("tempdir");
             let endpoint = temp_dir.path().join("browser.sock");
             crate::ipc::browser_cli::start_browser_cli_server_for_test(
@@ -1768,46 +1792,93 @@ mod tests {
                 &endpoint,
             )
             .expect("start browser CLI server");
-            let id = with_state_for_test(pair);
-            with_state_for_test(|state| grant(state, id, &[GrantScope::Read]));
-            let controller = ServerTransport {
-                endpoint,
+            let controller = |id: ControllerId| ServerTransport {
+                endpoint: endpoint.clone(),
                 auth: Some(ControllerAuth {
                     id: id.to_string(),
                     secret: SECRET.into(),
                 }),
             };
-            let listed_tab = |response: &Value| {
-                response["result"]["structuredContent"]["sessions"]
-                    .as_array()
-                    .expect("sessions")
-                    .iter()
-                    .filter(|session| session["browserId"] == tab)
-                    .cloned()
-                    .collect::<Vec<Value>>()
-            };
+            let first = with_state_for_test(pair);
+            let second = with_state_for_test(pair);
+            with_state_for_test(|state| {
+                grant(state, first, &[GrantScope::Read]);
+                grant(state, second, &[GrantScope::Read]);
+            });
 
-            let listed = exchange(&controller, call(1, "browser_list", json!({}))).await;
-            let entries = listed_tab(&listed);
+            let listed = exchange(&controller(first), call(1, "browser_list", json!({}))).await;
+            let entries = listed_tab(&listed, tab);
             assert_eq!(entries.len(), 1, "{listed}");
             assert_eq!(entries[0]["suspended"], true, "{listed}");
-            assert_eq!(entries[0]["url"], json!(url), "{listed}");
-            assert!(manager.get_state(tab).is_err(), "no session before the lease");
+            assert_eq!(entries[0]["url"], json!(format!("{ORIGIN}/restored")));
 
-            let leased = exchange(&controller, call(2, "browser_lease", json!({ "tab_id": tab }))).await;
-            assert_eq!(leased["result"]["isError"], false, "{leased}");
-            let content = &leased["result"]["structuredContent"];
-            assert_eq!(content["type"], "tabLeaseAcquired", "{leased}");
-            assert_eq!(content["browserId"], tab, "{leased}");
-            let state = manager.get_state(tab).expect("the lease restored the session");
-            assert_eq!(state.url, url);
-            assert!(!state.visible, "restored hidden, as the UI restores it");
-            assert_eq!(state.workspace_id.as_deref(), Some("mcp-restored"));
+            for id in [first, second] {
+                let lease = call(2, "browser_lease", json!({ "tab_id": tab }));
+                let leased = exchange(&controller(id), lease).await;
+                assert_eq!(leased["result"]["isError"], true, "{leased}");
+                // Not BROWSER_DRIVER_BUSY for the second controller: the first gave it back.
+                assert_eq!(
+                    tool_code(&leased),
+                    Some("BROWSER_CREATE_FAILED"),
+                    "{leased}"
+                );
+            }
+            assert!(manager.get_state(tab).is_err(), "no session was left");
+            let relisted = exchange(&controller(first), call(3, "browser_list", json!({}))).await;
+            assert_eq!(listed_tab(&relisted, tab)[0]["suspended"], true, "{relisted}");
+        }
 
-            let relisted = exchange(&controller, call(3, "browser_list", json!({}))).await;
-            let entries = listed_tab(&relisted);
-            assert_eq!(entries.len(), 1, "{relisted}");
-            assert!(entries[0].get("suspended").is_none(), "{relisted}");
+        /// The lease claims the tab first, creates its session hidden on its own id with its
+        /// URL and workspace, and answers the claimed lease; the tab is then listed as live.
+        #[tokio::test]
+        async fn a_lease_restores_a_suspended_tab_on_its_own_id() {
+            use crate::browser::agent::service::ADMITTED_CONTROLLER;
+            use crate::ipc::browser_cli::lease_suspended_tab;
+
+            let app = tauri::test::mock_builder()
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .expect("mock app");
+            let manager = Arc::new(BrowserManager::new());
+            let tab = "restored-tab-45-live";
+            manager.set_suspended(vec![suspended_tab(tab)]);
+            let id = with_state_for_test(pair);
+            let created = std::sync::Mutex::new(None);
+            let create = |request: CreateBrowserRequest| {
+                *created.lock().expect("created") = Some(request.clone());
+                let registered = manager.register_session(request).map_err(Into::into);
+                std::future::ready(registered)
+            };
+
+            let leased = ADMITTED_CONTROLLER
+                .scope(
+                    id,
+                    lease_suspended_tab(app.handle(), &manager, tab, None, create),
+                )
+                .await;
+
+            let BrowserCliResponse::TabLeaseAcquired { browser_id, .. } = leased else {
+                panic!("lease not acquired: {leased:?}");
+            };
+            assert_eq!(browser_id, tab);
+            let request = created.lock().expect("created").take().expect("created");
+            assert_eq!(request.browser_id.as_deref(), Some(tab));
+            assert_eq!(request.url, format!("{ORIGIN}/restored"));
+            assert_eq!(
+                request.visible,
+                Some(false),
+                "restored hidden, as the UI does"
+            );
+            assert_eq!(request.workspace_id.as_deref(), Some("mcp-restored"));
+            let state = manager
+                .get_state(tab)
+                .expect("the lease restored the session");
+            assert_eq!(state.browser_id, tab);
+            let listed = manager.list_sessions_with_suspended();
+            let entry = listed.iter().find(|summary| summary.browser_id == tab);
+            assert!(
+                !entry.expect("listed").suspended,
+                "listed live once restored"
+            );
         }
 
         #[tokio::test]
