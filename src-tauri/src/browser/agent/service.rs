@@ -1586,10 +1586,16 @@ mod tests {
             .request_origin_grant(id, "https://other.test", &[GrantScope::Read], now)
             .unwrap();
         let later = now + PAIRING_APPROVAL_TTL;
-        assert!(state.pending_approvals(later).is_empty(), "expired, so no card");
+        assert!(
+            state.pending_approvals(later).is_empty(),
+            "expired, so no card"
+        );
         for resolution in [ApprovalResolution::Deny, ApprovalResolution::ApproveOnce] {
             let error = state.resolve(approval, resolution, later).unwrap_err();
-            assert_eq!(error.code(), super::super::protocol::BROWSER_APPROVAL_CLOSED);
+            assert_eq!(
+                error.code(),
+                super::super::protocol::BROWSER_APPROVAL_CLOSED
+            );
         }
     }
 
@@ -1605,7 +1611,10 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::advance(PAIRING_APPROVAL_TTL - Duration::from_millis(1)).await;
         tokio::task::yield_now().await;
-        assert!(!fired.load(Ordering::SeqCst), "not before the lifetime ends");
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "not before the lifetime ends"
+        );
         tokio::time::advance(Duration::from_millis(1)).await;
         notice.await.unwrap();
         assert!(fired.load(Ordering::SeqCst));
