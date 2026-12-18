@@ -85,6 +85,13 @@ async function bounded<T>(signal: Promise<T>): Promise<T> {
   } finally { clearTimeout(timer); }
 }
 
+/** Opening another host lands in Chat (the chat-first rule), so its terminal is asked for again. */
+async function switchHostInTerminal(hostKey: string): Promise<void> {
+  await act(async () => { remoteHostStore.setActiveHost(hostKey); });
+  await act(async () => {});
+  await act(async () => { fireEvent.click(screen.getByTestId("remote-view-mode-terminal")); });
+}
+
 function appearance(fontSize: number, background: string) {
   return { ...FALLBACK_PREFERENCES, fontFamily: `HostFont${fontSize}`, fontSize,
     theme: { ...FALLBACK_PREFERENCES.theme, background }, source: "ghostty", status: "imported" };
@@ -190,10 +197,10 @@ it("migrates real scoped auth and loads only the selected host's preferences acr
   await release(local, 17, "#112233");
   expectAppearance(17, "rgb(17, 34, 51)");
 
-  await act(async () => { remoteHostStore.setActiveHost(remoteHostKey(relay, "machine-a")); });
+  await switchHostInTerminal(remoteHostKey(relay, "machine-a"));
   await bounded(a.arrived.promise);
   expect(screen.getByTestId("remote-terminal-grid").style.fontSize).not.toBe("17px");
-  await act(async () => { remoteHostStore.setActiveHost(remoteHostKey(relay, "machine-b")); });
+  await switchHostInTerminal(remoteHostKey(relay, "machine-b"));
   await bounded(b.arrived.promise);
   await release(b, 23, "#445566");
   expectAppearance(23, "rgb(68, 85, 102)");
@@ -202,7 +209,7 @@ it("migrates real scoped auth and loads only the selected host's preferences acr
   expect(document.documentElement.style.getPropertyValue("--terminal")).toBe("#445566");
 
   const returnedA = gate(baseA);
-  await act(async () => { remoteHostStore.setActiveHost(remoteHostKey(relay, "machine-a")); });
+  await switchHostInTerminal(remoteHostKey(relay, "machine-a"));
   await bounded(returnedA.arrived.promise);
   expect(screen.getByTestId("remote-terminal-grid").style.fontSize).not.toBe("23px");
   await release(returnedA, 19, "#778899");
