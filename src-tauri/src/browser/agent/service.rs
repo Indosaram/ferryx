@@ -387,9 +387,8 @@ fn act_fence(
 fn tab_url(manager: &BrowserManager, target: &Target) -> Option<(String, String)> {
     match target {
         Target::Browser(browser_id) => manager
-            .get_state(browser_id)
-            .ok()
-            .map(|state| (browser_id.clone(), state.url)),
+            .tab_url(browser_id)
+            .map(|url| (browser_id.clone(), url)),
         Target::TabIndex(index) => manager
             .list_sessions()
             .into_iter()
@@ -521,7 +520,7 @@ fn decide(
     {
         let record = crate::browser::download::get_download(download);
         may_cancel_download(state, id, record.as_ref(), |browser_id| {
-            tab_url_of(manager, browser_id)
+            manager.tab_url(browser_id)
         })?;
     }
     Ok(Admitted {
@@ -538,10 +537,6 @@ fn decide(
         resolved_tab: None,
         controller: Some(*id),
     })
-}
-
-fn tab_url_of(manager: &BrowserManager, browser_id: &str) -> Option<String> {
-    manager.get_state(browser_id).ok().map(|state| state.url)
 }
 
 static CREDENTIAL_HANDLES: LazyLock<crate::browser::vault::grants::CredentialGrants> =
@@ -824,7 +819,7 @@ pub fn filter_response(
         },
         BrowserCliResponse::Downloads { downloads } => BrowserCliResponse::Downloads {
             downloads: visible_downloads(state, &controller, downloads, |browser_id| {
-                tab_url_of(manager, browser_id)
+                manager.tab_url(browser_id)
             }),
         },
         other => other,
@@ -1541,6 +1536,7 @@ mod tests {
             visible: true,
             engine: crate::browser::model::BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         }
     }
 

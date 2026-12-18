@@ -251,6 +251,8 @@ pub struct BrowserManager {
     pending_challenges: Arc<Mutex<HashMap<String, PendingChallenge>>>,
     /// Feeds [`LoadWatchdog`]; started on the first armed load.
     load_watchdog: Arc<Mutex<Option<mpsc::Sender<WatchedLoad>>>>,
+    /// Tabs the UI holds without a session, as it last reported them, in its order.
+    suspended: Arc<RwLock<Vec<SuspendedBrowser>>>,
 }
 
 /// How long a load may go without committing before the tab reports a timeout. Only the wait
@@ -357,6 +359,7 @@ impl BrowserManager {
             appearance: Arc::new(Mutex::new(None)),
             pending_challenges: Arc::new(Mutex::new(HashMap::new())),
             load_watchdog: Arc::new(Mutex::new(None)),
+            suspended: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -1706,13 +1709,70 @@ impl BrowserManager {
                             visible: s.visible,
                             engine: s.engine,
                             zoom_factor: s.zoom_factor,
+                            suspended: false,
                         },
                     )
                 })
                 .collect(),
         )
     }
+
+    /// Replaces the tabs the UI holds without a session. An entry that cannot be restored (an
+    /// invalid id or URL, a private tab, a repeated id) is dropped, so a lease never creates one.
+    pub fn set_suspended(&self, tabs: Vec<SuspendedBrowser>) {
+        let mut seen = std::collections::HashSet::new();
+        let kept = tabs
+            .into_iter()
+            .filter_map(|mut tab| {
+                tab.url = validate_url(&tab.url).ok()?;
+                let restorable = is_valid_browser_id(&tab.browser_id)
+                    && !tab.profile.as_ref().is_some_and(BrowserProfileId::is_private)
+                    && seen.insert(tab.browser_id.clone());
+                restorable.then_some(tab)
+            })
+            .take(MAX_SUSPENDED_TABS)
+            .collect();
+        *self.suspended.write() = kept;
+    }
+
+    /// The suspended tab `browser_id`, unless it has a session by now.
+    pub fn suspended_tab(&self, browser_id: &str) -> Option<SuspendedBrowser> {
+        if self.sessions.read().contains_key(browser_id) {
+            return None;
+        }
+        self.suspended
+            .read()
+            .iter()
+            .find(|tab| tab.browser_id == browser_id)
+            .cloned()
+    }
+
+    /// Every tab `ferryx browser list` reports: the live sessions in creation order, then the
+    /// suspended tabs that have no session (`suspended: true`).
+    pub fn list_sessions_with_suspended(&self) -> Vec<BrowserSessionSummary> {
+        let mut sessions = self.list_sessions();
+        let suspended = self.suspended.read();
+        let sessions_guard = self.sessions.read();
+        sessions.extend(
+            suspended
+                .iter()
+                .filter(|tab| !sessions_guard.contains_key(&tab.browser_id))
+                .map(SuspendedBrowser::summary),
+        );
+        sessions
+    }
+
+    /// The page a tab shows: its session's URL, or the URL a suspended tab will open with.
+    pub fn tab_url(&self, browser_id: &str) -> Option<String> {
+        match self.get_state(browser_id) {
+            Ok(state) => Some(state.url),
+            Err(_) => self.suspended_tab(browser_id).map(|tab| tab.url),
+        }
+    }
 }
+
+/// Most suspended tabs the UI may report; a larger report keeps its first entries.
+const MAX_SUSPENDED_TABS: usize = 1024;
 
 /// Orders browser sessions by creation sequence.
 ///
@@ -2129,6 +2189,7 @@ mod tests {
             visible: true,
             engine: BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         }
     }
 
@@ -2255,6 +2316,97 @@ mod tests {
 
         assert_eq!(first, second);
         assert_eq!(first, vec!["b-1", "b-2", "b-3", "b-4", "b-5"]);
+    }
+
+    fn suspended(browser_id: &str, url: &str) -> SuspendedBrowser {
+        SuspendedBrowser {
+            browser_id: browser_id.to_string(),
+            url: url.to_string(),
+            title: Some("Restored".to_string()),
+            workspace_id: Some("ws-restored".to_string()),
+            worktree_path: None,
+            profile: Some(BrowserProfileId::Default),
+            zoom_factor: None,
+            engine: Some(BrowserEngine::Chromium),
+        }
+    }
+
+    #[test]
+    fn suspended_tabs_are_listed_after_live_sessions_until_they_get_one() {
+        let manager = BrowserManager::new();
+        manager
+            .register_session(create_request("live-1"))
+            .expect("register session");
+        manager.set_suspended(vec![
+            suspended("restored-1", "https://restored.test/a"),
+            suspended("live-1", "https://example.com/"),
+            suspended("restored-2", "https://restored.test/b"),
+        ]);
+
+        let listed = manager.list_sessions_with_suspended();
+        let ids: Vec<(&str, bool)> = listed
+            .iter()
+            .map(|session| (session.browser_id.as_str(), session.suspended))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![("live-1", false), ("restored-1", true), ("restored-2", true)]
+        );
+        let restored = &listed[1];
+        assert_eq!(restored.url, "https://restored.test/a");
+        assert_eq!(restored.engine, BrowserEngine::Chromium);
+        assert!(!restored.visible);
+        // The index space of `tab switch` / `tab close --index` stays live sessions only.
+        assert_eq!(manager.list_sessions().len(), 1);
+        // Admission reads a suspended tab's URL; a live session's own URL wins.
+        assert_eq!(
+            manager.tab_url("restored-2").as_deref(),
+            Some("https://restored.test/b")
+        );
+        assert!(manager.suspended_tab("live-1").is_none());
+
+        // Once the tab has a session it is listed once, as live.
+        manager
+            .register_session(SuspendedBrowser::create_request(&suspended(
+                "restored-1",
+                "https://restored.test/a",
+            )))
+            .expect("restore session");
+        let ids: Vec<(String, bool)> = manager
+            .list_sessions_with_suspended()
+            .into_iter()
+            .map(|session| (session.browser_id, session.suspended))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("live-1".to_string(), false),
+                ("restored-1".to_string(), false),
+                ("restored-2".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_suspended_report_keeps_only_tabs_a_lease_may_restore() {
+        let manager = BrowserManager::new();
+        let mut private = suspended("private-1", "https://restored.test/p");
+        private.profile = Some(BrowserProfileId::Private);
+        manager.set_suspended(vec![
+            suspended("ok-1", "https://restored.test/a"),
+            suspended("bad id with spaces", "https://restored.test/b"),
+            suspended("bad-url", "javascript:alert(1)"),
+            private,
+            suspended("ok-1", "https://restored.test/duplicate"),
+        ]);
+        let listed = manager.list_sessions_with_suspended();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].url, "https://restored.test/a");
+
+        // Each report replaces the last one.
+        manager.set_suspended(Vec::new());
+        assert!(manager.list_sessions_with_suspended().is_empty());
+        assert!(manager.tab_url("ok-1").is_none());
     }
 
     #[test]

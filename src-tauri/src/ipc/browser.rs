@@ -6316,6 +6316,18 @@ pub async fn cmd_browser_list(
     Ok(manager.list_sessions())
 }
 
+/// The UI reports the tabs it holds without a session (restored off screen, unloaded), so
+/// `ferryx browser list` shows them and a controller's lease can bring one back. Each report
+/// replaces the last.
+#[tauri::command]
+pub async fn cmd_browser_set_suspended(
+    manager: State<'_, Arc<BrowserManager>>,
+    tabs: Vec<crate::browser::SuspendedBrowser>,
+) -> Result<(), IpcError> {
+    manager.set_suspended(tabs);
+    Ok(())
+}
+
 /// Where the engine and its per-tab caches live: the app data dir, or `FERRYX_DATA_DIR` when an
 /// isolated (QA or test) instance set it, so such a run never touches the real install.
 pub(crate) fn engine_data_dir<R: tauri::Runtime>(

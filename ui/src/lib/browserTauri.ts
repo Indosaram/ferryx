@@ -6,6 +6,7 @@ import type {
   BrowserActOutcome,
   BrowserAutomationRequest,
   BrowserAutomationSnapshot,
+  BrowserEngine,
   BrowserSessionSummary,
   BrowserState,
   CreateBrowserRequest,
@@ -311,17 +312,25 @@ async function resolveCreateProfileId(requested: string | null | undefined, sett
   return resolveSupportedBrowserProfileId(requested, settings);
 }
 
+/**
+ * A create request with the profile and zoom a new session gets: the request's own, else the
+ * store tab's, its Space's, then the settings default.
+ */
+export async function resolveCreateRequest<T extends CreateBrowserRequest>(request: T): Promise<T & { profile: string; zoomFactor: number }> {
+  const settings = loadBrowserSettings();
+  const { browserStore } = await import("../state/browserStore");
+  const state = browserStore.getState();
+  const tab = request.browserId ? state.tabs[request.browserId] : undefined;
+  const profile = await resolveCreateProfileId(request.profile ?? tab?.profileId ?? state.spaces[tab?.spaceId ?? state.activeSpaceId]?.profileId ?? settings.defaultProfileId, settings);
+  const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
+  return { ...request, profile, zoomFactor };
+}
+
 export async function createBrowser(request: CreateBrowserRequest): Promise<BrowserState> {
   // Tracked from the first await, so a close arriving while the profile resolves waits for it.
   return trackCreate(request.browserId, async () => {
-    const settings = loadBrowserSettings();
-    const { browserStore } = await import("../state/browserStore");
-    const state = browserStore.getState();
-    const tab = request.browserId ? state.tabs[request.browserId] : undefined;
-    const profile = await resolveCreateProfileId(request.profile ?? tab?.profileId ?? state.spaces[tab?.spaceId ?? state.activeSpaceId]?.profileId ?? settings.defaultProfileId, settings);
-    const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
     return invoke<BrowserState>("cmd_browser_create", {
-      request: { ...request, profile, zoomFactor },
+      request: await resolveCreateRequest(request),
     });
   });
 }
@@ -751,6 +760,25 @@ export function closeBrowser(browserId: string, sessionSequence?: number): Promi
 
 export async function listBrowsers(): Promise<BrowserSessionSummary[]> {
   return invoke<BrowserSessionSummary[]>("cmd_browser_list");
+}
+
+/** A tab the UI holds without a session, as the host lists it and a lease recreates it. */
+export type SuspendedBrowser = CreateBrowserRequest & {
+  browserId: string;
+  title?: string;
+  engine?: BrowserEngine;
+};
+
+/** Replaces the host's list of tabs without a session (`ferryx browser list` shows them). */
+export async function setSuspendedBrowsers(tabs: SuspendedBrowser[]): Promise<void> {
+  return invoke<void>("cmd_browser_set_suspended", { tabs });
+}
+
+export const BROWSER_SESSION_RESUMED_EVENT = "browser_session_resumed";
+
+/** The host created the session of a suspended tab (a controller leased it). */
+export function onBrowserSessionResumed(listener: (payload: { browserId: string }) => void): Promise<UnlistenFn> {
+  return listen<{ browserId: string }>(BROWSER_SESSION_RESUMED_EVENT, (event) => listener(event.payload));
 }
 
 /**
