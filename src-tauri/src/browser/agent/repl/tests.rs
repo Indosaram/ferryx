@@ -29,11 +29,23 @@ async fn scripted_session_refuses_tab_commands_until_a_lease_and_then_acts_on_th
 
     assert_eq!(count(&output, "REPL_LEASE_REQUIRED"), 2, "{output}");
     assert!(output.contains("browser[no lease]> tabs\n"), "{output}");
-    assert!(output.contains("  b1  chromium  https://b1.example.test/"), "{output}");
-    assert!(output.contains("leased b1 (epoch 7, lapses 15s"), "{output}");
+    assert!(
+        output.contains("  b1  chromium  https://b1.example.test/"),
+        "{output}"
+    );
+    assert!(
+        output.contains("leased b1 (epoch 7, lapses 15s"),
+        "{output}"
+    );
     assert!(output.contains("browser[b1]> click d1.1\n"), "{output}");
-    assert!(!output.contains("d1.3"), "interactive observe hides disabled elements: {output}");
-    assert!(output.ends_with("released b1\n"), "end of input gives the lease back: {output}");
+    assert!(
+        !output.contains("d1.3"),
+        "interactive observe hides disabled elements: {output}"
+    );
+    assert!(
+        output.ends_with("released b1\n"),
+        "end of input gives the lease back: {output}"
+    );
     let act = |action| R::Act {
         request: BrowserAutomationRequest {
             browser_id: "b1".into(),

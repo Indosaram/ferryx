@@ -5419,10 +5419,9 @@ fn format_browser_cli_response(
             "expiresInMs": expires_in_ms,
         })
         .to_string()),
-        BrowserCliResponse::TabLeaseReleased { browser_id } => {
-            Ok(serde_json::json!({ "type": "tabLeaseReleased", "browserId": browser_id })
-                .to_string())
-        }
+        BrowserCliResponse::TabLeaseReleased { browser_id } => Ok(
+            serde_json::json!({ "type": "tabLeaseReleased", "browserId": browser_id }).to_string(),
+        ),
         BrowserCliResponse::Error {
             code,
             message,

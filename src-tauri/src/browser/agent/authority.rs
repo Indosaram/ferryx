@@ -911,9 +911,7 @@ impl AuthorityState {
                 self.leases.remove(browser_id);
                 Ok(())
             }
-            Some((_, epoch)) => Err(AuthorityError::TabLeaseNotHeld {
-                lease_epoch: epoch,
-            }),
+            Some((_, epoch)) => Err(AuthorityError::TabLeaseNotHeld { lease_epoch: epoch }),
             None => Err(AuthorityError::TabLeaseNotHeld {
                 lease_epoch: self.next_lease_epoch,
             }),
@@ -2230,9 +2228,7 @@ mod tests {
         let (again, _) = state.claim_tab_lease(a, "b1", now).unwrap();
         assert_eq!(again, epoch);
         // Another controller gets the typed busy error, not a generic forbidden.
-        let busy = state
-            .claim_tab_lease(b, "b1", now)
-            .expect_err("held by a");
+        let busy = state.claim_tab_lease(b, "b1", now).expect_err("held by a");
         assert!(matches!(
             busy,
             AuthorityError::TabLeaseBusy { lease_epoch } if lease_epoch == epoch
@@ -2240,14 +2236,14 @@ mod tests {
         assert_eq!(busy.code(), BROWSER_DRIVER_BUSY);
         // A reclaimed tab refuses until the user resumes; the typed error carries that.
         state.reclaim("b2");
-        let reclaimed = state
-            .claim_tab_lease(a, "b2", now)
-            .expect_err("reclaimed");
+        let reclaimed = state.claim_tab_lease(a, "b2", now).expect_err("reclaimed");
         assert_eq!(reclaimed, AuthorityError::TabLeaseReclaimed);
         state.resume("b2");
         state.claim_tab_lease(a, "b2", now).unwrap();
         // Release by the holder, then a re-claim mints a fresh (higher) epoch.
-        state.release_tab_lease(Some(a), "b1", Some(epoch), now).unwrap();
+        state
+            .release_tab_lease(Some(a), "b1", Some(epoch), now)
+            .unwrap();
         assert_eq!(state.lease_holder("b1", now), None);
         let (fresh, _) = state.claim_tab_lease(b, "b1", now).unwrap();
         assert!(fresh > epoch);
@@ -2280,7 +2276,9 @@ mod tests {
             AuthorityError::TabLeaseNotHeld { lease_epoch } if lease_epoch == epoch
         ));
         // The holder releases with its epoch.
-        state.release_tab_lease(Some(a), "b1", Some(epoch), now).unwrap();
+        state
+            .release_tab_lease(Some(a), "b1", Some(epoch), now)
+            .unwrap();
         // Releasing an unleased tab reports the floor epoch; the desktop user releases anyway.
         assert!(matches!(
             state.release_tab_lease(Some(a), "b1", None, now),

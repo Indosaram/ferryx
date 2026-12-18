@@ -1306,15 +1306,17 @@ pub async fn execute_read<R: tauri::Runtime>(
     if let Ok(controller) = ADMITTED_CONTROLLER.try_with(|id| *id) {
         let state = manager.get_state(browser_id)?;
         let service = SERVICE.lock();
-        if !service.state.has_grant(&controller, &state.url, GrantScope::Read) {
+        if !service
+            .state
+            .has_grant(&controller, &state.url, GrantScope::Read)
+        {
             return Err(IpcError::from(AuthorityError::Forbidden {
                 tool: Some(ToolId::Read),
                 reason: "no grant for this tab's origin and scope; request one and have the desktop user approve it",
             }));
         }
     }
-    crate::ipc::browser_cli::browser_read_content(app, manager, browser_id, format, max_chars)
-        .await
+    crate::ipc::browser_cli::browser_read_content(app, manager, browser_id, format, max_chars).await
 }
 
 #[cfg(test)]
@@ -1858,9 +1860,9 @@ mod tests {
     // against the tab's *live* URL before the content is extracted, so a navigation after
     // admission cannot smuggle a granted origin's grant onto another page's content.
     mod eval_read_grant_surface {
+        use super::*;
         use crate::browser::agent::authority::TabFacts;
         use crate::browser::agent::BROWSER_FORBIDDEN;
-        use super::*;
 
         const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
         const ORIGIN: &str = "https://example.test";
@@ -1885,7 +1887,9 @@ mod tests {
             let Principal::LocalController { id, .. } = principal else {
                 panic!("test pairs a local controller");
             };
-            let approval = state.request_origin_grant(*id, ORIGIN, scopes, now).unwrap();
+            let approval = state
+                .request_origin_grant(*id, ORIGIN, scopes, now)
+                .unwrap();
             state
                 .resolve(approval, ApprovalResolution::ApproveOnce, now)
                 .unwrap();

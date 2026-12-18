@@ -472,7 +472,10 @@ mod tests {
         );
         let ipc = crate::ipc::error::IpcError::from(error);
         assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
-        assert_eq!(ipc.details, Some(serde_json::json!({ "reason": "tab_hidden" })));
+        assert_eq!(
+            ipc.details,
+            Some(serde_json::json!({ "reason": "tab_hidden" }))
+        );
     }
 
     #[test]
@@ -481,8 +484,8 @@ mod tests {
             click_target(false, 100.0, 50.0, 2.0, 800.0, 600.0).unwrap(),
             (200.0, 100.0)
         );
-        let outside = click_target(false, 900.0, 50.0, 1.0, 800.0, 600.0)
-            .expect_err("outside the view");
+        let outside =
+            click_target(false, 900.0, 50.0, 1.0, 800.0, 600.0).expect_err("outside the view");
         assert!(matches!(outside, BrowserError::AutomationFailed(_)));
     }
 }

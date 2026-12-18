@@ -1258,8 +1258,7 @@ mod tests {
         ] {
             let refused = exchange(&fake, call(id, name, arguments)).await;
             assert_eq!(
-                refused["result"]["structuredContent"]["code"],
-                "BROWSER_CLI_REQUEST_INVALID",
+                refused["result"]["structuredContent"]["code"], "BROWSER_CLI_REQUEST_INVALID",
                 "{name}: {refused}"
             );
         }

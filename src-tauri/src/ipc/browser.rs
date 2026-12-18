@@ -6320,10 +6320,9 @@ async fn install_bundled_engine<R: tauri::Runtime>(
     install: crate::browser::engine_install::BundledInstall,
 ) -> Result<Option<std::path::PathBuf>, IpcError> {
     let data_dir = engine_data_dir(app)?;
-    let resource_dir = app
-        .path()
-        .resource_dir()
-        .map_err(|error| IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error.to_string()))?;
+    let resource_dir = app.path().resource_dir().map_err(|error| {
+        IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error.to_string())
+    })?;
     let dir: Option<std::path::PathBuf> = crate::ipc::run_blocking(move || {
         install(&data_dir, &resource_dir, ENGINE_EXECUTABLE).map_err(engine_install_error)
     })
@@ -11527,8 +11526,16 @@ mod engine_reload_tests {
     fn only_popups_and_system_pinned_sites_ask_for_the_system_webview() {
         use crate::browser::BrowserEngine::{Chromium, System};
         assert_eq!(requested_engine(false, false), Chromium);
-        assert_eq!(requested_engine(true, false), System, "a popup moved to Chromium");
-        assert_eq!(requested_engine(false, true), System, "a pinned site moved to Chromium");
+        assert_eq!(
+            requested_engine(true, false),
+            System,
+            "a popup moved to Chromium"
+        );
+        assert_eq!(
+            requested_engine(false, true),
+            System,
+            "a pinned site moved to Chromium"
+        );
         assert_eq!(requested_engine(true, true), System);
     }
 

@@ -348,16 +348,17 @@ mod tests {
     async fn desktop_system_webview_screenshot_commits_instead_of_refusing() {
         use crate::browser::agent::{Platform, ToolId};
         assert_eq!(
-            ToolId::Screenshot.spec().check_platform(Platform::current()),
+            ToolId::Screenshot
+                .spec()
+                .check_platform(Platform::current()),
             Ok(())
         );
         let app = tauri::test::mock_app();
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let out = temp_dir.path().join("shot.png");
-        let err =
-            take_browser_screenshot(app.handle(), "browser-missing", &out.to_string_lossy())
-                .await
-                .expect_err("no such webview");
+        let err = take_browser_screenshot(app.handle(), "browser-missing", &out.to_string_lossy())
+            .await
+            .expect_err("no such webview");
         assert_eq!(err.code, IpcErrorCode::WebviewNotFound, "{err:?}");
 
         let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Auto {

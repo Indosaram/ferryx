@@ -626,9 +626,7 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, executable: &str) -> Result<PathBuf
 /// build, or any bundle assembled without `FERRYX_BUNDLE_ENGINE=1`) has no such directory and
 /// this returns `None`, leaving the on-demand download as the install path.
 pub fn bundled_payload(resource_dir: &Path) -> Option<(PathBuf, Artifact)> {
-    let dir = resource_dir
-        .join("browser-engine")
-        .join(platform_key()?);
+    let dir = resource_dir.join("browser-engine").join(platform_key()?);
     let zip = dir.join("engine.zip");
     let record = dir.join("payload.json");
     if !zip.is_file() || !record.is_file() {
@@ -1872,8 +1870,16 @@ mod tests {
         );
         // After a rollback to an older supported engine the pinned one is offered again.
         let older = SUPPORTED_ENGINE_VERSIONS[1];
-        assert!(update_check(&manifest, "linux-x86_64", Some(older)).expect("check").available);
-        assert!(update_check(&manifest, "linux-x86_64", None).expect("check").available);
+        assert!(
+            update_check(&manifest, "linux-x86_64", Some(older))
+                .expect("check")
+                .available
+        );
+        assert!(
+            update_check(&manifest, "linux-x86_64", None)
+                .expect("check")
+                .available
+        );
         assert_eq!(
             serde_json::to_value(&current).expect("json"),
             serde_json::json!({ "latest": ENGINE_VERSION, "available": false })
@@ -1910,9 +1916,16 @@ mod tests {
         std::fs::create_dir_all(root.join(&older)).expect("older dir");
         std::fs::write(root.join(&older).join("engine.exe"), b"old").expect("older exe");
         std::fs::write(root.join(ACTIVE_POINTER), &older).expect("active pointer");
-        unpack(&zip_of(&[("engine.exe", b"new")]), data.path(), "engine.exe").expect("update");
+        unpack(
+            &zip_of(&[("engine.exe", b"new")]),
+            data.path(),
+            "engine.exe",
+        )
+        .expect("update");
         let versions = |status: EngineStatus| match status {
-            EngineStatus::Installed { version, previous, .. } => (version, previous),
+            EngineStatus::Installed {
+                version, previous, ..
+            } => (version, previous),
             other => panic!("expected an installed engine, got {other:?}"),
         };
         let (pinned, older) = (
@@ -2083,8 +2096,11 @@ mod tests {
             "sha256": sha_of(zip),
             "size": zip.len(),
         });
-        std::fs::write(dir.join("payload.json"), serde_json::to_vec(&record).expect("json"))
-            .expect("record");
+        std::fs::write(
+            dir.join("payload.json"),
+            serde_json::to_vec(&record).expect("json"),
+        )
+        .expect("record");
         let resource_root = root.path().to_path_buf();
         (root, resource_root)
     }
@@ -2207,7 +2223,12 @@ mod tests {
         let data = tempfile::tempdir().expect("tempdir");
         remove_all(data.path()).expect("remove");
         // When: an explicit install (the on-demand path shares `install_archive`) succeeds.
-        unpack(&zip_of(&[("engine.exe", b"bin")]), data.path(), "engine.exe").expect("install");
+        unpack(
+            &zip_of(&[("engine.exe", b"bin")]),
+            data.path(),
+            "engine.exe",
+        )
+        .expect("install");
         // Then: the next run's auto-install is no longer held back.
         assert!(!data.path().join(REMOVED_MARKER).exists());
     }
@@ -2216,12 +2237,8 @@ mod tests {
     fn a_bundled_payload_never_replaces_an_active_engine() {
         let _serial = INSTALL_SERIAL.lock();
         let data = tempfile::tempdir().expect("tempdir");
-        let installed = unpack(
-            &zip_of(&[("engine.exe", b"v1")]),
-            data.path(),
-            "engine.exe",
-        )
-        .expect("installed");
+        let installed = unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe")
+            .expect("installed");
         let (_root, resources) = bundle_root(&zip_of(&[("engine.exe", b"v2")]));
         assert_eq!(
             install_bundled(data.path(), &resources, "engine.exe"),

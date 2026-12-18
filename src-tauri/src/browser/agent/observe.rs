@@ -532,7 +532,9 @@ pub fn read_script(isolated: bool, format: DistillFormat, max_chars: Option<u32>
 
 /// Script for `browser read --format dom`: the serialized document, bounded by `max_chars`.
 pub fn read_dom_script(max_chars: Option<u32>) -> String {
-    let max = max_chars.unwrap_or(DEFAULT_TEXT_CHARS).clamp(1, MAX_TEXT_CHARS);
+    let max = max_chars
+        .unwrap_or(DEFAULT_TEXT_CHARS)
+        .clamp(1, MAX_TEXT_CHARS);
     format!(
         r#"(() => {{
   try {{
@@ -569,7 +571,10 @@ mod tests {
         let text = read_script(false, DistillFormat::Text, None);
         assert!(text.contains(r#""mode":"text""#), "{text}");
         assert!(text.contains(r#""isolated":false"#), "{text}");
-        assert!(text.contains(&format!(r#""maxChars":{DEFAULT_TEXT_CHARS}"#)), "{text}");
+        assert!(
+            text.contains(&format!(r#""maxChars":{DEFAULT_TEXT_CHARS}"#)),
+            "{text}"
+        );
         let dom = read_dom_script(None);
         assert!(dom.contains("ok: true"), "{dom}");
         assert!(dom.contains("ok: false"), "{dom}");
@@ -625,7 +630,10 @@ mod tests {
         .expect("a best-effort read parses");
         assert!(!best_effort.distilled);
         assert_eq!(best_effort.content, "# Dashboard");
-        assert_eq!(best_effort.note.as_deref(), Some("no main article was found"));
+        assert_eq!(
+            best_effort.note.as_deref(),
+            Some("no main article was found")
+        );
     }
 
     #[test]

@@ -1149,8 +1149,11 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(
-            translate("lease_release", &args(json!({"tab_id": "t1", "lease_epoch": 9})))
-                .expect("fenced release"),
+            translate(
+                "lease_release",
+                &args(json!({"tab_id": "t1", "lease_epoch": 9}))
+            )
+            .expect("fenced release"),
             Call::Browser(BrowserCliRequest::TabLease {
                 browser_id: "t1".into(),
                 action: "release".into(),
@@ -1162,7 +1165,10 @@ pub(crate) mod tests {
             ("lease", json!({})),
             ("lease", json!({"lease_epoch": 3})),
             ("lease_release", json!({})),
-            ("lease_release", json!({"tab_id": "t1", "lease_epoch": "old"})),
+            (
+                "lease_release",
+                json!({"tab_id": "t1", "lease_epoch": "old"}),
+            ),
             ("lease_release", json!({"tab_id": "t1", "lease_epoch": -1})),
         ] {
             assert!(translate(op, &args(bad.clone())).is_err(), "{op} {bad}");

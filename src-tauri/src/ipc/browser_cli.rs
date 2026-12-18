@@ -3307,7 +3307,15 @@ async fn execute_request<R: tauri::Runtime>(
             browser_id,
             format,
             max_chars,
-        } => match crate::browser::agent::service::execute_read(app, manager, &browser_id, format, max_chars).await {
+        } => match crate::browser::agent::service::execute_read(
+            app,
+            manager,
+            &browser_id,
+            format,
+            max_chars,
+        )
+        .await
+        {
             Ok(response) => response,
             Err(error) => error_response(error),
         },
@@ -8375,12 +8383,14 @@ mod tests {
             }
         );
         // Malformed: an unknown format never reaches admission.
-        assert!(serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
-            "command": "read",
-            "browserId": "b1",
-            "format": "pdf",
-        }))
-        .is_err());
+        assert!(
+            serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
+                "command": "read",
+                "browserId": "b1",
+                "format": "pdf",
+            }))
+            .is_err()
+        );
         let response = serde_json::to_value(BrowserCliResponse::ReadContent {
             browser_id: "b1".into(),
             url: "https://example.test/article".into(),
@@ -8421,6 +8431,13 @@ mod tests {
             "format": "dom", "content": "<html></html>", "truncated": false,
         }))
         .expect("an older read reply parses");
-        assert!(matches!(old, BrowserCliResponse::ReadContent { distilled: false, note: None, .. }));
+        assert!(matches!(
+            old,
+            BrowserCliResponse::ReadContent {
+                distilled: false,
+                note: None,
+                ..
+            }
+        ));
     }
 }
