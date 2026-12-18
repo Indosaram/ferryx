@@ -41,7 +41,8 @@ pub async fn wait(label: &str, timeout: Duration) -> bool {
     let Some(mut receiver) = pending().lock().get(label).map(watch::Sender::subscribe) else {
         return true;
     };
-    match tokio::time::timeout(timeout, receiver.wait_for(|ready| *ready)).await {
+    let waited = tokio::time::timeout(timeout, receiver.wait_for(|ready| *ready)).await;
+    match waited {
         Ok(_) => true,
         Err(_elapsed) => {
             tracing::warn!(
