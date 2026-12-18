@@ -25,7 +25,16 @@ function uniqueDeepestRemoteOwner(
 
   const deepestLength = normalizePath(candidates[0].repoRoot).length;
   const deepest = candidates.filter((project) => normalizePath(project.repoRoot).length === deepestLength);
-  return deepest.length === 1 ? deepest[0] : undefined;
+  if (deepest.length !== 1) return undefined;
+  // SSH rows carry their workspace id, so a path a local root also owns at least as deeply
+  // belongs to that local project; deducing the remote owner would route a local row to SSH.
+  const sharedWithLocal = projects.some(
+    (project) =>
+      (!project.target || project.target.kind === "local") &&
+      ownsPath(project.repoRoot, path) &&
+      normalizePath(project.repoRoot).length >= deepestLength,
+  );
+  return sharedWithLocal ? undefined : deepest[0];
 }
 
 /**
