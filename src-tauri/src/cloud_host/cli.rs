@@ -109,9 +109,13 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILURE: i32 = 1;
 /// A usage error, or a provider this build does not have - refused before anything is billed.
 pub const EXIT_USAGE: i32 = 2;
+/// No machine of that name is in the catalog. 3 and 4 mean what they mean for `exec`, `tunnel`
+/// and every other host command: not found, and refused.
+pub const EXIT_NOT_FOUND: i32 = 3;
 /// The verb is not available in this dispatch mode.
-pub const EXIT_REFUSED: i32 = 3;
-/// `NO_RELAY_SLOT`, taken from [`enroll::EXIT_NO_RELAY_SLOT`] so the two cannot drift.
+pub const EXIT_REFUSED: i32 = 4;
+/// `NO_RELAY_SLOT`, taken from [`enroll::EXIT_NO_RELAY_SLOT`] so the two cannot drift: a dry
+/// relay pool is a refusal, so it shares [`EXIT_REFUSED`].
 pub const EXIT_NO_RELAY_SLOT: i32 = enroll::EXIT_NO_RELAY_SLOT;
 
 /// How long a created machine gets to reach `ready`. A provider that has not provisioned in five
@@ -120,6 +124,7 @@ pub const READY_BUDGET: Duration = Duration::from_secs(300);
 const READY_POLL: Duration = Duration::from_secs(5);
 /// The bootstrap installs a pinned Node and then a pinned engine over the network.
 const BOOTSTRAP_TIMEOUT_SECONDS: u64 = 900;
+/// How long `cloud mhc` waits for the command, and `cloud exec` unless `--timeout` says otherwise.
 const EXEC_TIMEOUT_SECONDS: u64 = 600;
 
 /// Where the bootstrap script and its environment land on the box.
@@ -209,7 +214,8 @@ list [--json]\n  \
 stop <name> | resume <name> | delete <name>\n  \
 socket <name>            (MODE=A: prints the local socket path)\n  \
 mhc <name> -- <args...>  (MODE=B: runs the engine on the box)\n  \
-exec <name> -- <cmd...>  (one-shot command on the box, exit code passthrough)\n  \
+exec <name> [--timeout 10m] -- <cmd...>  (one-shot command on the box, exit code passthrough;\n    \
+one <cmd> is a shell line, several are an argv)\n  \
 reconcile                (the reaper entry calls this every 5 minutes)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,6 +291,7 @@ pub enum CloudCliCommand {
     Exec {
         name: String,
         argv: Vec<String>,
+        timeout_secs: u64,
     },
     Reconcile,
 }
@@ -329,7 +336,8 @@ where
                         index += 2;
                     }
                     "--ttl" if ttl.is_none() => {
-                        ttl = Some(parse_ttl(&value_after(rest, index, "--ttl")?)?);
+                        let value = value_after(rest, index, "--ttl")?;
+                        ttl = Some(parse_duration("--ttl", &value)?);
                         index += 2;
                     }
                     "--owner-pid" if owner_pid.is_none() => {
@@ -526,7 +534,8 @@ where
                         index += 2;
                     }
                     "--ttl" if ttl.is_none() => {
-                        ttl = Some(parse_ttl(&value_after(rest, index, "--ttl")?)?);
+                        let value = value_after(rest, index, "--ttl")?;
+                        ttl = Some(parse_duration("--ttl", &value)?);
                         index += 2;
                     }
                     "--cwd" if cwd.is_none() => {
@@ -585,7 +594,8 @@ where
                         index += 2;
                     }
                     "--ttl" if ttl.is_none() => {
-                        ttl = Some(parse_ttl(&value_after(rest, index, "--ttl")?)?);
+                        let value = value_after(rest, index, "--ttl")?;
+                        ttl = Some(parse_duration("--ttl", &value)?);
                         index += 2;
                     }
                     "--json" => {
@@ -648,7 +658,24 @@ where
                     "expected `cloud {verb} <name> -- <args...>`\n{CLOUD_USAGE}"
                 ));
             };
-            let name = single_name(&rest[..separator], verb)?;
+            let mut timeout_secs: Option<u64> = None;
+            let mut names = Vec::new();
+            let head = &rest[..separator];
+            let mut index = 0;
+            while index < head.len() {
+                match head[index].as_str() {
+                    "--timeout" if verb == "exec" && timeout_secs.is_none() => {
+                        let value = value_after(head, index, "--timeout")?;
+                        timeout_secs = Some(parse_duration("--timeout", &value)?);
+                        index += 2;
+                    }
+                    _ => {
+                        names.push(head[index].clone());
+                        index += 1;
+                    }
+                }
+            }
+            let name = single_name(&names, verb)?;
             let argv = rest[separator + 1..].to_vec();
             if argv.is_empty() {
                 return Err(format!(
@@ -658,7 +685,11 @@ where
             Ok(if verb == "mhc" {
                 CloudCliCommand::Mhc { name, argv }
             } else {
-                CloudCliCommand::Exec { name, argv }
+                CloudCliCommand::Exec {
+                    name,
+                    argv,
+                    timeout_secs: timeout_secs.unwrap_or(EXEC_TIMEOUT_SECONDS),
+                }
             })
         }
         "reconcile" if rest.is_empty() => Ok(CloudCliCommand::Reconcile),
@@ -712,7 +743,7 @@ fn validate_name(name: &str) -> Result<(), String> {
 }
 
 /// `30m`, `2h`, `900s` or bare seconds.
-fn parse_ttl(value: &str) -> Result<u64, String> {
+fn parse_duration(flag: &str, value: &str) -> Result<u64, String> {
     let (digits, multiplier) = match value.chars().last() {
         Some('s') => (&value[..value.len() - 1], 1),
         Some('m') => (&value[..value.len() - 1], 60),
@@ -721,13 +752,13 @@ fn parse_ttl(value: &str) -> Result<u64, String> {
     };
     let amount: u64 = digits
         .parse()
-        .map_err(|_| format!("invalid --ttl `{value}`: use 30m, 2h, 900s or seconds"))?;
+        .map_err(|_| format!("invalid {flag} `{value}`: use 30m, 2h, 900s or seconds"))?;
     if amount == 0 {
-        return Err("invalid --ttl: must be at least one second".into());
+        return Err(format!("invalid {flag}: must be at least one second"));
     }
     amount
         .checked_mul(multiplier)
-        .ok_or_else(|| format!("invalid --ttl `{value}`: too large"))
+        .ok_or_else(|| format!("invalid {flag} `{value}`: too large"))
 }
 
 /// The provider registry this build ships: every adapter in `provider/`, keyed by its own name.
@@ -864,7 +895,11 @@ async fn run(command: CloudCliCommand) -> i32 {
         CloudCliCommand::Socket { name } => socket(&registry, &name).await,
         CloudCliCommand::Hold { name } => hold(&registry, &name).await,
         CloudCliCommand::Mhc { name, argv } => mhc(&registry, &name, &argv).await,
-        CloudCliCommand::Exec { name, argv } => exec(&registry, &name, &argv).await,
+        CloudCliCommand::Exec {
+            name,
+            argv,
+            timeout_secs,
+        } => exec(&registry, &name, &argv, timeout_secs).await,
         CloudCliCommand::Reconcile => reconcile(&registry).await,
     }
 }
@@ -1687,7 +1722,7 @@ async fn provision_machine(
             ),
         ));
     };
-    let _ = sweep(registry, catalog).await;
+    sweep_after(registry, catalog).await;
 
     let request = CreateSandbox {
         idempotency_key: format!("fx-{name}-{}", unix_seconds()),
@@ -1705,14 +1740,7 @@ async fn provision_machine(
     )
     .await
     .map_err(|error| {
-        let code = match &error {
-            LifecycleError::UnknownProvider(_)
-            | LifecycleError::NotInCatalog(_)
-            | LifecycleError::AlreadyDeleted(_)
-            | LifecycleError::ProviderNotConfigured { .. } => EXIT_USAGE,
-            LifecycleError::Slot(super::slots::SlotError::NoFreeSlot) => EXIT_NO_RELAY_SLOT,
-            _ => EXIT_FAILURE,
-        };
+        let code = lifecycle_exit_code(&error);
         (code, format!("{}: {error}", error.code()))
     })?;
     let row = created.row.clone();
@@ -1828,7 +1856,7 @@ async fn run_task(
             }
         }
     }
-    let _ = sweep(registry, &catalog).await;
+    sweep_after(registry, &catalog).await;
 
     match outcome {
         Ok((session_id, reply)) => {
@@ -2144,7 +2172,7 @@ async fn create_with(
         println!("egress    {}", egress.as_str());
         println!("socket    ferryx-cli cloud socket {}", row.name);
     }
-    let _ = sweep(context.registry, context.catalog).await;
+    sweep_after(context.registry, context.catalog).await;
     EXIT_OK
 }
 
@@ -2203,7 +2231,7 @@ async fn list_with(registry: &ProviderRegistry, catalog: &CatalogStore, json: bo
             );
         }
     }
-    let _ = sweep(registry, catalog).await;
+    sweep_after(registry, catalog).await;
     EXIT_OK
 }
 
@@ -2229,7 +2257,7 @@ async fn stop(registry: &ProviderRegistry, name: &str) -> i32 {
         return fail(EXIT_FAILURE, &format!("cannot record the stop: {error:?}"));
     }
     println!("{} {}", updated.name, updated.state);
-    let _ = sweep(registry, &catalog).await;
+    sweep_after(registry, &catalog).await;
     EXIT_OK
 }
 
@@ -2255,7 +2283,7 @@ async fn resume(registry: &ProviderRegistry, name: &str) -> i32 {
         );
     }
     println!("{} {}", updated.name, updated.state);
-    let _ = sweep(registry, &catalog).await;
+    sweep_after(registry, &catalog).await;
     EXIT_OK
 }
 
@@ -2274,7 +2302,7 @@ async fn delete(registry: &ProviderRegistry, name: &str) -> i32 {
     };
     let Some(row) = current.row(name).cloned() else {
         return fail(
-            EXIT_USAGE,
+            EXIT_NOT_FOUND,
             &format!("no cloud machine named {name} is in the catalog"),
         );
     };
@@ -2297,7 +2325,7 @@ async fn delete(registry: &ProviderRegistry, name: &str) -> i32 {
         }
         Err(error) => return failure_from_lifecycle(&error),
     }
-    let _ = sweep(registry, &catalog).await;
+    sweep_after(registry, &catalog).await;
     EXIT_OK
 }
 
@@ -2374,7 +2402,7 @@ async fn socket(registry: &ProviderRegistry, name: &str) -> i32 {
         return fail(EXIT_FAILURE, &error);
     }
     println!("{}", path.display());
-    let _ = sweep(registry, &catalog).await;
+    sweep_after(registry, &catalog).await;
     EXIT_OK
 }
 
@@ -2844,12 +2872,12 @@ async fn mhc(registry: &ProviderRegistry, name: &str, argv: &[String]) -> i32 {
     };
     print!("{}", result.stdout);
     eprint!("{}", result.stderr);
-    let _ = sweep(registry, &catalog).await;
+    sweep_after(registry, &catalog).await;
     result.exit_code.unwrap_or(EXIT_FAILURE)
 }
 
 /// One-shot command on the box, exit code passed through unchanged.
-async fn exec(registry: &ProviderRegistry, name: &str, argv: &[String]) -> i32 {
+async fn exec(registry: &ProviderRegistry, name: &str, argv: &[String], timeout_secs: u64) -> i32 {
     let (catalog, _current, row, provider) = match load_row(registry, name).await {
         Ok(found) => found,
         Err(code) => return code,
@@ -2858,15 +2886,30 @@ async fn exec(registry: &ProviderRegistry, name: &str, argv: &[String]) -> i32 {
         Ok(access) => access,
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
-    let command = argv.join(" ");
-    let result = match access.run(&command, EXEC_TIMEOUT_SECONDS).await {
+    let command = exec_command_line(argv);
+    let result = match access.run(&command, timeout_secs).await {
         Ok(result) => result,
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
     print!("{}", result.stdout);
     eprint!("{}", result.stderr);
-    let _ = sweep(registry, &catalog).await;
+    sweep_after(registry, &catalog).await;
     result.exit_code.unwrap_or(EXIT_FAILURE)
+}
+
+/// The shell line `cloud exec` runs. One argument is a command line the box's shell reads, as
+/// `ssh host 'a && b'` is, and `build-remote.sh` sends its job steps that way. Several arguments
+/// are an argv: each is quoted, so `-- bash -c "echo a b"` reaches bash as three arguments
+/// instead of `bash -c echo a b`.
+fn exec_command_line(argv: &[String]) -> String {
+    match argv {
+        [line] => line.clone(),
+        _ => argv
+            .iter()
+            .map(|arg| quote_posix(arg))
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
 }
 
 /// The hidden verb the reaper entry runs. Exit 0 even when a row failed: a scheduler that treats
@@ -3669,7 +3712,7 @@ async fn load_row(
     };
     let Some(row) = current.row(name).cloned() else {
         return Err(fail(
-            EXIT_USAGE,
+            EXIT_NOT_FOUND,
             &format!("no cloud machine named {name} is in the catalog"),
         ));
     };
@@ -3803,6 +3846,14 @@ async fn sweep(
     Ok(report)
 }
 
+/// The sweep that follows a verb. Its failure does not change the verb's outcome, but it is
+/// reported: a sweep that keeps failing leaves expired machines running and billed.
+async fn sweep_after(registry: &ProviderRegistry, catalog: &CatalogStore) {
+    if let Err(error) = sweep(registry, catalog).await {
+        eprintln!("reconcile: {}: {error}", error.code());
+    }
+}
+
 fn should_suppress_reconcile_warning(
     failure: &lifecycle::SweepFailure,
     active_providers: &std::collections::BTreeSet<String>,
@@ -3862,15 +3913,21 @@ fn transport_token(transport: Transport) -> &'static str {
 }
 
 fn failure_from_lifecycle(error: &LifecycleError) -> i32 {
-    let code = match error {
-        LifecycleError::UnknownProvider(_)
-        | LifecycleError::NotInCatalog(_)
-        | LifecycleError::AlreadyDeleted(_)
-        | LifecycleError::ProviderNotConfigured { .. } => EXIT_USAGE,
+    fail(
+        lifecycle_exit_code(error),
+        &format!("{}: {error}", error.code()),
+    )
+}
+
+fn lifecycle_exit_code(error: &LifecycleError) -> i32 {
+    match error {
+        LifecycleError::NotInCatalog(_) | LifecycleError::AlreadyDeleted(_) => EXIT_NOT_FOUND,
+        LifecycleError::UnknownProvider(_) | LifecycleError::ProviderNotConfigured { .. } => {
+            EXIT_USAGE
+        }
         LifecycleError::Slot(super::slots::SlotError::NoFreeSlot) => EXIT_NO_RELAY_SLOT,
         _ => EXIT_FAILURE,
-    };
-    fail(code, &format!("{}: {error}", error.code()))
+    }
 }
 
 fn fail(code: i32, message: &str) -> i32 {
@@ -4185,11 +4242,47 @@ mod tests {
             Ok(CloudCliCommand::Exec {
                 name: "box-1".into(),
                 argv: vec!["uname".into(), "-a".into()],
+                timeout_secs: EXEC_TIMEOUT_SECONDS,
             })
         );
         // Without `--` there is no way to tell the remote argv from this parser's own flags.
         assert!(parse(&["ferryx-cli", "cloud", "mhc", "box-1", "host"]).is_err());
         assert!(parse(&["ferryx-cli", "cloud", "exec", "box-1", "--"]).is_err());
+    }
+
+    #[test]
+    fn exec_takes_a_timeout_before_the_separator() {
+        let args = [
+            "ferryx-cli",
+            "cloud",
+            "exec",
+            "box-1",
+            "--timeout",
+            "2h",
+            "--",
+            "make",
+        ];
+        let expected = CloudCliCommand::Exec {
+            name: "box-1".into(),
+            argv: vec!["make".into()],
+            timeout_secs: 7_200,
+        };
+        assert_eq!(parse(&args), Ok(expected));
+        // `mhc` keeps refusing every option before `--`.
+        let mut mhc = args;
+        mhc[2] = "mhc";
+        assert!(parse(&mhc).is_err());
+    }
+
+    #[test]
+    fn exec_keeps_each_argument_one_word_and_one_argument_a_shell_line() {
+        let argv = vec!["bash".to_string(), "-c".into(), "echo a b".into()];
+        assert_eq!(exec_command_line(&argv), "'bash' '-c' 'echo a b'");
+        let quoted = vec!["printf".to_string(), "it's".into()];
+        assert_eq!(exec_command_line(&quoted), "'printf' 'it'\\''s'");
+        // build-remote.sh sends each job step as one shell line.
+        let line = vec!["cd \"$HOME\" && make".to_string()];
+        assert_eq!(exec_command_line(&line), "cd \"$HOME\" && make");
     }
 
     #[test]
@@ -4231,12 +4324,15 @@ mod tests {
 
     #[test]
     fn a_ttl_is_seconds_or_a_suffixed_amount() {
-        assert_eq!(parse_ttl("900"), Ok(900));
-        assert_eq!(parse_ttl("900s"), Ok(900));
-        assert_eq!(parse_ttl("30m"), Ok(1_800));
-        assert_eq!(parse_ttl("2h"), Ok(7_200));
+        assert_eq!(parse_duration("--ttl", "900"), Ok(900));
+        assert_eq!(parse_duration("--ttl", "900s"), Ok(900));
+        assert_eq!(parse_duration("--ttl", "30m"), Ok(1_800));
+        assert_eq!(parse_duration("--ttl", "2h"), Ok(7_200));
         for bad in ["0", "0m", "soon", "1d", ""] {
-            assert!(parse_ttl(bad).is_err(), "{bad:?} must be refused");
+            assert!(
+                parse_duration("--ttl", bad).is_err(),
+                "{bad:?} must be refused"
+            );
         }
     }
 
@@ -4332,7 +4428,11 @@ mod tests {
         );
         assert_eq!(
             failure_from_lifecycle(&LifecycleError::NotInCatalog("nope".into())),
-            EXIT_USAGE
+            EXIT_NOT_FOUND
+        );
+        assert_eq!(
+            failure_from_lifecycle(&LifecycleError::AlreadyDeleted("nope".into())),
+            EXIT_NOT_FOUND
         );
         assert_eq!(
             failure_from_lifecycle(&LifecycleError::Slot(

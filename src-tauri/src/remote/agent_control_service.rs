@@ -3890,12 +3890,17 @@ async fn forward_once(
             error.code, error.message
         ),
     })?;
-    let Some(host) = known.into_iter().find(|host| host.host_id == host_id) else {
-        return Err(ForwardFailure {
-            code: "NOT_FOUND".into(),
-            message: format!("no paired host is named {host_id}"),
-        });
+    let host = match crate::cli::host_ref::resolve_host(&known, host_id) {
+        Ok(host) => host,
+        Err(miss) => {
+            return Err(ForwardFailure {
+                code: miss.code.into(),
+                message: miss.message,
+            })
+        }
     };
+    // A label or machine id reaches the same host; the receipt names it by its host id.
+    let host_id = host.host_id.clone();
     let request = crate::paired_host::client::OperationRequest {
         host_id: host.host_id,
         generation: host.generation,
@@ -3911,7 +3916,7 @@ async fn forward_once(
             crate::paired_host::client::OperationResult::AgentControl(mut value) => {
                 // The remote daemon stamps its own reference host, which defaults to "local".
                 // The receipt the caller sees names the paired host this forward was sent to.
-                stamp_remote_receipt_host(&mut value, host_id);
+                stamp_remote_receipt_host(&mut value, &host_id);
                 Ok(value)
             }
             _ => Err(ForwardFailure {
