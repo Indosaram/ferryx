@@ -99,6 +99,7 @@ export default defineConfig({
             { label: 'Security & operations', slug: 'docs/security' },
             { label: 'Reliability results', slug: 'docs/reliability' },
             { label: 'Privacy', slug: 'privacy' },
+            { label: 'Terms of Service', slug: 'terms' },
             {
               label: 'Security policy',
               link: 'https://github.com/Indosaram/ferryx/blob/main/SECURITY.md',
