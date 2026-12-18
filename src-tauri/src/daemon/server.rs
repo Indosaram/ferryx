@@ -11176,6 +11176,9 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::Resize { session_id, cols, rows }) if self.serves_paired_here(&session_id) => {
+                    // Recorded like every other desktop resize: it is the size a replacement proxy
+                    // re-asserts and the baseline a departing phone restores this pane to.
+                    self.record_desktop_geometry(&session_id, cols, rows);
                     match self.terminal_service.resize_operation(&session_id, 0, cols, rows) {
                         Ok(pending) => match pending.await {
                             Ok(()) => DaemonResponse::ResizeOk,
@@ -11686,8 +11689,12 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::PairedTerminalReattach { descriptor }) => {
+                    // A replacement proxy re-asserts the size this desktop last gave the pane.
+                    let geometry = crate::remote::machine_protocol::proxy_backend_id(&descriptor.host_id, &descriptor.target)
+                        .ok()
+                        .and_then(|id| self.desktop_geometry(&id));
                     let result = self.terminal_service.paired().get_or_rearm(
-                        descriptor, self.terminal_service.output_hub().clone(), self.paired_hosts.clone(),
+                        descriptor, self.terminal_service.output_hub().clone(), self.paired_hosts.clone(), geometry,
                     );
                     match result {
                         Ok((session_id, generation)) => DaemonResponse::PairedTerminalReattachOk { session_id, generation },

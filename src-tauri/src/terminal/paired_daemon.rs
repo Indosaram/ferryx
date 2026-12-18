@@ -293,12 +293,31 @@ impl Proxy {
         let Some(service) = self.recovery.clone() else {
             return Err(error("PAIRED_HOST_UNAVAILABLE"));
         };
-        tokio::time::timeout(
+        let routes = &crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES;
+        // The direct route this attempt rides, if one is published. A dial that fails outright
+        // falls back to the relay inside the client, but a socket that upgrades and then dies,
+        // or a black-holed route that only times out, is never retired there: every later
+        // attempt would pick the same dead route and the proxy would stay disconnected.
+        let direct = routes
+            .direct_for(&self.descriptor.host_id)
+            .map(|(_, epoch)| epoch);
+        let result = tokio::time::timeout(
             Duration::from_secs(30),
             self.attach(&MachineClient::new(), &service, false),
         )
         .await
-        .map_err(|_| error("TIMEOUT"))?
+        .map_err(|_| error("TIMEOUT"))
+        .and_then(|attached| attached);
+        if let (Err(failure), Some(epoch)) = (&result, direct) {
+            if crate::paired_host::direct_client::is_transport_failure(failure) {
+                routes.mark_disconnected(
+                    &self.descriptor.host_id,
+                    epoch,
+                    std::time::Instant::now(),
+                );
+            }
+        }
+        result
     }
 
     async fn attach(

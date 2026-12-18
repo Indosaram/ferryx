@@ -293,7 +293,7 @@ async fn relay_stream(
     Vec<(u64, Vec<u8>)>,
 ) {
     let (id, _) = runtime
-        .get_or_rearm(fx.descriptor.clone(), hub.clone(), fx.service.clone())
+        .get_or_rearm(fx.descriptor.clone(), hub.clone(), fx.service.clone(), None)
         .unwrap();
     let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
     fx.relay_output.send(11).await.unwrap();
@@ -434,6 +434,49 @@ async fn failed_direct_upgrade_keeps_stream_on_relay() {
     );
     runtime.detach(&id).await.unwrap();
     GLOBAL_DIRECT_ROUTES.reset(&fx.descriptor.host_id);
+    fx.servers.iter().for_each(|server| server.abort());
+}
+
+/// A recovery attempt whose direct route upgrades and then dies retires that route, so the
+/// next attempt takes the relay instead of redialing the dead route for as long as it stays
+/// published.
+#[tokio::test]
+async fn recovery_retires_a_dead_direct_route_and_attaches_over_the_relay() {
+    let fx = fixture(DirectMode::DropAfterUpgrade).await;
+    let host = fx.descriptor.host_id.clone();
+    let epoch = publish(&host, &fx.direct_origin, Duration::ZERO);
+    let runtime = Runtime::default();
+    let hub = Arc::new(TerminalOutputHub::new(64));
+    let (id, _) = runtime
+        .get_or_rearm(fx.descriptor.clone(), hub, fx.service.clone(), None)
+        .unwrap();
+    let mut outcome = runtime.subscribe_recovery_outcome(&id).unwrap();
+    tokio::time::timeout(
+        BOUND,
+        outcome.wait_for(|outcome| outcome.state == "proxy_attached"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        status(&runtime, &id).await,
+        ("proxy_attached".into(), Some(Epoch(7)))
+    );
+    assert_eq!(GLOBAL_DIRECT_ROUTES.state(&host), RouteState::Disconnected);
+    assert_ne!(
+        GLOBAL_DIRECT_ROUTES.direct_for(&host).map(|(_, live)| live),
+        Some(epoch)
+    );
+    assert_eq!(
+        (
+            fx.relay_attaches.load(SeqCst),
+            fx.direct_attaches.load(SeqCst),
+            fx.creates.load(SeqCst)
+        ),
+        (1, 1, 0)
+    );
+    runtime.detach(&id).await.unwrap();
+    GLOBAL_DIRECT_ROUTES.reset(&host);
     fx.servers.iter().for_each(|server| server.abort());
 }
 
