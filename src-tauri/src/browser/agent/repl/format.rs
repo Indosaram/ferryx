@@ -60,7 +60,11 @@ pub(super) fn observation(snapshot: &BrowserAutomationSnapshot, mode: ObserveMod
         snapshot.title,
         snapshot.generation,
         snapshot.elements.len(),
-        if snapshot.truncated { ", truncated" } else { "" }
+        if snapshot.truncated {
+            ", truncated"
+        } else {
+            ""
+        }
     );
     let elements = snapshot.elements.iter();
     let body: Vec<String> = match mode {

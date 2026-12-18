@@ -2,8 +2,8 @@
 //! stdout and a Ctrl-C interrupt, then runs the input loop to EOF.
 
 use super::input::Input;
-use crate::browser::agent::pipe::SocketTransport;
 use super::Session;
+use crate::browser::agent::pipe::SocketTransport;
 
 /// `ferryx browser repl`: reads commands from stdin as the selected paired controller
 /// (`--controller`/`FERRYX_BROWSER_CONTROLLER`, else the default selection).

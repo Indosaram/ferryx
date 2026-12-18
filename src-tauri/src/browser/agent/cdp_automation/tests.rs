@@ -282,7 +282,10 @@ async fn an_engine_without_forwarded_events_refuses_event_tools_before_sending()
     // Every surface gets the code and the typed reason, never a generic error.
     let ipc = crate::ipc::error::IpcError::from(gate.expect("refused"));
     assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
-    assert_eq!(ipc.details, Some(json!({ "reason": "engine_update_required" })));
+    assert_eq!(
+        ipc.details,
+        Some(json!({ "reason": "engine_update_required" }))
+    );
 }
 
 /// A request's lifecycle as the engine forwards it once `Network.enable` ran.
@@ -568,10 +571,16 @@ mod matrix {
             panic!("expected a committing cell, got {result:?}");
         };
         let Err(error) = result else {
-            panic!("expected the typed refusal {}, got {result:?}", limit.as_token());
+            panic!(
+                "expected the typed refusal {}, got {result:?}",
+                limit.as_token()
+            );
         };
         let BrowserError::AutomationUnsupported(actual) = error else {
-            panic!("expected AutomationUnsupported({}), got {error:?}", limit.as_token());
+            panic!(
+                "expected AutomationUnsupported({}), got {error:?}",
+                limit.as_token()
+            );
         };
         assert_eq!(actual, limit);
         let ipc = IpcError::from(error);
@@ -607,10 +616,22 @@ mod matrix {
     /// limit fails to compile here, not silently in the doc.
     const GATED_CELLS: &[(&str, Cell)] = &[
         ("drag", Cell::Refused(AutomationLimit::SystemWebview)),
-        ("viewport_set", Cell::Refused(AutomationLimit::SystemWebview)),
-        ("viewport_reset", Cell::Refused(AutomationLimit::SystemWebview)),
-        ("network_list", Cell::Refused(AutomationLimit::SystemWebview)),
-        ("network_body", Cell::Refused(AutomationLimit::SystemWebview)),
+        (
+            "viewport_set",
+            Cell::Refused(AutomationLimit::SystemWebview),
+        ),
+        (
+            "viewport_reset",
+            Cell::Refused(AutomationLimit::SystemWebview),
+        ),
+        (
+            "network_list",
+            Cell::Refused(AutomationLimit::SystemWebview),
+        ),
+        (
+            "network_body",
+            Cell::Refused(AutomationLimit::SystemWebview),
+        ),
     ];
 
     /// Every gate the T11 audit names is a real, distinct AutomationLimit: the system-webview
@@ -622,7 +643,11 @@ mod matrix {
             let Cell::Refused(limit) = cell else {
                 panic!("{op} is a gap cell");
             };
-            assert_eq!(AutomationLimit::from_token(limit.as_token()), Some(*limit), "{op}");
+            assert_eq!(
+                AutomationLimit::from_token(limit.as_token()),
+                Some(*limit),
+                "{op}"
+            );
         }
         assert_eq!(
             AutomationLimit::EngineUpdateRequired.as_token(),
@@ -655,7 +680,9 @@ mod matrix {
 
         // The eval row: one `Runtime.evaluate` commits and its value parses, the exact path
         // eval/read (page-side) and the observe/act scripts all ride.
-        let observed = observe_frames(&cdp.tab, 10, None).await.expect("observe commits");
+        let observed = observe_frames(&cdp.tab, 10, None)
+            .await
+            .expect("observe commits");
         assert!(observed.frames.is_empty());
         let click = BrowserAutomationAction::Click {
             reference: "d.1".into(),
@@ -681,11 +708,17 @@ mod matrix {
             touch: false,
             user_agent: None,
         };
-        viewport_set(&cdp.tab, &viewport).await.expect("viewport_set commits");
-        viewport_reset(&cdp.tab).await.expect("viewport_reset commits");
+        viewport_set(&cdp.tab, &viewport)
+            .await
+            .expect("viewport_set commits");
+        viewport_reset(&cdp.tab)
+            .await
+            .expect("viewport_reset commits");
 
         // The network rows commit on a current engine (events are forwarded).
-        let listing = network_list(&cdp.tab, None, false).await.expect("network_list commits");
+        let listing = network_list(&cdp.tab, None, false)
+            .await
+            .expect("network_list commits");
         assert!(listing.started_now);
         assert!(cdp
             .methods()

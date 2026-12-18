@@ -791,7 +791,10 @@ mod tests {
                 vec![primary(platform, KeyId::Letter('h'), true)]
             );
             for chord in guest_action_chords_in(None, "pick-element", platform) {
-                assert_eq!(chord_to_action_in(None, chord, platform), Some("pick-element"));
+                assert_eq!(
+                    chord_to_action_in(None, chord, platform),
+                    Some("pick-element")
+                );
             }
         }
         let mut overrides = NativeOverrides::new();

@@ -45,10 +45,10 @@ pub mod observe;
 pub mod page;
 pub mod pipe;
 pub(crate) mod platform;
-pub mod repl;
 mod policy;
 mod protocol;
 pub mod redact;
+pub mod repl;
 #[cfg(feature = "desktop")]
 pub mod service;
 #[cfg(feature = "desktop")]

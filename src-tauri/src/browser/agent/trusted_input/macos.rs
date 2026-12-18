@@ -463,7 +463,10 @@ mod tests {
         );
         let ipc = crate::ipc::error::IpcError::from(error);
         assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
-        assert_eq!(ipc.details, Some(serde_json::json!({ "reason": "tab_hidden" })));
+        assert_eq!(
+            ipc.details,
+            Some(serde_json::json!({ "reason": "tab_hidden" }))
+        );
     }
 
     #[test]

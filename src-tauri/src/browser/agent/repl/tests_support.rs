@@ -131,7 +131,9 @@ impl Transport for AppTransport {
     }
 
     async fn agent(&self, request: AgentRequest) -> Result<AgentResponse, String> {
-        Err(format!("the repl sends no controller request, got {request:?}"))
+        Err(format!(
+            "the repl sends no controller request, got {request:?}"
+        ))
     }
 
     fn screenshot_path(&self) -> Result<String, String> {
@@ -141,7 +143,11 @@ impl Transport for AppTransport {
 
 /// Runs `input` to EOF. `interrupt` is always ready, but the selects are biased: reads from a
 /// byte slice and the fake's immediate answers win, so it fires only on a pending command.
-pub(crate) async fn transcript(transport: &AppTransport, input_kind: Input, input: &[u8]) -> String {
+pub(crate) async fn transcript(
+    transport: &AppTransport,
+    input_kind: Input,
+    input: &[u8],
+) -> String {
     let mut output = Vec::new();
     Session::new(transport, input_kind)
         .run(input, &mut output, || std::future::ready(()))

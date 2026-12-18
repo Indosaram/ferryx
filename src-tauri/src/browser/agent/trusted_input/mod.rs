@@ -78,10 +78,10 @@ pub const fn act_uses_trusted(_kind: StepKind) -> bool {
 // below; the cross-host `mod linux/macos/windows` above only carries the pure, testable parts.
 // The inner `dispatch` is named `dispatch_trusted` so the re-export does not collide with the
 // `dispatch` below that forwards to it.
-#[cfg(target_os = "macos")]
-pub(crate) use macos::dispatch_impl::dispatch as dispatch_trusted;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::dispatch_impl::dispatch as dispatch_trusted;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::dispatch_impl::dispatch as dispatch_trusted;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::dispatch_impl::dispatch as dispatch_trusted;
 

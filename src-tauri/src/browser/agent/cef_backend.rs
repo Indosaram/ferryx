@@ -146,9 +146,8 @@ pub async fn disarm_element_pick(browser_id: &str) -> Result<(), BrowserError> {
 /// The armed picker's pick (the JSON `PICKER_READ_SCRIPT` reads) and the picked element's ref.
 pub async fn read_element_pick(browser_id: &str) -> Result<(String, String), BrowserError> {
     let pick = eval_isolated(browser_id, crate::browser::bridge::PICKER_READ_SCRIPT).await?;
-    let reference = observe::parse_pick_ref(
-        &eval_isolated(browser_id, &observe::pick_ref_script()).await?,
-    )?;
+    let reference =
+        observe::parse_pick_ref(&eval_isolated(browser_id, &observe::pick_ref_script()).await?)?;
     Ok((pick, reference))
 }
 

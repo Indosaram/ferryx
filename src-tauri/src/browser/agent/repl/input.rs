@@ -31,8 +31,7 @@ fn line_text(raw: &[u8]) -> Result<&str, CallError> {
             format!("input line exceeds {MAX_LINE_BYTES} bytes"),
         ));
     }
-    std::str::from_utf8(raw)
-        .map_err(|_| error("REPL_INPUT_INVALID", "input line is not UTF-8"))
+    std::str::from_utf8(raw).map_err(|_| error("REPL_INPUT_INVALID", "input line is not UTF-8"))
 }
 
 fn refusal_line(refusal: &CallError) -> String {

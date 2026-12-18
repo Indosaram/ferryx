@@ -374,7 +374,11 @@ mod tests {
         use tauri::async_runtime::block_on;
         let app = tauri::test::mock_app();
         set_tab_engine("tab-choice-a", Some(BrowserEngine::Chromium));
-        let chosen = block_on(chosen_engine(app.handle(), Some("tab-choice-a"), "https://t.test/"));
+        let chosen = block_on(chosen_engine(
+            app.handle(),
+            Some("tab-choice-a"),
+            "https://t.test/",
+        ));
         assert_eq!(chosen, Some(BrowserEngine::Chromium));
         set_tab_engine("tab-choice-a", Some(BrowserEngine::System));
         assert_eq!(tab_engine("tab-choice-a"), Some(BrowserEngine::System));
@@ -396,10 +400,13 @@ mod tests {
     fn pinned_sites_are_listed_in_host_order_with_their_engine() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(SITE_ENGINES_FILE);
-        set_site_engine_at(&path, "https://zulu.test/", Some(BrowserEngine::System)).expect("saved");
-        set_site_engine_at(&path, "https://alpha.test/", Some(BrowserEngine::System)).expect("saved");
+        set_site_engine_at(&path, "https://zulu.test/", Some(BrowserEngine::System))
+            .expect("saved");
+        set_site_engine_at(&path, "https://alpha.test/", Some(BrowserEngine::System))
+            .expect("saved");
         // A pre-existing Chromium pin (an older shape or a future reverse pin) survives and lists.
-        set_site_engine_at(&path, "https://mid.test/", Some(BrowserEngine::Chromium)).expect("saved");
+        set_site_engine_at(&path, "https://mid.test/", Some(BrowserEngine::Chromium))
+            .expect("saved");
         let listed: Vec<(String, BrowserEngine)> = load(&path).sites.into_iter().collect();
         assert_eq!(
             listed,
@@ -412,7 +419,8 @@ mod tests {
         // Forgetting one keeps the others; re-pinning it puts it back (cancel/resume).
         set_site_engine_at(&path, "https://mid.test/", None).expect("forgotten");
         assert_eq!(load(&path).sites.len(), 2);
-        set_site_engine_at(&path, "https://mid.test/", Some(BrowserEngine::System)).expect("re-pinned");
+        set_site_engine_at(&path, "https://mid.test/", Some(BrowserEngine::System))
+            .expect("re-pinned");
         assert_eq!(load(&path).sites.len(), 3);
     }
 }
