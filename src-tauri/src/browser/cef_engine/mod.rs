@@ -331,21 +331,16 @@ struct Engine {
 
 /// An engine's command input: lines go through a queue to one writer thread that owns the
 /// engine's stdin, so a send never blocks its caller. An engine reads stdin only once its
-/// Chromium context is up (`on_context_initialized`); while it starts, its pipe fills, and a
-/// write straight to it then blocked under the [`ENGINES`] lock, which held up every other
-/// engine's commands, every tab create and the window close (task 24: a named-profile engine
-/// that took minutes to start froze the app for that long). Dropping it closes stdin once the
-/// queued lines are written, which tells the engine to quit.
+/// Chromium context is up (`on_context_initialized`), and a write to a full pipe blocks: written
+/// straight from `send`, under the [`ENGINES`] lock, one engine that stopped reading held up
+/// every other engine's commands, every tab create and the window close. Dropping it closes
+/// stdin once the queued lines are written, which tells the engine to quit.
 struct EngineInput {
     lines: std::sync::mpsc::Sender<String>,
 }
 
 impl EngineInput {
-    fn spawn(
-        stdin: impl Write + Send + 'static,
-        profile: &str,
-        pid: u32,
-    ) -> std::io::Result<Self> {
+    fn spawn(stdin: impl Write + Send + 'static, profile: &str, pid: u32) -> std::io::Result<Self> {
         let (lines, queued) = std::sync::mpsc::channel();
         let profile = profile.to_string();
         std::thread::Builder::new()
