@@ -18646,9 +18646,18 @@ mod tests {
             .sessions
             .agent_state_hub();
         for (session_id, origin) in [
-            ("pty-observed", crate::daemon::protocol::AgentStateOrigin::ProcessObserved),
-            ("pty-released", crate::daemon::protocol::AgentStateOrigin::ProcessReleased),
-            ("pty-named", crate::daemon::protocol::AgentStateOrigin::ProcessObserved),
+            (
+                "pty-observed",
+                crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
+            ),
+            (
+                "pty-released",
+                crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+            ),
+            (
+                "pty-named",
+                crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
+            ),
         ] {
             hub.publish_canonical(crate::daemon::agent_state::AgentState {
                 session_id: session_id.into(),
