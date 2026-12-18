@@ -55,6 +55,12 @@ pub struct LanePullRequest {
     /// When the read that first observed this state ran (RFC 3339). Unchanged while the state is
     /// unchanged, so it reads as "unchanged since" rather than "last polled".
     pub observed_at: String,
+    /// Full or abbreviated commit SHA of the PR head (`headRefOid`), when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// Rolled-up CI check state (`passing`, `pending`, or `failing`), when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_state: Option<String>,
 }
 
 impl LanePullRequest {
@@ -62,6 +68,40 @@ impl LanePullRequest {
     pub fn is_merged(&self) -> bool {
         self.state == "merged"
     }
+}
+
+/// Pure merge-gate evaluation for a lane's recorded pull request (inspired by Dori's `mergeGate`).
+///
+/// Only open PRs are gated; merged or closed PRs emit no refusal reasons.
+pub fn pr_merge_gate_reasons(pr: &LanePullRequest, local_head_sha: Option<&str>) -> Vec<String> {
+    if pr.state != "open" {
+        return Vec::new();
+    }
+    let mut reasons = Vec::new();
+    if let (Some(pr_sha), Some(local_sha)) = (
+        pr.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        local_head_sha.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let pr_lower = pr_sha.to_ascii_lowercase();
+        let local_lower = local_sha.to_ascii_lowercase();
+        let matches = pr_lower == local_lower
+            || (pr_lower.len() >= 7 && local_lower.starts_with(&pr_lower))
+            || (local_lower.len() >= 7 && pr_lower.starts_with(&local_lower));
+        if !matches {
+            reasons.push(format!(
+                "PR #{} head SHA ({}) does not match local HEAD ({})",
+                pr.pr_number,
+                &pr_sha[..pr_sha.len().min(12)],
+                &local_sha[..local_sha.len().min(12)]
+            ));
+        }
+    }
+    match pr.checks_state.as_deref() {
+        Some("failing") => reasons.push(format!("PR #{} checks are failing", pr.pr_number)),
+        Some("pending") => reasons.push(format!("PR #{} checks are still pending", pr.pr_number)),
+        _ => {}
+    }
+    reasons
 }
 
 /// One lane to ask GitHub about: the lane key, plus the directory whose Git origin names its repo.
@@ -134,8 +174,8 @@ pub async fn record(pool: &SqlitePool, pr: &LanePullRequest) -> Result<bool> {
     // The WHERE clause is the idempotence guard: an observation that repeats the stored row
     // updates nothing, so `observed_at` keeps the time this state was first seen.
     let updated = sqlx::query(
-        "INSERT INTO lane_pull_requests(lane_key, repo, pr_number, state, url, title, head_branch, observed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO lane_pull_requests(lane_key, repo, pr_number, state, url, title, head_branch, observed_at, head_sha, checks_state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(lane_key) DO UPDATE SET
              repo = excluded.repo,
              pr_number = excluded.pr_number,
@@ -143,13 +183,17 @@ pub async fn record(pool: &SqlitePool, pr: &LanePullRequest) -> Result<bool> {
              url = excluded.url,
              title = excluded.title,
              head_branch = excluded.head_branch,
-             observed_at = excluded.observed_at
+             observed_at = excluded.observed_at,
+             head_sha = excluded.head_sha,
+             checks_state = excluded.checks_state
          WHERE lane_pull_requests.repo IS NOT excluded.repo
             OR lane_pull_requests.pr_number IS NOT excluded.pr_number
             OR lane_pull_requests.state IS NOT excluded.state
             OR lane_pull_requests.url IS NOT excluded.url
             OR lane_pull_requests.title IS NOT excluded.title
-            OR lane_pull_requests.head_branch IS NOT excluded.head_branch",
+            OR lane_pull_requests.head_branch IS NOT excluded.head_branch
+            OR lane_pull_requests.head_sha IS NOT excluded.head_sha
+            OR lane_pull_requests.checks_state IS NOT excluded.checks_state",
     )
     .bind(&pr.lane_key)
     .bind(&pr.repo)
@@ -159,6 +203,8 @@ pub async fn record(pool: &SqlitePool, pr: &LanePullRequest) -> Result<bool> {
     .bind(&pr.title)
     .bind(&pr.head_branch)
     .bind(&observed_at)
+    .bind(&pr.head_sha)
+    .bind(&pr.checks_state)
     .execute(pool)
     .await?;
     let changed = updated.rows_affected() > 0;
@@ -169,19 +215,41 @@ pub async fn record(pool: &SqlitePool, pr: &LanePullRequest) -> Result<bool> {
     Ok(changed)
 }
 
-/// The eight columns [`LanePullRequest`] is built from, in select order.
-type LanePullRequestRow = (String, String, i64, String, String, String, String, String);
+/// The ten columns [`LanePullRequest`] is built from, in select order.
+type LanePullRequestRow = (
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
 
 const ONE_SQL: &str =
-    "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at
+    "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at, head_sha, checks_state
    FROM lane_pull_requests WHERE lane_key = ?";
 
 const ALL_SQL: &str =
-    "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at
+    "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at, head_sha, checks_state
    FROM lane_pull_requests ORDER BY lane_key";
 
 fn from_row(
-    (lane_key, repo, pr_number, state, url, title, head_branch, observed_at): LanePullRequestRow,
+    (
+        lane_key,
+        repo,
+        pr_number,
+        state,
+        url,
+        title,
+        head_branch,
+        observed_at,
+        head_sha,
+        checks_state,
+    ): LanePullRequestRow,
 ) -> LanePullRequest {
     LanePullRequest {
         lane_key,
@@ -192,6 +260,8 @@ fn from_row(
         title,
         head_branch,
         observed_at,
+        head_sha,
+        checks_state,
     }
 }
 
@@ -351,7 +421,34 @@ mod tests {
             title: "Fix the parser".to_string(),
             head_branch: "lane/ledger".to_string(),
             observed_at: "2026-11-15T00:00:00+00:00".to_string(),
+            head_sha: None,
+            checks_state: None,
         }
+    }
+
+    #[test]
+    fn merge_gate_refuses_sha_mismatch_and_non_passing_checks_on_open_prs() {
+        let mut open = pr("ledger", "open");
+        open.head_sha = Some("abcdef1234567890".to_string());
+        open.checks_state = Some("passing".to_string());
+        assert!(pr_merge_gate_reasons(&open, Some("abcdef1234567890")).is_empty());
+        assert!(pr_merge_gate_reasons(&open, Some("abcdef1")).is_empty());
+
+        let mismatch = pr_merge_gate_reasons(&open, Some("9999999999999999"));
+        assert_eq!(mismatch.len(), 1);
+        assert!(mismatch[0].contains("does not match local HEAD"));
+
+        open.checks_state = Some("failing".to_string());
+        let failing = pr_merge_gate_reasons(&open, Some("abcdef1234567890"));
+        assert_eq!(failing, vec!["PR #12 checks are failing".to_string()]);
+
+        open.checks_state = Some("pending".to_string());
+        let pending = pr_merge_gate_reasons(&open, Some("abcdef1234567890"));
+        assert_eq!(pending, vec!["PR #12 checks are still pending".to_string()]);
+
+        let mut merged = open;
+        merged.state = "merged".to_string();
+        assert!(pr_merge_gate_reasons(&merged, Some("9999999999999999")).is_empty());
     }
 
     async fn lane(pool: &SqlitePool, key: &str) {
