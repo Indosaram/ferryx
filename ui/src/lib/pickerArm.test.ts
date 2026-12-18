@@ -53,7 +53,6 @@ function pickerPage(body: string): Page {
     posts,
     world,
     arm: () => {
-      // eslint-disable-next-line @typescript-eslint/no-implied-eval
       new Function('globalThis', 'document', 'getComputedStyle', 'devicePixelRatio', `return ${source}`)(
         { __ferryxWorld: world },
         document,

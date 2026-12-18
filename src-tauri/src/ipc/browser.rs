@@ -11815,7 +11815,11 @@ mod engine_reload_tests {
         };
         assert_eq!(engine_of("list-engine-pinned"), Some((System, true)));
         assert_eq!(engine_of("list-engine-plain"), Some((Chromium, true)));
-        let named = if cfg!(target_os = "macos") { Chromium } else { System };
+        let named = if cfg!(target_os = "macos") {
+            Chromium
+        } else {
+            System
+        };
         assert_eq!(engine_of("list-engine-named"), Some((named, true)));
         for id in ["list-engine-pinned", "list-engine-named"] {
             crate::browser::codec_fallback::set_tab_engine(id, None);

@@ -31,12 +31,12 @@ pub mod macos_dialogs;
 pub mod manager;
 pub mod media;
 pub mod model;
-pub mod picker;
 #[cfg(all(
     feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub mod pick_hover;
+pub mod picker;
 pub mod popup;
 pub mod remote_bridge_protocol;
 pub mod remote_driver;
