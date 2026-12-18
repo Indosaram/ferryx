@@ -25,7 +25,9 @@ pub const MACHINE_REQUEST_CREATE_PER_IP_PER_MINUTE: usize = 10;
 pub const MACHINE_REQUEST_MAX_PENDING: usize = 1000;
 pub const MACHINE_REQUEST_LOOKUP_PER_USER_PER_MINUTE: usize = 20;
 pub const USER_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// The one window every `AccountState::allow_onboarding_rate` caller uses: the limiter prunes the
+/// whole table with the caller's window, so a second window length would cut the other's history.
+pub(crate) const RATE_WINDOW: Duration = Duration::from_secs(60);
 const FIELD_MAX_CHARS: usize = 200;
 
 #[derive(Debug, Deserialize)]
