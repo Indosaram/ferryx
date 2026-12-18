@@ -7,12 +7,18 @@
 //! Two properties the rest of the relay depends on are preserved here:
 //! - Every request still carries `ConnectInfo<SocketAddr>` with the real TCP peer, because rate
 //!   limiting keys on it and never trusts forwarding headers (see `relay_server::peer_ip`).
-//! - Only the TLS handshake is bounded by a timeout. Established connections, including the
-//!   long-lived control, data and browser WebSockets, get no extra idle timeout.
+//! - The TLS handshake and every HTTP/1 request head are bounded by a timeout (the head bound
+//!   is also the idle bound of a kept-alive connection). A WebSocket upgrade leaves the HTTP
+//!   server, so the long-lived control, data and browser WebSockets get no idle timeout.
 
-use axum::serve::{Listener, ListenerExt};
+use axum::extract::ConnectInfo;
+use axum::serve::Listener;
 use axum::Router;
 use futures_util::StreamExt;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use rustls::crypto::CryptoProvider;
 use rustls::ServerConfig;
 use rustls_acme::caches::DirCache;
@@ -34,6 +40,12 @@ use tokio_rustls::LazyConfigAcceptor;
 /// Upper bound for a client to finish the TLS handshake. It does not apply after the
 /// handshake, so it cannot cut an idle WebSocket.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for a client to deliver a complete request head once the connection is ready
+/// for one: right after accept and again after every response on a kept-alive connection, so
+/// it is also that connection's idle bound. A slow-header client or an idle keep-alive socket
+/// cannot hold a descriptor forever. An upgraded WebSocket is no longer served by hyper and
+/// never hits it.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Completed handshakes waiting for the HTTP server to pick them up.
 const ACCEPTED_BACKLOG: usize = 128;
 /// Handshakes allowed in flight at once. A peer that opens connections and never sends a
@@ -196,14 +208,63 @@ fn describe_event(event: &EventOk) -> &'static str {
 
 /// Serves `router` over TLS on `tcp`, exactly like the plain-HTTP relay but encrypted.
 pub async fn serve(tcp: TcpListener, mode: TlsAcceptorMode, router: Router) -> io::Result<()> {
-    // axum implements `Connected` for `SocketAddr` on any `TapIo<L>` whose `L::Addr` is a
-    // `SocketAddr`, so the no-op tap is what hands each request the TCP peer address.
-    let listener = TlsListener::new(tcp, mode)?.tap_io(|_| {});
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
+    serve_http(TlsListener::new(tcp, mode)?, router).await
+}
+
+/// Serves `router` on every connection `listener` yields, plain or TLS. Unlike `axum::serve`,
+/// the HTTP/1 server gets a timer, so [`HEADER_READ_TIMEOUT`] applies to every request head.
+/// A WebSocket upgrade (control, data, browser sockets) is served exactly as `axum::serve` does.
+/// Each request carries `ConnectInfo<SocketAddr>` with the connection's TCP peer.
+pub async fn serve_http<L>(listener: L, router: Router) -> io::Result<()>
+where
+    L: Listener<Addr = SocketAddr>,
+{
+    serve_http_with(listener, router, HEADER_READ_TIMEOUT).await
+}
+
+async fn serve_http_with<L>(
+    mut listener: L,
+    router: Router,
+    header_read_timeout: Duration,
+) -> io::Result<()>
+where
+    L: Listener<Addr = SocketAddr>,
+{
+    loop {
+        // `Listener::accept` already retries transient accept errors with a back-off.
+        let (io, peer) = listener.accept().await;
+        tokio::spawn(serve_connection(io, peer, router.clone(), header_read_timeout));
+    }
+}
+
+async fn serve_connection<I>(
+    io: I,
+    peer: SocketAddr,
+    router: Router,
+    header_read_timeout: Duration,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let router = TowerToHyperService::new(router);
+    let service = hyper::service::service_fn(move |mut request: hyper::Request<Incoming>| {
+        // Rate limiting keys on this, never on forwarding headers.
+        request.extensions_mut().insert(ConnectInfo(peer));
+        hyper::service::Service::call(&router, request)
+    });
+    // HTTP/1 only, as the TLS ALPN offers: an HTTP/2 connection would not be bound by the head
+    // timeout.
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+    // With upgrades, a WebSocket leaves hyper once switched, so no HTTP timeout reaches it.
+    if let Err(err) = builder
+        .serve_connection(TokioIo::new(io), service)
+        .with_upgrades()
+        .await
+    {
+        tracing::debug!(%peer, "relay connection ended: {err}");
+    }
 }
 
 /// An axum listener yielding TLS streams paired with the remote TCP address.
@@ -444,6 +505,33 @@ mod tests {
                 .unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("text/x-shellscript"), "{response}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_head_that_never_completes_is_closed() {
+        let (_keys, router) = test_relay_router();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            serve_http_with(tcp, router, Duration::from_millis(200))
+                .await
+                .expect("relay server exited");
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /install.sh HTTP/1.1\r\nHost: local")
+            .await
+            .unwrap();
+        // The server ends the connection (EOF or reset) instead of holding it open.
+        let mut rest = Vec::new();
+        assert!(
+            tokio::time::timeout(TEST_TIMEOUT, client.read_to_end(&mut rest))
+                .await
+                .is_ok(),
+            "a slow-header connection must be closed by the header read timeout"
+        );
         server.abort();
     }
 

@@ -437,17 +437,12 @@ async fn main() {
     }
 
     tracing::info!("ferryx-relay listening on {addr}");
-    // Nagle off for every accepted socket, as on the TLS path; the tap still yields the peer
-    // address to `ConnectInfo` (axum implements `Connected` for `TapIo`).
+    // Nagle off for every accepted socket, as on the TLS path. Both paths share one HTTP server,
+    // which bounds every request head (relay_tls::serve_http).
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
     });
-    if let Err(err) = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    {
+    if let Err(err) = relay_tls::serve_http(listener, router).await {
         eprintln!("ferryx-relay: server error: {err}");
         std::process::exit(1);
     }
