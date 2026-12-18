@@ -383,6 +383,27 @@ async fn an_unreachable_holder_queues_a_send_and_refuses_everything_else() {
 }
 
 #[tokio::test]
+async fn a_send_with_images_is_refused_instead_of_queued() {
+    let fixture = Fixture::standby(Link::Down);
+    let send = op(json!({
+        "op": "sendTurn",
+        "threadId": "thr-1",
+        "input": {
+            "prompt": "look",
+            "requestId": "req-img",
+            "attachments": [{ "name": "a.png", "mime": "image/png", "data": "UE5H" }],
+        },
+    }));
+    let refused = dispatch(&fixture.route(), send, ChatCaller::Owner)
+        .await
+        .expect_err("an image send is not queued");
+    assert_eq!(refused.code, ops::CHAT_ATTACHMENTS_NOT_QUEUEABLE);
+    assert_eq!(fixture.sent(), 1, "the holder was tried first");
+    assert!(fixture.entries().await.is_empty());
+    assert!(fixture.last_outbox_event().is_none());
+}
+
+#[tokio::test]
 async fn with_no_holder_known_a_send_is_queued_without_sending() {
     let fixture = Fixture::new(
         Some(Holder {

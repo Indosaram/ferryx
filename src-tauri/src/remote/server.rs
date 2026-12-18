@@ -15177,7 +15177,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/supervisor/peer/chat",
             post(supervisor_chat_peer_api::http_peer_chat).layer(
                 axum::extract::DefaultBodyLimit::max(
-                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                    ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
                 ),
             ),
         )

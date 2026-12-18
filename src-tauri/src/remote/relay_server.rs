@@ -3941,18 +3941,7 @@ async fn host_http_handler(
         Some(query) => format!("{uri_path}?{query}"),
         None => uri_path.to_owned(),
     };
-    // The generic forwarded-body bound is 64 KiB. The reference-chat file lane carries a
-    // base64 image, so its paths get the bound derived from the frozen attachment limit —
-    // and only those paths, which allowed_http_route has already admitted above.
-    let body_limit = if reference_chat_http_path(&path) {
-        REFERENCE_CHAT_RELAY_BODY_MAX
-    } else if voice_http_path(&path) {
-        VOICE_RELAY_BODY_MAX
-    } else if path.starts_with("structured-chat/") {
-        STRUCTURED_CHAT_RELAY_BODY_MAX
-    } else {
-        64 * 1024
-    };
+    let body_limit = forwarded_body_limit(&parts.method, &path, uri_path);
     let body = to_bytes(body, body_limit)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
@@ -3969,6 +3958,25 @@ async fn host_http_handler(
         body.to_vec(),
     )
     .await
+}
+
+/// The bound on a forwarded request body; `route` is the path below `/api/v1/` and `uri_path`
+/// the whole one. The generic bound is 64 KiB. The reference-chat file lane carries a base64
+/// image, so its paths get the bound derived from the frozen attachment limit; a supervisor chat
+/// send carries its images base64 too, so it gets the hub's send-turn bound. Only routes
+/// allowed_http_route has already admitted reach here.
+fn forwarded_body_limit(method: &Method, route: &str, uri_path: &str) -> usize {
+    if reference_chat_http_path(route) {
+        REFERENCE_CHAT_RELAY_BODY_MAX
+    } else if voice_http_path(route) {
+        VOICE_RELAY_BODY_MAX
+    } else if route.starts_with("structured-chat/") {
+        STRUCTURED_CHAT_RELAY_BODY_MAX
+    } else if supervisor_chat_turn(method, uri_path) {
+        ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX
+    } else {
+        64 * 1024
+    }
 }
 
 const MAX_HTTP_SIZE: usize = 8 * 1024 * 1024;
@@ -7757,6 +7765,23 @@ mod tests {
             &Method::POST,
             "/api/v1/supervisor/memories"
         ));
+    }
+
+    #[test]
+    fn only_a_supervisor_chat_send_gets_the_send_turn_body_bound() {
+        fn limit(method: Method, route: &str) -> usize {
+            forwarded_body_limit(&method, route, &format!("/api/v1/{route}"))
+        }
+        let turns = "supervisor/chat/threads/thr-1/turns";
+        let send_turn = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+        assert_eq!(limit(Method::POST, turns), send_turn);
+        assert_eq!(limit(Method::GET, turns), 64 * 1024);
+        assert_eq!(limit(Method::POST, "supervisor/chat/threads"), 64 * 1024);
+        assert_eq!(limit(Method::POST, "supervisor/peer/chat"), 64 * 1024);
+        assert_eq!(
+            limit(Method::POST, "reference-chat/sess-1/submit"),
+            REFERENCE_CHAT_RELAY_BODY_MAX
+        );
     }
 
     #[test]

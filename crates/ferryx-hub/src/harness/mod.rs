@@ -1143,6 +1143,19 @@ mod tests {
                 "/t/image-2.jpg"
             ]
         );
+        // A Codex profile that sets the effort config itself gets no second one.
+        let preset = ["-c".to_owned(), "model_reasoning_effort=low".to_owned()];
+        assert_eq!(
+            catalog::kind_args(HarnessKind::Codex, &preset, &turn),
+            [
+                "-m",
+                "gpt-6-luna",
+                "-i",
+                "/t/image-1.png",
+                "-i",
+                "/t/image-2.jpg"
+            ]
+        );
         let claude_args = ["-p".to_owned(), "text".to_owned()];
         let claude_turn = catalog::KindTurn {
             model: Some("claude-opus-5-5"),

@@ -48,6 +48,9 @@ pub const SUPERVISOR_STANDBY: &str = crate::holder::SUPERVISOR_STANDBY;
 pub const TURN_IN_PROGRESS: &str = "TURN_IN_PROGRESS";
 /// The daemon's chat outbox is at its entry or byte bound; nothing was queued (409).
 pub const CHAT_OUTBOX_FULL: &str = "CHAT_OUTBOX_FULL";
+/// A send with images while the holder is unreachable: images are never queued in the outbox,
+/// so nothing was queued (409).
+pub const CHAT_ATTACHMENTS_NOT_QUEUEABLE: &str = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
 
 /// The machine id `RuntimeStamp.hostId` names when this hub runs unleased.
 pub const UNLEASED_MACHINE_ID: &str = "local";
@@ -804,6 +807,10 @@ mod tests {
         );
         assert_eq!(
             crate::supervisor::request::status_for_code(CHAT_OUTBOX_FULL),
+            409
+        );
+        assert_eq!(
+            crate::supervisor::request::status_for_code(CHAT_ATTACHMENTS_NOT_QUEUEABLE),
             409
         );
     }

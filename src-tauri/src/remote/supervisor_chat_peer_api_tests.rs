@@ -150,6 +150,24 @@ async fn a_same_account_peer_runs_chat_ops_on_the_holder_with_agent_control_off(
     gateway.stop().await;
 }
 
+/// A forwarded send with images is far past the generic 64 KiB body bound: the peer route takes
+/// up to the hub's send-turn bound.
+#[tokio::test]
+async fn a_peer_op_larger_than_64_kib_reaches_the_holder() {
+    let gateway = Gateway::start().await;
+    serve_test_hub().await;
+    let token = gateway.machine_peer_token("mach-standby");
+    let binding = "x".repeat(256 * 1024);
+    let body = json!({"op": "listThreads", "query": {"projectBinding": binding}});
+
+    let (status, _, answer) = gateway.post(&token, &body.to_string()).await;
+    crate::hub_runtime::chat_dispatch::use_test_stores(None);
+
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer, json!({"threads": []}));
+    gateway.stop().await;
+}
+
 #[tokio::test]
 async fn a_device_without_the_account_machine_mark_is_refused() {
     let gateway = Gateway::start().await;

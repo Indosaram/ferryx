@@ -145,12 +145,13 @@ pub fn find_model(kind: HarnessKind, model: &str) -> Option<HarnessModel> {
         .map(ModelSpec::to_model)
 }
 
-/// Whether the profile's own arguments already carry `placeholder` or one of `flags` (alone or
-/// as `flag=value`), so the built-in flag must not be added a second time.
-fn profile_sets(args: &[String], placeholder: &str, flags: &[&str]) -> bool {
+/// Whether the profile's own arguments already contain one of `markers` (a placeholder, or a
+/// config key such as `model_reasoning_effort=`) or one of `flags` (alone or as `flag=value`),
+/// so the built-in flag must not be added a second time.
+fn profile_sets(args: &[String], markers: &[&str], flags: &[&str]) -> bool {
     args.iter().any(|arg| {
         let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-        arg.contains(placeholder) || flags.contains(&flag)
+        markers.iter().any(|marker| arg.contains(marker)) || flags.contains(&flag)
     })
 }
 
@@ -173,9 +174,13 @@ pub(super) fn kind_args(
     turn: &KindTurn<'_>,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let (model_flags, effort_flags): (&[&str], &[&str]) = match kind {
-        HarnessKind::ClaudeCode => (&["--model"][..], &["--effort"][..]),
-        HarnessKind::Codex => (&["-m", "--model"][..], &[][..]),
+    let (model_flags, effort_flags, effort_markers): (&[&str], &[&str], &[&str]) = match kind {
+        HarnessKind::ClaudeCode => (&["--model"][..], &["--effort"][..], &["{effort}"][..]),
+        HarnessKind::Codex => (
+            &["-m", "--model"][..],
+            &[][..],
+            &["{effort}", "model_reasoning_effort="][..],
+        ),
         HarnessKind::Mhc
         | HarnessKind::OpenCode
         | HarnessKind::Cursor
@@ -183,13 +188,13 @@ pub(super) fn kind_args(
         | HarnessKind::Custom => return out,
     };
     if let Some(model) = turn.model {
-        if !profile_sets(profile_args, "{model}", model_flags) {
+        if !profile_sets(profile_args, &["{model}"], model_flags) {
             out.push(model_flags[0].to_owned());
             out.push(model.to_owned());
         }
     }
     if let Some(effort) = turn.effort {
-        if !profile_sets(profile_args, "{effort}", effort_flags) {
+        if !profile_sets(profile_args, effort_markers, effort_flags) {
             if kind == HarnessKind::Codex {
                 out.push("-c".to_owned());
                 out.push(format!("model_reasoning_effort={effort}"));

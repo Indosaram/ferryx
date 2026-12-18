@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { cn } from "../../lib/cn";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
 import {
+  CHAT_ATTACHMENTS_NOT_QUEUEABLE,
   CHAT_OFFLINE,
   CHAT_OUTBOX_FULL,
   chatEventTouchesThread,
@@ -123,6 +124,8 @@ function sendErrorCopy(error: ChatError): string {
       return "The supervisor is still answering in this thread. Try again when it finishes.";
     case CHAT_OUTBOX_FULL:
       return "Too many messages are waiting to be delivered. Discard one or wait for the supervisor to come back.";
+    case CHAT_ATTACHMENTS_NOT_QUEUEABLE:
+      return "Images can't be queued while the supervisor is unreachable. Send again when it's back.";
     case SUPERVISOR_STANDBY:
       return error.holderLabel
         ? `The supervisor now runs on ${error.holderLabel}. Try again to send it there.`
