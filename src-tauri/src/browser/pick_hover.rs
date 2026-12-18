@@ -117,10 +117,13 @@ pub async fn drive<H: HoverHost>(host: &H, mut ticks: impl Stream<Item = ()> + U
 pub fn interval_ticks() -> impl Stream<Item = ()> + Unpin + Send {
     let mut interval = tokio::time::interval(HOVER_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    Box::pin(futures_util::stream::unfold(interval, |mut interval| async move {
-        interval.tick().await;
-        Some(((), interval))
-    }))
+    Box::pin(futures_util::stream::unfold(
+        interval,
+        |mut interval| async move {
+            interval.tick().await;
+            Some(((), interval))
+        },
+    ))
 }
 
 #[cfg(test)]
