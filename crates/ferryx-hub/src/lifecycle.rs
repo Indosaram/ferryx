@@ -11,7 +11,9 @@
 //!   A retired registry refuses to start again; the persisted `hub_stopped` flag is not
 //!   touched, so the successor still opens the hub.
 //! * [`preempt_foreign_hub`]: a successor whose predecessor predates the fix finds that
-//!   predecessor still answering `control.sock` and sends it `stop` itself.
+//!   predecessor still answering `control.sock` and sends it `stop` itself. Only a handover
+//!   successor may do that: any other daemon that finds a live hub there (a QA or dev daemon
+//!   that shares `HOME`) checks [`control_socket_answers`] and leaves that hub alone.
 //! * [`bind_tcp_with_retry`] and [`serve_native_socket_with_retry`]: the successor retries a
 //!   bind that is still held, with backoff, until the predecessor lets go.
 //! * [`bind_control_socket`]: the control socket is replaced by the daemon that owns the hub,
@@ -184,6 +186,13 @@ pub async fn preempt_foreign_hub(control: &Path) -> Option<String> {
             None
         }
     }
+}
+
+/// Whether a live process answers `control.sock`. A path whose owner exited refuses the
+/// connection and counts as free.
+#[cfg(unix)]
+pub async fn control_socket_answers(control: &Path) -> bool {
+    tokio::net::UnixStream::connect(control).await.is_ok()
 }
 
 /// Binds `control.sock` for the daemon that owns the hub. A live listener at the path belongs
@@ -365,6 +374,20 @@ mod tests {
         let mut backoff = BindBackoff::new(Duration::from_millis(250), Duration::from_secs(1));
         let steps: Vec<_> = (0..5).map(|_| backoff.step().as_millis()).collect();
         assert_eq!(steps, [250, 500, 1000, 1000, 1000]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_live_listener_answers_the_control_socket() {
+        let dir = crate::test_dirs::ShortDir::new("ans");
+        let path = dir.join("control.sock");
+        assert!(!control_socket_answers(&path).await, "no socket file");
+        let listener = bind_control_socket(&path).await.unwrap();
+        assert!(control_socket_answers(&path).await, "a live hub answers");
+        // The owner exits: the path stays behind but refuses every connection.
+        drop(listener);
+        assert!(path.exists());
+        assert!(!control_socket_answers(&path).await, "a dead path is free");
     }
 
     #[cfg(unix)]

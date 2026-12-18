@@ -45,11 +45,13 @@ pub const SUPERVISOR_ARG: &str = "--daemon-supervisor";
 /// manages the user's real runtime directory.
 pub const ENV_ARG: &str = "--env";
 /// The only variables the task may forward; anything else on the command line is refused.
-pub const FORWARDED_ENV: [&str; 4] = [
+/// `FERRYX_HUB` keeps a QA run's `off` so its daemon never opens the user's hub.
+pub const FORWARDED_ENV: [&str; 5] = [
     "FERRYX_DATA_DIR",
     "FERRYX_RUNTIME_DIR",
     "FERRYX_SESSION_DIR",
     SUPERVISOR_NAME_ENV,
+    "FERRYX_HUB",
 ];
 
 /// QA barrier channel of a `local-split-qa` build (todo 12), forwarded beside [`FORWARDED_ENV`]
