@@ -73,6 +73,10 @@ pub enum IpcErrorCode {
     BrowserCliUnavailable,
     BrowserWaitTimeout,
     BrowserScreenshotFailed,
+    /// The tab's site is pinned to the system engine, which keeps no store for the tab's profile
+    /// on this platform (macOS WebKit has only the default store). details: { profile, site,
+    /// engine }.
+    BrowserProfileEngineUnavailable,
     PtyCreationError,
     PtySpawnError,
     /// The daemon-wide scrollback budget admits no further session. details: { limit,
@@ -266,6 +270,7 @@ impl IpcErrorCode {
             "BROWSER_CLI_UNAVAILABLE" => Self::BrowserCliUnavailable,
             "BROWSER_WAIT_TIMEOUT" => Self::BrowserWaitTimeout,
             "BROWSER_SCREENSHOT_FAILED" => Self::BrowserScreenshotFailed,
+            "BROWSER_PROFILE_ENGINE_UNAVAILABLE" => Self::BrowserProfileEngineUnavailable,
             "UNSUPPORTED_CAPABILITY" => Self::UnsupportedCapability,
             "SPAWN_REQUEST_CONFLICT" => Self::SpawnRequestConflict,
             "SPAWN_REQUEST_EXPIRED" => Self::SpawnRequestExpired,
