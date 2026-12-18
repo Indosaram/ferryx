@@ -3133,6 +3133,50 @@ pub async fn cmd_browser_reader_read<R: tauri::Runtime>(
     read_page(&app, manager.inner(), &browser_id, script).await
 }
 
+/// A lease on a tab the UI holds without a session (restored off screen, or unloaded). The lease
+/// is claimed first, so the session that appears is the caller's to drive; then the tab is
+/// created hidden on its own id with its URL, profile and zoom, as the UI's restore would, and
+/// the UI is told it is live. A create that fails gives the lease back.
+#[cfg(feature = "desktop")]
+async fn lease_suspended_tab<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+    lease_epoch: Option<u64>,
+) -> BrowserCliResponse {
+    use crate::browser::agent::service::execute_tab_lease;
+
+    let acquired = match execute_tab_lease(browser_id, "acquire", lease_epoch) {
+        Ok(response) => response,
+        Err(error) => return error_response(error),
+    };
+    let Some(tab) = manager.suspended_tab(browser_id) else {
+        // It came back on its own meanwhile (the UI showed it).
+        return acquired;
+    };
+    if let Err(error) = create_browser_session(app, manager, tab.create_request()).await {
+        // A concurrent restore of the same id (the UI showing the tab) may have won the create.
+        if manager.get_state(browser_id).is_err() {
+            let epoch = match &acquired {
+                BrowserCliResponse::TabLeaseAcquired { lease_epoch, .. } => Some(*lease_epoch),
+                _ => None,
+            };
+            if let Err(release) = execute_tab_lease(browser_id, "release", epoch) {
+                tracing::warn!(browser_id, error = %release.message, "could not give back the lease of a tab that failed to restore");
+            }
+            return error_response(error);
+        }
+    }
+    if let Err(error) = app.emit(
+        crate::browser::guest::BROWSER_SESSION_RESUMED_EVENT,
+        serde_json::json!({ "browserId": browser_id }),
+    ) {
+        // The session is live either way; the UI adopts it when it shows the tab.
+        tracing::warn!(browser_id, error = %error, "could not tell the UI a suspended tab resumed");
+    }
+    acquired
+}
+
 #[cfg(feature = "desktop")]
 async fn execute_request<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -3189,7 +3233,7 @@ async fn execute_request<R: tauri::Runtime>(
             }
         }
         BrowserCliRequest::List => BrowserCliResponse::List {
-            sessions: manager.list_sessions(),
+            sessions: manager.list_sessions_with_suspended(),
         },
         BrowserCliRequest::Snapshot { browser_id } => {
             match browser_automation_snapshot(app.clone(), manager, browser_id).await {
@@ -3989,6 +4033,13 @@ async fn execute_request<R: tauri::Runtime>(
             browser_id,
             action,
             lease_epoch,
+        } if action == "acquire" && manager.suspended_tab(&browser_id).is_some() => {
+            lease_suspended_tab(app, manager, &browser_id, lease_epoch).await
+        }
+        BrowserCliRequest::TabLease {
+            browser_id,
+            action,
+            lease_epoch,
         } => match manager.get_state(&browser_id) {
             Ok(_) => match crate::browser::agent::service::execute_tab_lease(
                 &browser_id,
@@ -4746,6 +4797,7 @@ mod tests {
                 visible: true,
                 engine: crate::browser::BrowserEngine::Chromium,
                 zoom_factor: 1.0,
+                suspended: false,
             }],
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -4995,6 +5047,7 @@ mod tests {
             visible: true,
             engine: crate::browser::BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         };
 
         assert_eq!(
@@ -5174,6 +5227,7 @@ mod tests {
             visible: true,
             engine: crate::browser::BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         };
 
         assert_eq!(
@@ -5577,6 +5631,7 @@ mod tests {
             visible: true,
             engine: crate::browser::BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         };
 
         assert_eq!(
@@ -6487,6 +6542,7 @@ mod tests {
             visible: true,
             engine: crate::browser::BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         };
         let summary_json = serde_json::to_string(&summary).unwrap();
         assert!(!summary_json.contains(token));

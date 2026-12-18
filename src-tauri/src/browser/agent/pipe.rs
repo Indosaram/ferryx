@@ -91,10 +91,45 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
     Ok(Some(Ok(frame)))
 }
 
+/// The parsed frames of `reader` until EOF; blank lines are skipped. The reader lives in the
+/// stream's state, so dropping a pending `next()` (a `select!` branch that lost) loses nothing.
+pub(crate) fn frames<R>(
+    reader: R,
+    max: usize,
+) -> impl futures_util::Stream<Item = std::io::Result<Result<Value, FrameError>>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    futures_util::stream::unfold(reader, move |mut reader| async move {
+        loop {
+            let parsed = match read_frame(&mut reader, max).await {
+                Ok(None) => return None,
+                Err(error) => return Some((Err(error), reader)),
+                Ok(Some(Ok(bytes))) if bytes.iter().all(u8::is_ascii_whitespace) => continue,
+                Ok(Some(Ok(bytes))) => serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|error| FrameError::Malformed(error.to_string())),
+                Ok(Some(Err(error))) => Err(error),
+            };
+            return Some((Ok(parsed), reader));
+        }
+    })
+}
+
+/// Writes one response line and flushes it.
+pub(crate) async fn write_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &Value,
+) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(response).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    writer.write_all(&line).await?;
+    writer.flush().await
+}
+
 /// Serves frames from `reader` until EOF. Each frame is answered (when `handle` returns a
 /// response) before the next is read, so responses keep request order. Blank lines are skipped.
 pub(crate) async fn serve<R, W, F, Fut>(
-    mut reader: R,
+    reader: R,
     mut writer: W,
     max: usize,
     mut handle: F,
@@ -105,18 +140,11 @@ where
     F: FnMut(Result<Value, FrameError>) -> Fut,
     Fut: std::future::Future<Output = Option<Value>>,
 {
-    while let Some(frame) = read_frame(&mut reader, max).await? {
-        let parsed = match frame {
-            Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => continue,
-            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-                .map_err(|error| FrameError::Malformed(error.to_string())),
-            Err(error) => Err(error),
-        };
-        if let Some(response) = handle(parsed).await {
-            let mut line = serde_json::to_vec(&response).map_err(std::io::Error::other)?;
-            line.push(b'\n');
-            writer.write_all(&line).await?;
-            writer.flush().await?;
+    use futures_util::StreamExt as _;
+    let mut frames = std::pin::pin!(frames(reader, max));
+    while let Some(frame) = frames.next().await {
+        if let Some(response) = handle(frame?).await {
+            write_response(&mut writer, &response).await?;
         }
     }
     Ok(())

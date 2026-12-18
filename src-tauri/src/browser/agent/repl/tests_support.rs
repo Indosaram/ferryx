@@ -29,6 +29,7 @@ fn tab(id: &str) -> BrowserSessionSummary {
         visible: true,
         engine: crate::browser::BrowserEngine::Chromium,
         zoom_factor: 1.0,
+        suspended: false,
     }
 }
 

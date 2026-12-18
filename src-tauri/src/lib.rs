@@ -2897,6 +2897,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::browser::adoption::cmd_browser_session_adoption,
         cmd_browser_close,
         cmd_browser_list,
+        cmd_browser_set_suspended,
         cmd_browser_engine_status,
         cmd_browser_engine_install,
         cmd_browser_engine_install_bundled,
