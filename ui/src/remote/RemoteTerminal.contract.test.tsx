@@ -687,6 +687,39 @@ describe("remote terminal grid contract", () => {
     view.unmount();
   });
 
+  it("shows a shell the user exited as exited, not expired, and never redials it", async () => {
+    // Given: a live terminal whose shell exits normally.
+    vi.useFakeTimers();
+    const sockets: MockWebSocket[] = [];
+    const createWebSocket = vi.fn(() => {
+      const ws = new SynchronousCloseWebSocket("mock://machine-exit");
+      sockets.push(ws);
+      return ws;
+    });
+    const sessionId = "machine-exit";
+    const view = render(<RemoteTerminal sessionId={sessionId} token="unused" isAccountSession daemonEpoch="7" createWebSocket={createWebSocket} />);
+    await sockets[0].waitForHandlers();
+
+    // When: the machine socket reports the exit and then closes.
+    act(() => sockets[0].onmessage?.({ data: JSON.stringify({
+      type: "exit", target: { machineId: "m1", daemonEpoch: "7", sessionId: "other" }, exit: { code: 0, signal: null },
+    }) }));
+    expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
+    act(() => sockets[0].onmessage?.({ data: JSON.stringify({
+      type: "exit", target: { machineId: "m1", daemonEpoch: "7", sessionId }, exit: { code: 0, signal: null },
+    }) }));
+    await act(async () => {
+      sockets[0].onclose?.();
+      await vi.advanceTimersByTimeAsync(20000);
+    });
+
+    // Then: the overlay says it exited, and no redial can turn that into SESSION_EXPIRED.
+    expect(screen.getByTestId("remote-terminal-outcome")).toHaveTextContent("This terminal has exited (code 0).");
+    expect(screen.getByTestId("remote-terminal-outcome")).not.toHaveTextContent(/expired/i);
+    expect(createWebSocket).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+
   it("reports the latest validated affirmative exit through the owner observer", async () => {
     vi.stubGlobal("__task9Wire", {});
     const sockets: MockWebSocket[] = [];
