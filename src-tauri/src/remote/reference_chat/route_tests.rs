@@ -503,10 +503,27 @@ impl ReferenceRouteFixture {
         value.to_string()
     }
 
+    /// Whether this gateway's own daemon already owns VT query replies for the pane.
+    ///
+    /// The daemon answers a pane's cursor query from its screen mirror whenever no native terminal
+    /// surface has claimed the session, which is the case for a pane this harness attaches to
+    /// without claiming ownership. A second answer from here is not a harmless duplicate: the
+    /// surplus report stays in the shell's line editor and consumes the next character typed into
+    /// the pane, so the submitted line arrives maimed and the shell never runs it. That is the
+    /// same ownership question the machine boundary publishes as `host_answers_vt_queries`
+    /// (`remote/server.rs`), read from the same accessor.
+    fn daemon_answers_vt_queries(&self) -> bool {
+        self.state
+            .terminal_service
+            .output_hub()
+            .daemon_query_replies_enabled(&self.session_id)
+    }
+
     /// Answer every cursor query the bytes seen so far contain, reporting the counts by reference.
     ///
     /// Returns the write error when dispatching a report failed. The pass is byte-driven and
-    /// platform-neutral: a host whose pane never asks simply leaves the counts at zero.
+    /// platform-neutral: a host whose pane never asks simply leaves the counts at zero, and a pane
+    /// whose replies the daemon owns leaves the answer count at zero because the daemon answered.
     async fn answer_cursor_queries(
         &self,
         seen: &[u8],
@@ -519,6 +536,9 @@ impl ReferenceRouteFixture {
             .count();
         if detected > *queries {
             *queries = detected;
+        }
+        if self.daemon_answers_vt_queries() {
+            return None;
         }
         while *answered < *queries {
             if let Err(error) = self
@@ -733,11 +753,14 @@ impl ReferenceRouteFixture {
             // The bytes are the one datum a count cannot carry: a query, a fragment of one, a
             // prompt and an echo of the typed line are all "some bytes and no marker".
             let dump = escaped_bytes(&seen, ROUTE_SEEN_DUMP_LIMIT);
+            // Who owned the replies decides whether this harness was allowed to answer at all, so
+            // a failure names it rather than leaving the next reader to re-derive it.
+            let daemon_answers = self.daemon_answers_vt_queries();
             panic!(
                 "the pane must run {marker} and print it within the deadline: {} bytes observed \
                  ({seeded} replayed at the attach, replay gap {gap}), observed bytes: {dump}; \
                  {queries} cursor query(ies) detected, {answered} answer(s) dispatched, last write \
-                 error {last_write_error:?}; {pane}",
+                 error {last_write_error:?}, daemon answers VT queries {daemon_answers}; {pane}",
                 seen.len()
             );
         }
