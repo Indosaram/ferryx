@@ -867,6 +867,7 @@ mod tests {
                 None => Reply::Ok(json!({ "result": { "type": "number", "value": 2 } })),
             })
         });
+        assert!(crate::browser::cef_engine::set_visible(&cdp.tab, true));
         session(&manager, &cdp.tab);
         let webview_tab = session(&manager, "page-seam-webview");
 
@@ -1233,6 +1234,7 @@ mod tests {
             }
             _ => Reply::Ok(json!({})),
         });
+        assert!(crate::browser::cef_engine::set_visible(&cdp.tab, true));
         let state = session(&manager, &cdp.tab);
         let request = |action: BrowserAutomationAction, generation: u64| BrowserAutomationRequest {
             browser_id: cdp.tab.clone(),

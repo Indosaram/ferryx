@@ -463,6 +463,21 @@ async fn arm_dialogs_for_agent_at(
     armed
 }
 
+/// Whether the tab is hidden, checked before a trusted click or key: on a hidden tab whose
+/// current document never painted (loaded or navigated while hidden) Chromium drops the input
+/// while answering every `Input.dispatch*` call, so that act is the typed `tab_hidden` refusal
+/// before any input is sent (Windows GUI QA r5, todo 35; the WebView2 dispatch applies the
+/// same [`cdp::paint_gate`]). A painted hidden tab and a visible tab take the input; a visible
+/// tab is not probed. A probe call that fails returns its own error, and no input is sent.
+pub(super) async fn trusted_input_gate(browser_id: &str) -> Result<bool, BrowserError> {
+    let hidden = cef_engine::is_hidden(browser_id);
+    if hidden {
+        let answer = call(browser_id, "Runtime.evaluate", cdp::paint_probe_params()).await?;
+        cdp::paint_gate(cdp::painted(&answer))?;
+    }
+    Ok(hidden)
+}
+
 /// Runs an element action addressed by ref. Clicks are trusted mouse input at the element's
 /// center when nothing covers it; typing focuses the element and inserts the text as trusted
 /// input; everything else (and a covered click) runs the page-side action.
@@ -490,7 +505,8 @@ pub async fn act_element(
         let raw =
             eval_isolated(browser_id, &observe::point_script(reference, expect, true)).await?;
         if let Some((x, y)) = observe::parse_point(&raw)? {
-            let hidden = cef_engine::is_hidden(browser_id);
+            recheck_act(browser_id)?;
+            let hidden = trusted_input_gate(browser_id).await?;
             for event in cdp::click_events(x, y, clicks, hidden) {
                 recheck_act(browser_id)?;
                 call(browser_id, "Input.dispatchMouseEvent", event).await?;
@@ -532,6 +548,8 @@ pub async fn act(browser_id: &str, action: &BrowserAutomationAction) -> Result<b
     match action {
         BrowserAutomationAction::Keypress { key } => {
             let keypress = crate::ipc::browser::parse_keypress(key)?;
+            recheck_act(browser_id)?;
+            trusted_input_gate(browser_id).await?;
             for event in cdp::key_events(&keypress) {
                 recheck_act(browser_id)?;
                 call(browser_id, "Input.dispatchKeyEvent", event).await?;
@@ -670,6 +688,7 @@ pub async fn native_input(
         N::Key { key } => {
             let parsed = crate::ipc::browser::parse_keypress(key)?;
             recheck_act(browser_id)?;
+            trusted_input_gate(browser_id).await?;
             for event in cdp::key_events(&parsed) {
                 call(browser_id, "Input.dispatchKeyEvent", event).await?;
             }
@@ -697,7 +716,7 @@ pub async fn native_input(
             }
             let count = click_count.unwrap_or(1).clamp(1, 3);
             recheck_act(browser_id)?;
-            let hidden = cef_engine::is_hidden(browser_id);
+            let hidden = trusted_input_gate(browser_id).await?;
             for event in cdp::click_events(x, y, count, hidden) {
                 call(browser_id, "Input.dispatchMouseEvent", event).await?;
             }
@@ -733,7 +752,7 @@ mod tests {
 
     use serde_json::{json, Value};
 
-    use super::super::fake_cdp::{evaluated, op_of, world, FakeCdp, Reply};
+    use super::super::fake_cdp::{evaluated, op_of, paint_probe, world, FakeCdp, Reply};
     use super::*;
 
     const SAVE: &str = "button\nbutton\nSave";
@@ -987,16 +1006,19 @@ mod tests {
     async fn a_hidden_tab_click_commits_as_press_and_release_without_the_stalling_hover_move() {
         // Windows GUI QA r4 (todo 33): a hidden engine tab answered the hover move only after
         // Chromium's ~5 s input-ack timeout, so every hidden click failed untyped after 5 s and
-        // never pressed. The stand-in never answers a move; the click must still commit.
+        // never pressed. The stand-in never answers a move; the click must still commit. Its
+        // document has painted (todo 35's gate admits it), so the input goes out.
         use crate::ipc::browser_cli::BrowserNativeInputAction as N;
         let cdp = FakeCdp::start("click-hidden", |method, params| {
-            world(method, 3).unwrap_or_else(|| match method {
-                "Runtime.evaluate" => {
-                    evaluated(json!({ "ok": true, "point": { "x": 40.5, "y": 12.0 } }))
-                }
-                "Input.dispatchMouseEvent" if params["type"] == "mouseMoved" => Reply::Silent,
-                _ => Reply::Ok(json!({})),
-            })
+            world(method, 3)
+                .or_else(|| paint_probe(params, 2))
+                .unwrap_or_else(|| match method {
+                    "Runtime.evaluate" => {
+                        evaluated(json!({ "ok": true, "point": { "x": 40.5, "y": 12.0 } }))
+                    }
+                    "Input.dispatchMouseEvent" if params["type"] == "mouseMoved" => Reply::Silent,
+                    _ => Reply::Ok(json!({})),
+                })
         });
         assert!(cef_engine::set_visible(&cdp.tab, false));
         act_element(&cdp.tab, &click("d1.1"), SAVE)
@@ -1012,6 +1034,14 @@ mod tests {
         )
         .await
         .expect("a hidden tab's native click commits");
+        assert!(act(
+            &cdp.tab,
+            &BrowserAutomationAction::Keypress {
+                key: "Enter".into()
+            }
+        )
+        .await
+        .expect("a painted hidden tab's key commits"));
         let kinds: Vec<String> = cdp
             .calls()
             .into_iter()
@@ -1028,6 +1058,125 @@ mod tests {
                 "mousePressed",
                 "mouseReleased"
             ]
+        );
+        assert_eq!(
+            cdp.methods()
+                .iter()
+                .filter(|method| *method == "Input.dispatchKeyEvent")
+                .count(),
+            2
+        );
+        // Each act read the paint timing once, before its first input.
+        let probes: Vec<usize> = cdp
+            .calls()
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, params))| params["expression"] == cdp::PAINT_PROBE)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(probes.len(), 3);
+        let first_input = cdp
+            .methods()
+            .iter()
+            .position(|method| method.starts_with("Input."))
+            .expect("input sent");
+        assert!(probes[0] < first_input);
+    }
+
+    #[tokio::test]
+    async fn a_hidden_tab_that_never_painted_refuses_clicks_and_keys_typed_before_any_input() {
+        // Windows GUI QA r5 (todo 35): on a hidden engine tab whose document loaded while hidden
+        // (no paint entries) every Input call was answered, the act reported `dispatched:true`
+        // and Chromium dropped the click or key. The stand-in reports zero paint entries: every
+        // trusted click and key is the typed `tab_hidden` refusal and no Input call goes out.
+        use super::super::limits::AutomationLimit;
+        use crate::ipc::browser_cli::BrowserNativeInputAction as N;
+        let cdp = FakeCdp::start("never-painted", |method, params| {
+            world(method, 5)
+                .or_else(|| paint_probe(params, 0))
+                .unwrap_or_else(|| match (method, op_of(params)) {
+                    ("Runtime.evaluate", "point") => {
+                        evaluated(json!({ "ok": true, "point": { "x": 40.5, "y": 12.0 } }))
+                    }
+                    ("Runtime.evaluate", _) => evaluated(json!({ "ok": true })),
+                    _ => Reply::Ok(json!({})),
+                })
+        });
+        assert!(cef_engine::set_visible(&cdp.tab, false));
+        let refused = || BrowserError::AutomationUnsupported(AutomationLimit::TabHidden);
+        let enter = || BrowserAutomationAction::Keypress {
+            key: "Enter".into(),
+        };
+        let native_click = N::Click {
+            x: serde_json::Number::from(40),
+            y: serde_json::Number::from(60),
+            click_count: Some(1),
+        };
+
+        assert_eq!(
+            act_element(&cdp.tab, &click("d1.1"), SAVE).await,
+            Err(refused())
+        );
+        assert_eq!(native_input(&cdp.tab, &native_click).await, Err(refused()));
+        assert_eq!(act(&cdp.tab, &enter()).await, Err(refused()));
+        assert_eq!(
+            native_input(&cdp.tab, &N::Key { key: "Tab".into() }).await,
+            Err(refused())
+        );
+        let ipc = IpcError::from(refused());
+        assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+        assert_eq!(ipc.details, Some(json!({ "reason": "tab_hidden" })));
+        assert_eq!(
+            cdp.expressions()
+                .iter()
+                .filter(|expression| *expression == cdp::PAINT_PROBE)
+                .count(),
+            4,
+            "each act read the paint timing"
+        );
+        assert!(
+            !cdp.methods().iter().any(|method| method.starts_with("Input.")),
+            "no input reaches a document that would drop it: {:?}",
+            cdp.methods()
+        );
+
+        // Text insertion is not suppressed on an unpainted document (measured), so it still
+        // lands, without a paint probe.
+        assert!(act(
+            &cdp.tab,
+            &BrowserAutomationAction::Type {
+                reference: None,
+                text: "typed".into()
+            }
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            cdp.calls()
+                .into_iter()
+                .filter(|(method, _)| method.starts_with("Input."))
+                .collect::<Vec<_>>(),
+            [("Input.insertText".to_string(), json!({ "text": "typed" }))]
+        );
+
+        // A visible tab is never probed: its click goes out as move, press and release.
+        assert!(cef_engine::set_visible(&cdp.tab, true));
+        native_input(&cdp.tab, &native_click)
+            .await
+            .expect("a visible tab's click commits");
+        assert_eq!(
+            cdp.expressions()
+                .iter()
+                .filter(|expression| *expression == cdp::PAINT_PROBE)
+                .count(),
+            4
+        );
+        assert_eq!(
+            cdp.methods()
+                .iter()
+                .filter(|method| *method == "Input.dispatchMouseEvent")
+                .count(),
+            3
         );
     }
 
@@ -1263,6 +1412,7 @@ mod tests {
                 _ => Reply::Ok(json!({})),
             })
         });
+        assert!(cef_engine::set_visible(&cdp.tab, true));
         assert!(act(
             &cdp.tab,
             &BrowserAutomationAction::Keypress {
@@ -1524,6 +1674,7 @@ mod tests {
                 _ => Reply::Ok(json!({})),
             })
         });
+        assert!(cef_engine::set_visible(&cdp.tab, true));
         native_input(&cdp.tab, &N::Key { key: "Tab".into() })
             .await
             .expect("key");
