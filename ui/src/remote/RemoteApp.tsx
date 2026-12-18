@@ -4886,10 +4886,9 @@ export const RemoteHostConnection: React.FC<{
 
   const activeObservedTab = effectiveModel.context.terminalTabs?.find((tab) => tab.id === model.context.activeTabId);
   // The pane's own agent first; a session no pane shows (an inventory row) or a pane published
-  // without one still names its agent through the focused terminal or the machine's session row.
+  // without one still names its agent through the machine's session row.
   const activeChatSessionId = activeObservedTab?.sessionId ?? model.context.activeTerminal?.sessionId ?? null;
   const chatAgentType = activeObservedTab?.agentType
-    ?? model.context.activeTerminal?.agentType
     ?? (activeChatSessionId
       ? activeMachineInventory?.entries.find((entry) => entry.sessionId === activeChatSessionId)?.agentType
       : null)

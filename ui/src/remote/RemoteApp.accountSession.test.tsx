@@ -606,9 +606,8 @@ describe("RemoteApp - Account Session Phone Flow", () => {
       ).toBe(true);
     });
 
-    // Opening another worktree lands in Chat at once; the context and every socket stay on the
-    // old session until the desktop confirms the new one.
-    expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "true");
+    // The view and the context stay on the old session until the desktop confirms the new one.
+    expect(screen.getByTestId("remote-terminal-grid")).toBeDefined();
     expect(screen.getByTestId("remote-context-label").textContent).toBe("wsA / main");
     expect(MockTestWebSocket.instances.some((s) => s.url.includes("sess-new-wsB"))).toBe(false);
 

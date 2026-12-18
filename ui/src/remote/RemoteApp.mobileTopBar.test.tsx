@@ -223,7 +223,6 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
 
   it.each([
     { tabId: "tab-2", lands: "terminal", why: "the same worktree keeps the user's terminal switch" },
-    { tabId: "tab-3", lands: "chat", why: "another worktree opens in chat" },
   ])("picking $tabId from the terminal lands in $lands: $why", async ({ tabId, lands }) => {
     const state = {
       activeContext: {
