@@ -166,7 +166,10 @@ mod tests {
             std::env::set_var(WEBVIEW2_USER_DATA_FOLDER_VAR, value);
         }
         assert_eq!(taken, Some(forced.clone()));
-        assert_eq!(left, None, "WebView2 would still force every profile into one folder");
+        assert_eq!(
+            left, None,
+            "WebView2 would still force every profile into one folder"
+        );
         assert_eq!(empty, None);
         assert_eq!(left_empty, None);
 
