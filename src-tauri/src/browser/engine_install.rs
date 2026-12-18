@@ -32,15 +32,16 @@ use std::time::Duration;
 
 /// The engine version this build drives. The engine's switches and window handling change with
 /// the Ferryx side, so the app only installs the build made for it.
-pub const ENGINE_VERSION: &str = "156.2.0-ferryx.2";
+pub const ENGINE_VERSION: &str = "156.2.0-ferryx.3";
 
 /// Engine versions this build can run: the one it installs first, then older builds that speak
 /// the same protocol and may stay active through a rollback.
-pub const SUPPORTED_ENGINE_VERSIONS: &[&str] = &[ENGINE_VERSION, "156.2.0-ferryx.1"];
+pub const SUPPORTED_ENGINE_VERSIONS: &[&str] =
+    &[ENGINE_VERSION, "156.2.0-ferryx.2", "156.2.0-ferryx.1"];
 
 /// Where the per-version manifest is published.
 pub const MANIFEST_URL: &str =
-    "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.2/manifest.json";
+    "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.3/manifest.json";
 
 /// Public keys (base64 of the 32 key bytes) whose manifest signatures this build accepts.
 /// `scripts/browser-engine/release-engine.mjs keygen` prints the line to add here; the private
