@@ -1002,8 +1002,8 @@ const BROWSER_MODE_EDITABLE_ACTIONS: ReadonlySet<ShortcutActionId> = new Set(["t
  * Space and Space edit panes). It does not block the Browser-mode tab chords.
  *
  * A separate marker, not `data-native-terminal-yield="off"`: the approval cards must keep
- * yielding (hiding the native page under them), and `FeatureTipDialog` opts out of yielding
- * while being a real backdrop modal. Nor `aria-modal`: Settings renders `aria-modal={false}`.
+ * yielding (hiding the native page under them), and the star toast opts out of yielding while
+ * carrying this marker too. Nor `aria-modal`: Settings renders `aria-modal={false}`.
  */
 export const MAHO_NONMODAL_ATTRIBUTE = "data-maho-nonmodal";
 

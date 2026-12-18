@@ -11,10 +11,13 @@
 //! gives this build), or when its last `<source>` fails, and `drm` when
 //! `navigator.requestMediaKeySystemAccess` is refused. The probe is armed only after the engine
 //! reports the tab, by which time a tab's first page may already have failed its media, so on
-//! install it also checks the media elements already in the document. The engine forwards only
-//! that binding's calls. A page can call the binding itself; all it gets is the offer, which the
-//! user answers. An engine that predates forwarded events gets no probe and so never shows the
-//! offer.
+//! install it also checks the media elements already in the document: a media error, or
+//! `<source>` types the engine cannot play. A network state alone is not read as a failure: an
+//! element of a page still loading (a restored tab) reads `NETWORK_NO_SOURCE` until its resource
+//! selection has run. The pane drops a report when the tab's address changes. The engine forwards
+//! only that binding's calls. A page can call the binding itself; all it gets is the offer, which
+//! the user answers. An engine that predates forwarded events gets no probe and so never shows
+//! the offer.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -54,47 +57,9 @@ pub struct BrowserMediaUnsupported {
     pub kind: MediaUnsupportedKind,
 }
 
-/// The page-world probe, run on every new document of an engine tab and once on the current
-/// one. It reports each kind at most once per document.
-pub const MEDIA_PROBE_SCRIPT: &str = r#"(() => {
-  const send = globalThis.ferryxMediaUnsupported;
-  if (typeof send !== 'function' || globalThis.__ferryxMediaProbe) return;
-  Object.defineProperty(globalThis, '__ferryxMediaProbe', { value: true });
-  const sent = new Set();
-  const report = (kind) => {
-    if (sent.has(kind)) return;
-    sent.add(kind);
-    try { send.call(globalThis, kind); } catch (_) {}
-  };
-  const failed = (media) => {
-    const code = media.error && media.error.code;
-    return code === 3 || code === 4 || media.networkState === 3;
-  };
-  // Sources are tried in order and the first playable one ends the search, so an error on the
-  // last <source> means none of them could play.
-  const lastSource = (source, media) => {
-    const sources = media.querySelectorAll(':scope > source');
-    return sources[sources.length - 1] === source;
-  };
-  document.addEventListener('error', (event) => {
-    const target = event.target;
-    if (target instanceof HTMLMediaElement) {
-      if (failed(target)) report('decode');
-    } else if (target instanceof HTMLSourceElement && target.parentElement instanceof HTMLMediaElement) {
-      if (lastSource(target, target.parentElement) || failed(target.parentElement)) report('decode');
-    }
-  }, true);
-  // Media that failed before the probe was installed (a tab's first page loads while it is armed).
-  for (const media of document.querySelectorAll('video, audio')) {
-    if (failed(media)) { report('decode'); break; }
-  }
-  const request = navigator.requestMediaKeySystemAccess;
-  if (typeof request === 'function') {
-    navigator.requestMediaKeySystemAccess = function (...args) {
-      return request.apply(this, args).catch((error) => { report('drm'); throw error; });
-    };
-  }
-})()"#;
+/// The page-world probe (`codec_media_probe.js`), run on every new document of an engine tab and
+/// once on the current one. It reports each kind at most once per page address.
+pub const MEDIA_PROBE_SCRIPT: &str = include_str!("codec_media_probe.js");
 
 /// Reads a forwarded `Runtime.bindingCalled`: the probe's binding with a known kind, nothing
 /// else.

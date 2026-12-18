@@ -27,19 +27,27 @@ type BrowserEngineChromeToolsProps = {
   openTabs?: OpenBrowserTabSummary[];
   /** Further pane actions (reader mode, translation, engine switch) appended to the overflow. */
   extraItems?: readonly BrowserPaneOverflowItem[];
+  /** Whether the pane overflow is drawn. Maho's minimal chrome has none: it keeps only the
+   * chords' panels, so the shortcuts still answer there. */
+  showOverflow?: boolean;
 };
 
 /**
- * The Ferryx-toolbar features a Chromium tab would otherwise lose: its engine draws its own
- * toolbar, so the history menu, element pick and Ferryx's search suggestions are offered from
- * a pane overflow menu and their shortcuts (`browser.showHistory`, `browser.pickElement`,
- * `browser.searchSuggestions`) instead.
+ * The Ferryx-toolbar features a pane without that toolbar would otherwise lose: a Chromium tab's
+ * engine draws its own toolbar, and Maho's minimal chrome draws none, so the history menu, element
+ * pick and Ferryx's search suggestions are offered from a pane overflow menu (Chromium tabs) and
+ * their shortcuts (`browser.showHistory`, `browser.pickElement`, `browser.searchSuggestions`).
  */
-export function BrowserEngineChromeTools({ tab, onNavigate, onFailure, designFeedbackTargets = [], openTabs = [], extraItems = [] }: BrowserEngineChromeToolsProps) {
+export function BrowserEngineChromeTools({ tab, onNavigate, onFailure, designFeedbackTargets = [], openTabs = [], extraItems = [], showOverflow = true }: BrowserEngineChromeToolsProps) {
   const [panel, setPanel] = useState<EnginePanel | null>(null);
   const { settings } = useBrowserSettings();
   const recentHistory = useRecentBrowserHistory(settings.rememberBrowsingHistory);
-  const pick = useBrowserElementPick({ browserId: tab.browserId, designFeedbackTargets, onFailure });
+  const pick = useBrowserElementPick({
+    browserId: tab.browserId,
+    designFeedbackTargets,
+    onFailure,
+    focusPageOnArm: tab.engine === "chromium",
+  });
   const navigate = (address: string) => onNavigate(normalizeBrowserAddress(address, settings));
 
   const togglePanel = (next: EnginePanel) => {
@@ -89,10 +97,12 @@ export function BrowserEngineChromeTools({ tab, onNavigate, onFailure, designFee
   ];
 
   return (
-    <div data-testid="browser-engine-chrome-tools" className="border-b border-border bg-card px-2 text-xs">
-      <div className="flex justify-end py-0.5">
-        <BrowserPaneOverflow items={items} />
-      </div>
+    <div data-testid="browser-engine-chrome-tools" className="border-b border-border bg-card px-2 text-xs empty:hidden">
+      {showOverflow ? (
+        <div className="flex justify-end py-0.5">
+          <BrowserPaneOverflow items={items} />
+        </div>
+      ) : null}
       {panel === "history" ? (
         <div className="flex justify-end pb-1.5">
           <BrowserHistoryMenu

@@ -13,13 +13,16 @@ vi.mock("../lib/browserEngineFallback", () => ({
   onBrowserMediaUnsupported: media.onBrowserMediaUnsupported,
 }));
 
+const PAGE = "https://video.test/watch";
+
 async function renderBar(props: { chromium?: boolean; onOpenInSystemEngine?: () => Promise<void> } = {}) {
   const onOpenInSystemEngine = props.onOpenInSystemEngine ?? vi.fn(async () => undefined);
-  const view = render(
-    <BrowserCodecFallbackBar browserId="b1" chromium={props.chromium ?? true} onOpenInSystemEngine={onOpenInSystemEngine} />,
+  const bar = (url: string) => (
+    <BrowserCodecFallbackBar browserId="b1" url={url} chromium={props.chromium ?? true} onOpenInSystemEngine={onOpenInSystemEngine} />
   );
+  const view = render(bar(PAGE));
   await vi.waitFor(() => expect(media.listener).not.toBeNull());
-  return { ...view, onOpenInSystemEngine };
+  return { ...view, onOpenInSystemEngine, navigate: (url: string) => view.rerender(bar(url)) };
 }
 
 describe("BrowserCodecFallbackBar", () => {
@@ -75,5 +78,17 @@ describe("BrowserCodecFallbackBar", () => {
     await renderBar({ chromium: false });
     act(() => media.listener?.({ browserId: "b1", kind: "decode" }));
     expect(screen.queryByTestId("browser-codec-fallback")).toBeNull();
+  });
+
+  it("drops the report once the tab moves to another page, and offers again for that page's own media", async () => {
+    const { navigate } = await renderBar();
+    act(() => media.listener?.({ browserId: "b1", kind: "decode" }));
+    expect(screen.getByTestId("browser-codec-fallback")).toBeInTheDocument();
+
+    act(() => navigate("https://de.wikipedia.org/wiki/Hauskatze"));
+    expect(screen.queryByTestId("browser-codec-fallback")).toBeNull();
+
+    act(() => media.listener?.({ browserId: "b1", kind: "decode" }));
+    expect(screen.getByTestId("browser-codec-fallback")).toBeInTheDocument();
   });
 });

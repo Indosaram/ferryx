@@ -32,6 +32,7 @@ const browserMocks = vi.hoisted(() => ({
   ensureBrowser: vi.fn(async (request: { browserId: string }) => ({ browserId: request.browserId })),
   getBrowserSnapshotCapability: vi.fn(async () => ({ supported: true, formats: ["png"], pick: true })),
   injectBrowserElementPicker: vi.fn(async () => undefined),
+  focusBrowser: vi.fn(async () => undefined),
   focusAppWebview: vi.fn(async () => undefined),
 }));
 
@@ -58,8 +59,8 @@ const systemTab: BrowserTab = {
 };
 const chromiumTab: BrowserTab = { ...systemTab, engine: "chromium" };
 
-function renderPane(tab: BrowserTab, onNavigate = vi.fn()) {
-  render(<BrowserPane tab={tab} onNavigate={onNavigate} onReload={() => undefined} />);
+function renderPane(tab: BrowserTab, onNavigate = vi.fn(), chromeMode: "default" | "maho-minimal" = "default") {
+  render(<BrowserPane tab={tab} chromeMode={chromeMode} onNavigate={onNavigate} onReload={() => undefined} />);
   return onNavigate;
 }
 
@@ -83,6 +84,7 @@ beforeEach(() => {
   window.localStorage.clear();
   browserStore.reset();
   browserMocks.injectBrowserElementPicker.mockClear();
+  browserMocks.focusBrowser.mockClear();
   coreMocks.invoke.mockClear();
 });
 
@@ -128,6 +130,27 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
     expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1");
   });
 
+  it("hands the engine page focus once the picker is armed, so it receives the hover moves", async () => {
+    renderPane(chromiumTab);
+    fireEvent.click(screen.getByTestId("browser-pane-overflow"));
+
+    fireEvent.click(overflowItem("pick-element"));
+
+    await waitFor(() => expect(browserMocks.focusBrowser).toHaveBeenCalledWith("browser-1"));
+    expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1");
+  });
+
+  it("leaves focus where it is when arming the picker fails", async () => {
+    browserMocks.injectBrowserElementPicker.mockRejectedValueOnce({ code: "BROWSER_NOT_AVAILABLE" });
+    renderPane(chromiumTab);
+
+    await sendNativeShortcut("pick-element");
+
+    await waitFor(() => expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1"));
+    await act(async () => undefined);
+    expect(browserMocks.focusBrowser).not.toHaveBeenCalled();
+  });
+
   it("ignores a pick chord addressed to another browser tab", () => {
     renderPane(chromiumTab);
 
@@ -166,5 +189,48 @@ describe("BrowserPane on a system-webview tab", () => {
     await sendNativeShortcut("show-history");
 
     expect(screen.queryByRole("menu", { name: "Recent browsing history" })).toBeNull();
+  });
+});
+
+// Browser mode draws Maho's minimal chrome: no Ferryx toolbar on either engine and no pane
+// overflow, so the pane itself must answer the chords a page-focused engine forwards.
+describe("BrowserPane in Maho's minimal chrome (Browser mode)", () => {
+  it("opens the history menu from the page-focused Chromium history chord, without an overflow row", async () => {
+    renderPane(chromiumTab, vi.fn(), "maho-minimal");
+    expect(screen.queryByTestId("browser-pane-overflow")).toBeNull();
+
+    await sendNativeShortcut("show-history");
+
+    expect(screen.getByRole("menu", { name: "Recent browsing history" })).toBeInTheDocument();
+  });
+
+  it("arms the element picker and opens the search suggestions from the forwarded chords", async () => {
+    saveBrowserSettings({ searchSuggestions: true, searchEngine: "duckduckgo" });
+    renderPane(chromiumTab, vi.fn(), "maho-minimal");
+
+    await sendNativeShortcut("pick-element");
+    expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1");
+
+    await sendNativeShortcut("search-suggestions");
+    expect(screen.getByRole("combobox", { name: "Search with suggestions" })).toBeInTheDocument();
+  });
+
+  it("answers the history chord on a system-webview tab too, which has no toolbar here either", async () => {
+    renderPane(systemTab, vi.fn(), "maho-minimal");
+    expect(screen.queryByTestId("browser-toolbar")).toBeNull();
+
+    await sendNativeShortcut("show-history");
+
+    expect(screen.getByRole("menu", { name: "Recent browsing history" })).toBeInTheDocument();
+  });
+
+  it("arms a system-webview picker without moving focus into the page", async () => {
+    renderPane(systemTab, vi.fn(), "maho-minimal");
+
+    await sendNativeShortcut("pick-element");
+
+    await waitFor(() => expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1"));
+    await act(async () => undefined);
+    expect(browserMocks.focusBrowser).not.toHaveBeenCalled();
   });
 });

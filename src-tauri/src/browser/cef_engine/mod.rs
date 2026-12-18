@@ -2095,10 +2095,16 @@ pub fn fill(browser_id: &str, script: String) -> Result<(), BrowserError> {
     )
 }
 
-/// The pane shortcuts of a Chromium tab (served by the pane's engine tools, since the engine
-/// draws its own toolbar). Their chords are claimed in the engine before the page or Chrome's
-/// own shortcuts see them, so they work while the page has keyboard focus.
-const ACCELERATOR_ACTIONS: [&str; 3] = ["show-history", "pick-element", "search-suggestions"];
+/// The pane shortcuts of a Chromium tab (served by the pane's engine tools and the pane's reader
+/// view, since the engine draws its own toolbar). Their chords are claimed in the engine before
+/// the page or Chrome's own shortcuts see them, so they work while the page has keyboard focus:
+/// the engine is a separate process, so no Ferryx key source sees a key the page holds.
+const ACCELERATOR_ACTIONS: [&str; 4] = [
+    "show-history",
+    "pick-element",
+    "search-suggestions",
+    "reader-toggle",
+];
 
 /// The Windows virtual-key code CEF reports for `key` on every platform.
 fn engine_key_code(key: KeyId) -> Option<i32> {
@@ -2724,6 +2730,17 @@ mod tests {
         })
         .expect("Mod+L");
         assert_eq!(accelerator_action(focus_address), None);
+        // Mod+Alt+R toggles the reader view: a page-focused engine tab hands it to Ferryx too.
+        let reader = engine_chord(Chord {
+            key: KeyId::Letter('r'),
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            alt: true,
+            shift: false,
+        })
+        .expect("Mod+Alt+R");
+        assert!(accelerator_chords().contains(&reader));
+        assert_eq!(accelerator_action(reader), Some("reader-toggle"));
     }
 
     #[test]
