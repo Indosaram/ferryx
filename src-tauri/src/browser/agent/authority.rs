@@ -1250,16 +1250,17 @@ mod tests {
             };
             authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx)?
         };
-        state.enforce(
-            principal,
-            &authorization,
-            Some(TabFacts {
-                browser_id: "b1",
-                url,
-            }),
-            now,
-        )
-        .map(|_| ())
+        state
+            .enforce(
+                principal,
+                &authorization,
+                Some(TabFacts {
+                    browser_id: "b1",
+                    url,
+                }),
+                now,
+            )
+            .map(|_| ())
     }
 
     #[test]
