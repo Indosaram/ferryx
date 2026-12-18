@@ -1,17 +1,30 @@
-use std::{collections::HashMap, net::SocketAddr, time::Duration};
+use std::{collections::HashMap, convert::Infallible, net::SocketAddr, time::Duration};
 
 use ferryx_rd_proto::{
-    decode_relay_frame, encode_relay_frame, relay_host_id_ok, relay_token, RelayControl,
-    RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP,
+    decode_relay_frame, encode_relay_frame, relay_host_id_ok, relay_register_token, RelayControl,
+    RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP, RELAY_HEARTBEAT_SECS,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
+    net::{
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+        TcpStream, UdpSocket,
+    },
     sync::mpsc,
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
+
+/// The relay sends a heartbeat every `RELAY_HEARTBEAT_SECS`; nothing received for
+/// two of them means the path is half-open, so the registration is retried.
+const READ_DEADLINE: Duration = Duration::from_secs(2 * RELAY_HEARTBEAT_SECS);
+/// A registration that held at least this long was healthy: the next retry
+/// starts from the shortest backoff again.
+const STABLE_REGISTRATION: Duration = Duration::from_secs(RELAY_HEARTBEAT_SECS);
+/// Told to the relay (and so to the client) when the local host cannot be reached;
+/// the OS error itself stays in this host's log.
+const LOCAL_UNREACHABLE: &str = "host could not open its local stream";
 
 #[derive(Clone, Debug)]
 pub struct HostRelayConfig {
@@ -110,23 +123,29 @@ pub async fn maintain(config: HostRelayConfig) {
     }
     let mut delay = Duration::from_secs(1);
     loop {
-        match serve_registration(&config).await {
-            Ok(()) => delay = Duration::from_secs(1),
-            Err(error) => {
-                tracing::warn!(%error, "relay registration ended");
-            }
+        let started = tokio::time::Instant::now();
+        match serve_registration(&config, READ_DEADLINE).await {
+            Ok(never) => match never {},
+            Err(error) => tracing::warn!(%error, "relay registration ended"),
+        }
+        if started.elapsed() >= STABLE_REGISTRATION {
+            delay = Duration::from_secs(1);
         }
         tokio::time::sleep(delay).await;
         delay = next_backoff(delay);
     }
 }
 
-async fn serve_registration(config: &HostRelayConfig) -> Result<(), String> {
+/// Serves one registration until it fails; it never ends successfully.
+async fn serve_registration(
+    config: &HostRelayConfig,
+    read_deadline: Duration,
+) -> Result<Infallible, String> {
     let url = register_url(&config.url);
     let (mut socket, _) = connect_async(&url)
         .await
         .map_err(|error| error.to_string())?;
-    let token = relay_token(&config.secret, &config.host_id);
+    let token = relay_register_token(&config.secret, &config.host_id);
     let register = serde_json::to_string(&RelayControl::Register {
         host_id: config.host_id.clone(),
         token,
@@ -141,13 +160,19 @@ async fn serve_registration(config: &HostRelayConfig) -> Result<(), String> {
     // Replies produced by this loop go straight to the socket, never through
     // the channel this loop drains.
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(OUTBOUND_CAPACITY);
+    // Forwarding tasks report here when their session ends.
+    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<SessionEnd>();
     let mut sessions: HashMap<String, SessionLink> = HashMap::new();
+    let mut last_received = tokio::time::Instant::now();
     loop {
         tokio::select! {
             incoming = socket.next() => {
+                last_received = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        match handle_text(config, &text, &outbound_tx, &mut sessions).await {
+                        match handle_text(config, &text, &outbound_tx, &closed_tx, &mut sessions)
+                            .await
+                        {
                             Ok(Some(reply)) => {
                                 socket.send(reply).await.map_err(|error| error.to_string())?;
                             }
@@ -190,6 +215,27 @@ async fn serve_registration(config: &HostRelayConfig) -> Result<(), String> {
                     None => return Err("relay writer closed".to_owned()),
                 }
             }
+            closed = closed_rx.recv() => {
+                // This loop holds `closed_tx`, so the channel itself never ends here.
+                // A session the relay already closed is gone from the map: no echo.
+                if let Some(end) = closed {
+                    if sessions.remove(&end.session_id).is_some() {
+                        tracing::debug!(
+                            session_id = %end.session_id,
+                            reason = end.reason,
+                            "relay session ended"
+                        );
+                        let message = session_closed(&end.session_id, end.reason)?;
+                        socket.send(message).await.map_err(|error| error.to_string())?;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(last_received + read_deadline) => {
+                return Err(format!(
+                    "relay sent nothing for {} ms",
+                    read_deadline.as_millis()
+                ));
+            }
         }
     }
 }
@@ -203,86 +249,84 @@ struct SessionLink {
     downlink: mpsc::UnboundedSender<Downlink>,
 }
 
+struct SessionEnd {
+    session_id: String,
+    reason: &'static str,
+}
+
 const OUTBOUND_CAPACITY: usize = 256;
+
+fn session_closed(session_id: &str, reason: &str) -> Result<Message, String> {
+    let text = serde_json::to_string(&RelayControl::SessionClosed {
+        session_id: session_id.to_owned(),
+        reason: reason.to_owned(),
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(Message::Text(text.into()))
+}
+
+async fn open_local(
+    config: &HostRelayConfig,
+) -> Result<(OwnedReadHalf, OwnedWriteHalf, UdpSocket), String> {
+    let tcp = TcpStream::connect(config.local_tcp)
+        .await
+        .map_err(|error| error.to_string())?;
+    tcp.set_nodelay(true).map_err(|error| error.to_string())?;
+    let udp = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| error.to_string())?;
+    udp.connect(config.local_udp)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (read_half, write_half) = tcp.into_split();
+    Ok((read_half, write_half, udp))
+}
 
 /// Returns the reply the caller must write to the relay socket itself.
 async fn handle_text(
     config: &HostRelayConfig,
     text: &str,
     outbound: &mpsc::Sender<Message>,
+    closed: &mpsc::UnboundedSender<SessionEnd>,
     sessions: &mut HashMap<String, SessionLink>,
 ) -> Result<Option<Message>, String> {
     let control: RelayControl = serde_json::from_str(text).map_err(|error| error.to_string())?;
     match control {
         RelayControl::Incoming { session_id } => {
             let session = Uuid::parse_str(&session_id).map_err(|error| error.to_string())?;
-            let tcp = TcpStream::connect(config.local_tcp)
-                .await
-                .map_err(|error| error.to_string())?;
-            tcp.set_nodelay(true).map_err(|error| error.to_string())?;
-            let (mut read_half, mut write_half) = tcp.into_split();
-            let udp = UdpSocket::bind("127.0.0.1:0")
-                .await
-                .map_err(|error| error.to_string())?;
-            udp.connect(config.local_udp)
-                .await
-                .map_err(|error| error.to_string())?;
-            let (downlink, mut downlink_rx) = mpsc::unbounded_channel();
+            let (read_half, write_half, udp) = match open_local(config).await {
+                Ok(local) => local,
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "relay session rejected: local host down");
+                    return session_closed(&session_id, LOCAL_UNREACHABLE).map(Some);
+                }
+            };
+            let (downlink, downlink_rx) = mpsc::unbounded_channel();
             sessions.insert(session_id.clone(), SessionLink { downlink });
             let accept = serde_json::to_string(&RelayControl::Accept {
                 session_id: session_id.clone(),
             })
             .map_err(|error| error.to_string())?;
             let uplink = outbound.clone();
+            let closed = closed.clone();
             tokio::spawn(async move {
-                let mut tcp_buf = vec![0_u8; 16 * 1024];
-                let mut udp_buf = vec![0_u8; 64 * 1024];
-                loop {
-                    tokio::select! {
-                        message = downlink_rx.recv() => {
-                            match message {
-                                Some(Downlink::Tcp(bytes)) => {
-                                    if write_half.write_all(&bytes).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Some(Downlink::Udp(bytes)) => {
-                                    if udp.send(&bytes).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                None => break,
-                            }
-                        }
-                        read = read_half.read(&mut tcp_buf) => {
-                            match read {
-                                Ok(0) | Err(_) => break,
-                                Ok(size) => {
-                                    if let Ok(frame) = encode_relay_frame(session.as_bytes(), RELAY_CHANNEL_TCP, &tcp_buf[..size]) {
-                                        if uplink.send(Message::Binary(frame.into())).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        read = udp.recv(&mut udp_buf) => {
-                            match read {
-                                Ok(size) => {
-                                    if let Ok(frame) = encode_relay_frame(session.as_bytes(), RELAY_CHANNEL_UDP, &udp_buf[..size]) {
-                                        match uplink.try_send(Message::Binary(frame.into())) {
-                                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                                            Err(mpsc::error::TrySendError::Closed(_)) => break,
-                                        }
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                }
+                let reason =
+                    forward_session(session, read_half, write_half, udp, downlink_rx, uplink).await;
+                // Fails only when the registration loop is already gone with its map.
+                let _ = closed.send(SessionEnd { session_id, reason });
             });
             Ok(Some(Message::Text(accept.into())))
+        }
+        RelayControl::SessionClosed { session_id, reason } => {
+            // Dropping the link ends that session's forwarding task.
+            if sessions.remove(&session_id).is_some() {
+                tracing::debug!(%session_id, %reason, "relay closed session");
+            }
+            Ok(None)
+        }
+        RelayControl::Error { code, message } => {
+            tracing::warn!(%code, %message, "relay reported an error");
+            Ok(None)
         }
         RelayControl::Ping => {
             let pong =
@@ -290,6 +334,66 @@ async fn handle_text(
             Ok(Some(Message::Text(pong.into())))
         }
         _ => Ok(None),
+    }
+}
+
+/// Pumps one relayed session between the relay and the local host sockets and
+/// returns why it ended.
+async fn forward_session(
+    session: Uuid,
+    mut read_half: OwnedReadHalf,
+    mut write_half: OwnedWriteHalf,
+    udp: UdpSocket,
+    mut downlink_rx: mpsc::UnboundedReceiver<Downlink>,
+    uplink: mpsc::Sender<Message>,
+) -> &'static str {
+    let mut tcp_buf = vec![0_u8; 16 * 1024];
+    let mut udp_buf = vec![0_u8; 64 * 1024];
+    loop {
+        tokio::select! {
+            message = downlink_rx.recv() => {
+                match message {
+                    Some(Downlink::Tcp(bytes)) => {
+                        if write_half.write_all(&bytes).await.is_err() {
+                            return "local stream write failed";
+                        }
+                    }
+                    Some(Downlink::Udp(bytes)) => {
+                        if udp.send(&bytes).await.is_err() {
+                            return "local datagram send failed";
+                        }
+                    }
+                    None => return "relay closed the session",
+                }
+            }
+            read = read_half.read(&mut tcp_buf) => {
+                match read {
+                    Ok(0) | Err(_) => return "local stream closed",
+                    Ok(size) => {
+                        if let Ok(frame) = encode_relay_frame(session.as_bytes(), RELAY_CHANNEL_TCP, &tcp_buf[..size]) {
+                            if uplink.send(Message::Binary(frame.into())).await.is_err() {
+                                return "relay registration ended";
+                            }
+                        }
+                    }
+                }
+            }
+            read = udp.recv(&mut udp_buf) => {
+                match read {
+                    Ok(size) => {
+                        if let Ok(frame) = encode_relay_frame(session.as_bytes(), RELAY_CHANNEL_UDP, &udp_buf[..size]) {
+                            match uplink.try_send(Message::Binary(frame.into())) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    return "relay registration ended";
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => return "local datagram receive failed",
+                }
+            }
+        }
     }
 }
 
@@ -394,6 +498,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn silent_relay_fails_registration_after_read_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+                panic!("expected registration");
+            };
+            assert_eq!(
+                serde_json::from_str::<RelayControl>(&text).unwrap(),
+                RelayControl::Register {
+                    host_id: "silent-host".into(),
+                    token: relay_register_token(b"secret", "silent-host"),
+                }
+            );
+            // Keep the connection open but send nothing: a half-open relay path.
+            let _ = done_rx.await;
+            drop(socket);
+        });
+        let config = HostRelayConfig {
+            url: format!("ws://{address}"),
+            host_id: "silent-host".into(),
+            secret: b"secret".to_vec(),
+            local_tcp: address,
+            local_udp: address,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_registration(&config, Duration::from_millis(200)),
+        )
+        .await
+        .expect("read deadline must end the registration");
+        assert!(result.is_err());
+        let _ = done_tx.send(());
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn host_relay_writes_tcp_and_udp_payloads_to_local_sockets() {
         use std::net::SocketAddr;
 
@@ -425,7 +569,7 @@ mod tests {
             local_udp,
         };
         tokio::spawn(async move {
-            let _ = serve_registration(&host_config).await;
+            let _ = serve_registration(&host_config, READ_DEADLINE).await;
         });
 
         let token = relay_token(b"test-secret", "host-1");

@@ -12,15 +12,18 @@ use tokio::{
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-/// Reads the relay auth secret from RELAY_AUTH_SECRET or ~/.maho-relay-secret.
+/// Reads the relay auth secret from RELAY_AUTH_SECRET or ~/.maho-relay-secret
+/// (the home directory is HOME, or USERPROFILE on Windows where HOME is unset).
 pub fn load_auth_secret() -> Option<String> {
     if let Ok(secret) = std::env::var("RELAY_AUTH_SECRET") {
         if !secret.is_empty() {
             return Some(secret);
         }
     }
-    let path = std::env::var("HOME").ok()?;
-    let file = PathBuf::from(path).join(".maho-relay-secret");
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()))?;
+    let file = PathBuf::from(home).join(".maho-relay-secret");
     std::fs::read_to_string(file)
         .ok()
         .map(|content| content.trim().to_owned())
