@@ -26,8 +26,14 @@ pub(super) fn tabs(result: &Value, leased: Option<&str>) -> String {
         .map(|tab| {
             let id = tab["browserId"].as_str().unwrap_or_default();
             let marker = if Some(id) == leased { "*" } else { " " };
+            // A suspended tab has no page loaded yet; leasing it loads it.
+            let state = if tab["suspended"] == true {
+                "  (suspended)"
+            } else {
+                ""
+            };
             format!(
-                "{marker} {id}  {}  {}  {}",
+                "{marker} {id}  {}  {}  {}{state}",
                 tab["engine"].as_str().unwrap_or_default(),
                 tab["url"].as_str().unwrap_or_default(),
                 tab["title"].as_str().unwrap_or_default()

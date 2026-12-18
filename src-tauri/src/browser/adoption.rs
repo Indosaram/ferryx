@@ -235,6 +235,7 @@ mod tests {
                 visible: true,
                 engine: crate::browser::model::BrowserEngine::System,
                 zoom_factor: 1.0,
+                suspended: false,
             },
             adoption: BrowserAdoption {
                 adopted: Some(false),

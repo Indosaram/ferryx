@@ -7,6 +7,8 @@ pub const BROWSER_SHORTCUT_REQUESTED_EVENT: &str = "browser_shortcut_requested";
 pub const BROWSER_ELEMENT_PICKED_EVENT: &str = "browser_element_picked";
 pub const BROWSER_LINK_CLICKED_EVENT: &str = "browser_link_clicked";
 pub const BROWSER_CLOSE_REQUESTED_EVENT: &str = "browser_close_requested";
+/// A tab the UI held without a session got one from the host (a controller leased it).
+pub const BROWSER_SESSION_RESUMED_EVENT: &str = "browser_session_resumed";
 
 const SHORTCUT_HOST: &str = "shortcut.ferryx.invalid";
 /// Popup handle traffic from the opener page: params `handle`, `op=navigate|close|message`.

@@ -16,8 +16,12 @@ import {
   ensureBrowser,
   extractBrowserErrorCode,
   listBrowsers,
+  onBrowserSessionResumed,
   onBrowserStateChanged,
+  resolveCreateRequest,
+  setSuspendedBrowsers,
   type BrowserStateChangedPayload,
+  type SuspendedBrowser,
 } from "../lib/browserTauri";
 import { isPrivateBrowserProfileId, readScrollPosition } from "../lib/sessionPersistence";
 import type { BrowserPaneState, BrowserState, BrowserTab, CreateBrowserRequest, LayoutState } from "../lib/types";
@@ -83,6 +87,18 @@ type DeferredLayoutRestore = {
 };
 
 const deferredLayoutRestores = new Map<string, DeferredLayoutRestore>();
+// Told when the set of deferred layout browsers changes (they are reported to the host).
+const deferredRestoreListeners = new Set<() => void>();
+
+function setDeferredLayoutRestore(browserId: string, deferred: DeferredLayoutRestore): void {
+  deferredLayoutRestores.set(browserId, deferred);
+  for (const listener of deferredRestoreListeners) listener();
+}
+
+function dropDeferredLayoutRestore(browserId: string): void {
+  if (!deferredLayoutRestores.delete(browserId)) return;
+  for (const listener of deferredRestoreListeners) listener();
+}
 
 /** Layout tabs on screen: the active tab of every tab group (one group when there are none). */
 export function visibleLayoutTabIds(layout: LayoutState): Set<string> {
@@ -231,6 +247,12 @@ export async function hydrateRestoredBrowserSessions(
   const settings = loadBrowserSettings();
   if (!settings.restoreTabsOnLaunch) return;
 
+  // A deferred browser whose tab left every layout of this workspace is gone, not waiting.
+  const restorable = new Set(collectBrowserRestoreTargets(state).map((target) => target.browserId));
+  for (const [browserId, deferred] of deferredLayoutRestores) {
+    if (deferred.workspaceId === workspaceId && !restorable.has(browserId)) dropDeferredLayoutRestore(browserId);
+  }
+
   const targets = collectBrowserRestoreTargets(state, worktreePath);
   const visibleIds = (worktreePath ?? null) === (state.activeWorktreePath ?? null) || worktreePath === undefined
     ? visibleLayoutBrowserIds(state.layout)
@@ -255,7 +277,7 @@ export async function hydrateRestoredBrowserSessions(
 
     // Only a browser on screen gets its webview at launch; the rest wait for their first show.
     if (!visibleIds.has(target.browserId)) {
-      deferredLayoutRestores.set(target.browserId, { workspaceId, target, hydratedKeys, key });
+      setDeferredLayoutRestore(target.browserId, { workspaceId, target, hydratedKeys, key });
       continue;
     }
 
@@ -278,7 +300,7 @@ export async function hydrateRestoredBrowserSessions(
 }
 
 function restoreLayoutTarget(workspaceId: string, target: BrowserRestoreTarget): Promise<void> {
-  deferredLayoutRestores.delete(target.browserId);
+  dropDeferredLayoutRestore(target.browserId);
   return ensureSessionOnce({
     browserId: target.browserId,
     workspaceId,
@@ -356,14 +378,14 @@ export async function ensureBrowserSessionOnShow(browserId: string, store: Brows
   const deferred = deferredLayoutRestores.get(browserId);
   if (deferred) {
     // Removed before any await, so a concurrent show joins this task instead of starting another.
-    deferredLayoutRestores.delete(browserId);
+    dropDeferredLayoutRestore(browserId);
     deferred.hydratedKeys.add(deferred.key);
     const task = restoreLayoutTarget(deferred.workspaceId, deferred.target)
       .then(
         () => clearLaunchSuspension(store, browserId),
         (error: unknown) => {
           deferred.hydratedKeys.delete(deferred.key);
-          deferredLayoutRestores.set(browserId, deferred);
+          setDeferredLayoutRestore(browserId, deferred);
           markBrowserSessionFailure(store, browserId, extractBrowserErrorCode(error));
           throw error;
         },
@@ -538,6 +560,76 @@ export async function hydrateGlobalBrowserStore(
   return result;
 }
 
+/**
+ * The tabs this UI holds without a session: store rows marked suspended (restored at launch or
+ * unloaded) and layout browsers whose webview waits for their first show. Private tabs are never
+ * restored, so they are never offered.
+ */
+function suspendedBrowsers(store: BrowserStore): SuspendedBrowser[] {
+  const tabs = new Map<string, SuspendedBrowser>();
+  for (const tab of Object.values(store.getState().tabs)) {
+    if (!tab.suspended || tab.private || isPrivateBrowserProfileId(tab.profileId)) continue;
+    tabs.set(tab.browserId, {
+      browserId: tab.browserId,
+      url: tab.url,
+      visible: false,
+      ...(tab.title ? { title: tab.title } : {}),
+      ...(tab.worktreeTag ? { workspaceId: tab.worktreeTag.workspaceId, worktreePath: tab.worktreeTag.worktreePath } : {}),
+      ...(tab.profileId ? { profile: tab.profileId } : {}),
+      ...(tab.engine ? { engine: tab.engine } : {}),
+    });
+  }
+  for (const { workspaceId, target } of deferredLayoutRestores.values()) {
+    if (tabs.has(target.browserId)) continue;
+    tabs.set(target.browserId, {
+      browserId: target.browserId,
+      url: target.url,
+      workspaceId,
+      visible: false,
+      ...(target.worktreePath ? { worktreePath: target.worktreePath } : {}),
+      ...(target.profileId ? { profile: target.profileId } : {}),
+      ...(typeof target.zoomFactor === "number" ? { zoomFactor: target.zoomFactor } : {}),
+    });
+  }
+  return [...tabs.values()];
+}
+
+let suspendedReport: Promise<void> | null = null;
+let suspendedReportStale = false;
+let suspendedReportStore: BrowserStore = browserStore;
+let reportedSuspended: string | null = null;
+
+/**
+ * Tells the host which tabs have no session, with the create each would get on its first show,
+ * so `ferryx browser list` shows them and a controller's lease can bring one back. One report
+ * is in flight at a time; a change meanwhile is sent right after it, and an unchanged set is
+ * not sent again.
+ */
+export function reportSuspendedBrowsers(store: BrowserStore = browserStore): Promise<void> {
+  suspendedReportStale = true;
+  suspendedReportStore = store;
+  suspendedReport ??= sendSuspendedReports();
+  return suspendedReport;
+}
+
+async function sendSuspendedReports(): Promise<void> {
+  // Yields first, so the caller has stored this task before the `finally` below clears it.
+  await Promise.resolve();
+  try {
+    while (suspendedReportStale) {
+      suspendedReportStale = false;
+      const tabs = suspendedBrowsers(suspendedReportStore);
+      const report = JSON.stringify(tabs);
+      if (report === reportedSuspended) continue;
+      await setSuspendedBrowsers(await Promise.all(tabs.map((tab) => resolveCreateRequest(tab))));
+      reportedSuspended = report;
+    }
+  } finally {
+    // Cleared in the same step that saw no newer change, so a change after it starts a new task.
+    suspendedReport = null;
+  }
+}
+
 /** `browser_state_changed` as the store consumes it: the payload plus the fields the toolbar needs. */
 export type BrowserLiveStatePayload = BrowserStateChangedPayload & {
   canGoBack?: boolean;
@@ -658,6 +750,16 @@ export function useGlobalBrowserStoreSync(store: BrowserStore = browserStore, en
     let disposed = false;
     let unlistenState: (() => void) | undefined;
     let unlistenAgent: (() => void) | undefined;
+    let unlistenResumed: (() => void) | undefined;
+
+    const reportSuspended = () => {
+      void reportSuspendedBrowsers(store).catch((error: unknown) => {
+        if (!disposed) console.warn("Reporting suspended browser tabs failed:", error);
+      });
+    };
+    const unsubscribeStore = store.subscribe(reportSuspended);
+    deferredRestoreListeners.add(reportSuspended);
+    reportSuspended();
 
     void hydrateGlobalBrowserStore(store).catch((error: unknown) => {
       if (!disposed) console.warn("Global browser hydration failed:", error);
@@ -689,18 +791,33 @@ export function useGlobalBrowserStoreSync(store: BrowserStore = browserStore, en
       // No approval bridge in this build: the badge simply never turns on.
     });
 
+    // A controller leased a suspended tab and the host created its session: adopt it exactly as
+    // showing the tab would, so its history, scroll and live state come back.
+    void subscribeOrNothing(() => onBrowserSessionResumed(({ browserId }) => {
+      void ensureBrowserSessionOnShow(browserId, store).catch((error: unknown) => {
+        if (!disposed) console.warn("Adopting a resumed browser session failed:", error);
+      });
+    })).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlistenResumed = cleanup;
+    });
+
     refreshAgentFlags();
 
     return () => {
       disposed = true;
+      unsubscribeStore();
+      deferredRestoreListeners.delete(reportSuspended);
       unlistenState?.();
       unlistenAgent?.();
+      unlistenResumed?.();
     };
   }, [store, enabled]);
 }
 
 /** Test seam: forget startup hydration so a test can hydrate a fresh store. */
 export function resetGlobalBrowserHydration(): void {
+  reportedSuspended = null;
   hydratedGlobalBrowserIds.clear();
   ensuredSessionIds.clear();
   deferredLayoutRestores.clear();

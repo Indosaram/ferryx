@@ -44,7 +44,35 @@ const tauriMocks = vi.hoisted(() => ({
       tauriMocks.stateChangedListener = null;
     };
   }),
+  reports: [] as string[][],
+  reportListener: null as null | ((browserIds: string[]) => void),
+  setSuspendedBrowsers: vi.fn(async (tabs: Array<{ browserId: string }>): Promise<void> => {
+    const browserIds = tabs.map((tab) => tab.browserId);
+    tauriMocks.reports.push(browserIds);
+    tauriMocks.reportListener?.(browserIds);
+  }),
+  resumedListener: null as null | ((payload: { browserId: string }) => void),
+  onBrowserSessionResumed: vi.fn(async (listener: (payload: { browserId: string }) => void) => {
+    tauriMocks.resumedListener = listener;
+    return () => {
+      tauriMocks.resumedListener = null;
+    };
+  }),
 }));
+
+/** Resolves with the first report (already sent or still to come) that lists exactly `browserIds`. */
+function reportOf(browserIds: string[]): Promise<string[]> {
+  const matches = (reported: string[]) => reported.join() === browserIds.join();
+  const sent = tauriMocks.reports.find(matches);
+  if (sent) return Promise.resolve(sent);
+  return new Promise((resolve) => {
+    tauriMocks.reportListener = (reported) => {
+      if (!matches(reported)) return;
+      tauriMocks.reportListener = null;
+      resolve(reported);
+    };
+  });
+}
 
 const agentMocks = vi.hoisted(() => ({
   overview: vi.fn(async (): Promise<BrowserAgentOverview> => ({ settings: { requirePairing: true }, pending: [], controllers: [] })),
@@ -65,6 +93,8 @@ vi.mock("../lib/browserTauri", async (importOriginal) => {
     listBrowsers: tauriMocks.listBrowsers,
     closeBrowser: tauriMocks.closeBrowser,
     onBrowserStateChanged: tauriMocks.onBrowserStateChanged,
+    setSuspendedBrowsers: tauriMocks.setSuspendedBrowsers,
+    onBrowserSessionResumed: tauriMocks.onBrowserSessionResumed,
   };
 });
 
@@ -157,6 +187,10 @@ describe("global browser session hydration", () => {
     tauriMocks.listBrowsers.mockResolvedValue([]);
     tauriMocks.onBrowserStateChanged.mockClear();
     tauriMocks.stateChangedListener = null;
+    tauriMocks.setSuspendedBrowsers.mockClear();
+    tauriMocks.reports = [];
+    tauriMocks.reportListener = null;
+    tauriMocks.resumedListener = null;
     agentMocks.overview.mockClear();
     agentMocks.onBrowserAgentApprovals.mockClear();
     agentMocks.approvalsListener = null;
@@ -346,6 +380,36 @@ describe("global browser session hydration", () => {
 
     unmount();
     expect(tauriMocks.stateChangedListener).toBeNull();
+  });
+
+  it("lists restored tabs without a session to the host and adopts one a controller resumed", async () => {
+    const store = testStore();
+    store.upsertTab({ browserId: "b1", url: "https://one.test/" });
+    store.upsertTab({ browserId: "b2", url: "https://two.test/" });
+    store.upsertTab({ browserId: "secret", url: "https://secret.test/", private: true });
+
+    const { unmount } = renderHook(() => useGlobalBrowserStoreSync(store));
+    // Launch hydration suspends b1 and b2; the private tab is never offered.
+    await act(async () => {
+      await reportOf(["b1", "b2"]);
+    });
+    const offered = tauriMocks.setSuspendedBrowsers.mock.calls.at(-1)?.[0] ?? [];
+    expect(offered[0]).toEqual(expect.objectContaining({ browserId: "b1", url: "https://one.test/", visible: false }));
+    expect(tauriMocks.ensureBrowser).not.toHaveBeenCalled();
+    expect(tauriMocks.resumedListener).not.toBeNull();
+
+    // A controller's lease made the host create b1's session: the tab adopts it and is live.
+    await act(async () => {
+      tauriMocks.resumedListener?.({ browserId: "b1" });
+      await reportOf(["b2"]);
+    });
+    expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+    expect(tauriMocks.ensureBrowser).toHaveBeenCalledWith(expect.objectContaining({ browserId: "b1", visible: false }));
+    expect(store.getState().tabs.b1.suspended).toBe(false);
+    expect(store.getState().tabs.b2.suspended).toBe(true);
+
+    unmount();
+    expect(tauriMocks.resumedListener).toBeNull();
   });
 
   it("ignores state changes for browser sessions the store does not know", () => {

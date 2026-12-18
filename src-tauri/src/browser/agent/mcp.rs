@@ -25,6 +25,9 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
+/// The controller tool that waits for the desktop user's answer to an approval.
+const AWAIT_APPROVAL_TOOL: &str = "browser_await_approval";
+
 /// An advertised tool: its MCP name, the pipe op it runs and how it is described.
 struct McpTool {
     name: String,
@@ -80,7 +83,7 @@ type CatalogTool = (ToolId, &'static str, &'static str, Value);
 /// Catalog tools exposed over MCP, with the pipe op each one runs.
 fn catalog_tools() -> Vec<CatalogTool> {
     vec![
-        (ToolId::List, "list", "List the browser tabs this controller may see", object_schema(json!({}), &[])),
+        (ToolId::List, "list", "List the browser tabs this controller may see; a tab marked suspended has no page loaded yet (restored or unloaded) and browser_lease loads it", object_schema(json!({}), &[])),
         (
             ToolId::Open,
             "open",
@@ -228,7 +231,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (
             ToolId::TabLease,
             "lease",
-            "Claim the tab's agent lease for this controller: answers the lease epoch and TTL. BROWSER_DRIVER_BUSY means another controller holds it; interact tools need the lease",
+            "Claim the tab's agent lease for this controller: answers the lease epoch and TTL. A suspended tab is loaded (hidden) first. BROWSER_DRIVER_BUSY means another controller holds it; interact tools need the lease",
             tab_schema(),
         ),
         (ToolId::GetState, "get_state", "Read a tab's URL, title, engine and visibility", tab_schema()),
@@ -532,7 +535,7 @@ fn tools() -> Vec<McpTool> {
         ),
     });
     tools.push(McpTool {
-        name: "browser_await_approval".into(),
+        name: AWAIT_APPROVAL_TOOL.into(),
         op: "await",
         description: "Wait until the desktop user resolves an approval",
         schema: object_schema(
@@ -769,11 +772,27 @@ pub(crate) async fn handle<T: Transport>(
     })
 }
 
+/// Whether a message is a `browser_await_approval` call: it waits on the desktop user (up to
+/// the approval lifetime) and touches no tab, so it must not hold up the calls behind it.
+fn waits_for_approval(frame: &Result<Value, FrameError>) -> bool {
+    let Ok(message) = frame else {
+        return false;
+    };
+    message.get("method").and_then(Value::as_str) == Some("tools/call")
+        && message.pointer("/params/name").and_then(Value::as_str) == Some(AWAIT_APPROVAL_TOOL)
+}
+
 /// Runs the server over any reader/writer pair until EOF.
+///
+/// Calls are answered one at a time in request order, so a client that pipelines a lease and
+/// the act behind it keeps that order. An approval wait is the exception: it runs beside the
+/// other calls and its answer is written when the desktop user resolves it, so the session
+/// keeps serving (`ping`, `browser_list`, the next tool call) meanwhile. Waits still open at
+/// EOF are answered before the server returns.
 pub(crate) async fn run<T, R, W>(
     transport: &T,
     reader: R,
-    writer: W,
+    mut writer: W,
     max: usize,
 ) -> std::io::Result<()>
 where
@@ -781,10 +800,49 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    pipe::serve(reader, writer, max, move |frame| async move {
-        handle(transport, frame).await
-    })
-    .await
+    use futures_util::stream::{FuturesUnordered, StreamExt as _};
+
+    let mut frames = std::pin::pin!(pipe::frames(reader, max));
+    let mut waits = FuturesUnordered::new();
+    loop {
+        let frame = tokio::select! {
+            frame = frames.next() => frame,
+            Some(response) = waits.next(), if !waits.is_empty() => {
+                write_answer(&mut writer, response).await?;
+                continue;
+            }
+        };
+        let Some(frame) = frame else { break };
+        let frame = frame?;
+        if waits_for_approval(&frame) {
+            waits.push(handle(transport, frame));
+            continue;
+        }
+        let mut call = std::pin::pin!(handle(transport, frame));
+        let response = loop {
+            tokio::select! {
+                response = &mut call => break response,
+                Some(resolved) = waits.next(), if !waits.is_empty() => {
+                    write_answer(&mut writer, resolved).await?;
+                }
+            }
+        };
+        write_answer(&mut writer, response).await?;
+    }
+    while let Some(response) = waits.next().await {
+        write_answer(&mut writer, response).await?;
+    }
+    Ok(())
+}
+
+async fn write_answer<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: Option<Value>,
+) -> std::io::Result<()> {
+    match response {
+        Some(response) => pipe::write_response(writer, &response).await,
+        None => Ok(()),
+    }
 }
 
 /// `ferryx browser mcp`: serves stdin/stdout as the selected controller.
@@ -1400,6 +1458,143 @@ mod tests {
         assert_eq!(ids, vec![json!(1), json!(2), json!(3)]);
     }
 
+    /// Grants answer `pending`; an approval wait holds until the test resolves it.
+    #[derive(Default)]
+    struct ApprovalGate {
+        fake: FakeTransport,
+        resolved: tokio::sync::Notify,
+    }
+
+    impl Transport for ApprovalGate {
+        async fn browser(
+            &self,
+            request: crate::ipc::browser_cli::BrowserCliRequest,
+        ) -> Result<crate::ipc::browser_cli::BrowserCliResponse, String> {
+            self.fake.browser(request).await
+        }
+
+        async fn agent(
+            &self,
+            request: AgentRequest,
+        ) -> Result<crate::browser::agent::wire::AgentResponse, String> {
+            use crate::browser::agent::wire::AgentResponse;
+            Ok(match request {
+                AgentRequest::Await { .. } => {
+                    self.resolved.notified().await;
+                    AgentResponse::Resolved {
+                        resolution: "approveOnce".into(),
+                    }
+                }
+                _ => AgentResponse::Pending {
+                    approval_id: "a1".into(),
+                },
+            })
+        }
+
+        fn screenshot_path(&self) -> Result<String, String> {
+            self.fake.screenshot_path()
+        }
+    }
+
+    async fn send_line<W: tokio::io::AsyncWrite + Unpin>(stdin: &mut W, message: Value) {
+        use tokio::io::AsyncWriteExt as _;
+        let mut line = message.to_string();
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .expect("request written");
+    }
+
+    /// The next answer line, or None at EOF; a session that stops answering fails the test.
+    async fn next_answer<R: tokio::io::AsyncBufRead + Unpin>(
+        stdout: &mut tokio::io::Lines<R>,
+    ) -> Option<Value> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), stdout.next_line())
+            .await
+            .expect("the session answers")
+            .expect("output readable")
+            .map(|line| serde_json::from_str::<Value>(&line).expect("JSON line"))
+    }
+
+    #[tokio::test]
+    async fn an_approval_wait_leaves_the_session_serving_and_answers_when_resolved() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let gate = ApprovalGate::default();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let serve = run(
+            &gate,
+            tokio::io::BufReader::new(server_read),
+            server_write,
+            MAX_FRAME_BYTES,
+        );
+        let drive = async {
+            let (client_read, mut stdin) = tokio::io::split(client);
+            let mut stdout = tokio::io::BufReader::new(client_read).lines();
+
+            let grant = json!({ "origin": "https://a.test", "scopes": ["read"] });
+            send_line(&mut stdin, call(1, "browser_request_grant", grant)).await;
+            let pending = next_answer(&mut stdout).await.expect("grant answered");
+            assert_eq!(pending["result"]["structuredContent"]["type"], "pending");
+
+            let wait = call(2, "browser_await_approval", json!({ "approval_id": "a1" }));
+            send_line(&mut stdin, wait).await;
+            send_line(
+                &mut stdin,
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
+            )
+            .await;
+            send_line(&mut stdin, call(4, "browser_list", json!({}))).await;
+            // The approval is still open: the calls sent after the wait are answered first.
+            assert_eq!(
+                next_answer(&mut stdout).await.expect("ping answered")["id"],
+                3
+            );
+            assert_eq!(
+                next_answer(&mut stdout).await.expect("list answered")["id"],
+                4
+            );
+
+            gate.resolved.notify_one();
+            let resolved = next_answer(&mut stdout).await.expect("wait answered");
+            assert_eq!(resolved["id"], 2);
+            assert_eq!(
+                resolved["result"]["structuredContent"]["resolution"],
+                "approveOnce"
+            );
+
+            // After the approval completed, the same session keeps serving.
+            send_line(&mut stdin, call(5, "browser_list", json!({}))).await;
+            let listed = next_answer(&mut stdout)
+                .await
+                .expect("list answered after the approval");
+            assert_eq!(listed["id"], 5);
+            assert_eq!(listed["result"]["isError"], false);
+
+            stdin.shutdown().await.expect("stdin closed");
+            assert_eq!(next_answer(&mut stdout).await, None, "EOF ends the session");
+        };
+        let (served, ()) = tokio::join!(serve, drive);
+        served.expect("server runs to EOF");
+    }
+
+    #[tokio::test]
+    async fn an_approval_wait_open_at_eof_is_answered_before_the_server_returns() {
+        let gate = ApprovalGate::default();
+        gate.resolved.notify_one();
+        let wait = call(1, "browser_await_approval", json!({ "approval_id": "a1" }));
+        let input = format!("{wait}\n");
+        let mut output = Vec::new();
+        run(&gate, input.as_bytes(), &mut output, MAX_FRAME_BYTES)
+            .await
+            .expect("server runs to EOF");
+        let answer: Value = serde_json::from_slice(&output).expect("one JSON line");
+        assert_eq!(answer["id"], 1);
+        assert_eq!(answer["result"]["structuredContent"]["type"], "resolved");
+    }
+
     /// The MCP adapter against the real browser CLI server: calls are admitted by the same
     /// controller authority as `ferryx browser <cmd>`, and a revoked controller is refused.
     #[cfg(all(
@@ -1552,6 +1747,142 @@ mod tests {
             assert_eq!(again["result"]["isError"], true, "{again}");
             let stale = Some("BROWSER_STALE_LEASE");
             assert_eq!(tool_code(&again), stale, "{again}");
+        }
+
+        fn suspended_tab(browser_id: &str) -> crate::browser::SuspendedBrowser {
+            crate::browser::SuspendedBrowser {
+                browser_id: browser_id.into(),
+                url: format!("{ORIGIN}/restored"),
+                title: Some("Restored".into()),
+                workspace_id: Some("mcp-restored".into()),
+                worktree_path: None,
+                profile: Some(BrowserProfileId::Default),
+                zoom_factor: None,
+                engine: None,
+            }
+        }
+
+        fn listed_tab(response: &Value, browser_id: &str) -> Vec<Value> {
+            response["result"]["structuredContent"]["sessions"]
+                .as_array()
+                .expect("sessions")
+                .iter()
+                .filter(|session| session["browserId"] == browser_id)
+                .cloned()
+                .collect()
+        }
+
+        /// A tab the app restored without a session (off screen at launch, or unloaded) is
+        /// listed with `suspended`, and a lease on it goes to restoring its session rather than
+        /// answering that the tab does not exist. This mock app has no host window, so the
+        /// create fails: the lease is given back and the tab stays listed as suspended.
+        #[tokio::test]
+        async fn mcp_lists_a_suspended_tab_and_a_lease_tries_to_restore_it() {
+            let app = tauri::test::mock_builder()
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .expect("mock app");
+            let manager = Arc::new(BrowserManager::new());
+            let tab = "restored-tab-45";
+            manager.set_suspended(vec![suspended_tab(tab)]);
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let endpoint = temp_dir.path().join("browser.sock");
+            crate::ipc::browser_cli::start_browser_cli_server_for_test(
+                app.handle().clone(),
+                Arc::clone(&manager),
+                &endpoint,
+            )
+            .expect("start browser CLI server");
+            let controller = |id: ControllerId| ServerTransport {
+                endpoint: endpoint.clone(),
+                auth: Some(ControllerAuth {
+                    id: id.to_string(),
+                    secret: SECRET.into(),
+                }),
+            };
+            let first = with_state_for_test(pair);
+            let second = with_state_for_test(pair);
+            with_state_for_test(|state| {
+                grant(state, first, &[GrantScope::Read]);
+                grant(state, second, &[GrantScope::Read]);
+            });
+
+            let listed = exchange(&controller(first), call(1, "browser_list", json!({}))).await;
+            let entries = listed_tab(&listed, tab);
+            assert_eq!(entries.len(), 1, "{listed}");
+            assert_eq!(entries[0]["suspended"], true, "{listed}");
+            assert_eq!(entries[0]["url"], json!(format!("{ORIGIN}/restored")));
+
+            for id in [first, second] {
+                let lease = call(2, "browser_lease", json!({ "tab_id": tab }));
+                let leased = exchange(&controller(id), lease).await;
+                assert_eq!(leased["result"]["isError"], true, "{leased}");
+                // Not BROWSER_DRIVER_BUSY for the second controller: the first gave it back.
+                assert_eq!(
+                    tool_code(&leased),
+                    Some("BROWSER_CREATE_FAILED"),
+                    "{leased}"
+                );
+            }
+            assert!(manager.get_state(tab).is_err(), "no session was left");
+            let relisted = exchange(&controller(first), call(3, "browser_list", json!({}))).await;
+            assert_eq!(
+                listed_tab(&relisted, tab)[0]["suspended"],
+                true,
+                "{relisted}"
+            );
+        }
+
+        /// The lease claims the tab first, creates its session hidden on its own id with its
+        /// URL and workspace, and answers the claimed lease; the tab is then listed as live.
+        #[tokio::test]
+        async fn a_lease_restores_a_suspended_tab_on_its_own_id() {
+            use crate::browser::agent::service::ADMITTED_CONTROLLER;
+            use crate::ipc::browser_cli::lease_suspended_tab;
+
+            let app = tauri::test::mock_builder()
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .expect("mock app");
+            let manager = Arc::new(BrowserManager::new());
+            let tab = "restored-tab-45-live";
+            manager.set_suspended(vec![suspended_tab(tab)]);
+            let id = with_state_for_test(pair);
+            let created = std::sync::Mutex::new(None);
+            let create = |request: CreateBrowserRequest| {
+                *created.lock().expect("created") = Some(request.clone());
+                let registered = manager.register_session(request).map_err(Into::into);
+                std::future::ready(registered)
+            };
+
+            let leased = ADMITTED_CONTROLLER
+                .scope(
+                    id,
+                    lease_suspended_tab(app.handle(), &manager, tab, None, create),
+                )
+                .await;
+
+            let BrowserCliResponse::TabLeaseAcquired { browser_id, .. } = leased else {
+                panic!("lease not acquired: {leased:?}");
+            };
+            assert_eq!(browser_id, tab);
+            let request = created.lock().expect("created").take().expect("created");
+            assert_eq!(request.browser_id.as_deref(), Some(tab));
+            assert_eq!(request.url, format!("{ORIGIN}/restored"));
+            assert_eq!(
+                request.visible,
+                Some(false),
+                "restored hidden, as the UI does"
+            );
+            assert_eq!(request.workspace_id.as_deref(), Some("mcp-restored"));
+            let state = manager
+                .get_state(tab)
+                .expect("the lease restored the session");
+            assert_eq!(state.browser_id, tab);
+            let listed = manager.list_sessions_with_suspended();
+            let entry = listed.iter().find(|summary| summary.browser_id == tab);
+            assert!(
+                !entry.expect("listed").suspended,
+                "listed live once restored"
+            );
         }
 
         #[tokio::test]
