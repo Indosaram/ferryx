@@ -17,6 +17,8 @@ import { agentDisplayNameForType, classifyTerminalTitleActivity, formatTabLabelF
 import { workspaceName } from "../lib/branchFilter";
 import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrowser, navigateBrowser, onBrowserStateChanged, reloadBrowser, type BrowserReloadOptions, type BrowserSessionCreatedPayload } from "../lib/browserTauri";
 import { browserTabNavigation } from "../lib/browserTabNavigation";
+import { registerWorktreeBrowserTab } from "../lib/worktreeBrowserBridge";
+import { browserStore } from "./browserStore";
 import { closeTerminal, describeTerminal, DEFAULT_WORKSPACE_ID, discoverAgentProviderSession, getTerminalCwd, onNativeTerminalAgentState, onNativeTerminalBell, onNativeTerminalFocus, onNativeTerminalTitle, spawnTerminal, toIpcError, waitForTerminalExit, type SpawnTerminalRequest } from "../lib/tauri";
 import * as tauriIpc from "../lib/tauri";
 import { onAgentSpawned, type AgentSpawnedEvent } from "../lib/agentSpawned";
@@ -3723,6 +3725,8 @@ function useWorkspaceStoreCore({
         // A background tab (middle-click) lands in the strip without taking focus.
         activate: options?.background ? false : undefined,
       });
+      // Browser mode lists every browser tab the layout opens, whichever path opened it.
+      registerWorktreeBrowserTab({ tab: browserTab, worktree: targetWorktree, workspaceId }, browserStore);
       return tabId;
     },
     [dispatch, workspaceId],

@@ -2229,14 +2229,45 @@ fn engine_chord(chord: Chord) -> Option<KeyChord> {
     ))
 }
 
-/// The chords of [`ACCELERATOR_ACTIONS`] under the user's current bindings.
+/// The chords of [`ACCELERATOR_ACTIONS`] under the user's current bindings, then the
+/// [`app_accelerators`].
 fn accelerator_chords() -> Vec<KeyChord> {
-    let platform = KeyPlatform::current();
+    accelerator_chords_for(KeyPlatform::current())
+}
+
+fn accelerator_chords_for(platform: KeyPlatform) -> Vec<KeyChord> {
     ACCELERATOR_ACTIONS
         .iter()
         .flat_map(|action| keys::guest_action_chords(action, platform))
         .filter_map(engine_chord)
+        .chain(app_accelerators(platform).iter().map(|(chord, _)| *chord))
         .collect()
+}
+
+/// What an engine's [`Event::Accelerator`] chord asks Ferryx to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineAccelerator {
+    /// A pane action, answered as from the other native key sources.
+    Pane(&'static str),
+    /// The application menu's "Hide Others" ([`hide_other_applications`]).
+    HideOthers,
+}
+
+/// Cmd+Opt+H, AppKit's "Hide Others".
+const HIDE_OTHERS_CHORD: KeyChord = KeyChord {
+    key_code: 0x48,
+    modifiers: MODIFIER_COMMAND | MODIFIER_ALT,
+};
+
+/// Application menu chords an engine tab hands to Ferryx. On macOS each engine is an application
+/// of its own with Chrome's application menu, so with the page focused Cmd+Opt+H ran the
+/// engine's "Hide Others" and hid Ferryx (F3 todo 70). The engine claims the chord in its
+/// pre-key handler, which runs before Chrome passes an unclaimed key equivalent to its menu.
+fn app_accelerators(platform: KeyPlatform) -> &'static [(KeyChord, EngineAccelerator)] {
+    match platform {
+        KeyPlatform::Mac => &[(HIDE_OTHERS_CHORD, EngineAccelerator::HideOthers)],
+        KeyPlatform::Windows | KeyPlatform::Linux => &[],
+    }
 }
 
 /// Hands the running engines the accelerator chords again, after the user changed a binding.
@@ -2250,9 +2281,19 @@ pub fn push_accelerators() {
     }
 }
 
-/// The pane action an engine's [`Event::Accelerator`] chord stands for: the same lookup the
-/// other native key sources use, limited to [`ACCELERATOR_ACTIONS`].
-pub fn accelerator_action(chord: KeyChord) -> Option<&'static str> {
+/// What an engine's [`Event::Accelerator`] chord stands for: an [`app_accelerators`] entry, else
+/// the pane action the other native key sources look up, limited to [`ACCELERATOR_ACTIONS`].
+pub fn accelerator_action(chord: KeyChord) -> Option<EngineAccelerator> {
+    accelerator_action_for(chord, KeyPlatform::current())
+}
+
+fn accelerator_action_for(chord: KeyChord, platform: KeyPlatform) -> Option<EngineAccelerator> {
+    if let Some((_, app)) = app_accelerators(platform)
+        .iter()
+        .find(|(app_chord, _)| *app_chord == chord)
+    {
+        return Some(*app);
+    }
     let action = keys::chord_to_action(
         Chord {
             key: key_of_engine_code(chord.key_code)?,
@@ -2261,9 +2302,26 @@ pub fn accelerator_action(chord: KeyChord) -> Option<&'static str> {
             alt: chord.modifiers & MODIFIER_ALT != 0,
             shift: chord.modifiers & MODIFIER_SHIFT != 0,
         },
-        KeyPlatform::current(),
+        platform,
     )?;
-    ACCELERATOR_ACTIONS.contains(&action).then_some(action)
+    ACCELERATOR_ACTIONS.contains(&action).then_some(EngineAccelerator::Pane(action))
+}
+
+/// Hides every other application, as the application menu's "Hide Others" does, but keeps the
+/// engines shown: each is an application of its own on macOS, so AppKit's
+/// `hideOtherApplications:` would hide every page view with them. Only [`app_accelerators`] and
+/// the macOS application menu ask for it.
+pub fn hide_other_applications() {
+    #[cfg(target_os = "macos")]
+    {
+        let mut keep: HashSet<u32> = ENGINES
+            .lock()
+            .values()
+            .map(|engine| engine.process.pid())
+            .collect();
+        keep.insert(std::process::id());
+        macos::hide_applications_except(&keep);
+    }
 }
 
 /// The inverse of [`engine_key_code`].
@@ -2878,9 +2936,13 @@ mod tests {
         }
         assert_eq!(engine_key_code(KeyId::Other), None);
         let chords = accelerator_chords();
-        assert_eq!(chords.len(), ACCELERATOR_ACTIONS.len());
-        for (chord, action) in chords.into_iter().zip(ACCELERATOR_ACTIONS) {
-            assert_eq!(accelerator_action(chord), Some(action));
+        let app_chords = app_accelerators(KeyPlatform::current());
+        assert_eq!(chords.len(), ACCELERATOR_ACTIONS.len() + app_chords.len());
+        for (chord, action) in chords.iter().zip(ACCELERATOR_ACTIONS) {
+            assert_eq!(accelerator_action(*chord), Some(EngineAccelerator::Pane(action)));
+        }
+        for (chord, app) in chords[ACCELERATOR_ACTIONS.len()..].iter().zip(app_chords) {
+            assert_eq!(accelerator_action(*chord), Some(app.1));
         }
         // Another app chord (Mod+L focuses the address bar) is never claimed from the page.
         let focus_address = engine_chord(Chord {
@@ -2902,7 +2964,7 @@ mod tests {
         })
         .expect("Mod+Alt+R");
         assert!(accelerator_chords().contains(&reader));
-        assert_eq!(accelerator_action(reader), Some("reader-toggle"));
+        assert_eq!(accelerator_action(reader), Some(EngineAccelerator::Pane("reader-toggle")));
         // Mod+K opens the command palette: a page-focused engine tab hands it to Ferryx on the
         // first press instead of letting Chrome take it.
         let palette = engine_chord(Chord {
@@ -2914,7 +2976,25 @@ mod tests {
         })
         .expect("Mod+K");
         assert!(accelerator_chords().contains(&palette));
-        assert_eq!(accelerator_action(palette), Some("command-palette"));
+        assert_eq!(accelerator_action(palette), Some(EngineAccelerator::Pane("command-palette")));
+    }
+
+    // F3 todo 70: with the page focused, Cmd+Opt+H ran the macOS engine's own "Hide Others" and
+    // hid Ferryx. The engine now claims it and Ferryx hides the other applications itself.
+    #[test]
+    fn mac_engine_hands_hide_others_to_ferryx() {
+        assert_eq!(KeyChord::new(0x48, MODIFIER_COMMAND | MODIFIER_ALT), HIDE_OTHERS_CHORD);
+        assert!(accelerator_chords_for(KeyPlatform::Mac).contains(&HIDE_OTHERS_CHORD));
+        assert_eq!(
+            accelerator_action_for(HIDE_OTHERS_CHORD, KeyPlatform::Mac),
+            Some(EngineAccelerator::HideOthers)
+        );
+        // Elsewhere the engine is a child window of Ferryx with no application menu of its own,
+        // so the chord stays with the page.
+        for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
+            assert!(!accelerator_chords_for(platform).contains(&HIDE_OTHERS_CHORD));
+            assert_eq!(accelerator_action_for(HIDE_OTHERS_CHORD, platform), None);
+        }
     }
 
     #[test]

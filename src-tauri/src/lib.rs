@@ -432,7 +432,7 @@ fn install_app_menu<R: tauri::Runtime>(
             .services()
             .separator()
             .hide()
-            .hide_others()
+            .item(&hide_others_menu_item(app)?)
             .show_all()
             .separator()
             .quit()
@@ -466,7 +466,22 @@ fn install_app_menu<R: tauri::Runtime>(
     Ok(())
 }
 
-/// Handles the one Rust-owned menu id; every other click is forwarded to the frontend by
+/// The application menu's "Hide Others". AppKit's predefined item hides every other application,
+/// and on macOS each Chromium browser engine is one, so it hid every engine page view along with
+/// them; this one keeps the engines ([`browser::cef_engine::hide_other_applications`]).
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+fn hide_others_menu_item<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> tauri::Result<tauri::menu::MenuItem<R>> {
+    tauri::menu::MenuItemBuilder::with_id(HIDE_OTHERS_MENU_ID, "Hide Others")
+        .accelerator("Cmd+Alt+H")
+        .build(app)
+}
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+const HIDE_OTHERS_MENU_ID: &str = "app.hideOthers";
+
+/// Handles the Rust-owned menu ids; every other click is forwarded to the frontend by
 /// `ipc::native_menu::register_menu_event_forwarder`. Registered once: menu rebuilds keep ids.
 #[cfg(all(feature = "desktop", not(target_os = "linux")))]
 fn install_app_menu_event_handler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
@@ -489,6 +504,11 @@ fn install_app_menu_event_handler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) 
                 wall_time_ms,
                 "TEMPORARY-DIAGNOSTIC before menu dispatch"
             );
+        }
+        #[cfg(target_os = "macos")]
+        if event_id == HIDE_OTHERS_MENU_ID {
+            browser::cef_engine::hide_other_applications();
+            return;
         }
         if event_id == "window.close" {
             if let Some(window) = window_registry::focused_window(app) {

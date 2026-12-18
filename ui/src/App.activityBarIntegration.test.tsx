@@ -949,10 +949,14 @@ describe("Activity Bar shell integration", () => {
       activeTabId: "tab-b",
       layoutsByTabId: {},
     };
+    // Todo 71: a project with no worktree tab open (F3 had none) disabled every browser chord and
+    // Cmd+W in Browser mode, because their availability followed the hidden layout's active tab.
+    const emptyLayout = { tabs: [], activeTabId: null, layoutsByTabId: {} };
 
     it.each([
       ["a browser tab", worktreeBrowserLayout],
       ["a terminal tab", null],
+      ["no tab at all", emptyLayout],
     ])("sends them to the active Maho tab while the hidden layout shows %s", async (_name, layout) => {
       const terminalState = workspace.storeState;
       if (layout) workspace.storeState = { ...terminalState, layout } as unknown as typeof terminalState;
@@ -974,6 +978,25 @@ describe("Activity Bar shell integration", () => {
         expect(received).toEqual(chords.map(({ action }) => ({ browserId: "maho-a", action })));
       } finally {
         window.removeEventListener("ferryx:browser-shortcut", onShortcut);
+        workspace.storeState = terminalState;
+      }
+    });
+
+    it("closes the active Maho tab on an app-focused Cmd+W while the hidden layout has no tab", async () => {
+      const terminalState = workspace.storeState;
+      workspace.storeState = { ...terminalState, layout: emptyLayout } as unknown as typeof terminalState;
+      seedStoreTab("maho-a");
+      seedStoreTab("maho-b");
+      browserStore.touch("maho-a");
+      try {
+        render(<App />);
+        await screen.findByTestId("workspace-surface");
+        act(() => { railTab("Browser").click(); });
+        await waitFor(() => expect(railTab("Browser")).toHaveAttribute("aria-selected", "true"));
+        act(() => { fireEvent.keyDown(window, { key: "w", code: "KeyW", metaKey: true }); });
+        await waitFor(() => expect(browserStore.getState().tabs["maho-a"]).toBeUndefined());
+        expect(browserStore.getState().tabs["maho-b"]).toBeDefined();
+      } finally {
         workspace.storeState = terminalState;
       }
     });

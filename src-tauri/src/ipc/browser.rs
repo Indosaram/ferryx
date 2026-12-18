@@ -2294,14 +2294,20 @@ fn cef_event_sink<R: tauri::Runtime>(
             // A pane shortcut pressed while the page had keyboard focus: the same event the
             // other native key sources emit, so the pane's tools answer it as from Ferryx.
             Event::Accelerator { tab, chord } => {
-                if let Some(action) = cef_engine::accelerator_action(chord) {
-                    let _ = app.emit(
-                        crate::browser::BROWSER_SHORTCUT_REQUESTED_EVENT,
-                        crate::browser::BrowserShortcutRequestedPayload {
-                            browser_id: tab,
-                            action: action.to_string(),
-                        },
-                    );
+                match cef_engine::accelerator_action(chord) {
+                    Some(cef_engine::EngineAccelerator::Pane(action)) => {
+                        let _ = app.emit(
+                            crate::browser::BROWSER_SHORTCUT_REQUESTED_EVENT,
+                            crate::browser::BrowserShortcutRequestedPayload {
+                                browser_id: tab,
+                                action: action.to_string(),
+                            },
+                        );
+                    }
+                    Some(cef_engine::EngineAccelerator::HideOthers) => {
+                        cef_engine::hide_other_applications();
+                    }
+                    None => {}
                 }
                 return;
             }

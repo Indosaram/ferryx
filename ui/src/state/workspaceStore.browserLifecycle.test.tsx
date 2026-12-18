@@ -15,6 +15,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as browserTauri from "../lib/browserTauri";
 import { createBrowserPaneContent, type Worktree } from "../lib/types";
+import { browserStore } from "./browserStore";
 import { useWorkspaceStore, type WorkspaceServices, type WorkspaceState } from "./workspaceStore";
 
 const services: WorkspaceServices = {
@@ -37,6 +38,7 @@ const worktree: Worktree = {
 
 describe("useWorkspaceStore browser lifecycle", () => {
   beforeEach(() => {
+    browserStore.reset();
     (services.spawnTerminal as any).mockReset();
     (services.spawnTerminal as any).mockResolvedValue("backend-unused");
 
@@ -59,6 +61,26 @@ describe("useWorkspaceStore browser lifecycle", () => {
     vi.spyOn(browserTauri, "navigateBrowser").mockResolvedValue(undefined);
     vi.spyOn(browserTauri, "reloadBrowser").mockResolvedValue(undefined);
     vi.spyOn(browserTauri, "closeBrowser").mockResolvedValue(undefined);
+  });
+
+  // Todo 72: a tab opened in the project's own checkout (no managed worktree id, no explicit owner)
+  // was never registered, so Browser mode did not list it.
+  it.each([
+    ["the project's own checkout", { ...worktree, branch: "refs/heads/main" }, { workspaceId: "workspace-1", worktreePath: "/repo/main" }],
+    ["a managed worktree", worktree, { workspaceId: "workspace-1", worktreePath: "/repo/main", label: "main" }],
+  ])("lists a browser tab opened in %s in Browser mode", async (_name, checkout, worktreeTag) => {
+    const { result } = renderHook(() =>
+      useWorkspaceStore({ workspaceId: "workspace-1", initialWorktrees: [checkout], services }),
+    );
+
+    let tabId: string | null = null;
+    await act(async () => {
+      tabId = await result.current.createBrowserTab();
+    });
+
+    expect(tabId).not.toBeNull();
+    expect(browserStore.getState().tabs["browser-1"]).toMatchObject({ browserId: "browser-1", worktreeTag });
+    expect(browserStore.getState().splitAttachments["browser-1"]).toEqual({ workspaceId: "workspace-1", tabId, leafId: "root" });
   });
 
   it("closes the native child webview when closing the sole browser tab", async () => {
