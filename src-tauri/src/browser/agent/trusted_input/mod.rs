@@ -76,12 +76,14 @@ pub const fn act_uses_trusted(_kind: StepKind) -> bool {
 
 // Dispatch needs the real OS toolkit, so each platform's `dispatch` is a target-only module
 // below; the cross-host `mod linux/macos/windows` above only carries the pure, testable parts.
+// The inner `dispatch` is named `dispatch_trusted` so the re-export does not collide with the
+// `dispatch` below that forwards to it.
 #[cfg(target_os = "macos")]
-pub(crate) use macos::dispatch_impl::dispatch;
+pub(crate) use macos::dispatch_impl::dispatch as dispatch_trusted;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::dispatch_impl::dispatch;
+pub(crate) use linux::dispatch_impl::dispatch as dispatch_trusted;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::dispatch_impl::dispatch;
+pub(crate) use windows::dispatch_impl::dispatch as dispatch_trusted;
 
 /// The reason a system-webview tab has no trusted input on this build.
 pub const UNSUPPORTED_REASON: &str =
@@ -242,12 +244,7 @@ pub async fn dispatch<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
     step: Step,
 ) -> Result<(), BrowserError> {
-    #[cfg(target_os = "macos")]
-    return macos::dispatch(webview, step).await;
-    #[cfg(target_os = "windows")]
-    return windows::dispatch(webview, step).await;
-    #[cfg(target_os = "linux")]
-    return linux::dispatch(webview, step).await;
+    dispatch_trusted(webview, step).await
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
