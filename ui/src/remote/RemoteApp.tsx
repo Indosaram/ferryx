@@ -4180,11 +4180,16 @@ export const RemoteHostConnection: React.FC<{
       ...requestedOption,
       worktreePath: requestedOption.worktreePath ?? (namesCurrentSession ? current.worktreePath : null),
     });
+    // Stepping between the desktop's published panes (swipe, the waiting badge, the tab strip) is
+    // terminal navigation, even onto a pane of another worktree: it keeps the person's view.
+    // Opening a worktree (its row, a desktop follow, an unpaned session) is what lands in Chat.
+    const paneNavigation = Boolean(requestedOption.tabId)
+      && (current.terminalTabs ?? []).some((tab) => tab.id === requestedOption.tabId);
     const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication);
     if (!ok || source === "restore") return ok;
     // The desktop moving its focus within this worktree is not an open; another worktree is.
     if (source === "follow" && sameWorktree) return ok;
-    const nextView = viewModeAfterOpen(viewModeRef.current, { sameWorktree, createTerminal });
+    const nextView = viewModeAfterOpen(viewModeRef.current, { sameWorktree: sameWorktree || paneNavigation, createTerminal });
     if (nextView !== viewModeRef.current) setViewMode(nextView);
     return ok;
   }, [model.context, selectContextOnce, setViewMode]);
