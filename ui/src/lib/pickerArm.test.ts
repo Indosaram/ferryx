@@ -13,7 +13,10 @@ type Page = {
   posts: Array<{ kind: string; token: string }>;
   world: { picker: { armed: boolean; pick: string | null } | null };
   arm: () => void;
-  dispatch: (target: Element, type: string, trusted?: boolean) => void;
+  /** Dispatches a mouse event; `timeStamp` is when the OS made it (default: now). */
+  dispatch: (target: Element, type: string, trusted?: boolean, timeStamp?: number) => void;
+  /** Moves the page clock (`performance.now()`) to `at`. */
+  setClock: (at: number) => void;
 };
 
 function pickerPage(body: string): Page {
@@ -28,10 +31,13 @@ function pickerPage(body: string): Page {
     },
   };
   let trusted = true;
+  let clock = 1000;
+  let timeStamp = clock;
   const wrapped = new Map<EventListener, EventListener>();
   const asDispatched = (event: Event): Event => new Proxy(event, {
     get: (target, key) => {
       if (key === 'isTrusted') return trusted;
+      if (key === 'timeStamp') return timeStamp;
       const value = Reflect.get(target, key);
       return typeof value === 'function' ? value.bind(target) : value;
     },
@@ -53,16 +59,21 @@ function pickerPage(body: string): Page {
     posts,
     world,
     arm: () => {
-      new Function('globalThis', 'document', 'getComputedStyle', 'devicePixelRatio', `return ${source}`)(
+      new Function('globalThis', 'document', 'getComputedStyle', 'devicePixelRatio', 'performance', `return ${source}`)(
         { __ferryxWorld: world },
         document,
         window.getComputedStyle.bind(window),
         2,
+        { now: () => clock },
       );
     },
-    dispatch: (target, type, isTrusted = true) => {
+    dispatch: (target, type, isTrusted = true, at = clock) => {
       trusted = isTrusted;
+      timeStamp = at;
       target.dispatchEvent(new window.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 }));
+    },
+    setClock: (at) => {
+      clock = at;
     },
   };
 }
@@ -87,6 +98,29 @@ describe('element picker', () => {
 
     expect(page.posts).toEqual([{ v: 1, kind: 'pickReady', token: 'tok-1' }]);
     expect(page.world.picker?.armed).toBe(false);
+    expect(JSON.parse(page.world.picker!.pick!).outerHTML).toBe('<button id="bump">Bump</button>');
+  });
+
+  it('ignores a press made before arming that the page receives only after it (F3 r2: html# on a dual-hosted tab)', () => {
+    const page = pickerPage('<button id="bump">Bump</button>');
+    const root = page.document.documentElement;
+    page.setClock(5000);
+    page.arm();
+
+    page.dispatch(root, 'mousedown', true, 4200);
+    page.dispatch(root, 'mouseup', true, 4300);
+    page.dispatch(root, 'click', true, 4300);
+
+    expect(page.posts).toEqual([]);
+    expect(page.world.picker).toMatchObject({ armed: true, pick: null });
+
+    page.setClock(5100);
+    const bump = page.document.getElementById('bump')!;
+    page.dispatch(bump, 'mousedown');
+    page.dispatch(bump, 'mouseup');
+    page.dispatch(bump, 'click');
+
+    expect(page.posts).toEqual([{ v: 1, kind: 'pickReady', token: 'tok-1' }]);
     expect(JSON.parse(page.world.picker!.pick!).outerHTML).toBe('<button id="bump">Bump</button>');
   });
 

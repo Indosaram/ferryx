@@ -663,6 +663,12 @@ pub(crate) async fn eval_webview<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     script: String,
 ) -> Result<String, BrowserError> {
+    // wry drops the callback of an eval queued before the first commit (`webview_ready`).
+    crate::browser::webview_ready::wait(
+        webview.label(),
+        crate::browser::bridge::EVAL_READY_TIMEOUT,
+    )
+    .await;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let sender = Arc::new(std::sync::Mutex::new(Some(sender)));
     webview
@@ -1222,6 +1228,7 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
         };
         let (creation_sender, creation_receiver) =
             tokio::sync::oneshot::channel::<Result<(), String>>();
+        crate::browser::webview_ready::expect(&label);
 
         // Tauri documents that `incognito` needs the WebView2 runtime
         // 101.0.1210.39 or newer on Windows and silently does nothing on older
@@ -1378,6 +1385,8 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                     },
                 )
                 .on_page_load(move |webview, payload| {
+                    // Any commit, the bootstrap about:blank included, lets wry run evaluations.
+                    crate::browser::webview_ready::mark_ready(webview.label());
                     let loading = matches!(payload.event(), PageLoadEvent::Started);
                     let page_url = payload.url().to_string();
                     if page_bootstrapping_blank.load(std::sync::atomic::Ordering::SeqCst) {

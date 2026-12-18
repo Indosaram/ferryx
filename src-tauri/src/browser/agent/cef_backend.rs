@@ -463,6 +463,23 @@ async fn arm_dialogs_for_agent_at(
     armed
 }
 
+/// Whether the tab is on screen for an act. The approval card hides the engine tabs while it is
+/// up, and a requester hears the answer before the closing card has shown them again: within
+/// [`service::APPROVAL_RESHOW_GRACE`] of an answer, an act on a hidden tab waits for it to come
+/// back (F3 r2, todo 69: the screenshot right after Approve answered `tab_hidden` on a tab the
+/// user saw). Otherwise a hidden tab is hidden at once.
+///
+/// [`service::APPROVAL_RESHOW_GRACE`]: super::service::APPROVAL_RESHOW_GRACE
+async fn on_screen(browser_id: &str) -> bool {
+    if !cef_engine::is_hidden(browser_id) {
+        return true;
+    }
+    match super::service::approval_reshow_left(std::time::Instant::now()) {
+        Some(left) => cef_engine::wait_shown(browser_id, left).await,
+        None => false,
+    }
+}
+
 /// Whether the tab is hidden, checked before a trusted click or key: on a hidden tab whose
 /// current document never painted (loaded or navigated while hidden) Chromium drops the input
 /// while answering every `Input.dispatch*` call, so that act is the typed `tab_hidden` refusal
@@ -470,7 +487,7 @@ async fn arm_dialogs_for_agent_at(
 /// same [`cdp::paint_gate`]). A painted hidden tab and a visible tab take the input; a visible
 /// tab is not probed. A probe call that fails returns its own error, and no input is sent.
 pub(super) async fn trusted_input_gate(browser_id: &str) -> Result<bool, BrowserError> {
-    let hidden = cef_engine::is_hidden(browser_id);
+    let hidden = !on_screen(browser_id).await;
     if hidden {
         let answer = call(browser_id, "Runtime.evaluate", cdp::paint_probe_params()).await?;
         cdp::paint_gate(cdp::painted(&answer))?;
@@ -580,7 +597,7 @@ pub async fn act(browser_id: &str, action: &BrowserAutomationAction) -> Result<b
 /// the tab to capture it would put it over the one the user sees. The WebView2 capture refuses
 /// a hidden controller the same way (`agent::platform::windows::capture_gate`).
 pub async fn capture(browser_id: &str) -> Result<BrowserSnapshot, BrowserError> {
-    if cef_engine::is_hidden(browser_id) {
+    if !on_screen(browser_id).await {
         return Err(BrowserError::AutomationUnsupported(
             super::limits::AutomationLimit::TabHidden,
         ));
@@ -1541,6 +1558,34 @@ mod tests {
         assert!(cef_engine::set_visible(&shown.tab, true));
         let _ = capture(&shown.tab).await;
         assert_eq!(shown.methods(), ["Page.captureScreenshot"]);
+    }
+
+    /// F3 r2 todo 69: the approval card hides the engine tabs while it is up, and the requester
+    /// hears Approve before the closing card shows them again. A capture right after an answer
+    /// waits for the tab to come back instead of answering `tab_hidden`.
+    #[tokio::test]
+    async fn a_capture_right_after_an_approval_waits_for_the_tab_the_card_hid() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let cdp = FakeCdp::start("capture-after-approval", |_, _| {
+            Reply::Ok(json!({ "data": "" }))
+        });
+        assert!(cef_engine::set_visible(&cdp.tab, false));
+        super::super::service::note_approval_answered(std::time::Instant::now());
+
+        let mut capturing = Box::pin(capture(&cdp.tab));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(capturing.as_mut().poll(&mut cx), Poll::Pending),
+            "the capture waits while the card still hides the tab"
+        );
+        assert!(cdp.methods().is_empty(), "nothing is sent to a hidden tab");
+
+        // The card closed: the pane shows the tab again, and the capture goes out.
+        assert!(cef_engine::set_visible(&cdp.tab, true));
+        let _ = capturing.await;
+        assert_eq!(cdp.methods(), ["Page.captureScreenshot"]);
     }
 
     #[tokio::test]

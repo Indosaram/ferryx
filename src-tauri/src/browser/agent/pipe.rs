@@ -161,20 +161,62 @@ pub(crate) trait Transport {
 
 /// Sends requests over the browser CLI socket as the selected paired controller
 /// (`--controller`/`FERRYX_BROWSER_CONTROLLER`, else the default selection).
+///
+/// While it is in use it holds the controller's presence with the app (one connection for the
+/// adapter's lifetime), so the app knows when this process ends.
 pub(crate) struct SocketTransport {
     controller: Option<String>,
+    presence: std::sync::Mutex<Option<(String, tokio::task::JoinHandle<()>)>>,
 }
 
 impl SocketTransport {
     pub(crate) fn new(controller: Option<String>) -> Self {
-        Self { controller }
+        Self {
+            controller,
+            presence: std::sync::Mutex::new(None),
+        }
     }
 
     /// Read per request, so a pairing or revocation made while the adapter runs takes effect.
     fn auth(&self) -> Result<Option<ControllerAuth>, String> {
-        match super::client::store_dir() {
+        let auth = match super::client::store_dir() {
             Some(dir) => super::client::load_auth(&dir, self.controller.as_deref()),
             None => Ok(None),
+        }?;
+        if let Some(auth) = &auth {
+            self.attend(auth);
+        }
+        Ok(auth)
+    }
+
+    /// Holds presence for `auth`'s controller, replacing one held for another controller.
+    fn attend(&self, auth: &ControllerAuth) {
+        let mut presence = self
+            .presence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if presence
+            .as_ref()
+            .is_some_and(|(id, held)| *id == auth.id && !held.is_finished())
+        {
+            return;
+        }
+        if let Some((_, previous)) = presence.take() {
+            previous.abort();
+        }
+        let task = tokio::spawn(crate::ipc::browser_cli::hold_agent_presence(auth.clone()));
+        *presence = Some((auth.id.clone(), task));
+    }
+}
+
+impl Drop for SocketTransport {
+    fn drop(&mut self) {
+        let presence = self
+            .presence
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, held)) = presence.take() {
+            held.abort();
         }
     }
 }

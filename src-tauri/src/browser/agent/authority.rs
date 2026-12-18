@@ -211,6 +211,20 @@ pub struct ControllerSummary {
     pub label: String,
     pub revoked: bool,
     pub grants: Vec<OriginGrantEntry>,
+    /// A process of this controller (`ferryx browser mcp|pipe|repl`) holds its presence with the
+    /// app now. Filled in by the service, which owns the presence connections.
+    pub live: bool,
+}
+
+/// A tab a controller is acting on: its live lease, for the app chrome. Leases live in memory
+/// only and lapse [`TAB_LEASE_TTL`] after the controller's last act, so a controller that went
+/// away stops showing as acting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabLeaseSummary {
+    pub browser_id: String,
+    pub controller_id: ControllerId,
+    pub expires_in_ms: u64,
 }
 
 /// A kept grant as written to disk. The target stays a string here so one entry that no
@@ -638,6 +652,39 @@ impl AuthorityState {
         self.pending.remove(&approval);
     }
 
+    /// The requester of `approval` went away while waiting: a request nobody will read the
+    /// answer to ends as expired, so its card closes. False when it was already settled.
+    pub fn withdraw_approval(&mut self, approval: ApprovalId, now: Instant) -> bool {
+        self.expire(now);
+        match self.pending.get_mut(&approval) {
+            Some(pending) if pending.resolution.is_none() => {
+                pending.resolution = Some(ApprovalResolution::Expired);
+                pending.settled_at = Some(now);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The last process of `controller` ended: its unanswered requests end as expired and the
+    /// tabs it was acting on are free again. Its pairing and grants stay. True when anything
+    /// the app chrome shows changed.
+    pub fn controller_departed(&mut self, controller: ControllerId, now: Instant) -> bool {
+        self.expire(now);
+        let mut changed = false;
+        for pending in self.pending.values_mut() {
+            if pending.resolution.is_none() && *approval_controller(&pending.kind) == controller {
+                pending.resolution = Some(ApprovalResolution::Expired);
+                pending.settled_at = Some(now);
+                changed = true;
+            }
+        }
+        let leased = self.leases.len();
+        self.leases
+            .retain(|_, lease| lease.controller != controller);
+        changed || self.leases.len() != leased
+    }
+
     pub fn pending_approvals(&mut self, now: Instant) -> Vec<PendingApproval> {
         self.expire(now);
         let mut list: Vec<_> = self
@@ -797,6 +844,7 @@ impl AuthorityState {
                         entries
                     })
                     .unwrap_or_default(),
+                live: false,
             })
             .collect();
         list.sort_by(|a, b| {
@@ -945,6 +993,31 @@ impl AuthorityState {
             .get(browser_id)
             .filter(|lease| now < lease.expires)
             .map(|lease| (lease.controller, lease.epoch))
+    }
+
+    /// Every tab a controller is acting on now (its unexpired lease), by browser id.
+    pub fn active_leases(&self, now: Instant) -> Vec<TabLeaseSummary> {
+        let mut leases: Vec<_> = self
+            .leases
+            .iter()
+            .filter(|(_, lease)| now < lease.expires)
+            .map(|(browser_id, lease)| TabLeaseSummary {
+                browser_id: browser_id.clone(),
+                controller_id: lease.controller,
+                expires_in_ms: lease.expires.saturating_duration_since(now).as_millis() as u64,
+            })
+            .collect();
+        leases.sort_by(|a, b| a.browser_id.cmp(&b.browser_id));
+        leases
+    }
+
+    /// When the first unexpired lease runs out, if any tab is leased.
+    pub fn next_lease_expiry(&self, now: Instant) -> Option<Instant> {
+        self.leases
+            .values()
+            .map(|lease| lease.expires)
+            .filter(|expires| now < *expires)
+            .min()
     }
 
     /// Pairs a controller the desktop user created themselves ("Attach agent to this tab"). The
@@ -2386,5 +2459,101 @@ mod tests {
         state.claim_tab_lease(a, "b1", now).unwrap();
         state.release_tab_lease(None, "b1", None, now).unwrap();
         assert_eq!(state.lease_holder("b1", now), None);
+    }
+
+    /// F3 r2 todo 68: when a controller's last process ends, its open approval cards close
+    /// (as expired) and the tabs it was acting on are free; another controller's card and lease
+    /// stay, and the departed controller keeps its pairing and grants.
+    #[test]
+    fn a_departed_controller_closes_its_cards_and_frees_its_tabs_only() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (gone, _) = paired(&mut state, now);
+        let (stays, _) = paired(&mut state, now);
+        grant(&mut state, gone, &[GrantScope::Interact], now);
+        let gone_card = state
+            .request_origin_grant(gone, "https://gone.test", &[GrantScope::Read], now)
+            .unwrap();
+        let stays_card = state
+            .request_origin_grant(stays, "https://stays.test", &[GrantScope::Read], now)
+            .unwrap();
+        state.claim_tab_lease(gone, "b1", now).unwrap();
+        state.claim_tab_lease(stays, "b2", now).unwrap();
+
+        assert!(state.controller_departed(gone, now));
+
+        let open: Vec<_> = state
+            .pending_approvals(now)
+            .into_iter()
+            .map(|approval| approval.id)
+            .collect();
+        assert_eq!(open, vec![stays_card]);
+        assert_eq!(
+            state.resolution(gone_card, now),
+            Some(ApprovalResolution::Expired)
+        );
+        assert_eq!(state.lease_holder("b1", now), None);
+        assert_eq!(state.lease_holder("b2", now).map(|(id, _)| id), Some(stays));
+        let leased: Vec<_> = state
+            .active_leases(now)
+            .into_iter()
+            .map(|lease| (lease.browser_id, lease.controller_id))
+            .collect();
+        assert_eq!(leased, vec![("b2".to_string(), stays)]);
+        let record = state
+            .controllers()
+            .into_iter()
+            .find(|record| record.id == gone)
+            .expect("the departed controller stays paired");
+        assert!(!record.revoked);
+        assert_eq!(record.grants.len(), 1);
+        // Nothing left to close: a second departure changes nothing.
+        assert!(!state.controller_departed(gone, now));
+    }
+
+    /// F3 r2 todo 68: a requester that stops waiting withdraws exactly its own card; a card the
+    /// user already answered keeps that answer.
+    #[test]
+    fn withdrawing_an_approval_closes_only_an_unanswered_card() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, _) = paired(&mut state, now);
+        let waiting = state
+            .request_origin_grant(id, ORIGIN, &[GrantScope::Read], now)
+            .unwrap();
+        let answered = state
+            .request_origin_grant(id, "https://answered.test", &[GrantScope::Read], now)
+            .unwrap();
+        state
+            .resolve(answered, ApprovalResolution::Deny, now)
+            .unwrap();
+
+        assert!(state.withdraw_approval(waiting, now));
+        assert!(!state.withdraw_approval(answered, now));
+
+        assert!(state.pending_approvals(now).is_empty());
+        assert_eq!(
+            state.resolution(waiting, now),
+            Some(ApprovalResolution::Expired)
+        );
+        assert_eq!(
+            state.resolution(answered, now),
+            Some(ApprovalResolution::Deny)
+        );
+    }
+
+    /// The app chrome shows a tab as controlled only while a lease is live: a lease lapses
+    /// [`TAB_LEASE_TTL`] after the last act, and the next expiry is what the chrome wakes for.
+    #[test]
+    fn active_leases_lapse_with_their_ttl() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, _) = paired(&mut state, now);
+        state.claim_tab_lease(id, "b1", now).unwrap();
+        assert_eq!(state.active_leases(now).len(), 1);
+        assert_eq!(state.next_lease_expiry(now), Some(now + TAB_LEASE_TTL));
+        let later = now + TAB_LEASE_TTL;
+        assert!(state.active_leases(later).is_empty());
+        assert_eq!(state.next_lease_expiry(later), None);
     }
 }

@@ -11,6 +11,7 @@
 //! gateway's own connection, which authorizes each framed command for its paired device
 //! (moving it to a separate gateway token is plan T3).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +22,7 @@ use tokio::sync::Notify;
 
 use super::authority::{
     AuthorityState, ControllerSummary, PendingApproval, PersistedRegistry, SpentCapability,
-    TabFacts,
+    TabFacts, TabLeaseSummary,
 };
 use super::catalog::{GrantScope, Platform, ToolId};
 use super::limits::AutomationLimit;
@@ -255,6 +256,142 @@ pub(super) fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
     let pending = SERVICE.lock().state.pending_approvals(Instant::now());
     let _ = app.emit(BROWSER_AGENT_APPROVALS_EVENT, pending);
     RESOLVED.notify_waiters();
+}
+
+/// What the app chrome was last told about the tabs controllers act on, and the lease expiry a
+/// wake-up is already scheduled for.
+#[derive(Debug, Default)]
+struct LeaseWatch {
+    announced: Vec<(String, ControllerId)>,
+    wake: Option<Instant>,
+}
+
+impl LeaseWatch {
+    /// Takes the leased tabs as they are now. Answers whether they differ from the last
+    /// announcement, and the expiry to wake at when no wake-up at or before it is scheduled.
+    fn observe(
+        &mut self,
+        leased: Vec<(String, ControllerId)>,
+        next_expiry: Option<Instant>,
+    ) -> (bool, Option<Instant>) {
+        let changed = leased != self.announced;
+        self.announced = leased;
+        let wake = next_expiry.filter(|next| self.wake.is_none_or(|current| *next < current));
+        if wake.is_some() {
+            self.wake = wake;
+        }
+        (changed, wake)
+    }
+
+    fn woke(&mut self, at: Instant) {
+        if self.wake == Some(at) {
+            self.wake = None;
+        }
+    }
+}
+
+static LEASE_WATCH: LazyLock<parking_lot::Mutex<LeaseWatch>> =
+    LazyLock::new(|| parking_lot::Mutex::new(LeaseWatch::default()));
+
+/// Tells the app chrome when the tabs controllers act on change: after a request that may take,
+/// renew or release a lease, and when a lease lapses on its own. A tab is shown as controlled
+/// only while a lease is live, so a controller that went away stops showing within
+/// [`super::authority::TAB_LEASE_TTL`] (F3 r2, todo 68).
+pub fn announce_lease_changes<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let now = Instant::now();
+    let (leased, next) = {
+        let service = SERVICE.lock();
+        let leased = service
+            .state
+            .active_leases(now)
+            .into_iter()
+            .map(|lease| (lease.browser_id, lease.controller_id))
+            .collect();
+        (leased, service.state.next_lease_expiry(now))
+    };
+    let (changed, wake) = LEASE_WATCH.lock().observe(leased, next);
+    if changed {
+        notify_approvals(app);
+    }
+    if let Some(at) = wake {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+            LEASE_WATCH.lock().woke(at);
+            announce_lease_changes(&app);
+        });
+    }
+}
+
+/// Open presence connections per controller: `ferryx browser mcp`, `pipe` and `repl` hold one for
+/// as long as they run, so the app learns when a controller's process is gone.
+static PRESENT: LazyLock<parking_lot::Mutex<HashMap<ControllerId, usize>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+/// Marks each controller that holds a presence connection now as live. Takes the presence lock
+/// on its own; nothing holds it while taking the service lock, so it may nest inside that one.
+fn with_presence(mut controllers: Vec<ControllerSummary>) -> Vec<ControllerSummary> {
+    let present = PRESENT.lock();
+    for controller in &mut controllers {
+        controller.live = present.contains_key(&controller.id);
+    }
+    controllers
+}
+
+/// Registers one live process of the authenticated controller.
+pub async fn attend(auth: &ControllerAuth) -> Result<ControllerId, IpcError> {
+    ensure_loaded().await?;
+    let Principal::LocalController { id, .. } =
+        SERVICE.lock().state.authenticate(&auth.id, &auth.secret)?
+    else {
+        return Err(AuthorityError::PairingRequired.into());
+    };
+    *PRESENT.lock().entry(id).or_insert(0) += 1;
+    Ok(id)
+}
+
+/// One process of `controller` ended. When it was the last, its unanswered approval requests
+/// close and the tabs it was acting on are released; its pairing and grants stay.
+pub fn depart<R: tauri::Runtime>(app: &AppHandle<R>, controller: ControllerId) {
+    let last = {
+        let mut present = PRESENT.lock();
+        match present.get_mut(&controller) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            _ => {
+                present.remove(&controller);
+                true
+            }
+        }
+    };
+    if !last {
+        return;
+    }
+    let changed = SERVICE
+        .lock()
+        .state
+        .controller_departed(controller, Instant::now());
+    if changed {
+        notify_approvals(app);
+    }
+    announce_lease_changes(app);
+}
+
+/// The requester waiting on `approval` disconnected: nobody will read the answer, so the
+/// request ends and its card closes.
+pub fn withdraw_approval<R: tauri::Runtime>(app: &AppHandle<R>, approval: &str) {
+    let Some(approval) = ApprovalId::parse(approval) else {
+        return;
+    };
+    let withdrawn = SERVICE
+        .lock()
+        .state
+        .withdraw_approval(approval, Instant::now());
+    if withdrawn {
+        notify_approvals(app);
+    }
 }
 
 /// Runs `f` on the registry under its lock (the desktop attach path in `attach.rs`).
@@ -968,9 +1105,7 @@ pub async fn controller_summary(auth: &ControllerAuth) -> Result<Vec<ControllerS
     else {
         return Err(AuthorityError::PairingRequired.into());
     };
-    Ok(service
-        .state
-        .controllers()
+    Ok(with_presence(service.state.controllers())
         .into_iter()
         .filter(|summary| summary.id == id)
         .collect())
@@ -1131,6 +1266,8 @@ pub struct AgentOverview {
     pub settings: AgentSettings,
     pub pending: Vec<PendingApproval>,
     pub controllers: Vec<ControllerSummary>,
+    /// The tabs controllers are acting on now; the app shows only these as controlled.
+    pub leases: Vec<TabLeaseSummary>,
 }
 
 #[tauri::command]
@@ -1140,10 +1277,12 @@ pub async fn cmd_browser_agent_overview<R: tauri::Runtime>(
     desktop_only(&webview)?;
     ensure_loaded().await?;
     let mut service = SERVICE.lock();
+    let now = Instant::now();
     Ok(AgentOverview {
         settings: service.settings.clone(),
-        pending: service.state.pending_approvals(Instant::now()),
-        controllers: service.state.controllers(),
+        pending: service.state.pending_approvals(now),
+        controllers: with_presence(service.state.controllers()),
+        leases: service.state.active_leases(now),
     })
 }
 
@@ -1168,9 +1307,32 @@ pub async fn cmd_browser_agent_resolve<R: tauri::Runtime>(
         notify_approvals(&app);
     }
     resolved?;
+    note_approval_answered(Instant::now());
     persist().await?;
     notify_approvals(&app);
     Ok(())
+}
+
+/// How long after the desktop user answers an approval an act still waits for a tab to come
+/// back on screen. The approval card hides the engine tabs while it is up (a native view would
+/// paint over it), and the requester hears the answer before the closing card has shown them
+/// again, so the act right after Approve found its visible tab hidden (F3 r2, todo 69).
+pub const APPROVAL_RESHOW_GRACE: Duration = Duration::from_secs(2);
+
+/// When the desktop user last answered an approval.
+static LAST_ANSWERED: LazyLock<parking_lot::Mutex<Option<Instant>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
+
+pub(crate) fn note_approval_answered(at: Instant) {
+    *LAST_ANSWERED.lock() = Some(at);
+}
+
+/// What is left of [`APPROVAL_RESHOW_GRACE`] at `now`, if an approval was answered that recently.
+pub fn approval_reshow_left(now: Instant) -> Option<Duration> {
+    let answered = (*LAST_ANSWERED.lock())?;
+    APPROVAL_RESHOW_GRACE
+        .checked_sub(now.saturating_duration_since(answered))
+        .filter(|left| !left.is_zero())
 }
 
 #[tauri::command]
@@ -1369,6 +1531,35 @@ mod tests {
     use super::*;
     use crate::browser::download::DownloadStatus;
     use crate::browser::BrowserProfileId;
+
+    /// Todo 68: the app chrome hears when the set of leased tabs changes (not on every renewal),
+    /// and one wake-up is kept for the earliest lease expiry so a lapse is announced too.
+    #[test]
+    fn the_lease_watch_announces_changes_and_keeps_the_earliest_wake() {
+        let mut watch = LeaseWatch::default();
+        let a = ControllerId::generate();
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(5);
+        let later = now + Duration::from_secs(9);
+
+        assert_eq!(
+            watch.observe(vec![("b1".into(), a)], Some(later)),
+            (true, Some(later))
+        );
+        // A renewal changes nothing the chrome shows and needs no second wake-up.
+        assert_eq!(
+            watch.observe(vec![("b1".into(), a)], Some(later)),
+            (false, None)
+        );
+        // An earlier expiry gets its own wake-up.
+        assert_eq!(
+            watch.observe(vec![("b1".into(), a), ("b2".into(), a)], Some(soon)),
+            (true, Some(soon))
+        );
+        watch.woke(soon);
+        // The lapse: nothing leased any more, nothing to wake for.
+        assert_eq!(watch.observe(Vec::new(), None), (true, None));
+    }
 
     #[test]
     fn vault_never_uses_token_only_pairing_bypass() {

@@ -44,6 +44,7 @@ import {
   getBrowserAgentOverview,
   grantRisk,
   onBrowserAgentApprovals,
+  isLiveBrowserAgentController,
   onBrowserAgentHelpRequest,
   reclaimBrowserAgent,
   resolveBrowserAgentApproval,
@@ -51,6 +52,7 @@ import {
   type ApprovalResolution,
   type BrowserAgentApproval,
   type BrowserAgentController,
+  type BrowserAgentLease,
   type HandoffRequestPayload,
 } from "../../../lib/browserAgent";
 import {
@@ -309,6 +311,7 @@ export function useBrowserAgentActivity(options: BrowserAgentActivityOptions = {
   const visibleBrowserId = options.visibleBrowserId ?? null;
   const [pending, setPending] = useState<BrowserAgentApproval[]>([]);
   const [controllers, setControllers] = useState<BrowserAgentController[]>([]);
+  const [leases, setLeases] = useState<BrowserAgentLease[]>([]);
   const [handoffs, setHandoffs] = useState<HandoffRequestPayload[]>([]);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -325,6 +328,7 @@ export function useBrowserAgentActivity(options: BrowserAgentActivityOptions = {
           if (cancelled || !overview) return;
           if (!heardEvent) setPending(overview.pending);
           setControllers(overview.controllers);
+          setLeases(overview.leases ?? []);
         },
         (failure: unknown) => {
           if (!cancelled) setErrorCode(extractBrowserErrorCode(failure));
@@ -353,30 +357,36 @@ export function useBrowserAgentActivity(options: BrowserAgentActivityOptions = {
     };
   }, []);
 
-  const activeControllers = useMemo(() => controllers.filter((controller) => !controller.revoked), [controllers]);
-
-  const controllerLabelFor = useCallback(
-    (browserId: string): string | null => {
-      const explicit = labels?.[browserId];
-      if (explicit) return explicit;
-      // The overview names controllers, not their leases; with one active controller
-      // every controlled tab belongs to it, otherwise the caller must attribute tabs.
-      if (activeControllers.length === 1) return controllerName(controllers, activeControllers[0].id);
-      return null;
-    },
-    [labels, activeControllers, controllers],
+  // Controllers whose process is connected now: one that exited keeps its pairing and grants
+  // but acts on nothing (F3 r2 todo 68).
+  const activeControllers = useMemo(() => controllers.filter(isLiveBrowserAgentController), [controllers]);
+  const leaseHolder = useCallback(
+    (browserId: string): string | null => leases.find((lease) => lease.browserId === browserId)?.controllerId ?? null,
+    [leases],
   );
 
   const controllerIdFor = useCallback(
     (browserId: string): string | null => {
       const explicit = ids?.[browserId];
       if (explicit) return explicit;
-      // The overview names controllers, not their leases; with one active controller
-      // every controlled tab belongs to it, otherwise the caller must attribute tabs.
+      // A tab's lease names the controller acting on it; otherwise, with one live controller
+      // every controlled tab belongs to it, and the caller must attribute the rest.
+      const holder = leaseHolder(browserId);
+      if (holder) return holder;
       if (activeControllers.length === 1) return activeControllers[0].id;
       return null;
     },
-    [ids, activeControllers],
+    [ids, leaseHolder, activeControllers],
+  );
+
+  const controllerLabelFor = useCallback(
+    (browserId: string): string | null => {
+      const explicit = labels?.[browserId];
+      if (explicit) return explicit;
+      const id = controllerIdFor(browserId);
+      return id ? controllerName(controllers, id) : null;
+    },
+    [labels, controllerIdFor, controllers],
   );
 
   const taskStatusFor = useCallback(
@@ -410,13 +420,13 @@ export function useBrowserAgentActivity(options: BrowserAgentActivityOptions = {
       if (status === "waiting") return handoffs.some((request) => request.browserId === browserId) ? "paused" : "waitingApproval";
       if (status === "done" || status === "queued") return "idle";
       if (!controlledTabs.some((tab) => tab.browserId === browserId)) return "disconnected";
-      // A lease no live controller can hold is a controller that went away: say so instead of
-      // claiming the agent is acting on the tab. An unattributed lease with controllers alive is
-      // only a missing name, so it keeps the live verb.
-      if (activeControllers.length === 0) return "disconnected";
+      // A mark no live controller and no lease backs is a controller that went away: say so
+      // instead of claiming the agent is acting on the tab. An unattributed mark with controllers
+      // alive is only a missing name, so it keeps the live verb.
+      if (activeControllers.length === 0 && leaseHolder(browserId) === null) return "disconnected";
       return hints?.[browserId]?.verb === "reading" ? "reading" : "acting";
     },
-    [controlledTabs, activeControllers, handoffs, hints, taskStatusFor],
+    [controlledTabs, activeControllers, leaseHolder, handoffs, hints, taskStatusFor],
   );
 
   const activeTasks = useMemo<BrowserAgentTask[]>(
