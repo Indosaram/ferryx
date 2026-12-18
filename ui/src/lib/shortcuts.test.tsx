@@ -26,6 +26,7 @@ import {
   isBrowserModeBlockedByModal,
   isMacShortcutPlatform,
   isRemoteDesktopCapturingKeys,
+  isShortcutEnabled,
   resolveBinding,
   routeNativeBrowserModeShortcut,
   NATIVE_BROWSER_MODE_SWALLOW,
