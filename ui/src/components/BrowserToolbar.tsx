@@ -887,15 +887,13 @@ export function BrowserToolbar({
       ) : null}
 
       {historyOpen ? (
-        <div className="flex justify-end border-t border-border/70 px-3 py-1.5">
-          <BrowserHistoryMenu
-            browserId={tab.browserId}
-            entries={recentHistory.entries}
-            onNavigate={navigateFromAddress}
-            onClose={() => setHistoryOpen(false)}
-            onError={(action, error) => setActionError(actionFailureMessage(action, error))}
-          />
-        </div>
+        <BrowserHistoryMenu
+          browserId={tab.browserId}
+          entries={recentHistory.entries}
+          onNavigate={navigateFromAddress}
+          onClose={() => setHistoryOpen(false)}
+          onError={(action, error) => setActionError(actionFailureMessage(action, error))}
+        />
       ) : null}
     </div>
   );

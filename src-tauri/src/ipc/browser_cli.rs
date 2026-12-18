@@ -2728,6 +2728,7 @@ where
                             }
                             let request =
                                 agent::with_resolved_tab(envelope.request, admitted.resolved_tab);
+                            let spent = admitted.spent;
                             let execute = async {
                                 match admitted.fence {
                                     Some(fence) => {
@@ -2746,6 +2747,7 @@ where
                                 }
                                 None => execute.await,
                             };
+                            agent::settle_spent_capability(spent, &response);
                             agent::filter_response(admitted.listing, &manager, response)
                         }
                     }

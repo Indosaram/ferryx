@@ -9,7 +9,7 @@ import { ArrowLeft, ArrowRight, BookOpen, ChevronDown, ChevronUp, CircleAlert, D
 import { BrowserOffscreenInput } from "./browser/BrowserOffscreenInput";
 import { BrowserReaderView } from "./browser/BrowserReaderView";
 import { setBrowserReaderOpen, toggleBrowserReader, useBrowserReaderOpen } from "../lib/browserReader";
-import { isOffscreenSession } from "../lib/browserOffscreen";
+import { useEngineDrawsChrome } from "./browser/useEngineDrawsChrome";
 
 import {
   BROWSER_SHORTCUT_EVENT,
@@ -200,9 +200,8 @@ export function BrowserPane({
   const pageFailed = Boolean(liveTab.loadError || loadErrorCode || sessionFailure);
   // A Chromium tab painted off screen (a native Wayland session) has no toolbar of Chrome's:
   // the pane draws Ferryx's and forwards input to the page, as for the system webview.
-  const offscreenSession = useOffscreenSession(liveTab.engine === "chromium");
-  const offscreen = liveTab.engine === "chromium" && offscreenSession;
-  const chromiumDrawsChrome = liveTab.engine === "chromium" && !offscreen;
+  const chromiumDrawsChrome = useEngineDrawsChrome(liveTab.engine);
+  const offscreen = liveTab.engine === "chromium" && !chromiumDrawsChrome;
   // Mod+L reaches Ferryx while Ferryx has keyboard focus; a Chromium tab draws its own address
   // bar, so the engine focuses that one.
   const isChromiumRef = useRef(chromiumDrawsChrome);
@@ -1274,20 +1273,4 @@ export function BrowserPane({
       </div>
     </div>
   );
-}
-
-/** Whether Chromium tabs paint off screen in this session; asked only once a Chromium tab shows. */
-function useOffscreenSession(chromium: boolean): boolean {
-  const [offscreen, setOffscreen] = useState(false);
-  useEffect(() => {
-    if (!chromium || !isTauri()) return;
-    let disposed = false;
-    void isOffscreenSession().then((value) => {
-      if (!disposed) setOffscreen(value);
-    });
-    return () => {
-      disposed = true;
-    };
-  }, [chromium]);
-  return offscreen;
 }

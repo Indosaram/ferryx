@@ -110,15 +110,13 @@ export function BrowserEngineChromeTools({ tab, onNavigate, onFailure, designFee
         </div>
       ) : null}
       {panel === "history" ? (
-        <div className="flex justify-end pb-1.5">
-          <BrowserHistoryMenu
-            browserId={tab.browserId}
-            entries={recentHistory.entries}
-            onNavigate={navigate}
-            onClose={() => setPanel(null)}
-            onError={(action, error) => onFailure({ action, error })}
-          />
-        </div>
+        <BrowserHistoryMenu
+          browserId={tab.browserId}
+          entries={recentHistory.entries}
+          onNavigate={navigate}
+          onClose={() => setPanel(null)}
+          onError={(action, error) => onFailure({ action, error })}
+        />
       ) : null}
       {panel === "search" ? (
         <BrowserSearchSuggestionsPanel

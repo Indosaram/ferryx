@@ -9,6 +9,7 @@ import type { ReactNode } from "react";
 
 import type { BrowserStoreTab } from "../../../state/browserStore";
 import { UrlSecurityIcon, useUrlSecurity } from "../UrlSecurityIcon";
+import { useEngineDrawsChrome } from "../useEngineDrawsChrome";
 
 export const MAHO_SEARCH_PLACEHOLDER = "Search or Enter URL...";
 
@@ -50,6 +51,9 @@ export function MahoContentsHeader({
   const hasPage = Boolean(tab && tab.url && tab.url !== "about:blank");
   const security = useUrlSecurity(tab?.url ?? "", tab?.browserId);
   const address = security ? `${host}, ${security.label}` : host;
+  // The engine of a Chromium tab draws its own back/forward, reload and address bar right below
+  // this strip: a second set here was the double chrome of todo 61.
+  const engineDrawsChrome = useEngineDrawsChrome(tab?.engine);
 
   return (
     <div
@@ -58,48 +62,53 @@ export function MahoContentsHeader({
       aria-label="Page"
       data-testid="maho-contents-header"
       data-active={active ? "true" : "false"}
+      data-engine-chrome={engineDrawsChrome ? "true" : "false"}
       onPointerDown={onActivate}
     >
-      <button
-        type="button"
-        className="maho-contents-header__button"
-        aria-label="Back"
-        title="Back"
-        disabled={!tab?.canGoBack}
-        onClick={onBack}
-      >
-        <ChevronLeft aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        className="maho-contents-header__button"
-        aria-label="Forward"
-        title="Forward"
-        disabled={!tab?.canGoForward}
-        onClick={onForward}
-      >
-        <ChevronRight aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        className="maho-contents-header__button"
-        aria-label="Reload"
-        title="Reload"
-        disabled={!tab}
-        onClick={onReload}
-      >
-        <RotateCw aria-hidden="true" className={tab?.loading ? "animate-spin" : undefined} />
-      </button>
-      <button
-        type="button"
-        className="maho-contents-header__host"
-        aria-label={`Address: ${address}. Press Enter to edit`}
-        title={hasPage && tab ? tab.url : host}
-        onClick={onOpenAddress}
-      >
-        {tab ? <UrlSecurityIcon url={tab.url} browserId={tab.browserId} /> : null}
-        <span className="maho-contents-header__host-text">{host}</span>
-      </button>
+      {engineDrawsChrome ? null : (
+        <>
+          <button
+            type="button"
+            className="maho-contents-header__button"
+            aria-label="Back"
+            title="Back"
+            disabled={!tab?.canGoBack}
+            onClick={onBack}
+          >
+            <ChevronLeft aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="maho-contents-header__button"
+            aria-label="Forward"
+            title="Forward"
+            disabled={!tab?.canGoForward}
+            onClick={onForward}
+          >
+            <ChevronRight aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="maho-contents-header__button"
+            aria-label="Reload"
+            title="Reload"
+            disabled={!tab}
+            onClick={onReload}
+          >
+            <RotateCw aria-hidden="true" className={tab?.loading ? "animate-spin" : undefined} />
+          </button>
+          <button
+            type="button"
+            className="maho-contents-header__host"
+            aria-label={`Address: ${address}. Press Enter to edit`}
+            title={hasPage && tab ? tab.url : host}
+            onClick={onOpenAddress}
+          >
+            {tab ? <UrlSecurityIcon url={tab.url} browserId={tab.browserId} /> : null}
+            <span className="maho-contents-header__host-text">{host}</span>
+          </button>
+        </>
+      )}
       <span className="maho-contents-header__spacer" />
       <button
         type="button"

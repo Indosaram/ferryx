@@ -76,8 +76,25 @@ export function getBrowserAgentOverview(): Promise<BrowserAgentOverview> {
   return invoke<BrowserAgentOverview>("cmd_browser_agent_overview");
 }
 
-export function resolveBrowserAgentApproval(approvalId: string, resolution: ApprovalResolution): Promise<void> {
-  return invoke("cmd_browser_agent_resolve", { approvalId, resolution });
+/** The backend's answer to an approval that is no longer open (expired, answered elsewhere). */
+export const BROWSER_APPROVAL_CLOSED = "BROWSER_APPROVAL_CLOSED";
+
+/**
+ * Answers a pending approval. One that is no longer open needs no answer: its requester was
+ * already told it expired, so the call settles like an answer and the caller's card closes
+ * instead of keeping Approve and Deny that can only fail.
+ */
+export async function resolveBrowserAgentApproval(approvalId: string, resolution: ApprovalResolution): Promise<void> {
+  try {
+    await invoke("cmd_browser_agent_resolve", { approvalId, resolution });
+  } catch (failure) {
+    if (isApprovalClosed(failure)) return;
+    throw failure;
+  }
+}
+
+function isApprovalClosed(failure: unknown): boolean {
+  return typeof failure === "object" && failure !== null && (failure as { code?: unknown }).code === BROWSER_APPROVAL_CLOSED;
 }
 
 /** Revokes one origin grant, or the whole controller when `origin` is omitted. */

@@ -23,7 +23,7 @@ const coreMocks = vi.hoisted(() => ({
 
 const browserMocks = vi.hoisted(() => ({
   setBrowserBounds: vi.fn(async () => undefined),
-  setBrowserVisible: vi.fn(async () => undefined),
+  setBrowserVisible: vi.fn(async (_browserId: string, _visible: boolean) => undefined),
   onBrowserShortcutRequested: vi.fn(async (listener: NativeShortcut) => {
     native.listeners.add(listener);
     return () => { native.listeners.delete(listener); };
@@ -119,6 +119,37 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
     await sendNativeShortcut("show-history");
 
     expect(screen.getByRole("menu", { name: "Recent browsing history" })).toBeInTheDocument();
+  });
+
+  it("floats the history menu over the page, hides the page view under it and closes on Escape", async () => {
+    // The page view is a native surface drawn above the app: a menu laid out in the toolbar
+    // pushed it down, and nothing closed the menu on Escape (todo 59).
+    const box = (x: number, y: number, width: number, height: number) => DOMRect.fromRect({ x, y, width, height });
+    const rects = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      const testId = this.getAttribute("data-testid");
+      if (testId === "browser-viewport") return box(0, 40, 800, 600);
+      if (testId === "browser-history-popover") return box(468, 44, 320, 300);
+      return box(0, 0, 0, 0);
+    });
+    try {
+      renderPane(chromiumTab);
+      const lastVisible = () => browserMocks.setBrowserVisible.mock.calls.at(-1)?.[1];
+      await waitFor(() => expect(lastVisible()).toBe(true));
+
+      await sendNativeShortcut("show-history");
+
+      const popover = screen.getByTestId("browser-history-popover");
+      expect(popover).toHaveAttribute("role", "dialog");
+      expect(within(popover).getByRole("menu", { name: "Recent browsing history" })).toBeInTheDocument();
+      await waitFor(() => expect(lastVisible()).toBe(false));
+
+      fireEvent.keyDown(document.body, { key: "Escape" });
+
+      await waitFor(() => expect(screen.queryByTestId("browser-history-popover")).toBeNull());
+      await waitFor(() => expect(lastVisible()).toBe(true));
+    } finally {
+      rects.mockRestore();
+    }
   });
 
   it("arms the element picker for this tab from the app-focused pick chord", () => {
