@@ -10,6 +10,7 @@ pub mod agent_api;
 pub mod agent_control;
 pub mod autonomy;
 pub mod browser;
+pub mod browser_bridge;
 pub mod chat;
 pub mod checkpoint;
 pub mod checkpoint_import;
