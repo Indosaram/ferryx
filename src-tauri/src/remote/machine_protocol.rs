@@ -323,6 +323,10 @@ pub struct Worktree {
     #[serde(deserialize_with = "nullable_text")]
     pub prunable: Option<String>,
     pub managed: bool,
+    /// The workspace's own root git checkout (the repository the project was registered from).
+    /// A remote commit or push with no slug targets exactly this row; a plain folder has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -1697,6 +1697,7 @@ impl RemoteBrowserBackend for LocalIpcBrowserBackend {
                     "eval".into(),
                     "wait".into(),
                     "getState".into(),
+                    "show".into(),
                 ],
                 max_edge: 2048,
                 max_fps: 8,
@@ -2117,7 +2118,7 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
 
             match ctx.command.as_str() {
                 "snapshot" | "getState" | "navigate" | "back" | "forward" | "reload" | "click"
-                | "fill" | "keypress" | "eval" | "wait" => {}
+                | "fill" | "keypress" | "eval" | "wait" | "show" => {}
                 _ => {
                     return Err(RemoteBrowserError::InvalidRequest(format!(
                         "Unsupported command: '{}'",
@@ -2324,6 +2325,25 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
                                 "mapRevisionString": map_rev.to_string(),
                                 "documentGeneration": state.generation.to_string(),
                             })),
+                        })
+                    }
+                }
+                "show" => {
+                    if let Some(exec) = executor {
+                        exec.execute(ctx).await
+                    } else {
+                        self.manager
+                            .set_visible(&ctx.browser_id, true)
+                            .map_err(|e| match e {
+                                crate::browser::security::BrowserError::NotFound(id) => {
+                                    RemoteBrowserError::NotFound(id)
+                                }
+                                other => RemoteBrowserError::ExecutionFailed(other.to_string()),
+                            })?;
+                        self.remote_service.notify_visibility_changed();
+                        Ok(BrowserCommandResult {
+                            success: true,
+                            value: None,
                         })
                     }
                 }
@@ -2611,6 +2631,7 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
                 "eval".into(),
                 "wait".into(),
                 "getState".into(),
+                "show".into(),
             ];
             if is_supported {
                 commands.push("snapshot".into());
@@ -4587,6 +4608,35 @@ pub mod tests {
             matches!(refused, Err(RemoteBrowserError::Forbidden(_))),
             "got {refused:?}"
         );
+    }
+
+    /// A page the desktop is not showing parks its viewer's capture. Given a driver holds the
+    /// lease, when it sends `show` (the phone's "Show on computer"), then the page becomes
+    /// visible, so the parked viewer streams again; the command is advertised.
+    #[tokio::test]
+    async fn show_makes_a_hidden_page_visible_for_its_parked_viewer() {
+        let (backend, _service, manager) = paired_fixture();
+        let claim = backend
+            .execute_command(paired_call("driverClaim", "machine-a"))
+            .await
+            .unwrap()
+            .value
+            .unwrap();
+        manager.set_visible("b-paired", false).unwrap();
+        assert!(!manager.get_state("b-paired").unwrap().visible);
+
+        backend
+            .execute_command(tuple_command("show", &claim))
+            .await
+            .expect("a driver can show the page on the computer");
+
+        assert!(manager.get_state("b-paired").unwrap().visible);
+        assert!(backend
+            .capabilities()
+            .await
+            .supported_commands
+            .iter()
+            .any(|command| command == "show"));
     }
 
     /// 26b: desktop reclaim invalidates a paired lease, for commands and heartbeats alike.

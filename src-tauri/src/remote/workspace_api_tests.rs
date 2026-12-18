@@ -818,6 +818,86 @@ async fn r12_real_kill_windows() {
     }
 }
 
+#[test]
+fn sidebar_names_the_owning_machine_of_an_ssh_member_it_knows() {
+    // Given a published model with an SSH member whose host is a paired machine, an SSH member
+    // on an unknown host and a paired member, when the sidebar is served, then only the known
+    // SSH member gains `ownerMachineId`.
+    let mut model = serde_json::json!({
+        "projects": [{
+            "groupId": "g",
+            "members": [
+                { "workspaceId": "ssh:pro:ferryx", "kind": "ssh", "machineId": null },
+                { "workspaceId": "ssh:other:repo", "kind": "ssh", "machineId": null },
+                { "workspaceId": "paired:ws", "kind": "paired", "machineId": "m-paired" }
+            ]
+        }]
+    });
+    let owners = std::collections::HashMap::from([
+        ("ssh:pro:ferryx".to_string(), "m-pro".to_string()),
+        ("paired:ws".to_string(), "m-wrong".to_string()),
+    ]);
+    super::workspace_api::annotate_ssh_owners(&mut model, &owners);
+    let members = &model["projects"][0]["members"];
+    assert_eq!(members[0]["ownerMachineId"], "m-pro");
+    assert!(members[1].get("ownerMachineId").is_none());
+    assert!(members[2].get("ownerMachineId").is_none());
+}
+
+#[tokio::test]
+async fn a_read_waits_for_a_busy_read_slot_instead_of_failing() {
+    // Given every project-read slot is busy (a phone's first load fans out several reads at
+    // once), when another read arrives, then it is served once a slot frees within its deadline
+    // instead of being refused with CAPACITY_EXCEEDED.
+    use axum::{extract::State, http::HeaderMap};
+    let temp = tempfile::tempdir().unwrap();
+    let server = DaemonServer::new_with_paths(
+        Some(temp.path().join("data/config")),
+        Some(temp.path().join("data/auth")),
+    );
+    let state = server.remote_state().clone();
+    let service = state.machine_services.as_ref().unwrap().workspaces.clone();
+    let pin = state
+        .auth_manager
+        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .unwrap();
+    let (token, _) = state
+        .auth_manager
+        .exchange_pairing_code(&pin, "read-wait")
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let busy = service
+        .project_reads
+        .clone()
+        .acquire_many_owned(8)
+        .await
+        .unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    *service.transaction_probe.write() = Some(std::sync::Arc::new(move |phase| {
+        if phase == "authEntry" {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    }));
+    let request = tokio::spawn(super::workspace_api::list(State(state.clone()), headers));
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+        .await
+        .expect("the read reached admission")
+        .unwrap();
+    drop(busy);
+    let response = tokio::time::timeout(std::time::Duration::from_secs(30), request)
+        .await
+        .expect("the read finished")
+        .unwrap();
+    *service.transaction_probe.write() = None;
+    assert_eq!(response.status().as_u16(), 200);
+    drop(state);
+    drop(server);
+}
+
 #[tokio::test]
 async fn r12_list_gate_and_admission() {
     use axum::{extract::State, http::HeaderMap};
