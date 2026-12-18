@@ -1783,6 +1783,8 @@ async fn open_cef_tab<R: tauri::Runtime>(
     let open_id = browser_id.clone();
     let visible = state.visible;
     let session_sequence = Some(state.session_sequence);
+    let request = cef_engine::OpenRequest::default();
+    let open_request = request.clone();
     let open = crate::ipc::run_blocking(move || {
         let launch = cef_engine::EngineLaunch {
             engine_dir: &engine_dir,
@@ -1798,12 +1800,13 @@ async fn open_cef_tab<R: tauri::Runtime>(
             &url,
             visible,
             session_sequence,
+            &open_request,
         )
         .map_err(IpcError::from)
     });
     open_within(open, ENGINE_OPEN_TIMEOUT, || {
-        // The open still runs; without its entry it opens nothing once it gets through.
-        cef_engine::close(&browser_id);
+        // The open still runs; abandoned, it leaves no tab whenever it gets through.
+        cef_engine::abandon_open(&browser_id, &request);
     })
     .await?;
     crate::window_registry::record_owner(app, &browser_id, host_window.label());
@@ -1820,8 +1823,8 @@ async fn open_cef_tab<R: tauri::Runtime>(
 const ENGINE_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Runs `open` for at most `limit`. A stuck open is the typed `TIMEOUT` error with the reason
-/// `engine_open_timeout`, and `abandon` drops the tab's engine entry so the late open opens
-/// nothing; the create then fails instead of holding its caller and every create behind it.
+/// `engine_open_timeout`, and `abandon` gives the open up so it leaves no tab, whenever it gets
+/// through; the create then fails instead of holding its caller and every create behind it.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn open_within(
     open: impl std::future::Future<Output = Result<(), IpcError>>,
