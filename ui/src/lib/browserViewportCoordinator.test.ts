@@ -325,3 +325,107 @@ describe("browser viewport coordinator lifetime and occlusion", () => {
     await expect(first.syncBoundsAndShow(rect(1))).resolves.toBe(false);
   });
 });
+
+// Todo 49: a tab restored at launch is still being created while its pane already drives it (the
+// translate bar or the startup tip masking it), so the host answers BROWSER_NOT_FOUND for a session
+// that is about to exist. That is not a surface failure to show as "Couldn't show the page".
+describe("browser viewport coordinator while the session is still being created", () => {
+  function openingSession() {
+    let land: () => void = () => undefined;
+    let fail: (error: unknown) => void = () => undefined;
+    const opening = new Promise<unknown>((resolve, reject) => {
+      land = () => resolve(undefined);
+      fail = reject;
+    });
+    // The hydration forgets a create once it settled, as `browserSessionOpening` does.
+    let pending = true;
+    void opening.then(() => { pending = false; }, () => { pending = false; });
+    return { sessionOpening: (browserId: string) => (browserId === "browser-1" && pending ? opening : undefined), land: () => land(), fail: (error: unknown) => fail(error) };
+  }
+  const notFound = { code: "BROWSER_NOT_FOUND", message: "browser session not found" };
+
+  it("applies a hide again once the create landed instead of reporting it", async () => {
+    const { ipc, visible } = createControlledIpc();
+    const session = openingSession();
+    const coordinator = createBrowserViewportCoordinator({ ...ipc, sessionOpening: session.sessionOpening });
+    const handle = coordinator.claim("browser-1", "split");
+    const onError = vi.fn();
+
+    const hidden = handle.hide(onError);
+    visible[0].reject(notFound);
+    await flush();
+    expect(visible).toHaveLength(1);
+
+    session.land();
+    await flush();
+    expect(pendingVisibilityValues(visible)).toEqual([false, false]);
+    visible[1].resolve(undefined);
+    await hidden;
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("reveals once the create landed instead of reporting the bounds or the reveal", async () => {
+    const { ipc, bounds, visible } = createControlledIpc();
+    const session = openingSession();
+    const coordinator = createBrowserViewportCoordinator({ ...ipc, sessionOpening: session.sessionOpening });
+    const handle = coordinator.claim("browser-1", "split");
+    const onError = vi.fn();
+
+    const reveal = handle.syncBoundsAndShow(rect(0), onError);
+    bounds[0].reject(notFound);
+    await flush();
+    session.land();
+    await flush();
+    expect(bounds).toHaveLength(2);
+    bounds[1].resolve(undefined);
+    await flush();
+    visible[0].resolve(undefined);
+
+    await expect(reveal).resolves.toBe(true);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("drops a waiting hide that a newer reveal superseded", async () => {
+    const { ipc, bounds, visible } = createControlledIpc();
+    const session = openingSession();
+    const coordinator = createBrowserViewportCoordinator({ ...ipc, sessionOpening: session.sessionOpening });
+    const handle = coordinator.claim("browser-1", "split");
+
+    const hidden = handle.hide();
+    visible[0].reject(notFound);
+    await flush();
+    const reveal = handle.syncBoundsAndShow(rect(0));
+    session.land();
+    await flush();
+    bounds[0].resolve(undefined);
+    await flush();
+    visible[1].resolve(undefined);
+    await hidden;
+
+    await expect(reveal).resolves.toBe(true);
+    expect(pendingVisibilityValues(visible)).toEqual([false, true]);
+  });
+
+  it("still reports BROWSER_NOT_FOUND when no create is running or the create failed", async () => {
+    const { ipc, visible } = createControlledIpc();
+    const session = openingSession();
+    const coordinator = createBrowserViewportCoordinator({ ...ipc, sessionOpening: session.sessionOpening });
+    const onError = vi.fn();
+
+    const other = coordinator.claim("browser-2", "split");
+    const otherHidden = other.hide(onError);
+    visible[0].reject(notFound);
+    await otherHidden;
+    expect(onError).toHaveBeenLastCalledWith(notFound, "visibility");
+
+    const handle = coordinator.claim("browser-1", "split");
+    const hidden = handle.hide(onError);
+    visible[1].reject(notFound);
+    await flush();
+    session.fail({ code: "BROWSER_CREATE_FAILED" });
+    await hidden;
+    expect(onError).toHaveBeenCalledTimes(2);
+    expect(onError).toHaveBeenLastCalledWith(notFound, "visibility");
+    expect(visible).toHaveLength(2);
+  });
+});
