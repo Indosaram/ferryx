@@ -74,8 +74,9 @@ impl LoopbackOrigin {
     /// non-root paths, queries, and fragments.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
-        let parsed = url::Url::parse(trimmed)
-            .map_err(|error| HubError::config(format!("invalid loopback origin `{trimmed}`: {error}")))?;
+        let parsed = url::Url::parse(trimmed).map_err(|error| {
+            HubError::config(format!("invalid loopback origin `{trimmed}`: {error}"))
+        })?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(HubError::config(format!(
                 "loopback origin `{trimmed}` must use http or https"
@@ -365,11 +366,15 @@ pub fn load_controller_auth(
     let id = match explicit_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => id.to_owned(),
         None => match std::fs::read(controllers_dir.join("default.json")) {
-            Ok(bytes) => serde_json::from_slice::<ControllerDefaultSelection>(&bytes)
-                .map_err(|error| {
-                    HubError::message(format!("unreadable browser controller selection: {error}"))
-                })?
-                .id,
+            Ok(bytes) => {
+                serde_json::from_slice::<ControllerDefaultSelection>(&bytes)
+                    .map_err(|error| {
+                        HubError::message(format!(
+                            "unreadable browser controller selection: {error}"
+                        ))
+                    })?
+                    .id
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(HubError::message(format!(
@@ -379,7 +384,9 @@ pub fn load_controller_auth(
         },
     };
     if uuid::Uuid::parse_str(&id).is_err() {
-        return Err(HubError::message(format!("`{id}` is not a valid controller id")));
+        return Err(HubError::message(format!(
+            "`{id}` is not a valid controller id"
+        )));
     }
     let client_file = controllers_dir.join("client").join(format!("{id}.json"));
     let bytes = std::fs::read(&client_file).map_err(|error| {
@@ -606,7 +613,9 @@ impl BrowserBridgeClient {
             "eval" => self.action_eval(args).await,
             "screenshot" => self.action_screenshot(args).await,
             "upload" => self.action_upload(args).await,
-            other => Err(HubError::message(format!("unknown browser action: {other}"))),
+            other => Err(HubError::message(format!(
+                "unknown browser action: {other}"
+            ))),
         }
     }
 
@@ -702,7 +711,10 @@ impl BrowserBridgeClient {
             }));
         };
 
-        let mode = args.get("mode").and_then(Value::as_str).unwrap_or("default");
+        let mode = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
         let resp = if mode.eq_ignore_ascii_case("text") {
             let mut cmd = json!({
                 "command": "snapshotText",
@@ -963,10 +975,7 @@ impl BrowserBridgeClient {
             ))
         })?;
         let port: u16 = raw_port.trim().parse().map_err(|error| {
-            HubError::message(format!(
-                "invalid port in {}: {error}",
-                port_path.display()
-            ))
+            HubError::message(format!("invalid port in {}: {error}", port_path.display()))
         })?;
         let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
@@ -1061,9 +1070,9 @@ fn create_private_dir(dir: &Path) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir).map_err(|error| {
-        HubError::message(format!("failed to create {}: {error}", dir.display()))
-    })
+    builder
+        .create(dir)
+        .map_err(|error| HubError::message(format!("failed to create {}: {error}", dir.display())))
 }
 
 #[cfg(test)]
@@ -1073,10 +1082,7 @@ tokio::task_local! {
 
 /// Runs `future` with `client` as the bridge client used by [`execute`] in this task (tests).
 #[cfg(test)]
-pub async fn with_test_client<F: Future>(
-    client: BrowserBridgeClient,
-    future: F,
-) -> F::Output {
+pub async fn with_test_client<F: Future>(client: BrowserBridgeClient, future: F) -> F::Output {
     TEST_CLIENT.scope(client, future).await
 }
 
@@ -1100,9 +1106,10 @@ mod tests {
             .map(|(host, ips)| (host.to_owned(), ips))
             .collect();
         Arc::new(move |host: String, _port: u16| {
-            let result = map.get(&host).cloned().ok_or_else(|| {
-                HubError::message(format!("mock DNS has no record for `{host}`"))
-            });
+            let result = map
+                .get(&host)
+                .cloned()
+                .ok_or_else(|| HubError::message(format!("mock DNS has no record for `{host}`")));
             Box::pin(async move { result })
         })
     }
@@ -1168,9 +1175,18 @@ mod tests {
     async fn dns_rebinding_to_loopback_or_cgnat_is_refused() {
         let allowlist = LoopbackAllowlist::default();
         let resolver = mock_resolver(vec![
-            ("rebind-loopback.example", vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]),
-            ("rebind-cgnat.example", vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))]),
-            ("public.example", vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+            (
+                "rebind-loopback.example",
+                vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+            ),
+            (
+                "rebind-cgnat.example",
+                vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))],
+            ),
+            (
+                "public.example",
+                vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+            ),
         ]);
 
         assert!(
@@ -1193,8 +1209,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn mock_unix_socket_supports_navigate_snapshot_eval_screenshot_upload_and_blocks_redirects()
-    {
+    async fn mock_unix_socket_supports_navigate_snapshot_eval_screenshot_upload_and_blocks_redirects(
+    ) {
         use std::sync::Mutex;
 
         let dir = crate::test_dirs::ShortDir::new("br");
@@ -1214,7 +1230,9 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            data_dir.join("client").join(format!("{controller_id}.json")),
+            data_dir
+                .join("client")
+                .join(format!("{controller_id}.json")),
             json!({"id": controller_id, "label": "hub", "secret": "ctrl-secret"}).to_string(),
         )
         .unwrap();
@@ -1242,7 +1260,10 @@ mod tests {
                     }
                     let req: Value = serde_json::from_str(line.trim()).unwrap();
                     assert_eq!(req["token"], "secret-tok-123");
-                    assert_eq!(req["controllerAuth"]["id"], "11111111-2222-4333-8444-555555555555");
+                    assert_eq!(
+                        req["controllerAuth"]["id"],
+                        "11111111-2222-4333-8444-555555555555"
+                    );
                     assert_eq!(req["controllerAuth"]["secret"], "ctrl-secret");
                     recorded_conn.lock().unwrap().push(req.clone());
 
@@ -1386,17 +1407,15 @@ mod tests {
         assert_eq!(up["type"], "uploaded");
         assert_eq!(up["name"], "fixture.txt");
 
-        assert!(
-            client
-                .execute(&json!({
-                    "action": "upload",
-                    "browser_id": "tab-42",
-                    "path": outside_file.to_string_lossy(),
-                    "reference": "e12"
-                }))
-                .await
-                .is_err()
-        );
+        assert!(client
+            .execute(&json!({
+                "action": "upload",
+                "browser_id": "tab-42",
+                "path": outside_file.to_string_lossy(),
+                "reference": "e12"
+            }))
+            .await
+            .is_err());
 
         server.abort();
     }

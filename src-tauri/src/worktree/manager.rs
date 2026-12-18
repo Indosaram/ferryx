@@ -832,7 +832,10 @@ impl WorktreeManager {
 
     /// Returns the most recent preserved [`hydrate::HydrationSummary`] for `worktree_path`, if
     /// this manager hydrated it.
-    pub fn last_hydration_summary(&self, worktree_path: &Path) -> Option<hydrate::HydrationSummary> {
+    pub fn last_hydration_summary(
+        &self,
+        worktree_path: &Path,
+    ) -> Option<hydrate::HydrationSummary> {
         let summaries = self.hydration_summaries.lock();
         if let Some(summary) = summaries.get(worktree_path) {
             return Some(summary.clone());

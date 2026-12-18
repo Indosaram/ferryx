@@ -160,9 +160,8 @@ fn parse_external_config_for_os(
             Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
             Err(error) => {
                 let mut cfg = ExternalWorktreeConfig::empty(source);
-                cfg.warnings.push(format!(
-                    "failed to inspect '{rel_path}': {error}"
-                ));
+                cfg.warnings
+                    .push(format!("failed to inspect '{rel_path}': {error}"));
                 return Some(cfg);
             }
         };
@@ -189,9 +188,8 @@ fn parse_external_config_for_os(
 
         if !meta.is_file() {
             let mut cfg = ExternalWorktreeConfig::empty(source);
-            cfg.warnings.push(format!(
-                "rejected '{rel_path}': must be a regular file"
-            ));
+            cfg.warnings
+                .push(format!("rejected '{rel_path}': must be a regular file"));
             return Some(cfg);
         }
 
@@ -297,9 +295,8 @@ pub fn parse_external_config_str_for_os(
     let value: Value = match serde_json::from_str(raw_json) {
         Ok(value) => value,
         Err(error) => {
-            cfg.warnings.push(format!(
-                "rejected '{rel_path}': invalid JSON: {error}"
-            ));
+            cfg.warnings
+                .push(format!("rejected '{rel_path}': invalid JSON: {error}"));
             return cfg;
         }
     };
@@ -320,11 +317,7 @@ pub fn parse_external_config_str_for_os(
     cfg
 }
 
-fn parse_cursor(
-    root: &Map<String, Value>,
-    is_windows: bool,
-    cfg: &mut ExternalWorktreeConfig,
-) {
+fn parse_cursor(root: &Map<String, Value>, is_windows: bool, cfg: &mut ExternalWorktreeConfig) {
     let os_key = if is_windows {
         "setup-worktree-windows"
     } else {
@@ -464,9 +457,7 @@ fn extract_raw_strings(
             for (idx, item) in items.iter().enumerate() {
                 match item.as_str() {
                     Some(s) => out.push(s.to_string()),
-                    None => warnings.push(format!(
-                        "ignored '{field}[{idx}]': expected a string"
-                    )),
+                    None => warnings.push(format!("ignored '{field}[{idx}]': expected a string")),
                 }
             }
         }
@@ -598,13 +589,14 @@ fn check_glob_symlink_containment(canonical_root: &Path, glob: &str) -> Result<(
             Err(error) => return Err(format!("failed to inspect path: {error}")),
         };
         if meta.file_type().is_symlink() {
-            let link_target = fs::read_link(&current)
-                .map_err(|error| format!("unreadable symlink: {error}"))?;
+            let link_target =
+                fs::read_link(&current).map_err(|error| format!("unreadable symlink: {error}"))?;
             if !symlink_target_contained(&rel_path, &link_target) {
                 return Err("symlink escapes repository root".into());
             }
-            let canonical_target = fs::canonicalize(&current)
-                .map_err(|_| "symlink target cannot be resolved inside repository root".to_string())?;
+            let canonical_target = fs::canonicalize(&current).map_err(|_| {
+                "symlink target cannot be resolved inside repository root".to_string()
+            })?;
             if !canonical_target.starts_with(canonical_root) {
                 return Err("symlink escapes repository root".into());
             }
@@ -625,7 +617,10 @@ fn symlink_target_contained(link_rel: &Path, target: &Path) -> bool {
     for component in target.components() {
         match component {
             Component::Normal(name) => {
-                if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git")) {
+                if name
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+                {
                     return false;
                 }
                 depth += 1;
@@ -722,7 +717,10 @@ mod tests {
         assert_eq!(conductor.source, ExternalConfigSource::Conductor);
         assert_eq!(conductor.config_path, CONDUCTOR_CONFIG_PATH);
         assert_eq!(conductor.setup_commands, vec!["bun install"]);
-        assert_eq!(conductor.run_commands, vec!["bun run dev", "bun run worker"]);
+        assert_eq!(
+            conductor.run_commands,
+            vec!["bun run dev", "bun run worker"]
+        );
         assert_eq!(conductor.archive_commands, vec!["bun run clean"]);
         assert_eq!(conductor.copy_globs, vec![".env", "certs/*.pem"]);
         assert!(conductor.warnings.is_empty());
@@ -747,7 +745,10 @@ mod tests {
             cursor_unix.setup_commands,
             vec!["cp $ROOT_WORKTREE_PATH/.env .env", "pnpm install"]
         );
-        assert_eq!(cursor_unix.copy_globs, vec![".env.development", "node_modules/"]);
+        assert_eq!(
+            cursor_unix.copy_globs,
+            vec![".env.development", "node_modules/"]
+        );
         assert!(cursor_unix.warnings.is_empty());
 
         let cursor_win =
@@ -756,7 +757,10 @@ mod tests {
             cursor_win.setup_commands,
             vec!["pwsh -File scripts/setup.ps1"]
         );
-        assert_eq!(cursor_win.copy_globs, vec![".env.development", "node_modules/"]);
+        assert_eq!(
+            cursor_win.copy_globs,
+            vec![".env.development", "node_modules/"]
+        );
         assert!(cursor_win.warnings.is_empty());
 
         // Fallback to generic setup-worktree when OS-specific key is absent
@@ -835,10 +839,9 @@ mod tests {
 
         let primary = detect_primary_external_config(root).expect("t3 primary");
         assert_eq!(primary.source, ExternalConfigSource::T3);
-        assert!(primary
-            .warnings
-            .iter()
-            .any(|w| w.contains("t3.json") && w.contains("conductor.json") && w.contains(".cursor/worktrees.json")));
+        assert!(primary.warnings.iter().any(|w| w.contains("t3.json")
+            && w.contains("conductor.json")
+            && w.contains(".cursor/worktrees.json")));
     }
 
     #[test]
@@ -892,10 +895,7 @@ mod tests {
             .expect("malformed json should return config with warning");
         assert!(bad_json.copy_globs.is_empty());
         assert!(bad_json.setup_commands.is_empty());
-        assert!(bad_json
-            .warnings
-            .iter()
-            .any(|w| w.contains("invalid JSON")));
+        assert!(bad_json.warnings.iter().any(|w| w.contains("invalid JSON")));
 
         // Non-object JSON root
         let array_root = parse_external_config_str(ExternalConfigSource::Cursor, "[\"oops\"]");
@@ -919,10 +919,7 @@ mod tests {
             let sym_cfg = parse_external_config(root, ExternalConfigSource::Cursor)
                 .expect("symlink config should return warning");
             assert!(sym_cfg.setup_commands.is_empty());
-            assert!(sym_cfg
-                .warnings
-                .iter()
-                .any(|w| w.contains("symlink")));
+            assert!(sym_cfg.warnings.iter().any(|w| w.contains("symlink")));
 
             // 4b. Copy glob points to a symlink inside repo that escapes repo_root
             let escape_link = root.join("escape-env");
@@ -935,10 +932,13 @@ mod tests {
             let escape_cfg = parse_external_config(root, ExternalConfigSource::T3)
                 .expect("t3 config with symlink glob");
             assert_eq!(escape_cfg.copy_globs, vec![".env.safe"]);
-            assert!(escape_cfg
-                .warnings
-                .iter()
-                .any(|w| w.contains("escape-env") && w.contains("symlink escapes repository root")));
+            assert!(
+                escape_cfg
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("escape-env")
+                        && w.contains("symlink escapes repository root"))
+            );
         }
     }
 

@@ -378,28 +378,27 @@ async fn ingest_webhook(
 
     match verified.webhook.target_kind {
         WebhookTargetKind::Lane => {
-            let lead: Option<String> = match sqlx::query_scalar(
-                "SELECT lead_session_key FROM lanes WHERE key = ?",
-            )
-            .bind(&verified.webhook.target_id)
-            .fetch_optional(&state.pool)
-            .await
-            {
-                Ok(lead) => lead,
-                Err(error) => {
-                    let _ = crate::webhooks::update_delivery_status(
-                        &state.pool,
-                        &verified.delivery_id,
-                        "dispatch_failed",
-                    )
-                    .await;
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": error.to_string()})),
-                    )
-                        .into_response();
-                }
-            };
+            let lead: Option<String> =
+                match sqlx::query_scalar("SELECT lead_session_key FROM lanes WHERE key = ?")
+                    .bind(&verified.webhook.target_id)
+                    .fetch_optional(&state.pool)
+                    .await
+                {
+                    Ok(lead) => lead,
+                    Err(error) => {
+                        let _ = crate::webhooks::update_delivery_status(
+                            &state.pool,
+                            &verified.delivery_id,
+                            "dispatch_failed",
+                        )
+                        .await;
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": error.to_string()})),
+                        )
+                            .into_response();
+                    }
+                };
             let Some(lead) = lead.filter(|value| !value.trim().is_empty()) else {
                 let _ = crate::webhooks::update_delivery_status(
                     &state.pool,
@@ -1152,7 +1151,9 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("http://127.0.0.1/api/webhooks/{hook_id}/deliveries"))
+                    .uri(format!(
+                        "http://127.0.0.1/api/webhooks/{hook_id}/deliveries"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1163,7 +1164,10 @@ mod tests {
             .await
             .unwrap();
         let deliveries_json: Value = serde_json::from_slice(&deliveries_bytes).unwrap();
-        assert_eq!(deliveries_json["items"][0]["delivery_id"], json!("deliv-001"));
+        assert_eq!(
+            deliveries_json["items"][0]["delivery_id"],
+            json!("deliv-001")
+        );
         assert_eq!(deliveries_json["items"][0]["status"], json!("accepted"));
 
         // Tampered body -> 401 Unauthorized.

@@ -258,7 +258,10 @@ fn is_valid_cron_segment(segment: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
 }
 
-fn validate_hub_cron_route(method: &str, path: &str) -> Result<(reqwest::Method, String), IpcError> {
+fn validate_hub_cron_route(
+    method: &str,
+    path: &str,
+) -> Result<(reqwest::Method, String), IpcError> {
     let trimmed_method = method.trim().to_ascii_uppercase();
     let trimmed_path = path.trim();
     if trimmed_path.is_empty()

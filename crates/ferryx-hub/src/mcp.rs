@@ -2224,7 +2224,10 @@ mod tests {
                     }
                     let req: Value = serde_json::from_str(line.trim()).unwrap();
                     assert_eq!(req["token"], "mcp-tok-456");
-                    assert_eq!(req["controllerAuth"]["id"], "22222222-3333-4444-8555-666666666666");
+                    assert_eq!(
+                        req["controllerAuth"]["id"],
+                        "22222222-3333-4444-8555-666666666666"
+                    );
                     assert_eq!(req["controllerAuth"]["secret"], "mcp-secret");
                     recorded_conn.lock().unwrap().push(req.clone());
 

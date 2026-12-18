@@ -478,12 +478,14 @@ pub async fn list_deliveries(
 
     Ok(rows
         .into_iter()
-        .map(|(delivery_id, hook_id, received_at, status)| WebhookDelivery {
-            delivery_id,
-            hook_id,
-            received_at,
-            status,
-        })
+        .map(
+            |(delivery_id, hook_id, received_at, status)| WebhookDelivery {
+                delivery_id,
+                hook_id,
+                received_at,
+                status,
+            },
+        )
         .collect())
 }
 
@@ -506,8 +508,8 @@ pub async fn update_delivery_status(
 /// else `<home>/.ferryx/hub/secrets/webhook.key` (skipped in unit tests to avoid touching
 /// the live hub key on disk).
 pub fn default_key_path() -> Option<PathBuf> {
-    if let Some(path) = crate::hub_env::var_os("FERRYX_HUB_WEBHOOK_KEY_FILE")
-        .filter(|value| !value.is_empty())
+    if let Some(path) =
+        crate::hub_env::var_os("FERRYX_HUB_WEBHOOK_KEY_FILE").filter(|value| !value.is_empty())
     {
         return Some(PathBuf::from(path));
     }
@@ -1100,7 +1102,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, WebhookError::StaleTimestamp { .. }), "{err:?}");
+        assert!(
+            matches!(err, WebhookError::StaleTimestamp { .. }),
+            "{err:?}"
+        );
 
         // 3. Payload > 256 KiB
         let oversized = vec![b'a'; MAX_WEBHOOK_BODY_BYTES + 1];

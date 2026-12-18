@@ -1477,7 +1477,10 @@ mod external_worktree_config_ipc_tests {
         .unwrap();
 
         let report = detect_external_worktree_configs(root.to_str().unwrap()).unwrap();
-        assert!(!marker.exists(), "IPC inspection must never execute setup commands");
+        assert!(
+            !marker.exists(),
+            "IPC inspection must never execute setup commands"
+        );
         assert!(!report.worktree_include_present);
         assert!(!report.overridden_by_worktree_include);
         assert_eq!(report.configs.len(), 1);

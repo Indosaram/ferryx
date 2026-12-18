@@ -1823,8 +1823,8 @@ pub async fn create_webhook(
     State(state): State<HttpState>,
     Json(payload): Json<CreateWebhookPayload>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let provider =
-        crate::webhooks::WebhookProvider::parse(&payload.provider).map_err(map_webhook_api_error)?;
+    let provider = crate::webhooks::WebhookProvider::parse(&payload.provider)
+        .map_err(map_webhook_api_error)?;
     let target_kind = crate::webhooks::WebhookTargetKind::parse(&payload.target_kind)
         .map_err(map_webhook_api_error)?;
     let created = crate::webhooks::create_webhook(

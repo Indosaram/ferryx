@@ -33,7 +33,11 @@ pub enum BrowserBackend {
 
 /// Resolves the browser backend from `FERRYX_HUB_BROWSER_BACKEND`.
 pub fn selected_backend() -> BrowserBackend {
-    selected_backend_from(crate::hub_env::var("FERRYX_HUB_BROWSER_BACKEND").ok().as_deref())
+    selected_backend_from(
+        crate::hub_env::var("FERRYX_HUB_BROWSER_BACKEND")
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn selected_backend_from(raw: Option<&str>) -> BrowserBackend {
@@ -73,7 +77,9 @@ impl LoopbackOrigin {
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         let parsed = url::Url::parse(trimmed).map_err(|error| {
-            HubError::message(format!("invalid loopback allowlist origin `{raw}`: {error}"))
+            HubError::message(format!(
+                "invalid loopback allowlist origin `{raw}`: {error}"
+            ))
         })?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(HubError::message(format!(
@@ -214,13 +220,12 @@ pub struct SystemDnsResolver;
 #[async_trait]
 impl DnsResolver for SystemDnsResolver {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>> {
-        let addrs = tokio::time::timeout(
-            DNS_LOOKUP_TIMEOUT,
-            tokio::net::lookup_host((host, port)),
-        )
-        .await
-        .map_err(|_| HubError::message(format!("DNS lookup timed out for `{host}`")))?
-        .map_err(|error| HubError::message(format!("DNS lookup failed for `{host}`: {error}")))?;
+        let addrs = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| HubError::message(format!("DNS lookup timed out for `{host}`")))?
+            .map_err(|error| {
+                HubError::message(format!("DNS lookup failed for `{host}`: {error}"))
+            })?;
         let ips: Vec<IpAddr> = addrs.map(|addr| addr.ip()).collect();
         if ips.is_empty() {
             return Err(HubError::message(format!(
@@ -410,7 +415,8 @@ fn is_ipv4_embedded_ipv6(addr: Ipv6Addr) -> bool {
     }
     let segs = addr.segments();
     // IPv4-compatible IPv6 (::a.b.c.d) excluding :: and ::1
-    let is_v4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0] && !addr.is_unspecified() && !addr.is_loopback();
+    let is_v4_compat =
+        segs[0..6] == [0, 0, 0, 0, 0, 0] && !addr.is_unspecified() && !addr.is_loopback();
     // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
     let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
     is_v4_compat || is_nat64
@@ -451,11 +457,10 @@ async fn execute_cdp(port: u16, args: &Value) -> Result<Value> {
         .build()
         .map_err(|error| HubError::message(error.to_string()))?;
     let list_url = format!("http://127.0.0.1:{port}/json/list");
-    let resp = client
-        .get(&list_url)
-        .send()
-        .await
-        .map_err(|error| HubError::message(format!("CDP not reachable on port {port}: {error}")))?;
+    let resp =
+        client.get(&list_url).send().await.map_err(|error| {
+            HubError::message(format!("CDP not reachable on port {port}: {error}"))
+        })?;
     if !resp.status().is_success() {
         return Err(HubError::message(format!(
             "CDP returned {} for page listing",
@@ -501,11 +506,10 @@ async fn execute_cdp(port: u16, args: &Value) -> Result<Value> {
                 "http://127.0.0.1:{port}/json/new?{}",
                 urlencoding_query(&url)
             );
-            let opened = client
-                .put(&open)
-                .send()
-                .await
-                .map_err(|error| HubError::message(format!("failed to open new tab: {error}")))?;
+            let opened =
+                client.put(&open).send().await.map_err(|error| {
+                    HubError::message(format!("failed to open new tab: {error}"))
+                })?;
             if !opened.status().is_success() {
                 return Err(HubError::message(format!(
                     "CDP returned {} while opening a tab",
@@ -521,7 +525,11 @@ async fn execute_cdp(port: u16, args: &Value) -> Result<Value> {
                     "CDP did not return a tab id, so the final URL cannot be verified",
                 ));
             };
-            if let Some(final_url) = tab.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+            if let Some(final_url) = tab
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+            {
                 validate_navigation_url(final_url, &policy, &SystemDnsResolver).await?;
             }
             owned_tabs()
@@ -745,7 +753,10 @@ mod tests {
         )
         .unwrap();
         let cfg = crate::config::HubConfig::from_file(&cfg_path).unwrap();
-        assert_eq!(cfg.browser.loopback_allowlist, vec!["http://localhost:3000"]);
+        assert_eq!(
+            cfg.browser.loopback_allowlist,
+            vec!["http://localhost:3000"]
+        );
     }
 
     #[test]
