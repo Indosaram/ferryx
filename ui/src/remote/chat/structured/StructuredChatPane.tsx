@@ -25,6 +25,8 @@ import type { QueueDeliveryMode } from "../composer/chipTypes";
 import type { AnnounceLevel } from "../messages/announcer";
 import type { ToolCallVisibility } from "../../../lib/paneChatPreferences";
 import { useStructuredChat, type UseStructuredChatArgs } from "../../../lib/structuredChat";
+import { chatHostRefusalOf } from "../../../lib/chatHostRefusal";
+import { ChatHostRefusalBanner } from "../ChatHostRefusalBanner";
 
 /**
  * A structured session has no gateway owner/epoch pair: it is addressed by `sessionId` alone,
@@ -47,6 +49,8 @@ export interface StructuredChatPaneProps extends UseStructuredChatArgs {
   readonly announceLevel?: AnnounceLevel;
   /** Whether this pane is the one the user is looking at; window-scoped keys answer only here. */
   readonly active?: boolean;
+  /** Switches the pane to its terminal; offered beside a paired owner's named refusal. */
+  readonly onShowTerminal?: () => void;
 }
 
 /** How many turns one Undo press takes back: the reference's rollback unit is a turn. */
@@ -67,9 +71,11 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
   toolCallVisibility,
   announceLevel,
   active,
+  onShowTerminal,
   ...laneArgs
 }) => {
   const chat = useStructuredChat(laneArgs);
+  const hostRefusal = chatHostRefusalOf(chat.lastFailure);
   const [rewindOpen, setRewindOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
@@ -411,6 +417,13 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
   return (
     <div data-testid="structured-chat-pane" className="flex h-full w-full min-h-0">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {hostRefusal !== null ? (
+          <ChatHostRefusalBanner
+            refusal={hostRefusal}
+            onRetry={() => void chat.refresh()}
+            onShowTerminal={onShowTerminal}
+          />
+        ) : null}
         {/* The side channel is not part of the transcript: a status heartbeat landing after the
             final answer must not reopen the turn, so it is drawn above the stream. */}
         <ExtensionStatusStrip

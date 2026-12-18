@@ -244,7 +244,7 @@ pub(crate) struct ChildClaude {
 impl ChildClaude {
     /// Spawns the CLI from `argv` with `cwd` as its working directory.
     pub fn spawn(argv: &[String], cwd: &Path) -> io::Result<Self> {
-        let mut command = tokio::process::Command::new(&argv[0]);
+        let mut command = super::provider_command(&argv[0]);
         command
             .args(&argv[1..])
             .current_dir(cwd)
@@ -415,7 +415,7 @@ pub async fn discover_models_with_commands(
         claude_probe_stdin, parse_claude_list_models, DiscoveryError, CLAUDE_PROBE_ARGS,
         CLAUDE_PROBE_PROGRAM, DISCOVERY_PROBE_TIMEOUT, DISCOVERY_STDOUT_LIMIT,
     };
-    let mut command = tokio::process::Command::new(CLAUDE_PROBE_PROGRAM);
+    let mut command = super::provider_command(CLAUDE_PROBE_PROGRAM);
     command
         .args(CLAUDE_PROBE_ARGS)
         .current_dir(cwd)

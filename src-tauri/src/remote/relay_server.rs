@@ -4225,6 +4225,9 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // gateway authenticates, requires Control for every write and resolves a terminal
             // binding against its own sessions, exactly as it does for a direct caller.
             | ("GET" | "POST", ["structured-chat", "sessions"])
+            // A paired desktop opens the chat beside one of this host's panes; the gateway
+            // resolves the directory from its own session, so no path crosses.
+            | ("POST", ["structured-chat", "sessions", "open-for-pane"])
             | ("DELETE", ["structured-chat", "sessions", _])
             | (
                 "GET",
@@ -8337,6 +8340,7 @@ mod tests {
             (Method::POST, "structured-chat/sessions/s1/reload"),
             (Method::GET, "structured-chat/sessions/s1/media/call-1/0"),
             (Method::POST, "structured-chat/sessions/s1/queue/clear"),
+            (Method::POST, "structured-chat/sessions/open-for-pane"),
             (
                 Method::PUT,
                 "structured-chat/sessions/s1/models/preferences",
@@ -8347,6 +8351,8 @@ mod tests {
         // The wrong method, an unknown suffix and a traversal stay refused.
         for (method, route) in [
             (Method::PUT, "structured-chat/sessions"),
+            (Method::GET, "structured-chat/sessions/open-for-pane"),
+            (Method::POST, "structured-chat/sessions/s1"),
             (Method::GET, "structured-chat/sessions/s1/turns"),
             (Method::DELETE, "structured-chat/sessions/s1/history"),
             (Method::GET, "structured-chat/sessions/s1"),

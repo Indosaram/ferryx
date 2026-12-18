@@ -683,6 +683,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "panelSessionEventsV1",
             "machineEventsHeartbeatV1",
             "browserRemoteV1",
+            "structuredChatV1",
         ];
         #[cfg(feature = "remote-desktop")]
         if request_state.remote_desktop.is_capable().await {

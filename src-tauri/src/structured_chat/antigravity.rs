@@ -550,7 +550,7 @@ impl AntigravityProvider {
         }
         let conv = self.conversation_id.lock().await.clone();
         let args = build_agy_argv(settings, conv.as_deref());
-        let mut cmd = tokio::process::Command::new(AGY_PROGRAM);
+        let mut cmd = super::provider_command(AGY_PROGRAM);
         cmd.args(&args)
             .current_dir(&self.cwd)
             .stdin(std::process::Stdio::piped())

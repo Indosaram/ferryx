@@ -5,6 +5,7 @@ import {
   PairedOperationError,
   type PairedDaemonProjectAdapter,
 } from "../lib/pairedDaemonProject";
+import { isPairedProxySessionId } from "../lib/remoteProject";
 import { layoutGet, layoutPut, pairedTerminalReattach } from "../lib/tauri";
 import type { AgentProviderSession, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
@@ -31,8 +32,6 @@ import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
  * created by the sync path and no host PTY is ever spawned from it.
  */
 const LAYOUT_SYNC_SESSION_PREFIX = "layout-sync:";
-/** Backend id prefix of a local proxy for a paired host PTY. */
-const PAIRED_PROXY_SESSION_PREFIX = "daemon-session:";
 
 export function layoutSyncSessionId(backendSessionId: string): string {
   return `${LAYOUT_SYNC_SESSION_PREFIX}${backendSessionId}`;
@@ -237,7 +236,7 @@ export function useLayoutSync({
         const adopted = adoptedHostIdsRef.current.get(frontendSessionId);
         if (adopted) return adopted;
         const backend = sessions[frontendSessionId]?.backendSessionId;
-        return frontendSessionId.startsWith(LAYOUT_SYNC_SESSION_PREFIX) && backend?.startsWith(PAIRED_PROXY_SESSION_PREFIX)
+        return frontendSessionId.startsWith(LAYOUT_SYNC_SESSION_PREFIX) && isPairedProxySessionId(backend)
           ? frontendSessionId.slice(LAYOUT_SYNC_SESSION_PREFIX.length)
           : null;
       },

@@ -176,4 +176,67 @@ describe("StructuredChatPane", () => {
     // The unsupported file-revert notice is a lane field, not a warning: it never clears.
     expect(screen.queryByText(STRUCTURED_CHAT_REVERT_FILES_UNSUPPORTED)).toBeNull();
   });
+
+  it.each([
+    ["ownerTooOld", "Update Ferryx on studio to use chat there."],
+    ["unreachable", "studio is not reachable right now."],
+    ["repairRequired", "Pair studio again to use chat."],
+    ["expired", "This pane's session on studio has ended."],
+  ])("names the owning host when it refuses this session for %s", async (cause, sentence) => {
+    const transport = (async (request: { op: StructuredChatOp; sessionId?: string }) => {
+      if (request.sessionId === undefined) return { ok: true, data: [SUMMARY] };
+      return {
+        ok: false,
+        code: "UNSUPPORTED",
+        message: "wire text the pane never shows",
+        details: { hostId: "host-9", hostLabel: "studio", cause },
+      };
+    }) as unknown as StructuredChatTransport;
+    const onShowTerminal = vi.fn();
+    render(<StructuredChatPane transport={transport} sessionId="s1" pollMs={0} onShowTerminal={onShowTerminal} />);
+
+    const banner = await screen.findByTestId("chat-host-refusal");
+    expect(banner).toHaveTextContent(sentence);
+    expect(banner).not.toHaveTextContent("wire text");
+    if (cause === "ownerTooOld") expect(screen.queryByTestId("chat-host-refusal-retry")).toBeNull();
+    else expect(screen.getByTestId("chat-host-refusal-retry")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("chat-host-refusal-terminal"));
+    expect(onShowTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the session again on Retry and drops the refusal once the host answers", async () => {
+    let reachable = false;
+    const online = transportFor([at(1, { turnId: "t1", type: "assistantMessage", text: "BACK_ONLINE" })]);
+    const transport = (async (request: { op: StructuredChatOp; sessionId?: string; body: unknown }, signal: AbortSignal) => {
+      if (request.sessionId === undefined) return { ok: true, data: [SUMMARY] };
+      if (!reachable) {
+        return {
+          ok: false,
+          code: "HOST_UNAVAILABLE",
+          message: "no route",
+          details: { hostId: "host-9", hostLabel: "studio", cause: "unreachable" },
+        };
+      }
+      return online(request as Parameters<StructuredChatTransport>[0], signal);
+    }) as unknown as StructuredChatTransport;
+    render(<StructuredChatPane transport={transport} sessionId="s1" pollMs={0} />);
+
+    const retry = await screen.findByTestId("chat-host-refusal-retry");
+    reachable = true;
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.getByText("BACK_ONLINE")).toBeInTheDocument());
+    expect(screen.queryByTestId("chat-host-refusal")).toBeNull();
+  });
+
+  it("keeps today's rendering for a refusal that names no cause", async () => {
+    const transport = (async (request: { op: StructuredChatOp }) => {
+      if (request.op === "createSession") {
+        return { ok: false, code: "INVALID_REQUEST", message: "no such cwd", details: { hostId: "host-9" } };
+      }
+      return { ok: true, data: { parts: [], nextSeq: 0 } };
+    }) as unknown as StructuredChatTransport;
+    render(<StructuredChatPane transport={transport} create={{ provider: "codex", cwd: "/nope" }} pollMs={0} />);
+    await waitFor(() => expect(screen.getByText(/no such cwd/)).toBeInTheDocument());
+    expect(screen.queryByTestId("chat-host-refusal")).toBeNull();
+  });
 });

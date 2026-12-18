@@ -104,12 +104,15 @@ export const REFERENCE_FILE_LIMITS: ReferenceFileLimits = {
 export class ReferenceFileError extends Error {
   readonly code: ScopeErrorCode;
   readonly retryable: boolean;
+  /** What the refusal carried beside its code (a paired owner's `hostId`, `cause`, ...). */
+  readonly details: unknown;
 
-  constructor(code: ScopeErrorCode, message: string, retryable = false) {
+  constructor(code: ScopeErrorCode, message: string, retryable = false, details: unknown = undefined) {
     super(message);
     this.name = "ReferenceFileError";
     this.code = code;
     this.retryable = retryable;
+    this.details = details;
   }
 }
 

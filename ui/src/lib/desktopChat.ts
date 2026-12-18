@@ -53,7 +53,13 @@ export interface DesktopChatRequest<K extends DesktopChatRequestKind = DesktopCh
 
 export type DesktopChatResult<T> =
   | { readonly ok: true; readonly data: T }
-  | { readonly ok: false; readonly code: string; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      /** What the refusal carried beside its code (a paired owner's `hostId`, `cause`, ...). */
+      readonly details?: unknown;
+    };
 
 export type DesktopChatResponse<K extends DesktopChatRequestKind> = Promise<DesktopChatResult<DesktopChatRequests[K]["data"]>>;
 
