@@ -255,20 +255,107 @@ pub async fn dispatch<R: tauri::Runtime>(
     Err(BrowserError::PlatformUnsupported(UNSUPPORTED_REASON.into()))
 }
 
-/// Waits for a UI-thread dispatch to report back.
+/// How long a trusted dispatch waits for the tab's UI thread to report back.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub(crate) async fn await_ui(
+const UI_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+// Where one UI-thread dispatch stands. The waiter and the UI-thread closure share it, so a waiter
+// that gives up can withdraw a dispatch that has not begun yet.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+const UI_PENDING: u8 = 0;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+const UI_STARTED: u8 = 1;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+const UI_WITHDRAWN: u8 = 2;
+
+/// The UI-thread half of one trusted dispatch: the closure calls `begin` before it touches the
+/// view and `send`s the outcome when it has one.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(crate) struct UiReply {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    sender: tokio::sync::oneshot::Sender<Result<(), BrowserError>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+impl UiReply {
+    /// Claims the dispatch for the UI thread. `false` once the waiter withdrew it with the
+    /// `ui_thread_busy` refusal: the caller was told nothing was dispatched, so nothing may be.
+    #[must_use]
+    pub(crate) fn begin(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.state
+            .compare_exchange(UI_PENDING, UI_STARTED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn send(self, outcome: Result<(), BrowserError>) {
+        // The waiter is gone once it answered the caller; there is nobody left to tell.
+        let _ = self.sender.send(outcome);
+    }
+}
+
+/// The waiting half of one trusted dispatch, consumed by [`await_ui`].
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(crate) struct UiWait {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
     receiver: tokio::sync::oneshot::Receiver<Result<(), BrowserError>>,
+}
+
+/// A fresh reply/wait pair for one dispatch.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(crate) fn ui_channel() -> (UiReply, UiWait) {
+    let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(UI_PENDING));
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    (
+        UiReply {
+            state: std::sync::Arc::clone(&state),
+            sender,
+        },
+        UiWait { state, receiver },
+    )
+}
+
+/// Waits for a UI-thread dispatch to report back. Running out of time is a typed refusal on
+/// every OS: `ui_thread_busy` when the UI thread never began the step (it is withdrawn, so it
+/// cannot land later), `input_unconfirmed` when the step went out and did not report back.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(crate) async fn await_ui(wait: UiWait, what: &str) -> Result<(), BrowserError> {
+    await_ui_within(wait, what, UI_ANSWER_TIMEOUT).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+async fn await_ui_within(
+    wait: UiWait,
     what: &str,
+    limit: std::time::Duration,
 ) -> Result<(), BrowserError> {
-    tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
-        .await
-        .map_err(|_| {
-            BrowserError::AutomationFailed(format!("trusted {what} timed out on the UI thread"))
-        })?
-        .map_err(|_| {
-            BrowserError::AutomationFailed(format!("trusted {what} did not run on the UI thread"))
-        })?
+    use super::limits::AutomationLimit;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    let UiWait { state, mut receiver } = wait;
+    let dropped = || {
+        BrowserError::AutomationFailed(format!("trusted {what} did not run on the UI thread"))
+    };
+    match tokio::time::timeout(limit, &mut receiver).await {
+        Ok(answer) => answer.map_err(|_| dropped())?,
+        Err(_) => {
+            if state
+                .compare_exchange(UI_PENDING, UI_WITHDRAWN, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Err(BrowserError::AutomationUnsupported(AutomationLimit::UiThreadBusy));
+            }
+            // The step began: an answer that arrived as the time ran out still counts.
+            match receiver.try_recv() {
+                Ok(outcome) => outcome,
+                Err(TryRecvError::Empty) => Err(BrowserError::AutomationUnsupported(
+                    AutomationLimit::InputUnconfirmed,
+                )),
+                Err(TryRecvError::Closed) => Err(dropped()),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -537,5 +624,67 @@ mod tests {
             reference: "d1.1".into(),
         };
         assert!(!act_element(&page, &hover, "x", &ok, &all).await.unwrap());
+    }
+
+    /// The timeout half of the commit-or-typed-refusal guarantee, on every OS. A zero wait runs
+    /// out on its first poll whenever no answer is there yet, so these tests decide the timeout
+    /// path without waiting on a clock.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    mod ui_wait {
+        use super::*;
+        use crate::browser::agent::limits::AutomationLimit;
+
+        async fn at_deadline(wait: UiWait) -> Result<(), BrowserError> {
+            await_ui_within(wait, "input", std::time::Duration::ZERO).await
+        }
+
+        fn reason(error: BrowserError) -> Option<serde_json::Value> {
+            let ipc = crate::ipc::error::IpcError::from(error);
+            assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+            ipc.details
+        }
+
+        #[tokio::test]
+        async fn a_step_the_ui_thread_never_began_is_withdrawn_as_ui_thread_busy() {
+            let (reply, wait) = ui_channel();
+            let error = at_deadline(wait).await.expect_err("never answered");
+            let busy = BrowserError::AutomationUnsupported(AutomationLimit::UiThreadBusy);
+            assert_eq!(error, busy);
+            let expected = serde_json::json!({ "reason": "ui_thread_busy" });
+            assert_eq!(reason(error), Some(expected));
+            // The caller was told nothing went out, so a UI thread that turns up late
+            // dispatches nothing.
+            assert!(!reply.begin(), "a withdrawn step must never run late");
+        }
+
+        #[tokio::test]
+        async fn a_step_that_began_and_never_reported_is_input_unconfirmed() {
+            let (reply, wait) = ui_channel();
+            assert!(reply.begin());
+            let error = at_deadline(wait).await.expect_err("never reported back");
+            let unconfirmed =
+                BrowserError::AutomationUnsupported(AutomationLimit::InputUnconfirmed);
+            assert_eq!(error, unconfirmed);
+            let expected = serde_json::json!({ "reason": "input_unconfirmed" });
+            assert_eq!(reason(error), Some(expected));
+            drop(reply);
+        }
+
+        #[tokio::test]
+        async fn an_answered_step_returns_its_own_outcome_even_at_the_deadline() {
+            let (reply, wait) = ui_channel();
+            assert!(reply.begin());
+            reply.send(Ok(()));
+            assert_eq!(at_deadline(wait).await, Ok(()));
+            let (reply, wait) = ui_channel();
+            assert!(reply.begin());
+            reply.send(Err(user_busy_error()));
+            assert_eq!(at_deadline(wait).await, Err(user_busy_error()));
+            // A step dropped before it ran is a failure, not a timeout refusal.
+            let (reply, wait) = ui_channel();
+            drop(reply);
+            let dropped = at_deadline(wait).await;
+            assert!(matches!(dropped, Err(BrowserError::AutomationFailed(_))));
+        }
     }
 }

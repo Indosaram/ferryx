@@ -25,6 +25,13 @@ pub enum AutomationLimit {
     /// tab is hidden. Acts that commit on a hidden tab (CDP `Input.*`, keys, text insertion)
     /// never see this reason; it exists only where the act provably cannot commit.
     TabHidden,
+    /// A trusted input step waited its full time for the tab's UI thread and the UI thread
+    /// never picked it up. The step was withdrawn before it ran, so nothing was dispatched and
+    /// a retry cannot double the input.
+    UiThreadBusy,
+    /// A trusted input step was dispatched on the tab's UI thread but did not report back in
+    /// time, so whether the page saw it is unknown: observe before retrying.
+    InputUnconfirmed,
 }
 
 impl AutomationLimit {
@@ -36,6 +43,8 @@ impl AutomationLimit {
             Self::SystemWebview => "system_webview",
             Self::FrameGone => "frame_gone",
             Self::TabHidden => "tab_hidden",
+            Self::UiThreadBusy => "ui_thread_busy",
+            Self::InputUnconfirmed => "input_unconfirmed",
         }
     }
 
@@ -53,6 +62,12 @@ impl AutomationLimit {
             }
             Self::FrameGone => "the frame was navigated or removed since the observe; observe again",
             Self::TabHidden => "the tab is hidden; show it before a trusted click",
+            Self::UiThreadBusy => {
+                "the tab's UI thread did not take the trusted input in time; nothing was dispatched, retry"
+            }
+            Self::InputUnconfirmed => {
+                "the trusted input was dispatched but the tab did not confirm it in time; observe the page before retrying"
+            }
         }
     }
 
@@ -65,6 +80,8 @@ impl AutomationLimit {
             Self::SystemWebview,
             Self::FrameGone,
             Self::TabHidden,
+            Self::UiThreadBusy,
+            Self::InputUnconfirmed,
         ]
         .into_iter()
         .find(|limit| limit.as_token() == token)
@@ -119,6 +136,8 @@ mod tests {
             AutomationLimit::SystemWebview,
             AutomationLimit::FrameGone,
             AutomationLimit::TabHidden,
+            AutomationLimit::UiThreadBusy,
+            AutomationLimit::InputUnconfirmed,
         ] {
             assert_eq!(AutomationLimit::from_token(limit.as_token()), Some(limit));
             let json = serde_json::to_value(limit).unwrap();
