@@ -34,6 +34,8 @@ import { useTerminalSettings } from "../lib/terminalSettings";
 import { isTauriRuntime } from "../lib/tauri";
 import { BUILD_STAMP } from "../lib/buildStamp";
 import { composeJamoRuns, isUncomposedJamoRun } from "./hangulComposition";
+import { fileLinkAtCell } from "./terminalFileLinks";
+import { withSymbolFontFallback } from "./terminalFonts";
 import { remoteSocketTarget, SocketTicketError } from "./remoteClient";
 import { userFacingError } from "./userFacingError";
 import { parseMachineAgentStateFrame } from "./remoteSessionInventory";
@@ -69,6 +71,8 @@ type RemoteTerminalProps = {
   readonly transportUrl?: string;
   readonly onTransportFailure?: () => void;
   readonly onBack?: () => void;
+  /** Opens a file path tapped in the terminal in the read-only viewer, read under this session's root. */
+  readonly onOpenFile?: (path: string, line?: number) => void;
   readonly embedded?: boolean;
   readonly activeTabId?: string | null;
   readonly onSwipeNextTab?: () => void;
@@ -863,6 +867,7 @@ export function RemoteTerminal({
   transportUrl = window.location.origin,
   onTransportFailure,
   onBack,
+  onOpenFile,
   embedded = false,
   activeTabId,
   onSwipeNextTab,
@@ -1228,6 +1233,20 @@ export function RemoteTerminal({
     // In line mode a tap on the terminal opens the visible line editor, not the raw key sink.
     (lineInputRef.current ?? inputSinkRef.current)?.focus({ preventScroll: true });
   }, []);
+
+  /** Opens the file path printed under a viewport point; false when there is none to open. */
+  const openFileLinkAt = (clientX: number, clientY: number): boolean => {
+    const surface = surfaceRef.current;
+    if (!onOpenFile || !surface || !grid || cellMetrics.width <= 0 || cellMetrics.height <= 0) return false;
+    const rect = surface.getBoundingClientRect();
+    const row = Math.floor((clientY - rect.top + surface.scrollTop) / cellMetrics.height);
+    const col = Math.floor((clientX - rect.left + surface.scrollLeft) / cellMetrics.width);
+    const line = grid.lines[row];
+    const link = line ? fileLinkAtCell(line.runs, col) : null;
+    if (!link) return false;
+    onOpenFile(link.path, link.line);
+    return true;
+  };
 
   const retryTerminal = useCallback(() => {
     retryOwnerRef.current();
@@ -1972,6 +1991,43 @@ export function RemoteTerminal({
                 socket.close();
                 return;
               }
+              // The machine socket reports a PTY that ended on its own as `exit` before it closes.
+              // Without it the close reads as an outage, and the redial is refused with
+              // SESSION_EXPIRED because the session is gone, so a shell the user quit with `exit`
+              // was shown as expired.
+              if (parsed?.type === "exit") {
+                const exitTarget = parsed.target as { sessionId?: unknown; daemonEpoch?: unknown } | undefined;
+                const exitEpoch = exitTarget?.daemonEpoch == null ? null : String(exitTarget.daemonEpoch).trim();
+                const requestEpoch = daemonEpoch == null ? null : String(daemonEpoch).trim();
+                const request = activeSocketRequestRef.current;
+                if (
+                  socketRef.current === socket &&
+                  request !== null && socketRequestMatches(request, sessionId, token) &&
+                  exitTarget?.sessionId === sessionId &&
+                  (requestEpoch === null || exitEpoch === requestEpoch) &&
+                  dialEpochRef.current === sequence
+                ) {
+                  const code = (parsed.exit as { code?: unknown } | undefined)?.code;
+                  latestValidatedOutcome = {
+                    type: "terminalOutcome",
+                    target: { sessionId, backendSessionId: sessionId, daemonEpoch: exitEpoch ?? "" },
+                    incarnation: currentIncarnation ?? "",
+                    generation: null,
+                    state: "affirmative_exit",
+                    blockedReason: null,
+                    exitCode: typeof code === "number" && Number.isInteger(code) ? code : null,
+                    upgradeRefusal: false,
+                  };
+                  setTerminalOutcome(latestValidatedOutcome);
+                  outcomeGatesRetry = true;
+                  if (exitSettlements === null) exitSettlements = 1;
+                  clearHandshakeTimer();
+                  clearReconnectTimer();
+                  isTerminalReadyRef.current = false;
+                  setConnected(false);
+                }
+                return;
+              }
               if (parsed?.type === "terminalOutcome") {
                 const outcome = parsed as TerminalOutcomeFrame;
                 const request = activeSocketRequestRef.current;
@@ -2467,7 +2523,7 @@ export function RemoteTerminal({
             setGestureHud("Previous terminal");
           }
         } else if (touchGestureRef.current === null && Math.abs(deltaX) <= 8 && Math.abs(deltaY) <= 8) {
-          focusInput();
+          if (!openFileLinkAt(endX, endY)) focusInput();
         }
       }
       touchStartRef.current = null;
@@ -2832,12 +2888,40 @@ export function RemoteTerminal({
   const submitLine = () => {
     // Anything still held in the direct-mode sink was typed first.
     flushSinkText();
-    const line = lineDraft.replace(/\u00a0/g, " ");
+    // The field, not the last render's draft: an IME commit and its return key can land in one
+    // task, before React has re-rendered the committed syllable into `lineDraft`.
+    const line = (lineInputRef.current?.value ?? lineDraft).replace(/\u00a0/g, " ");
     setLineDraft("");
     // One payload, so the shell never sees the line without its Enter.
     sendText(`${line}\r`);
     lineInputRef.current?.focus({ preventScroll: true });
   };
+  const submitLineRef = useRef(submitLine);
+  submitLineRef.current = submitLine;
+  // Set by a Shift+Enter keydown, the one line break the user asked to keep in the line.
+  const lineBreakRequestedRef = useRef(false);
+  // Software keyboards that bypass keydown (third-party IMEs such as Naver SmartBoard, and the
+  // return key of an iOS keyboard that just committed a syllable) only report their send/return
+  // key as a line-break insertion, so that insertion is the submit.
+  useEffect(() => {
+    const field = lineInputRef.current;
+    if (!lineMode || !field) return;
+    const onBeforeInput = (event: InputEvent) => {
+      const lineBreak =
+        event.inputType === "insertLineBreak" ||
+        event.inputType === "insertParagraph" ||
+        (event.inputType === "insertText" && event.data === "\n");
+      if (!lineBreak) return;
+      if (lineBreakRequestedRef.current) {
+        lineBreakRequestedRef.current = false;
+        return;
+      }
+      event.preventDefault();
+      submitLineRef.current();
+    };
+    field.addEventListener("beforeinput", onBeforeInput);
+    return () => field.removeEventListener("beforeinput", onBeforeInput);
+  }, [lineMode]);
 
   const outcomeVisible = terminalOutcome?.state === "blocked" || terminalOutcome?.state === "affirmative_exit" || terminalOutcome?.generation === null;
   const retryInSeconds = !connected && !outcomeVisible ? retryDelaySec : null;
@@ -3023,7 +3107,7 @@ export function RemoteTerminal({
         onPointerDown={(event) => {
           if (event.pointerType === "touch") return;
           event.preventDefault();
-          focusInput();
+          if (!openFileLinkAt(event.clientX, event.clientY)) focusInput();
         }}
         // Suppress the native/compatibility mouse focus transfer to the grid.
         // Touch focus belongs exclusively to the completed tap handler.
@@ -3129,7 +3213,7 @@ export function RemoteTerminal({
         style={{
           backgroundColor: settings.theme.background,
           color: settings.theme.foreground,
-          fontFamily: settings.fontFamily,
+          fontFamily: withSymbolFontFallback(settings.fontFamily),
           fontSize: `${activeFontSize}px`,
           lineHeight: 1,
           whiteSpace: "pre",
@@ -3141,7 +3225,9 @@ export function RemoteTerminal({
             <div
               role="status"
               data-testid={terminalOutcome?.state === "blocked" || terminalOutcome?.state === "affirmative_exit" ? "remote-terminal-outcome" : "remote-terminal-outcome-unknown"}
-              className="flex max-w-xs flex-col items-center gap-3 rounded-lg border border-chat-border bg-chat-surface px-4 py-4 text-center text-sm text-chat-foreground"
+              // The grid lays text out with `white-space: pre` and `line-height: 1`; the card is prose
+              // and must wrap inside its box instead of inheriting both.
+              className="flex w-full max-w-xs flex-col items-center gap-3 whitespace-normal rounded-lg border border-chat-border bg-chat-surface px-4 py-4 text-center font-sans text-sm leading-5 text-chat-foreground [overflow-wrap:anywhere]"
             >
               <span>
                 {terminalOutcome && (terminalOutcome.state === "blocked" || terminalOutcome.state === "affirmative_exit")
@@ -3208,7 +3294,7 @@ export function RemoteTerminal({
             height: 1,
             color: settings.theme.foreground,
             caretColor: "transparent",
-            fontFamily: settings.fontFamily,
+            fontFamily: withSymbolFontFallback(settings.fontFamily),
             fontSize: `${Math.max(16, activeFontSize)}px`,
             lineHeight: 1,
           }}
@@ -3307,6 +3393,7 @@ export function RemoteTerminal({
             onKeyDown={(event) => {
               // Enter sends; Shift+Enter keeps a newline in the line. An IME still composing owns
               // its Enter (it commits the candidate).
+              lineBreakRequestedRef.current = event.key === "Enter" && event.shiftKey;
               if (event.key !== "Enter" || event.shiftKey) return;
               if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               event.preventDefault();
