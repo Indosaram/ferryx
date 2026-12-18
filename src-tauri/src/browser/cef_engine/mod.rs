@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -412,11 +412,27 @@ struct Tab {
     session_sequence: Option<u64>,
     /// Tells this open's entry apart from a later one under the same id.
     open_id: u64,
+    /// The caller's open this entry serves, kept across a crash reopen, so the caller giving it
+    /// up ([`abandon_open`]) finds it and no later open under the same id.
+    request: Option<OpenRequest>,
     /// The device scale last sent to an off-screen tab, in thousandths.
     scale_permille: Option<u32>,
 }
 
 static NEXT_OPEN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One caller's open of a tab, shared by the caller and the [`open`] it runs. A caller that stops
+/// waiting gives it up with [`abandon_open`]. Its flag is read and set only under the [`TABS`]
+/// lock, so the abandon and the open's registration are one step: the open either finds it
+/// abandoned and registers nothing, or registered first and the abandon finds its entry.
+#[derive(Clone, Default)]
+pub struct OpenRequest(Arc<AtomicBool>);
+
+impl OpenRequest {
+    fn is(&self, other: &OpenRequest) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 impl Tab {
     fn new(profile: impl Into<String>) -> Self {
@@ -435,6 +451,7 @@ impl Tab {
             created: false,
             session_sequence: None,
             open_id: NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed),
+            request: None,
             scale_permille: None,
         }
     }
@@ -1046,7 +1063,8 @@ fn start_once<P>(
 
 /// Opens a tab in its profile's engine, starting the engine first when it is not running.
 /// Blocking: run it through `run_blocking`. `session_sequence` is the session the window opens
-/// for; the engine's `Closed` for this window carries it to the UI.
+/// for; the engine's `Closed` for this window carries it to the UI. `request` is the caller's
+/// handle on this open: once it is abandoned, the open leaves no tab ([`abandon_open`]).
 #[allow(clippy::too_many_arguments)]
 pub fn open(
     launch: &EngineLaunch<'_>,
@@ -1057,11 +1075,13 @@ pub fn open(
     url: &str,
     visible: bool,
     session_sequence: Option<u64>,
+    request: &OpenRequest,
 ) -> Result<(), BrowserError> {
     // A dead engine is forgotten before this open's entry exists, so its end does not report
     // this open closed.
     reap_dead_engine(profile);
     open_with(
+        request,
         profile,
         browser_id,
         rect,
@@ -1074,8 +1094,12 @@ pub fn open(
 
 /// [`open`] with `start` getting the engine running. The tab's entry goes in before the start
 /// (which can wait seconds for a quitting engine), so a page close of an earlier window of the
-/// id that arrives meanwhile finds this unconfirmed open and is dropped ([`closing_tab`]).
+/// id that arrives meanwhile finds this unconfirmed open and is dropped ([`closing_tab`]). An
+/// open whose `request` was abandoned before it registered opens nothing (`Ok`): its caller no
+/// longer waits for it.
+#[allow(clippy::too_many_arguments)]
 fn open_with(
+    request: &OpenRequest,
     profile: &str,
     browser_id: &str,
     rect: PhysicalRect,
@@ -1089,10 +1113,19 @@ fn open_with(
         rect,
         visible,
         session_sequence,
+        request: Some(request.clone()),
         ..Tab::new(profile)
     };
     let open_id = tab.open_id;
-    insert_tab(browser_id, tab);
+    {
+        let mut tabs = TABS.lock();
+        if request.0.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        tabs.insert(browser_id.to_string(), tab);
+    }
+    // As in `insert_and_wake`: a stored permit, so a waiter that just checked still wakes.
+    TAB_OPENED.notify_one();
     open_entry(profile, browser_id, open_id, start)
 }
 
@@ -1106,25 +1139,27 @@ fn open_entry(
     start: impl FnOnce() -> Result<(), BrowserError>,
 ) -> Result<(), BrowserError> {
     let opened = start().and_then(|()| {
-        let command = TABS
-            .lock()
-            .get(browser_id)
-            .filter(|tab| tab.open_id == open_id)
-            .map(|tab| EngineCommand::Open {
-                tab: browser_id.to_string(),
-                rect: tab.rect.into(),
-                visible: tab.visible,
-                url: tab.url.clone(),
-            });
-        match command {
-            None => {
-                end_if_idle(profile);
-                Ok(())
-            }
-            Some(command) if send(profile, &command) => Ok(()),
-            Some(_) => Err(BrowserError::CreateFailed(
+        // The entry check and the send are one step under the `TABS` lock (a send only queues
+        // the line, see `EngineInput`): a close or abandon that removes the entry either runs
+        // first, and no open is sent, or after, and its close reaches the engine after the open.
+        let tabs = TABS.lock();
+        let Some(tab) = tabs.get(browser_id).filter(|tab| tab.open_id == open_id) else {
+            drop(tabs);
+            end_if_idle(profile);
+            return Ok(());
+        };
+        let command = EngineCommand::Open {
+            tab: browser_id.to_string(),
+            rect: tab.rect.into(),
+            visible: tab.visible,
+            url: tab.url.clone(),
+        };
+        if send(profile, &command) {
+            Ok(())
+        } else {
+            Err(BrowserError::CreateFailed(
                 "the Chromium engine is not running".into(),
-            )),
+            ))
         }
     });
     if opened.is_err() {
@@ -1159,6 +1194,7 @@ fn reopen(
             rect: orphan.rect,
             visible: orphan.visible,
             session_sequence: entry.session_sequence,
+            request: entry.request.clone(),
             ..Tab::new(profile)
         };
         entry.open_id
@@ -1730,15 +1766,43 @@ pub fn close(browser_id: &str) -> bool {
     let Some(tab) = TABS.lock().remove(browser_id) else {
         return false;
     };
+    close_window(browser_id, &tab.profile);
+    true
+}
+
+/// Gives up `request`, an open of `browser_id` its caller no longer waits for. Whenever that
+/// open gets through, it leaves no tab: one not registered yet never registers, and a registered
+/// one loses its entry (so it sends no open) and its engine window is closed. A later open under
+/// the same id is left alone.
+pub fn abandon_open(browser_id: &str, request: &OpenRequest) {
+    let profile = {
+        let mut tabs = TABS.lock();
+        request.0.store(true, Ordering::Relaxed);
+        let ours = tabs
+            .get(browser_id)
+            .and_then(|tab| tab.request.as_ref())
+            .is_some_and(|tab_request| tab_request.is(request));
+        if !ours {
+            return;
+        }
+        tabs.remove(browser_id).map(|tab| tab.profile)
+    };
+    if let Some(profile) = profile {
+        close_window(browser_id, &profile);
+    }
+}
+
+/// Closes the engine window of `browser_id`, whose entry was just removed, and ends its engine
+/// when that was its last tab.
+fn close_window(browser_id: &str, profile: &str) {
     drop_surface(browser_id);
     send(
-        &tab.profile,
+        profile,
         &EngineCommand::Close {
             tab: browser_id.to_string(),
         },
     );
-    end_if_idle(&tab.profile);
-    true
+    end_if_idle(profile);
 }
 
 pub fn navigate(browser_id: &str, url: &str) -> Result<(), BrowserError> {
@@ -2296,6 +2360,7 @@ mod tests {
             height: 10,
         };
         open_with(
+            &OpenRequest::default(),
             profile,
             "cold-tab",
             rect,
@@ -2315,6 +2380,7 @@ mod tests {
         assert_eq!(tab_session_sequence("cold-tab"), Some(5));
 
         let failed = open_with(
+            &OpenRequest::default(),
             profile,
             "cold-fail",
             rect,
@@ -2327,6 +2393,7 @@ mod tests {
         assert!(!is_cef_tab("cold-fail"));
 
         open_with(
+            &OpenRequest::default(),
             profile,
             "cold-closed",
             rect,
@@ -2357,6 +2424,118 @@ mod tests {
             ]
         );
         fake::remove(profile);
+    }
+
+    /// Task 24: a tab open its caller gave up on (the `engine_open_timeout`) leaves no tab
+    /// whenever the late open gets through: before it registered its entry (the case the old
+    /// close-by-id missed, as no entry was there to close), while the engine starts, after the
+    /// engine was sent the open, or after a crash reopened it. A later open under the id stays.
+    #[test]
+    fn an_abandoned_open_leaves_no_tab_whenever_it_gets_through() {
+        const PROFILE: &str = "abandoned-open-profile";
+        const RECT: PhysicalRect = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        fn open_tab(
+            request: &OpenRequest,
+            tab: &str,
+            start: impl FnOnce() -> Result<(), BrowserError>,
+        ) -> Result<(), BrowserError> {
+            open_with(
+                request,
+                PROFILE,
+                tab,
+                RECT,
+                "https://a.test/",
+                true,
+                Some(1),
+                start,
+            )
+        }
+        let lines = recording_engine(PROFILE);
+
+        // The timeout fired before the open registered its entry.
+        let request = OpenRequest::default();
+        abandon_open("late-unregistered", &request);
+        open_tab(&request, "late-unregistered", || {
+            panic!("an abandoned open starts no engine")
+        })
+        .expect("an abandoned open opens nothing");
+        assert!(!is_cef_tab("late-unregistered"));
+
+        // The timeout fired while the engine started.
+        let request = OpenRequest::default();
+        open_tab(&request, "late-starting", || {
+            abandon_open("late-starting", &request);
+            Ok(())
+        })
+        .expect("an abandoned open opens nothing");
+        assert!(!is_cef_tab("late-starting"));
+
+        // The timeout fired after the engine was sent the open: its window is closed.
+        let request = OpenRequest::default();
+        open_tab(&request, "late-sent", || Ok(())).expect("opened");
+        assert!(is_cef_tab("late-sent"));
+        abandon_open("late-sent", &request);
+        assert!(!is_cef_tab("late-sent"));
+
+        // A crash reopened the tab before the timeout fired: the reopen is still this open.
+        let request = OpenRequest::default();
+        open_tab(&request, "late-reopened", || Ok(())).expect("opened");
+        let open_id = TABS
+            .lock()
+            .get("late-reopened")
+            .map(|entry| entry.open_id)
+            .expect("entry");
+        let orphan = Orphan {
+            tab: "late-reopened".into(),
+            url: "https://a.test/".into(),
+            rect: RECT,
+            visible: true,
+            open_id,
+        };
+        reopen(PROFILE, &orphan, || Ok(())).expect("reopened");
+        abandon_open("late-reopened", &request);
+        assert!(!is_cef_tab("late-reopened"));
+
+        // The id was closed and opened again: the older open's abandon leaves the newer one.
+        let older = OpenRequest::default();
+        open_tab(&older, "late-reused", || Ok(())).expect("opened");
+        assert!(close("late-reused"));
+        open_tab(&OpenRequest::default(), "late-reused", || Ok(())).expect("opened again");
+        abandon_open("late-reused", &older);
+        assert!(is_cef_tab("late-reused"));
+        assert!(close("late-reused"));
+
+        let open = |tab: &str| {
+            EngineCommand::Open {
+                tab: tab.into(),
+                rect: RECT.into(),
+                visible: true,
+                url: "https://a.test/".into(),
+            }
+            .to_line()
+        };
+        let close_line = |tab: &str| EngineCommand::Close { tab: tab.into() }.to_line();
+        assert_eq!(
+            *lines.lock(),
+            [
+                close_line("late-starting"),
+                open("late-sent"),
+                close_line("late-sent"),
+                open("late-reopened"),
+                open("late-reopened"),
+                close_line("late-reopened"),
+                open("late-reused"),
+                close_line("late-reused"),
+                open("late-reused"),
+                close_line("late-reused"),
+            ]
+        );
+        fake::remove(PROFILE);
     }
 
     /// Pre-existing restart race: a crashed engine's tab that Ferryx closed while the restart ran
