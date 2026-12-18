@@ -127,6 +127,9 @@ pub enum Operation {
     /// Capability probe for generic TCP port forwarding (`tcp_forward_v1`). The stream itself
     /// is opened by [`MachineClient::attach_tcp_forward`].
     TcpForward,
+    /// Capability probe for the built-in SSH server (`ssh_v1`). The stream itself is opened by
+    /// [`MachineClient::attach_ssh`].
+    Ssh,
     /// Agent control on the paired host. Send/Answer/Stop are mutations and are not retried.
     /// `fence` marks a supervisor's input: it rides the send/answer/stop body and the host
     /// refuses it when stale (`STALE_SUPERVISOR_FENCE`). A person's control carries none.
@@ -898,6 +901,10 @@ impl Operation {
                 path = "capabilities";
                 r.capability = Some(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
             }
+            Self::Ssh => {
+                path = "capabilities";
+                r.capability = Some(crate::remote::ssh_server::SSH_CAPABILITY);
+            }
             Self::SupervisorFence { .. } => {
                 path = "supervisor/fence";
                 r.capability = Some(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
@@ -1566,6 +1573,12 @@ pub struct PairedTcpForward {
     pub lease: CredentialLease,
 }
 
+/// A live authenticated byte stream to the host's built-in SSH server (`ssh_v1`).
+pub struct PairedSshStream {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
 /// A live authenticated DAG stream. Holding the lease keeps the stream bound to the
 /// generation that authorized it: a forget or re-pair cancels it.
 pub struct PairedDagStream {
@@ -2166,6 +2179,43 @@ impl MachineClient {
             .current_generation(host.host_id.clone(), generation)
             .await?;
         Ok(PairedTcpForward { socket, lease })
+    }
+
+    /// Opens a byte stream to the host's built-in SSH server. The capability probe runs through
+    /// the same executor as every machine operation, so a host that is not machine/control or
+    /// whose identity does not match the inventory is refused before a socket exists.
+    pub async fn attach_ssh(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+    ) -> Result<PairedSshStream> {
+        self.execute_with_capability(
+            service,
+            OperationRequest {
+                host_id: host_id.clone(),
+                generation,
+                operation: Operation::Ssh,
+            },
+            Some(crate::remote::ssh_server::SSH_CAPABILITY),
+        )
+        .await?;
+
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "tunnel", "ssh"].map(str::to_owned),
+                &[],
+                crate::remote::ssh_server::SSH_TARGET,
+                crate::remote::attach_crypto::MAX_ATTACH_FRAME,
+            )
+            .await?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedSshStream { socket, lease })
     }
 
     /// Opens an authenticated DAG stream on the paired host.
@@ -3494,6 +3544,7 @@ fn map_result(
         Operation::SocketForward => OperationResult::Capabilities(decode(bytes)?),
         Operation::Exec => OperationResult::Capabilities(decode(bytes)?),
         Operation::TcpForward => OperationResult::Capabilities(decode(bytes)?),
+        Operation::Ssh => OperationResult::Capabilities(decode(bytes)?),
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::SupervisorFence { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::Resources => OperationResult::Resources(decode(bytes)?),

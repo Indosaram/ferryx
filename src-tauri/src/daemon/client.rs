@@ -1695,6 +1695,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedHostOperation { .. } => "pairedHostOperation",
         DaemonRequest::PairedExecAttach { .. } => "pairedExecAttach",
         DaemonRequest::PairedTcpForwardAttach { .. } => "pairedTcpForwardAttach",
+        DaemonRequest::PairedSshAttach { .. } => "pairedSshAttach",
         DaemonRequest::PairedHostRead { .. } => "pairedHostRead",
         DaemonRequest::PairedHostPair { .. } => "pairedHostPair",
         DaemonRequest::PairedHostMigrateLegacy { .. } => "pairedHostMigrateLegacy",
@@ -4232,6 +4233,7 @@ impl DaemonClient {
             | Operation::SocketForward
             | Operation::Exec
             | Operation::TcpForward
+            | Operation::Ssh
             | Operation::FileRead { .. }
             | Operation::FileWrite { .. }
             | Operation::FileList { .. }

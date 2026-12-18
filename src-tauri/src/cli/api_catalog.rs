@@ -31,6 +31,9 @@ pub const CLI_GROUPS: &[&str] = &[
     "file",
     "exec",
     "tunnel",
+    "ssh",
+    "ssh-proxy",
+    "ssh-config",
     "theme",
     "mail",
     "capabilities",
@@ -663,6 +666,48 @@ pub const CATALOG: &[Command] = &[
             ("2", "usage error"),
             ("3", "the daemon or host was not found"),
             ("4", "the host refused, lacks tcp_forward_v1, or the host name is ambiguous"),
+        ],
+    },
+    Command {
+        name: "ssh",
+        summary: "Open an OpenSSH session to a paired host's built-in SSH server (ssh_v1); extra ssh args go after --",
+        output: "the ssh session",
+        subcommands: &[sub!(
+            "",
+            &[arg!("[user@]host", "host-id"), opt_arg!("ssh-args", "string")],
+            &[value!("--host")]
+        )],
+        exit_codes: &[
+            ("0", "ok; otherwise ssh's own exit code once the session started"),
+            ("1", "ssh could not be started"),
+            ("2", "usage error"),
+            ("3", "the daemon or host was not found"),
+            ("4", "the host refused, is not machine-scope, or the host name is ambiguous"),
+        ],
+    },
+    Command {
+        name: "ssh-proxy",
+        summary: "OpenSSH ProxyCommand: relay stdin/stdout to a paired host's built-in SSH server",
+        output: "the raw SSH byte stream; errors on stderr",
+        subcommands: &[sub!("", &[], &[required!("--host")])],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "transport error"),
+            ("2", "usage error"),
+            ("3", "the daemon or host was not found"),
+            ("4", "the host refused, lacks ssh_v1, or the host name is ambiguous"),
+        ],
+    },
+    Command {
+        name: "ssh-config",
+        summary: "Write ~/.ferryx/ssh_config for every machine-scope paired host; --install adds its Include to ~/.ssh/config",
+        output: "text or json (--json)",
+        subcommands: &[sub!("", &[], &[switch!("--install"), JSON])],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "file error"),
+            ("2", "usage error"),
+            ("3", "the daemon was not found"),
         ],
     },
     Command {

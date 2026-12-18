@@ -2059,6 +2059,11 @@ pub enum DaemonRequest {
         remote_host: String,
         remote_port: u16,
     },
+    #[serde(rename_all = "camelCase")]
+    PairedSshAttach {
+        host_id: String,
+        generation: crate::scoped_contracts::Epoch,
+    },
     PairedHostRead {
         request: crate::paired_host::inventory::MigrationReceipt,
     },
@@ -2710,6 +2715,7 @@ pub enum DaemonResponse {
         grant: crate::remote::auth::SshLoginGrant,
     },
     PairedTcpForwardAttachOk,
+    PairedSshAttachOk,
     PairedHostListOk {
         hosts: Vec<crate::paired_host::inventory::HostView>,
     },

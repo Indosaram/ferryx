@@ -8,7 +8,7 @@ use ferryx_lib::cli::{
     run_session_cli, AccountCliError, LaunchMode, SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
-const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]|nat [--json]>|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail <list|search <query>|read <email-id>|send --account <id> --to <addr> --subject <text> --body <text>|queue|cancel <id>|import-maho [--from <dir>]>|api <list|describe <command>>|ask \"<question>\" [--option <text>] [--no-wait] [--json]|ask --secret <name> [--reason <text>] [--raw]|why <sha> [--repo <path>] [--json]|run --window <heavy|quiet> [--timeout <secs>] -- <cmd...>|rd-host|--daemon>";
+const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]|nat [--json]>|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|ssh [<user>@]<host> [-- <ssh args...>]|ssh-proxy --host <id>|ssh-config [--install] [--json]|theme <show|set|clear|guide>|mail <list|search <query>|read <email-id>|send --account <id> --to <addr> --subject <text> --body <text>|queue|cancel <id>|import-maho [--from <dir>]>|api <list|describe <command>>|ask \"<question>\" [--option <text>] [--no-wait] [--json]|ask --secret <name> [--reason <text>] [--raw]|why <sha> [--repo <path>] [--json]|run --window <heavy|quiet> [--timeout <secs>] -- <cmd...>|rd-host|--daemon>";
 
 fn main() -> std::process::ExitCode {
     // The daemon, the hub runtime and every relay command run from this binary; install the
@@ -178,6 +178,15 @@ fn main() -> std::process::ExitCode {
     }
     if group == Some("exec") {
         std::process::exit(ferryx_lib::cli::exec::run_exec_cli(&args));
+    }
+    if group == Some("ssh-proxy") {
+        std::process::exit(ferryx_lib::cli::ssh::run_ssh_proxy_cli(&args));
+    }
+    if group == Some("ssh") {
+        std::process::exit(ferryx_lib::cli::ssh::run_ssh_cli(&args));
+    }
+    if group == Some("ssh-config") {
+        std::process::exit(ferryx_lib::cli::ssh::run_ssh_config_cli(&args));
     }
     if group == Some("tunnel") {
         std::process::exit(ferryx_lib::cli::tunnel::run_tunnel_cli(&args));

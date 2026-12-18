@@ -191,6 +191,9 @@ chacha20poly1305 = "0.10"
 blake2 = "0.10"
 rand = "0.8"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+# The daemon's built-in SSHv2 server (remote/ssh_server.rs, `ssh_v1`) and its sftp subsystem.
+russh = "0.66"
+russh-sftp = "4"
 sha2 = "0.10"
 # Unpacks the on-demand Chromium engine (browser/engine_install.rs). Same version the
 # updater plugin already builds.

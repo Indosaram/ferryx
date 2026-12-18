@@ -53,6 +53,7 @@ pub mod server;
 pub(crate) mod session_api;
 pub mod session_transport;
 mod ssh;
+pub mod ssh_server;
 pub mod state;
 pub(crate) mod structured_chat_forward;
 pub mod tcp_forward;

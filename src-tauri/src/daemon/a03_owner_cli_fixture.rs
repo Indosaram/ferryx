@@ -395,6 +395,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             capabilities.push(crate::remote::cloud_socket::SOCKET_FORWARD_CAPABILITY);
             capabilities.push(crate::remote::exec_api::EXEC_CAPABILITY);
             capabilities.push(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
+            capabilities.push(crate::remote::ssh_server::SSH_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
