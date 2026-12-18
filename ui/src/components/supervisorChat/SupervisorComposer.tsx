@@ -7,12 +7,12 @@ import { ArrowUp, Gauge, Infinity as InfinityIcon, Loader2, Mic, Plus, Shield, S
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
-import type { HarnessModelView, HarnessView, PermissionMode } from "../../lib/supervisorChatTypes";
+import { MAX_TURN_IMAGE_BYTES, MAX_TURN_IMAGES, type HarnessModelView, type HarnessView, type PermissionMode } from "../../lib/supervisorChatTypes";
 import { readModelFavorites, writeModelFavorites } from "../../lib/supervisorHarnessSetting";
 import { isImageFile } from "../../remote/chat/composer/composerLimits";
 import { isImeConfirmingKey } from "../../remote/chat/imeKeys";
 import { useMultiDictation } from "../../remote/chat/useMultiDictation";
-import { SupervisorModelPicker } from "./SupervisorModelPicker";
+import { effortLabel, SupervisorModelPicker } from "./SupervisorModelPicker";
 
 const MODE_ICON_ONLY_BELOW_PX = 560;
 const MODEL_ICON_ONLY_BELOW_PX = 420;
@@ -32,13 +32,31 @@ export function harnessModels(harness: HarnessView | null): readonly HarnessMode
   return harness.defaultModel ? [{ id: harness.defaultModel, name: harness.defaultModel }] : [];
 }
 
-type StagedImage = { readonly id: string; readonly file: File; readonly url: string };
+/**
+ * The effort the next reply runs at: the picked one when the model offers it, else the model's
+ * default, else its middle level; null for a model without effort levels. Shown and sent alike.
+ */
+export function resolveEffort(model: HarnessModelView | null, picked: string | null): string | null {
+  const efforts = model?.efforts ?? [];
+  if (efforts.length === 0) return null;
+  if (picked && efforts.includes(picked)) return picked;
+  if (model?.defaultEffort && efforts.includes(model.defaultEffort)) return model.defaultEffort;
+  return efforts[Math.floor((efforts.length - 1) / 2)] ?? null;
+}
+
+/** An image staged in the composer: the file and an object URL for its preview chip. */
+export type StagedImage = { readonly id: string; readonly file: File; readonly url: string };
+
+const MAX_IMAGE_MB = MAX_TURN_IMAGE_BYTES / (1024 * 1024);
 
 export type SupervisorComposerProps = {
   readonly variant: "desktop" | "mobile";
   readonly draft: string;
   readonly onDraftChange: (draft: string) => void;
   readonly onSend: () => void;
+  /** Images staged for the next send; the surface owns them so a send (or its retry) clears them. */
+  readonly images: readonly StagedImage[];
+  readonly onImagesChange: (images: readonly StagedImage[]) => void;
   readonly sending: boolean;
   /** Read-only view: nothing can be typed or sent. */
   readonly readOnly: boolean;
@@ -63,6 +81,8 @@ export function SupervisorComposer({
   draft,
   onDraftChange,
   onSend,
+  images,
+  onImagesChange,
   sending,
   readOnly,
   sendBlocked,
@@ -83,7 +103,7 @@ export function SupervisorComposer({
   const composingRef = useRef(false);
   const [width, setWidth] = useState<number | null>(null);
   const [menu, setMenu] = useState<"access" | "model" | null>(null);
-  const [images, setImages] = useState<readonly StagedImage[]>([]);
+  const [attachNote, setAttachNote] = useState<string | null>(null);
   const [favorites, setFavorites] = useState<readonly string[]>(readModelFavorites);
 
   useLayoutEffect(() => {
@@ -105,10 +125,6 @@ export function SupervisorComposer({
     textarea.style.height = "auto";
     if (textarea.scrollHeight > 0) textarea.style.height = `${textarea.scrollHeight}px`;
   }, [draft]);
-
-  const imagesRef = useRef(images);
-  imagesRef.current = images;
-  useEffect(() => () => imagesRef.current.forEach((image) => URL.revokeObjectURL(image.url)), []);
 
   useEffect(() => {
     if (menu === null) return;
@@ -146,13 +162,15 @@ export function SupervisorComposer({
   const models = useMemo(() => harnessModels(harness), [harness]);
   const model = models.find((candidate) => candidate.id === modelId) ?? null;
   const efforts = model?.efforts ?? [];
-  const shownEffort = efforts.length > 1 ? (effort && efforts.includes(effort) ? effort : efforts[efforts.length - 1]) : null;
+  const shownEffort = efforts.length > 1 ? resolveEffort(model, effort) : null;
   const modeIconOnly = width !== null ? width < MODE_ICON_ONLY_BELOW_PX : mobile;
   const modelIconOnly = width !== null ? width < MODEL_ICON_ONLY_BELOW_PX : mobile;
   const access = ACCESS_MODES[accessMode];
   const hasText = draft.trim().length > 0;
   const hasImages = images.length > 0;
-  const canSend = hasText && !hasImages && !sending && !readOnly && !sendBlocked;
+  const imagesAccepted = model?.images === true;
+  const modelName = model?.name ?? modelId ?? "This model";
+  const canSend = hasText && (!hasImages || imagesAccepted) && !sending && !readOnly && !sendBlocked;
 
   const send = () => {
     if (canSend) onSend();
@@ -160,19 +178,20 @@ export function SupervisorComposer({
 
   const stageFiles = (files: FileList | null) => {
     const picked = Array.from(files ?? []).filter(isImageFile);
-    if (picked.length === 0) return;
-    setImages((current) => [
-      ...current,
-      ...picked.map((file, index) => ({ id: `${Date.now()}-${index}-${file.name}`, file, url: URL.createObjectURL(file) })),
+    const fitting = picked.filter((file) => file.size <= MAX_TURN_IMAGE_BYTES);
+    const room = Math.max(0, MAX_TURN_IMAGES - images.length);
+    const staged = fitting.slice(0, room);
+    setAttachNote(staged.length < picked.length ? `Up to ${MAX_TURN_IMAGES} images, ${MAX_IMAGE_MB} MB each.` : null);
+    if (staged.length === 0) return;
+    onImagesChange([
+      ...images,
+      ...staged.map((file, index) => ({ id: `${Date.now()}-${index}-${file.name}`, file, url: URL.createObjectURL(file) })),
     ]);
   };
 
   const removeImage = (id: string) => {
-    setImages((current) => {
-      const gone = current.find((image) => image.id === id);
-      if (gone) URL.revokeObjectURL(gone.url);
-      return current.filter((image) => image.id !== id);
-    });
+    setAttachNote(null);
+    onImagesChange(images.filter((image) => image.id !== id));
   };
 
   const toggleFavorite = (key: string) => {
@@ -204,7 +223,7 @@ export function SupervisorComposer({
       type="submit"
       data-testid="chat-send"
       aria-label="Send"
-      title={hasImages ? "Remove the images to send" : "Send"}
+      title={hasImages && !imagesAccepted ? `${modelName} can't read images` : "Send"}
       disabled={!canSend}
       className={cn(
         "flex shrink-0 items-center justify-center rounded-full bg-chat-primary text-chat-primary-foreground transition-opacity hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
@@ -281,9 +300,13 @@ export function SupervisorComposer({
             mobile ? "min-h-11 py-2 text-base" : "min-h-[44px] text-[14px] leading-relaxed",
           )}
         />
-        {hasImages ? (
+        {hasImages && !imagesAccepted ? (
           <p role="status" data-testid="chat-composer-attach-note" className="pt-1 text-xs text-chat-foreground-secondary">
-            Images can't be sent to the supervisor yet. Remove them to send.
+            {modelName} can't read images. Remove them or pick another model to send.
+          </p>
+        ) : attachNote ? (
+          <p role="status" data-testid="chat-composer-attach-note" className="pt-1 text-xs text-chat-foreground-secondary">
+            {attachNote}
           </p>
         ) : null}
         {dictation.error && dictation.error.code !== "unsupported" ? (
@@ -309,8 +332,8 @@ export function SupervisorComposer({
           type="button"
           data-testid="chat-attach"
           aria-label="Attach images"
-          title="Attach images"
-          disabled={readOnly}
+          title={imagesAccepted ? "Attach images" : `${modelName} can't read images`}
+          disabled={readOnly || !imagesAccepted || images.length >= MAX_TURN_IMAGES}
           onClick={() => fileInputRef.current?.click()}
           className={iconButton}
         >
@@ -366,8 +389,8 @@ export function SupervisorComposer({
               <button
                 type="button"
                 data-testid="chat-effort"
-                aria-label={`Effort: ${shownEffort}`}
-                title={`Effort: ${shownEffort}`}
+                aria-label={`Effort: ${effortLabel(shownEffort)}`}
+                title={`Effort: ${effortLabel(shownEffort)}`}
                 aria-haspopup="dialog"
                 disabled={readOnly}
                 onClick={() => setMenu((open) => (open === "model" ? null : "model"))}
@@ -377,7 +400,7 @@ export function SupervisorComposer({
                   modeIconOnly ? "px-0" : "pl-[3px] pr-1.5",
                 )}
               >
-                {modeIconOnly ? <Gauge aria-hidden className="size-4" /> : shownEffort}
+                {modeIconOnly ? <Gauge aria-hidden className="size-4" /> : effortLabel(shownEffort)}
               </button>
             ) : null}
           </div>

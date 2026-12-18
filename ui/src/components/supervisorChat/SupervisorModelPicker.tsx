@@ -9,6 +9,21 @@ import { resolveAgentLogo, resolveAgentLogoByCommandName } from "../../lib/agent
 import { cn } from "../../lib/cn";
 import type { HarnessModelView, HarnessView } from "../../lib/supervisorChatTypes";
 
+const EFFORT_LABELS: Readonly<Record<string, string>> = {
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
+  ultra: "Ultra",
+};
+
+/** How an effort level (spelled as the CLI takes it) reads in the composer. */
+export function effortLabel(effort: string): string {
+  return EFFORT_LABELS[effort] ?? effort;
+}
+
 export function contextLabel(tokens: number | undefined): string | null {
   if (!tokens || tokens <= 0) return null;
   if (tokens >= 1_000_000) return `${Number((tokens / 1_000_000).toFixed(1))}M`;
@@ -172,7 +187,7 @@ export function SupervisorModelPicker({
       {efforts.length > 1 ? (
         <div data-testid="chat-effort-column" className="flex min-w-14 shrink-0 flex-col items-center border-l border-chat-border px-1.5 pt-2">
           <div aria-live="polite" className="whitespace-nowrap text-[13px] font-semibold leading-4 text-chat-foreground">
-            {efforts[effortIndex]}
+            {effortLabel(efforts[effortIndex] ?? "")}
           </div>
           <SliderPrimitive.Root
             orientation="vertical"
@@ -191,7 +206,7 @@ export function SupervisorModelPicker({
             </SliderPrimitive.Track>
             <SliderPrimitive.Thumb
               aria-label="Effort"
-              aria-valuetext={efforts[effortIndex]}
+              aria-valuetext={effortLabel(efforts[effortIndex] ?? "")}
               className="block size-5 rounded-full border border-chat-border bg-chat-screen shadow focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             />
           </SliderPrimitive.Root>

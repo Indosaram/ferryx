@@ -1,0 +1,226 @@
+//! The models each built-in harness kind can run (offered by the composer's model picker) and the
+//! flags that carry a turn's model, reasoning effort and images to that kind's CLI.
+//!
+//! The lists follow each CLI's own catalog, checked 2026-12-18: Claude Code 2.1.348 (`claude
+//! --help`: `--model`, `--effort low|medium|high|xhigh|max`, `--add-dir`) with the Claude models
+//! overview, and codex-cli 0.169.0 (`codex exec --help`: `-m`, `-c key=value`, `-i <FILE>`) with
+//! its `models_cache.json`. A kind without a list (mhc, OpenCode, Cursor, ACP, custom) offers its
+//! profile's default model, and takes no effort or images except through its own arg templates.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::HarnessKind;
+
+/// One model a harness can run, as the composer's model picker shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModel {
+    /// Sent back as `modelOverride` and passed to the CLI as its model.
+    pub id: String,
+    pub name: String,
+    pub context_tokens: u64,
+    /// Accepts image input.
+    pub images: bool,
+    /// Reasoning effort levels, lowest first, spelled as the CLI takes them (`effortOverride`).
+    /// Empty when the CLI has no effort control for this model.
+    pub efforts: Vec<String>,
+    /// The level the model runs at when a turn names none.
+    pub default_effort: Option<String>,
+}
+
+struct ModelSpec {
+    id: &'static str,
+    name: &'static str,
+    context_tokens: u64,
+    images: bool,
+    efforts: &'static [&'static str],
+    default_effort: Option<&'static str>,
+}
+
+/// `claude --effort`: every current Claude model takes all five levels.
+const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Codex `model_reasoning_effort`, per `supported_reasoning_levels` in its model catalog.
+const CODEX_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const CODEX_EFFORTS_ULTRA: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+
+const CLAUDE_CODE_MODELS: &[ModelSpec] = &[
+    ModelSpec {
+        id: "claude-opus-5-5",
+        name: "Opus 5.5",
+        context_tokens: 1_000_000,
+        images: true,
+        efforts: CLAUDE_EFFORTS,
+        default_effort: Some("medium"),
+    },
+    ModelSpec {
+        id: "claude-fable-5-2",
+        name: "Fable 5.2",
+        context_tokens: 1_000_000,
+        images: true,
+        efforts: CLAUDE_EFFORTS,
+        default_effort: Some("high"),
+    },
+    ModelSpec {
+        id: "claude-sonnet-5-5",
+        name: "Sonnet 5.5",
+        context_tokens: 1_000_000,
+        images: true,
+        efforts: CLAUDE_EFFORTS,
+        default_effort: Some("high"),
+    },
+    ModelSpec {
+        id: "claude-haiku-5-5",
+        name: "Haiku 5.5",
+        context_tokens: 1_000_000,
+        images: true,
+        efforts: CLAUDE_EFFORTS,
+        default_effort: Some("medium"),
+    },
+];
+
+const CODEX_MODELS: &[ModelSpec] = &[
+    ModelSpec {
+        id: "gpt-6-luna",
+        name: "GPT-6-Luna",
+        context_tokens: 272_000,
+        images: true,
+        efforts: CODEX_EFFORTS,
+        default_effort: Some("medium"),
+    },
+    ModelSpec {
+        id: "gpt-5.6-terra",
+        name: "GPT-5.6-Terra",
+        context_tokens: 272_000,
+        images: true,
+        efforts: CODEX_EFFORTS_ULTRA,
+        default_effort: Some("medium"),
+    },
+    ModelSpec {
+        id: "gpt-5.6-luna",
+        name: "GPT-5.6-Luna",
+        context_tokens: 272_000,
+        images: true,
+        efforts: CODEX_EFFORTS,
+        default_effort: Some("medium"),
+    },
+];
+
+fn specs(kind: HarnessKind) -> &'static [ModelSpec] {
+    match kind {
+        HarnessKind::ClaudeCode => CLAUDE_CODE_MODELS,
+        HarnessKind::Codex => CODEX_MODELS,
+        HarnessKind::Mhc
+        | HarnessKind::OpenCode
+        | HarnessKind::Cursor
+        | HarnessKind::Acp
+        | HarnessKind::Custom => &[],
+    }
+}
+
+impl ModelSpec {
+    fn to_model(&self) -> HarnessModel {
+        HarnessModel {
+            id: self.id.to_owned(),
+            name: self.name.to_owned(),
+            context_tokens: self.context_tokens,
+            images: self.images,
+            efforts: self.efforts.iter().map(|e| (*e).to_owned()).collect(),
+            default_effort: self.default_effort.map(str::to_owned),
+        }
+    }
+}
+
+/// The models `kind` offers; empty for a kind whose CLI has no catalog here.
+pub fn models_for(kind: HarnessKind) -> Vec<HarnessModel> {
+    specs(kind).iter().map(ModelSpec::to_model).collect()
+}
+
+/// The catalog entry for `model` on `kind`, if the kind lists it.
+pub fn find_model(kind: HarnessKind, model: &str) -> Option<HarnessModel> {
+    specs(kind)
+        .iter()
+        .find(|spec| spec.id == model)
+        .map(ModelSpec::to_model)
+}
+
+/// Whether the profile's own arguments already carry `placeholder` or one of `flags` (alone or
+/// as `flag=value`), so the built-in flag must not be added a second time.
+fn profile_sets(args: &[String], placeholder: &str, flags: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        arg.contains(placeholder) || flags.contains(&flag)
+    })
+}
+
+/// What a turn hands a built-in kind's CLI beyond the profile's own arguments.
+pub(super) struct KindTurn<'a> {
+    pub model: Option<&'a str>,
+    /// An effort the model's catalog entry lists.
+    pub effort: Option<&'a str>,
+    pub images: &'a [PathBuf],
+    pub image_dir: Option<&'a Path>,
+}
+
+/// The flags appended after the profile's arguments for a built-in kind: Claude Code gets
+/// `--model`, `--effort` and `--add-dir <image dir>` (its images are named in the prompt, see
+/// [`prompt_with_images`]); Codex gets `-m`, `-c model_reasoning_effort=<effort>` and `-i <path>`
+/// per image. Variadic options (`--add-dir`, `-i`) come last so they swallow no positional.
+pub(super) fn kind_args(
+    kind: HarnessKind,
+    profile_args: &[String],
+    turn: &KindTurn<'_>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let (model_flags, effort_flags): (&[&str], &[&str]) = match kind {
+        HarnessKind::ClaudeCode => (&["--model"][..], &["--effort"][..]),
+        HarnessKind::Codex => (&["-m", "--model"][..], &[][..]),
+        HarnessKind::Mhc
+        | HarnessKind::OpenCode
+        | HarnessKind::Cursor
+        | HarnessKind::Acp
+        | HarnessKind::Custom => return out,
+    };
+    if let Some(model) = turn.model {
+        if !profile_sets(profile_args, "{model}", model_flags) {
+            out.push(model_flags[0].to_owned());
+            out.push(model.to_owned());
+        }
+    }
+    if let Some(effort) = turn.effort {
+        if !profile_sets(profile_args, "{effort}", effort_flags) {
+            if kind == HarnessKind::Codex {
+                out.push("-c".to_owned());
+                out.push(format!("model_reasoning_effort={effort}"));
+            } else {
+                out.push("--effort".to_owned());
+                out.push(effort.to_owned());
+            }
+        }
+    }
+    if kind == HarnessKind::Codex {
+        for image in turn.images {
+            out.push("-i".to_owned());
+            out.push(image.to_string_lossy().into_owned());
+        }
+    } else if let Some(dir) = turn.image_dir {
+        out.push("--add-dir".to_owned());
+        out.push(dir.to_string_lossy().into_owned());
+    }
+    out
+}
+
+/// The prompt a kind's CLI receives. Claude Code has no image flag in print mode: it reads image
+/// files named in the prompt with its Read tool, from the directory `--add-dir` grants it.
+pub(super) fn prompt_with_images(kind: HarnessKind, prompt: &str, images: &[PathBuf]) -> String {
+    if kind != HarnessKind::ClaudeCode || images.is_empty() {
+        return prompt.to_owned();
+    }
+    let mut out = format!("{prompt}\n\nAttached images (read each file to see it):");
+    for image in images {
+        out.push_str("\n- ");
+        out.push_str(&image.to_string_lossy());
+    }
+    out
+}

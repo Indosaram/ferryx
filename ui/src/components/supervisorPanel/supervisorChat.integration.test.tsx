@@ -114,6 +114,59 @@ describe("supervisor chat in the desktop workspace (real surface, fake transport
     expect(screen.queryByTestId("chat-queued-turn")).toBeNull();
   });
 
+  it("carries the composer's effort and an attached image to the holder with the send", async () => {
+    Object.assign(URL, { createObjectURL: vi.fn((file: File) => `blob:${file.name}`), revokeObjectURL: vi.fn() });
+    const fake = createFakeChatTransport({ machineId: "mach-holder" });
+    fake.state.harnesses = [
+      {
+        id: "codex",
+        name: "Codex",
+        kind: "codex",
+        command: "codex",
+        args: ["exec", "-"],
+        defaultModel: "gpt-6-luna",
+        models: [
+          {
+            id: "gpt-6-luna",
+            name: "GPT-6-Luna",
+            contextTokens: 272_000,
+            images: true,
+            efforts: ["low", "medium", "high", "xhigh", "max"],
+            defaultEffort: "medium",
+          },
+        ],
+        byok: { provider: null, envVar: null, configured: false },
+        permissionMode: "supervised",
+        enabled: true,
+        available: true,
+        createdAt: AT,
+        updatedAt: AT,
+      },
+    ];
+    fake.state.threads = [{ ...thread("thr-1", "Release notes", "mach-holder"), harnessId: "codex" }];
+    render(
+      <DesktopSupervisorWorkspace
+        snapshot={panelSnapshotFixture}
+        actions={actionsMock()}
+        nowMs={NOW}
+        chat={{ client: createSupervisorChatClient(fake) }}
+      />,
+    );
+    const rows = await screen.findAllByTestId("chat-thread-row");
+    fireEvent.click(rows.find((row) => row.getAttribute("data-thread-id") === "thr-1") as HTMLElement);
+    await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
+    const diagram = new File(["GIF89a"], "diagram.gif", { type: "image/gif" });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [diagram] } });
+
+    await sendInThread("thr-1", "explain the diagram");
+
+    await screen.findByText("echo: explain the diagram");
+    const send = fake.calls.find((op): op is Extract<ChatOp, { op: "sendTurn" }> => op.op === "sendTurn");
+    expect(send?.input.effortOverride).toBe("medium");
+    expect(send?.input.attachments).toEqual([{ name: "diagram.gif", mime: "image/gif", data: btoa("GIF89a") }]);
+    await waitFor(() => expect(screen.queryByTestId("chat-composer-attachment")).toBeNull());
+  });
+
   it("queues a send on a standby with the holder unreachable and the banner counts it beside the queued turn", async () => {
     const hub: SupervisorHubState = {
       available: true,

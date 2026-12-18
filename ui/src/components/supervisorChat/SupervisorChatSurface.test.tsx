@@ -213,6 +213,77 @@ describe("SupervisorChatSurface", () => {
     }
   });
 
+  it("sends the shown effort and the staged images with the reply, then clears them", async () => {
+    Object.assign(URL, { createObjectURL: vi.fn((file: File) => `blob:${file.name}`), revokeObjectURL: vi.fn() });
+    const efforts = ["low", "medium", "high", "xhigh", "max"];
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [
+      harnessView("claude", "Claude Code", "claude-opus-5-5", [
+        { id: "claude-opus-5-5", name: "Opus 5.5", contextTokens: 1_000_000, images: true, efforts, defaultEffort: "medium" },
+        { id: "claude-sonnet-5-5", name: "Sonnet 5.5", contextTokens: 1_000_000, images: true, efforts, defaultEffort: "high" },
+      ]),
+    ];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "claude" } });
+    fake.calls.splice(0);
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    await waitFor(() => expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: Medium"));
+
+    const shot = new File(["PNG"], "shot.png", { type: "image/png" });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [shot] } });
+    expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
+    expect(screen.queryByTestId("chat-composer-attach-note")).toBeNull();
+    typeAndSend("what is this");
+
+    expect(await screen.findByText("echo: what is this")).toBeInTheDocument();
+    expect(sends(fake)[0].input).toMatchObject({
+      effortOverride: "medium",
+      attachments: [{ name: "shot.png", mime: "image/png", data: btoa("PNG") }],
+    });
+    await waitFor(() => expect(screen.queryByTestId("chat-composer-attachment")).toBeNull());
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:shot.png");
+
+    // Another model runs at its own default effort; a reply without images sends none.
+    fireEvent.click(screen.getByTestId("chat-model-chip"));
+    fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "Sonnet 5.5" }));
+    typeAndSend("and now");
+    await screen.findByText("echo: and now");
+    expect(sends(fake)[1].input).toMatchObject({ modelOverride: "claude-sonnet-5-5", effortOverride: "high" });
+    expect(sends(fake)[1].input.attachments).toBeUndefined();
+  });
+
+  it("offers attaching images only for a model that reads them", async () => {
+    Object.assign(URL, { createObjectURL: vi.fn((file: File) => `blob:${file.name}`), revokeObjectURL: vi.fn() });
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [
+      harnessView("claude", "Claude Code", "claude-opus-5-5", [
+        { id: "claude-opus-5-5", name: "Opus 5.5", images: true },
+        { id: "text-1", name: "Text One" },
+      ]),
+    ];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "claude" } });
+    fake.calls.splice(0);
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
+    expect(screen.queryByTestId("chat-effort")).toBeNull();
+
+    const shot = new File(["PNG"], "shot.png", { type: "image/png" });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [shot] } });
+    fireEvent.click(screen.getByTestId("chat-model-chip"));
+    fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "Text One" }));
+
+    expect(screen.getByTestId("chat-attach")).toBeDisabled();
+    expect(screen.getByTestId("chat-composer-attach-note")).toHaveTextContent("Text One can't read images");
+    fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "look" } });
+    expect(screen.getByTestId("chat-send")).toBeDisabled();
+    expect(sends(fake)).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove shot.png" }));
+    expect(screen.getByTestId("chat-send")).toBeEnabled();
+    expect(screen.queryByTestId("chat-composer-attach-note")).toBeNull();
+  });
+
   it("retries a refused send with the same requestId", async () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-a", "Release plan");

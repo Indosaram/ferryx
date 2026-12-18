@@ -15,6 +15,7 @@ import {
   type SupervisorTurn,
   type SyncedMemory,
   chatEventTouchesThread,
+  MAX_TURN_IMAGES,
 } from "./supervisorChatTypes";
 
 export type FakeChatState = {
@@ -117,6 +118,12 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
         const stored = state.sent.get(requestId);
         if (stored) return { ok: true, value: { ...stored, replayed: true } };
         if (!state.threads.some((t) => t.threadId === op.threadId)) return failure("NOT_FOUND", `thread not found: ${op.threadId}`);
+        const attachments = op.input.attachments ?? [];
+        if (attachments.length > MAX_TURN_IMAGES) {
+          return failure("INVALID_REQUEST", `a turn carries at most ${MAX_TURN_IMAGES} images, not ${attachments.length}`);
+        }
+        const notImage = attachments.find((attachment) => !attachment.mime.toLowerCase().startsWith("image/"));
+        if (notImage) return failure("INVALID_REQUEST", `image '${notImage.name}' is ${notImage.mime}, not an image`);
         const turn = (role: "user" | "assistant", content: string): SupervisorTurn => ({
           turnId: next("turn"),
           threadId: op.threadId,

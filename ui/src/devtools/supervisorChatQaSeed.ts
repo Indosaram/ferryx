@@ -34,19 +34,26 @@ export function seededSupervisorChat(nowMs: number, options: { readonly empty?: 
     createdAt: iso(nowMs - 30 * 24 * 60 * MIN),
     updatedAt: iso(nowMs - 30 * 24 * 60 * MIN),
   });
-  const claudeEfforts = ["Low", "Medium", "High", "Max"];
-  const codexEfforts = ["Low", "Medium", "High", "Extra high"];
+  const claudeEfforts = ["low", "medium", "high", "xhigh", "max"];
+  const codexEfforts = ["low", "medium", "high", "xhigh", "max"];
   fake.state.harnesses = [
-    harness("claude", "Claude Code", "claude_code", "claude-opus-5", [
-      { id: "claude-opus-5", name: "Opus 5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts },
-      { id: "claude-sonnet-5", name: "Sonnet 5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts },
-      { id: "claude-opus-4-7", name: "Opus 4.7", contextTokens: 200_000, images: true, efforts: claudeEfforts },
-      { id: "claude-haiku-4-5", name: "Haiku 4.5", contextTokens: 200_000, images: true },
+    harness("claude", "Claude Code", "claude_code", "claude-opus-5-5", [
+      { id: "claude-opus-5-5", name: "Opus 5.5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "medium" },
+      { id: "claude-fable-5-2", name: "Fable 5.2", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "high" },
+      { id: "claude-sonnet-5-5", name: "Sonnet 5.5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "high" },
+      { id: "claude-haiku-5-5", name: "Haiku 5.5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "medium" },
     ]),
-    harness("codex", "Codex", "codex", "gpt-6", [
-      { id: "gpt-6", name: "GPT-6", contextTokens: 400_000, images: true, efforts: codexEfforts },
-      { id: "gpt-6-codex", name: "GPT-6 Codex", contextTokens: 400_000, efforts: codexEfforts },
-      { id: "gpt-6-mini", name: "GPT-6 mini", contextTokens: 128_000, images: true },
+    harness("codex", "Codex", "codex", "gpt-6-luna", [
+      { id: "gpt-6-luna", name: "GPT-6-Luna", contextTokens: 272_000, images: true, efforts: codexEfforts, defaultEffort: "medium" },
+      {
+        id: "gpt-5.6-terra",
+        name: "GPT-5.6-Terra",
+        contextTokens: 272_000,
+        images: true,
+        efforts: [...codexEfforts, "ultra"],
+        defaultEffort: "medium",
+      },
+      { id: "gpt-5.6-luna", name: "GPT-5.6-Luna", contextTokens: 272_000, images: true, efforts: codexEfforts, defaultEffort: "medium" },
     ]),
     harness("cursor", "Cursor", "cursor", null, [], false),
   ];
@@ -81,7 +88,7 @@ export function seededSupervisorChat(nowMs: number, options: { readonly empty?: 
     harnessKind: "claude_code",
     cliBinary: "claude",
     cliVersion: "2.4.1",
-    model: "claude-opus-5",
+    model: "claude-opus-5-5",
     hostId: "MacBook Pro",
     byok: { provider: null, envVar: null, configured: false },
     permissionMode: "supervised",

@@ -15207,7 +15207,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/supervisor/chat/threads/{id}/turns",
             post(supervisor_chat_api::http_send_turn).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
             )),
         )
         .route(

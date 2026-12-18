@@ -3,7 +3,7 @@
 //! the holder gate and `requestId` idempotency apply here exactly as on every other entry point.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,7 +20,10 @@ pub fn router() -> Router<HttpState> {
     Router::new()
         .route("/threads", get(list_threads).post(create_thread))
         .route("/threads/{id}", get(get_thread_detail))
-        .route("/threads/{id}/turns", post(send_turn))
+        .route(
+            "/threads/{id}/turns",
+            post(send_turn).layer(DefaultBodyLimit::max(supervisor_chat::SEND_TURN_BODY_MAX)),
+        )
         .route("/threads/{id}/children", post(create_child_thread))
         .route("/threads/{id}/events", get(list_thread_events))
         .route("/threads/{id}/ws", get(ws_thread))

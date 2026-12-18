@@ -101,16 +101,18 @@ export type SyncedSessionEvent = {
   readonly createdAt: string;
 };
 
-/** One model a harness can run, offered by the composer's model picker. */
+/** One model a harness can run, offered by the composer's model picker (hub `HarnessModel`). */
 export type HarnessModelView = {
   /** Sent as `modelOverride`. */
   readonly id: string;
   readonly name: string;
   readonly contextTokens?: number;
-  /** Accepts image input. */
+  /** Accepts image input: the composer offers attaching images only for such a model. */
   readonly images?: boolean;
-  /** Reasoning effort levels, lowest first. */
+  /** Reasoning effort levels, lowest first, spelled as the CLI takes them (sent as `effortOverride`). */
   readonly efforts?: readonly string[];
+  /** The level the model runs at when no effort is picked. */
+  readonly defaultEffort?: string | null;
 };
 
 export type HarnessView = {
@@ -121,7 +123,8 @@ export type HarnessView = {
   readonly args: readonly string[];
   readonly defaultModel: string | null;
   /**
-   * UI-side amendment: the hub does not list a harness's models yet. Absent, the picker offers only
+   * The models the harness's kind runs, from the hub's per-kind catalog (Claude Code and Codex). Empty
+   * (or absent, from an older hub) for a kind it has no catalog for: the picker then offers only
    * `defaultModel`.
    */
   readonly models?: readonly HarnessModelView[];
@@ -188,11 +191,27 @@ export type SendTurnInput = {
   readonly requestId?: string;
   readonly harnessId?: string;
   readonly modelOverride?: string;
+  /** One of the model's `efforts`. */
+  readonly effortOverride?: string;
   readonly permissionOverride?: PermissionMode;
   readonly systemContext?: string;
   readonly timeoutSecs?: number;
   readonly recallMemories?: boolean;
+  /** Images for this reply (at most MAX_TURN_IMAGES, each at most MAX_TURN_IMAGE_BYTES, `image/*`). */
+  readonly attachments?: readonly TurnAttachment[];
 };
+
+/** One image sent with a turn (hub `TurnAttachment`). */
+export type TurnAttachment = {
+  readonly name: string;
+  readonly mime: string;
+  /** Standard base64 of the bytes, without a `data:` prefix. */
+  readonly data: string;
+};
+
+/** The hub's limits on a turn's images (supervisor_chat MAX_TURN_IMAGES / MAX_TURN_IMAGE_BYTES). */
+export const MAX_TURN_IMAGES = 8;
+export const MAX_TURN_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export type HarnessUpsert = {
   readonly id?: string;

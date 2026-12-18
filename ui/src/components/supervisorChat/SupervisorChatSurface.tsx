@@ -2,14 +2,14 @@
 // (questions, live handling, automatic actions) by time, runtime stamp pills, folded children, the
 // synced memory drawer, and the GOAT-style composer that creates a requestId per send and reuses it
 // on retry. New threads run on the harness chosen in Settings > Agents > Supervisor; the composer
-// picks only the access mode and the next reply's model. Desktop draws the threads as a fixed left
-// column beside the chat; the phone shows the list, then one thread. The desktop workspace and the
-// phone panel both render it.
+// picks the access mode, the next reply's model and effort, and images for models that read them.
+// Desktop draws the threads as a fixed left column beside the chat; the phone shows the list, then
+// one thread. The desktop workspace and the phone panel both render it.
 import { ArrowLeft, Brain, Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
-import { newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
+import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
 import {
   CHAT_OFFLINE,
   CHAT_OUTBOX_FULL,
@@ -23,6 +23,7 @@ import {
   type PermissionMode,
   type SupervisorThread,
   type ThreadDetail,
+  type TurnAttachment,
 } from "../../lib/supervisorChatTypes";
 import { readSupervisorHarnessId, resolveSupervisorHarness } from "../../lib/supervisorHarnessSetting";
 import { clockTime, elapsedLabel } from "../../lib/supervisorPanel/timeFormat";
@@ -31,7 +32,7 @@ import { SupervisorMark } from "../supervisorPanel/StatusLine";
 import { Button } from "../ui/button";
 import { FoldedChildrenSection } from "./FoldedChildrenSection";
 import { RuntimeStampPill } from "./RuntimeStampPill";
-import { harnessModels, SupervisorComposer } from "./SupervisorComposer";
+import { harnessModels, resolveEffort, SupervisorComposer, type StagedImage } from "./SupervisorComposer";
 import { SyncedMemoryDrawer } from "./SyncedMemoryDrawer";
 
 export type SupervisorChatSurfaceProps = {
@@ -82,7 +83,11 @@ type PendingSend = {
   readonly prompt: string;
   readonly threadId: string;
   readonly modelOverride: string | null;
+  readonly effortOverride: string | null;
   readonly permissionOverride: PermissionMode | null;
+  readonly attachments: readonly TurnAttachment[];
+  /** The staged images the attachments were read from; a settled send clears them. */
+  readonly imageIds: readonly string[];
 };
 
 type DeferredQueuedRow = {
@@ -168,6 +173,7 @@ export function SupervisorChatSurface({
   const [outboxError, setOutboxError] = useState<string | null>(null);
   const [discardingId, setDiscardingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [images, setImages] = useState<readonly StagedImage[]>([]);
   const [pending, setPending] = useState<PendingSend | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -325,9 +331,22 @@ export function SupervisorChatSurface({
   const accessMode: PermissionMode = accessByThread[threadKey] ?? threadAccess ?? "supervised";
   // The thread keeps its stored mode (no op changes it); a different choice rides on every send.
   const permissionOverride = selectedId !== null && accessMode !== threadAccess ? accessMode : null;
-  const threadModel =
-    (selectedId === null ? null : detail?.thread.modelOverride) ?? threadHarness?.defaultModel ?? harnessModels(threadHarness)[0]?.id ?? null;
+  // The model the hub runs a reply on when the send names none; without one the composer shows the
+  // harness's first listed model, and sends it so the reply runs on what is shown.
+  const hubModel = (selectedId === null ? null : detail?.thread.modelOverride) ?? threadHarness?.defaultModel ?? null;
+  const threadModel = hubModel ?? harnessModels(threadHarness)[0]?.id ?? null;
   const modelId = modelByThread[threadKey] ?? threadModel;
+  const composerModel = harnessModels(threadHarness).find((model) => model.id === modelId) ?? null;
+  const nextModelOverride = (key: string) => modelByThread[key] ?? (hubModel === null ? modelId : null);
+
+  // A staged image's preview URL is released once the image leaves the composer, and on unmount.
+  const stagedRef = useRef(images);
+  useEffect(() => {
+    const kept = new Set(images.map((image) => image.url));
+    for (const old of stagedRef.current) if (!kept.has(old.url)) URL.revokeObjectURL(old.url);
+    stagedRef.current = images;
+  }, [images]);
+  useEffect(() => () => stagedRef.current.forEach((image) => URL.revokeObjectURL(image.url)), []);
 
   const createThread = async (title?: string): Promise<string | null> => {
     if (creating || readOnly || holderUnavailableReason) return null;
@@ -362,7 +381,9 @@ export function SupervisorChatSurface({
       prompt: send.prompt,
       requestId: send.requestId,
       ...(send.modelOverride ? { modelOverride: send.modelOverride } : {}),
+      ...(send.effortOverride ? { effortOverride: send.effortOverride } : {}),
       ...(send.permissionOverride ? { permissionOverride: send.permissionOverride } : {}),
+      ...(send.attachments.length > 0 ? { attachments: send.attachments } : {}),
     });
     sendingRef.current = false;
     setSending(false);
@@ -381,6 +402,7 @@ export function SupervisorChatSurface({
     // A settled send (completed, or a turn that errored) spent its key and is never retried.
     setPending(null);
     setDraft((current) => (current.trim() === send.prompt ? "" : current));
+    if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
     // The model choice was for this reply only: the next one runs on the thread's model again.
     if (send.modelOverride) setModelByThread(({ [send.threadId]: _spent, ...rest }) => rest);
     if (!settled && answer.status === "queued") {
@@ -400,23 +422,58 @@ export function SupervisorChatSurface({
     if (sending || readOnly) return;
     const prompt = draft.trim();
     if (!prompt) return;
+    const staged = images;
+    if (staged.length > 0 && !composerModel?.images) return;
+    const imageIds = staged.map((image) => image.id);
+    const effortOverride = resolveEffort(composerModel, effortByThread[threadKey] ?? null);
+    // Re-sending the refused prompt with the same images is a retry of the same send, not a new one.
+    if (
+      selectedId &&
+      pending !== null &&
+      pending.threadId === selectedId &&
+      pending.prompt === prompt &&
+      pending.imageIds.join("\n") === imageIds.join("\n")
+    ) {
+      void runSend(pending);
+      return;
+    }
+    let attachments: readonly TurnAttachment[];
+    try {
+      attachments = await Promise.all(staged.map((image) => encodeTurnAttachment(image.file)));
+    } catch {
+      setSendError("Couldn't read an attached image. Remove it and try again.");
+      return;
+    }
     if (!selectedId) {
       // Sending with no thread open starts one named after the message.
-      const modelOverride = modelByThread[NEW_THREAD_KEY] ?? null;
+      const modelOverride = nextModelOverride(NEW_THREAD_KEY);
       const created = await createThread(threadTitleFrom(prompt));
       if (!created) return;
       setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
       setModelByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
       setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
-      void runSend({ requestId: newRequestId(), prompt, threadId: created, modelOverride, permissionOverride: null });
+      void runSend({
+        requestId: newRequestId(),
+        prompt,
+        threadId: created,
+        modelOverride,
+        effortOverride,
+        permissionOverride: null,
+        attachments,
+        imageIds,
+      });
       return;
     }
-    // Re-sending the refused prompt is a retry of the same send, not a new one.
-    const send: PendingSend =
-      pending !== null && pending.threadId === selectedId && pending.prompt === prompt
-        ? pending
-        : { requestId: newRequestId(), prompt, threadId: selectedId, modelOverride: modelByThread[selectedId] ?? null, permissionOverride };
-    void runSend(send);
+    void runSend({
+      requestId: newRequestId(),
+      prompt,
+      threadId: selectedId,
+      modelOverride: nextModelOverride(selectedId),
+      effortOverride,
+      permissionOverride,
+      attachments,
+      imageIds,
+    });
   };
 
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
@@ -801,6 +858,8 @@ export function SupervisorChatSurface({
           variant={variant}
           draft={draft}
           onDraftChange={setDraft}
+          images={images}
+          onImagesChange={setImages}
           onSend={() => void submit()}
           sending={sending}
           readOnly={readOnly}
