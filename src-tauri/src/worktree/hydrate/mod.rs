@@ -13,6 +13,7 @@
 //! new worktree. Files already present in the worktree (for example tracked files from the
 //! checkout) are never overwritten, and the primary checkout is only ever read.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use super::external_config::{self, ExternalWorktreeConfig};
 use super::model::WorktreeError;
 use super::naming;
 
@@ -77,6 +79,52 @@ pub struct HydrationReport {
     pub truncated: bool,
 }
 
+/// Summary of a worktree hydration pass, preserving both the copy report and any external
+/// worktree configuration files detected in the primary repository.
+///
+/// External `setup_commands` are preserved for inspection/preview only and are NEVER executed
+/// during hydration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HydrationSummary {
+    pub report: HydrationReport,
+    /// `true` when `.worktreeinclude` existed in the primary checkout and took precedence over
+    /// any external config `copy_globs`.
+    pub used_worktree_include: bool,
+    /// External worktree configs (`t3.json`, `conductor.json`, `.cursor/worktrees.json`) detected
+    /// in the primary checkout in deterministic precedence order.
+    pub detected_external_configs: Vec<ExternalWorktreeConfig>,
+    /// Effective validated copy globs used for hydration.
+    pub effective_globs: Vec<String>,
+    /// Non-fatal hydration error message when best-effort hydration failed or was cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Inspection result returned to UI/CLI callers previewing external worktree configuration files
+/// and effective hydration globs for a repository.
+///
+/// Setup commands are returned strictly for preview and are NEVER executed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalWorktreeConfigInspection {
+    pub repo_path: String,
+    /// Detected external config files (`t3.json`, `conductor.json`, `.cursor/worktrees.json`) in
+    /// deterministic precedence order.
+    pub configs: Vec<ExternalWorktreeConfig>,
+    /// Whether `.worktreeinclude` is present in the repository root.
+    pub worktree_include_present: bool,
+    /// Whether `.worktreeinclude` overrides external config `copy_globs`.
+    pub overridden_by_worktree_include: bool,
+    /// Effective validated globs that will be hydrated for new worktrees.
+    pub effective_copy_globs: Vec<String>,
+    /// Unexecuted setup commands from the highest-precedence external config that defines them.
+    pub setup_commands: Vec<String>,
+    /// Validation or parsing warnings collected while inspecting `.worktreeinclude` and external
+    /// config files.
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HydrateOptions<'a> {
     pub max_entries: usize,
@@ -117,8 +165,184 @@ impl From<HydrationError> for WorktreeError {
     }
 }
 
-/// Hydrates `worktree_root` from `primary_root/.worktreeinclude`. A missing include file is a
-/// no-op that touches nothing.
+struct ResolvedHydrationPatterns {
+    used_worktree_include: bool,
+    detected_external_configs: Vec<ExternalWorktreeConfig>,
+    patterns: Vec<IncludePattern>,
+    effective_globs: Vec<String>,
+    rejected: Vec<HydrationIssue>,
+    warnings: Vec<String>,
+    fast_noop: bool,
+    include_file_rejected: bool,
+}
+
+fn resolve_hydration_patterns(
+    primary_root: &Path,
+) -> Result<ResolvedHydrationPatterns, HydrationError> {
+    let include_path = primary_root.join(WORKTREE_INCLUDE_FILE);
+    match fs::symlink_metadata(&include_path) {
+        Ok(include_meta) => {
+            let detected_external_configs = external_config::detect_external_configs(primary_root);
+            if !include_meta.is_file() || include_meta.len() > MAX_INCLUDE_FILE_BYTES {
+                let reason = format!(
+                    "must be a regular file of at most {MAX_INCLUDE_FILE_BYTES} bytes, not a symlink"
+                );
+                return Ok(ResolvedHydrationPatterns {
+                    used_worktree_include: true,
+                    detected_external_configs,
+                    patterns: Vec::new(),
+                    effective_globs: Vec::new(),
+                    rejected: vec![HydrationIssue {
+                        path: WORKTREE_INCLUDE_FILE.into(),
+                        reason: reason.clone(),
+                    }],
+                    warnings: vec![format!("{WORKTREE_INCLUDE_FILE}: {reason}")],
+                    fast_noop: false,
+                    include_file_rejected: true,
+                });
+            }
+            let bytes = fs::read(&include_path).map_err(|error| HydrationError::InvalidRoot {
+                path: include_path.clone(),
+                reason: error.to_string(),
+            })?;
+            let (patterns, rejected) = parse_include(&String::from_utf8_lossy(&bytes));
+            let effective_globs = patterns.iter().map(|pattern| pattern.raw.clone()).collect();
+            let warnings = rejected
+                .iter()
+                .map(|issue| format!("{}: {}", issue.path, issue.reason))
+                .collect();
+            Ok(ResolvedHydrationPatterns {
+                used_worktree_include: true,
+                detected_external_configs,
+                patterns,
+                effective_globs,
+                rejected,
+                warnings,
+                fast_noop: false,
+                include_file_rejected: false,
+            })
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let detected_external_configs = external_config::detect_external_configs(primary_root);
+            if detected_external_configs.is_empty() {
+                return Ok(ResolvedHydrationPatterns {
+                    used_worktree_include: false,
+                    detected_external_configs,
+                    patterns: Vec::new(),
+                    effective_globs: Vec::new(),
+                    rejected: Vec::new(),
+                    warnings: Vec::new(),
+                    fast_noop: true,
+                    include_file_rejected: false,
+                });
+            }
+            let mut patterns = Vec::new();
+            let mut effective_globs = Vec::new();
+            let mut rejected = Vec::new();
+            let mut warnings = Vec::new();
+            let mut seen = HashSet::new();
+
+            for cfg in &detected_external_configs {
+                for warning in &cfg.warnings {
+                    tracing::warn!(
+                        config = %cfg.config_path,
+                        warning = %warning,
+                        "skipping rejected external worktree config entry"
+                    );
+                    rejected.push(HydrationIssue {
+                        path: cfg.config_path.clone(),
+                        reason: warning.clone(),
+                    });
+                    warnings.push(format!("{}: {warning}", cfg.config_path));
+                }
+                for glob in &cfg.copy_globs {
+                    if !seen.insert(glob.clone()) {
+                        continue;
+                    }
+                    match parse_line(glob) {
+                        Ok(Some(pattern)) => {
+                            effective_globs.push(pattern.raw.clone());
+                            patterns.push(pattern);
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            let display = display_line(glob);
+                            tracing::warn!(
+                                config = %cfg.config_path,
+                                glob = %display,
+                                reason,
+                                "skipping rejected external worktree copy glob"
+                            );
+                            rejected.push(HydrationIssue {
+                                path: display.clone(),
+                                reason: reason.into(),
+                            });
+                            warnings.push(format!(
+                                "{}: rejected copy glob '{display}': {reason}",
+                                cfg.config_path
+                            ));
+                        }
+                    }
+                }
+            }
+
+            Ok(ResolvedHydrationPatterns {
+                used_worktree_include: false,
+                detected_external_configs,
+                patterns,
+                effective_globs,
+                rejected,
+                warnings,
+                fast_noop: false,
+                include_file_rejected: false,
+            })
+        }
+        Err(error) => Err(HydrationError::InvalidRoot {
+            path: include_path,
+            reason: error.to_string(),
+        }),
+    }
+}
+
+/// Inspects `repo_root` for `.worktreeinclude` and external worktree configuration files
+/// (`t3.json`, `conductor.json`, `.cursor/worktrees.json`), returning effective copy globs,
+/// override state, and unexecuted setup commands for UI/CLI preview.
+///
+/// Setup commands are NEVER executed.
+pub fn inspect_external_worktree_configs(
+    repo_root: &Path,
+) -> Result<ExternalWorktreeConfigInspection, HydrationError> {
+    let canonical = canonical_root(repo_root)?;
+    let resolved = resolve_hydration_patterns(&canonical)?;
+    let setup_commands = resolved
+        .detected_external_configs
+        .iter()
+        .find(|cfg| !cfg.setup_commands.is_empty())
+        .map(|cfg| cfg.setup_commands.clone())
+        .unwrap_or_default();
+    let mut warnings = resolved.warnings;
+    if resolved.used_worktree_include {
+        for cfg in &resolved.detected_external_configs {
+            for warning in &cfg.warnings {
+                warnings.push(format!("{}: {warning}", cfg.config_path));
+            }
+        }
+    }
+    Ok(ExternalWorktreeConfigInspection {
+        repo_path: canonical.to_string_lossy().into_owned(),
+        configs: resolved.detected_external_configs,
+        worktree_include_present: resolved.used_worktree_include,
+        overridden_by_worktree_include: resolved.used_worktree_include,
+        effective_copy_globs: resolved.effective_globs,
+        setup_commands,
+        warnings,
+    })
+}
+
+/// Hydrates `worktree_root` from `primary_root/.worktreeinclude` or, when `.worktreeinclude` is
+/// absent, from validated `copy_globs` in detected external worktree configs (`t3.json`,
+/// `conductor.json`, `.cursor/worktrees.json`). A repo with neither is a no-op that touches
+/// nothing. External `setup_commands` are never executed.
 pub fn hydrate_worktree(
     primary_root: &Path,
     worktree_root: &Path,
@@ -131,25 +355,71 @@ pub fn hydrate_worktree_with(
     worktree_root: &Path,
     options: &HydrateOptions<'_>,
 ) -> Result<HydrationReport, HydrationError> {
-    let mut report = HydrationReport::default();
-    let include_path = primary_root.join(WORKTREE_INCLUDE_FILE);
-    let include_meta = match fs::symlink_metadata(&include_path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
+    let resolved = resolve_hydration_patterns(primary_root)?;
+    hydrate_from_resolved(primary_root, worktree_root, options, resolved)
+}
+
+/// Hydrates `worktree_root` and returns a [`HydrationSummary`] preserving both the
+/// [`HydrationReport`] and any detected [`ExternalWorktreeConfig`] metadata, even if hydration
+/// encounters a non-fatal failure or cancellation.
+pub fn hydrate_worktree_summary(primary_root: &Path, worktree_root: &Path) -> HydrationSummary {
+    hydrate_worktree_summary_with(primary_root, worktree_root, &HydrateOptions::default())
+}
+
+pub fn hydrate_worktree_summary_with(
+    primary_root: &Path,
+    worktree_root: &Path,
+    options: &HydrateOptions<'_>,
+) -> HydrationSummary {
+    let resolved = match resolve_hydration_patterns(primary_root) {
+        Ok(resolved) => resolved,
         Err(error) => {
-            return Err(HydrationError::InvalidRoot {
-                path: include_path,
-                reason: error.to_string(),
-            })
+            return HydrationSummary {
+                error: Some(error.to_string()),
+                ..HydrationSummary::default()
+            };
         }
     };
-    if !include_meta.is_file() || include_meta.len() > MAX_INCLUDE_FILE_BYTES {
-        report.rejected.push(HydrationIssue {
-            path: WORKTREE_INCLUDE_FILE.into(),
-            reason: format!(
-                "must be a regular file of at most {MAX_INCLUDE_FILE_BYTES} bytes, not a symlink"
-            ),
-        });
+    let used_worktree_include = resolved.used_worktree_include;
+    let detected_external_configs = resolved.detected_external_configs.clone();
+    let effective_globs = resolved.effective_globs.clone();
+    match hydrate_from_resolved(primary_root, worktree_root, options, resolved) {
+        Ok(report) => HydrationSummary {
+            report,
+            used_worktree_include,
+            detected_external_configs,
+            effective_globs,
+            error: None,
+        },
+        Err(error) => {
+            let message = error.to_string();
+            let report = match error {
+                HydrationError::Failed { report } | HydrationError::Cancelled { report } => *report,
+                HydrationError::InvalidRoot { .. } => HydrationReport::default(),
+            };
+            HydrationSummary {
+                report,
+                used_worktree_include,
+                detected_external_configs,
+                effective_globs,
+                error: Some(message),
+            }
+        }
+    }
+}
+
+fn hydrate_from_resolved(
+    primary_root: &Path,
+    worktree_root: &Path,
+    options: &HydrateOptions<'_>,
+    resolved: ResolvedHydrationPatterns,
+) -> Result<HydrationReport, HydrationError> {
+    let mut report = HydrationReport::default();
+    if resolved.fast_noop {
+        return Ok(report);
+    }
+    report.rejected.extend(resolved.rejected);
+    if resolved.include_file_rejected {
         return Ok(report);
     }
 
@@ -162,12 +432,7 @@ pub fn hydrate_worktree_with(
         });
     }
 
-    let bytes = fs::read(&include_path).map_err(|error| HydrationError::InvalidRoot {
-        path: include_path.clone(),
-        reason: error.to_string(),
-    })?;
-    let (patterns, rejected) = parse_include(&String::from_utf8_lossy(&bytes));
-    report.rejected.extend(rejected);
+    let patterns = resolved.patterns;
     if patterns.is_empty() {
         return Ok(report);
     }
@@ -553,6 +818,11 @@ impl Copier<'_> {
     fn hydrate_entry(&mut self, dest: &Path, rel: &[String]) -> Result<(), Cancelled> {
         let display = rel.join("/");
         if let Err(reason) = ensure_source_contained(self.primary, rel) {
+            tracing::warn!(
+                path = %display,
+                reason = %reason,
+                "skipping worktree hydration entry: symlink escape"
+            );
             self.report.rejected.push(HydrationIssue {
                 path: display,
                 reason,
@@ -684,8 +954,13 @@ impl Copier<'_> {
                 .as_ref()
                 .is_some_and(|resolved| !resolved.starts_with(self.primary));
         if escapes {
+            let display = self.display(source);
+            tracing::warn!(
+                path = %display,
+                "skipping worktree hydration symlink: target escapes primary checkout"
+            );
             self.report.rejected.push(HydrationIssue {
-                path: self.display(source),
+                path: display,
                 reason: "symlink target escapes the primary checkout".into(),
             });
             return Ok(());
@@ -1150,6 +1425,175 @@ mod tests {
         assert_eq!(
             fs::read_to_string(root.join("README.md")).unwrap(),
             "# primary edit\n"
+        );
+    }
+
+    #[test]
+    fn creating_a_worktree_hydrates_from_cursor_config_and_never_executes_setup_commands() {
+        let (_temp, manager) = setup_test_repo();
+        let root = manager.repo_root().to_path_buf();
+        fs::write(root.join(".gitignore"), ".env.local\n").unwrap();
+        git::run_git(&root, &["add", ".gitignore"]).unwrap();
+        git::run_git(&root, &["commit", "-m", "ignore env.local"]).unwrap();
+
+        let marker = root.join("setup-command-ran.marker");
+        let setup_cmd = format!("touch {}", marker.display());
+        let cursor_json = serde_json::json!({
+            "copy": [".env.local"],
+            "setup-worktree": [setup_cmd]
+        });
+        write(
+            &root.join(external_config::CURSOR_CONFIG_PATH),
+            &serde_json::to_string(&cursor_json).unwrap(),
+        );
+        write(&root.join(".env.local"), "CURSOR_SECRET=1\n");
+
+        let path = manager.worktree_path_for("ws-ext", "cursor-task").unwrap();
+        let created = manager
+            .create_worktree(CreateWorktreeOptions::new("ws-ext", "cursor-task", &path))
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(created.path.join(".env.local")).unwrap(),
+            "CURSOR_SECRET=1\n"
+        );
+        assert!(
+            !marker.exists(),
+            "setup-worktree command must NEVER be auto-executed"
+        );
+
+        let summary = manager
+            .last_hydration_summary(&created.path)
+            .expect("manager must preserve HydrationSummary after worktree creation");
+        assert!(!summary.used_worktree_include);
+        assert_eq!(summary.effective_globs, vec![".env.local".to_string()]);
+        assert_eq!(summary.report.copied_entries, 1);
+        assert_eq!(summary.report.hydrated, vec![".env.local".to_string()]);
+        assert_eq!(summary.detected_external_configs.len(), 1);
+        assert_eq!(
+            summary.detected_external_configs[0].source,
+            external_config::ExternalConfigSource::Cursor
+        );
+        assert_eq!(
+            summary.detected_external_configs[0].setup_commands,
+            vec![format!("touch {}", marker.display())]
+        );
+        assert!(summary.error.is_none());
+    }
+
+    #[test]
+    fn worktreeinclude_always_overrides_external_config_copy_globs() {
+        let temp = TempDir::new().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let primary = base.join("primary");
+        let dest = base.join("dest");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        write(&primary.join(WORKTREE_INCLUDE_FILE), ".env.include\n");
+        write(
+            &primary.join(external_config::CURSOR_CONFIG_PATH),
+            r#"{
+                "copy": [".env.cursor"],
+                "setup-worktree": ["echo should-not-run"]
+            }"#,
+        );
+        write(&primary.join(".env.include"), "FROM_INCLUDE=1\n");
+        write(&primary.join(".env.cursor"), "FROM_CURSOR=1\n");
+
+        let summary = hydrate_worktree_summary(&primary, &dest);
+        assert!(summary.used_worktree_include);
+        assert_eq!(summary.effective_globs, vec![".env.include".to_string()]);
+        assert_eq!(summary.report.hydrated, vec![".env.include".to_string()]);
+        assert!(dest.join(".env.include").is_file());
+        assert!(
+            !dest.join(".env.cursor").exists(),
+            ".worktreeinclude must override external config copy_globs"
+        );
+        assert_eq!(summary.detected_external_configs.len(), 1);
+        assert_eq!(
+            summary.detected_external_configs[0].setup_commands,
+            vec!["echo should-not-run".to_string()]
+        );
+
+        let inspection = inspect_external_worktree_configs(&primary).unwrap();
+        assert!(inspection.worktree_include_present);
+        assert!(inspection.overridden_by_worktree_include);
+        assert_eq!(
+            inspection.effective_copy_globs,
+            vec![".env.include".to_string()]
+        );
+        assert_eq!(
+            inspection.setup_commands,
+            vec!["echo should-not-run".to_string()]
+        );
+        assert_eq!(inspection.configs.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_config_symlink_escape_is_skipped_with_warning() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let primary = base.join("primary");
+        let dest = base.join("dest");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        write(&base.join("outside/secret.txt"), "TOP_SECRET=1\n");
+        symlink(
+            base.join("outside/secret.txt"),
+            primary.join("direct-escape"),
+        )
+        .unwrap();
+        symlink(
+            base.join("outside/secret.txt"),
+            primary.join("wild-escape.env"),
+        )
+        .unwrap();
+        write(&primary.join("safe.env"), "SAFE=1\n");
+
+        write(
+            &primary.join(external_config::CURSOR_CONFIG_PATH),
+            r#"{
+                "copy": ["direct-escape", "*.env"]
+            }"#,
+        );
+
+        let summary = hydrate_worktree_summary(&primary, &dest);
+        assert!(!summary.used_worktree_include);
+        assert!(summary.error.is_none());
+        assert_eq!(
+            fs::read_to_string(dest.join("safe.env")).unwrap(),
+            "SAFE=1\n"
+        );
+        assert!(
+            fs::symlink_metadata(dest.join("direct-escape")).is_err(),
+            "direct escaping symlink must not be copied"
+        );
+        assert!(
+            fs::symlink_metadata(dest.join("wild-escape.env")).is_err(),
+            "wildcard-matched escaping symlink must not be copied"
+        );
+        assert!(
+            summary
+                .report
+                .rejected
+                .iter()
+                .any(|issue| issue.reason.contains("symlink escapes repository root")),
+            "expected warning for direct symlink escape in rejected issues: {:?}",
+            summary.report.rejected
+        );
+        assert!(
+            summary
+                .report
+                .rejected
+                .iter()
+                .any(|issue| issue.path == "wild-escape.env" && issue.reason.contains("symlink")),
+            "expected warning for wildcard symlink escape in rejected issues: {:?}",
+            summary.report.rejected
         );
     }
 }

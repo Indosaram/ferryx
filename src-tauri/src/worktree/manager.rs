@@ -181,6 +181,7 @@ pub struct WorktreeManager {
     writer_leases: WriterLeaseRegistry,
     delete_lock: Arc<Mutex<()>>,
     dirty_snapshots: Arc<Mutex<HashMap<PathBuf, bool>>>,
+    hydration_summaries: Arc<Mutex<HashMap<PathBuf, hydrate::HydrationSummary>>>,
     revision: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -320,6 +321,7 @@ impl WorktreeManager {
             writer_leases: WriterLeaseRegistry::default(),
             delete_lock: Arc::new(Mutex::new(())),
             dirty_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            hydration_summaries: Arc::new(Mutex::new(HashMap::new())),
             revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -333,6 +335,7 @@ impl WorktreeManager {
             writer_leases: WriterLeaseRegistry::default(),
             delete_lock: Arc::new(Mutex::new(())),
             dirty_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            hydration_summaries: Arc::new(Mutex::new(HashMap::new())),
             revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -363,6 +366,7 @@ impl WorktreeManager {
             writer_leases: WriterLeaseRegistry::default(),
             delete_lock: Arc::new(Mutex::new(())),
             dirty_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            hydration_summaries: Arc::new(Mutex::new(HashMap::new())),
             revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
@@ -739,6 +743,16 @@ impl WorktreeManager {
         &self,
         options: CreateWorktreeOptions,
     ) -> Result<Worktree, WorktreeError> {
+        self.create_worktree_with_hydration(options)
+            .map(|(worktree, _summary)| worktree)
+    }
+
+    /// Creates a new worktree and returns both the created [`Worktree`] and the preserved
+    /// [`hydrate::HydrationSummary`] (including any detected external worktree configs).
+    pub fn create_worktree_with_hydration(
+        &self,
+        options: CreateWorktreeOptions,
+    ) -> Result<(Worktree, hydrate::HydrationSummary), WorktreeError> {
         self.require_git_backed()?;
         let branch_name = self.branch_name_for(&options.ws_id, &options.slug)?;
         self.validate_new_worktree_path(&options.path)?;
@@ -802,7 +816,7 @@ impl WorktreeManager {
         )?;
 
         let target_canonical = self.canonical_allowed_path(&options.path)?;
-        self.hydrate_new_worktree(&target_canonical);
+        let hydration_summary = self.hydrate_new_worktree(&target_canonical);
         let result = inspect_worktree(&target_canonical).unwrap_or_else(|_| Worktree {
             path: target_canonical,
             head: String::new(),
@@ -813,32 +827,55 @@ impl WorktreeManager {
             prunable: None,
         });
         self.bump_revision();
-        Ok(result)
+        Ok((result, hydration_summary))
     }
 
-    /// Best-effort: copies the primary checkout's `.worktreeinclude` entries into a new worktree.
-    /// A missing include file is a no-op, the primary checkout is only read, and a failure is
-    /// logged without failing the creation that already succeeded.
-    fn hydrate_new_worktree(&self, worktree_path: &Path) {
-        match hydrate::hydrate_worktree(&self.repo_root, worktree_path) {
-            Ok(report) => {
-                if report.copied_entries > 0 || !report.rejected.is_empty() || report.truncated {
-                    tracing::info!(
-                        path = %worktree_path.display(),
-                        copied = report.copied_entries,
-                        method = ?report.method,
-                        rejected = report.rejected.len(),
-                        truncated = report.truncated,
-                        "hydrated worktree from .worktreeinclude"
-                    );
-                }
-            }
-            Err(error) => tracing::warn!(
-                path = %worktree_path.display(),
-                %error,
-                "worktree hydration from .worktreeinclude failed"
-            ),
+    /// Returns the most recent preserved [`hydrate::HydrationSummary`] for `worktree_path`, if
+    /// this manager hydrated it.
+    pub fn last_hydration_summary(&self, worktree_path: &Path) -> Option<hydrate::HydrationSummary> {
+        let summaries = self.hydration_summaries.lock();
+        if let Some(summary) = summaries.get(worktree_path) {
+            return Some(summary.clone());
         }
+        let canonical = fs::canonicalize(worktree_path).ok()?;
+        summaries.get(&canonical).cloned()
+    }
+
+    /// Best-effort: copies the primary checkout's `.worktreeinclude` entries (or, when absent,
+    /// validated `copy_globs` from detected external worktree configs) into a new worktree.
+    /// External `setup_commands` are never executed. The resulting [`hydrate::HydrationSummary`]
+    /// is logged, stored on the manager, and returned without failing the creation that already
+    /// succeeded.
+    fn hydrate_new_worktree(&self, worktree_path: &Path) -> hydrate::HydrationSummary {
+        let summary = hydrate::hydrate_worktree_summary(&self.repo_root, worktree_path);
+        if let Some(error) = summary.error.as_deref() {
+            tracing::warn!(
+                path = %worktree_path.display(),
+                used_worktree_include = summary.used_worktree_include,
+                external_configs = summary.detected_external_configs.len(),
+                %error,
+                "worktree hydration failed"
+            );
+        } else if summary.report.copied_entries > 0
+            || !summary.report.rejected.is_empty()
+            || summary.report.truncated
+            || !summary.detected_external_configs.is_empty()
+        {
+            tracing::info!(
+                path = %worktree_path.display(),
+                copied = summary.report.copied_entries,
+                method = ?summary.report.method,
+                rejected = summary.report.rejected.len(),
+                truncated = summary.report.truncated,
+                used_worktree_include = summary.used_worktree_include,
+                external_configs = summary.detected_external_configs.len(),
+                "hydrated worktree"
+            );
+        }
+        self.hydration_summaries
+            .lock()
+            .insert(worktree_path.to_path_buf(), summary.clone());
+        summary
     }
 
     /// Best-effort: lists the managed worktree dir that holds `worktree_path` (and any legacy
@@ -1192,6 +1229,7 @@ impl WorktreeManager {
             self.retire_worktree(&record, dirty_state.is_dirty, retirement_now_ms()?)?;
         }
         self.dirty_snapshots.lock().remove(&canonical);
+        self.hydration_summaries.lock().remove(&canonical);
         self.bump_revision();
         // Missing-checkout repair is targeted: leave other stale records alone.
         // Ordinary deletion retains the metadata-cleanup followthrough contract.
