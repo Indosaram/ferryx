@@ -248,6 +248,152 @@ pub async fn cmd_lane_lifecycle(
     }
 }
 
+fn is_valid_cron_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 128
+        && segment != "."
+        && segment != ".."
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+}
+
+fn validate_hub_cron_route(method: &str, path: &str) -> Result<(reqwest::Method, String), IpcError> {
+    let trimmed_method = method.trim().to_ascii_uppercase();
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty()
+        || !trimmed_path.starts_with("/api/cron/")
+        || trimmed_path.contains("..")
+        || trimmed_path.contains('\\')
+        || trimmed_path.contains('#')
+        || trimmed_path
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidRequest,
+            format!("invalid hub cron path: {trimmed_path}"),
+        ));
+    }
+
+    let (route_path, query) = match trimmed_path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (trimmed_path, None),
+    };
+    let segments: Vec<&str> = route_path.split('/').filter(|s| !s.is_empty()).collect();
+
+    let allowed = match (trimmed_method.as_str(), segments.as_slice()) {
+        ("GET", ["api", "cron", "presets"]) => true,
+        ("POST", ["api", "cron", "presets", preset_id, "install"]) => {
+            is_valid_cron_segment(preset_id)
+        }
+        ("GET" | "POST", ["api", "cron", "jobs"]) => true,
+        ("POST", ["api", "cron", "jobs", job_id, "trigger" | "pause" | "resume"]) => {
+            is_valid_cron_segment(job_id)
+        }
+        ("GET", ["api", "cron", "runs"]) => true,
+        _ => false,
+    };
+
+    if !allowed {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidRequest,
+            format!("unsupported hub cron route: {trimmed_method} {route_path}"),
+        ));
+    }
+
+    let http_method = reqwest::Method::from_bytes(trimmed_method.as_bytes()).map_err(|_| {
+        IpcError::new(
+            IpcErrorCode::InvalidRequest,
+            format!("invalid HTTP method: {trimmed_method}"),
+        )
+    })?;
+
+    let normalized_path = match query {
+        Some(q) if !q.is_empty() => format!("{route_path}?{q}"),
+        _ => route_path.to_owned(),
+    };
+    Ok((http_method, normalized_path))
+}
+
+fn normalize_hub_base_url(addr: &str) -> String {
+    let trimmed = addr.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn hub_cron_base_url() -> String {
+    let addr = ferryx_hub::HubConfig::load()
+        .ok()
+        .and_then(|cfg| cfg.tracker_addr)
+        .or_else(|| ferryx_hub::hub_env::var("FERRYX_HUB_TRACKER_ADDR").ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:9119".to_owned());
+    normalize_hub_base_url(&addr)
+}
+
+async fn proxy_hub_cron_to(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, IpcError> {
+    let (http_method, validated_path) = validate_hub_cron_route(method, path)?;
+    let url = format!("{}{}", base_url.trim_end_matches('/'), validated_path);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| {
+            IpcError::internal(format!("failed to build hub cron HTTP client: {error}"))
+        })?;
+    let mut request = client.request(http_method, &url);
+    if let Some(payload) = body {
+        if !payload.is_null() {
+            request = request.json(&payload);
+        }
+    }
+    let response = request.send().await.map_err(|error| {
+        IpcError::new(
+            IpcErrorCode::HostUnavailable,
+            format!("ferryx hub cron request failed: {error}"),
+        )
+    })?;
+    let status = response.status().as_u16();
+    let bytes = response.bytes().await.map_err(|error| {
+        IpcError::new(
+            IpcErrorCode::IoError,
+            format!("failed to read ferryx hub cron response: {error}"),
+        )
+    })?;
+    let value = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        })
+    };
+    Ok(serde_json::json!({
+        "status": status,
+        "value": value,
+    }))
+}
+
+/// Proxy allow-listed cron preset, job, and run requests to the local Ferryx hub HTTP API.
+#[tauri::command]
+pub async fn cmd_hub_cron(
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, IpcError> {
+    let base_url = hub_cron_base_url();
+    proxy_hub_cron_to(&base_url, &method, &path, body).await
+}
+
 fn converse_from(response: DaemonResponse) -> Result<serde_json::Value, IpcError> {
     match response {
         DaemonResponse::SupervisorConverseV1Ok { value } => Ok(value),
@@ -1661,5 +1807,87 @@ mod tests {
             Some(profile_home.join("Downloads"))
         );
         assert_eq!(export_dir(None, None, None), None);
+    }
+
+    #[test]
+    fn hub_cron_route_validator_allows_only_expected_cron_endpoints() {
+        for (method, path) in [
+            ("GET", "/api/cron/presets"),
+            ("POST", "/api/cron/presets/pr-triage/install"),
+            ("GET", "/api/cron/jobs"),
+            ("POST", "/api/cron/jobs"),
+            ("POST", "/api/cron/jobs/preset:pr-triage/trigger"),
+            ("POST", "/api/cron/jobs/job-1/pause"),
+            ("POST", "/api/cron/jobs/job-1/resume"),
+            ("GET", "/api/cron/runs"),
+            ("GET", "/api/cron/runs?limit=25"),
+        ] {
+            assert!(
+                validate_hub_cron_route(method, path).is_ok(),
+                "expected {method} {path} to be allowed"
+            );
+        }
+
+        for (method, path) in [
+            ("DELETE", "/api/cron/presets"),
+            ("GET", "/api/cron/presets/pr-triage/install"),
+            ("POST", "/api/cron/runs"),
+            ("GET", "/api/status"),
+            ("GET", "/api/cron/jobs/../status"),
+            ("POST", "/api/cron/jobs/job-1/delete"),
+            ("POST", "/api/cron/presets/../install"),
+            ("GET", "/api/cron/runs#frag"),
+            ("GET", ""),
+        ] {
+            let err = validate_hub_cron_route(method, path)
+                .expect_err(&format!("expected {method} {path} to be rejected"));
+            assert_eq!(err.code, IpcErrorCode::InvalidRequest);
+        }
+
+        assert_eq!(
+            normalize_hub_base_url("127.0.0.1:9119"),
+            "http://127.0.0.1:9119"
+        );
+        assert_eq!(
+            normalize_hub_base_url("http://127.0.0.1:9119/"),
+            "http://127.0.0.1:9119"
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_cron_proxy_forwards_presets_and_install_to_local_hub() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let router = ferryx_hub::http::router(pool, std::env::temp_dir());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let base = format!("http://{addr}");
+        let presets = proxy_hub_cron_to(&base, "GET", "/api/cron/presets", None)
+            .await
+            .unwrap();
+        assert_eq!(presets["status"], 200);
+        assert!(presets["value"]["presets"].as_array().unwrap().len() >= 10);
+
+        let installed = proxy_hub_cron_to(
+            &base,
+            "POST",
+            "/api/cron/presets/pr-triage/install",
+            Some(serde_json::json!({"dedupe": true})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed["status"], 201);
+        assert_eq!(installed["value"]["job"]["id"], "preset:pr-triage");
+
+        let jobs = proxy_hub_cron_to(&base, "GET", "/api/cron/jobs", None)
+            .await
+            .unwrap();
+        assert_eq!(jobs["status"], 200);
+        assert_eq!(jobs["value"]["jobs"].as_array().unwrap().len(), 1);
+
+        server.abort();
     }
 }

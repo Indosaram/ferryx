@@ -37,6 +37,11 @@ pub fn router(pool: SqlitePool, web_root: PathBuf) -> Router {
         .route("/api/sessions/{id}/chat", post(api::post_chat))
         .route("/api/sessions/{id}/stop", post(api::stop_session))
         .route("/api/sessions/{id}/ws", get(api::session_ws))
+        .route("/api/cron/presets", get(api::list_cron_presets))
+        .route(
+            "/api/cron/presets/{preset_id}/install",
+            post(api::install_cron_preset),
+        )
         .route(
             "/api/cron/jobs",
             get(api::list_cron_jobs).post(api::create_cron_job),
