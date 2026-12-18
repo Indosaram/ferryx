@@ -167,7 +167,7 @@ pub(crate) mod dispatch_impl {
     /// release goes out this long after the press, on a later turn.
     const KEY_RELEASE_DELAY_MS: u32 = 20;
 
-    use super::super::{await_ui, css_to_view, user_busy_error, Step};
+    use super::super::{await_ui, user_busy_error, Step};
     use super::*;
     use crate::browser::BrowserError;
 

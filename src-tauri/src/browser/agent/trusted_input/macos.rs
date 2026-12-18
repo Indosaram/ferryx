@@ -198,7 +198,7 @@ pub(crate) mod dispatch_impl {
     use objc2_foundation::{NSPoint, NSProcessInfo, NSRange, NSString};
     use objc2_web_kit::WKWebView;
 
-    use super::super::{await_ui, css_to_view, user_busy_error, Step};
+    use super::super::{await_ui, user_busy_error, Step};
     use super::{click_events, key_spec, KeySpec, MouseKind};
     use crate::browser::BrowserError;
 
