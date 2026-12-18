@@ -1147,7 +1147,9 @@ export const MobileChatComposer = React.forwardRef<
       data-testid="mobile-chat-composer"
       data-chat-composer-form=""
       className={cn(
-        "mx-auto mb-2 flex w-[calc(100%-1.5rem)] max-w-[60rem] flex-col rounded-xl border border-chat-composer-border bg-chat-composer-panel pb-safe select-none",
+        // One framed surface: the message card below carries the border, so the panel around it
+        // has none (a bordered panel around a bordered card read as a box in a box).
+        "mx-auto mb-2 flex w-[calc(100%-1.5rem)] max-w-[60rem] flex-col rounded-xl bg-chat-composer-panel pb-safe select-none",
         className
       )}
     >
