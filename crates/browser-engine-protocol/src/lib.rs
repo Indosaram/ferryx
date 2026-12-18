@@ -1911,7 +1911,7 @@ impl Event {
             }
             "crashed" => {
                 let parts: Vec<&str> = rest.split(' ').filter(|part| !part.is_empty()).collect();
-                if parts.len() % 2 != 0 {
+                if !parts.len().is_multiple_of(2) {
                     return None;
                 }
                 Some(Self::Crashed {
