@@ -86,6 +86,7 @@ pub mod usage;
 pub mod voice;
 pub mod voice_pcm;
 pub mod voice_session;
+pub mod webhooks;
 
 pub use config::{secret_from_env, HubConfig};
 pub use error::{HubError, Result};
