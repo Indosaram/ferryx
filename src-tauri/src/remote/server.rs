@@ -1379,12 +1379,20 @@ async fn get_workspace_state(
 
     if let Some(services) = state.machine_services.as_ref() {
         for tab in active_context.terminal_tabs.iter_mut() {
+            let Some(session_id) = tab.session_id.as_deref() else {
+                continue;
+            };
+            if session_id.starts_with("standby:") {
+                continue;
+            }
             if tab.activity_state.is_none() {
-                if let Some(session_id) = tab.session_id.as_deref() {
-                    if !session_id.starts_with("standby:") {
-                        tab.activity_state = services.sessions.session_activity_state(session_id);
-                    }
-                }
+                tab.activity_state = services.sessions.session_activity_state(session_id);
+            }
+            // The desktop names a pane's agent only once its activity says so; the daemon
+            // already knows it from the process table. The phone's chat needs that name to read
+            // the agent's transcript, so an unnamed live pane takes the daemon's.
+            if tab.agent_type.is_none() && tab.running != Some(false) {
+                tab.agent_type = services.sessions.session_agent_type(session_id);
             }
         }
     }
@@ -18605,6 +18613,84 @@ mod tests {
         assert!(s.running);
 
         let _ = terminal_service.close_session(&session_id).await;
+    }
+
+    #[tokio::test]
+    async fn workspace_state_names_an_unnamed_pane_by_the_daemon_sighted_agent() {
+        // Given the desktop published panes without an agent name, when the daemon has sighted
+        // `claude` in one pane and seen it leave another, then the phone gets `claude` for the
+        // first only, and a name the desktop published itself is kept.
+        let root = tempfile::tempdir().unwrap();
+        let server = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("data/config")),
+            Some(root.path().join("data/auth")),
+        );
+        let state = server.remote_state().clone();
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "agent-name")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let hub = state
+            .machine_services
+            .as_ref()
+            .expect("daemon services")
+            .sessions
+            .agent_state_hub();
+        for (session_id, origin) in [
+            ("pty-observed", crate::daemon::protocol::AgentStateOrigin::ProcessObserved),
+            ("pty-released", crate::daemon::protocol::AgentStateOrigin::ProcessReleased),
+            ("pty-named", crate::daemon::protocol::AgentStateOrigin::ProcessObserved),
+        ] {
+            hub.publish_canonical(crate::daemon::agent_state::AgentState {
+                session_id: session_id.into(),
+                state: "idle".into(),
+                agent: Some("claude".into()),
+                provider_session: None,
+                detail: None,
+                origin,
+                outcome: None,
+                kind: None,
+            });
+        }
+        let selection: RemoteActiveDesktopSelection = serde_json::from_value(serde_json::json!({
+            "workspaceId": "default",
+            "terminalTabs": [
+                { "id": "tab-observed", "label": "Claude Code", "sessionId": "pty-observed" },
+                { "id": "tab-released", "label": "zsh", "sessionId": "pty-released" },
+                { "id": "tab-named", "label": "codex", "sessionId": "pty-named", "agentType": "codex" }
+            ]
+        }))
+        .expect("publication decodes");
+        state.set_active_selection(selection);
+
+        let workspace = get_workspace_state(State(Arc::clone(&state)), headers)
+            .await
+            .expect("workspace state")
+            .0;
+        let agent_of = |tab_id: &str| {
+            workspace
+                .active_context
+                .terminal_tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .unwrap_or_else(|| panic!("{tab_id} is listed"))
+                .agent_type
+                .clone()
+        };
+        assert_eq!(agent_of("tab-observed").as_deref(), Some("claude"));
+        assert_eq!(agent_of("tab-released"), None);
+        assert_eq!(agent_of("tab-named").as_deref(), Some("codex"));
+        drop(state);
+        drop(server);
     }
 
     #[tokio::test]

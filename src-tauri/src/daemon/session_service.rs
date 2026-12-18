@@ -2062,6 +2062,17 @@ impl DaemonSessionService {
         }
     }
 
+    /// The agent the daemon knows runs in this PTY: one that reported itself, or one the process
+    /// table sighted. `None` once the agent process has left the pane, so a shell that outlived
+    /// its agent is never served as that agent.
+    pub fn session_agent_type(&self, session_id: &str) -> Option<String> {
+        let current = self.agent_states.current(session_id)?;
+        if current.origin == crate::daemon::protocol::AgentStateOrigin::ProcessReleased {
+            return None;
+        }
+        current.agent.filter(|agent| !agent.trim().is_empty())
+    }
+
     /// Whether telemetry says the agent died mid-turn: the daemon released the pane after the
     /// agent's own last report still said `working`. Cleared when a new agent owns the pane.
     pub fn agent_control_failed(&self, session_id: &str) -> bool {
