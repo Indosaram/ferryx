@@ -18,6 +18,7 @@ import {
   publish,
   REPO_ROOT,
   sha256File,
+  trustedManifestKeys,
   verifyManifestSignature,
   verifyReleaseDir,
   writeManifest,
@@ -42,6 +43,16 @@ test("the engine version is read from engine_install.rs", () => {
   assert.match(engineVersion(), /^\d+\.\d+\.\d+-ferryx\.\d+$/);
   assert.equal(engineVersion('pub const ENGINE_VERSION: &str = "1.2.3-ferryx.4";'), "1.2.3-ferryx.4");
   assert.throws(() => engineVersion("nothing here"), /ENGINE_VERSION/);
+});
+
+test("the trusted manifest keys are read from engine_install.rs", () => {
+  const keys = trustedManifestKeys();
+  assert.ok(keys.length > 0);
+  for (const key of keys) assert.equal(Buffer.from(key, "base64").length, 32, key);
+  const source = 'pub const TRUSTED_MANIFEST_KEYS: &[&str] = &[\n    "a2V5MQ==",\n    "a2V5Mg==",\n];';
+  assert.deepEqual(trustedManifestKeys(source), ["a2V5MQ==", "a2V5Mg=="]);
+  assert.deepEqual(trustedManifestKeys('pub const TRUSTED_MANIFEST_KEYS: &[&str] = &["a2V5MQ=="];'), ["a2V5MQ=="]);
+  assert.throws(() => trustedManifestKeys("nothing here"), /TRUSTED_MANIFEST_KEYS/);
 });
 
 test("platform keys match the app's", () => {

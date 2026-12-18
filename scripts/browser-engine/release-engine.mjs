@@ -21,6 +21,10 @@
  *       FERRYX_ENGINE_SIGNTOOL_CERT may name the Windows certificate thumbprint instead.
  *       On Linux, bundle-engine lays out engine-linux-<arch>/ (ferryx_engine at its root, no
  *       chrome-sandbox) and zips it keeping Unix modes; that archive is used as is.
+ *   bun scripts/browser-engine/release-engine.mjs notarize --dir <dir> --notary-profile <profile>
+ *       Notarizes and staples the signed engine-macos-aarch64.zip a `build` without --notarize
+ *       left in <dir> (a build host with the Developer ID identity but no notary profile), and
+ *       updates engine-macos-aarch64.json to the stapled archive.
  *   bun scripts/browser-engine/release-engine.mjs manifest --dir <dir> --key <file>
  *       Writes <dir>/manifest.json from every engine-<platform>.json in <dir> and signs it into
  *       <dir>/manifest.json.sig. The key path may also come from FERRYX_ENGINE_SIGNING_KEY.
@@ -48,11 +52,23 @@ export const DEFAULT_IDENTITY = "Developer ID Application: Indo Yoon (5DUM8WPB4C
 export const SIGNING_KEY_ENV = "FERRYX_ENGINE_SIGNING_KEY";
 const ENTITLEMENTS_DIR = join(REPO_ROOT, "scripts/browser-engine/entitlements");
 
+function engineInstallSource() {
+  return readFileSync(join(REPO_ROOT, "src-tauri/src/browser/engine_install.rs"), "utf8");
+}
+
 /** The engine version: ENGINE_VERSION in engine_install.rs, which the app pins to. */
-export function engineVersion(source = readFileSync(join(REPO_ROOT, "src-tauri/src/browser/engine_install.rs"), "utf8")) {
+export function engineVersion(source = engineInstallSource()) {
   const match = /pub const ENGINE_VERSION: &str = "([^"]+)";/.exec(source);
   if (!match) throw new Error("ENGINE_VERSION not found in engine_install.rs");
   return match[1];
+}
+
+/** The manifest public keys the app trusts: TRUSTED_MANIFEST_KEYS in engine_install.rs. */
+export function trustedManifestKeys(source = engineInstallSource()) {
+  const block = /pub const TRUSTED_MANIFEST_KEYS: &\[&str\] = &\[([^\]]*)\];/.exec(source);
+  const keys = block ? [...block[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]) : [];
+  if (keys.length === 0) throw new Error("TRUSTED_MANIFEST_KEYS not found in engine_install.rs");
+  return keys;
 }
 
 export function releaseTag(version) {
@@ -243,6 +259,46 @@ function signMac({ appPath, identity, log }) {
   return { codeSigned: true, authority, spctl: spctl.out.trim(), spctlExit: spctl.status };
 }
 
+/**
+ * Notarizes a signed macOS engine that `build` left in `<dir>` (engine-macos-aarch64.zip and its
+ * record), for a build host that has the Developer ID identity but no notary profile: the zip is
+ * submitted, the app unpacked from it is stapled and zipped again, and the record takes the new
+ * sha256, size, Gatekeeper verdict and submission id. The same steps `build --notarize` runs.
+ */
+export async function notarizeBuilt({ dir, notaryProfile, log = console.log }) {
+  if (!notaryProfile) throw new Error("notarize needs --notary-profile <keychain profile>");
+  const recordPath = join(dir, "engine-macos-aarch64.json");
+  const record = JSON.parse(readFileSync(recordPath, "utf8"));
+  if (!record.codeSigned) throw new Error(`${record.file} is not Developer ID signed; notarization would be refused`);
+  if (record.notarization) throw new Error(`${record.file} is already notarized (${record.notarization})`);
+  const zipPath = join(dir, record.file);
+  if (statSync(zipPath).size !== record.size || sha256File(zipPath) !== record.sha256) {
+    throw new Error(`${record.file} changed since it was built`);
+  }
+  const unpackDir = mkdtempSync(join(tmpdir(), "ferryx-engine-notarize-"));
+  try {
+    run("ditto", ["-x", "-k", zipPath, unpackDir]);
+    const appPath = join(unpackDir, "ferryx_engine.app");
+    run("codesign", ["--verify", "--deep", "--strict", appPath]);
+    const notarization = await notarizeMac({ zipPath, appPath, notaryProfile });
+    zipMac(appPath, zipPath);
+    const spctl = run("spctl", ["--assess", "--type", "execute", "-vvv", appPath], { allowFailure: true });
+    log(`spctl: exit ${spctl.status}: ${spctl.out.trim()}`);
+    const updated = {
+      ...record,
+      sha256: sha256File(zipPath),
+      size: statSync(zipPath).size,
+      spctl: spctl.out.trim(),
+      spctlExit: spctl.status,
+      notarization,
+    };
+    writeFileSync(recordPath, `${JSON.stringify(updated, null, 2)}\n`);
+    return updated;
+  } finally {
+    rmSync(unpackDir, { recursive: true, force: true });
+  }
+}
+
 async function notarizeMac({ zipPath, appPath, notaryProfile }) {
   const { submitForNotarization, macExec } = await import("../lib/release-platforms.mjs");
   const result = submitForNotarization({ path: zipPath, notaryProfile, exec: macExec });
@@ -421,6 +477,9 @@ async function main() {
         adhoc: options.adhoc === true,
       }), null, 2));
       break;
+    case "notarize":
+      console.log(JSON.stringify(await notarizeBuilt({ dir: options.dir, notaryProfile: options["notary-profile"] }), null, 2));
+      break;
     case "manifest": {
       const result = writeManifest({ dir: options.dir, keyPath: options.key ?? process.env[SIGNING_KEY_ENV] });
       console.log(JSON.stringify(result.manifest, null, 2));
@@ -435,7 +494,7 @@ async function main() {
       publish({ dir: options.dir, publishFlag: options.publish === true, publicKey: options["public-key"] });
       break;
     default:
-      throw new Error("usage: release-engine.mjs keygen|build|manifest|verify|publish (see the file header)");
+      throw new Error("usage: release-engine.mjs keygen|build|notarize|manifest|verify|publish (see the file header)");
   }
 }
 
