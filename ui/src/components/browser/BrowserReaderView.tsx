@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import { BookOpen, FileText, Loader2, RefreshCw, X } from "lucide-react";
 
 import { browserErrorText } from "../../lib/browserErrorText";
-import { extractBrowserErrorCode } from "../../lib/browserTauri";
+import { extractBrowserErrorCode, focusAppWebview } from "../../lib/browserTauri";
 import { readBrowserArticle, readerLinkUrl, readerViewFromRead, type BrowserReaderView as ReaderView } from "../../lib/browserReader";
 
 type ReaderState =
@@ -45,7 +45,22 @@ export function BrowserReaderView({ browserId, pageUrl, onClose, onOpenLink }: B
   }, [browserId, pageUrl, attempt]);
 
   useEffect(() => {
-    rootRef.current?.focus({ preventScroll: true });
+    // Opened by Mod+Alt+R from a focused page, the page view (a Chromium engine window or a child
+    // webview) keeps OS keyboard focus while hidden under the reader, so neither the same chord
+    // nor Esc would reach Ferryx to close it. The app webview takes the keyboard back first, then
+    // the reader is focused, and focused again once the native focus moved (also when it failed).
+    let cancelled = false;
+    const focusReader = () => rootRef.current?.focus({ preventScroll: true });
+    const nativeFocus = focusAppWebview();
+    focusReader();
+    void nativeFocus
+      .catch(() => undefined)
+      .then(() => {
+        if (!cancelled) focusReader();
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   return (
