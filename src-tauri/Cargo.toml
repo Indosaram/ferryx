@@ -438,6 +438,10 @@ ferryx-hub = { path = "../crates/ferryx-hub", features = ["telegram-stub-api"] }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 wry = { version = "0.55", default-features = false }
 
+# browser::webview2_host tests create WebView2 webviews directly with the wry tauri runs on.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+wry = { version = "0.55", default-features = false }
+
 [profile.release]
 lto = "thin"
 # Parallel LLVM codegen across 16 CGUs while ThinLTO still optimizes across units.

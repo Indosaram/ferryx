@@ -1484,6 +1484,12 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                 }
             };
 
+            #[cfg(target_os = "windows")]
+            let host_hwnd = window_clone.hwnd().ok().map(|hwnd| hwnd.0 as isize);
+            #[cfg(target_os = "windows")]
+            let containers_before = host_hwnd
+                .map(crate::browser::webview2_host::containers)
+                .unwrap_or_default();
             let creation_outcome = match window_clone.add_child(
                 builder,
                 tauri::LogicalPosition { x: pos.x, y: pos.y },
@@ -1626,6 +1632,17 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                 }
                 Err(error) => Err(error.to_string()),
             };
+            // A failed WebView2 create keeps the empty window wry made for it over the app.
+            #[cfg(target_os = "windows")]
+            if let (Err(_), Some(parent)) = (&creation_outcome, host_hwnd) {
+                let destroyed = crate::browser::webview2_host::destroy_leaked_containers(
+                    parent,
+                    &containers_before,
+                );
+                if destroyed > 0 {
+                    tracing::warn!(browser_id = %browser_id, destroyed, "destroyed the empty webview windows of a failed create");
+                }
+            }
             let _ = creation_sender.send(creation_outcome);
         });
 

@@ -62,6 +62,7 @@ pub mod tests;
 pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod webview_download;
+pub mod webview2_host;
 
 pub use bridge::{TrustedAction, TrustedBridgeKind};
 pub use cookies::{cookie_from_imported, parse_cookie_file, ImportedCookie};
