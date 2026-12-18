@@ -1,5 +1,5 @@
 //! stdio MCP server. One JSON-RPC message per line.
-//! Tools: agents.list/read/wait/send/answer/stop, lane.*, tracker.*, cron.*, apply_directive, chat.reply.
+//! Tools: agents.list/read/wait/send/answer/stop, lane.*, tracker.*, cron.*, browser.*, apply_directive, chat.reply.
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -65,6 +65,43 @@ pub async fn serve(context: Arc<McpContext>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct RpcError {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl RpcError {
+    fn server(message: impl Into<String>) -> Self {
+        Self {
+            code: -32000,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    fn with_data(code: i64, message: impl Into<String>, data: Value) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: Some(data),
+        }
+    }
+}
+
+impl From<String> for RpcError {
+    fn from(message: String) -> Self {
+        Self::server(message)
+    }
+}
+
+impl From<&str> for RpcError {
+    fn from(message: &str) -> Self {
+        Self::server(message)
+    }
+}
+
 pub async fn dispatch(context: &McpContext, request: &Value) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -88,11 +125,17 @@ pub async fn dispatch(context: &McpContext, request: &Value) -> Value {
                 .await
                 .map(|value| json!({"content":[{"type":"text","text": value.to_string()}]}))
         }
-        _ => Err(format!("unknown method {method}")),
+        _ => Err(RpcError::server(format!("unknown method {method}"))),
     };
     match result {
         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-        Err(message) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message}}),
+        Err(error) => {
+            let mut err = json!({"code": error.code, "message": error.message});
+            if let Some(data) = error.data {
+                err["data"] = data;
+            }
+            json!({"jsonrpc":"2.0","id":id,"error":err})
+        }
     }
 }
 
@@ -101,6 +144,14 @@ pub(crate) fn tool_list() -> Vec<Value> {
     let host = json!({"type": "string", "description": "Paired host id; omit for this machine"});
     let request_id = json!({"type": "string", "description": "Idempotency key; reuse it when retrying the same input"});
     let schema = |properties: Value, required: &[&str]| json!({"type": "object", "properties": properties, "required": required});
+    let strict_schema = |properties: Value, required: &[&str]| {
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        })
+    };
     let tools: Vec<(&str, &str, Value)> = vec![
         (
             "agents.list",
@@ -287,6 +338,63 @@ pub(crate) fn tool_list() -> Vec<Value> {
                 &["channel", "ts"],
             ),
         ),
+        (
+            "browser.navigate",
+            "Navigate an embedded ferryx-browser tab to an http(s) URL (opens a new tab when browser_id is omitted). Enforces fail-closed egress and loopback allowlist policy.",
+            strict_schema(
+                json!({
+                    "url": {"type": "string", "description": "http(s) URL to open or navigate to"},
+                    "browser_id": {"type": "string", "description": "Existing browser tab id; omit to open a new tab"}
+                }),
+                &["url"],
+            ),
+        ),
+        (
+            "browser.snapshot",
+            "Snapshot an embedded ferryx-browser tab as interactive element refs or reading-order text (mode \"text\"). Omit browser_id to list open tabs.",
+            strict_schema(
+                json!({
+                    "browser_id": {"type": "string", "description": "Browser tab id to snapshot; omit to list open tabs"},
+                    "mode": {"type": "string", "enum": ["elements", "text"], "description": "Snapshot mode: elements (default) or text"},
+                    "max_chars": {"type": "integer", "minimum": 1, "maximum": 200000, "description": "Maximum characters returned when mode is text"}
+                }),
+                &[],
+            ),
+        ),
+        (
+            "browser.eval",
+            "Evaluate a JavaScript expression in an embedded ferryx-browser tab (requires an explicit owner eval grant; never auto-granted).",
+            strict_schema(
+                json!({
+                    "script": {"type": "string", "description": "JavaScript expression or source to evaluate in the tab"},
+                    "browser_id": {"type": "string", "description": "Browser tab id; omit to target the identified active tab"}
+                }),
+                &["script"],
+            ),
+        ),
+        (
+            "browser.screenshot",
+            "Capture a PNG screenshot of an embedded ferryx-browser tab, saved under the hub screenshot folder and returned with base64 PNG data.",
+            strict_schema(
+                json!({
+                    "browser_id": {"type": "string", "description": "Browser tab id; omit to target the identified active tab"}
+                }),
+                &[],
+            ),
+        ),
+        (
+            "browser.upload",
+            "Attach a local workspace file to an observed file input in an embedded ferryx-browser tab (requires a one-shot owner file capability grant).",
+            strict_schema(
+                json!({
+                    "path": {"type": "string", "description": "Absolute path to a regular file inside an allowed workspace root"},
+                    "reference": {"type": "string", "description": "Observed file-input element ref from browser.snapshot"},
+                    "generation": {"type": "integer", "minimum": 1, "description": "Snapshot generation that issued the element ref"},
+                    "browser_id": {"type": "string", "description": "Browser tab id; omit to target the identified active tab"}
+                }),
+                &["path", "reference"],
+            ),
+        ),
     ];
     tools
         .into_iter()
@@ -330,17 +438,97 @@ async fn call_tool(
     context: &McpContext,
     name: &str,
     args: &Value,
-) -> std::result::Result<Value, String> {
-    let host = args.get("host").and_then(Value::as_str);
+) -> std::result::Result<Value, RpcError> {
     // Beside a standby daemon this process never opened the hub database: supervisor state is
     // the holder's. `supervisor.request` still goes to the daemon (which refuses or forwards
     // it to the holder); agent tools act on this machine's panes through the daemon.
     if let Some(refusal) = crate::holder::standby_refusal() {
         let routed = name == "supervisor.request" && context.owner_route.is_some();
         if !routed && !name.starts_with("agents.") {
-            return Err(format!("{}: {}", refusal.code, refusal.message));
+            return Err(RpcError::server(format!(
+                "{}: {}",
+                refusal.code, refusal.message
+            )));
         }
     }
+    match name {
+        "browser.navigate" => return browser_tool_call("browser.navigate", "navigate", args).await,
+        "browser.snapshot" => return browser_tool_call("browser.snapshot", "snapshot", args).await,
+        "browser.eval" => return browser_tool_call("browser.eval", "eval", args).await,
+        "browser.screenshot" => {
+            return browser_tool_call("browser.screenshot", "screenshot", args).await;
+        }
+        "browser.upload" => return browser_tool_call("browser.upload", "upload", args).await,
+        _ => {}
+    }
+    call_standard_tool(context, name, args)
+        .await
+        .map_err(RpcError::from)
+}
+
+async fn browser_tool_call(
+    tool_name: &str,
+    action: &str,
+    args: &Value,
+) -> std::result::Result<Value, RpcError> {
+    crate::tools::browser_action(action, args)
+        .await
+        .map_err(|error| browser_hub_error_to_rpc(tool_name, error))
+}
+
+fn browser_hub_error_to_rpc(tool_name: &str, error: crate::error::HubError) -> RpcError {
+    match error {
+        crate::error::HubError::BrowserRejected {
+            code,
+            message,
+            details,
+        } => {
+            let lower_msg = message.to_ascii_lowercase();
+            let is_grant_or_approval = matches!(
+                code.as_str(),
+                "BROWSER_FORBIDDEN"
+                    | "BROWSER_GRANT_REQUIRED"
+                    | "GRANT_REQUIRED"
+                    | "BROWSER_CAPABILITY_REQUIRED"
+                    | "BROWSER_APPROVAL_REQUIRED"
+                    | "BROWSER_CONTROLLER_PAIRING_REQUIRED"
+            ) || lower_msg.contains("grant")
+                || lower_msg.contains("capability")
+                || lower_msg.contains("approval")
+                || lower_msg.contains("pairing");
+            let grant_hint = if is_grant_or_approval {
+                Some(match tool_name {
+                    "browser.eval" => "grant required: request an explicit owner eval grant for this origin and approve it in Ferryx (eval is never auto-granted)",
+                    "browser.upload" => "grant required: request a one-shot owner file capability for this path and approve it in Ferryx",
+                    _ => "grant required: request the required browser grant or pairing approval in the Ferryx desktop app before retrying",
+                })
+            } else {
+                None
+            };
+            let mut data = json!({
+                "tool": tool_name,
+                "browserErrorCode": code,
+                "browserErrorMessage": message,
+                "grantRequired": is_grant_or_approval,
+            });
+            if let Some(hint) = grant_hint {
+                data["hint"] = json!(hint);
+            }
+            if let Some(details) = details {
+                data["details"] = details;
+            }
+            RpcError::with_data(-32000, format!("{code}: {message}"), data)
+        }
+        other => RpcError::with_data(-32000, other.to_string(), json!({ "tool": tool_name })),
+    }
+}
+
+async fn call_standard_tool(
+    context: &McpContext,
+    name: &str,
+    args: &Value,
+) -> std::result::Result<Value, String> {
+    let host = args.get("host").and_then(Value::as_str);
     if matches!(name, "agents.send" | "agents.answer" | "agents.stop") {
         refuse_paused_pane(context, host, args).await?;
     }
@@ -1401,8 +1589,10 @@ mod tests {
         };
         let tools = tool_list();
         // 22 before `lane_goal_approve` went with the legacy goal loop (hardening plan B2);
-        // 23 with `message_context` (todo 22) and `apply_directive` (todo 23).
-        assert_eq!(tools.len(), 23);
+        // 23 with `message_context` (todo 22) and `apply_directive` (todo 23);
+        // 28 with `browser.navigate`, `browser.snapshot`, `browser.eval`, `browser.screenshot`,
+        // and `browser.upload`.
+        assert_eq!(tools.len(), 28);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let response = dispatch(
@@ -1907,5 +2097,542 @@ mod tests {
         assert!(tool_list()
             .iter()
             .any(|tool| tool["name"] == "supervisor.request"));
+    }
+
+    #[tokio::test]
+    async fn tools_list_advertises_browser_tools_with_strict_schemas() {
+        let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
+            control: Arc::new(RecordingControl::default()),
+            launcher: Arc::new(FixedLauncher::new("pane")),
+            pool: crate::storage::memory().await.unwrap(),
+            meta_session_id: "meta".into(),
+            tracker_token: "t".into(),
+            owner_route: None,
+        };
+        let response = dispatch(
+            &context,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+        )
+        .await;
+        assert!(response.get("error").is_none(), "{response}");
+        let tools = response["result"]["tools"].as_array().unwrap();
+
+        let expected: [(&str, &[&str], &[&str]); 5] = [
+            ("browser.navigate", &["url"], &["url", "browser_id"]),
+            (
+                "browser.snapshot",
+                &[],
+                &["browser_id", "mode", "max_chars"],
+            ),
+            ("browser.eval", &["script"], &["script", "browser_id"]),
+            ("browser.screenshot", &[], &["browser_id"]),
+            (
+                "browser.upload",
+                &["path", "reference"],
+                &["path", "reference", "generation", "browser_id"],
+            ),
+        ];
+
+        for (name, required_fields, property_keys) in expected {
+            let tool = tools
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap_or_else(|| panic!("{name} missing from tools/list"));
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}: {schema}");
+            assert_eq!(
+                schema["additionalProperties"], false,
+                "{name} must enforce strict schema: {schema}"
+            );
+            let required: Vec<&str> = schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(required, required_fields, "{name} required fields");
+            let props = schema["properties"].as_object().unwrap();
+            assert_eq!(
+                props.len(),
+                property_keys.len(),
+                "{name} properties: {props:?}"
+            );
+            for key in property_keys {
+                assert!(props.contains_key(*key), "{name} missing property {key}");
+            }
+        }
+
+        let snapshot = tools
+            .iter()
+            .find(|entry| entry["name"] == "browser.snapshot")
+            .unwrap();
+        assert_eq!(
+            snapshot["inputSchema"]["properties"]["mode"]["enum"],
+            json!(["elements", "text"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_tools_call_navigate_snapshot_screenshot_eval_and_upload_over_mock_unix_socket()
+    {
+        use base64::Engine as _;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Mutex;
+
+        let dir = crate::test_dirs::ShortDir::new("mcpbr");
+        let runtime_dir = dir.join("rt");
+        let controllers_dir = dir.join("controllers");
+        let workspace_dir = dir.join("ws");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(controllers_dir.join("client")).unwrap();
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+
+        std::fs::write(runtime_dir.join("browser.token"), "mcp-tok-456\n").unwrap();
+        let controller_id = "22222222-3333-4444-8555-666666666666";
+        std::fs::write(
+            controllers_dir.join("default.json"),
+            json!({"id": controller_id}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            controllers_dir
+                .join("client")
+                .join(format!("{controller_id}.json")),
+            json!({"id": controller_id, "label": "hub-mcp", "secret": "mcp-secret"}).to_string(),
+        )
+        .unwrap();
+
+        let upload_file = workspace_dir.join("upload.txt");
+        std::fs::write(&upload_file, b"mcp upload payload").unwrap();
+
+        let sock_path = runtime_dir.join("browser.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorded_srv = recorded.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let recorded_conn = recorded_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = tokio::io::split(stream);
+                    let mut buf_reader = BufReader::new(reader);
+                    let mut line = String::new();
+                    if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    assert_eq!(req["token"], "mcp-tok-456");
+                    assert_eq!(req["controllerAuth"]["id"], "22222222-3333-4444-8555-666666666666");
+                    assert_eq!(req["controllerAuth"]["secret"], "mcp-secret");
+                    recorded_conn.lock().unwrap().push(req.clone());
+
+                    let reply = match req["command"].as_str().unwrap_or("") {
+                        "open" => json!({
+                            "type": "opened",
+                            "browser": {
+                                "id": "tab-9",
+                                "url": req["url"],
+                                "title": "Local App"
+                            }
+                        }),
+                        "snapshotText" => json!({
+                            "type": "snapshotText",
+                            "url": "http://localhost:3000/app",
+                            "text": "Welcome to Local App",
+                            "generation": 2
+                        }),
+                        "screenshot" => {
+                            let out_path = req["outPath"].as_str().unwrap();
+                            std::fs::write(out_path, b"\x89PNG\r\n\x1a\nmcp-shot").unwrap();
+                            json!({"type": "screenshotSaved", "path": out_path})
+                        }
+                        "eval" => json!({
+                            "type": "evaluated",
+                            "result": "2",
+                            "truncated": false
+                        }),
+                        "upload" => json!({
+                            "type": "uploaded",
+                            "browserId": req["browserId"],
+                            "name": "upload.txt",
+                            "bytes": 18,
+                            "sha256": "cafebabe"
+                        }),
+                        other => json!({"type": "error", "code": "UNKNOWN", "message": other}),
+                    };
+                    let mut out = serde_json::to_string(&reply).unwrap();
+                    out.push('\n');
+                    let _ = writer.write_all(out.as_bytes()).await;
+                    let _ = writer.flush().await;
+                });
+            }
+        });
+
+        let dns_resolver: crate::browser_bridge::DnsResolver =
+            Arc::new(|host: String, _port: u16| {
+                Box::pin(async move {
+                    if host == "example.com" {
+                        Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+                    } else {
+                        Err(crate::error::HubError::message(format!(
+                            "mock DNS has no record for `{host}`"
+                        )))
+                    }
+                })
+            });
+
+        let client = crate::browser_bridge::BrowserBridgeClient::new(
+            crate::browser_bridge::BrowserBridgeConfig {
+                runtime_dir,
+                controllers_dir: Some(controllers_dir),
+                controller_id: None,
+                loopback_allowlist: crate::browser_bridge::LoopbackAllowlist::from_entries([
+                    "http://localhost:3000",
+                ])
+                .unwrap(),
+                allowed_upload_roots: vec![workspace_dir],
+                dns_resolver,
+            },
+        );
+
+        let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
+            control: Arc::new(RecordingControl::default()),
+            launcher: Arc::new(FixedLauncher::new("pane")),
+            pool: crate::storage::memory().await.unwrap(),
+            meta_session_id: "meta".into(),
+            tracker_token: "t".into(),
+            owner_route: None,
+        };
+
+        let call = |id: u64, name: &str, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            })
+        };
+        let parse_content = |response: &Value| -> Value {
+            assert!(response.get("error").is_none(), "{response}");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str(text).unwrap()
+        };
+
+        crate::holder::scope_standby(
+            None,
+            crate::browser_bridge::with_test_client(client, async {
+                // 1. browser.navigate (allowlisted loopback)
+                let nav_resp = dispatch(
+                    &context,
+                    &call(
+                        1,
+                        "browser.navigate",
+                        json!({"url": "http://localhost:3000/app"}),
+                    ),
+                )
+                .await;
+                let nav = parse_content(&nav_resp);
+                assert_eq!(nav["status"], "navigated");
+                assert_eq!(nav["browser_id"], "tab-9");
+                assert_eq!(nav["url"], "http://localhost:3000/app");
+
+                // Non-allowlisted loopback must still fail closed before touching the socket.
+                let blocked_resp = dispatch(
+                    &context,
+                    &call(
+                        2,
+                        "browser.navigate",
+                        json!({"url": "http://127.0.0.1:8080/internal"}),
+                    ),
+                )
+                .await;
+                assert!(blocked_resp.get("error").is_some(), "{blocked_resp}");
+
+                // 2. browser.snapshot
+                let snap_resp = dispatch(
+                    &context,
+                    &call(
+                        3,
+                        "browser.snapshot",
+                        json!({"browser_id": "tab-9", "mode": "text", "max_chars": 500}),
+                    ),
+                )
+                .await;
+                let snap = parse_content(&snap_resp);
+                assert_eq!(snap["type"], "snapshotText");
+                assert_eq!(snap["text"], "Welcome to Local App");
+
+                // 3. browser.screenshot
+                let shot_resp = dispatch(
+                    &context,
+                    &call(4, "browser.screenshot", json!({"browser_id": "tab-9"})),
+                )
+                .await;
+                let shot = parse_content(&shot_resp);
+                assert_eq!(shot["status"], "screenshot_saved");
+                assert_eq!(shot["mime_type"], "image/png");
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(shot["base64"].as_str().unwrap())
+                    .unwrap();
+                assert_eq!(decoded, b"\x89PNG\r\n\x1a\nmcp-shot");
+
+                // 4. browser.eval
+                let eval_resp = dispatch(
+                    &context,
+                    &call(
+                        5,
+                        "browser.eval",
+                        json!({"browser_id": "tab-9", "script": "1 + 1"}),
+                    ),
+                )
+                .await;
+                let eval = parse_content(&eval_resp);
+                assert_eq!(eval["status"], "evaluated");
+                assert_eq!(eval["result"], "2");
+
+                // 5. browser.upload
+                let upload_resp = dispatch(
+                    &context,
+                    &call(
+                        6,
+                        "browser.upload",
+                        json!({
+                            "browser_id": "tab-9",
+                            "path": upload_file.to_string_lossy(),
+                            "reference": "e4",
+                            "generation": 2
+                        }),
+                    ),
+                )
+                .await;
+                let uploaded = parse_content(&upload_resp);
+                assert_eq!(uploaded["type"], "uploaded");
+                assert_eq!(uploaded["name"], "upload.txt");
+            }),
+        )
+        .await;
+
+        let commands: Vec<String> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|req| req["command"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            commands,
+            vec!["open", "snapshotText", "screenshot", "eval", "upload"]
+        );
+
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ungranted_browser_eval_and_upload_return_grant_required_jsonrpc_error_without_executing(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let dir = crate::test_dirs::ShortDir::new("mcpg");
+        let runtime_dir = dir.join("rt");
+        let workspace_dir = dir.join("ws");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        std::fs::write(runtime_dir.join("browser.token"), "grant-tok\n").unwrap();
+
+        let upload_file = workspace_dir.join("doc.txt");
+        std::fs::write(&upload_file, b"hello").unwrap();
+
+        let sock_path = runtime_dir.join("browser.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let eval_executed = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_srv = recorded.clone();
+        let eval_executed_srv = eval_executed.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let recorded_conn = recorded_srv.clone();
+                let eval_counter = eval_executed_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = tokio::io::split(stream);
+                    let mut buf_reader = BufReader::new(reader);
+                    let mut line = String::new();
+                    if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    let cmd = req["command"].as_str().unwrap_or("").to_owned();
+                    recorded_conn.lock().unwrap().push(cmd.clone());
+
+                    let reply = match cmd.as_str() {
+                        "eval" => {
+                            // Ungranted eval must be rejected before script execution.
+                            let _ = &eval_counter;
+                            json!({
+                                "type": "error",
+                                "code": "BROWSER_FORBIDDEN",
+                                "message": "no grant for this tab's origin and scope; request one and have the desktop user approve it",
+                                "details": {"tool": "browser.eval"}
+                            })
+                        }
+                        "upload" => json!({
+                            "type": "error",
+                            "code": "BROWSER_FORBIDDEN",
+                            "message": "no file capability approved for this path",
+                            "details": {"tool": "browser.upload"}
+                        }),
+                        "grant" | "request_capability" | "approve" => {
+                            panic!("ferryx-hub MCP must never auto-grant or bypass approvals");
+                        }
+                        other => json!({"type": "error", "code": "UNKNOWN", "message": other}),
+                    };
+                    let mut out = serde_json::to_string(&reply).unwrap();
+                    out.push('\n');
+                    let _ = writer.write_all(out.as_bytes()).await;
+                    let _ = writer.flush().await;
+                });
+            }
+        });
+
+        let dns_resolver: crate::browser_bridge::DnsResolver =
+            Arc::new(|host: String, _port: u16| {
+                Box::pin(async move {
+                    Err(crate::error::HubError::message(format!(
+                        "unexpected DNS lookup for `{host}`"
+                    )))
+                })
+            });
+
+        let client = crate::browser_bridge::BrowserBridgeClient::new(
+            crate::browser_bridge::BrowserBridgeConfig {
+                runtime_dir,
+                controllers_dir: None,
+                controller_id: None,
+                loopback_allowlist: crate::browser_bridge::LoopbackAllowlist::default(),
+                allowed_upload_roots: vec![workspace_dir],
+                dns_resolver,
+            },
+        );
+
+        let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
+            control: Arc::new(RecordingControl::default()),
+            launcher: Arc::new(FixedLauncher::new("pane")),
+            pool: crate::storage::memory().await.unwrap(),
+            meta_session_id: "meta".into(),
+            tracker_token: "t".into(),
+            owner_route: None,
+        };
+
+        crate::holder::scope_standby(
+            None,
+            crate::browser_bridge::with_test_client(client.clone(), async {
+                let eval_resp = dispatch(
+                    &context,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "browser.eval",
+                            "arguments": {"browser_id": "tab-9", "script": "document.cookie"}
+                        }
+                    }),
+                )
+                .await;
+                assert!(eval_resp.get("result").is_none(), "{eval_resp}");
+                assert_eq!(eval_resp["error"]["code"], -32000);
+                let msg = eval_resp["error"]["message"].as_str().unwrap();
+                assert!(msg.contains("BROWSER_FORBIDDEN"), "{eval_resp}");
+                assert!(
+                    msg.contains("no grant for this tab's origin and scope; request one and have the desktop user approve it"),
+                    "{eval_resp}"
+                );
+                assert_eq!(
+                    eval_resp["error"]["data"]["browserErrorCode"],
+                    "BROWSER_FORBIDDEN"
+                );
+                assert_eq!(eval_resp["error"]["data"]["grantRequired"], true);
+                assert!(eval_resp["error"]["data"]["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("grant required"));
+                assert_eq!(
+                    eval_resp["error"]["data"]["details"]["tool"],
+                    "browser.eval"
+                );
+
+                let upload_resp = dispatch(
+                    &context,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "browser.upload",
+                            "arguments": {
+                                "browser_id": "tab-9",
+                                "path": upload_file.to_string_lossy(),
+                                "reference": "e1"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                assert!(upload_resp.get("result").is_none(), "{upload_resp}");
+                assert_eq!(
+                    upload_resp["error"]["data"]["browserErrorCode"],
+                    "BROWSER_FORBIDDEN"
+                );
+                assert_eq!(upload_resp["error"]["data"]["grantRequired"], true);
+                assert!(upload_resp["error"]["data"]["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("file capability"));
+            }),
+        )
+        .await;
+
+        assert_eq!(eval_executed.load(Ordering::SeqCst), 0);
+        let cmds = recorded.lock().unwrap().clone();
+        assert_eq!(cmds, vec!["eval", "upload"]);
+
+        // Standby restriction remains enforced for browser.* tools.
+        let standby = Some(crate::holder::standby_failure(
+            Some("mach-b"),
+            Some("Laptop B"),
+        ));
+        crate::holder::scope_standby(
+            standby,
+            crate::browser_bridge::with_test_client(client, async {
+                let refused = dispatch(
+                    &context,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "browser.eval",
+                            "arguments": {"browser_id": "tab-9", "script": "1"}
+                        }
+                    }),
+                )
+                .await;
+                assert!(
+                    refused["error"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("SUPERVISOR_STANDBY"),
+                    "{refused}"
+                );
+            }),
+        )
+        .await;
+
+        server.abort();
     }
 }

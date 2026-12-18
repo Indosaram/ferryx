@@ -10,6 +10,11 @@ use crate::error::{HubError, Result};
 
 pub const NAMES: &[&str] = &[
     "browser",
+    "browser.eval",
+    "browser.navigate",
+    "browser.screenshot",
+    "browser.snapshot",
+    "browser.upload",
     "cron",
     "file",
     "mcp",
@@ -40,8 +45,28 @@ pub async fn dispatch(
         "skills" => Ok(json!({"skills": list_skills(skills_root(args))})),
         "mcp" => mcp_list(pool).await,
         "browser" => crate::browser::execute(args).await,
+        "browser.navigate" => browser_action("navigate", args).await,
+        "browser.snapshot" => browser_action("snapshot", args).await,
+        "browser.eval" => browser_action("eval", args).await,
+        "browser.screenshot" => browser_action("screenshot", args).await,
+        "browser.upload" => browser_action("upload", args).await,
         other => Err(HubError::message(format!("unknown gateway tool: {other}"))),
     }
+}
+
+/// Delegates a dot-separated `browser.<action>` tool call to [`crate::browser_bridge`].
+pub(crate) async fn browser_action(action: &str, args: &Value) -> Result<Value> {
+    let mut payload = match args {
+        Value::Object(map) => map.clone(),
+        Value::Null => serde_json::Map::new(),
+        _ => {
+            return Err(HubError::message(format!(
+                "browser.{action} arguments must be a JSON object"
+            )));
+        }
+    };
+    payload.insert("action".to_owned(), Value::String(action.to_owned()));
+    crate::browser_bridge::execute(&Value::Object(payload)).await
 }
 
 pub async fn run_allowed(command: &str, approved: bool) -> Result<String> {
@@ -302,10 +327,20 @@ mod tests {
         let jobs = dispatch(&pool, "cron", &json!({}), true).await.unwrap();
         assert_eq!(jobs["jobs"][0]["id"], "daily");
         let mcp = dispatch(&pool, "mcp", &json!({}), true).await.unwrap();
-        assert!(mcp["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|name| name == "agents.list"));
+        let mcp_tools = mcp["tools"].as_array().unwrap();
+        assert!(mcp_tools.iter().any(|name| name == "agents.list"));
+        for tool in [
+            "browser.navigate",
+            "browser.snapshot",
+            "browser.eval",
+            "browser.screenshot",
+            "browser.upload",
+        ] {
+            assert!(NAMES.contains(&tool), "{tool} missing from NAMES");
+            assert!(
+                mcp_tools.iter().any(|name| name == tool),
+                "{tool} missing from mcp tools list"
+            );
+        }
     }
 }

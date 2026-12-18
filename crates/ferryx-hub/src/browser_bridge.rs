@@ -922,14 +922,19 @@ impl BrowserBridgeClient {
             let code = parsed
                 .get("code")
                 .and_then(Value::as_str)
-                .unwrap_or("BROWSER_ERROR");
+                .unwrap_or("BROWSER_ERROR")
+                .to_owned();
             let message = parsed
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("ferryx-browser rejected request");
-            return Err(HubError::message(format!(
-                "ferryx-browser error ({code}): {message}"
-            )));
+                .unwrap_or("ferryx-browser rejected request")
+                .to_owned();
+            let details = parsed.get("details").cloned().filter(|v| !v.is_null());
+            return Err(HubError::BrowserRejected {
+                code,
+                message,
+                details,
+            });
         }
         Ok(parsed)
     }
@@ -1020,6 +1025,7 @@ where
 fn extract_browser_id(args: &Value) -> Option<String> {
     args.get("browser_id")
         .or_else(|| args.get("browserId"))
+        .or_else(|| args.get("tab_id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -1060,8 +1066,26 @@ fn create_private_dir(dir: &Path) -> Result<()> {
     })
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_CLIENT: BrowserBridgeClient;
+}
+
+/// Runs `future` with `client` as the bridge client used by [`execute`] in this task (tests).
+#[cfg(test)]
+pub async fn with_test_client<F: Future>(
+    client: BrowserBridgeClient,
+    future: F,
+) -> F::Output {
+    TEST_CLIENT.scope(client, future).await
+}
+
 /// Executes one hub browser action using the default environment-configured bridge.
 pub async fn execute(args: &Value) -> Result<Value> {
+    #[cfg(test)]
+    if let Ok(client) = TEST_CLIENT.try_with(Clone::clone) {
+        return client.execute(args).await;
+    }
     let client = BrowserBridgeClient::from_env()?;
     client.execute(args).await
 }
