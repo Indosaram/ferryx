@@ -1,8 +1,8 @@
 use std::{collections::HashMap, convert::Infallible, net::SocketAddr, time::Duration};
 
 use ferryx_rd_proto::{
-    decode_relay_frame, encode_relay_frame, relay_host_id_ok, relay_register_token, RelayControl,
-    RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP, RELAY_HEARTBEAT_SECS,
+    decode_relay_frame, encode_relay_frame, relay_host_id_ok, relay_register_token, relay_token,
+    RelayControl, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP, RELAY_HEARTBEAT_SECS,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -13,7 +13,7 @@ use tokio::{
     },
     sync::mpsc,
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
 /// The relay sends a heartbeat every `RELAY_HEARTBEAT_SECS`; nothing received for
@@ -141,20 +141,19 @@ async fn serve_registration(
     config: &HostRelayConfig,
     read_deadline: Duration,
 ) -> Result<Infallible, String> {
-    let url = register_url(&config.url);
-    let (mut socket, _) = connect_async(&url)
-        .await
-        .map_err(|error| error.to_string())?;
     let token = relay_register_token(&config.secret, &config.host_id);
-    let register = serde_json::to_string(&RelayControl::Register {
-        host_id: config.host_id.clone(),
-        token,
-    })
-    .map_err(|error| error.to_string())?;
-    socket
-        .send(Message::Text(register.into()))
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut socket = match register(config, token, read_deadline).await? {
+        Some(socket) => socket,
+        // COMPAT: a relay from before role-separated tokens accepts only the connect token on
+        // `/register`. Remove this retry together with the relay's legacy-token arm.
+        None => {
+            tracing::info!("relay refused the registration token; retrying with the legacy token");
+            let legacy = relay_token(&config.secret, &config.host_id);
+            register(config, legacy, read_deadline)
+                .await?
+                .ok_or_else(|| "relay refused the registration as unauthorized".to_owned())?
+        }
+    };
     // Bounded so a stalled relay socket cannot queue video without limit: UDP
     // media is dropped when full (ordinary datagram loss), TCP frames wait.
     // Replies produced by this loop go straight to the socket, never through
@@ -255,6 +254,68 @@ struct SessionEnd {
 }
 
 const OUTBOUND_CAPACITY: usize = 256;
+
+type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Opens a relay socket and registers with `token`. Waits (up to `read_deadline`) for the
+/// relay's answer: the registered socket, `None` when the relay refused the token as
+/// unauthorized, or an error for anything else.
+async fn register(
+    config: &HostRelayConfig,
+    token: String,
+    read_deadline: Duration,
+) -> Result<Option<RelaySocket>, String> {
+    let url = register_url(&config.url);
+    let (mut socket, _) = connect_async(&url)
+        .await
+        .map_err(|error| error.to_string())?;
+    let request = serde_json::to_string(&RelayControl::Register {
+        host_id: config.host_id.clone(),
+        token,
+    })
+    .map_err(|error| error.to_string())?;
+    socket
+        .send(Message::Text(request.into()))
+        .await
+        .map_err(|error| error.to_string())?;
+    let answer = match tokio::time::timeout(read_deadline, first_control(&mut socket)).await {
+        Ok(answer) => answer?,
+        Err(_) => {
+            let waited = read_deadline.as_millis();
+            return Err(format!("relay did not answer the registration within {waited} ms"));
+        }
+    };
+    match answer {
+        RelayControl::Registered { .. } => Ok(Some(socket)),
+        RelayControl::Error { code, .. } if code == "unauthorized" => Ok(None),
+        RelayControl::Error { code, message } => {
+            Err(format!("relay refused the registration: {code}: {message}"))
+        }
+        other => Err(format!("unexpected relay answer to registration: {other:?}")),
+    }
+}
+
+/// The first control message the relay sends, answering pings on the way.
+async fn first_control(socket: &mut RelaySocket) -> Result<RelayControl, String> {
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Text(text))) => {
+                return serde_json::from_str(&text).map_err(|error| error.to_string());
+            }
+            Some(Ok(Message::Ping(payload))) => {
+                socket
+                    .send(Message::Pong(payload))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Some(Ok(Message::Close(_))) | None => {
+                return Err("relay closed the socket before registering".to_owned());
+            }
+            Some(Err(error)) => return Err(error.to_string()),
+            Some(Ok(_)) => {}
+        }
+    }
+}
 
 fn session_closed(session_id: &str, reason: &str) -> Result<Message, String> {
     let text = serde_json::to_string(&RelayControl::SessionClosed {
@@ -535,6 +596,68 @@ mod tests {
         assert!(result.is_err());
         let _ = done_tx.send(());
         peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_registration_token_is_retried_once_with_the_legacy_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // An older relay: it refuses the registration token and accepts the connect token.
+        let peer = tokio::spawn(async move {
+            let mut presented = Vec::new();
+            for answer in [
+                RelayControl::Error {
+                    code: "unauthorized".into(),
+                    message: "invalid token".into(),
+                },
+                RelayControl::Registered {
+                    host_id: "old-relay-host".into(),
+                },
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+                    panic!("expected registration");
+                };
+                let RelayControl::Register { token, .. } =
+                    serde_json::from_str::<RelayControl>(&text).unwrap()
+                else {
+                    panic!("expected registration");
+                };
+                presented.push(token);
+                let answer = serde_json::to_string(&answer).unwrap();
+                socket.send(Message::Text(answer.into())).await.unwrap();
+                // Closing ends the registration loop, so `serve_registration` returns.
+                let _ = socket.close(None).await;
+            }
+            presented
+        });
+        let config = HostRelayConfig {
+            url: format!("ws://{address}"),
+            host_id: "old-relay-host".into(),
+            secret: b"secret".to_vec(),
+            local_tcp: address,
+            local_udp: address,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_registration(&config, READ_DEADLINE),
+        )
+        .await
+        .expect("the closed relay socket must end the registration");
+        let error = result.expect_err("a registration never ends successfully");
+        assert!(
+            !error.contains("refused"),
+            "the legacy token registered and served until the relay closed: {error}"
+        );
+        let presented = peer.await.unwrap();
+        assert_eq!(
+            presented,
+            [
+                relay_register_token(b"secret", "old-relay-host"),
+                relay_token(b"secret", "old-relay-host"),
+            ]
+        );
     }
 
     #[tokio::test]

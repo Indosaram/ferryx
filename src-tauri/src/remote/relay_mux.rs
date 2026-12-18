@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -39,9 +39,16 @@ pub const RELAY_MUX_MAX_CHANNELS: usize = 1024;
 pub const RELAY_MUX_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const RELAY_MUX_PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const RELAY_MUX_SILENCE_LIMIT: Duration = Duration::from_secs(45);
-/// Frames buffered toward one gateway connection. A gateway that leaves them all unread has
-/// stopped reading, and its channel is reset rather than stalling the mux read loop.
-const CHANNEL_INBOUND_SLOTS: usize = 256;
+/// Bytes buffered toward one gateway connection before it counts as behind. A gateway that is
+/// behind keeps its channel while it still drains (a large paste into a slow reader); one that
+/// takes nothing for `CHANNEL_INBOUND_STALL`, or falls `CHANNEL_INBOUND_MAX` behind, has
+/// stopped reading and its channel is reset. The mux read loop never waits on either, so Pong
+/// and every other channel keep flowing.
+const CHANNEL_INBOUND_BUDGET: usize = 4 * 1024 * 1024;
+/// Hard per-channel bound on bytes queued toward a gateway; reaching it resets the channel.
+const CHANNEL_INBOUND_MAX: usize = 2 * CHANNEL_INBOUND_BUDGET;
+/// How long a gateway over `CHANNEL_INBOUND_BUDGET` may go without taking any bytes.
+const CHANNEL_INBOUND_STALL: Duration = Duration::from_secs(10);
 /// Bytes one channel may hold in the outbound queue before its gateway reader waits for the
 /// writer to drain them, so a slow relay cannot grow the daemon's memory without bound.
 const CHANNEL_OUTBOUND_BUDGET: usize = 1024 * 1024;
@@ -290,8 +297,53 @@ impl Drop for AbortOnDrop {
 
 /// One open server-side channel: the input to its gateway connection and the task serving it.
 struct InboundChannel {
-    sender: mpsc::Sender<Vec<u8>>,
+    sender: mpsc::UnboundedSender<Vec<u8>>,
+    load: Arc<InboundLoad>,
+    /// While over budget: the `written` total last seen and when it was first seen.
+    behind_since: Option<(u64, Instant)>,
     task: Option<tokio::task::AbortHandle>,
+}
+
+/// Bytes queued toward one gateway connection and the total it has taken so far.
+#[derive(Default)]
+struct InboundLoad {
+    queued: AtomicUsize,
+    written: AtomicU64,
+}
+
+impl InboundChannel {
+    fn new(sender: mpsc::UnboundedSender<Vec<u8>>, load: Arc<InboundLoad>) -> Self {
+        Self {
+            sender,
+            load,
+            behind_since: None,
+            task: None,
+        }
+    }
+
+    /// Whether `len` more bytes may be queued at `now`; false means the gateway stopped
+    /// reading and the channel must be reset.
+    fn admit(&mut self, len: usize, now: Instant) -> bool {
+        let queued = self.load.queued.load(Ordering::Acquire) + len;
+        if queued > CHANNEL_INBOUND_MAX {
+            return false;
+        }
+        if queued <= CHANNEL_INBOUND_BUDGET {
+            self.behind_since = None;
+            return true;
+        }
+        let written = self.load.written.load(Ordering::Acquire);
+        match self.behind_since {
+            Some((seen, since)) if seen == written => {
+                now.saturating_duration_since(since) < CHANNEL_INBOUND_STALL
+            }
+            // Newly behind, or the gateway took bytes since the last look: it is draining.
+            _ => {
+                self.behind_since = Some((written, now));
+                true
+            }
+        }
+    }
 }
 
 type InboundChannels = Arc<Mutex<HashMap<u32, InboundChannel>>>;
@@ -380,19 +432,14 @@ where
                     continue;
                 }
                 while channel_tasks.try_join_next().is_some() {}
-                let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CHANNEL_INBOUND_SLOTS);
+                let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                let load = Arc::new(InboundLoad::default());
                 let admitted = {
                     let mut map = channels.lock().unwrap_or_else(|p| p.into_inner());
                     if map.len() >= RELAY_MUX_MAX_CHANNELS || map.contains_key(&channel) {
                         false
                     } else {
-                        map.insert(
-                            channel,
-                            InboundChannel {
-                                sender: tx,
-                                task: None,
-                            },
-                        );
+                        map.insert(channel, InboundChannel::new(tx, Arc::clone(&load)));
                         true
                     }
                 };
@@ -425,6 +472,9 @@ where
                                 if gw_tx.write_all(&bytes).await.is_err() {
                                     break;
                                 }
+                                load.queued.fetch_sub(bytes.len(), Ordering::AcqRel);
+                                load.written
+                                    .fetch_add(bytes.len() as u64, Ordering::AcqRel);
                             }
                             let _ = gw_tx.shutdown().await;
                         })
@@ -463,31 +513,27 @@ where
             }
             MuxKind::Data => {
                 let mut map = channels.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(entry) = map.get(&channel) else {
+                let Some(entry) = map.get_mut(&channel) else {
                     continue;
                 };
-                match entry.sender.try_send(payload.to_vec()) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                if entry.admit(payload.len(), Instant::now()) {
+                    entry.load.queued.fetch_add(payload.len(), Ordering::AcqRel);
+                    if entry.sender.send(payload.to_vec()).is_err() {
                         map.remove(&channel);
                     }
-                    // The gateway stopped reading this channel. Waiting for it here would
-                    // stall Pong and every other channel, so only this channel is reset.
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        if let Some(task) = map.remove(&channel).and_then(|entry| entry.task) {
-                            task.abort();
-                        }
-                        drop(map);
-                        tracing::warn!(
-                            channel,
-                            "relay mux channel reset: its gateway stopped reading"
-                        );
-                        queue.push_channel_frame(
-                            channel,
-                            encode_mux_frame(channel, MuxKind::Close, &[]),
-                        );
-                    }
+                    continue;
                 }
+                // The gateway stopped reading this channel. Waiting for it here would stall
+                // Pong and every other channel, so only this channel is reset.
+                if let Some(task) = map.remove(&channel).and_then(|entry| entry.task) {
+                    task.abort();
+                }
+                drop(map);
+                tracing::warn!(
+                    channel,
+                    "relay mux channel reset: its gateway stopped reading"
+                );
+                queue.push_channel_frame(channel, encode_mux_frame(channel, MuxKind::Close, &[]));
             }
             MuxKind::Close => {
                 // Dropping the sender lets `to_gateway` flush and half-close `gw_tx` cleanly.

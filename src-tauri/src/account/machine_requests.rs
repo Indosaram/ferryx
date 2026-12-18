@@ -2,13 +2,14 @@
 //! the account owner binds it by user code and approves or denies, and the machine polls once for
 //! an enrollment code that only enrolls that exact machine id and public key.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::Json;
+use axum::{Extension, Json};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 
@@ -117,20 +118,60 @@ pub struct ApproveMachineRequestResponse {
     pub machine_id: String,
 }
 
-/// First `cf-connecting-ip` value, else the first `x-forwarded-for` hop, else `unknown`.
-pub fn requester_ip(headers: &HeaderMap) -> String {
-    let first = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
+/// Opt-in naming the forwarding header that carries the real client address. Only a deployment
+/// whose sole ingress is that proxy may set it; anywhere else a caller picks its own address
+/// and walks around every per-address limit.
+pub const TRUST_PROXY_HEADERS_ENV: &str = "FERRYX_ACCOUNT_TRUST_PROXY_HEADERS";
+
+/// Which forwarding header, if any, names the client (see [`TRUST_PROXY_HEADERS_ENV`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProxyHeaders {
+    /// Only the TCP peer counts.
+    #[default]
+    Untrusted,
+    /// `cf-connecting-ip`, which Cloudflare (a Cloudflare Tunnel too) sets itself.
+    Cloudflare,
+    /// The last `x-forwarded-for` hop: the one the trusted reverse proxy appended.
+    ForwardedFor,
+}
+
+impl ProxyHeaders {
+    /// Unset, empty or `off` trusts nothing; `cloudflare` or `x-forwarded-for` opt in.
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim).unwrap_or_default() {
+            "" | "off" => Ok(Self::Untrusted),
+            "cloudflare" => Ok(Self::Cloudflare),
+            "x-forwarded-for" => Ok(Self::ForwardedFor),
+            other => Err(format!(
+                "{TRUST_PROXY_HEADERS_ENV} must be cloudflare, x-forwarded-for or off: '{other}'"
+            )),
+        }
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        Self::parse(std::env::var(TRUST_PROXY_HEADERS_ENV).ok().as_deref())
+    }
+}
+
+/// The accepted connection's TCP peer, present when the server supplies `ConnectInfo`.
+pub type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+/// The address per-address limits key on and the owner is shown: the header `proxy` names when
+/// the deployment opted in and it holds an address, else the TCP peer. `unknown` only for an
+/// embedding without `ConnectInfo`, whose callers then share one conservative bucket.
+pub fn requester_ip(headers: &HeaderMap, peer: Peer, proxy: ProxyHeaders) -> String {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let forwarded = match proxy {
+        ProxyHeaders::Untrusted => None,
+        ProxyHeaders::Cloudflare => header("cf-connecting-ip"),
+        ProxyHeaders::ForwardedFor => {
+            header("x-forwarded-for").and_then(|value| value.rsplit(',').next())
+        }
     };
-    first("cf-connecting-ip")
-        .or_else(|| first("x-forwarded-for"))
-        .unwrap_or_else(|| "unknown".to_string())
+    forwarded
+        .and_then(|value| value.trim().parse::<IpAddr>().ok())
+        .or_else(|| peer.map(|Extension(ConnectInfo(addr))| addr.ip()))
+        .map_or_else(|| "unknown".to_string(), |ip| ip.to_string())
 }
 
 /// `XXXX-XXXX` from [`USER_CODE_ALPHABET`].
@@ -203,6 +244,7 @@ fn ensure_hint_matches(record: &MachineRequestRecord, user_email: &str) -> Resul
 pub async fn create_machine_request(
     State(state): State<Arc<AccountState>>,
     headers: HeaderMap,
+    peer: Peer,
     body: Bytes,
 ) -> Result<Json<CreateMachineRequestResponse>, ApiError> {
     let request: CreateMachineRequestBody = parse_json(body).await?;
@@ -225,7 +267,7 @@ pub async fn create_machine_request(
         }
         other => other,
     };
-    let ip = requester_ip(&headers);
+    let ip = requester_ip(&headers, peer, state.proxy_headers);
     if !state.allow_onboarding_rate(
         &format!("machine-request-create:{ip}"),
         MACHINE_REQUEST_CREATE_PER_IP_PER_MINUTE,
@@ -600,13 +642,53 @@ mod tests {
         );
     }
 
+    fn peer(ip: &str) -> Peer {
+        Some(Extension(ConnectInfo(SocketAddr::new(ip.parse().unwrap(), 443))))
+    }
+
     #[test]
-    fn requester_ip_prefers_cloudflare_then_forwarded_for() {
+    fn requester_ip_trusts_forwarding_headers_only_when_opted_in() {
         let mut headers = HeaderMap::new();
-        assert_eq!(requester_ip(&headers), "unknown");
-        headers.insert("x-forwarded-for", "203.0.113.9, 10.0.0.1".parse().unwrap());
-        assert_eq!(requester_ip(&headers), "203.0.113.9");
         headers.insert("cf-connecting-ip", "198.51.100.7".parse().unwrap());
-        assert_eq!(requester_ip(&headers), "198.51.100.7");
+        headers.insert("x-forwarded-for", "203.0.113.9, 192.0.2.4".parse().unwrap());
+        let untrusted = ProxyHeaders::Untrusted;
+        let proxy = || peer("127.0.0.1");
+        assert_eq!(requester_ip(&headers, None, untrusted), "unknown");
+        assert_eq!(
+            requester_ip(&headers, peer("10.0.0.1"), untrusted),
+            "10.0.0.1"
+        );
+        assert_eq!(
+            requester_ip(&headers, proxy(), ProxyHeaders::Cloudflare),
+            "198.51.100.7"
+        );
+        // The proxy appends the address it saw; the client controls everything before it.
+        assert_eq!(
+            requester_ip(&headers, proxy(), ProxyHeaders::ForwardedFor),
+            "192.0.2.4"
+        );
+        headers.insert("cf-connecting-ip", "not-an-address".parse().unwrap());
+        assert_eq!(
+            requester_ip(&headers, proxy(), ProxyHeaders::Cloudflare),
+            "127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn proxy_header_opt_in_parses_only_known_values() {
+        assert_eq!(ProxyHeaders::parse(None), Ok(ProxyHeaders::Untrusted));
+        assert_eq!(
+            ProxyHeaders::parse(Some(" off ")),
+            Ok(ProxyHeaders::Untrusted)
+        );
+        assert_eq!(
+            ProxyHeaders::parse(Some("cloudflare")),
+            Ok(ProxyHeaders::Cloudflare)
+        );
+        assert_eq!(
+            ProxyHeaders::parse(Some("x-forwarded-for")),
+            Ok(ProxyHeaders::ForwardedFor)
+        );
+        assert!(ProxyHeaders::parse(Some("true")).is_err());
     }
 }

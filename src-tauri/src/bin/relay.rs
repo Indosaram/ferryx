@@ -371,11 +371,19 @@ async fn main() {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| origin.clone());
     let data_dir = account_data_dir_or_exit();
+    let proxy_headers = match ferryx_lib::account::machine_requests::ProxyHeaders::from_env() {
+        Ok(proxy_headers) => proxy_headers,
+        Err(err) => {
+            eprintln!("ferryx-relay: {err}");
+            std::process::exit(2);
+        }
+    };
     let mailer = ferryx_lib::account::mailer::create_production_mailer(Some(data_dir.join("mail")));
     let account_state = Arc::new(
         ferryx_lib::account::service::AccountState::new(&data_dir, &origin, mailer)
             .with_relay_origin(relay_origin)
-            .with_deployment_mode(config.deployment_mode),
+            .with_deployment_mode(config.deployment_mode)
+            .with_proxy_headers(proxy_headers),
     );
 
     let account_public_key = config.account_public_key.or_else(|| {

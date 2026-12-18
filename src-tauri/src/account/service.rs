@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use super::machine_requests::{Peer, ProxyHeaders};
 use super::mailer::Mailer;
 use super::origin::DeploymentMode;
 use super::store::{
@@ -62,6 +63,8 @@ pub struct AccountState {
     pub mailer: Arc<dyn Mailer>,
     pub login_requests_per_hour: u32,
     pub max_body_bytes: usize,
+    /// Forwarding header the per-address limits trust, if the deployment opted in.
+    pub proxy_headers: ProxyHeaders,
     http_client: reqwest::Client,
     login_attempts: Mutex<HashMap<String, Vec<Instant>>>,
     onboarding_rates: Mutex<HashMap<String, Vec<Instant>>>,
@@ -81,6 +84,11 @@ struct EnrollChallenge {
 
 /// Unauthenticated enrollment challenges one address may open per onboarding rate window.
 const ENROLL_CHALLENGE_PER_IP_PER_WINDOW: usize = 30;
+
+/// Open challenges one machine id may hold. Past it a new one is refused rather than evicting
+/// an older one, so load aimed at a machine id cannot push out the challenge that machine is
+/// about to answer.
+const ENROLL_CHALLENGES_PER_MACHINE: usize = 8;
 
 /// Headless sign-in requests (each sends an approval email) one address may start per
 /// onboarding rate window. The recipient is limited separately, like `login_request`.
@@ -159,6 +167,7 @@ impl AccountState {
             mailer,
             login_requests_per_hour: DEFAULT_LOGIN_REQUESTS_PER_HOUR,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            proxy_headers: ProxyHeaders::Untrusted,
             http_client,
             login_attempts: Mutex::new(HashMap::new()),
             onboarding_rates: Mutex::new(HashMap::new()),
@@ -246,6 +255,11 @@ impl AccountState {
         self
     }
 
+    pub fn with_proxy_headers(mut self, proxy_headers: ProxyHeaders) -> Self {
+        self.proxy_headers = proxy_headers;
+        self
+    }
+
     fn allow_login_request(&self, email: &str) -> bool {
         if self.login_requests_per_hour == 0 {
             return false;
@@ -307,12 +321,21 @@ impl AccountState {
         true
     }
 
-    fn open_challenge(&self, machine_id: &str) -> AccountEnrollChallenge {
+    /// Opens a challenge for `machine_id`, or `None` when that machine already holds
+    /// `ENROLL_CHALLENGES_PER_MACHINE` open ones.
+    fn open_challenge(&self, machine_id: &str) -> Option<AccountEnrollChallenge> {
         let nonce = random_token();
         let timestamp = now_secs();
         let expires_at = timestamp + 120;
         let mut challenges = self.challenges.lock();
         challenges.retain(|_, challenge| challenge.expires_at > timestamp);
+        let open_for_machine = challenges
+            .values()
+            .filter(|challenge| challenge.machine_id == machine_id)
+            .count();
+        if open_for_machine >= ENROLL_CHALLENGES_PER_MACHINE {
+            return None;
+        }
         if challenges.len() >= RATE_TABLE_MAX_ENTRIES {
             if let Some(oldest_key) = challenges
                 .iter()
@@ -329,12 +352,12 @@ impl AccountState {
                 expires_at,
             },
         );
-        AccountEnrollChallenge {
+        Some(AccountEnrollChallenge {
             nonce,
             timestamp,
             audience: self.origin.clone(),
             expires_at,
-        }
+        })
     }
 
     /// Consumes the challenge only when `nonce` names one opened for `machine_id`; any other
@@ -851,6 +874,7 @@ pub struct DeviceApproveQuery {
 pub async fn device_request(
     State(state): State<Arc<AccountState>>,
     headers: HeaderMap,
+    peer: Peer,
     body: Bytes,
 ) -> Result<Json<DeviceAuthResponse>, ApiError> {
     let request: DeviceAuthRequestBody = parse_json(body).await?;
@@ -865,7 +889,7 @@ pub async fn device_request(
     // Every request mails an approval link, so it is throttled like `login_request`: per
     // address it asks from, and per recipient, with the recipient budget kept apart from
     // the magic-link one.
-    let ip = super::machine_requests::requester_ip(&headers);
+    let ip = super::machine_requests::requester_ip(&headers, peer, state.proxy_headers);
     if !state.allow_onboarding_rate(
         &format!("device-request:{ip}"),
         DEVICE_REQUEST_PER_IP_PER_WINDOW,
@@ -2092,6 +2116,7 @@ pub(crate) fn owner_stopped_at(state: &AccountState, user_id: &str) -> Option<u6
 pub async fn enroll_challenge(
     State(state): State<Arc<AccountState>>,
     headers: HeaderMap,
+    peer: Peer,
     body: Bytes,
 ) -> Result<Json<AccountEnrollChallenge>, ApiError> {
     let request: EnrollChallengeBody = parse_json(body).await?;
@@ -2104,7 +2129,7 @@ pub async fn enroll_challenge(
     }
     // The route is unauthenticated and each call holds memory until the challenge expires, so
     // one address cannot fill the table and evict other machines' challenges.
-    let ip = super::machine_requests::requester_ip(&headers);
+    let ip = super::machine_requests::requester_ip(&headers, peer, state.proxy_headers);
     if !state.allow_onboarding_rate(
         &format!("enroll-challenge:{ip}"),
         ENROLL_CHALLENGE_PER_IP_PER_WINDOW,
@@ -2116,7 +2141,14 @@ pub async fn enroll_challenge(
             "too many enrollment challenges from this address",
         ));
     }
-    Ok(Json(state.open_challenge(request.machine_id.trim())))
+    let Some(challenge) = state.open_challenge(request.machine_id.trim()) else {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "too many open enrollment challenges for this machine",
+        ));
+    };
+    Ok(Json(challenge))
 }
 
 pub async fn enroll(
@@ -2877,9 +2909,12 @@ pub async fn serve(
     let sweeper = state.deployment_mode.is_billing_enabled().then(|| {
         crate::account::billing::notices::spawn_billing_notice_sweeper(Arc::clone(&state))
     });
-    let served = axum::serve(listener, standalone_router(state))
-        .await
-        .map_err(|error| format!("account server failed: {error}"));
+    let served = axum::serve(
+        listener,
+        standalone_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .map_err(|error| format!("account server failed: {error}"));
     if let Some(sweeper) = sweeper {
         sweeper.abort();
     }
@@ -2889,6 +2924,11 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn peer_at(ip: &str) -> Peer {
+        let addr = std::net::SocketAddr::new(ip.parse().unwrap(), 443);
+        Some(axum::Extension(axum::extract::ConnectInfo(addr)))
+    }
 
     fn read_magic_link(mail_dir: &std::path::Path) -> String {
         let entries: Vec<_> = std::fs::read_dir(mail_dir)
@@ -2933,6 +2973,7 @@ mod tests {
         let resp = device_request(
             State(state.clone()),
             HeaderMap::new(),
+            None,
             Bytes::from(req_body),
         )
         .await
@@ -3147,6 +3188,7 @@ mod tests {
         let resp = device_request(
             State(state.clone()),
             HeaderMap::new(),
+            None,
             Bytes::from(req_body),
         )
         .await
@@ -3277,6 +3319,7 @@ mod tests {
             let error = device_request(
                 State(state.clone()),
                 HeaderMap::new(),
+                None,
                 Bytes::from(req_body),
             )
             .await
@@ -3300,11 +3343,7 @@ mod tests {
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_limits(2, DEFAULT_MAX_BODY_BYTES),
         );
-        let from = |ip: &str| {
-            let mut headers = HeaderMap::new();
-            headers.insert("cf-connecting-ip", ip.parse().unwrap());
-            headers
-        };
+        let from = peer_at;
         let body = |email: &str| {
             Bytes::from(serde_json::to_vec(&serde_json::json!({ "email": email })).unwrap())
         };
@@ -3312,12 +3351,18 @@ mod tests {
 
         // Per recipient: the login budget (2 per hour here) also caps one address's device mail.
         for ip in ["198.51.100.1", "198.51.100.2"] {
-            device_request(State(state.clone()), from(ip), body("victim@test.local"))
-                .await
-                .expect("within the recipient budget");
+            device_request(
+                State(state.clone()),
+                HeaderMap::new(),
+                from(ip),
+                body("victim@test.local"),
+            )
+            .await
+            .expect("within the recipient budget");
         }
         let refused = device_request(
             State(state.clone()),
+            HeaderMap::new(),
             from("198.51.100.3"),
             body("victim@test.local"),
         )
@@ -3331,6 +3376,7 @@ mod tests {
         for index in 0..DEVICE_REQUEST_PER_IP_PER_WINDOW {
             device_request(
                 State(state.clone()),
+                HeaderMap::new(),
                 from("203.0.113.9"),
                 body(&format!("user{index}@test.local")),
             )
@@ -3339,6 +3385,7 @@ mod tests {
         }
         let refused = device_request(
             State(state.clone()),
+            HeaderMap::new(),
             from("203.0.113.9"),
             body("one-more@test.local"),
         )
@@ -4241,7 +4288,9 @@ mod tests {
         identity: &crate::remote::auth::MachineIdentity,
         code: &str,
     ) -> AccountEnrollRequest {
-        let challenge = state.open_challenge(&identity.machine_id);
+        let challenge = state
+            .open_challenge(&identity.machine_id)
+            .expect("the machine holds no other open challenge");
         let now = now_secs();
         let code_hash = crate::remote::auth::enrollment_code_hash(code);
         let signature = crate::remote::auth::sign_account_enrollment(
@@ -6091,7 +6140,7 @@ mod tests {
                 );
             }
         }
-        let overflow = state.open_challenge("mach-overflow");
+        let overflow = state.open_challenge("mach-overflow").unwrap();
         assert_eq!(state.challenges.lock().len(), RATE_TABLE_MAX_ENTRIES);
         assert!(state.challenges.lock().contains_key(&overflow.nonce));
     }
@@ -6107,9 +6156,9 @@ mod tests {
         ));
         let state = AccountState::new(tmp.path().join("account"), "https://account.test", mailer);
         let now = now_secs();
-        let real = state.open_challenge("mach-1");
+        let real = state.open_challenge("mach-1").unwrap();
         // A second challenge for the same machine leaves the first one open.
-        let attacker = state.open_challenge("mach-1");
+        let attacker = state.open_challenge("mach-1").unwrap();
 
         assert!(!state.take_challenge("mach-1", "not-the-nonce", now));
         assert!(!state.take_challenge("mach-2", &real.nonce, now));
@@ -6121,7 +6170,8 @@ mod tests {
         assert!(state.take_challenge("mach-1", &attacker.nonce, now));
     }
 
-    /// The unauthenticated challenge route is throttled per address.
+    /// The unauthenticated challenge route is throttled per connecting address, and a rotating
+    /// `cf-connecting-ip` does not walk around it unless the deployment trusts that header.
     #[tokio::test]
     async fn enroll_challenge_is_rate_limited_per_address() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6133,17 +6183,23 @@ mod tests {
             "https://account.test",
             mailer,
         ));
-        let mut headers = HeaderMap::new();
-        headers.insert("cf-connecting-ip", "198.51.100.7".parse().unwrap());
-        let body = || Bytes::from_static(br#"{"machineId":"mach-1"}"#);
-        for _ in 0..ENROLL_CHALLENGE_PER_IP_PER_WINDOW {
-            enroll_challenge(State(state.clone()), headers.clone(), body())
+        let spoofed = |index: usize| {
+            let mut headers = HeaderMap::new();
+            let ip = format!("198.51.100.{index}");
+            headers.insert("cf-connecting-ip", ip.parse().unwrap());
+            headers
+        };
+        let peer = || peer_at("192.0.2.1");
+        let body = |index: usize| Bytes::from(format!(r#"{{"machineId":"mach-{index}"}}"#));
+        for index in 0..ENROLL_CHALLENGE_PER_IP_PER_WINDOW {
+            enroll_challenge(State(state.clone()), spoofed(index), peer(), body(index))
                 .await
                 .expect("within the address budget");
         }
-        let refused = enroll_challenge(State(state.clone()), headers, body())
+        let past = ENROLL_CHALLENGE_PER_IP_PER_WINDOW;
+        let refused = enroll_challenge(State(state.clone()), spoofed(past), peer(), body(past))
             .await
-            .expect_err("one address past its budget is refused");
+            .expect_err("one address past its budget is refused, whatever header it sends");
         assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(refused.code, "RATE_LIMITED");
         assert_eq!(
@@ -6151,6 +6207,71 @@ mod tests {
             ENROLL_CHALLENGE_PER_IP_PER_WINDOW,
             "a refused call opens no challenge"
         );
+    }
+
+    /// Behind a proxy the deployment trusts, the header names the client instead of the proxy.
+    #[tokio::test]
+    async fn enroll_challenge_keys_on_the_trusted_proxy_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let state = Arc::new(
+            AccountState::new(tmp.path().join("account"), "https://account.test", mailer)
+                .with_proxy_headers(ProxyHeaders::Cloudflare),
+        );
+        let proxy = || peer_at("127.0.0.1");
+        let from = |ip: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("cf-connecting-ip", ip.parse().unwrap());
+            headers
+        };
+        let body = |index: usize| Bytes::from(format!(r#"{{"machineId":"mach-{index}"}}"#));
+        for index in 0..ENROLL_CHALLENGE_PER_IP_PER_WINDOW {
+            enroll_challenge(
+                State(state.clone()),
+                from("198.51.100.7"),
+                proxy(),
+                body(index),
+            )
+            .await
+            .expect("within the client's budget");
+        }
+        let past = ENROLL_CHALLENGE_PER_IP_PER_WINDOW;
+        let refused = enroll_challenge(
+            State(state.clone()),
+            from("198.51.100.7"),
+            proxy(),
+            body(past),
+        )
+        .await
+        .expect_err("that client is past its budget");
+        assert_eq!(refused.code, "RATE_LIMITED");
+        enroll_challenge(
+            State(state.clone()),
+            from("198.51.100.8"),
+            proxy(),
+            body(past),
+        )
+        .await
+        .expect("another client behind the same proxy keeps its own budget");
+    }
+
+    /// Load aimed at one machine id cannot push out the challenge that machine is answering.
+    #[test]
+    fn open_challenges_are_capped_per_machine_without_evicting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let state = AccountState::new(tmp.path().join("account"), "https://account.test", mailer);
+        let real = state.open_challenge("mach-1").unwrap();
+        for _ in 1..ENROLL_CHALLENGES_PER_MACHINE {
+            state.open_challenge("mach-1").unwrap();
+        }
+        assert!(state.open_challenge("mach-1").is_none());
+        assert!(state.open_challenge("mach-2").is_some());
+        assert!(state.take_challenge("mach-1", &real.nonce, now_secs()));
     }
 
     /// The standalone `ferryx-account` answers preflights and tags responses with the CORS

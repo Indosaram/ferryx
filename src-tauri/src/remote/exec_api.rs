@@ -200,9 +200,11 @@ fn default_home_or_tmp() -> PathBuf {
 
 /// How long the server waits for the client's start frame before giving up on the request.
 const EXEC_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// How long stdout/stderr may keep draining after the direct child exits. A background
-/// descendant that still holds the pipes past this window is tied to this request and dies
-/// with it, so it can never hold back the `exit` frame.
+/// How long stdout/stderr may stay silent once the direct child has exited. The window restarts
+/// with every read, and time spent handing read output to a slow client never counts, so
+/// output already read is always delivered. A background descendant that holds the pipes open
+/// without writing for this long is tied to this request and dies with it, so it can never
+/// hold back the `exit` frame.
 const EXEC_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Stdin chunks queued for the child before the socket reader waits on the stdin writer.
 const EXEC_STDIN_QUEUE: usize = 16;
@@ -369,25 +371,50 @@ async fn reject(
     let _ = writer_task.await;
 }
 
+/// Forwards one output pipe as tagged frames. Until `exited` turns true a read may wait as long
+/// as it likes; after that each read may wait at most `EXEC_OUTPUT_DRAIN_TIMEOUT`. Returns true
+/// when the pipe reached EOF (or the job went away) and false when it stayed silent past that
+/// window, meaning a descendant still holds it open.
 fn spawn_output_reader<P>(
     mut pipe: P,
     tag: u8,
-    tx: mpsc::Sender<Message>,
-) -> tokio::task::JoinHandle<()>
+    tx: &mpsc::Sender<Message>,
+    exited: &tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<bool>
 where
     P: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
+    let tx = tx.clone();
+    let mut exited = exited.clone();
     tokio::spawn(async move {
         let mut buf = vec![0u8; EXEC_CHUNK_MAX_BYTES];
+        let mut draining = *exited.borrow();
         loop {
-            match pipe.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+            let read = if draining {
+                match tokio::time::timeout(EXEC_OUTPUT_DRAIN_TIMEOUT, pipe.read(&mut buf)).await {
+                    Ok(read) => read,
+                    Err(_) => return false,
+                }
+            } else {
+                tokio::select! {
+                    read = pipe.read(&mut buf) => read,
+                    // Either way the child is gone: from here on reads are bounded.
+                    _ = exited.changed() => {
+                        draining = true;
+                        continue;
+                    }
+                }
+            };
+            match read {
+                Ok(0) | Err(_) => return true,
                 Ok(n) => {
                     let mut frame = Vec::with_capacity(n + 1);
                     frame.push(tag);
                     frame.extend_from_slice(&buf[..n]);
+                    // Unbounded on purpose: this is backpressure from the client, not a silent
+                    // pipe, and the bytes are already out of the pipe.
                     if tx.send(Message::Binary(frame.into())).await.is_err() {
-                        break;
+                        return true;
                     }
                 }
             }
@@ -502,14 +529,16 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
         }
         None => (None, None),
     };
+    let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
     let mut stdout_task = child
         .stdout
         .take()
-        .map(|pipe| spawn_output_reader(pipe, EXEC_FRAME_STDOUT, out_tx.clone()));
+        .map(|pipe| spawn_output_reader(pipe, EXEC_FRAME_STDOUT, &out_tx, &exited_rx));
     let mut stderr_task = child
         .stderr
         .take()
-        .map(|pipe| spawn_output_reader(pipe, EXEC_FRAME_STDERR, out_tx.clone()));
+        .map(|pipe| spawn_output_reader(pipe, EXEC_FRAME_STDERR, &out_tx, &exited_rx));
+    drop(exited_rx);
 
     let exit_status = loop {
         tokio::select! {
@@ -566,7 +595,10 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                     kill_process_tree(&mut child, pid).await;
                     tree_guard.disarm();
-                    for task in [stdout_task, stderr_task, stdin_task].iter().flatten() {
+                    for task in [stdout_task, stderr_task].iter().flatten() {
+                        task.abort();
+                    }
+                    if let Some(task) = stdin_task {
                         task.abort();
                     }
                     drop(out_tx);
@@ -579,16 +611,13 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
     };
 
     drop(stdin_tx);
-    let drained = tokio::time::timeout(EXEC_OUTPUT_DRAIN_TIMEOUT, async {
-        if let Some(task) = stdout_task.as_mut() {
-            let _ = task.await;
-        }
-        if let Some(task) = stderr_task.as_mut() {
-            let _ = task.await;
-        }
-    })
-    .await
-    .is_ok();
+    // The readers now end once their pipe is closed or silent for the drain window; neither
+    // the exit nor a slow client cuts off output a reader has already taken from its pipe.
+    exited_tx.send_replace(true);
+    let mut drained = true;
+    for task in [stdout_task.as_mut(), stderr_task.as_mut()].into_iter().flatten() {
+        drained &= task.await.unwrap_or(true);
+    }
     // Once the pipes are closed, whatever the command left running was detached on purpose
     // (`nohup x >/dev/null &`) and survives. A descendant still holding them belongs to this
     // request and dies with it; only a unix process group outlives its leader, so elsewhere
@@ -597,7 +626,7 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
         tree_guard.disarm();
     }
     drop(tree_guard);
-    for task in [stdout_task, stderr_task, stdin_task].iter().flatten() {
+    if let Some(task) = stdin_task {
         task.abort();
     }
 
@@ -751,6 +780,54 @@ mod tests {
 
     /// Covers the whole drain window plus a loaded CI host; per-frame waits use it too.
     const EXEC_TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+    fn frame_body(message: Option<Message>) -> Vec<u8> {
+        match message {
+            Some(Message::Binary(bytes)) => bytes[1..].to_vec(),
+            other => panic!("expected an output frame, got {other:?}"),
+        }
+    }
+
+    /// Output a reader has taken from its pipe is delivered however long the client takes to
+    /// accept it; only a pipe that stays silent past the drain window after the exit ends the
+    /// reader, and before the exit no window applies at all.
+    #[tokio::test(start_paused = true)]
+    async fn output_reader_delivers_what_it_read_and_ends_only_on_pipe_silence() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, pipe) = tokio::io::duplex(64);
+        let (tx, mut rx) = mpsc::channel(1);
+        let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
+        // The client is not reading: the queue is already full.
+        tx.send(Message::Binary(vec![EXEC_FRAME_STDOUT, b'a'].into()))
+            .await
+            .unwrap();
+        let reader = spawn_output_reader(pipe, EXEC_FRAME_STDOUT, &tx, &exited_rx);
+
+        // Before the exit a silent pipe is fine.
+        tokio::time::advance(EXEC_OUTPUT_DRAIN_TIMEOUT * 3).await;
+        writer.write_all(b"b").await.unwrap();
+        exited_tx.send_replace(true);
+        // The reader holds `b` while the queue stays full far past the drain window.
+        tokio::time::advance(EXEC_OUTPUT_DRAIN_TIMEOUT * 3).await;
+        assert!(!reader.is_finished());
+
+        assert_eq!(frame_body(rx.recv().await), b"a");
+        assert_eq!(frame_body(rx.recv().await), b"b");
+        // The writer end stays open but silent, like a grandchild holding the pipe.
+        assert!(!reader.await.unwrap(), "a silent pipe ends the reader");
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn output_reader_reports_a_closed_pipe_as_drained() {
+        let (writer, pipe) = tokio::io::duplex(64);
+        let (tx, _rx) = mpsc::channel(1);
+        let (_exited_tx, exited_rx) = tokio::sync::watch::channel(true);
+        drop(writer);
+        let reader = spawn_output_reader(pipe, EXEC_FRAME_STDOUT, &tx, &exited_rx);
+        assert!(reader.await.unwrap());
+    }
 
     type ExecTestSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
