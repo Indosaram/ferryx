@@ -11532,11 +11532,9 @@ mod engine_reload_tests {
         // Task 24: an engine create that never got through held its caller for minutes and
         // every create queued behind it. A zero limit stands in for the wait running out.
         let abandoned = std::cell::Cell::new(false);
-        let error = open_within(
-            std::future::pending(),
-            std::time::Duration::ZERO,
-            || abandoned.set(true),
-        )
+        let error = open_within(std::future::pending(), std::time::Duration::ZERO, || {
+            abandoned.set(true)
+        })
         .await
         .expect_err("an open that never ends times out");
         assert_eq!(error.code, IpcErrorCode::Timeout);
