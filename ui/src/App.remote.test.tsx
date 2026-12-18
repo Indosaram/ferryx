@@ -999,7 +999,8 @@ describe("App SSH project lifecycle", () => {
     expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("local");
     expect(JSON.parse(localStorage.getItem(PROJECTS_STORAGE_KEY)!).some((project: RegisteredProject) => project.workspaceId === "ssh:changed")).toBe(false);
     expect(native.spawnTerminal).not.toHaveBeenCalled();
-    expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
+    // The selected local project may open its own first tab; the stale SSH registration must not.
+    expect(native.spawnTerminalDetailed.mock.calls.every(([request]) => request.workspaceId === "local" && request.cwd === "/local")).toBe(true);
     expect(native.registerProject.mock.calls.every(([request]) => request.workspaceId === "local")).toBe(true);
   });
 
