@@ -11840,8 +11840,12 @@ mod engine_reload_tests {
             system_engine_keeps_profile(Some(&BrowserProfileId::Named("qa".into()))),
             !cfg!(target_os = "macos")
         );
-        assert!(system_engine_keeps_profile(Some(&BrowserProfileId::Default)));
-        assert!(system_engine_keeps_profile(Some(&BrowserProfileId::Private)));
+        assert!(system_engine_keeps_profile(Some(
+            &BrowserProfileId::Default
+        )));
+        assert!(system_engine_keeps_profile(Some(
+            &BrowserProfileId::Private
+        )));
         assert!(system_engine_keeps_profile(None));
     }
 
@@ -11863,8 +11867,7 @@ mod engine_reload_tests {
             bounds: None,
             visible: Some(false),
         };
-        let resolved =
-            tauri::async_runtime::block_on(create_engine(app.handle(), &request, false));
+        let resolved = tauri::async_runtime::block_on(create_engine(app.handle(), &request, false));
         crate::browser::codec_fallback::set_tab_engine("pin-named-new", None);
         if cfg!(target_os = "macos") {
             let error = resolved.expect_err("WebKit has no store for a named profile");
