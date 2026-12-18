@@ -487,6 +487,60 @@ pub async fn list_deliveries(
         .collect())
 }
 
+/// Updates the status of an already-recorded delivery (e.g. `"rejected"` when downstream
+/// dispatch is blocked by a paused or publishing cron gate).
+pub async fn update_delivery_status(
+    pool: &SqlitePool,
+    delivery_id: &str,
+    status: &str,
+) -> std::result::Result<(), WebhookError> {
+    sqlx::query("UPDATE webhook_deliveries SET status = ? WHERE delivery_id = ?")
+        .bind(status)
+        .bind(delivery_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Resolves the default webhook master key path: `FERRYX_HUB_WEBHOOK_KEY_FILE` if set,
+/// else `<home>/.ferryx/hub/secrets/webhook.key` (skipped in unit tests to avoid touching
+/// the live hub key on disk).
+pub fn default_key_path() -> Option<PathBuf> {
+    if let Some(path) = crate::hub_env::var_os("FERRYX_HUB_WEBHOOK_KEY_FILE")
+        .filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(path));
+    }
+    if cfg!(test) {
+        return None;
+    }
+    crate::hub_env::home_dir().map(|home| {
+        home.join(".ferryx")
+            .join("hub")
+            .join("secrets")
+            .join("webhook.key")
+    })
+}
+
+/// Loads or creates the hub's default webhook master key, falling back to an ephemeral key
+/// in unit tests or if no home directory / writable path is available.
+pub fn load_default_key() -> WebhookKey {
+    match default_key_path() {
+        Some(path) => match WebhookKey::load_or_create(&path) {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "failed to load or create webhook key; using ephemeral key"
+                );
+                WebhookKey::generate()
+            }
+        },
+        None => WebhookKey::generate(),
+    }
+}
+
 /// Verifies an incoming webhook request and atomically records its delivery ID for 7-day
 /// replay protection.
 pub async fn verify_and_record_delivery(
