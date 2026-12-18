@@ -1825,7 +1825,11 @@ mod tests {
             }
             assert!(manager.get_state(tab).is_err(), "no session was left");
             let relisted = exchange(&controller(first), call(3, "browser_list", json!({}))).await;
-            assert_eq!(listed_tab(&relisted, tab)[0]["suspended"], true, "{relisted}");
+            assert_eq!(
+                listed_tab(&relisted, tab)[0]["suspended"],
+                true,
+                "{relisted}"
+            );
         }
 
         /// The lease claims the tab first, creates its session hidden on its own id with its
