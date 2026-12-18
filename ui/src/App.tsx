@@ -6940,9 +6940,15 @@ function WorkspaceApp({
   const shortcutLeafId = shortcutLayout?.activeLeafId ?? (shortcutLayout ? collectLeafIds(shortcutLayout.root)[0] : undefined);
   const shortcutContent = shortcutLeafId ? shortcutLayout?.contentsByLeafId?.[shortcutLeafId] : undefined;
   // Match PaneRenderer: explicit leaf content wins; absent content inherits the tab kind.
-  const shortcutBrowserId = shortcutContent
+  const layoutBrowserId = shortcutContent
     ? shortcutContent.kind === "browser" ? shortcutContent.browser?.browserId ?? shortcutContent.browserId : undefined
     : activeShortcutTab?.kind === "browser" ? activeShortcutTab.browserId : undefined;
+  // The Maho tab on screen in Browser mode. Also the agent chip's notion of the visible tab.
+  const visibleBrowserId = useBrowserStore((snapshot) => selectActiveBrowserId(snapshot), browserStore);
+  // Browser mode hides the worktree layout behind the Maho tab, so app-focused browser chords
+  // (history, pick, suggestions, reader, reload, zoom, ...) act on that tab, the same as the
+  // page-focused ones; elsewhere they act on the layout's focused browser pane.
+  const shortcutBrowserId = activityMode === "browser" ? visibleBrowserId ?? undefined : layoutBrowserId;
   const browserShortcutsActive = Boolean(shortcutBrowserId);
   const dispatchBrowserShortcut = (action: BrowserShortcutAction) => {
     if (!shortcutBrowserId) return;
@@ -7170,7 +7176,7 @@ function WorkspaceApp({
         "browser.back": browserShortcutsActive ? () => dispatchBrowserShortcut("back") : undefined,
         "browser.forward": browserShortcutsActive ? () => dispatchBrowserShortcut("forward") : undefined,
         "browser.find": browserShortcutsActive ? () => dispatchBrowserShortcut("find") : undefined,
-        "browser.bookmarkPage": browserShortcutsActive ? bookmarkInBrowserMode(() => dispatchBrowserShortcut("bookmark-page")) : undefined,
+        "browser.bookmarkPage": browserShortcutsActive ? () => dispatchBrowserShortcut("bookmark-page") : undefined,
         "browser.showHistory": browserShortcutsActive ? () => dispatchBrowserShortcut("show-history") : undefined,
         "browser.pickElement": browserShortcutsActive ? () => dispatchBrowserShortcut("pick-element") : undefined,
         "browser.searchSuggestions": browserShortcutsActive ? () => dispatchBrowserShortcut("search-suggestions") : undefined,
@@ -7466,7 +7472,6 @@ function WorkspaceApp({
   // exactly where it was while still giving every Browser surface one owner of its state.
   // Background-tab attribution: the chip must say the agent is working elsewhere instead of
   // claiming the tab in front of the user, so the hook needs to know which tab that is.
-  const visibleBrowserId = useBrowserStore((snapshot) => selectActiveBrowserId(snapshot), browserStore);
   const browserActivity = useBrowserAgentActivity({ visibleBrowserId });
   const mahoBrowser = useMahoBrowserShell({
     active: activityMode === "browser",
