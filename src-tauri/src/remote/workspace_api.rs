@@ -115,15 +115,29 @@ pub(super) async fn admit_until(
     let Some(services) = &state.machine_services else {
         return Err(failure("MACHINE_SERVICE_UNAVAILABLE", id).into());
     };
-    let slots = if mutation {
-        &services.workspaces.project_mutations
+    // A mutation is refused at once when its slots are full (a caller must not queue writes it
+    // cannot see). A read waits for a slot within its own deadline instead: one phone opening
+    // its worktree list sends the project, worktree and session reads together, and refusing
+    // the ones that found every slot busy failed that whole first load.
+    let permit = if mutation {
+        services
+            .workspaces
+            .project_mutations
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| failure("CAPACITY_EXCEEDED", id))?
     } else {
-        &services.workspaces.project_reads
+        match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            services.workspaces.project_reads.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Err(failure("MACHINE_SERVICE_UNAVAILABLE", id).into()),
+            Err(_) => return Err(failure("TIMEOUT", id).into()),
+        }
     };
-    let permit = slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| failure("CAPACITY_EXCEEDED", id))?;
     Ok(Arc::new(Admission {
         deadline,
         revoked,
