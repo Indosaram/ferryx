@@ -4,6 +4,12 @@
 
 pub const ENGINE_EXE: &str = "ferryx_engine.app/Contents/MacOS/ferryx_engine";
 
+/// Chromium's macOS notification bridge drives UNUserNotificationCenter under the engine's own
+/// bundle id, so macOS asked to allow notifications for "Ferryx Browser Engine" (F3). Pages
+/// already notify through Ferryx (the Notification shim and the engine's permission requests),
+/// so the engine never shows OS notifications of its own.
+pub const PLATFORM_SWITCHES: &[&str] = &["--disable-features=NativeNotifications"];
+
 pub fn configure(command: &mut std::process::Command, parent: isize) {
     command.arg(format!("--ferryx-parent-window={parent}"));
 }

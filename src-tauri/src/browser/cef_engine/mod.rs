@@ -988,18 +988,9 @@ pub fn ensure_running(
             } else {
                 platform::configure(&mut command, launch.parent);
             }
-            command.args(ENGINE_SWITCHES);
-            command.arg(format!(
-                "--{}={}",
-                ferryx_browser_engine_protocol::ACCELERATORS_SWITCH,
-                accelerator_chords()
-                    .iter()
-                    .map(KeyChord::token)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ));
             // Runs under `LAUNCHING`, so no other engine takes the fixed port in between.
             let mut takes_fixed_port = false;
+            let mut debug_args = Vec::new();
             if cfg!(debug_assertions) {
                 let fixed_port_free = FIXED_DEBUG_PORT_HOLDER
                     .lock()
@@ -1009,9 +1000,10 @@ pub fn ensure_running(
                     std::env::var(DEBUG_ENGINE_ARGS_ENV).ok().as_deref(),
                     fixed_port_free,
                 );
-                command.args(args);
+                debug_args = args;
                 takes_fixed_port = fixed;
             }
+            command.args(launch_switches(debug_args));
             let relaunch = Relaunch {
                 engine_dir: launch.engine_dir.to_path_buf(),
                 cache_dir: launch.cache_dir.map(Path::to_path_buf),
@@ -1544,6 +1536,60 @@ pub fn tab_session_sequence(browser_id: &str) -> Option<u64> {
 /// Switches every engine is started with: audio and video with sound wait for a user
 /// gesture, as in Chrome's default for sites the user has not engaged with.
 const ENGINE_SWITCHES: &[&str] = &["--autoplay-policy=user-gesture-required"];
+
+/// The Chromium switches that name a feature list.
+const FEATURE_LIST_SWITCHES: [&str; 2] = ["--disable-features=", "--enable-features="];
+
+/// What an engine is started with after its parent: [`ENGINE_SWITCHES`], the platform's
+/// switches, Ferryx's accelerator chords and `debug_args` ([`DEBUG_ENGINE_ARGS_ENV`]).
+fn launch_switches(debug_args: Vec<String>) -> Vec<String> {
+    let mut switches: Vec<String> = ENGINE_SWITCHES
+        .iter()
+        .chain(platform::PLATFORM_SWITCHES)
+        .map(|switch| (*switch).to_owned())
+        .collect();
+    switches.push(format!(
+        "--{}={}",
+        ferryx_browser_engine_protocol::ACCELERATORS_SWITCH,
+        accelerator_chords()
+            .iter()
+            .map(KeyChord::token)
+            .collect::<Vec<_>>()
+            .join(",")
+    ));
+    switches.extend(debug_args);
+    merge_feature_lists(switches)
+}
+
+/// Folds every `--disable-features=` (and `--enable-features=`) into the first one. Chromium
+/// keeps only the last value of a repeated switch, so a debug build's own feature list would
+/// otherwise drop the platform's (macOS: the engine's OS notifications would come back).
+fn merge_feature_lists(switches: Vec<String>) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::with_capacity(switches.len());
+    for switch in switches {
+        let list = FEATURE_LIST_SWITCHES
+            .iter()
+            .find(|prefix| switch.starts_with(**prefix));
+        let earlier = list.and_then(|prefix| {
+            merged
+                .iter_mut()
+                .find(|kept| kept.starts_with(*prefix))
+                .map(|kept| (kept, &switch[prefix.len()..]))
+        });
+        match earlier {
+            Some((kept, features)) => {
+                if !features.is_empty() {
+                    if !kept.ends_with('=') {
+                        kept.push(',');
+                    }
+                    kept.push_str(features);
+                }
+            }
+            None => merged.push(switch),
+        }
+    }
+    merged
+}
 
 /// The app theme every engine follows: the last [`set_engine_appearance`] for all profiles.
 static APPEARANCE: Mutex<Option<BrowserAppearance>> = Mutex::new(None);
@@ -2994,6 +3040,61 @@ mod tests {
     #[test]
     fn engines_start_with_gesture_gated_autoplay() {
         assert!(ENGINE_SWITCHES.contains(&"--autoplay-policy=user-gesture-required"));
+    }
+
+    /// macOS: the engine never runs Chromium's system notification bridge, which asked macOS
+    /// for "Ferryx Browser Engine" notification permission (F3); a debug build's own feature
+    /// list does not bring it back.
+    #[test]
+    fn engines_start_without_their_own_os_notifications_on_macos() {
+        use ferryx_browser_engine_protocol::ACCELERATORS_SWITCH;
+        let switches = launch_switches(vec!["--disable-features=DebugOnly".to_string()]);
+        let disabled: Vec<&str> = switches
+            .iter()
+            .map(String::as_str)
+            .filter(|switch| switch.starts_with("--disable-features="))
+            .collect();
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                disabled,
+                ["--disable-features=NativeNotifications,DebugOnly"]
+            );
+        } else {
+            assert_eq!(disabled, ["--disable-features=DebugOnly"]);
+        }
+        assert!(switches.contains(&"--autoplay-policy=user-gesture-required".to_string()));
+        let accelerators = format!("--{ACCELERATORS_SWITCH}=");
+        assert!(
+            switches
+                .iter()
+                .any(|switch| switch.starts_with(&accelerators)),
+            "{switches:?}"
+        );
+    }
+
+    #[test]
+    fn repeated_feature_lists_reach_chromium_as_one_switch() {
+        let switches = [
+            "--disable-features=A",
+            "--enable-features=X",
+            "--autoplay-policy=user-gesture-required",
+            "--disable-features=B,C",
+            "--disable-features=",
+            "--enable-features=Y",
+        ];
+        assert_eq!(
+            merge_feature_lists(switches.map(String::from).to_vec()),
+            [
+                "--disable-features=A,B,C",
+                "--enable-features=X,Y",
+                "--autoplay-policy=user-gesture-required",
+            ]
+        );
+        let empty_first = ["--enable-features=", "--enable-features=Z"];
+        assert_eq!(
+            merge_feature_lists(empty_first.map(String::from).to_vec()),
+            ["--enable-features=Z"]
+        );
     }
 
     /// Appearance and DevTools reach the tab's engine as their protocol lines; an engine that
