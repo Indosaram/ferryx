@@ -1287,15 +1287,15 @@ mod tests {
     }
 
     /// A send's effort and images reach a Codex-kind harness as `-c model_reasoning_effort` and
-    /// `-i <file>`; a send over the image limit is refused before any turn is stored.
+    /// `--image=<file>`; a send over the image limit is refused before any turn is stored.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_send_carries_effort_and_images_to_the_harness_and_limits_are_enforced() {
         let pool = test_pool().await;
         let memory = test_memory().await;
-        // Prints its arguments, then the bytes of each `-i` file.
+        // Prints its arguments, then the bytes of each `--image` file.
         let script = "printf '%s ' \"$@\"; while [ $# -gt 0 ]; do \
-                      if [ \"$1\" = -i ]; then cat \"$2\"; fi; shift; done";
+                      case \"$1\" in --image=*) cat \"${1#--image=}\";; esac; shift; done";
         harness::upsert_harness(
             &pool,
             HarnessUpsert {
@@ -1352,7 +1352,7 @@ mod tests {
             .expect("send with an image");
         assert_eq!(res.status, TurnStatus::Completed, "{:?}", res.error);
         let reply = res.assistant_turn.expect("assistant turn").content;
-        let flags = "-m gpt-6-luna -c model_reasoning_effort=high -i ";
+        let flags = "-m gpt-6-luna -c model_reasoning_effort=high -s read-only --image=";
         assert!(reply.starts_with(flags), "{reply}");
         assert!(reply.contains("image-1.png"), "{reply}");
         assert!(reply.ends_with("PIXELS"), "{reply}");

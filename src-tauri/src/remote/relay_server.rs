@@ -7838,6 +7838,13 @@ mod tests {
             limit(Method::POST, "reference-chat/sess-1/submit"),
             REFERENCE_CHAT_RELAY_BODY_MAX
         );
+        // The handler passes the `{*path}` wildcard below `/api/v1/`: a voice upload gets the
+        // voice bound, and nothing beside the voice routes does.
+        for voice in ["voice/transcribe", "voice/speak", "voice/status"] {
+            assert_eq!(limit(Method::POST, voice), VOICE_RELAY_BODY_MAX, "{voice}");
+        }
+        assert_eq!(limit(Method::POST, "voice/other"), 64 * 1024);
+        assert_eq!(limit(Method::POST, "supervisor/voice/transcribe"), 64 * 1024);
     }
 
     #[test]

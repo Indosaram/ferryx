@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::HarnessKind;
+use super::{HarnessKind, PermissionMode};
 
 /// One model a harness can run, as the composer's model picker shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,14 +160,18 @@ pub(super) struct KindTurn<'a> {
     pub model: Option<&'a str>,
     /// An effort the model's catalog entry lists.
     pub effort: Option<&'a str>,
+    /// The turn's effective access mode.
+    pub permission: PermissionMode,
     pub images: &'a [PathBuf],
     pub image_dir: Option<&'a Path>,
 }
 
 /// The flags appended after the profile's arguments for a built-in kind: Claude Code gets
-/// `--model`, `--effort` and `--add-dir <image dir>` (its images are named in the prompt, see
-/// [`prompt_with_images`]); Codex gets `-m`, `-c model_reasoning_effort=<effort>` and `-i <path>`
-/// per image. Variadic options (`--add-dir`, `-i`) come last so they swallow no positional.
+/// `--model`, `--effort`, `--permission-mode` and `--add-dir <image dir>` (its images are named
+/// in the prompt, see [`prompt_with_images`]); Codex gets `-m`,
+/// `-c model_reasoning_effort=<effort>`, its sandbox flag and `--image=<path>` per image. A flag
+/// the profile already sets is not added again. Variadic options (`--add-dir`, `--image`) come
+/// last so they swallow no positional.
 pub(super) fn kind_args(
     kind: HarnessKind,
     profile_args: &[String],
@@ -204,16 +208,57 @@ pub(super) fn kind_args(
             }
         }
     }
+    if !profile_sets(profile_args, &[], permission_flags(kind)) {
+        let flags = permission_args(kind, turn.permission);
+        out.extend(flags.iter().map(|flag| (*flag).to_owned()));
+    }
     if kind == HarnessKind::Codex {
+        // One `--image=<path>` token per file. Codex splits the value on commas, so the caller
+        // refuses a path holding one (`check_image_args`).
         for image in turn.images {
-            out.push("-i".to_owned());
-            out.push(image.to_string_lossy().into_owned());
+            out.push(format!("--image={}", image.to_string_lossy()));
         }
     } else if let Some(dir) = turn.image_dir {
         out.push("--add-dir".to_owned());
         out.push(dir.to_string_lossy().into_owned());
     }
     out
+}
+
+/// The flags that already pick a built-in kind's access mode when a profile sets one.
+fn permission_flags(kind: HarnessKind) -> &'static [&'static str] {
+    if kind == HarnessKind::Codex {
+        &[
+            "-s",
+            "--sandbox",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--full-auto",
+        ]
+    } else {
+        &["--permission-mode", "--dangerously-skip-permissions"]
+    }
+}
+
+/// The CLI flags that put a built-in kind in an access mode. Every mode is non-interactive: a
+/// supervised Claude Code turn denies unapproved tools (`dontAsk`) instead of waiting on a prompt,
+/// and a supervised or plan Codex turn runs read-only.
+fn permission_args(kind: HarnessKind, mode: PermissionMode) -> &'static [&'static str] {
+    match (kind, mode) {
+        (HarnessKind::ClaudeCode, PermissionMode::Supervised) => &["--permission-mode", "dontAsk"],
+        (HarnessKind::ClaudeCode, PermissionMode::Auto) => &["--permission-mode", "auto"],
+        (HarnessKind::ClaudeCode, PermissionMode::Plan) => &["--permission-mode", "plan"],
+        (HarnessKind::ClaudeCode, PermissionMode::FullAccess) => {
+            &["--permission-mode", "bypassPermissions"]
+        }
+        (HarnessKind::Codex, PermissionMode::Supervised | PermissionMode::Plan) => {
+            &["-s", "read-only"]
+        }
+        (HarnessKind::Codex, PermissionMode::Auto) => &["-s", "workspace-write"],
+        (HarnessKind::Codex, PermissionMode::FullAccess) => {
+            &["--dangerously-bypass-approvals-and-sandbox"]
+        }
+        _ => &[],
+    }
 }
 
 /// The prompt a kind's CLI receives. Claude Code has no image flag in print mode: it reads image

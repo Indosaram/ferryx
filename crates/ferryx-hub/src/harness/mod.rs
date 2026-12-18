@@ -848,6 +848,8 @@ async fn execute_cli_subprocess(
     .map_err(|error| HubError::message(format!("resolve harness program: {error}")))?;
     let effort = req.effort_override.as_deref();
     let image_paths = images.map_or(&[][..], |dir| dir.paths.as_slice());
+    let batch_script = discovery::is_batch_script(&program);
+    check_image_args(profile.kind, image_paths, batch_script)?;
     let prompt = catalog::prompt_with_images(profile.kind, &req.prompt, image_paths);
     let (mut resolved_args, prompt_on_stdin) = render_args(
         &profile.args,
@@ -855,7 +857,7 @@ async fn execute_cli_subprocess(
         model,
         effort,
         req.workspace_path.as_deref(),
-        discovery::is_batch_script(&program),
+        batch_script,
     );
     resolved_args.extend(catalog::kind_args(
         profile.kind,
@@ -868,6 +870,7 @@ async fn execute_cli_subprocess(
                     .and_then(|m| find_model(profile.kind, m))
                     .is_some_and(|entry| entry.efforts.iter().any(|known| known == *e))
             }),
+            permission,
             images: image_paths,
             image_dir: images.map(|dir| dir.dir.as_path()),
         },
@@ -964,6 +967,30 @@ async fn read_pipe(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<
         pipe.read_to_end(&mut bytes).await?;
     }
     Ok(bytes)
+}
+
+/// Refuses turn image paths a CLI argument cannot carry intact. Codex splits an `--image` value on
+/// commas, so a path holding one would name two files; the per-turn dir name is only
+/// `[a-z0-9-]`, so only a temp dir with a comma trips this. cmd.exe re-parses a `.cmd`/`.bat`
+/// program's arguments, so a path holding a cmd.exe metacharacter is refused rather than passed,
+/// as a prompt never is (see [`render_args`]).
+fn check_image_args(kind: HarnessKind, paths: &[PathBuf], batch_script: bool) -> Result<()> {
+    for path in paths {
+        let text = path.to_string_lossy();
+        if kind == HarnessKind::Codex && text.contains(',') {
+            return Err(HubError::message(format!(
+                "turn image path {text} contains a comma, which codex --image splits on; \
+                 point the temp dir (TMPDIR/TEMP) at a path without one"
+            )));
+        }
+        if batch_script && text.chars().any(|c| c.is_control() || "\"%!^&|<>".contains(c)) {
+            return Err(HubError::message(format!(
+                "turn image path {text} holds a character cmd.exe would re-parse; \
+                 point the temp dir (TEMP) at a plain path"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The harness arguments with `{prompt}`, `{model}`, `{effort}` and `{workspace}` filled in, and
@@ -1125,6 +1152,7 @@ mod tests {
         let turn = catalog::KindTurn {
             model: Some("gpt-6-luna"),
             effort: Some("high"),
+            permission: PermissionMode::Supervised,
             images: &images,
             image_dir: Some(Path::new("/t")),
         };
@@ -1137,10 +1165,10 @@ mod tests {
                 "gpt-6-luna",
                 "-c",
                 "model_reasoning_effort=high",
-                "-i",
-                "/t/image-1.png",
-                "-i",
-                "/t/image-2.jpg"
+                "-s",
+                "read-only",
+                "--image=/t/image-1.png",
+                "--image=/t/image-2.jpg"
             ]
         );
         // A Codex profile that sets the effort config itself gets no second one.
@@ -1150,10 +1178,10 @@ mod tests {
             [
                 "-m",
                 "gpt-6-luna",
-                "-i",
-                "/t/image-1.png",
-                "-i",
-                "/t/image-2.jpg"
+                "-s",
+                "read-only",
+                "--image=/t/image-1.png",
+                "--image=/t/image-2.jpg"
             ]
         );
         let claude_args = ["-p".to_owned(), "text".to_owned()];
@@ -1169,15 +1197,18 @@ mod tests {
                 "claude-opus-5-5",
                 "--effort",
                 "high",
+                "--permission-mode",
+                "dontAsk",
                 "--add-dir",
                 "/t"
             ]
         );
-        // A profile that templates the model or effort itself gets neither flag twice.
+        // A profile that templates the model, effort or access mode itself gets no flag twice.
         let templated = [
             "--model={model}".to_owned(),
             "--effort".to_owned(),
             "{effort}".to_owned(),
+            "--permission-mode=plan".to_owned(),
         ];
         let text_only = catalog::KindTurn {
             images: &[],
@@ -1196,6 +1227,78 @@ mod tests {
         );
         let codex_prompt = catalog::prompt_with_images(HarnessKind::Codex, "look", &images);
         assert_eq!(codex_prompt, "look");
+    }
+
+    #[test]
+    fn built_in_kinds_get_their_access_mode_flags_once() {
+        let flags = |kind, args: &[String], permission| {
+            let turn = catalog::KindTurn {
+                model: None,
+                effort: None,
+                permission,
+                images: &[],
+                image_dir: None,
+            };
+            catalog::kind_args(kind, args, &turn)
+        };
+        let (claude, codex) = (HarnessKind::ClaudeCode, HarnessKind::Codex);
+        let cases: [(PermissionMode, &[&str], &[&str]); 4] = [
+            (
+                PermissionMode::Supervised,
+                &["--permission-mode", "dontAsk"],
+                &["-s", "read-only"],
+            ),
+            (
+                PermissionMode::Auto,
+                &["--permission-mode", "auto"],
+                &["-s", "workspace-write"],
+            ),
+            (
+                PermissionMode::Plan,
+                &["--permission-mode", "plan"],
+                &["-s", "read-only"],
+            ),
+            (
+                PermissionMode::FullAccess,
+                &["--permission-mode", "bypassPermissions"],
+                &["--dangerously-bypass-approvals-and-sandbox"],
+            ),
+        ];
+        for (mode, claude_flags, codex_flags) in cases {
+            assert_eq!(flags(claude, &[], mode), claude_flags, "{mode:?}");
+            assert_eq!(flags(codex, &[], mode), codex_flags, "{mode:?}");
+        }
+        // A profile that already picks an access mode gets no second one.
+        for preset in ["--permission-mode", "--dangerously-skip-permissions"] {
+            let args = [preset.to_owned()];
+            assert!(flags(claude, &args, PermissionMode::FullAccess).is_empty());
+        }
+        for preset in [
+            "-s",
+            "--sandbox=workspace-write",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--full-auto",
+        ] {
+            let args = [preset.to_owned()];
+            assert!(flags(codex, &args, PermissionMode::Auto).is_empty());
+        }
+        assert!(flags(HarnessKind::Custom, &[], PermissionMode::FullAccess).is_empty());
+    }
+
+    #[test]
+    fn image_paths_a_cli_argument_would_mangle_are_refused() {
+        let plain = [PathBuf::from(r"C:\Users\a b\Temp\ferryx-turn-images-1\image-1.png")];
+        assert!(check_image_args(HarnessKind::Codex, &plain, true).is_ok());
+        let comma = [PathBuf::from("/tmp/a,b/ferryx-turn-images-1/image-1.png")];
+        let split = check_image_args(HarnessKind::Codex, &comma, false).unwrap_err();
+        assert!(split.to_string().contains("comma"));
+        // Claude Code names its images in the prompt, where a comma is harmless.
+        assert!(check_image_args(HarnessKind::ClaudeCode, &comma, false).is_ok());
+        for bad in [r"C:\a&b\image-1.png", r"C:\100%\image-1.png", "C:\\a\"b\\i.png"] {
+            let path = [PathBuf::from(bad)];
+            assert!(check_image_args(HarnessKind::Codex, &path, true).is_err(), "{bad}");
+            assert!(check_image_args(HarnessKind::Codex, &path, false).is_ok(), "{bad}");
+        }
     }
 
     #[test]
@@ -1220,17 +1323,19 @@ mod tests {
         assert_eq!(image("image/", b"").extension(), "img");
     }
 
-    /// A Codex-kind turn with an effort and two images runs the CLI with `-m`, the effort config
-    /// and one `-i` per image file, each file holding the image's bytes while the turn runs; the
-    /// per-turn image directory is gone once the turn has returned.
+    /// A Codex-kind turn with an effort and two images runs the CLI with `-m`, the effort config,
+    /// the supervised sandbox and one `--image=<path>` per image file, each file holding the
+    /// image's bytes while the turn runs; the per-turn image directory is gone once the turn has
+    /// returned.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_codex_turn_passes_effort_and_image_files_and_removes_them_after() {
         let pool = crate::storage::memory().await.unwrap();
-        // Prints every argument after the script, the effort env, then each `-i` file's bytes.
+        // Prints every argument after the script, the effort env, then each `--image` file's bytes.
         let script = "printf '%s|' \"$@\"; printf 'effort=%s|' \"$FERRYX_SUPERVISOR_EFFORT\"; \
                       while [ $# -gt 0 ]; do \
-                      if [ \"$1\" = -i ]; then cat \"$2\"; printf '|'; fi; shift; done";
+                      case \"$1\" in --image=*) cat \"${1#--image=}\"; printf '|';; esac; \
+                      shift; done";
         upsert_harness(
             &pool,
             HarnessUpsert {
@@ -1278,13 +1383,14 @@ mod tests {
         let parts: Vec<&str> = out.reply.split('|').collect();
         let effort = ["-m", "gpt-6-luna", "-c", "model_reasoning_effort=xhigh"];
         assert_eq!(&parts[..4], effort);
-        assert_eq!(parts[4], "-i");
-        assert!(parts[5].ends_with("image-1.png"), "{}", out.reply);
-        assert_eq!(parts[6], "-i");
-        assert!(parts[7].ends_with("image-2.jpg"), "{}", out.reply);
+        assert_eq!(&parts[4..6], ["-s", "read-only"]);
+        let png = parts[6].strip_prefix("--image=").unwrap();
+        assert!(png.ends_with("image-1.png"), "{}", out.reply);
+        let jpg = parts[7].strip_prefix("--image=").unwrap();
+        assert!(jpg.ends_with("image-2.jpg"), "{}", out.reply);
         assert_eq!(parts[8], "effort=xhigh");
         assert_eq!(&parts[9..11], ["PNGDATA", "JPGDATA"]);
-        let dir = Path::new(parts[5]).parent().unwrap();
+        let dir = Path::new(png).parent().unwrap();
         assert!(!dir.exists(), "{dir:?} outlived the turn");
 
         // A model that does not accept images is refused before a stamp is kept or a file written.
