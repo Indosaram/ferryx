@@ -24,7 +24,7 @@ The Ferryx network topology separates authentication authority from data transpo
 +------------------------------+------------------------------+
                                |
             1. Authenticate &  |  3. Attach via WebSocket
-            Request Grant      |     /tunnel/client/:sessionId
+            Request Grant      |     /tunnel/opaque/:sessionId
                                v
 +-------------------------------------------------------------+
 |                 FERRYX SELF-HOSTED STACK                     |
@@ -44,7 +44,8 @@ The Ferryx network topology separates authentication authority from data transpo
 |  |  * Origin: FERRYX_ACCOUNT_RELAY_ORIGIN                |  |
 |  |  * Control: GET /tunnel/control                       |  |
 |  |  * Data:    GET /tunnel/data/:sessionId               |  |
-|  |  * Client:  GET /tunnel/client/:sessionId             |  |
+|  |  * Attach:  GET /tunnel/opaque/:sessionId             |  |
+|  |  * Plain:   GET /tunnel/client/:sessionId             |  |
 |  |  * Machine token / Ed25519 challenge auth             |  |
 |  +-------------------------------------------------------+  |
 +------------------------------^------------------------------+
@@ -435,8 +436,10 @@ ferryx-cli remote status
 Enrollment alone does not enable the local gateway. After writing this configuration, start the
 headless daemon with `ferryx-cli --daemon` on a host without another daemon using `43821`. Check
 the relay account health with `curl -i https://relay.example.com/api/account/v1/health`, then
-probe `https://relay.example.com/host/<machineId>/api/v1/capabilities` to confirm the control
-tunnel (see [Host Capability Probe](#host-capability-probe)). For an already running daemon, use
+confirm the control tunnel by reading the host's own capability document with
+`ferryx-cli <host> capabilities`. A bare `curl` to
+`https://relay.example.com/host/<machineId>/api/v1/capabilities` is refused with 426 by default
+(see [Host Capability Probe](#host-capability-probe)). For an already running daemon, use
 the desktop's **Apply relay URL** control instead of launching a second daemon or killing the
 process that owns live sessions.
 
@@ -476,7 +479,10 @@ When accessing your sessions remotely:
    session. `ferryx pair generate` and `ferryx remote pair generate` no longer issue PINs; do not
    use them as onboarding steps.
 
-The web client connects to `GET /tunnel/client/:session_id` using the negotiated session credentials.
+The web client allocates a session with `POST /api/v1/attach/session`, which answers `opaque: true`,
+and attaches to `GET /tunnel/opaque/:session_id` with the negotiated session credentials.
+`GET /tunnel/client/:session_id` is only the plaintext (`opaque: false`) allocation path, which a
+relay refuses with 426 `E2E_REQUIRED` unless it runs with `FERRYX_RELAY_REQUIRE_E2E=0`.
 
 ---
 
@@ -508,10 +514,16 @@ curl -f -s https://relay.example.com/api/account/v1/public-key
 ```
 
 ### Host Capability Probe
-To check whether a daemon with a known machine ID is reachable through the relay:
+To check whether a daemon with a known machine ID is reachable through the relay, read the host's
+own capability document:
 ```bash
-curl -i https://relay.example.com/host/<machineId>/api/v1/capabilities
+ferryx-cli <host> capabilities
 ```
+A bare HTTP probe is refused by default: `curl -i https://relay.example.com/host/<machineId>/api/v1/capabilities`
+answers **426 Upgrade Required** with code `E2E_REQUIRED`, because the relay's end-to-end gate runs
+before it forwards anything to the host. Only a relay started with `FERRYX_RELAY_REQUIRE_E2E=0`
+serves that plaintext route (and logs a deprecation warning for every request it proxies); on such
+a relay the status codes are:
 - **401 Unauthorized**: The machine is connected and registered on the relay control channel, but requires valid authentication.
 - **404 Not Found**: The machine is currently disconnected or has not established an active tunnel.
 - **504 Gateway Timeout**: The relay attempted to contact the daemon, but the daemon's control channel timed out before responding.
@@ -547,7 +559,7 @@ Never check `identity.json` or `signing-key.json` into source control. These fil
 - **Fix**: Ferryx strictly enforces HTTPS for all remote communication outside `127.0.0.1` and `localhost`. Configure TLS on your reverse proxy and update `FERRYX_ACCOUNT_ORIGIN` to use `https://`.
 
 ### 2. `data_pairing_timeout` (HTTP 504)
-- **Cause**: A client requested a connection via `/tunnel/client/:sessionId`, but the daemon did not connect to `/tunnel/data/:sessionId` within 30 seconds.
+- **Cause**: A client requested a connection via `/tunnel/opaque/:sessionId` (or the plaintext `/tunnel/client/:sessionId`), but the daemon did not connect to `/tunnel/data/:sessionId` within 30 seconds.
 - **Fix**: Check whether the daemon host has lost its outbound network connection to the relay, or whether high system load delayed the daemon from opening its data channel. Inspect daemon logs at `~/.ferryx/logs/daemon.log`.
 
 ### 3. Magic Link Email Fails (`MAIL_FAILED`)

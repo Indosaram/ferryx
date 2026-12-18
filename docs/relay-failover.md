@@ -201,9 +201,11 @@ enrollment POST straight to the standby must return `ACCOUNT_STORE_READ_ONLY`.
 
 ## Promotion and failback
 
-`promote-standby` fences the old primary (stops its relay and Litestream; power it off in the
-provider console if it is unreachable), stops the restore timer and restores the newest
-replica. On the standby it then runs, in this order:
+`promote-standby` fences the old primary (stops its relay and Litestream), stops the restore
+timer and restores the newest replica. If the fence fails, the promotion stops there: an old
+primary that comes back would sit behind the load balancer as a second writable account
+database. Power it off in the provider console, then rerun with `--apply --force-unfenced`,
+which reports the failed fence and goes on. On the standby it then runs, in this order:
 
 1. `stop-relay`: stops `ferryx-relay.service`. A running relay checks the marker on every
    store call and would turn writable the instant the marker goes.
