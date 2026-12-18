@@ -1954,6 +1954,8 @@ describe("Remote UI Components", () => {
     vi.stubGlobal("WebSocket", EventWebSocket);
 
     render(<RemoteApp />);
+    // The phone keeps the tab strip beside the terminal only.
+    await switchToTerminalMode();
 
     const tablist = await openWorktreeSheet();
     fireEvent.click(within(tablist).getByRole("tab", { name: /build.*feature\/remote-safe/i }));

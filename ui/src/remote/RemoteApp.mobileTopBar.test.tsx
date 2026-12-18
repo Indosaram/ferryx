@@ -193,6 +193,44 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
     });
   });
 
+  it("keeps the terminal tab strip beside the terminal only, so chat has one header row", async () => {
+    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(baseState))));
+
+    render(<RemoteApp />);
+
+    await screen.findByTestId("mobile-top-bar");
+    expect(screen.queryByTestId("remote-terminal-tab-strip")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    expect(await screen.findByTestId("remote-terminal-tab-strip")).toBeInTheDocument();
+  });
+
+  it.each([
+    { tabId: "tab-2", lands: "terminal", why: "the same worktree keeps the user's terminal switch" },
+    { tabId: "tab-3", lands: "chat", why: "another worktree opens in chat" },
+  ])("picking $tabId from the terminal lands in $lands: $why", async ({ tabId, lands }) => {
+    const state = {
+      activeContext: {
+        ...baseState.activeContext,
+        terminalTabs: [
+          ...baseState.activeContext.terminalTabs,
+          { id: "tab-3", sessionId: "sess-3", label: "Feature shell", worktreeSlug: "feature", worktreeLabel: "feature" },
+        ],
+      },
+    };
+    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(state))));
+
+    render(<RemoteApp />);
+    await screen.findByTestId("mobile-top-bar");
+    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    await screen.findByTestId("remote-terminal");
+
+    fireEvent.click(screen.getByRole("button", { name: /sessions/i }));
+    fireEvent.click(await screen.findByTestId(`session-switcher-tab-${tabId}`));
+
+    expect(screen.getByTestId(`remote-view-mode-${lands}`)).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("renders desktop global header and omits mobile-top-bar when matchMedia matches:true", async () => {
     vi.stubGlobal("matchMedia", (query: string) => ({
       matches: true,

@@ -666,6 +666,9 @@ type RemoteWorkspaceMirrorProps = {
    * the view tabs, terminal tab strip or close control. `children` is ignored.
    */
   inline?: boolean;
+  /** The terminal tab strip above the body; a phone shows it only beside the terminal, where the
+   * top bar's session switcher would otherwise be the only way between panes. */
+  showTabStrip?: boolean;
   children?: ReactNode;
 };
 
@@ -818,6 +821,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   requestedView = null,
   pickerStatus,
   inline = false,
+  showTabStrip = true,
   children,
 }) => {
   const desktopSidebar = useRemoteDesktopSidebar();
@@ -1111,15 +1115,17 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
       ) : null}
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <RemoteTerminalTabStrip
-          tabs={tabs}
-          paneCount={paneTabs.length}
-          locked={pending !== null}
-          busyKey={busyTab}
-          onSelect={selectTab}
-          {...(onCreateTerminal ? { onCreateTerminal } : {})}
-          createDisabled={createDisabled}
-        />
+        {showTabStrip ? (
+          <RemoteTerminalTabStrip
+            tabs={tabs}
+            paneCount={paneTabs.length}
+            locked={pending !== null}
+            busyKey={busyTab}
+            onSelect={selectTab}
+            {...(onCreateTerminal ? { onCreateTerminal } : {})}
+            createDisabled={createDisabled}
+          />
+        ) : null}
         {creationError ? <p role="alert" className="shrink-0 px-3 py-2 text-xs text-destructive">{creationError}</p> : null}
 
         <div className="flex min-h-0 flex-1 flex-col">

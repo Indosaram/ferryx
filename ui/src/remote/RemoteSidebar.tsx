@@ -105,7 +105,13 @@ function isPendingRow(pending: RemoteSidebarPending | null, machineId: string, n
   return true;
 }
 
-function SectionState({ section, sidebar }: { readonly section: RemoteSidebarSection; readonly sidebar: RemoteSidebarProps }) {
+/** `machineLabel` names the computer when nothing else on screen does (the grouped phone list
+ * carries the machine only in its project headings, which a failed machine never draws). */
+function SectionState({ section, sidebar, machineLabel }: {
+  readonly section: RemoteSidebarSection;
+  readonly sidebar: RemoteSidebarProps;
+  readonly machineLabel?: string;
+}) {
   const touch = sidebar.density === "touch";
   const classes = cn("px-3 py-2 text-muted-foreground", touch ? "text-sm" : "text-[11px]");
   const loading = section.state === "loading";
@@ -139,6 +145,7 @@ function SectionState({ section, sidebar }: { readonly section: RemoteSidebarSec
     : userFacingError(section.error, { action: "load the worktrees" });
   return (
     <div className={classes}>
+      {machineLabel ? <p data-testid="remote-sidebar-section-machine" className="font-medium text-chat-foreground">{machineLabel}</p> : null}
       <p role="status">{section.model ? `${text} Showing the last list.` : text}</p>
       {sidebar.onRetrySection && (section.state === "error" || section.state === "offline") ? (
         <button type="button" onClick={() => sidebar.onRetrySection?.(section.machineId)} className={actionClasses}>
@@ -255,7 +262,7 @@ function TouchWorktreeSection({
       className="flex flex-none flex-col"
     >
       {first ? sidebar.status : null}
-      <SectionState section={section} sidebar={sidebar} />
+      <SectionState section={section} sidebar={sidebar} {...(showMachineName ? { machineLabel: section.label } : {})} />
       {model && live ? (
         model.emptyState === "noProjects" ? (
           <div className="px-4 py-2">

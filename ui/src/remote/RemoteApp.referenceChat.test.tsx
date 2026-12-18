@@ -507,6 +507,25 @@ describe("reference chat lane (task 12)", () => {
     expect(screen.queryByTestId("assistant-message-body")).not.toBeInTheDocument();
   });
 
+  it("D4a: an accepted send stops saying Sending even when no transcript turn follows", async () => {
+    setWidth(390);
+    installFetch();
+    render(<RemoteApp />);
+    await screen.findByTestId("chat-composer-textarea");
+
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "ship it" } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("send-button"));
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("user-message-bubble").at(-1)).toHaveTextContent("ship it");
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("Sending…")).not.toBeInTheDocument();
+    });
+  });
+
   it("QA-04: a refused send keeps the text and says so", async () => {
     setWidth(390);
     installFetch({ submit: () => ({ ok: false, error: { code: "FORBIDDEN", message: "no", retryable: false }, requestId: "r1" }) });
@@ -1379,14 +1398,19 @@ async function drainSettledResponses(): Promise<void> {
   });
 }
 
+/** The phone switches panes from the top bar's Sessions sheet; the tab strip is the terminal's. */
+async function pickSession(name: RegExp): Promise<void> {
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /^Sessions \(/ }));
+  });
+  const sheet = screen.getByRole("dialog", { name: "Sessions" });
+  await act(async () => {
+    fireEvent.click(within(sheet).getByRole("button", { name }));
+  });
+}
+
 async function switchToSecondTab(): Promise<void> {
-  await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: /Change workspace context/i }));
-  });
-  const sheet = screen.getByRole("tablist", { name: /terminal tabs/i });
-  await act(async () => {
-    fireEvent.click(within(sheet).getByRole("tab", { name: /second/i }));
-  });
+  await pickSession(/second/i);
   await screen.findByText("B0");
 }
 
@@ -2919,13 +2943,7 @@ describe("reference chat lane review fixes", () => {
     });
 
     await switchToSecondTab();
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Change workspace context/i }));
-    });
-    const sheet = screen.getByRole("tablist", { name: /terminal tabs/i });
-    await act(async () => {
-      fireEvent.click(within(sheet).getByRole("tab", { name: /claude/i }));
-    });
+    await pickSession(/claude/i);
     await laneReady();
     await drainSettledResponses();
 
@@ -3137,13 +3155,7 @@ describe("reference chat lane review fixes", () => {
   }
 
   async function switchBackToFirstTab(): Promise<void> {
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Change workspace context/i }));
-    });
-    const sheet = screen.getByRole("tablist", { name: /terminal tabs/i });
-    await act(async () => {
-      fireEvent.click(within(sheet).getByRole("tab", { name: /claude/i }));
-    });
+    await pickSession(/claude/i);
   }
 
   const noPrompt = () => jsonResponse({ prompt: null, screenRevision: "rev-1", cols: 80, rows: 24 });
