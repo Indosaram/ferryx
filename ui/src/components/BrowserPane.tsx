@@ -1013,7 +1013,13 @@ export function BrowserPane({
         <BrowserChallengeBar browserId={tab.browserId} />
         <BrowserSignInHandoffBar tab={liveTab} />
         {translateOpen ? (
-          <BrowserTranslateBar browserId={tab.browserId} url={liveTab.url} onClose={() => setTranslateOpen(false)} />
+          <BrowserTranslateBar
+            browserId={tab.browserId}
+            url={liveTab.url}
+            loading={Boolean(liveTab.loading)}
+            sessionReady={!sessionPending}
+            onClose={() => setTranslateOpen(false)}
+          />
         ) : null}
         {findOpen ? (
           <div className="flex items-center gap-1.5 border-b border-border bg-popover px-3 py-1.5" data-testid="browser-find-bar">

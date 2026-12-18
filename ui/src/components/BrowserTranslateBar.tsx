@@ -73,10 +73,31 @@ export function BrowserTranslateToggle({ open, onToggle }: { open: boolean; onTo
   );
 }
 
-export function BrowserTranslateBar({ browserId, url, onClose }: { browserId: string; url: string; onClose: () => void }) {
+/**
+ * `sessionReady` is false while the pane's session does not exist yet (a restored tab that was
+ * off screen at launch, an unloaded tab): the bar waits instead of asking a missing session, and
+ * detects once the session is there. It also detects again whenever a load ends (`loading` goes
+ * false), because a restored tab's session and page arrive after the bar may already be open,
+ * and a reload replaces the document whose translation state the bar showed.
+ */
+export function BrowserTranslateBar({
+  browserId,
+  url,
+  loading,
+  sessionReady,
+  onClose,
+}: {
+  browserId: string;
+  url: string;
+  loading: boolean;
+  sessionReady: boolean;
+  onClose: () => void;
+}) {
   const [snapshot, setSnapshot] = useState<PageTranslationSnapshot | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [targetLang, setTargetLang] = useState<LanguageCode>(getTranslationTargetLang);
+  const [loadsEnded, setLoadsEnded] = useState(0);
+  const wasLoadingRef = useRef(loading);
   const requestRef = useRef(0);
 
   const run = useCallback(
@@ -96,9 +117,19 @@ export function BrowserTranslateBar({ browserId, url, onClose }: { browserId: st
   );
 
   useEffect(() => {
+    if (wasLoadingRef.current && !loading) setLoadsEnded((count) => count + 1);
+    wasLoadingRef.current = loading;
+  }, [loading]);
+
+  useEffect(() => {
     setSnapshot(null);
+    if (!sessionReady) {
+      requestRef.current += 1;
+      setErrorCode(null);
+      return;
+    }
     run({ op: "detect" });
-  }, [run, url]);
+  }, [run, url, sessionReady, loadsEnded]);
 
   useEffect(() => {
     if (!isBusy(snapshot)) return;
