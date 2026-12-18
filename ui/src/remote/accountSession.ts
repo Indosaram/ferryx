@@ -599,6 +599,21 @@ export function clearCarPlayCredentials(): void {
     .catch(() => {});
 }
 
+/** Tauri command (mobile shell) that forgets the native direct-route pin for one machine. */
+export const CLEAR_MACHINE_ATTACH_PIN_COMMAND = "clear_machine_attach_pin";
+
+/**
+ * Forgets the mobile shell's native pin of `machineId`'s attach key (`attach_bridge.rs`), so the
+ * direct route and preview trust the key the next sign-in proves. Called only when the user
+ * chooses to sign in again after MACHINE_KEY_CHANGED. No-op outside a Tauri shell.
+ */
+export function clearNativeMachineAttachPin(machineId: string): void {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  void import("@tauri-apps/api/core")
+    .then(({ invoke }) => invoke(CLEAR_MACHINE_ATTACH_PIN_COMMAND, { machineId }))
+    .catch((error: unknown) => console.warn("Failed to clear the native machine attach pin", error));
+}
+
 export function clearStoredAccountSessionToken(): void {
   const storage = typeof window !== "undefined" ? window.localStorage : null;
   const issuer = storage?.getItem(ACCOUNT_TOKEN_ORIGIN_KEY) ?? null;
@@ -1826,11 +1841,23 @@ export function createAccountConnection(params: {
     return relayOpening;
   };
 
-  // Synchronous while the relay is open, so a request is queued in the order it was made.
-  const relayFetch = (pathAndQuery: string, init?: FetchLikeInit) =>
-    relay
-      ? relay.transport.fetchLike(pathAndQuery, init)
+  // Synchronous while the relay is open, so a request is queued in the order it was made. A relay
+  // tunnel the relay dropped (idle timeout) is released and reopened instead of failing every
+  // later request with STREAM_CLOSED.
+  const liveRelay = (): { transport: TunnelTransport; close: () => void } | null => {
+    if (relay && relay.transport.isClosed === true) {
+      const dead = relay;
+      relay = null;
+      dead.close();
+    }
+    return relay;
+  };
+  const relayFetch = (pathAndQuery: string, init?: FetchLikeInit) => {
+    const open = liveRelay();
+    return open
+      ? open.transport.fetchLike(pathAndQuery, init)
       : reopenRelay().then((opened) => opened.transport.fetchLike(pathAndQuery, init));
+  };
 
   const onSwitch = (link: DirectLink | null) => {
     clearStandby();
@@ -1911,8 +1938,9 @@ export function createAccountConnection(params: {
     openWebSocket(pathAndQuery, headers) {
       const link = controller?.link;
       if (link) return link.openWebSocket(pathAndQuery, headers);
-      return relay
-        ? relay.transport.openWebSocket(pathAndQuery, headers)
+      const open = liveRelay();
+      return open
+        ? open.transport.openWebSocket(pathAndQuery, headers)
         : reopenRelay().then((opened) => opened.transport.openWebSocket(pathAndQuery, headers));
     },
     close() {

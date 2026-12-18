@@ -246,8 +246,14 @@ impl UpstreamDialer for TunnelDialer {
             let secure = attach_bridge::open_authenticated_stream(&params, &identity, UPSTREAM_TIMEOUT)
                 .await
                 .map_err(PreviewError::Upstream)?;
-            let (machine_id, key) = (params.machine_id.clone(), params.pinned_machine_attach_public_key.clone());
-            tokio::task::spawn_blocking(move || attach_bridge::record_pin(&pin_dir, &machine_id, &key))
+            let (machine_id, epoch, key) = (
+                params.machine_id.clone(),
+                params.enrollment_epoch.clone(),
+                params.pinned_machine_attach_public_key.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                attach_bridge::record_pin(&pin_dir, &machine_id, &epoch, &key)
+            })
                 .await
                 .map_err(|_| PreviewError::Upstream(BridgeError::StoreFailed))?
                 .map_err(PreviewError::Upstream)?;
@@ -865,9 +871,15 @@ pub async fn preview_start(
     attach_bridge::tunnel_target(&params).map_err(CommandError::from)?;
     let (pin_dir, identity) = attach_bridge::device_identity(&app).await?;
     {
-        let (dir, machine_id, key) =
-            (pin_dir.clone(), params.machine_id.clone(), params.pinned_machine_attach_public_key.clone());
-        tauri::async_runtime::spawn_blocking(move || attach_bridge::check_pin(&dir, &machine_id, &key))
+        let (dir, machine_id, epoch, key) = (
+            pin_dir.clone(),
+            params.machine_id.clone(),
+            params.enrollment_epoch.clone(),
+            params.pinned_machine_attach_public_key.clone(),
+        );
+        tauri::async_runtime::spawn_blocking(move || {
+            attach_bridge::check_pin(&dir, &machine_id, &epoch, &key)
+        })
             .await
             .map_err(|_| CommandError::from(BridgeError::StoreFailed))??;
     }

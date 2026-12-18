@@ -299,7 +299,12 @@ import {
 import { canRestoreStoredTarget, resolveAccountContinuity, resolveWaitingLastTarget, continuityRestoreMessages, continuityRestoreFailureFor } from "./accountContinuityRestore";
 import { createPhoneContinuityPublisher, type PhoneContinuityPublication } from "./phoneContinuityPublication";
 import { PlanLimitNotice } from "./PlanLimitNotice";
-import { clearCarPlayCredentials, deleteAccount, writeCarPlayCredentials } from "./accountSession";
+import {
+  clearCarPlayCredentials,
+  clearNativeMachineAttachPin,
+  deleteAccount,
+  writeCarPlayCredentials,
+} from "./accountSession";
 import { paneSupervision } from "../lib/supervisorModel";
 import { toast } from "sonner";
 import { AccountSheet, getStoredAccountEmail, storeAccountEmail } from "./home/AccountSheet";
@@ -359,9 +364,13 @@ import { raceNativeDirectRoute, type TunnelTransport, type TunnelWebSocket } fro
 import { getOrCreateAttachKey } from "./accountAttach";
 import {
   allocateE2ESession,
+  directCandidateKeepsTrafficPrivate,
+  E2E_CHANNEL_REQUIRED,
+  isPermanentRelayE2EFailure,
   openRelayE2ETransport,
   registerRelayE2E,
   remoteFetchE2E,
+  RelayE2EError,
   RelayRepairRequiredError,
   relayE2EState,
   REPAIR_REQUIRED,
@@ -2368,6 +2377,11 @@ export const RemoteHostConnection: React.FC<{
   const relayRepairError = relayRepairErrorBase !== null && relayRepairErrorBase === transportBaseUrl;
   const showRelayRepairNotice = relayRepairError
     || (relayE2EMode === REPAIR_REQUIRED && relayRepairDismissedBase !== transportBaseUrl);
+  // An encrypted relay session the relay refused for good (see isPermanentRelayE2EFailure).
+  const [relayE2EStop, setRelayE2EStop] = useState<{ base: string; code: string } | null>(null);
+  const relayE2EStopCode = relayE2EStop !== null && relayE2EStop.base === transportBaseUrl
+    ? relayE2EStop.code
+    : null;
 
   const [planLimitNotice, setPlanLimitNotice] = useState<PlanLimitState | null>(null);
   const planLimitSuspendedRef = useRef(false);
@@ -2410,6 +2424,7 @@ export const RemoteHostConnection: React.FC<{
     const host = remoteHostStore.getState().hosts[hostId];
     if (host) remoteHostStore.upsertHost({ ...host, deviceToken: null, authStatus: "unpaired" });
     setToken(null);
+    setRelayE2EStop(null);
     setModel(EMPTY_MODEL);
     setPending(null);
     setOptimisticSessionId(null);
@@ -3228,6 +3243,7 @@ export const RemoteHostConnection: React.FC<{
   const raceEnrollmentEpoch = activeHost?.enrollmentEpoch ?? null;
   const raceAttachKey = activeHost?.attachPublicKey ?? null;
   const raceCandidates = activeHost?.directHints ?? directHints;
+  const raceRelayPaired = Boolean(activeHost?.relayOrigin);
   useEffect(() => {
     if (!token || directRuntime !== "native-mobile" || transportPreference === "relay") return;
     if (!raceMachineId || !raceEnrollmentEpoch || !raceAttachKey) return;
@@ -3246,6 +3262,13 @@ export const RemoteHostConnection: React.FC<{
       const durationMs = Date.now() - startedAt;
       switch (decision.transport) {
         case "direct":
+          if (!directCandidateKeepsTrafficPrivate(raceRelayPaired, decision.candidate)) {
+            // The route proved the machine key natively, but this WebView would send its own
+            // requests there outside the Noise channel: stay on the encrypted relay path.
+            recordDeviceDiagnostic("route_race_fail", { route: "relay", code: "CLEARTEXT_ROUTE_REFUSED", durationMs });
+            setDirectRouteFailure(transportPreference === "direct" ? DIRECT_ROUTE_FAILURE : null);
+            return;
+          }
           recordDeviceDiagnostic("route_race_winner", { route: decision.candidate.type, durationMs });
           setCachedDirectRoute(hostId, decision.route);
           setDirectRouteFailure(null);
@@ -3280,6 +3303,7 @@ export const RemoteHostConnection: React.FC<{
     raceCandidates,
     raceEnrollmentEpoch,
     raceMachineId,
+    raceRelayPaired,
     routeRaceAttempt,
     token,
     transportPreference,
@@ -3322,7 +3346,11 @@ export const RemoteHostConnection: React.FC<{
     ring: deviceDiagnosticsRing(),
     send: (body) => {
       const target = diagnosticsTargetRef.current;
-      if (!target) return Promise.reject(new Error("E2E_CHANNEL_REQUIRED"));
+      if (!target) {
+        return Promise.reject(
+          new RelayE2EError(E2E_CHANNEL_REQUIRED, "Diagnostics are only sent over an end-to-end encrypted channel."),
+        );
+      }
       return remoteFetchE2E(target.baseUrl, DEVICE_LOGS_PATH, {
         method: "POST",
         headers: { Authorization: `Bearer ${target.token}`, "Content-Type": "application/json" },
@@ -3555,6 +3583,13 @@ export const RemoteHostConnection: React.FC<{
           // The relay only carries encrypted traffic and this device cannot encrypt to the host:
           // retrying cannot succeed, so surface the re-pair prompt and stop.
           setRelayRepairErrorBase(transportBaseUrl);
+          return;
+        }
+        if (isPermanentRelayE2EFailure(error)) {
+          // A revoked device or a relay too old to carry ciphertext: retrying cannot succeed, so
+          // stop and say why instead of re-dialing forever.
+          console.warn("Event socket connection refused", error);
+          setRelayE2EStop({ base: transportBaseUrl, code: error.code });
           return;
         }
         const limitState = planLimitStateFromError(error);
@@ -4448,12 +4483,15 @@ export const RemoteHostConnection: React.FC<{
     try {
       let alive = !current.isClosed;
       if (alive && !force) {
-        alive = await Promise.race([
-          current.transport
-            .fetchLike("/api/v1/health", { headers: { Authorization: `Bearer ${current.deviceToken}` } })
-            .then(() => true, () => false),
-          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), TUNNEL_PROBE_TIMEOUT_MS)),
-        ]);
+        // The probe carries its own deadline on the shared, serial request queue. A failure that
+        // reached the wire closes the transport; a probe that only waited behind a slow request
+        // leaves it open, and a healthy tunnel must not be replaced for that.
+        alive = await current.transport
+          .fetchLike("/api/v1/health", {
+            headers: { Authorization: `Bearer ${current.deviceToken}` },
+            timeoutMs: TUNNEL_PROBE_TIMEOUT_MS,
+          })
+          .then(() => true, () => !current.isClosed);
       }
       recordDeviceDiagnostic("tunnel_resume_probe", { code: force ? "FORCED" : alive ? "ALIVE" : "DEAD" });
       if (!stillCurrent() || (alive && !force)) return;
@@ -4582,9 +4620,16 @@ export const RemoteHostConnection: React.FC<{
   };
   const runConnectionStripAction = (action: ReconnectAction) => {
     switch (action.kind) {
-      case "sign-in":
+      case "sign-in": {
+        // Signing in again after a key change is the user's decision to trust the machine anew:
+        // the native direct-route pin must not keep refusing the key the next pairing proves.
+        const keyChangedMachineId = activeTunnelConnection?.machine.machineId ?? activeHost?.machineId;
+        if (visibleFailure?.code === "MACHINE_KEY_CHANGED" && keyChangedMachineId) {
+          clearNativeMachineAttachPin(keyChangedMachineId);
+        }
         handleSignOut();
         return;
+      }
       case "retry-machine": {
         const machineId = activeTunnelConnection?.machine.machineId;
         if (!machineId) return;
@@ -8610,6 +8655,27 @@ export const RemoteHostConnection: React.FC<{
               </button>
             ) : null}
           </div>
+        </div>
+      ) : null}
+      {relayE2EStopCode !== null ? (
+        <div
+          data-testid="relay-e2e-refused-notice"
+          role="alert"
+          data-code={relayE2EStopCode}
+          className="mx-3 mt-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-sm text-chat-foreground"
+        >
+          <p>{userFacingError({ code: relayE2EStopCode })}</p>
+          {relayE2EStopCode === "UNAUTHORIZED" ? (
+            <div className="mt-2 flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="flex h-11 items-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                onClick={disconnect}
+              >
+                Pair again
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : null}
       <RemoteWorkspaceMirror
