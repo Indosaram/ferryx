@@ -1284,6 +1284,12 @@ pub(crate) fn search_paths() -> &'static [PathBuf] {
         .as_slice()
 }
 
+/// `search_paths()` once it has been resolved, without ever resolving it: for a caller on a
+/// tokio worker, which must not wait on the login shell.
+pub(crate) fn resolved_search_paths() -> Option<&'static [PathBuf]> {
+    SEARCH_PATHS.get().map(Vec::as_slice)
+}
+
 /// Resolves `search_paths()` on a blocking worker, so the login shell it runs never blocks a
 /// tokio worker. Called once at daemon boot.
 pub(crate) fn prewarm_search_paths() {

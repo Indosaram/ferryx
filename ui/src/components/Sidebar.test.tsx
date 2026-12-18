@@ -691,7 +691,8 @@ describe("Sidebar navigation", () => {
 
     const group = screen.getByRole("list", { name: "maho-workspace worktrees" });
     fireEvent.click(within(group).getByRole("button", { name: /main/ }));
-    expect(onSelectWorktree).toHaveBeenCalledWith(worktree);
+    // The row reaches the app stamped with the project whose list shows it.
+    expect(onSelectWorktree).toHaveBeenCalledWith({ ...worktree, workspaceId: "maho-workspace" });
   });
 
   it("keeps each project's open state independent when toggling default or rorca-qa", () => {
@@ -1073,7 +1074,7 @@ describe("Sidebar navigation", () => {
       expect(screen.getByTestId("worktree-region")).toBeVisible();
       const group = screen.getByRole("list", { name: "maho-workspace worktrees" });
       fireEvent.click(within(group).getByRole("button", { name: /main/ }));
-      expect(onSelectWorktree).toHaveBeenCalledWith(worktree);
+      expect(onSelectWorktree).toHaveBeenCalledWith({ ...worktree, workspaceId: "maho-workspace" });
       fireEvent.click(screen.getByRole("tab", { name: "Supervisor" }));
       expect(await screen.findByTestId("supervisor-panel")).toBeInTheDocument();
     });

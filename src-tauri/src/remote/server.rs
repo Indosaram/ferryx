@@ -6435,6 +6435,9 @@ fn gateway_capability_names(
         capabilities.push(super::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
         // One browser command per request, on the same backend the remote UI already drives.
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
+        // A paired desktop opens Structured Chat beside one of this host's panes and drives it
+        // here; the routes already require this branch's machine Control scope for every write.
+        capabilities.push(super::structured_chat_forward::STRUCTURED_CHAT_CAPABILITY);
         if supervisor {
             capabilities.push(supervisor_api::SUPERVISOR_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
@@ -6598,6 +6601,24 @@ mod gateway_capability_name_tests {
         );
         assert!(
             !gateway_capability_names(true, false, true, true, true, true).contains(&capability)
+        );
+    }
+
+    #[test]
+    fn only_machine_control_is_offered_structured_chat_for_a_paired_pane() {
+        let capability = crate::remote::structured_chat_forward::STRUCTURED_CHAT_CAPABILITY;
+        assert_eq!(capability, "structuredChatV1");
+        assert!(
+            gateway_capability_names(true, true, true, false, false, false).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(true, true, false, true, true, true).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(true, false, true, true, true, true).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(false, true, true, true, true, true).contains(&capability)
         );
     }
 
@@ -9799,7 +9820,7 @@ impl reference_prompts::ReferenceAnswerScreenReader for ReferenceGatewayScreenRe
 }
 
 /// The HTTP status a frozen ScopeErrorCode maps to on this gateway.
-fn reference_chat_status(code: ScopeErrorCode) -> StatusCode {
+pub(crate) fn reference_chat_status(code: ScopeErrorCode) -> StatusCode {
     match code {
         ScopeErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
         ScopeErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
@@ -9819,7 +9840,7 @@ fn reference_chat_status(code: ScopeErrorCode) -> StatusCode {
 }
 
 /// The wire string a frozen ScopeErrorCode carries.
-fn reference_chat_wire_code(code: ScopeErrorCode) -> &'static str {
+pub(crate) fn reference_chat_wire_code(code: ScopeErrorCode) -> &'static str {
     match code {
         ScopeErrorCode::InvalidRequest => "INVALID_REQUEST",
         ScopeErrorCode::Unauthorized => "UNAUTHORIZED",
@@ -9882,7 +9903,8 @@ pub(crate) fn reference_chat_refusal_reply(
             message: error.message.clone(),
             retryable: error.retryable,
             request_id: uuid::Uuid::new_v4().to_string(),
-            details: serde_json::Map::new(),
+            // A forwarded refusal names the owning host and its cause here.
+            details: error.details.as_object().cloned().unwrap_or_default(),
         },
     };
     crate::daemon::protocol::DesktopReferenceChatReply {
@@ -12775,7 +12797,7 @@ use crate::structured_chat::{
 
 /// The largest structured-chat body a route reads off the wire. Text and attachment paths only;
 /// file bytes are never uploaded here.
-const STRUCTURED_CHAT_BODY_MAX: usize = 256 * 1024;
+pub(crate) const STRUCTURED_CHAT_BODY_MAX: usize = 256 * 1024;
 
 /// The store every structured-chat route shares, opened lazily on the async path.
 async fn structured_chat_store() -> Result<&'static Arc<StructuredChatStore>, Refusal> {
@@ -12786,6 +12808,15 @@ async fn structured_chat_store() -> Result<&'static Arc<StructuredChatStore>, Re
         .await
         // `Refusal` is pointer-sized, so the route handlers keep a small error type.
         .map_err(|error| Refusal::from(structured_chat_error(error)))
+}
+
+/// The store the routes share, for a test that stands a session in it without a provider.
+#[cfg(test)]
+pub(crate) async fn structured_chat_test_store() -> &'static Arc<StructuredChatStore> {
+    match structured_chat_store().await {
+        Ok(store) => store,
+        Err(_) => panic!("the structured-chat store must open"),
+    }
 }
 
 /// The HTTP status a structured-chat failure maps to.
@@ -12868,11 +12899,23 @@ async fn structured_chat_create(
     let mut body: CreateSessionBody = structured_chat_body(request).await?;
     structured_chat_bind_terminal(state.session_backend.as_ref(), &mut body).await?;
     let store = structured_chat_store().await?;
+    let extra_roots = structured_chat_workspace_roots(&state).await;
+    let summary = store
+        .create_session_with_roots(&body, &extra_roots)
+        .await
+        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
+    Ok(structured_chat_ok(
+        serde_json::to_value(summary).expect("summary serializes"),
+    ))
+}
+
+/// The registered workspace roots a structured chat may also run in, beside the user's home.
+async fn structured_chat_workspace_roots(state: &RemoteGatewayState) -> Vec<std::path::PathBuf> {
     let workspaces = state
         .machine_services
         .as_ref()
         .map(|services| Arc::clone(&services.workspaces));
-    let extra_roots: Vec<std::path::PathBuf> = match workspaces {
+    match workspaces {
         Some(workspaces) => crate::ipc::run_blocking(move || {
             Ok(workspaces
                 .catalog()
@@ -12895,14 +12938,185 @@ async fn structured_chat_create(
         .await
         .unwrap_or_default(),
         None => Vec::new(),
-    };
-    let summary = store
-        .create_session_with_roots(&body, &extra_roots)
+    }
+}
+
+/// POST /api/v1/structured-chat/sessions/open-for-pane
+///
+/// Opens the structured chat that sits beside one of THIS host's terminal panes, for a paired
+/// desktop that proxies the pane. The caller names the pane and the daemon incarnation it
+/// attached to, never a path: the directory is the pane's own live cwd on this host, and only its
+/// relative label goes back. A running session for the same provider in that directory is
+/// reused, so reopening never starts a second provider. A pane of another incarnation is
+/// `TARGET_EXPIRED`; an unknown or ended pane is `NOT_FOUND`.
+async fn structured_chat_open_for_pane(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Result<Response, Refusal> {
+    use super::structured_chat_forward::{OpenForPaneBody, OpenedForPane};
+    structured_chat_admit_mutation(&state, &headers).await?;
+    let body: OpenForPaneBody = structured_chat_body(request).await?;
+    let current = state
+        .daemon_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    if body.daemon_epoch.0 != current {
+        return Err(structured_chat_pane_expired(format!(
+            "the pane names daemon incarnation {}; this host is at {current}",
+            body.daemon_epoch.0
+        )));
+    }
+    structured_chat_pane_validate(&state, &body).await?;
+    let cwd =
+        structured_chat_terminal_cwd(state.session_backend.as_ref(), &body.pane_session_id).await?;
+    let extra_roots = structured_chat_workspace_roots(&state).await;
+    let (canonical, cwd_label) = {
+        let cwd = cwd.clone();
+        let roots = extra_roots.clone();
+        crate::ipc::run_blocking(move || {
+            let canonical =
+                std::fs::canonicalize(&cwd).unwrap_or_else(|_| std::path::PathBuf::from(&cwd));
+            let label = structured_chat_relative_label(&canonical, &roots);
+            Ok((canonical, label))
+        })
         .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
+        .map_err(|error| {
+            Refusal::from(structured_chat_error(
+                crate::structured_chat::StructuredChatError::Provider(error.to_string()),
+            ))
+        })?
+    };
+    // Opens for the same provider in the same directory run one at a time, so two racing for one
+    // pane cannot both find no session and start two providers. Opens for any other pane or
+    // provider never wait on this one, however long its provider takes to start.
+    let gate = open_for_pane_gate(&body.provider, &canonical);
+    let _opening = gate.lock().await;
+    let store = structured_chat_store().await?;
+    let summary = match store.running_session_for(&body.provider, &canonical).await {
+        Some(running) => running,
+        None => {
+            let create = CreateSessionBody {
+                provider: body.provider.clone(),
+                cwd,
+                terminal_session_id: Some(body.pane_session_id.clone()),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                execution_mode: None,
+                agent_name: None,
+                fast_mode: None,
+                additional_dirs: Vec::new(),
+            };
+            store
+                .create_session_with_roots(&create, &extra_roots)
+                .await
+                .map_err(|error| Refusal::from(structured_chat_error(error)))?
+        }
+    };
     Ok(structured_chat_ok(
-        serde_json::to_value(summary).expect("summary serializes"),
+        serde_json::to_value(OpenedForPane {
+            session_id: summary.session_id,
+            cwd_label,
+        })
+        .expect("an opened session serializes"),
     ))
+}
+
+/// The lock one open-for-pane holds for `provider` in the canonical directory `cwd`.
+///
+/// Every caller for the same pair gets the same lock while any of them still holds it; a pair
+/// nobody holds is dropped from the table, so the table only grows with opens in flight.
+pub(crate) fn open_for_pane_gate(provider: &str, cwd: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{LazyLock, PoisonError, Weak};
+    type Gates = std::collections::HashMap<(String, PathBuf), Weak<tokio::sync::Mutex<()>>>;
+    static GATES: LazyLock<std::sync::Mutex<Gates>> = LazyLock::new(Default::default);
+    let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    let key = (provider.to_owned(), cwd.to_path_buf());
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+/// The label a pane's directory is shown by off this host: its path under the deepest registered
+/// workspace root (`.` for the root itself), else only its final name. Never a host path.
+fn structured_chat_relative_label(
+    canonical: &std::path::Path,
+    roots: &[std::path::PathBuf],
+) -> String {
+    roots
+        .iter()
+        .filter_map(|root| {
+            let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            canonical
+                .strip_prefix(&root)
+                .ok()
+                .map(|rest| (root.components().count(), rest.to_path_buf()))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, rest)| {
+            let rest = rest.to_string_lossy().replace('\\', "/");
+            if rest.is_empty() {
+                ".".to_owned()
+            } else {
+                rest
+            }
+        })
+        .unwrap_or_else(|| {
+            canonical
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".to_owned())
+        })
+}
+
+/// The refusal a pane of another daemon incarnation earns: the caller re-attaches, never retries.
+fn structured_chat_pane_expired(message: String) -> Refusal {
+    let mut details = serde_json::Map::new();
+    details.insert("cause".into(), serde_json::Value::from("expired"));
+    Refusal::from(machine_error_with_details(
+        StatusCode::GONE,
+        "TARGET_EXPIRED",
+        &message,
+        details,
+    ))
+}
+
+/// This host's own fence: the pane must be live here in the named incarnation and owner.
+async fn structured_chat_pane_validate(
+    state: &Arc<RemoteGatewayState>,
+    body: &super::structured_chat_forward::OpenForPaneBody,
+) -> Result<(), Refusal> {
+    let services = state.machine_services.as_ref().ok_or_else(|| {
+        Refusal::from(machine_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MACHINE_SERVICE_UNAVAILABLE",
+        ))
+    })?;
+    let identity = load_gateway_identity(Arc::clone(state)).await?;
+    let target = crate::remote::machine_protocol::RemoteTerminalTarget {
+        machine_id: identity.machine_id,
+        daemon_epoch: body.daemon_epoch,
+        session_id: body.pane_session_id.clone(),
+    };
+    match services.sessions.validate_machine_target(&target).await {
+        Ok(_) => Ok(()),
+        Err(code) => Err(match code.as_str() {
+            "STALE_EPOCH" | "SESSION_OWNERSHIP_CHANGED" => structured_chat_pane_expired(format!(
+                "this host no longer serves that pane: {code}"
+            )),
+            "MACHINE_SERVICE_UNAVAILABLE" => Refusal::from(machine_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MACHINE_SERVICE_UNAVAILABLE",
+            )),
+            _ => Refusal::from(structured_chat_error(
+                crate::structured_chat::StructuredChatError::NotFound,
+            )),
+        }),
+    }
 }
 
 /// The directory a chat opened beside a host terminal runs in: the shell's live cwd, else the
@@ -14615,6 +14829,12 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(
                     STRUCTURED_CHAT_BODY_MAX,
                 )),
+        )
+        .route(
+            "/api/v1/structured-chat/sessions/open-for-pane",
+            post(structured_chat_open_for_pane).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
         )
         .route(
             "/api/v1/structured-chat/sessions/{sessionId}/turns",

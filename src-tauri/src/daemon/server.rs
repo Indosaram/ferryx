@@ -6742,6 +6742,7 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
+        capabilities.push(crate::daemon::protocol::PANE_CHAT_FORWARD_CAPABILITY.into());
         // Team-machine requests this daemon serves (the arms in `team_machine`, and the
         // inbox/triage/scheduled-send/host-resources agent-control ops).
         for capability in [
@@ -10477,6 +10478,33 @@ impl DaemonServer {
                         },
                     }
                 }
+                Ok(DaemonRequest::ReferenceChatFile { session_id, op }) => {
+                    let descriptor = self.terminal_service.paired().descriptor(&session_id);
+                    DaemonResponse::ReferenceChatFileOk {
+                        reply: crate::remote::reference_chat::paired_forward::forward_file(
+                            self.paired_hosts(),
+                            descriptor,
+                            &session_id,
+                            &op,
+                        )
+                        .await,
+                    }
+                }
+                Ok(DaemonRequest::StructuredChatForward { route, request }) => {
+                    let descriptor = match &route {
+                        crate::daemon::protocol::StructuredChatRoute::Pane { backend_session_id } => {
+                            self.terminal_service.paired().descriptor(backend_session_id)
+                        }
+                        crate::daemon::protocol::StructuredChatRoute::Host { .. } => None,
+                    };
+                    crate::remote::structured_chat_forward::forward(
+                        self.paired_hosts(),
+                        descriptor,
+                        &route,
+                        &request,
+                    )
+                    .await
+                }
                 Ok(DaemonRequest::AgentGuardRulesGet { request }) => team_machine::agent_guard_rules_get(request).await,
                 Ok(DaemonRequest::AgentGuardRulesSet { request }) => team_machine::agent_guard_rules_set(request).await,
                 Ok(DaemonRequest::CommitOwnerResolve { request }) => {
@@ -11139,13 +11167,13 @@ impl DaemonServer {
                     let observed = data.clone();
                     // The owner's digit on a tracked prompt is learned once it went through.
                     let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
-                    #[cfg(feature = "local-split-qa")]
+                    #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                     let tok = super::qa_producers::record_daemon_mutation_ingress(&session_id, "write", &data);
                     if self.session_router.is_local_session(&session_id) {
                         self.take_desktop_size(&session_id, &data).await;
                         match self.write_session_input(&session_id, data).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
                                 crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 if let Some(answer) = typed {
@@ -11162,7 +11190,7 @@ impl DaemonServer {
                     } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
                         match peer.write_input(&session_id, &data).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
                                 crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 if let Some(answer) = typed {
@@ -11237,7 +11265,7 @@ impl DaemonServer {
                     rows,
                 }) => {
                     self.record_desktop_geometry(&session_id, cols, rows);
-                    #[cfg(feature = "local-split-qa")]
+                    #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                     let tok = super::qa_producers::record_daemon_mutation_ingress(&session_id, "resize", format!("{cols}x{rows}").as_bytes());
                     if self.session_router.is_local_session(&session_id) && !self.desktop_drives_size(&session_id) {
                         // A paired remote typed last and owns the size; the desktop size is kept
@@ -11246,7 +11274,7 @@ impl DaemonServer {
                     } else if self.session_router.is_local_session(&session_id) {
                         match self.resize_session(&session_id, cols, rows).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "resize", &tok);
                                 DaemonResponse::ResizeOk
                             }
@@ -11255,7 +11283,7 @@ impl DaemonServer {
                     } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
                         match peer.resize(&session_id, cols, rows).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "resize", &tok);
                                 DaemonResponse::ResizeOk
                             }
@@ -11282,12 +11310,12 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::Close { session_id }) => {
                     self.stream_attachments.clear_session(&session_id);
-                    #[cfg(feature = "local-split-qa")]
+                    #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                     let tok = super::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");
                     if self.session_router.is_local_session(&session_id) {
                         match self.handle_close(&session_id).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
                                 DaemonResponse::CloseOk
                             }
@@ -11297,7 +11325,7 @@ impl DaemonServer {
                     } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
                         match peer.close(&session_id).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
                                 self.agent_states.remove(&session_id);
                                 DaemonResponse::CloseOk
@@ -11306,7 +11334,7 @@ impl DaemonServer {
                         }
                     } else {
                         // Idempotent close: closing an already closed or non-existent session is a success.
-                        #[cfg(feature = "local-split-qa")]
+                        #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                         super::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
                         DaemonResponse::CloseOk
                     }

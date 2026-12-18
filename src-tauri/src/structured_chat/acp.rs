@@ -585,7 +585,7 @@ impl AcpProvider {
             return Ok(Arc::clone(existing));
         }
         let (program, args) = build_acp_argv(self.provider_id, &self.cwd, &self.initial_settings);
-        let mut cmd = tokio::process::Command::new(&program);
+        let mut cmd = super::provider_command(&program);
         cmd.args(&args)
             .current_dir(&self.cwd)
             .stdin(std::process::Stdio::piped())
@@ -888,7 +888,7 @@ pub async fn discover_models_with_commands(
     if provider_id != "opencode" {
         return Ok((Vec::new(), fallback_cmds));
     }
-    let mut cmd = tokio::process::Command::new("opencode");
+    let mut cmd = super::provider_command("opencode");
     cmd.args(["models"])
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())

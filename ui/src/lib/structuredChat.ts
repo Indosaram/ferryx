@@ -27,6 +27,9 @@ import {
   structuredChatSendMode,
   structuredChatPermissionModes,
   type StructuredChatApprovalDecision,
+  type StructuredChatOp,
+  type StructuredChatRequest,
+  type StructuredChatResponse,
   type StructuredChatTransport,
 } from "./structuredChatTransport";
 
@@ -207,8 +210,20 @@ export interface UseStructuredChatArgs {
   readonly initialDraft?: string;
 }
 
+/** A refusal as the transport answered it, `details` included. */
+export interface StructuredChatFailure {
+  readonly code: string;
+  readonly message: string;
+  readonly details?: unknown;
+}
+
 export interface StructuredChatLane {
   readonly sessionId: string | null;
+  /**
+   * The latest refusal the transport answered with, kept whole (`details` included) so a pane can
+   * name a paired owner's `details.cause`. Cleared by the next session request that succeeds.
+   */
+  readonly lastFailure: StructuredChatFailure | null;
   readonly session: StructuredSessionSummary | null;
   readonly parts: readonly StructuredPart[];
   readonly capabilities: StructuredCapabilities | null;
@@ -452,8 +467,30 @@ export function useStructuredChat({
   const commandsRef = useRef<readonly StructuredSlashCommand[]>([]);
   const mediaRef = useRef<Readonly<Record<string, StructuredMediaBlob>>>({});
 
-  const transportRef = useRef(transport);
-  transportRef.current = transport;
+  const rawTransportRef = useRef(transport);
+  rawTransportRef.current = transport;
+  const [lastFailure, setLastFailure] = useState<StructuredChatFailure | null>(null);
+  // Every op goes through here, so a refusal is kept whole for the pane whichever verb met it,
+  // and the next session request that succeeds clears it. `listSessions` is not about this
+  // session and clears nothing: an owner can list while it has retired this pane's epoch.
+  const recordingTransport = useMemo<StructuredChatTransport>(() => {
+    const call = async <K extends StructuredChatOp>(
+      request: StructuredChatRequest<K>,
+      signal: AbortSignal,
+    ): StructuredChatResponse<K> => {
+      const result = await rawTransportRef.current(request, signal);
+      if (signal.aborted) return result;
+      if (!result.ok) {
+        setLastFailure({ code: result.code, message: result.message, details: result.details });
+      } else if (request.sessionId !== undefined || request.op === "createSession") {
+        setLastFailure(null);
+      }
+      return result;
+    };
+    return call;
+  }, []);
+  const transportRef = useRef(recordingTransport);
+  transportRef.current = recordingTransport;
   const sessionRef = useRef(sessionId);
   sessionRef.current = sessionId;
   const stateRef = useRef(state);
@@ -512,6 +549,7 @@ export function useStructuredChat({
     partsRef.current = [];
     cursorRef.current = 0;
     setState(emptyLane(sessionId));
+    setLastFailure(null);
     setEchoes([]);
     setQueue([]);
     setQueueHeld(false);
@@ -1635,6 +1673,7 @@ export function useStructuredChat({
 
   return {
     sessionId,
+    lastFailure,
     session: state.summary,
     parts: state.parts,
     capabilities,

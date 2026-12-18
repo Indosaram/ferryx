@@ -54,6 +54,7 @@ pub(crate) mod session_api;
 pub mod session_transport;
 mod ssh;
 pub mod state;
+pub(crate) mod structured_chat_forward;
 pub mod tcp_forward;
 pub mod terminal_wire;
 pub(crate) mod theme_api;

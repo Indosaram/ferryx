@@ -1431,7 +1431,8 @@ export function parseLoopbackBoundAddress(boundAddress) {
 
 /**
  * One connection to a daemon's control endpoint (newline-delimited JSON, protocol v5), over
- * whichever transport the profile publishes.
+ * whichever transport the profile publishes. `options.version` sends another handshake revision
+ * than DAEMON_CONTROL_PROTOCOL_VERSION, for a caller that reads the build's own revision.
  *
  *   - `unix-socket`: connect the socket and present no token - the ownership boundary
  *     authenticates, and the product never checks a token there.
@@ -1613,7 +1614,7 @@ export function connectDaemonControl(transport, options) {
       socket.once("connect", async () => {
         try {
           note("connected", resolved.kind);
-          const handshake = await send(daemonHandshakeFrame(resolved, token), {
+          const handshake = await send(daemonHandshakeFrame(resolved, token, settings.version), {
             requestKind: "handshake",
             requestId: "handshake",
           });

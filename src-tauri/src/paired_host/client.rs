@@ -3665,6 +3665,41 @@ pub async fn host_secure_request(
     body: Option<&[u8]>,
     limit: usize,
 ) -> Result<super::secure_http::HttpResponse> {
+    host_secure_request_with(
+        service,
+        host_id,
+        method,
+        path,
+        body,
+        limit,
+        RequestOptions {
+            retry: method == "GET",
+            timeout: VAULT_SYNC_REQUEST_TIMEOUT,
+        },
+    )
+    .await
+}
+
+/// How one [`host_secure_request_with`] exchange is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestOptions {
+    /// Whether a request that may have reached the host is replayed on a fresh channel. A
+    /// long-poll must not be: a replay would park a second poll behind the first.
+    pub retry: bool,
+    /// The whole exchange's budget, past which it answers `TIMEOUT`.
+    pub timeout: Duration,
+}
+
+/// [`host_secure_request`] with an explicit retry rule and budget.
+pub async fn host_secure_request_with(
+    service: &PairedHostService,
+    host_id: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    limit: usize,
+    options: RequestOptions,
+) -> Result<super::secure_http::HttpResponse> {
     let host = service
         .list()
         .await?
@@ -3707,8 +3742,8 @@ pub async fn host_secure_request(
     tokio::select! { biased;
         _ = cancellation.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
         result = tokio::time::timeout(
-            VAULT_SYNC_REQUEST_TIMEOUT,
-            super::secure_http::shared_request(&target, method, path, &headers, body, limit, method == "GET"),
+            options.timeout,
+            super::secure_http::shared_request(&target, method, path, &headers, body, limit, options.retry),
         ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
     }
 }

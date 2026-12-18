@@ -203,6 +203,7 @@ const ROUTES: &[RouteEntry] = &[
     // Structured chat
     route("GET", "/api/v1/structured-chat/sessions", Device, "List structured-chat sessions."),
     route("POST", "/api/v1/structured-chat/sessions", Device, "Create a structured-chat session."),
+    route("POST", "/api/v1/structured-chat/sessions/open-for-pane", Device, "Open (or reuse) the structured chat beside one of this host's panes, for a paired desktop."),
     route("DELETE", "/api/v1/structured-chat/sessions/{sessionId}", Device, "Close a structured-chat session."),
     route("POST", "/api/v1/structured-chat/sessions/{sessionId}/turns", Device, "Send a turn."),
     route("GET", "/api/v1/structured-chat/sessions/{sessionId}/history", Device, "One page of history."),
