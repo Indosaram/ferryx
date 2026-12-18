@@ -198,7 +198,7 @@ pub(crate) mod dispatch_impl {
     use objc2_foundation::{NSPoint, NSProcessInfo, NSRange, NSString};
     use objc2_web_kit::WKWebView;
 
-    use super::super::{await_ui, user_busy_error, Step};
+    use super::super::{await_ui, ui_channel, user_busy_error, Step};
     use super::{click_events, key_spec, KeySpec, MouseKind};
     use crate::browser::BrowserError;
 
@@ -344,11 +344,14 @@ pub(crate) mod dispatch_impl {
             })?),
             _ => None,
         };
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (reply, wait) = ui_channel();
         webview
             .with_webview(move |platform| {
                 // `with_webview` runs this on the main thread.
                 debug_assert!(MainThreadMarker::new().is_some());
+                if !reply.begin() {
+                    return;
+                }
                 // SAFETY: the platform handle is this app-owned tab's WKWebView, alive for the
                 // duration of the closure; the events are retained locally and never escape.
                 let view: &WKWebView = unsafe { &*platform.inner().cast() };
@@ -358,10 +361,10 @@ pub(crate) mod dispatch_impl {
                     (Step::InsertText(text), _) => insert_text(view, text),
                     (Step::Key(_), None) => Err(failed("unmapped key")),
                 };
-                let _ = sender.send(outcome);
+                reply.send(outcome);
             })
             .map_err(|error| BrowserError::AutomationFailed(error.to_string()))?;
-        await_ui(receiver, "input").await
+        await_ui(wait, "input").await
     }
 }
 

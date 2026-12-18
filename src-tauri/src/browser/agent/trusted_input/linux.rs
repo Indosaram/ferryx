@@ -167,7 +167,7 @@ pub(crate) mod dispatch_impl {
     /// release goes out this long after the press, on a later turn.
     const KEY_RELEASE_DELAY_MS: u32 = 20;
 
-    use super::super::{await_ui, user_busy_error, Step};
+    use super::super::{await_ui, ui_channel, user_busy_error, Step, UiReply};
     use super::*;
     use crate::browser::BrowserError;
 
@@ -271,7 +271,7 @@ pub(crate) mod dispatch_impl {
         Ok(())
     }
 
-    type Done = tokio::sync::oneshot::Sender<Result<(), BrowserError>>;
+    type Done = UiReply;
 
     /// Presses the key now and releases it `KEY_RELEASE_DELAY_MS` later, reporting to `done`
     /// once the release is delivered (or at once when the press is refused).
@@ -314,12 +314,12 @@ pub(crate) mod dispatch_impl {
                             ..key
                         };
                         deliver_key(&target, gdk::EventType::KeyRelease, &release);
-                        let _ = done.send(Ok(()));
+                        done.send(Ok(()));
                     },
                 );
             }
             Err(error) => {
-                let _ = done.send(Err(error));
+                done.send(Err(error));
             }
         }
     }
@@ -382,19 +382,22 @@ pub(crate) mod dispatch_impl {
                 )));
             }
         }
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (reply, wait) = ui_channel();
         webview
             .with_webview(move |platform| {
+                if !reply.begin() {
+                    return;
+                }
                 let view = platform.inner();
                 let outcome = match &step {
                     Step::Click { x, y, count } => click(&view, *x, *y, *count),
-                    Step::Key(keypress) => return key(&view, keypress, sender),
+                    Step::Key(keypress) => return key(&view, keypress, reply),
                     Step::InsertText(text) => insert_text(&view, text),
                 };
-                let _ = sender.send(outcome);
+                reply.send(outcome);
             })
             .map_err(|error| BrowserError::AutomationFailed(error.to_string()))?;
-        await_ui(receiver, "input in WebKitGTK").await
+        await_ui(wait, "input in WebKitGTK").await
     }
 }
 

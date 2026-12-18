@@ -837,6 +837,8 @@ mod matrix {
             AutomationLimit::FrameUnsupported,
             AutomationLimit::FrameGrantRequired,
             AutomationLimit::FrameGone,
+            AutomationLimit::UiThreadBusy,
+            AutomationLimit::InputUnconfirmed,
         ] {
             let ipc = IpcError::from(BrowserError::AutomationUnsupported(limit));
             assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
