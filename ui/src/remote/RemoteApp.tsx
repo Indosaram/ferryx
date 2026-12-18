@@ -3748,18 +3748,13 @@ export const RemoteHostConnection: React.FC<{
     }, CONFIRMATION_TIMEOUT_MS);
   }, [clearPendingSelection]);
 
-  const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null): Promise<boolean> => {
+  const selectContextOnce = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null): Promise<boolean> => {
     if (!token || pendingSelectionRef.current) return false;
     const publication = source === "explicit" ? (capturedPublication === undefined ? beginContinuityPublication() : capturedPublication) : null;
     if (source === "explicit") {
       exactContinuityRestoreRef.current = false;
       restoreAttemptedForTokenRef.current = accountSessionTokenRef.current;
       setContinuityNotice(null);
-      const nextView = viewModeAfterOpen(viewModeRef.current, {
-        sameWorktree: sameRemoteWorktree(model.context, requestedOption),
-        createTerminal,
-      });
-      if (nextView !== viewModeRef.current) setViewMode(nextView);
     }
     // A user selection naming a session (or an explicit tab) is an independent choice:
     // the read-only desktop-context sync must never replace it afterwards.
@@ -4157,7 +4152,28 @@ export const RemoteHostConnection: React.FC<{
       }
       return false;
     }
-  }, [activeTunnelConnection, armConfirmationTimeout, clearPendingSelection, confirmSelection, model, token, transportBaseUrl, relayUrl, disconnect, beginContinuityPublication, setViewMode]);
+  }, [activeTunnelConnection, armConfirmationTimeout, clearPendingSelection, confirmSelection, model, token, transportBaseUrl, relayUrl, disconnect, beginContinuityPublication]);
+
+  /* Where an open lands is decided against the context it leaves, and applied only once the
+     selection succeeded: a refused pick (SESSION_GONE, a stale epoch) keeps the current view.
+     A pathless slugless pick that names a session of this checkout (an inventory row of the tab
+     strip or Sessions sheet) is this checkout, not the repository root. */
+  const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null): Promise<boolean> => {
+    const current = model.context;
+    const namesCurrentSession = Boolean(requestedOption.sessionId)
+      && (current.terminalTabs ?? []).some((tab) => tab.sessionId === requestedOption.sessionId && !tab.worktreeSlug);
+    const sameWorktree = sameRemoteWorktree(current, {
+      ...requestedOption,
+      worktreePath: requestedOption.worktreePath ?? (namesCurrentSession ? current.worktreePath : null),
+    });
+    const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication);
+    if (!ok || source === "restore") return ok;
+    // The desktop moving its focus within this worktree is not an open; another worktree is.
+    if (source === "follow" && sameWorktree) return ok;
+    const nextView = viewModeAfterOpen(viewModeRef.current, { sameWorktree, createTerminal });
+    if (nextView !== viewModeRef.current) setViewMode(nextView);
+    return ok;
+  }, [model.context, selectContextOnce, setViewMode]);
 
   // Account picker choices only record the target; the selection is issued here once the
   // committed token/connection for the chosen machine are visible to selectContext.
@@ -4834,11 +4850,11 @@ export const RemoteHostConnection: React.FC<{
       const paneEpoch = tab.daemonEpoch === null || tab.daemonEpoch === undefined ? null : String(tab.daemonEpoch);
       const entryEpoch = entry.daemonEpoch ?? null;
       if (paneEpoch && entryEpoch && paneEpoch !== entryEpoch) return tab;
-      // The row is a newer read of the same inventory the snapshot was built from, so it wins even
-      // when it no longer marks the pane: the desktop drops the mark once a turn ends, and a
-      // snapshot "working" kept past that left Thinking and Stop on screen for good.
-      const nextActivity = entry.activityState ?? null;
+      // A row without an activity says nothing about it (a /sessions row never carries one), so the
+      // snapshot stands; the learned row value is cleared at its source when the agent goes idle.
+      const observed = entry.activityState ?? null;
       const snapshot = tab.activityState ?? null;
+      const nextActivity = observed ?? snapshot;
       const nextAgent = entry.agentType ?? tab.agentType;
       const nextEpoch = entryEpoch ?? tab.daemonEpoch;
       if (
@@ -4848,9 +4864,8 @@ export const RemoteHostConnection: React.FC<{
       ) {
         return tab;
       }
-      const { activityState: _snapshot, ...rest } = tab;
       return {
-        ...rest,
+        ...tab,
         ...(nextActivity ? { activityState: nextActivity } : {}),
         ...(nextAgent ? { agentType: nextAgent } : {}),
         ...(nextEpoch !== undefined && nextEpoch !== null ? { daemonEpoch: nextEpoch } : {}),
@@ -4870,7 +4885,15 @@ export const RemoteHostConnection: React.FC<{
     : model;
 
   const activeObservedTab = effectiveModel.context.terminalTabs?.find((tab) => tab.id === model.context.activeTabId);
-  const chatAgentType = activeObservedTab?.agentType ?? null;
+  // The pane's own agent first; a session no pane shows (an inventory row) or a pane published
+  // without one still names its agent through the focused terminal or the machine's session row.
+  const activeChatSessionId = activeObservedTab?.sessionId ?? model.context.activeTerminal?.sessionId ?? null;
+  const chatAgentType = activeObservedTab?.agentType
+    ?? model.context.activeTerminal?.agentType
+    ?? (activeChatSessionId
+      ? activeMachineInventory?.entries.find((entry) => entry.sessionId === activeChatSessionId)?.agentType
+      : null)
+    ?? null;
   const chatActivity = activeObservedTab?.activityState ?? null;
   // The gateway's own capabilities answer is the exact value the route compares a target
   // against, so it wins; the session row is the fallback for a host that publishes it there.
@@ -5988,12 +6011,14 @@ export const RemoteHostConnection: React.FC<{
         setChatStagedFiles((prev) => [...prev, ...restored]);
       }
       if (outcome.ok) {
+        // Accepted is delivered: the echo stops saying Sending even when no transcript read
+        // follows (a pane without a history reader never retires it against a turn), and even when
+        // the person switched sessions meanwhile - the id is this request's own, so it can only
+        // ever match this echo.
+        setChatMessages((prev) =>
+          prev.map((message) => (message.id === pending.id ? { ...message, pending: false } : message)),
+        );
         if (stillCurrent) {
-          // Accepted is delivered: the echo stops saying Sending even when no transcript read
-          // follows (a pane without a history reader never retires it against a turn).
-          setChatMessages((prev) =>
-            prev.map((message) => (message.id === pending.id ? { ...message, pending: false } : message)),
-          );
           // The mentions this text carried were delivered: those files are the agent's now, not
           // staged ones the user may still remove or that count against the next turn.
           const remaining = chatStagedFilesRef.current.filter((entry) => !mentioned(entry));
@@ -7381,6 +7406,19 @@ export const RemoteHostConnection: React.FC<{
     if (!effectiveSessionId) return;
     setFileViewerTarget({ sessionId: effectiveSessionId, path, ...(line ? { line } : {}) });
   }, [effectiveSessionId]);
+  /* A path the terminal printed is relative to the shell's working directory, not the session
+     root: when the machine reports the session's cwd inside the known checkout, the link is
+     re-based onto it (still relative to the root the read route jails to). An unknown cwd keeps
+     the root. */
+  const openTerminalFile = useCallback((path: string, line?: number) => {
+    const root = normalizeRemoteWorktreePath(model.context.worktreePath);
+    const cwd = effectiveSessionId
+      ? normalizeRemoteWorktreePath(activeMachineInventory?.entries.find((entry) => entry.sessionId === effectiveSessionId)?.cwd)
+      : null;
+    const relativeCwd = root && cwd && cwd !== root && isRemotePathWithinWorktree(cwd, root) ? cwd.slice(root.length).replace(/^[\\/]+/, "") : "";
+    const isRelative = !/^([\\/]|[A-Za-z]:[\\/]|~)/.test(path);
+    openChatFile(isRelative && relativeCwd ? `${relativeCwd}/${path.replace(/^\.\//, "")}` : path, line);
+  }, [activeMachineInventory, effectiveSessionId, model.context.worktreePath, openChatFile]);
   const closeFileViewer = useCallback(() => setFileViewerTarget(null), []);
   const readWorktreeFile = useCallback(
     (body: string) => worktreeRequest(activeMachineId, WORKTREE_FILE_READ_ROUTE, { method: "POST", body }),
@@ -8101,14 +8139,15 @@ export const RemoteHostConnection: React.FC<{
   );
   // A plain shell's tab label is its own OSC title (`user@host:/long/path`), which says nothing
   // a phone header can use; the header names the worktree instead. An agent pane keeps its name.
-  const shellTitle = activeTerminalTab && !activeTerminalTab.agentType ? model.context.worktreeLabel : null;
-  const mobileTitle =
-    shellTitle ??
-    activeTerminalTab?.label ??
-    model.context.activeTerminal?.title ??
+  // The same holds for a session no pane shows (its title is the OSC title too) and for a context
+  // without a worktree label: the checkout's own name - label, slug, path basename - stands in.
+  const checkoutName =
     model.context.worktreeLabel ??
-    model.context.workspaceId ??
-    "Ferryx";
+    model.context.worktreeSlug ??
+    (model.context.worktreePath ?? "").split(/[\\/]/).filter(Boolean).pop() ??
+    null;
+  const agentTitle = activeTerminalTab?.agentType ? activeTerminalTab.label : null;
+  const mobileTitle = agentTitle ?? checkoutName ?? model.context.workspaceId ?? "Ferryx";
   const mobileAgentType = activeTerminalTab?.agentType ?? null;
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
   const mobileAttention = firstWaiting
@@ -8935,7 +8974,9 @@ export const RemoteHostConnection: React.FC<{
                 agentType={chatAgentType}
                 onBack={() => setSelectorOpen(true)}
                 messages={chatTranscript}
-                warnings={chatTranscript.length > 0 ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING) : chatWarnings}
+                // Only a message the pane itself produced proves a reader: the user's own optimistic echo
+                // (`pending-` ids) appears on a plain shell too, where the banner must stay.
+                warnings={chatTranscript.some((message) => !message.id.startsWith("pending-")) ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING) : chatWarnings}
                 isRunning={chatIsRunning}
                 activityState={chatActivity === "working" ? "thinking" : "idle"}
                 onSendMessage={handleChatComposerSend}
@@ -9073,7 +9114,7 @@ export const RemoteHostConnection: React.FC<{
               activeTabId={model.context.activeTabId}
               onBack={() => setViewMode("chat")}
               // A path the terminal printed opens in the same read-only viewer as a chat file link.
-              onOpenFile={openChatFile}
+              onOpenFile={openTerminalFile}
               embedded
               onSwipePreviousTab={handleSwipePreviousTab}
               onSwipeNextTab={handleSwipeNextTab}
