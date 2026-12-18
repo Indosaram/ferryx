@@ -6,14 +6,14 @@
 //! `Input.dispatchMouseEvent` takes CSS pixels relative to the main frame's viewport, the same
 //! space observe.js reports element centers in, so no mapping is applied here.
 //!
-//! A click on a hidden tab is refused with the typed `tab_hidden` reason before any DevTools call
-//! goes out, as on macOS and Linux: a hidden WebView2 (its controller set invisible by
-//! `webview.hide()`, or a hidden window above it) has no on-screen hit target for it.
+//! A background tab commits like a visible one. On a hidden controller (what `webview.hide()`
+//! sets) Chromium answers a hover `mouseMoved` only after its 5 s input-ack timeout, while
+//! press and release are answered at once and still click the element with `isTrusted`
+//! (measured on WebView2, task-24 evidence), so a hidden tab's click is sent without the move.
 
 use serde_json::json;
 
-use super::{Step, StepKind};
-use crate::browser::BrowserError;
+use super::Step;
 
 /// The DevTools calls of one step, in order.
 pub fn messages(step: &Step) -> Vec<(&'static str, String)> {
@@ -31,16 +31,20 @@ pub fn messages(step: &Step) -> Vec<(&'static str, String)> {
     }
 }
 
-/// The DevTools calls `dispatch` issues for a step on a tab that is `hidden` or not: a click on a
-/// hidden tab is the typed `tab_hidden` refusal and issues nothing; keys and text go to the page's
-/// focused element and are issued either way.
-pub fn calls(step: &Step, hidden: bool) -> Result<Vec<(&'static str, String)>, BrowserError> {
-    if hidden && step.kind() == StepKind::Click {
-        return Err(BrowserError::AutomationUnsupported(
-            crate::browser::agent::limits::AutomationLimit::TabHidden,
-        ));
+/// The DevTools calls `dispatch` issues for a step on a tab whose controller is `hidden` or
+/// not: a hidden tab's click drops the hover move (see the module docs), everything else is
+/// `messages` unchanged.
+pub fn calls(step: &Step, hidden: bool) -> Vec<(&'static str, String)> {
+    match step {
+        Step::Click { x, y, count } if hidden => {
+            crate::browser::agent::cdp::mouse_click_events(*x, *y, *count)
+                .into_iter()
+                .filter(|event| event["type"] != "mouseMoved")
+                .map(|event| ("Input.dispatchMouseEvent", event.to_string()))
+                .collect()
+        }
+        _ => messages(step),
     }
-    Ok(messages(step))
 }
 
 /// Whether the user is holding a mouse button right now (`GetAsyncKeyState` high bit).
@@ -59,29 +63,20 @@ pub(super) fn user_holds_a_mouse_button() -> bool {
 /// the last call. WebView2 runs the calls on its UI thread.
 #[cfg(target_os = "windows")]
 pub(crate) mod dispatch_impl {
-    use ::windows::Win32::Foundation::HWND;
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
-    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
     use super::super::{await_ui, ui_channel, user_busy_error};
     use super::{calls, user_holds_a_mouse_button, Step};
     use crate::browser::bridge::windows::cdp_chain;
     use crate::browser::BrowserError;
 
-    /// Whether the tab's WebView2 is hidden: its controller is invisible (what `webview.hide()`
-    /// sets), or its host window or a window above it is hidden (`IsWindowVisible` is false when
-    /// the window or any ancestor lacks `WS_VISIBLE`).
+    /// Whether the tab's controller is hidden (what `webview.hide()` sets). A hidden host window
+    /// alone does not stall the hover move (measured), so only the controller is read.
     fn is_hidden(controller: &ICoreWebView2Controller) -> ::windows::core::Result<bool> {
         let mut visible = ::windows::core::BOOL::default();
-        // SAFETY: property reads on the UI thread that owns the controller, into live locals.
+        // SAFETY: a property read on the UI thread that owns the controller, into a live local.
         unsafe { controller.IsVisible(&mut visible)? };
-        if !visible.as_bool() {
-            return Ok(true);
-        }
-        let mut parent = HWND::default();
-        unsafe { controller.ParentWindow(&mut parent)? };
-        // SAFETY: a plain Win32 query; a destroyed handle answers "not visible".
-        Ok(unsafe { IsWindowVisible(parent.0) } == 0)
+        Ok(!visible.as_bool())
     }
 
     pub(crate) async fn dispatch<R: tauri::Runtime>(
@@ -99,12 +94,11 @@ pub(crate) mod dispatch_impl {
                     return;
                 }
                 let controller = platform.controller();
-                let planned = is_hidden(&controller)
-                    .map_err(|error| BrowserError::AutomationFailed(error.to_string()))
-                    .and_then(|hidden| calls(&step, hidden));
-                let messages = match planned {
-                    Ok(messages) => messages,
-                    Err(error) => return reply.send(Err(error)),
+                let messages = match is_hidden(&controller) {
+                    Ok(hidden) => calls(&step, hidden),
+                    Err(error) => {
+                        return reply.send(Err(BrowserError::AutomationFailed(error.to_string())))
+                    }
                 };
                 match unsafe { controller.CoreWebView2() } {
                     Ok(core) => cdp_chain(
@@ -164,49 +158,48 @@ mod tests {
     }
 
     #[test]
-    fn a_background_tab_click_is_the_typed_tab_hidden_refusal_and_issues_no_devtools_call() {
-        // The commit-or-typed-refusal guarantee (act-semantics.md), the same refusal macOS and
-        // Linux give: a trusted click on a hidden WebView2 is refused with the typed
-        // `tab_hidden` code before any DevTools call is planned - never a call left unanswered
-        // until a generic timeout.
+    fn a_background_tab_click_commits_as_press_and_release_without_the_stalling_hover_move() {
+        // The commit-or-typed-refusal guarantee (act-semantics.md): a hidden WebView2 answers
+        // the hover move only after Chromium's 5 s input-ack timeout - the generic UI timeout F4
+        // found - while press and release commit at once, so a hidden tab's click sends no move.
         for count in [1, 2] {
             let click = Step::Click {
                 x: 40.0,
                 y: 12.0,
                 count,
             };
-            let error = calls(&click, true).expect_err("a hidden tab has no hit target");
-            assert_eq!(
-                error,
-                BrowserError::AutomationUnsupported(
-                    crate::browser::agent::limits::AutomationLimit::TabHidden
-                )
-            );
-            assert_eq!(
-                error.to_string(),
-                "Unsupported: the tab is hidden; show it before a trusted click"
-            );
-            let ipc = crate::ipc::error::IpcError::from(error);
-            assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
-            assert_eq!(ipc.details, Some(serde_json::json!({ "reason": "tab_hidden" })));
+            let hidden = parsed(&calls(&click, true));
+            let kinds: Vec<&str> = hidden
+                .iter()
+                .map(|(_, params)| params["type"].as_str().unwrap())
+                .collect();
+            let expected: &[&str] = if count == 1 {
+                &["mousePressed", "mouseReleased"]
+            } else {
+                &["mousePressed", "mouseReleased", "mousePressed", "mouseReleased"]
+            };
+            assert_eq!(kinds, expected, "count {count}");
+            // The same press/release a visible tab gets, only the move is gone.
+            let visible = parsed(&calls(&click, false));
+            assert_eq!(visible[0].1["type"], "mouseMoved");
+            assert_eq!(hidden.as_slice(), &visible[1..]);
         }
     }
 
     #[test]
-    fn a_visible_tab_click_and_background_keys_and_text_are_issued_unchanged() {
+    fn keys_and_text_are_issued_unchanged_on_a_background_tab() {
         let click = Step::Click {
             x: 12.5,
             y: 40.0,
             count: 1,
         };
-        assert_eq!(calls(&click, false).unwrap(), messages(&click));
-        // Keys and text go to the page's focus, not a hit-tested point: a background tab gets
-        // them as a visible one does.
+        assert_eq!(calls(&click, false), messages(&click));
+        // Keys and text go to the page's focus, not a hit-tested point (measured to commit on a
+        // hidden WebView2 at once).
         let key = Step::Key(parse_keypress("Enter").unwrap());
         let text = Step::InsertText("hi".into());
         for step in [key, text] {
-            assert_eq!(calls(&step, true).unwrap(), messages(&step));
-            assert_eq!(calls(&step, false).unwrap(), messages(&step));
+            assert_eq!(calls(&step, true), messages(&step));
         }
     }
 
