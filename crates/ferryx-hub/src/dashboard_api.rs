@@ -759,7 +759,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct InstallCronPresetInput {
     #[serde(default)]
     pub schedule: Option<String>,
@@ -775,6 +775,20 @@ pub struct InstallCronPresetInput {
     pub enabled: Option<bool>,
     #[serde(default = "default_true")]
     pub dedupe: bool,
+}
+
+impl Default for InstallCronPresetInput {
+    fn default() -> Self {
+        Self {
+            schedule: None,
+            prompt: None,
+            session_key: None,
+            model: None,
+            timezone: None,
+            enabled: None,
+            dedupe: true,
+        }
+    }
 }
 
 /// `POST /api/cron/presets/{preset_id}/install`: installs a built-in cron preset into
