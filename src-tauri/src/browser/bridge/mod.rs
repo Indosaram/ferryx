@@ -494,6 +494,7 @@ pub fn new_window_policy(kind: TrustedBridgeKind, url: &str, attested: bool) -> 
 /// this from BrowserManager::remove_session; macOS keeps its retained world in a
 /// main-thread map, so the removal is dispatched there.
 pub(crate) fn forget_webview<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) {
+    crate::browser::webview_ready::mark_ready(label);
     #[cfg(target_os = "macos")]
     {
         let label = label.to_string();
@@ -612,8 +613,13 @@ pub(crate) async fn eval_in_world<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     script: String,
 ) -> Result<String, BrowserError> {
+    crate::browser::webview_ready::wait(webview.label(), EVAL_READY_TIMEOUT).await;
     platform::eval_in_world(webview, script).await
 }
+
+/// How long an evaluation in a just-created webview waits for its first commit
+/// ([`crate::browser::webview_ready`]).
+pub(crate) const EVAL_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(feature = "desktop")]
 /// Runs `script` in the page world at the start of every later main-frame document. Resolves

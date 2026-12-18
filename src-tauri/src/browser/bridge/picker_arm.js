@@ -26,9 +26,16 @@
   // A pick is a click whose press began while the picker was armed. The click that armed it
   // (its press already under way when the picker arrived), or any click whose press the page
   // never saw, goes on to the page and picks nothing: it must not pick the page's root.
+  // "Began" is the press's own time (`timeStamp`, the OS event time on the same clock as
+  // `performance.now()`), not when it reached the page: an engine can hold a tab's input and hand
+  // the page a click made before the picker was installed (F3 r2: a click on the empty page of a
+  // tab shown in two hosts, then the pick chord, picked `html#` at once).
+  const armedAt = performance.now();
   let pressed = false;
   const onDown = (event) => {
-    if (event.isTrusted === true && event.button === 0) pressed = true;
+    if (event.isTrusted === true && event.button === 0 && event.timeStamp >= armedAt) {
+      pressed = true;
+    }
   };
   const onClick = (event) => {
     if (event.isTrusted !== true) return;

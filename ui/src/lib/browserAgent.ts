@@ -58,6 +58,16 @@ export type BrowserAgentController = {
   label: string;
   revoked: boolean;
   grants: BrowserAgentGrant[];
+  /** A process of the controller (`ferryx browser mcp|pipe|repl`) is connected to the app now.
+   * Absent from an older app, which is read as not live. */
+  live?: boolean;
+};
+
+/** A tab a controller is acting on now: its live lease, which lapses shortly after its last act. */
+export type BrowserAgentLease = {
+  browserId: string;
+  controllerId: string;
+  expiresInMs: number;
 };
 
 export type BrowserAgentSettings = { requirePairing: boolean };
@@ -66,7 +76,14 @@ export type BrowserAgentOverview = {
   settings: BrowserAgentSettings;
   pending: BrowserAgentApproval[];
   controllers: BrowserAgentController[];
+  /** Absent from an older app. */
+  leases?: BrowserAgentLease[];
 };
+
+/** A controller that can act now: paired, not revoked, and with a process connected. */
+export function isLiveBrowserAgentController(controller: BrowserAgentController): boolean {
+  return !controller.revoked && controller.live === true;
+}
 
 /** `approveForSession` is accepted only for native capabilities (focus, tab activate) and lasts
  * until the controller is revoked or pairs again. */

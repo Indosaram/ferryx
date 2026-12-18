@@ -6,6 +6,7 @@ import {
 } from "../lib/browserSettings";
 import {
   getBrowserAgentOverview,
+  isLiveBrowserAgentController,
   onBrowserAgentApprovals,
   type BrowserAgentOverview,
 } from "../lib/browserAgent";
@@ -701,25 +702,28 @@ function originOf(url: string): string | null {
 
 /**
  * Refreshes `agentControlled` on every tab from the agent authority: a tab is agent controlled
- * while a live (non-revoked) controller holds a grant on its origin. One store commit, no writes
- * when nothing changed, so background tabs keep an honest badge after an approval round-trip.
+ * while a controller holds its lease (it acted on it moments ago) or while a live controller - one
+ * whose process is connected - holds a grant on its origin. A controller that exited is neither,
+ * so its marks clear (F3 r2 todo 68). One store commit, no writes when nothing changed, so
+ * background tabs keep an honest badge after an approval round-trip.
  */
 export function applyAgentOverviewToStore(store: BrowserStore, overview: BrowserAgentOverview | null): number {
   const origins = new Set<string>();
   for (const controller of overview?.controllers ?? []) {
-    if (controller.revoked) continue;
+    if (!isLiveBrowserAgentController(controller)) continue;
     for (const grant of controller.grants) {
       const origin = grant?.origin?.trim();
       if (origin) origins.add(origin);
     }
   }
+  const leased = new Set((overview?.leases ?? []).map((lease) => lease.browserId));
 
   const prev = store.getState();
   const tabs: Record<string, BrowserStoreTab> = {};
   let changed = 0;
   for (const [browserId, tab] of Object.entries(prev.tabs)) {
     const origin = tab.private ? null : originOf(tab.url);
-    const controlled = origin !== null && origins.has(origin);
+    const controlled = leased.has(browserId) || (origin !== null && origins.has(origin));
     if (controlled !== (tab.agentControlled ?? false)) {
       tabs[browserId] = { ...tab, agentControlled: controlled };
       changed += 1;

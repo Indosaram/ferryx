@@ -2620,6 +2620,68 @@ async fn daemon_peer_verified(_stream: &tokio::net::TcpStream) -> bool {
     false
 }
 
+/// Resolves once the peer has closed its side of the connection (or it failed). Bytes it sends
+/// meanwhile are discarded: a held connection carries nothing after its request line.
+async fn peer_gone<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
+    use tokio::io::AsyncBufReadExt;
+    loop {
+        match reader.fill_buf().await {
+            Ok([]) | Err(_) => return,
+            Ok(bytes) => {
+                let read = bytes.len();
+                reader.consume(read);
+            }
+        }
+    }
+}
+
+/// Holds an adapter's presence connection ([`AgentRequest::Presence`]): registers the
+/// controller, answers `present`, and when the adapter's process ends (the connection closes)
+/// tells the authority it departed.
+///
+/// [`AgentRequest::Presence`]: crate::browser::agent::wire::AgentRequest::Presence
+#[cfg(feature = "desktop")]
+async fn serve_agent_presence<R, W, Rt>(
+    app: &AppHandle<Rt>,
+    auth: Option<&ControllerAuth>,
+    reader: &mut R,
+    mut writer: W,
+) -> Result<(), BrowserError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+    Rt: tauri::Runtime,
+{
+    use crate::browser::agent::wire::AgentResponse;
+    use tokio::io::AsyncWriteExt;
+
+    let attended = match auth {
+        Some(auth) => crate::browser::agent::service::attend(auth).await,
+        None => Err(IpcError::from(
+            crate::browser::agent::AuthorityError::PairingRequired,
+        )),
+    };
+    let response = match &attended {
+        Ok(_) => AgentResponse::Present,
+        Err(error) => crate::browser::agent::wire::error(error.clone()),
+    };
+    let mut text = serde_json::to_string(&response)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    text.push('\n');
+    let written = async {
+        writer.write_all(text.as_bytes()).await?;
+        writer.flush().await
+    }
+    .await;
+    if let Ok(controller) = attended {
+        if written.is_ok() {
+            peer_gone(reader).await;
+        }
+        crate::browser::agent::service::depart(app, controller);
+    }
+    written.map_err(|error| BrowserError::Internal(error.to_string()))
+}
+
 /// Serves one accepted browser CLI connection. `daemon_peer` is the accept path's verdict from
 /// [`daemon_peer_verified`]; only a connection it verified may reach the daemon-internal requests.
 #[cfg(feature = "desktop")]
@@ -2685,8 +2747,28 @@ where
                 let auth = extras
                     .as_ref()
                     .and_then(|extras| extras.controller_auth.clone());
-                let response =
-                    crate::browser::agent::wire::execute(&app, auth.as_ref(), agent).await;
+                use crate::browser::agent::wire::AgentRequest;
+                let response = match agent {
+                    AgentRequest::Presence => {
+                        return serve_agent_presence(&app, auth.as_ref(), &mut reader, writer)
+                            .await;
+                    }
+                    // A requester that disconnects while waiting will never read the answer:
+                    // its request ends so the approval card closes (F3 r2, todo 68).
+                    AgentRequest::Await { approval_id } => {
+                        let request = AgentRequest::Await {
+                            approval_id: approval_id.clone(),
+                        };
+                        tokio::select! {
+                            response = crate::browser::agent::wire::execute(&app, auth.as_ref(), request) => response,
+                            () = peer_gone(&mut reader) => {
+                                crate::browser::agent::service::withdraw_approval(&app, &approval_id);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    other => crate::browser::agent::wire::execute(&app, auth.as_ref(), other).await,
+                };
                 let mut text = serde_json::to_string(&response)
                     .map_err(|error| BrowserError::Internal(error.to_string()))?;
                 text.push('\n');
@@ -2728,6 +2810,12 @@ where
                             }
                             let request =
                                 agent::with_resolved_tab(envelope.request, admitted.resolved_tab);
+                            // Admission takes or renews the controller's tab lease and a release
+                            // ends one: the app chrome shows which tabs are being acted on.
+                            let acting = admitted.controller.is_some();
+                            if acting {
+                                agent::announce_lease_changes(&app);
+                            }
                             let spent = admitted.spent;
                             let execute = async {
                                 match admitted.fence {
@@ -2748,6 +2836,9 @@ where
                                 None => execute.await,
                             };
                             agent::settle_spent_capability(spent, &response);
+                            if acting {
+                                agent::announce_lease_changes(&app);
+                            }
                             agent::filter_response(admitted.listing, &manager, response)
                         }
                     }
@@ -4235,10 +4326,87 @@ pub async fn send_agent_request(
     serde_json::from_str(response.trim()).map_err(|error| error.to_string())
 }
 
+/// The two halves of a registered presence connection; dropping them is the adapter leaving.
+pub(crate) type AgentPresence<S> = (
+    BufReader<tokio::io::ReadHalf<S>>,
+    tokio::io::WriteHalf<S>,
+);
+
+/// Registers `auth`'s process with the app over `stream` ([`AgentRequest::Presence`]) and hands
+/// back the open connection once the app answered `present`.
+///
+/// [`AgentRequest::Presence`]: crate::browser::agent::wire::AgentRequest::Presence
+pub(crate) async fn open_agent_presence<S>(
+    stream: S,
+    token: &str,
+    auth: ControllerAuth,
+) -> Result<AgentPresence<S>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use crate::browser::agent::wire::{AgentRequest, AgentResponse};
+    use tokio::io::AsyncWriteExt;
+
+    let envelope = serde_json::json!({
+        "token": token,
+        "agent": AgentRequest::Presence,
+        "controllerAuth": auth,
+    });
+    let mut line = envelope.to_string();
+    line.push('\n');
+    let (reader, mut writer) = tokio::io::split(stream);
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    writer.flush().await.map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(reader);
+    let answer = match read_limited_line(&mut reader, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        RequestLine::Line(answer) => answer,
+        RequestLine::Eof | RequestLine::TooLarge => {
+            return Err("the app closed the presence connection".into())
+        }
+    };
+    match serde_json::from_str::<AgentResponse>(answer.trim()) {
+        Ok(AgentResponse::Present) => Ok((reader, writer)),
+        Ok(other) => Err(format!("presence was not registered: {other:?}")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Holds this adapter process's presence with the running app until the app goes away, so the
+/// app closes the controller's approval requests and frees its tabs when the process ends. An
+/// app that does not know presence (older build) or is not running leaves nothing to hold.
+pub async fn hold_agent_presence(auth: ControllerAuth) {
+    let held = match connect_browser_endpoint().await {
+        Ok((stream, token)) => open_agent_presence(stream, &token, auth).await,
+        Err(error) => Err(error.to_string()),
+    };
+    match held {
+        Ok((mut reader, _writer)) => peer_gone(&mut reader).await,
+        Err(error) => tracing::debug!(%error, "no presence held with the Ferryx app"),
+    }
+}
+
+async fn connect_browser_endpoint() -> Result<(BrowserEndpointStream, String), BrowserError> {
+    connect_browser_endpoint_at(&browser_cli_socket_path()).await
+}
+
 #[cfg(unix)]
-async fn connect_browser_endpoint() -> Result<(tokio::net::UnixStream, String), BrowserError> {
-    let socket_path = browser_cli_socket_path();
-    let token_path = token_path_for(&socket_path);
+type BrowserEndpointStream = tokio::net::UnixStream;
+#[cfg(not(unix))]
+type BrowserEndpointStream = tokio::net::TcpStream;
+
+/// Connects to the endpoint served at `socket_path` (a socket on Unix, a port file elsewhere)
+/// and reads its transport token.
+#[cfg(unix)]
+async fn connect_browser_endpoint_at(
+    socket_path: &Path,
+) -> Result<(tokio::net::UnixStream, String), BrowserError> {
+    let token_path = token_path_for(socket_path);
     let token = crate::ipc::run_blocking(move || Ok::<_, IpcError>(read_token_file(&token_path)))
         .await
         .map_err(|e| BrowserError::Internal(e.to_string()))??;
@@ -4251,8 +4419,10 @@ async fn connect_browser_endpoint() -> Result<(tokio::net::UnixStream, String), 
 }
 
 #[cfg(not(unix))]
-async fn connect_browser_endpoint() -> Result<(tokio::net::TcpStream, String), BrowserError> {
-    let port_path = browser_cli_socket_path();
+async fn connect_browser_endpoint_at(
+    port_path: &Path,
+) -> Result<(tokio::net::TcpStream, String), BrowserError> {
+    let port_path = port_path.to_path_buf();
     let token_path = token_path_for(&port_path);
     let port = crate::ipc::run_blocking(move || Ok::<_, IpcError>(read_port_from_file(&port_path)))
         .await
@@ -8507,5 +8677,126 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// F3 r2 todo 68: a controller's approval card closes when its requester goes away. An
+    /// `await` connection that closes withdraws the card it was waiting on, and when the
+    /// controller's last presence connection (held by `ferryx browser mcp|pipe|repl` for its
+    /// lifetime) closes, its remaining cards close too. Before, both stayed until the 60 s TTL.
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn a_requester_that_goes_away_closes_its_approval_cards() {
+        use crate::browser::agent::service::{with_state_for_test, BROWSER_AGENT_APPROVALS_EVENT};
+        use crate::browser::agent::{ApprovalId, ApprovalResolution, ControllerId, GrantScope};
+        use tauri::Listener;
+        use tokio::io::AsyncWriteExt;
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+        app.listen_any(BROWSER_AGENT_APPROVALS_EVENT, move |_| {
+            let _ = changed.send(());
+        });
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = temp_dir.path().join("browser.sock");
+        start_browser_cli_server_for_test(
+            app.handle().clone(),
+            Arc::new(BrowserManager::new()),
+            &endpoint,
+        )
+        .expect("start browser CLI server");
+
+        let now = std::time::Instant::now();
+        let id = ControllerId::generate();
+        let (awaited, held) = with_state_for_test(|state| {
+            let pairing = state
+                .request_pairing(id, "requester-gone", SECRET, now)
+                .expect("pairing request");
+            state
+                .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                .expect("pairing approved");
+            let card = |state: &mut crate::browser::agent::authority::AuthorityState,
+                        origin: &str| {
+                state
+                    .request_origin_grant(id, origin, &[GrantScope::Read], now)
+                    .expect("grant request")
+            };
+            (
+                card(state, "https://awaited.test"),
+                card(state, "https://held.test"),
+            )
+        });
+        let open = |card: ApprovalId| {
+            with_state_for_test(|state| {
+                state
+                    .pending_approvals(std::time::Instant::now())
+                    .iter()
+                    .any(|pending| pending.id == card)
+            })
+        };
+        let auth = ControllerAuth {
+            id: id.to_string(),
+            secret: SECRET.into(),
+        };
+        // Waits (bounded) for approval-list changes until `closed` holds; events of other
+        // tests' leases may arrive too, so each one only prompts a re-check.
+        async fn until(
+            changes: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+            closed: impl Fn() -> bool,
+        ) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !closed() {
+                    changes.recv().await.expect("approval events flow");
+                }
+            })
+            .await
+            .expect("the card closed without waiting for its TTL");
+        }
+
+        // The presence connection of a running adapter.
+        let (stream, token) = connect_browser_endpoint_at(&endpoint)
+            .await
+            .expect("connect presence");
+        let presence = open_agent_presence(stream, &token, auth.clone())
+            .await
+            .expect("presence registered");
+        let live = || async {
+            crate::browser::agent::service::controller_summary(&auth)
+                .await
+                .expect("own summary")[0]
+                .live
+        };
+        assert!(live().await, "a controller holding presence is live");
+
+        // A requester sends `await` and goes away before the user answers.
+        let (mut stream, token) = connect_browser_endpoint_at(&endpoint)
+            .await
+            .expect("connect await");
+        let mut line = serde_json::json!({
+            "token": token,
+            "agent": { "op": "await", "approvalId": awaited.to_string() },
+            "controllerAuth": auth,
+        })
+        .to_string();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).await.expect("send await");
+        stream.flush().await.expect("flush await");
+        drop(stream);
+        until(&mut changes, || !open(awaited)).await;
+        assert!(open(held), "only the awaited card closes while the adapter runs");
+
+        // The adapter process ends: its other card closes too.
+        drop(presence);
+        until(&mut changes, || !open(held)).await;
+        assert!(!live().await, "a controller whose process ended is not live");
+        let paired = with_state_for_test(|state| {
+            state
+                .controllers()
+                .into_iter()
+                .any(|record| record.id == id && !record.revoked)
+        });
+        assert!(paired, "leaving keeps the pairing");
     }
 }

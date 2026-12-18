@@ -451,12 +451,14 @@ describe("global browser session hydration", () => {
           id: "controller-1",
           label: "QA agent",
           revoked: false,
+          live: true,
           grants: [{ origin: "https://granted.test", scopes: ["read"], persistent: false }],
         },
         {
           id: "controller-2",
           label: "Revoked agent",
           revoked: true,
+          live: true,
           grants: [{ origin: "https://other.test", scopes: ["read"], persistent: false }],
         },
       ],
@@ -470,5 +472,36 @@ describe("global browser session hydration", () => {
 
     // A second application with nothing new writes nothing.
     expect(applyAgentOverviewToStore(store, overview)).toBe(0);
+  });
+
+  // F3 r2 todo 68: a controller whose process exited keeps its pairing and grants, but no
+  // longer marks their tabs; a tab it leased stays marked only while the lease lives.
+  it("clears the marks of a controller that exited and keeps leased tabs marked", () => {
+    const store = testStore();
+    store.upsertTab({ browserId: "granted", url: "https://granted.test/page" });
+    store.upsertTab({ browserId: "leased", url: "https://leased.test/page" });
+    const controller = {
+      id: "controller-1",
+      label: "QA agent",
+      revoked: false,
+      grants: [{ origin: "https://granted.test", scopes: ["read" as const], persistent: true }],
+    };
+    const overview = (live: boolean, leased: boolean): BrowserAgentOverview => ({
+      settings: { requirePairing: true },
+      pending: [],
+      controllers: [{ ...controller, live }],
+      leases: leased ? [{ browserId: "leased", controllerId: controller.id, expiresInMs: 9000 }] : [],
+    });
+
+    expect(applyAgentOverviewToStore(store, overview(true, true))).toBe(2);
+    expect(store.getState().tabs.granted.agentControlled).toBe(true);
+    expect(store.getState().tabs.leased.agentControlled).toBe(true);
+
+    expect(applyAgentOverviewToStore(store, overview(false, true))).toBe(1);
+    expect(store.getState().tabs.granted.agentControlled).toBe(false);
+    expect(store.getState().tabs.leased.agentControlled).toBe(true);
+
+    expect(applyAgentOverviewToStore(store, overview(false, false))).toBe(1);
+    expect(store.getState().tabs.leased.agentControlled).toBe(false);
   });
 });
