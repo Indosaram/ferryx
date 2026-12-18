@@ -1675,6 +1675,13 @@ pub fn set_visible(browser_id: &str, visible: bool) -> bool {
     send_to_tab(browser_id, command).is_ok()
 }
 
+/// Whether `browser_id` is an engine tab Ferryx has hidden (another tab or pane is shown over
+/// its place). Chromium produces no frames for a hidden tab, windowed or off screen, so a
+/// capture of it never answers.
+pub fn is_hidden(browser_id: &str) -> bool {
+    TABS.lock().get(browser_id).is_some_and(|tab| !tab.visible)
+}
+
 /// Removes an off-screen tab's surface or headless frame copy, if it has one.
 fn drop_surface(browser_id: &str) {
     #[cfg(target_os = "linux")]

@@ -555,8 +555,17 @@ pub async fn act(browser_id: &str, action: &BrowserAutomationAction) -> Result<b
     }
 }
 
-/// A PNG of the tab's visible page.
+/// A PNG of the tab's visible page. A hidden tab is the typed `tab_hidden` refusal at once, on
+/// every OS: Chromium paints nothing for it (windowed or off screen), so `Page.captureScreenshot`
+/// would wait out the full timeout and fail untyped (task-30, Windows GUI QA r3), and showing
+/// the tab to capture it would put it over the one the user sees. The WebView2 capture refuses
+/// a hidden controller the same way (`agent::platform::windows::capture_gate`).
 pub async fn capture(browser_id: &str) -> Result<BrowserSnapshot, BrowserError> {
+    if cef_engine::is_hidden(browser_id) {
+        return Err(BrowserError::AutomationUnsupported(
+            super::limits::AutomationLimit::TabHidden,
+        ));
+    }
     let result = cef_engine::devtools(
         browser_id,
         "Page.captureScreenshot",
@@ -1272,6 +1281,9 @@ mod tests {
             );
             Reply::Ok(json!({ "data": data }))
         });
+        // A tab on screen (the stand-in registers its tabs hidden, as an open of a background
+        // tab does).
+        assert!(cef_engine::set_visible(&cdp.tab, true));
         let source = EngineSnapshotSource {
             browser_id: &cdp.tab,
         };
@@ -1289,6 +1301,7 @@ mod tests {
         let broken = FakeCdp::start("capture-broken", |_, _| {
             Reply::Ok(json!({ "data": "aGVsbG8=" }))
         });
+        assert!(cef_engine::set_visible(&broken.tab, true));
         let error = EngineSnapshotSource {
             browser_id: &broken.tab,
         }
@@ -1299,6 +1312,30 @@ mod tests {
             error.code,
             crate::ipc::error::IpcErrorCode::BrowserAutomationFailed
         );
+    }
+
+    #[tokio::test]
+    async fn a_hidden_tab_capture_is_the_typed_tab_hidden_refusal_and_sends_nothing() {
+        // Chromium paints nothing for a hidden tab, so the engine never answers
+        // Page.captureScreenshot (Windows GUI QA r3: 15 s, then an untyped failure). The
+        // capture is refused with the same typed code as a hidden WebView2, before any call.
+        let cdp = FakeCdp::start("capture-hidden", |_, _| Reply::Silent);
+        assert!(cef_engine::set_visible(&cdp.tab, false));
+        let error = capture(&cdp.tab).await.expect_err("hidden tab");
+        assert_eq!(
+            error,
+            BrowserError::AutomationUnsupported(super::super::limits::AutomationLimit::TabHidden)
+        );
+        let ipc = IpcError::from(error);
+        assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+        assert_eq!(ipc.details, Some(json!({ "reason": "tab_hidden" })));
+        assert!(cdp.methods().is_empty(), "no CDP call for a hidden tab");
+
+        // A tab on screen is captured: the call goes out.
+        let shown = FakeCdp::start("capture-shown", |_, _| Reply::Ok(json!({ "data": "" })));
+        assert!(cef_engine::set_visible(&shown.tab, true));
+        let _ = capture(&shown.tab).await;
+        assert_eq!(shown.methods(), ["Page.captureScreenshot"]);
     }
 
     #[tokio::test]
