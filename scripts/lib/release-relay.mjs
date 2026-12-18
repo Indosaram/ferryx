@@ -579,7 +579,7 @@ export async function runRelayScript(host, script, options = {}) {
       const stopRun = (options) =>
         send(
           `i=0; while [ ! -s ${dir}/pid ] && [ $i -lt 5 ]; do sleep 1; i=$((i + 1)); done; ` +
-            `p=$(cat ${dir}/pid) && { kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p"; }`,
+            `p=$(cat ${dir}/pid) && { kill -s TERM -- "-$p" 2>/dev/null || kill -s TERM "$p"; }`,
           options,
         );
       // A run cut short (a signal, a lost host) is stopped before the cleanup removes its
