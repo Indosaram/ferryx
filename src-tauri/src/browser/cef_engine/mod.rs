@@ -2304,7 +2304,9 @@ fn accelerator_action_for(chord: KeyChord, platform: KeyPlatform) -> Option<Engi
         },
         platform,
     )?;
-    ACCELERATOR_ACTIONS.contains(&action).then_some(EngineAccelerator::Pane(action))
+    ACCELERATOR_ACTIONS
+        .contains(&action)
+        .then_some(EngineAccelerator::Pane(action))
 }
 
 /// Hides every other application, as the application menu's "Hide Others" does, but keeps the
@@ -2939,7 +2941,10 @@ mod tests {
         let app_chords = app_accelerators(KeyPlatform::current());
         assert_eq!(chords.len(), ACCELERATOR_ACTIONS.len() + app_chords.len());
         for (chord, action) in chords.iter().zip(ACCELERATOR_ACTIONS) {
-            assert_eq!(accelerator_action(*chord), Some(EngineAccelerator::Pane(action)));
+            assert_eq!(
+                accelerator_action(*chord),
+                Some(EngineAccelerator::Pane(action))
+            );
         }
         for (chord, app) in chords[ACCELERATOR_ACTIONS.len()..].iter().zip(app_chords) {
             assert_eq!(accelerator_action(*chord), Some(app.1));
@@ -2964,7 +2969,10 @@ mod tests {
         })
         .expect("Mod+Alt+R");
         assert!(accelerator_chords().contains(&reader));
-        assert_eq!(accelerator_action(reader), Some(EngineAccelerator::Pane("reader-toggle")));
+        assert_eq!(
+            accelerator_action(reader),
+            Some(EngineAccelerator::Pane("reader-toggle"))
+        );
         // Mod+K opens the command palette: a page-focused engine tab hands it to Ferryx on the
         // first press instead of letting Chrome take it.
         let palette = engine_chord(Chord {
@@ -2976,14 +2984,20 @@ mod tests {
         })
         .expect("Mod+K");
         assert!(accelerator_chords().contains(&palette));
-        assert_eq!(accelerator_action(palette), Some(EngineAccelerator::Pane("command-palette")));
+        assert_eq!(
+            accelerator_action(palette),
+            Some(EngineAccelerator::Pane("command-palette"))
+        );
     }
 
     // F3 todo 70: with the page focused, Cmd+Opt+H ran the macOS engine's own "Hide Others" and
     // hid Ferryx. The engine now claims it and Ferryx hides the other applications itself.
     #[test]
     fn mac_engine_hands_hide_others_to_ferryx() {
-        assert_eq!(KeyChord::new(0x48, MODIFIER_COMMAND | MODIFIER_ALT), HIDE_OTHERS_CHORD);
+        assert_eq!(
+            KeyChord::new(0x48, MODIFIER_COMMAND | MODIFIER_ALT),
+            HIDE_OTHERS_CHORD
+        );
         assert!(accelerator_chords_for(KeyPlatform::Mac).contains(&HIDE_OTHERS_CHORD));
         assert_eq!(
             accelerator_action_for(HIDE_OTHERS_CHORD, KeyPlatform::Mac),

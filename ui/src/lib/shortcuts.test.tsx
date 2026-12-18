@@ -117,6 +117,16 @@ describe("command registry projections", () => {
     expect(resolved.find((s) => s.id === "tab.next")?.aliases).toEqual([{ key: "]", mod: true, shift: true }]);
   });
 
+  // Todo 71: browser chords follow the tab they act on, so an empty worktree layout (no active tab)
+  // must not disable them while Browser mode shows a tab.
+  it("gates browser chords on a browser target and tab.close on an active tab", () => {
+    const pick = SHORTCUTS.find((s) => s.id === "browser.pickElement")!;
+    const close = SHORTCUTS.find((s) => s.id === "tab.close")!;
+    expect(isShortcutEnabled(pick, { hasActiveTab: false, hasBrowserTarget: true })).toBe(true);
+    expect(isShortcutEnabled(pick, { hasActiveTab: true, hasBrowserTarget: false })).toBe(false);
+    expect(isShortcutEnabled(close, { hasActiveTab: true, hasBrowserTarget: false })).toBe(true);
+  });
+
   it.each([false, true])("shares enabled state with executable palette commands when active=%s", (hasActiveTab) => {
     const handler = vi.fn();
     const context = { isMac: false, hasActiveTab };
