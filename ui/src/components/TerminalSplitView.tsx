@@ -1898,9 +1898,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
     chatBinding === "capable" && (chatShown || (chatViewAvailable && paneIsAgent));
   const toggleView = () => onSetPaneView?.(tab.id, leafId, chatShown ? "terminal" : "chat");
   const chatHost = remoteHostLabel || "the remote machine";
-  const noticeBinding = chatBinding === "legacy" || chatBinding === "sshHelper"
-    ? chatBinding
-    : chatBindingFailed ? "failed" : "connecting";
+  const noticeBinding = chatBinding === "legacy" ? "legacy" : chatBindingFailed ? "failed" : "connecting";
   const chatNotice = !chatWanted || chatShown ? null : chatBindingNotice(noticeBinding, chatHost);
 
   // A remote pane that still owns its target reattaches it; one whose backend is gone (standby)

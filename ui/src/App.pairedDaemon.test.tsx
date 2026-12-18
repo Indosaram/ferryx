@@ -508,8 +508,14 @@ describe("App paired desktop shell", () => {
       expect(toastMocks.info).toHaveBeenLastCalledWith("Could not connect chat to Host A.");
     });
 
-    it("starts a chat in an SSH project and says plainly that its SSH helper pane stays a terminal", async () => {
+    it("starts a chat in an SSH project on a pane its target's daemon serves", async () => {
       seed([remote], remote.workspaceId);
+      // A new SSH pane opens in the target's own daemon, which this daemon proxies.
+      native.spawnTerminalDetailed.mockImplementation(async (request: { cwd?: string }) => {
+        const sessionId = `daemon-session:${native.spawnTerminalDetailed.mock.calls.length}`;
+        return { sessionId, daemonEpoch: "epoch", session: { sessionId, incarnation: `life:${sessionId}`,
+          cwd: request.cwd ?? remote.repoRoot, cols: 80, rows: 24, running: true } };
+      });
       await mount();
       // An SSH project with no saved tabs opens on the empty state; its first terminal brings up
       // the split view that hosts New chat.
@@ -522,15 +528,14 @@ describe("App paired desktop shell", () => {
       expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(spawned + 1);
       expect(native.spawnTerminalDetailed).toHaveBeenLastCalledWith(expect.objectContaining({ workspaceId: remote.workspaceId }));
       expect(toastMocks.warning).not.toHaveBeenCalledWith(expect.stringContaining("Chat"));
-      // Until SSH panes open through this daemon, the SSH helper serves the new pane: it stays a
-      // terminal, and nothing tells the user to reopen it, which would only open another helper pane.
       const chat = leafOf(split.props!.layout.activeTabId!);
       expect(chat.view).toBe("chat");
-      expect(chat.session.backendSessionId).not.toMatch(/^daemon-session:/);
-      expect(chatBindingOf(true, chat.session)).toBe("sshHelper");
+      expect(chat.session.backendSessionId).toMatch(/^daemon-session:/);
+      expect(chatBindingOf(true, chat.session)).toBe("capable");
+      const infos = toastMocks.info.mock.calls.length;
       await act(async () => { tips.run!("use-chat-ui"); });
-      expect(toastMocks.info).toHaveBeenLastCalledWith(chatBindingNotice("sshHelper", host));
-      expect(toastMocks.info).not.toHaveBeenCalledWith(expect.stringContaining("Reopen"));
+      expect(toastMocks.info).toHaveBeenCalledTimes(infos);
+      expect(toastMocks.info).not.toHaveBeenCalledWith(chatBindingNotice("legacy", host));
     });
 
     it("keeps New chat and its shortcut unbound while another machine's view is active", async () => {
