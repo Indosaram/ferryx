@@ -213,16 +213,16 @@ pub fn build_authorization_url_with_options(
 const DEFAULT_GMAIL_CLIENT_ID: &str =
     "789444705286-c0roj9f9vs7d37mmlgtfj0eletq1pqdf.apps.googleusercontent.com";
 const DEFAULT_GMAIL_CLIENT_SECRET: &str = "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";
-/// Ferryx has no Microsoft registration of its own yet, so Outlook falls back
-/// to Mozilla Thunderbird's public desktop identity (same public-client
-/// arrangement); the consent screen shows that name until a first-party
-/// `OUTLOOK_CLIENT_ID` is baked in.
-const DEFAULT_OUTLOOK_CLIENT_ID: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
+/// Outlook signs in with Ferryx's own Microsoft Entra registration (desktop
+/// public client), so the consent screen shows Ferryx out of the box instead of
+/// borrowing another app's identity. A first-party `OUTLOOK_CLIENT_ID` baked at
+/// build time always wins over this default.
+const DEFAULT_OUTLOOK_CLIENT_ID: &str = "cd096c5b-e91c-42ec-92e1-efba1b3c92ed";
 
 /// Resolve the effective OAuth client_id for `provider`.
 ///
 /// Priority: a build-time-baked `GMAIL_CLIENT_ID` / `OUTLOOK_CLIENT_ID` (first-party)
-/// always wins, then the built-in Thunderbird identity for Gmail/Outlook, then a
+/// always wins, then the built-in Ferryx identity for Gmail/Outlook, then a
 /// caller-supplied value for providers with no known identity (self-hosted/custom
 /// setups). The built-in identity is never overridable by the caller, because this
 /// value reaches the authorization URL: letting an untrusted caller override the
@@ -276,12 +276,12 @@ pub fn is_allowed_redirect_uri(redirect_uri: &str) -> bool {
 /// Resolve the OAuth client secret for `provider`.
 ///
 /// Priority: a build-time-baked `GMAIL_CLIENT_SECRET` / `OUTLOOK_CLIENT_SECRET`
-/// (first-party, confidential client) wins, then the built-in Thunderbird secret
-/// for Gmail. That secret is part of a public desktop client (it ships in every
-/// Thunderbird binary) and is only ever sent to the provider's own token
-/// endpoint over TLS; it is never accepted from renderer-controlled onboarding
-/// input. Outlook's built-in registration is a pure PKCE public client, so it
-/// has no secret. An empty result is omitted from the token request.
+/// (first-party, confidential client) wins, then the built-in Ferryx Gmail secret.
+/// That secret belongs to a public desktop OAuth client (it is not a confidential
+/// server credential) and is only ever sent to Google's token endpoint over TLS;
+/// it is never accepted from renderer-controlled onboarding input. Outlook's
+/// built-in registration is a pure PKCE public client, so it has no secret. An
+/// empty result is omitted from the token request.
 pub fn resolve_client_secret(provider: &str, client_secret: &str) -> String {
     let baked = match provider {
         "gmail" => option_env!("GMAIL_CLIENT_SECRET"),

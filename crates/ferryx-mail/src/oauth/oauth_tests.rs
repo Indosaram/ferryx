@@ -272,7 +272,7 @@ fn resolve_client_id_ignores_caller_value_for_baked_providers() {
     // Security contract: a caller-supplied client_id must never override the
     // resolved identity for a known provider, otherwise the consent screen can
     // be pointed at a third-party OAuth app. The resolution order is first-party
-    // build-baked value, then the built-in Thunderbird identity; only a provider
+    // build-baked value, then the built-in Ferryx identity; only a provider
     // with no known identity honors the caller value.
     for provider in ["gmail", "outlook"] {
         let baked = match provider {
@@ -326,7 +326,7 @@ fn start_oauth_rejects_non_loopback_redirect_uri() {
 
 #[test]
 fn resolve_client_id_empty_without_baked_default_uses_built_in() {
-    // With no first-party OUTLOOK_CLIENT_ID baked, the built-in Thunderbird
+    // With no first-party OUTLOOK_CLIENT_ID baked, the built-in Ferryx
     // identity is used so Outlook sign-in works out of the box; a first-party
     // baked value still wins.
     match option_env!("OUTLOOK_CLIENT_ID") {
@@ -344,7 +344,7 @@ fn resolve_client_id_empty_without_baked_default_uses_built_in() {
 
 #[test]
 fn resolve_client_id_empty_gmail_uses_built_in_default() {
-    // With no first-party GMAIL_CLIENT_ID baked, the built-in Thunderbird
+    // With no first-party GMAIL_CLIENT_ID baked, the built-in Ferryx
     // identity is used so Gmail sign-in works out of the box; a first-party
     // baked value still wins.
     match option_env!("GMAIL_CLIENT_ID") {
@@ -430,7 +430,7 @@ fn complete_same_google_subject_creates_account_and_stores_only_mail_credentials
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     // Gmail always resolves a non-empty secret (first-party baked value, or the
-    // built-in Thunderbird secret), so the account stores all three credentials.
+    // built-in Ferryx secret), so the account stores all three credentials.
     let expected_credential_types = vec![
         "oauth2_access_token",
         "oauth2_client_secret",
@@ -923,7 +923,7 @@ fn manual_db_state_qa_artifact_same_sub_and_mismatch() {
 #[test]
 fn provider_oauth_uses_configured_secret_before_explicit_fallback() {
     // Resolution order: first-party build-baked secret, then the built-in
-    // Thunderbird secret for Gmail (a public desktop client); Outlook's built-in
+    // Ferryx Gmail secret (a public desktop client); Outlook's built-in
     // registration is a pure PKCE public client with no secret. A caller value is
     // only a last-resort fallback, never an override.
     let gmail_secret = match option_env!("GMAIL_CLIENT_SECRET") {
