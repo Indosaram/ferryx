@@ -108,7 +108,7 @@ export type ShortcutDefinition = {
 };
 
 export type MenuSection = "File" | "Edit" | "View" | "Session" | "Worktree" | "Window" | "Help";
-export type ShortcutEnableKey = "hasActiveTab" | "hasActiveWorktree" | "canSplitActiveLeaf" | "hasRemoteConnection" | "isDesktop" | "hasMultipleTabs";
+export type ShortcutEnableKey = "hasActiveTab" | "hasBrowserTarget" | "hasActiveWorktree" | "canSplitActiveLeaf" | "hasRemoteConnection" | "isDesktop" | "hasMultipleTabs";
 export type ShortcutCommandContext = Partial<Record<ShortcutEnableKey, boolean>> & { readonly isMac?: boolean };
 export type ShortcutHandlers = Partial<Record<ShortcutActionId, () => void>>;
 
@@ -653,8 +653,11 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     : shortcut.id === "window.new" ? "Window"
     : shortcut.group === "View" || shortcut.group === "Appearance" || shortcut.id.startsWith("activity.") ? "View"
     : shortcut.id.startsWith("browser.") ? "Edit" : "File";
+  // Browser chords act on the tab they address (Browser mode's tab on screen, else the layout's
+  // focused browser pane), so the hidden worktree layout's active tab must not disable them.
   const when: ShortcutEnableKey | undefined = shortcut.id === "window.new" ? "isDesktop"
-    : shortcut.id === "tab.close" || shortcut.id.startsWith("browser.") ? "hasActiveTab"
+    : shortcut.id.startsWith("browser.") ? "hasBrowserTarget"
+    : shortcut.id === "tab.close" ? "hasActiveTab"
     : shortcut.id === "tab.next" || shortcut.id === "tab.previous" ? "hasMultipleTabs"
     : shortcut.id === "terminal.splitRight" || shortcut.id === "terminal.splitDown" ? "canSplitActiveLeaf"
     : shortcut.id.startsWith("terminal.") ? "hasActiveWorktree" : undefined;
@@ -873,6 +876,7 @@ export const RESERVED_CHORDS: readonly ReservedChord[] = [
   { id: "clipboard.pasteInsert", title: "Paste", binding: { key: "Insert", shift: true }, platform: "all" },
   { id: "menu.quit", title: "Quit Ferryx", binding: { key: "q", mod: true }, platform: "mac" },
   { id: "menu.hide", title: "Hide Ferryx", binding: { key: "h", mod: true }, platform: "mac" },
+  { id: "menu.hideOthers", title: "Hide Others", binding: { key: "h", mod: true, alt: true }, platform: "mac" },
   { id: "menu.minimize", title: "Minimize", binding: { key: "m", mod: true }, platform: "mac" },
 ];
 

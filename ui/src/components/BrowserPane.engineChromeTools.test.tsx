@@ -10,6 +10,8 @@ import { BrowserPane } from "./BrowserPane";
 
 type NativeShortcut = (payload: { browserId: string; action: BrowserShortcutAction }) => void;
 const native = vi.hoisted(() => ({ listeners: new Set<NativeShortcut>() }));
+type ElementPicked = (payload: { browserId: string }) => void;
+const picks = vi.hoisted(() => ({ listeners: new Set<ElementPicked>() }));
 
 const coreMocks = vi.hoisted(() => ({
   invoke: vi.fn(async (cmd: string) => {
@@ -29,7 +31,16 @@ const browserMocks = vi.hoisted(() => ({
     return () => { native.listeners.delete(listener); };
   }),
   onBrowserDownloadRequested: vi.fn(async () => () => undefined),
-  onBrowserElementPicked: vi.fn(async () => () => undefined),
+  onBrowserElementPicked: vi.fn(async (listener: ElementPicked) => {
+    picks.listeners.add(listener);
+    return () => { picks.listeners.delete(listener); };
+  }),
+  finishBrowserElementPick: vi.fn(async () => ({
+    session_id: "s",
+    timestamp_ms: 1,
+    screenshot_png_base64: "iVBORw0KGgo=",
+    dom_elements: [{ id: "bump", tag: "button", bounds: [8, 80, 50, 21] as [number, number, number, number] }],
+  })),
   ensureBrowser: vi.fn(async (request: { browserId: string }) => ({ browserId: request.browserId })),
   getBrowserSnapshotCapability: vi.fn(async () => ({ supported: true, formats: ["png"], pick: true })),
   injectBrowserElementPicker: vi.fn(async () => undefined),
@@ -82,6 +93,7 @@ function overflowItem(id: string): HTMLButtonElement {
 afterEach(cleanup);
 beforeEach(() => {
   native.listeners.clear();
+  picks.listeners.clear();
   window.localStorage.clear();
   browserStore.reset();
   browserMocks.injectBrowserElementPicker.mockClear();
@@ -173,6 +185,43 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
     await waitFor(() => expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1"));
     await act(async () => undefined);
     expect(browserMocks.focusBrowser).not.toHaveBeenCalled();
+  });
+
+  it("floats the design feedback panel over the page, hides the page view under it and cancels on Escape", async () => {
+    // Todo 71: the panel a pick opens was laid out in the pane's tools row and pushed the page view
+    // down; it now overlays the page like the history popover.
+    const box = (x: number, y: number, width: number, height: number) => DOMRect.fromRect({ x, y, width, height });
+    const rects = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      const testId = this.getAttribute("data-testid");
+      if (testId === "browser-viewport") return box(0, 40, 800, 600);
+      if (testId === "design-feedback-popover") return box(12, 44, 776, 240);
+      return box(0, 0, 0, 0);
+    });
+    try {
+      renderPane(chromiumTab);
+      const lastVisible = () => browserMocks.setBrowserVisible.mock.calls.at(-1)?.[1];
+      await waitFor(() => expect(lastVisible()).toBe(true));
+      browserMocks.focusAppWebview.mockClear();
+
+      await sendNativeShortcut("pick-element");
+      await waitFor(() => expect(picks.listeners.size).toBeGreaterThan(0));
+      act(() => {
+        for (const listener of [...picks.listeners]) listener({ browserId: "browser-1" });
+      });
+
+      const panel = await screen.findByTestId("design-feedback-popover");
+      expect(panel).toHaveAttribute("role", "dialog");
+      expect(panel).toHaveAttribute("data-native-terminal-occlusion", "rect");
+      await waitFor(() => expect(lastVisible()).toBe(false));
+      expect(browserMocks.focusAppWebview).toHaveBeenCalled();
+
+      fireEvent.keyDown(document.body, { key: "Escape" });
+
+      await waitFor(() => expect(screen.queryByTestId("design-feedback-popover")).toBeNull());
+      await waitFor(() => expect(lastVisible()).toBe(true));
+    } finally {
+      rects.mockRestore();
+    }
   });
 
   it("ignores a pick chord addressed to another browser tab", () => {

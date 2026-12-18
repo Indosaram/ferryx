@@ -73,7 +73,6 @@ import {
   releaseHostClosedBrowserSession,
   focusAdoptedBrowser,
   handleWorktreeDeletedForBrowsers,
-  openBrowserInWorktreeSplit,
   resolveBrowserTabSwitch,
 } from "./lib/worktreeBrowserBridge";
 import { browserStore, selectActiveBrowserId, useBrowserStore } from "./state/browserStore";
@@ -5847,34 +5846,7 @@ function WorkspaceApp({
       const task = profileId
         ? createBrowserTab(targetUrl, undefined, { profileId })
         : createBrowserTab(targetUrl);
-      void task.then((tabId) => {
-        if (!tabId) return;
-        // Register the new worktree browser tab in the global store with its `worktreeTag`, so
-        // Maho/Browser mode can show it and deleting the worktree only detaches it.
-        const currentState = stateRef.current;
-        const tab = currentState.layout.tabs.find((candidate) => candidate.id === tabId);
-        if (!tab || tab.kind !== "browser") return;
-        const worktreePath = tab.worktreePath ?? currentState.activeWorktreePath;
-        const worktree = worktreePath
-          ? currentState.worktrees.find((candidate) => candidate.path === worktreePath)
-          : undefined;
-        const identity = worktree ? worktreeIdentity(worktree) : null;
-        const workspaceId = identity?.wsId ?? worktree?.workspaceId;
-        if (!worktreePath || !workspaceId) return;
-        const worktreeLabel = identity?.slug ?? tab.worktreeLabel;
-        // A standalone browser tab has no pane leaves: the attachment names the tab itself so
-        // `resolveBrowserTabSwitch` and `detachAllForWorkspace` can still find it.
-        openBrowserInWorktreeSplit({
-          browserId: tab.browserId,
-          url: tab.url,
-          title: tab.title ?? null,
-          workspaceId,
-          worktreePath,
-          ...(worktreeLabel ? { worktreeLabel } : {}),
-          tabId,
-          leafId: "root",
-        }, browserStore);
-      }).catch(reportRuntimeError);
+      void task.catch(reportRuntimeError);
     },
     [createBrowserTab, reportRuntimeError],
   );
@@ -7286,14 +7258,17 @@ function WorkspaceApp({
   const shortcutContext = useMemo<ShortcutCommandContext>(() => ({
     isMac: isMacShortcutPlatform(),
     isDesktop: isNativeRuntime,
-    hasActiveTab: Boolean(state.layout.activeTabId),
+    // Browser mode closes its own tab on screen and runs browser chords on it, so there the
+    // hidden worktree layout must not decide whether those commands are available.
+    hasActiveTab: activityMode === "browser" ? Boolean(visibleBrowserId) : Boolean(state.layout.activeTabId),
+    hasBrowserTarget: activityMode === "browser" || browserShortcutsActive,
     // In Browser mode tab.next/previous step the Maho tabs (a single tab is a no-op there), so the
     // worktree layout's tab count must not disable them.
     hasMultipleTabs: activityMode === "browser" || state.layout.tabs.length > 1,
     hasActiveWorktree: Boolean(activeWorktree),
     canSplitActiveLeaf: Boolean(activeWorktree) && state.layout.tabs.length > 0,
     hasRemoteConnection: Boolean(activeRemoteHost),
-  }), [activeRemoteHost, activeWorktree, activityMode, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length]);
+  }), [activeRemoteHost, activeWorktree, activityMode, browserShortcutsActive, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length, visibleBrowserId]);
   useShortcuts(shortcutHandlers, {
     overrides: shortcutOverrides,
     preset: shortcutPreset,
