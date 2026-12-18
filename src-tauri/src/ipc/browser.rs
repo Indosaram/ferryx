@@ -1052,25 +1052,8 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
         .filter(|window| crate::window_registry::is_app_window_label(window.label()))
         .or_else(|| crate::window_registry::focused_window(app));
 
-    // A tab or site the user moved to the system engine (the codec bar, the pane's engine menu,
-    // Settings) stays there; a named profile on macOS exists only in Chromium, so it keeps the
-    // engine. A Chromium choice is the default path, and a popup ignores it (`requested_engine`).
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let chosen_engine = crate::browser::codec_fallback::chosen_engine(
-        app,
-        request.browser_id.as_deref(),
-        &request.url,
-    )
-    .await;
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let site_on_system = !(cfg!(target_os = "macos")
-        && request
-            .profile
-            .as_ref()
-            .is_some_and(BrowserProfileId::is_named))
-        && chosen_engine == Some(crate::browser::BrowserEngine::System);
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let cef_engine_dir = match requested_engine(is_popup, site_on_system) {
+    let cef_engine_dir = match create_engine(app, &request, is_popup).await {
         crate::browser::BrowserEngine::Chromium => default_engine_dir(app).await,
         crate::browser::BrowserEngine::System => None,
     };
@@ -2762,6 +2745,21 @@ pub async fn cmd_browser_inject_element_picker<R: tauri::Runtime>(
             manager.clear_pick_tokens(&browser_id);
             return Err(error.into());
         }
+        // The engine window belongs to another app that cannot become active, so its page gets
+        // no mouse moves: the host moves its mouse while the pick is armed.
+        #[cfg(target_os = "macos")]
+        if !crate::browser::cef_engine::is_offscreen(&browser_id) {
+            let host = EngineHoverHost {
+                app: app.clone(),
+                manager: Arc::clone(manager.inner()),
+                browser_id: browser_id.clone(),
+                token,
+            };
+            tauri::async_runtime::spawn(async move {
+                let ticks = crate::browser::pick_hover::interval_ticks();
+                crate::browser::pick_hover::drive(&host, ticks).await;
+            });
+        }
         return Ok(());
     }
     let webview = browser_webview(&app, manager.inner(), &browser_id)?;
@@ -2776,6 +2774,86 @@ pub async fn cmd_browser_inject_element_picker<R: tauri::Runtime>(
         return Err(error.into());
     }
     Ok(())
+}
+
+/// The macOS app's side of [`crate::browser::pick_hover`]: an engine tab's pane and the pointer
+/// in screen points, and the page's mouse moved through the engine's DevTools.
+#[cfg(target_os = "macos")]
+struct EngineHoverHost<R: tauri::Runtime> {
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+    browser_id: String,
+    token: String,
+}
+
+#[cfg(target_os = "macos")]
+impl<R: tauri::Runtime> crate::browser::pick_hover::HoverHost for EngineHoverHost<R> {
+    fn armed(&self) -> bool {
+        self.manager.armed_pick_token(&self.browser_id).as_deref() == Some(self.token.as_str())
+    }
+
+    fn sample(&self) -> Option<(crate::browser::pick_hover::ScreenRect, (f64, f64))> {
+        let window = crate::window_registry::window_for_session(&self.app, &self.browser_id)?;
+        let bounds = self.manager.get_bounds(&self.browser_id).ok()??;
+        let pane = cef_pane_rect(&window, &bounds);
+        // tao reads `NSEvent.mouseLocation` (points, top-left origin of the main display) and
+        // scales it by the primary display's factor; the pane is in the same points.
+        let scale = window
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map_or(1.0, |monitor| monitor.scale_factor());
+        let cursor = window.cursor_position().ok()?;
+        Some((
+            crate::browser::pick_hover::ScreenRect {
+                x: f64::from(pane.x),
+                y: f64::from(pane.y),
+                width: f64::from(pane.width),
+                height: f64::from(pane.height),
+            },
+            (cursor.x / scale, cursor.y / scale),
+        ))
+    }
+
+    fn zoom(&self) -> f64 {
+        self.manager
+            .get_state(&self.browser_id)
+            .map_or(1.0, |state| state.zoom_factor)
+    }
+
+    fn inner_height(&self) -> impl std::future::Future<Output = Option<f64>> + Send {
+        let browser_id = self.browser_id.clone();
+        async move {
+            crate::browser::agent::cef_backend::eval_isolated(&browser_id, "innerHeight")
+                .await
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        }
+    }
+
+    fn move_to(&self, x: f64, y: f64) -> impl std::future::Future<Output = ()> + Send {
+        let browser_id = self.browser_id.clone();
+        async move {
+            let params = serde_json::json!({
+                "type": "mouseMoved",
+                "x": x,
+                "y": y,
+                "button": "none",
+            });
+            if let Err(error) = crate::browser::cef_engine::devtools(
+                &browser_id,
+                "Input.dispatchMouseEvent",
+                params,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            {
+                tracing::debug!(%browser_id, %error, "the picker's hover move was not delivered");
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -6311,6 +6389,27 @@ pub async fn cmd_browser_list(
     Ok(manager.list_sessions())
 }
 
+/// Every tab `ferryx browser list` reports: live sessions on the engine they run on, then the
+/// suspended tabs, each on the engine its session would open on now, resolved exactly as the
+/// create (restore, lease) resolves it. What the tab last ran on is not that engine: a site
+/// pinned or unpinned since, or a changed profile, moves it.
+pub(crate) async fn list_tabs<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+) -> Vec<BrowserSessionSummary> {
+    let mut tabs = manager.list_sessions_with_suspended();
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    for summary in tabs.iter_mut().filter(|summary| summary.suspended) {
+        if let Some(tab) = manager.suspended_tab(&summary.browser_id) {
+            let request = tab.create_request();
+            summary.engine = create_engine(app, &request, creation_is_popup(&request, None)).await;
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let _ = app;
+    tabs
+}
+
 /// The UI reports the tabs it holds without a session (restored off screen, unloaded), so
 /// `ferryx browser list` shows them and a controller's lease can bring one back. Each report
 /// replaces the last.
@@ -6337,13 +6436,47 @@ pub(crate) fn engine_data_dir<R: tauri::Runtime>(
 /// pinned to the system engine (codecs Chromium lacks) ask for the system webview; a window that
 /// cannot host the engine (see `wayland_engine_notice`) is the one other exception, decided once
 /// the engine is found.
+///
+/// `chosen` is the user's engine choice for the tab or its site (the codec bar, the pane's engine
+/// menu, Settings); `named_profile_needs_chromium` is a named profile on macOS, which exists only
+/// in Chromium (WebKit keeps no named data store), so such a tab keeps Chromium whatever the
+/// choice rather than open in another cookie jar.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn requested_engine(is_popup: bool, site_on_system: bool) -> crate::browser::BrowserEngine {
-    if is_popup || site_on_system {
+fn requested_engine(
+    is_popup: bool,
+    chosen: Option<crate::browser::BrowserEngine>,
+    named_profile_needs_chromium: bool,
+) -> crate::browser::BrowserEngine {
+    let pinned_to_system =
+        chosen == Some(crate::browser::BrowserEngine::System) && !named_profile_needs_chromium;
+    if is_popup || pinned_to_system {
         crate::browser::BrowserEngine::System
     } else {
         crate::browser::BrowserEngine::Chromium
     }
+}
+
+/// The engine a create of `request` asks for ([`requested_engine`]), with the user's choice for
+/// the tab or its site read now. Every create resolves its engine here, and so does the list
+/// for a suspended tab ([`list_tabs`]).
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn create_engine<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    request: &CreateBrowserRequest,
+    is_popup: bool,
+) -> crate::browser::BrowserEngine {
+    let chosen = crate::browser::codec_fallback::chosen_engine(
+        app,
+        request.browser_id.as_deref(),
+        &request.url,
+    )
+    .await;
+    let named_profile_needs_chromium = cfg!(target_os = "macos")
+        && request
+            .profile
+            .as_ref()
+            .is_some_and(BrowserProfileId::is_named);
+    requested_engine(is_popup, chosen, named_profile_needs_chromium)
 }
 
 /// The engine a Chromium tab opens with. A release build carries the engine in its resources, so
@@ -11630,18 +11763,63 @@ mod engine_reload_tests {
     #[test]
     fn only_popups_and_system_pinned_sites_ask_for_the_system_webview() {
         use crate::browser::BrowserEngine::{Chromium, System};
-        assert_eq!(requested_engine(false, false), Chromium);
+        assert_eq!(requested_engine(false, None, false), Chromium);
+        assert_eq!(requested_engine(false, Some(Chromium), false), Chromium);
         assert_eq!(
-            requested_engine(true, false),
+            requested_engine(true, None, false),
             System,
             "a popup moved to Chromium"
         );
         assert_eq!(
-            requested_engine(false, true),
+            requested_engine(false, Some(System), false),
             System,
             "a pinned site moved to Chromium"
         );
-        assert_eq!(requested_engine(true, true), System);
+        assert_eq!(requested_engine(true, Some(System), false), System);
+        // A named profile on macOS exists only in Chromium: the pin cannot move it.
+        assert_eq!(requested_engine(false, Some(System), true), Chromium);
+        assert_eq!(requested_engine(true, Some(Chromium), true), System);
+    }
+
+    /// Todo 54: a suspended tab is listed on the engine its restore would open it on, resolved
+    /// from the tab's and its site's engine choice now, not on the engine it last ran on.
+    #[test]
+    fn a_suspended_tab_is_listed_on_the_engine_its_restore_opens() {
+        use crate::browser::BrowserEngine::{Chromium, System};
+        use crate::browser::SuspendedBrowser;
+        let app = tauri::test::mock_app();
+        let manager = BrowserManager::new();
+        let suspended = |id: &str, profile: BrowserProfileId| SuspendedBrowser {
+            browser_id: id.to_string(),
+            url: "https://list-engine.test/watch".into(),
+            title: None,
+            workspace_id: None,
+            worktree_path: None,
+            profile: Some(profile),
+            zoom_factor: None,
+        };
+        manager.set_suspended(vec![
+            suspended("list-engine-pinned", BrowserProfileId::Default),
+            suspended("list-engine-plain", BrowserProfileId::Default),
+            suspended("list-engine-named", BrowserProfileId::Named("qa".into())),
+        ]);
+        crate::browser::codec_fallback::set_tab_engine("list-engine-pinned", Some(System));
+        crate::browser::codec_fallback::set_tab_engine("list-engine-named", Some(System));
+
+        let listed = tauri::async_runtime::block_on(list_tabs(app.handle(), &manager));
+        let engine_of = |id: &str| {
+            listed
+                .iter()
+                .find(|tab| tab.browser_id == id)
+                .map(|tab| (tab.engine, tab.suspended))
+        };
+        assert_eq!(engine_of("list-engine-pinned"), Some((System, true)));
+        assert_eq!(engine_of("list-engine-plain"), Some((Chromium, true)));
+        let named = if cfg!(target_os = "macos") { Chromium } else { System };
+        assert_eq!(engine_of("list-engine-named"), Some((named, true)));
+        for id in ["list-engine-pinned", "list-engine-named"] {
+            crate::browser::codec_fallback::set_tab_engine(id, None);
+        }
     }
 
     /// A Chromium close names the session its window was opened for, so the UI can tell a late

@@ -3240,7 +3240,7 @@ async fn execute_request<R: tauri::Runtime>(
             }
         }
         BrowserCliRequest::List => BrowserCliResponse::List {
-            sessions: manager.list_sessions_with_suspended(),
+            sessions: crate::ipc::browser::list_tabs(app, manager).await,
         },
         BrowserCliRequest::Snapshot { browser_id } => {
             match browser_automation_snapshot(app.clone(), manager, browser_id).await {

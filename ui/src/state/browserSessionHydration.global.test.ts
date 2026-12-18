@@ -282,6 +282,23 @@ describe("global browser session hydration", () => {
     expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(1);
   });
 
+  it("a restored tab saved without its profile keeps the one its session opened in", async () => {
+    // Todo 55: such a tab followed the default profile on every restore, so changing the default
+    // moved it to another cookie jar. Its first session's profile is kept from then on; a
+    // profile the tab already records is never replaced by the one the host used.
+    const store = testStore();
+    store.upsertTab({ browserId: "legacy", url: "https://one.test/" });
+    store.upsertTab({ browserId: "named", url: "https://two.test/", profileId: "work" });
+    await hydrateGlobalBrowserStore(store);
+    expect(store.getState().tabs.legacy.profileId).toBeUndefined();
+
+    await ensureBrowserSessionOnShow("legacy", store);
+    await ensureBrowserSessionOnShow("named", store);
+
+    expect(store.getState().tabs.legacy.profileId).toBe("default");
+    expect(store.getState().tabs.named.profileId).toBe("work");
+  });
+
   it("a restore waits for a pending Unload, so the close cannot undo it", async () => {
     const store = testStore();
     store.upsertTab({ browserId: "b1", url: "https://one.test/" });
