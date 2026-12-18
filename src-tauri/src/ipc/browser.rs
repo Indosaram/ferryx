@@ -4161,6 +4161,11 @@ pub fn set_browser_session_visible<R: tauri::Runtime>(
     visible: bool,
 ) -> Result<(), IpcError> {
     manager.set_visible(browser_id, visible)?;
+    // A remote viewer's producer parks while the page is hidden; wake it now instead of at its
+    // slow re-check, so frames resume the moment the desktop shows the page.
+    if let Some(service) = crate::browser::remote_service::get_active_service() {
+        service.notify_visibility_changed();
+    }
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::set_visible(browser_id, visible) {
         return Ok(());
