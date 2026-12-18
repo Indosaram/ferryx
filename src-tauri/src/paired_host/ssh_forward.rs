@@ -57,7 +57,16 @@ impl ForwardKey {
 
 struct ForwardHandle {
     origin: String,
-    _accept_task: tokio::task::AbortHandle,
+    accept_task: tokio::task::AbortHandle,
+}
+
+impl Drop for ForwardHandle {
+    /// A forward that is no longer recorded must stop listening: an `AbortHandle` alone does
+    /// not abort on drop, and a stray loopback listener would keep spawning `ssh -W` with the
+    /// user's key for any local process that connects.
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
 }
 
 /// `ssh_hosts.json` as last read, keyed by its mtime so a host saved by the app or `ferryx-cli`
@@ -78,6 +87,61 @@ struct SshLinkState {
 
 static STATE: LazyLock<Mutex<SshLinkState>> = LazyLock::new(|| Mutex::new(SshLinkState::default()));
 
+impl SshLinkState {
+    /// Records that `ssh_host_id` reaches `machine_id`, replacing either side's previous pair so
+    /// the reverse maps never keep a link that a newer verified handshake superseded.
+    fn link(&mut self, ssh_host_id: &str, machine_id: &str) {
+        if let Some(old_ssh) = self.machine_to_ssh.remove(machine_id) {
+            if self.ssh_to_machine.get(&old_ssh).map(String::as_str) == Some(machine_id) {
+                self.ssh_to_machine.remove(&old_ssh);
+            }
+        }
+        if let Some(old_machine) = self.ssh_to_machine.remove(ssh_host_id) {
+            if self.machine_to_ssh.get(&old_machine).map(String::as_str) == Some(ssh_host_id) {
+                self.machine_to_ssh.remove(&old_machine);
+            }
+        }
+        self.machine_to_ssh
+            .insert(machine_id.to_owned(), ssh_host_id.to_owned());
+        self.ssh_to_machine
+            .insert(ssh_host_id.to_owned(), machine_id.to_owned());
+    }
+
+    /// Drops the forwards an edit or removal of a saved SSH host made stale: one whose host now
+    /// has other connection settings or is disabled, and one whose host was in `previous` but is
+    /// gone from `hosts`. A forward for a host no list has named (a probed host being linked) is
+    /// left alone.
+    fn retain_current_forwards(&mut self, previous: Option<&[SshHost]>, hosts: &[SshHost]) {
+        let was_listed = |id: &str| previous.is_some_and(|list| list.iter().any(|h| h.id == id));
+        let stale: Vec<ForwardKey> = self
+            .forwards
+            .keys()
+            .filter(|key| match hosts.iter().find(|h| h.id == key.host_id) {
+                Some(host) => {
+                    host.disabled.unwrap_or(false)
+                        || ForwardKey::of(host, key.remote_port) != **key
+                }
+                None => was_listed(key.host_id.as_str()),
+            })
+            .cloned()
+            .collect();
+        for key in stale {
+            if let Some(handle) = self.forwards.remove(&key) {
+                self.origin_to_ssh.remove(&handle.origin);
+            }
+        }
+    }
+
+    /// Forgets the forward at `origin` once its accept loop has ended, unless a newer forward
+    /// already replaced it under `key`.
+    fn forget_forward(&mut self, key: &ForwardKey, origin: &str) {
+        if self.forwards.get(key).is_some_and(|h| h.origin == origin) {
+            self.forwards.remove(key);
+        }
+        self.origin_to_ssh.remove(origin);
+    }
+}
+
 pub fn ssh_forward_enabled() -> bool {
     !matches!(
         std::env::var("FERRYX_SSH_FORWARD").as_deref(),
@@ -86,13 +150,10 @@ pub fn ssh_forward_enabled() -> bool {
 }
 
 pub fn record_verified_link(ssh_host_id: &str, machine_id: &str) {
-    let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    state
-        .machine_to_ssh
-        .insert(machine_id.to_owned(), ssh_host_id.to_owned());
-    state
-        .ssh_to_machine
-        .insert(ssh_host_id.to_owned(), machine_id.to_owned());
+    STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .link(ssh_host_id, machine_id);
 }
 
 pub fn record_verified_origin(origin: &str, machine_id: &str) {
@@ -343,7 +404,11 @@ async fn load_hosts_snapshot() -> Vec<SshHost> {
                 }
             }
         };
-        STATE.lock().unwrap_or_else(|p| p.into_inner()).cached_hosts = Some(HostsCache {
+        // A fresh list: forwards for hosts that were edited, disabled or deleted stop here.
+        let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        let previous = state.cached_hosts.take().map(|cache| cache.hosts);
+        state.retain_current_forwards(previous.as_deref(), &hosts);
+        state.cached_hosts = Some(HostsCache {
             modified,
             hosts: hosts.clone(),
         });
@@ -405,31 +470,56 @@ pub async fn ensure_forward_origin(host: &SshHost, remote_port: u16) -> Option<S
         .ok()?;
     let local_addr = listener.local_addr().ok()?;
     let origin = format!("http://{local_addr}");
-    let host_bg = host.clone();
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((tcp, _)) = listener.accept().await else {
-                break;
-            };
-            let _ = tcp.set_nodelay(true);
-            let h = host_bg.clone();
-            tokio::spawn(pump_stdio_forward(tcp, h, remote_port));
-        }
-    });
     let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(existing) = state.forwards.get(&key) {
-        task.abort();
         return Some(existing.origin.clone());
     }
+    // Spawned under the lock, so the record below exists before the accept loop can end and
+    // forget it.
+    let task = tokio::spawn(serve_forward(
+        listener,
+        host.clone(),
+        remote_port,
+        key.clone(),
+        origin.clone(),
+    ));
     state.origin_to_ssh.insert(origin.clone(), host.id.clone());
     state.forwards.insert(
         key,
         ForwardHandle {
             origin: origin.clone(),
-            _accept_task: task.abort_handle(),
+            accept_task: task.abort_handle(),
         },
     );
     Some(origin)
+}
+
+/// Carries every connection to `origin` over its own `ssh -W` stream until the listener is
+/// closed, then drops the recorded forward so the next attach rebuilds it instead of probing a
+/// dead candidate.
+async fn serve_forward(
+    listener: TcpListener,
+    host: SshHost,
+    remote_port: u16,
+    key: ForwardKey,
+    origin: String,
+) {
+    let bound = &listener;
+    let served = &host;
+    super::socket_forward::accept_until_closed(
+        "ssh",
+        move || async move { bound.accept().await.map(|(tcp, _)| tcp) },
+        move |tcp: tokio::net::TcpStream| {
+            let _ = tcp.set_nodelay(true);
+            tokio::spawn(pump_stdio_forward(tcp, served.clone(), remote_port));
+        },
+    )
+    .await;
+    // The listener is still bound here, so no newer forward can hold this origin yet.
+    STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .forget_forward(&key, &origin);
 }
 
 pub async fn candidates_for_paired(

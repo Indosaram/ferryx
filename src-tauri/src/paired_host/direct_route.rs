@@ -123,6 +123,19 @@ impl Default for Entry {
     }
 }
 
+impl Entry {
+    /// Drops the retry backoff of a host that is not on a direct route or mid-attempt.
+    fn forget_backoff(&mut self) {
+        if !matches!(
+            self.state,
+            RouteState::Direct { .. } | RouteState::Attempting
+        ) {
+            self.failures = 0;
+            self.retry_at = None;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DirectRoutes {
     entries: Arc<Mutex<HashMap<String, Entry>>>,
@@ -144,6 +157,39 @@ pub static GLOBAL_DIRECT_ROUTES: LazyLock<DirectRoutes> = LazyLock::new(|| {
 
 /// Woken by [`DirectRoutes::clear_backoff_all`]; direct workers wait on it next to their backoff.
 pub static NETWORK_CHANGED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+/// Bumped by every network change before [`NETWORK_CHANGED`] wakes the waiters. A worker that
+/// was negotiating (not waiting) when the change came reads a newer value at its next wait, so
+/// `notify_waiters`, which leaves no permit behind, cannot lose the change for it.
+static NETWORK_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The current network epoch, the starting point for [`sleep_unless_network_changed`].
+pub fn network_epoch() -> u64 {
+    NETWORK_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Waits out `delay` unless the network changed since the epoch in `seen`, whether the change
+/// came before this call or during the wait. Returns `true` (with `seen` moved to the current
+/// epoch) when it did, `false` when the whole delay elapsed.
+pub async fn sleep_unless_network_changed(delay: Duration, seen: &mut u64) -> bool {
+    let notified = NETWORK_CHANGED.notified();
+    tokio::pin!(notified);
+    // Registered before the epoch is read, so a change between the read and the wait still
+    // wakes this waiter.
+    notified.as_mut().enable();
+    let current = network_epoch();
+    if current != *seen {
+        *seen = current;
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        _ = notified => {
+            *seen = network_epoch();
+            true
+        }
+    }
+}
 
 pub(crate) fn backoff(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(6);
@@ -339,17 +385,21 @@ impl DirectRoutes {
         {
             let mut map = self.entries.lock();
             for entry in map.values_mut() {
-                if !matches!(
-                    entry.state,
-                    RouteState::Direct { .. } | RouteState::Attempting
-                ) {
-                    entry.failures = 0;
-                    entry.retry_at = None;
-                }
+                entry.forget_backoff();
             }
         }
+        NETWORK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Workers sleeping out a backoff wake and retry now instead of finishing the old wait.
         NETWORK_CHANGED.notify_waiters();
+    }
+
+    /// Forgets one host's retry backoff, unless it is on a direct route or mid-attempt. Its
+    /// worker calls this when it learns of a network change it missed while negotiating: the
+    /// failure it just recorded may belong to the old network.
+    pub fn clear_backoff(&self, host_id: &str) {
+        if let Some(entry) = self.entries.lock().get_mut(host_id) {
+            entry.forget_backoff();
+        }
     }
 
     /// Drops any direct route (trust revoked, host forgotten, re-pair).
