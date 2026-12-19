@@ -13,7 +13,7 @@ import {
 } from "../../lib/shortcuts";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { AlertText, FieldLabel, MicroButton, SettingsHeading } from "./primitives";
+import { AlertText, FieldLabel, MicroButton, SettingsGroup, SettingsHeading } from "./primitives";
 import type { ShortcutsSectionProps } from "./types";
 
 const GROUPS = ["all", "Tabs", "Workspaces", "Terminal Panes", "Global", "View"] as const;
@@ -239,8 +239,9 @@ export function ShortcutsSection({
         </div>
       </div>
 
-      <div className="border-y border-border">
-        {filteredShortcuts.length > 0 ? (
+      <SettingsGroup title="Shortcuts">
+        <div>
+          {filteredShortcuts.length > 0 ? (
           filteredShortcuts.map((shortcut) => {
             const label = shortcutLabel(shortcut.id, isMac, overrides, preset);
             const aliases = shortcutAliasesLabels(shortcut.id, isMac, overrides, preset);
@@ -344,7 +345,8 @@ export function ShortcutsSection({
             No keyboard shortcuts matching &quot;{searchQuery}&quot;.
           </div>
         )}
-      </div>
+        </div>
+      </SettingsGroup>
     </section>
   );
 }
