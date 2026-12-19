@@ -204,6 +204,11 @@ pub struct SupervisorLeaseRelease {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorLeaseQuery {
     pub request_id: String,
+    /// The asking machine told the owner that no machine holds the lease, for the free span
+    /// the relay last showed it: the relay records the first such reporter of the span
+    /// ([`SupervisorLeaseNoHolder::reported_by`]). An older relay ignores the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_holder_reported: bool,
 }
 
 /// Daemon-to-relay supervisor lease frames, tagged like the relay's other control requests
@@ -272,6 +277,25 @@ pub struct SupervisorLeaseAck {
     /// row, and from a relay that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released: Option<SupervisorLeaseReleased>,
+    /// Set on a query answer that shows the lease free: how long the account has been without
+    /// a holder and who told the owner. `None` for any other answer, and from a relay that
+    /// predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_holder: Option<SupervisorLeaseNoHolder>,
+}
+
+/// The account's current span without a lease holder, as the relay records it. Lives in the
+/// relay's store, so it survives a daemon restart and a relay session flap.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorLeaseNoHolder {
+    /// Seconds since the lease went free (released, or lapsed past its TTL plus grace) on the
+    /// relay's clock; `None` when the account never had a lease row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_for_secs: Option<u64>,
+    /// The first machine that told the owner about this span; `None` while nobody has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_by: Option<String>,
 }
 
 /// How a released lease row was released: by a move (`reservedFor` set, the releasing holder
@@ -930,6 +954,7 @@ mod tests {
                 reason_code: Some("LEASE_UNSUPPORTED".into()),
                 lease_capable_machines: None,
                 released: None,
+                no_holder: None,
             },
             json!({"type": "SupervisorLeaseAck", "requestId": "r1", "outcome": "unavailable", "reasonCode": "LEASE_UNSUPPORTED"}),
         );
@@ -947,6 +972,7 @@ mod tests {
                 reason_code: None,
                 lease_capable_machines: Some(vec!["mach-a".into()]),
                 released: None,
+                no_holder: None,
             },
             json!({"type": "SupervisorLeaseAck", "requestId": "q", "outcome": "released", "accountMachineCount": 2, "leaseCapableMachines": ["mach-a"]}),
         );
@@ -968,6 +994,7 @@ mod tests {
                     reserved_for_label: Some("Laptop B".into()),
                     reservation_expires_in_secs: Some(90),
                 }),
+                no_holder: None,
             },
             json!({"type": "SupervisorLeaseAck", "requestId": "q", "outcome": "released", "fence": 3,
                 "holderMachineId": "mach-a", "expiresInSecs": 0,

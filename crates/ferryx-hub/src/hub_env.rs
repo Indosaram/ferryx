@@ -146,14 +146,72 @@ fn set_entries_at(dest: &Path, entries: &BTreeMap<String, String>) -> Result<Vec
     write_merged(dest, entries)
 }
 
-/// The daemon environment first, then the hub env file.
+/// The daemon environment first, then the hub env file, then the task's
+/// [`with_fallback`] entries.
 pub fn var(key: &str) -> std::result::Result<String, VarError> {
-    lookup(key, std::env::var(key), file_env())
+    match lookup(key, std::env::var(key), file_env()) {
+        Err(VarError::NotPresent) => fallback(key).ok_or(VarError::NotPresent),
+        found => found,
+    }
 }
 
 /// [`var`] as an `OsString`.
 pub fn var_os(key: &str) -> Option<OsString> {
-    std::env::var_os(key).or_else(|| file_env().get(key).map(OsString::from))
+    std::env::var_os(key)
+        .or_else(|| file_env().get(key).map(OsString::from))
+        .or_else(|| fallback(key).map(OsString::from))
+}
+
+tokio::task_local! {
+    static FALLBACK: BTreeMap<String, String>;
+}
+
+/// Runs `future` with `entries` read by [`var`] and [`var_os`] for keys that neither the
+/// daemon environment nor the hub env file sets: a machine's own setting always wins. The
+/// entries live only in this task, never in the process environment or on disk.
+pub async fn with_fallback<F: std::future::Future>(
+    entries: BTreeMap<String, String>,
+    future: F,
+) -> F::Output {
+    FALLBACK.scope(entries, future).await
+}
+
+fn fallback(key: &str) -> Option<String> {
+    FALLBACK
+        .try_with(|entries| entries.get(key).cloned())
+        .ok()
+        .flatten()
+}
+
+/// The keys a hub needs to post its owner lines to Slack: the bot token, the home channel and
+/// the owner (the home channel's fallback).
+pub const SLACK_DELIVERY_KEYS: &[&str] = &[
+    "SLACK_BOT_TOKEN",
+    "SLACK_HOME_CHANNEL",
+    "FERRYX_HUB_SLACK_OWNER",
+];
+
+/// The [`SLACK_DELIVERY_KEYS`] a checkpoint archive's exported hub env carries (its
+/// `env/hub.env` entry, already limited to machine-independent keys at export). Only that
+/// entry is buffered. Blocking.
+pub fn archive_delivery_env(archive: &[u8]) -> Result<BTreeMap<String, String>> {
+    use std::io::Read;
+    let mut env = BTreeMap::new();
+    crate::checkpoint::visit_archive(
+        archive,
+        crate::checkpoint::CHECKPOINT_MAX_ARCHIVE_BYTES,
+        |name, entry| {
+            if name == crate::checkpoint::ARCHIVE_ENV {
+                let mut text = String::new();
+                Read::take(&mut *entry, 64 * 1024).read_to_string(&mut text)?;
+                env = parse_env_file(&text);
+            }
+            Ok(())
+        },
+    )
+    .map_err(|error| HubError::message(format!("checkpoint env: {error}")))?;
+    env.retain(|key, value| SLACK_DELIVERY_KEYS.contains(&key.as_str()) && !value.is_empty());
+    Ok(env)
 }
 
 fn lookup(
@@ -336,6 +394,48 @@ pub fn write_merged(dest: &Path, incoming: &BTreeMap<String, String>) -> Result<
 
 #[cfg(test)]
 mod tests {
+    /// A fallback entry is read only for a key the machine does not set; it never leaks out
+    /// of its task.
+    #[tokio::test]
+    async fn a_fallback_entry_fills_only_an_unset_key_in_its_task() {
+        let key = "FERRYX_HUB_TEST_FALLBACK_ONLY_KEY";
+        let entries = std::collections::BTreeMap::from([(key.to_owned(), "x".to_owned())]);
+        assert_eq!(
+            super::with_fallback(entries.clone(), async { super::var(key) }).await,
+            Ok("x".to_owned())
+        );
+        assert_eq!(
+            super::with_fallback(entries, async { super::var_os("PATH") })
+                .await,
+            std::env::var_os("PATH"),
+            "the daemon's own value wins"
+        );
+        assert!(super::var(key).is_err(), "outside the task");
+    }
+
+    /// Only the Slack delivery keys of a checkpoint's exported env are taken.
+    #[test]
+    fn a_checkpoint_archive_yields_its_slack_delivery_keys() {
+        let env = b"SLACK_BOT_TOKEN=xoxb-t\nSLACK_HOME_CHANNEL=CHOME\nOPENAI_API_KEY=sk\nSLACK_APP_TOKEN=\n";
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, body) in [
+            ("manifest.json", &b"{}"[..]),
+            (crate::checkpoint::ARCHIVE_ENV, &env[..]),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            tar.append_data(&mut header, name, body).unwrap();
+        }
+        let archive = zstd::stream::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
+        let keys = super::archive_delivery_env(&archive).unwrap();
+        assert_eq!(
+            keys.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["SLACK_BOT_TOKEN", "SLACK_HOME_CHANNEL"]
+        );
+    }
+
     #[test]
     fn discord_keys_are_never_imported() {
         let mut incoming = BTreeMap::new();

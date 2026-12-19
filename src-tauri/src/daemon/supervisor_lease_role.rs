@@ -2250,6 +2250,7 @@ mod tests {
             reason_code: reason.map(str::to_string),
             lease_capable_machines: None,
             released: None,
+            no_holder: None,
         };
         let released =
             |report: Option<crate::remote::protocol::SupervisorLeaseReleased>| SupervisorLeaseAck {

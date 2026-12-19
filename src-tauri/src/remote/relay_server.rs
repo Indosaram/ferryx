@@ -1090,6 +1090,7 @@ fn lease_ack(request_id: String, outcome: SupervisorLeaseOutcome) -> SupervisorL
         reason_code: None,
         lease_capable_machines: None,
         released: None,
+        no_holder: None,
     }
 }
 
@@ -1401,7 +1402,7 @@ fn primary_lease_step(
             };
             describe_lease(conn, &user_id, ack, row.as_ref(), None, now)
         }
-        SupervisorLeaseRequest::SupervisorLeaseQuery(_) => {
+        SupervisorLeaseRequest::SupervisorLeaseQuery(query) => {
             let quarantined =
                 quarantined_expiry(previous.as_ref(), machine_id, quarantine_until, now);
             let (outcome, code) = match quarantined {
@@ -1409,9 +1410,23 @@ fn primary_lease_step(
                 Some(_) => (SupervisorLeaseOutcome::Refused, Some("LEASE_HELD")),
                 None => query_outcome(machine_id, previous.as_ref(), None, epoch, now),
             };
+            // A free lease: how long, and who told the owner (the asker, if it just did and
+            // nobody did before it).
+            let no_holder = (outcome == SupervisorLeaseOutcome::Released)
+                .then(|| {
+                    lease::no_holder_span(
+                        conn,
+                        &user_id,
+                        previous.as_ref(),
+                        now,
+                        query.no_holder_reported.then_some(machine_id),
+                    )
+                })
+                .transpose()?;
             let ack = SupervisorLeaseAck {
                 outcome,
                 reason_code: code.map(str::to_string),
+                no_holder,
                 ..base.clone()
             };
             describe_lease(conn, &user_id, ack, previous.as_ref(), quarantined, now)
@@ -1557,9 +1572,14 @@ fn answer_standby_lease(
             }
             _ => {
                 let (outcome, code) = query_outcome(machine_id, row.as_ref(), None, epoch, now);
+                // A read-only replica reports the span as replicated and records no reporter.
+                let no_holder = (outcome == SupervisorLeaseOutcome::Released)
+                    .then(|| lease::no_holder_span(conn, &user_id, row.as_ref(), now, None))
+                    .transpose()?;
                 let ack = SupervisorLeaseAck {
                     outcome,
                     reason_code: code.map(str::to_string),
+                    no_holder,
                     ..base
                 };
                 describe_lease(conn, &user_id, ack, row.as_ref(), None, now)
@@ -18617,6 +18637,7 @@ mod tests {
     fn query_req() -> SupervisorLeaseRequest {
         SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
             request_id: "query".into(),
+            no_holder_reported: false,
         })
     }
 
@@ -18836,6 +18857,81 @@ mod tests {
         assert_eq!(
             renewed.lease_capable_machines,
             Some(vec!["owned-machine".to_string()])
+        );
+    }
+
+    /// A query that shows the lease free reports the span: its age on the relay clock and the
+    /// first machine that told the owner. A second reporter does not replace the first, a
+    /// held lease reports no span, and the next grant ends it.
+    #[test]
+    fn a_free_lease_query_reports_the_no_holder_span_and_its_first_reporter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _account) = lease_relay(tmp.path());
+        let report = |machine: &str, now: u64| {
+            state.answer_supervisor_lease(
+                machine,
+                &SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
+                    request_id: "query".into(),
+                    no_holder_reported: true,
+                }),
+                now,
+            )
+        };
+        let held =
+            state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0);
+        let fence = held.fence.expect("fence");
+        assert_eq!(
+            state
+                .answer_supervisor_lease("second-machine", &query_req(), LEASE_T0 + 1)
+                .no_holder,
+            None,
+            "a held lease has no span"
+        );
+        let released = state.answer_supervisor_lease(
+            "owned-machine",
+            &release_req(fence, None, None),
+            LEASE_T0 + 10,
+        );
+        assert_eq!(released.outcome, SupervisorLeaseOutcome::Released);
+
+        let free = state.answer_supervisor_lease("second-machine", &query_req(), LEASE_T0 + 70);
+        assert_eq!(
+            free.no_holder,
+            Some(crate::remote::protocol::SupervisorLeaseNoHolder {
+                free_for_secs: Some(60),
+                reported_by: None,
+            })
+        );
+        assert_eq!(
+            report("second-machine", LEASE_T0 + 200)
+                .no_holder
+                .and_then(|span| span.reported_by)
+                .as_deref(),
+            Some("second-machine")
+        );
+        assert_eq!(
+            report("owned-machine", LEASE_T0 + 300)
+                .no_holder
+                .and_then(|span| span.reported_by)
+                .as_deref(),
+            Some("second-machine"),
+            "the first reporter stays"
+        );
+
+        let again =
+            state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0 + 400);
+        assert_eq!(again.outcome, SupervisorLeaseOutcome::Granted);
+        let again_fence = again.fence.expect("fence");
+        state.answer_supervisor_lease(
+            "owned-machine",
+            &release_req(again_fence, None, None),
+            LEASE_T0 + 410,
+        );
+        let next = state.answer_supervisor_lease("second-machine", &query_req(), LEASE_T0 + 420);
+        assert_eq!(
+            next.no_holder.and_then(|span| span.reported_by),
+            None,
+            "the grant ended the reported span"
         );
     }
 

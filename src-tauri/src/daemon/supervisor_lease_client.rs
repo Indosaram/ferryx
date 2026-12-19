@@ -261,6 +261,19 @@ struct StateInner {
     /// machine holds it (or a move reserved it); `None` before an answer or while this daemon
     /// runs the hub.
     relay_free: parking_lot::Mutex<Option<bool>>,
+    /// True once this session's relay reported a free lease's span
+    /// ([`SupervisorLeaseAck::no_holder`]): it records who told the owner, so the reporter
+    /// order defers to that record. False for a relay that predates it.
+    relay_spans: AtomicBool,
+    /// The machine the relay records as having told the owner about the current free span.
+    span_reporter: parking_lot::Mutex<Option<String>>,
+    /// This machine's alert line for the current span reached the owner
+    /// ([`SupervisorLeaseState::note_no_holder_delivered`]); sent with each query until a
+    /// machine holds the lease again, so the relay records it as the span's reporter.
+    no_holder_delivered: AtomicBool,
+    /// Whether this daemon's view of the lease is settled enough for the hub's self-check to
+    /// record an outcome ([`SupervisorLeaseState::view_settled`]).
+    view_settled: watch::Sender<bool>,
     /// True once the account has been without a holder for longer than
     /// [`NO_HOLDER_ALERT_AFTER`]; watched so the owner alert is raised and cleared on the change.
     no_holder_alert: watch::Sender<bool>,
@@ -294,6 +307,8 @@ impl SupervisorLeaseState {
         checkpoints: Arc<crate::supervisor_checkpoint::CheckpointState>,
     ) -> Self {
         let (role_tx, _) = watch::channel(machine.role().clone());
+        // A hub this daemon runs (or a relay that cannot arbitrate) needs no relay answer.
+        let settled = machine.role().runs_hub() || matches!(machine.role(), Role::Unleased { .. });
         Self {
             inner: Arc::new(StateInner {
                 account,
@@ -311,6 +326,10 @@ impl SupervisorLeaseState {
                 free_row_holder: parking_lot::Mutex::new(None),
                 checkpoints,
                 relay_free: parking_lot::Mutex::new(None),
+                relay_spans: AtomicBool::new(false),
+                span_reporter: parking_lot::Mutex::new(None),
+                no_holder_delivered: AtomicBool::new(false),
+                view_settled: watch::channel(settled).0,
                 no_holder_alert: watch::channel(false).0,
                 lease_peers: parking_lot::Mutex::new(None),
             }),
@@ -407,9 +426,40 @@ impl SupervisorLeaseState {
         ))
     }
 
+    /// The hub's alert line about the current no-holder span reached the owner: from now on
+    /// every query tells the relay, which records this machine as the span's reporter (the
+    /// first one wins) so no other machine raises it. Ignored while no alert is raised.
+    pub fn note_no_holder_delivered(&self) {
+        if self.no_holder_alert() {
+            self.inner.no_holder_delivered.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether this machine told the owner about the current no-holder span.
+    pub fn no_holder_delivered(&self) -> bool {
+        self.inner.no_holder_delivered.load(Ordering::SeqCst)
+    }
+
+    /// Whether the hub's self-check may record an outcome from this view of the lease: this
+    /// daemon runs the hub, the relay cannot arbitrate or is unreachable, the relay shows a
+    /// holder, or it shows the lease free and the no-holder alert is decided (raised, or never
+    /// raised here). False before the first relay answer and while a free span is still short
+    /// of this machine's alert deadline: an outcome recorded then ("ok") would reset the record
+    /// of a line already told, after a restart or a relay session flap.
+    pub fn view_settled(&self) -> bool {
+        *self.inner.view_settled.borrow()
+    }
+
+    /// Changes of [`Self::view_settled`].
+    pub fn subscribe_view_settled(&self) -> watch::Receiver<bool> {
+        self.inner.view_settled.subscribe()
+    }
+
     /// Keeps the newest relay answer's view of the lease (free, or held/reserved); an answer
     /// that says neither (unavailable, a renew refusal), or one that arrives after the session
-    /// closed, changes nothing.
+    /// closed, changes nothing. A free answer from a relay that records spans also carries the
+    /// span's age, which anchors the span here (so a restart or a session flap resumes it
+    /// instead of starting over), and its reporter.
     fn note_relay_view(&self, ack: &SupervisorLeaseAck) {
         if self.inner.relay_down.load(Ordering::SeqCst) {
             return;
@@ -429,6 +479,21 @@ impl SupervisorLeaseState {
         };
         *self.inner.relay_free.lock() = Some(free);
         *self.inner.free_row_holder.lock() = ack.holder_machine_id.clone().filter(|_| free);
+        match (&ack.no_holder, free) {
+            (Some(span), true) => {
+                self.inner.relay_spans.store(true, Ordering::SeqCst);
+                *self.inner.span_reporter.lock() = span.reported_by.clone();
+                if let Some(age) = span.free_for_secs {
+                    let now = (self.inner.clock)().mono;
+                    let since = now
+                        .checked_sub(Duration::from_secs(age))
+                        .unwrap_or(now);
+                    *self.inner.no_holder_since.lock() = Some(since);
+                }
+            }
+            (_, true) => {}
+            (_, false) => *self.inner.span_reporter.lock() = None,
+        }
         self.refresh_no_holder();
     }
 
@@ -456,12 +521,31 @@ impl SupervisorLeaseState {
         let alert = if none {
             let now = (self.inner.clock)().mono;
             let since = *self.inner.no_holder_since.lock().get_or_insert(now);
-            self.alert_after()
-                .is_some_and(|after| now.saturating_duration_since(since) > after)
+            self.alert_after().is_some_and(|after| {
+                after.is_zero() || now.saturating_duration_since(since) > after
+            })
         } else {
             *self.inner.no_holder_since.lock() = None;
+            if role.runs_hub() || free == Some(false) {
+                // A machine holds the lease (or this one runs the hub): the span is over.
+                self.inner.no_holder_delivered.store(false, Ordering::SeqCst);
+                *self.inner.span_reporter.lock() = None;
+            }
             false
         };
+        let settled = role.runs_hub()
+            || matches!(role, Role::Unleased { .. })
+            || self.inner.relay_down.load(Ordering::SeqCst)
+            || match free {
+                None => false,
+                Some(false) => true,
+                Some(true) => alert || self.alert_after().is_none(),
+            };
+        self.inner.view_settled.send_if_modified(|current| {
+            let changed = *current != settled;
+            *current = settled;
+            changed
+        });
         self.inner.no_holder_alert.send_if_modified(|current| {
             let changed = *current != alert;
             if changed {
@@ -480,15 +564,30 @@ impl SupervisorLeaseState {
         });
     }
 
-    /// How long the account must be without a holder before this machine raises the alert:
-    /// `None` while the owner stopped the hub here (it never alerts), else
-    /// [`NO_HOLDER_ALERT_AFTER`] plus [`NO_HOLDER_REPORTER_FALLBACK`] for each machine ranked
-    /// before it ([`Self::reporter_rank`]).
+    /// How long the account must be without a holder before this machine raises the alert
+    /// (zero: at once), `None` when it never does for this span:
+    /// - the owner stopped the hub here: never;
+    /// - the relay records the span's reporter: this machine (it told the owner before a
+    ///   restart or a session flap) at once, any other never;
+    /// - the relay records spans and nobody reported yet: [`NO_HOLDER_ALERT_AFTER`] plus
+    ///   [`NO_HOLDER_REPORTER_FALLBACK`] for each machine ranked before it
+    ///   ([`Self::reporter_rank`]), so a later one reports only when the earlier ones stayed
+    ///   silent;
+    /// - a relay that predates the record: only the first in the order, at
+    ///   [`NO_HOLDER_ALERT_AFTER`]; a later one never (every machine before it still speaks to
+    ///   the relay, which drops a machine from the list once it falls silent).
     fn alert_after(&self) -> Option<Duration> {
         if self.inner.checkpoints.hub_stopped() {
             return None;
         }
-        let rank = u32::try_from(self.reporter_rank()).unwrap_or(u32::MAX);
+        if let Some(reporter) = self.inner.span_reporter.lock().as_deref() {
+            return (reporter == self.inner.machine_id).then_some(Duration::ZERO);
+        }
+        let rank = self.reporter_rank();
+        if !self.inner.relay_spans.load(Ordering::SeqCst) {
+            return (rank == 0).then_some(NO_HOLDER_ALERT_AFTER);
+        }
+        let rank = u32::try_from(rank).unwrap_or(u32::MAX);
         Some(NO_HOLDER_ALERT_AFTER.saturating_add(NO_HOLDER_REPORTER_FALLBACK.saturating_mul(rank)))
     }
 
@@ -635,7 +734,11 @@ impl SupervisorLeaseState {
         // The no-holder span only runs on a reachable relay's word: a session that closes (or
         // never opened past the boot wait) drops what the relay last said.
         match &event {
-            Event::SessionOpened { .. } => self.inner.relay_down.store(false, Ordering::SeqCst),
+            Event::SessionOpened { .. } => {
+                self.inner.relay_down.store(false, Ordering::SeqCst);
+                // The relay behind the new session tells again whether it records spans.
+                self.inner.relay_spans.store(false, Ordering::SeqCst);
+            }
             Event::SessionClosed | Event::RelayUnreachableAtBoot => {
                 self.inner.relay_down.store(true, Ordering::SeqCst);
                 *self.inner.relay_free.lock() = None;
@@ -1085,6 +1188,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         LeaseCommand::Query { reply } => {
                             let query = SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                                 request_id: request_id(),
+                                no_holder_reported: self.state.no_holder_delivered(),
                             });
                             let ack = self.transport.call(query).await.ok();
                             if let Some(ack) = &ack {
@@ -1227,6 +1331,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                     let query =
                         SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                             request_id: request_id(),
+                            no_holder_reported: self.state.no_holder_delivered(),
                         });
                     match self.transport.call(query).await {
                         Ok(ack) => {
@@ -1575,6 +1680,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         }
         let query = SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
             request_id: request_id(),
+            no_holder_reported: self.state.no_holder_delivered(),
         });
         match self.transport.call(query).await {
             Ok(ack) => {
@@ -1808,6 +1914,7 @@ mod tests {
                     reason_code: None,
                     lease_capable_machines: None,
                     released: None,
+                    no_holder: None,
                 });
             }
             let fence = if matches!(request, SupervisorLeaseRequest::SupervisorLeaseAcquire(_)) {
@@ -1848,6 +1955,7 @@ mod tests {
                 reason_code,
                 lease_capable_machines: None,
                 released: None,
+                no_holder: None,
             })
         }
     }
@@ -2406,6 +2514,7 @@ mod tests {
             reason_code: None,
             lease_capable_machines: None,
             released: None,
+            no_holder: None,
         };
         handle.state().note_acquire_ack(&ack);
         assert_eq!(handle.state().takeover_wait(), Duration::from_secs(95));
@@ -2472,6 +2581,7 @@ mod tests {
             reason_code: None,
             lease_capable_machines: None,
             released: None,
+            no_holder: None,
         };
         handle.state().note_acquire_ack(&refused);
         assert_eq!(
@@ -2514,6 +2624,7 @@ mod tests {
             reason_code: None,
             lease_capable_machines: capable,
             released: None,
+            no_holder: None,
         };
         handle
             .state()
@@ -3067,6 +3178,7 @@ mod tests {
             reason_code: None,
             lease_capable_machines: None,
             released: None,
+            no_holder: None,
         }
     }
 
@@ -3135,7 +3247,8 @@ mod tests {
     }
 
     /// The no-holder reporter order: lease-capable machines by id, the free row's last holder
-    /// last, the same on every machine. Without the relay's list every machine is first.
+    /// last, the same on every machine. Without the relay's list every machine is first. The
+    /// relay's record of the span's reporter decides over the order.
     #[test]
     fn the_reporter_order_puts_the_free_rows_last_holder_last() {
         let (state, _) = state_at(Some("acct"), None);
@@ -3153,7 +3266,31 @@ mod tests {
         assert_eq!(state.reporter_rank(), 1, "behind mach-0");
         assert_eq!(
             state.alert_after(),
-            Some(NO_HOLDER_ALERT_AFTER + NO_HOLDER_REPORTER_FALLBACK)
+            None,
+            "a relay without the span record: only the first reports"
+        );
+        let me = state.inner.machine_id.clone();
+        let span = |reported_by: Option<&str>| {
+            let mut ack = free.clone();
+            ack.no_holder = Some(crate::remote::protocol::SupervisorLeaseNoHolder {
+                free_for_secs: Some(0),
+                reported_by: reported_by.map(str::to_owned),
+            });
+            ack
+        };
+        state.note_ack(&span(None));
+        assert_eq!(
+            state.alert_after(),
+            Some(NO_HOLDER_ALERT_AFTER + NO_HOLDER_REPORTER_FALLBACK),
+            "nobody reported yet: after the fallback"
+        );
+        state.note_ack(&span(Some("mach-0")));
+        assert_eq!(state.alert_after(), None, "another machine reported it");
+        state.note_ack(&span(Some(&me)));
+        assert_eq!(
+            state.alert_after(),
+            Some(Duration::ZERO),
+            "this machine reported it before"
         );
         state.inner.checkpoints.set_hub_stopped(true);
         assert_eq!(
@@ -3632,6 +3769,9 @@ mod tests {
         read_only: Mutex<bool>,
         /// The lease-capable machines every answer names (`None`: a relay predating the list).
         capable: Mutex<Option<Vec<String>>>,
+        /// Free query answers report the no-holder span and record its reporter
+        /// ([`lease::no_holder_span`]); false: a relay that predates the record.
+        spans: Mutex<bool>,
     }
 
     impl StoreRelay {
@@ -3660,6 +3800,7 @@ mod tests {
                 quarantine_until: Mutex::new(0),
                 read_only: Mutex::new(false),
                 capable: Mutex::new(None),
+                spans: Mutex::new(true),
             })
         }
 
@@ -3711,6 +3852,17 @@ mod tests {
             })
             .unwrap();
             assert!(released);
+        }
+
+        /// The machine the relay records as having told the owner about the current free span.
+        fn reporter(&self) -> Option<String> {
+            let now = self.now();
+            lease::lease_read(self.dir.path(), |conn| {
+                let row = lease::current(conn, STORE_USER)?;
+                lease::no_holder_span(conn, STORE_USER, row.as_ref(), now, None)
+            })
+            .unwrap()
+            .reported_by
         }
 
         /// The primary is down; the read-only standby answers.
@@ -3776,6 +3928,7 @@ mod tests {
                                     ..released
                                 },
                             ),
+                        no_holder: None,
                     }
                 };
             let read_only_ack = || {
@@ -3878,7 +4031,7 @@ mod tests {
                     let row = lease::current_in(dir, STORE_USER).unwrap();
                     describe(SupervisorLeaseOutcome::Released, None, row.as_ref())
                 }
-                SupervisorLeaseRequest::SupervisorLeaseQuery(_) => {
+                SupervisorLeaseRequest::SupervisorLeaseQuery(query) => {
                     let (outcome, reason) = match &row {
                         _ if quarantined => (SupervisorLeaseOutcome::Refused, Some("LEASE_HELD")),
                         Some(row)
@@ -3894,7 +4047,18 @@ mod tests {
                         }
                         _ => (SupervisorLeaseOutcome::Released, None),
                     };
-                    describe(outcome, reason, row.as_ref())
+                    let mut ack = describe(outcome, reason, row.as_ref());
+                    if outcome == SupervisorLeaseOutcome::Released && *self.spans.lock() {
+                        let report = (query.no_holder_reported && !read_only).then_some(me);
+                        ack.no_holder = Some(
+                            lease::lease_transaction(dir, |tx| {
+                                let row = lease::current(tx, STORE_USER)?;
+                                lease::no_holder_span(tx, STORE_USER, row.as_ref(), now, report)
+                            })
+                            .unwrap(),
+                        );
+                    }
+                    ack
                 }
             }
         }
@@ -4440,10 +4604,12 @@ mod tests {
 
     /// The relay session drops while the lease is free: the span ends instead of running on the
     /// relay's last word, no alert is raised however long the session stays down, and status
-    /// reports the lease unavailable. Back online, the span starts afresh.
+    /// reports the lease unavailable. Back online on a relay that predates the span record, the
+    /// span starts afresh.
     #[tokio::test(start_paused = true)]
     async fn a_closed_relay_session_never_counts_as_an_account_without_a_holder() {
         let relay = StoreRelay::new();
+        *relay.spans.lock() = false;
         let last = checkpoint('f', true);
         let fence = relay.seed("mach-b", Some(last.id.as_str()));
         relay.release("mach-b", fence, &last.id);
@@ -4484,6 +4650,173 @@ mod tests {
         );
         assert_eq!(a.state().unavailable(), None);
         a_task.abort();
+    }
+
+    /// Back online after a session flap, a relay that records spans gives the span's age, so a
+    /// span that ran past the threshold before the flap alerts at once instead of starting
+    /// over; the view stays unsettled (the self-check records nothing) until that answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_session_flap_resumes_the_no_holder_span() {
+        let relay = StoreRelay::new();
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-b", Some(last.id.as_str()));
+        relay.release("mach-b", fence, &last.id);
+        let sync = FakeSync::new(checkpoint('x', true), Duration::ZERO);
+        let (a, a_task, a_link, _, _dir) =
+            store_standby(&relay, "mach-a", checkpoint('o', true), sync, false).await;
+        let mut alerts = a.state().subscribe_no_holder_alert();
+        tokio::time::timeout(Duration::from_secs(600), alerts.wait_for(|alert| *alert))
+            .await
+            .expect("alert raised in bounded (paused) time")
+            .expect("lease client alive");
+        assert!(a.state().view_settled());
+
+        a_link.capability.send_replace(None);
+        let mut settled = a.state().subscribe_view_settled();
+        tokio::time::timeout(Duration::from_secs(60), alerts.wait_for(|alert| !*alert))
+            .await
+            .expect("alert cleared while the session is down")
+            .expect("lease client alive");
+        assert!(a.state().view_settled(), "relay down is a settled view");
+
+        let reopened = Instant::now();
+        a_link.capability.send_replace(Some(true));
+        tokio::time::timeout(Duration::from_secs(60), alerts.wait_for(|alert| *alert))
+            .await
+            .expect("alert raised again in bounded (paused) time")
+            .expect("lease client alive");
+        assert!(
+            Instant::now() < reopened + NO_HOLDER_ALERT_AFTER,
+            "the span resumed from the relay's record"
+        );
+        assert!(*settled.borrow_and_update());
+        a_task.abort();
+    }
+
+    /// The first reporter delivered its line and told the relay: a later machine in the order
+    /// never raises the alert for that span, however long it lasts, even with the first
+    /// reporter still alive.
+    #[tokio::test(start_paused = true)]
+    async fn a_span_reported_by_one_machine_is_never_raised_by_another() {
+        let relay = StoreRelay::new();
+        *relay.capable.lock() = Some(vec!["mach-a".into(), "mach-b".into(), "mach-c".into()]);
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-a", Some(last.id.as_str()));
+        relay.release("mach-a", fence, &last.id);
+        let standby = |machine| {
+            store_standby(
+                &relay,
+                machine,
+                checkpoint('o', true),
+                FakeSync::new(checkpoint('x', true), Duration::ZERO),
+                false,
+            )
+        };
+        let (b, b_task, _, _, _b_dir) = standby("mach-b").await;
+        let (c, c_task, _, _, _c_dir) = standby("mach-c").await;
+        let mut b_alerts = b.state().subscribe_no_holder_alert();
+        let c_alerts = c.state().subscribe_no_holder_alert();
+        tokio::time::timeout(Duration::from_secs(600), b_alerts.wait_for(|alert| *alert))
+            .await
+            .expect("mach-b reports in bounded (paused) time")
+            .expect("lease client alive");
+        assert!(
+            !c.state().view_settled(),
+            "mach-c's alert is still undecided: its self-check records nothing"
+        );
+
+        b.state().note_no_holder_delivered();
+        tokio::time::sleep(NO_HOLDER_REPORTER_FALLBACK * 3).await;
+
+        assert_eq!(relay.reporter().as_deref(), Some("mach-b"));
+        assert!(b.state().no_holder_alert());
+        assert!(!c.state().no_holder_alert());
+        assert!(
+            !c_alerts.has_changed().expect("lease client alive"),
+            "mach-c never alerted"
+        );
+        assert!(c.state().view_settled(), "mach-c knows it never reports this span");
+        b_task.abort();
+        c_task.abort();
+    }
+
+    /// On a relay that predates the span record, only the first machine in the order reports:
+    /// a later one never does while the earlier one still speaks to the relay.
+    #[tokio::test(start_paused = true)]
+    async fn without_the_relays_record_only_the_first_reporter_alerts() {
+        let relay = StoreRelay::new();
+        *relay.spans.lock() = false;
+        *relay.capable.lock() = Some(vec!["mach-a".into(), "mach-b".into(), "mach-c".into()]);
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-a", Some(last.id.as_str()));
+        relay.release("mach-a", fence, &last.id);
+        let standby = |machine| {
+            store_standby(
+                &relay,
+                machine,
+                checkpoint('o', true),
+                FakeSync::new(checkpoint('x', true), Duration::ZERO),
+                false,
+            )
+        };
+        let (b, b_task, _, _, _b_dir) = standby("mach-b").await;
+        let (c, c_task, _, _, _c_dir) = standby("mach-c").await;
+        let c_alerts = c.state().subscribe_no_holder_alert();
+
+        tokio::time::sleep(NO_HOLDER_ALERT_AFTER + NO_HOLDER_REPORTER_FALLBACK * 3).await;
+
+        assert!(b.state().no_holder_alert());
+        assert!(!c.state().no_holder_alert());
+        assert!(!c_alerts.has_changed().expect("lease client alive"));
+        b_task.abort();
+        c_task.abort();
+    }
+
+    /// The reporter restarts mid-span: its fresh client knows nothing until the relay answers
+    /// (the view is unsettled, so the hub's self-check cannot reset the told line), then the
+    /// relay's record raises its alert at once, without a new threshold wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_restarted_reporter_resumes_its_alert_from_the_relays_record() {
+        let relay = StoreRelay::new();
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-b", Some(last.id.as_str()));
+        relay.release("mach-b", fence, &last.id);
+        let (a, a_task, _, _, _dir) = store_standby(
+            &relay,
+            "mach-a",
+            checkpoint('o', true),
+            FakeSync::new(checkpoint('x', true), Duration::ZERO),
+            false,
+        )
+        .await;
+        let mut alerts = a.state().subscribe_no_holder_alert();
+        tokio::time::timeout(Duration::from_secs(600), alerts.wait_for(|alert| *alert))
+            .await
+            .expect("alert raised in bounded (paused) time")
+            .expect("lease client alive");
+        a.state().note_no_holder_delivered();
+        tokio::time::sleep(IDLE_CHECK * 2).await;
+        assert_eq!(relay.reporter().as_deref(), Some("mach-a"));
+        a_task.abort();
+
+        let restarted = Instant::now();
+        let (again, again_task, _, _, _again_dir) = store_standby(
+            &relay,
+            "mach-a",
+            checkpoint('o', true),
+            FakeSync::new(checkpoint('x', true), Duration::ZERO),
+            false,
+        )
+        .await;
+        let mut settled = again.state().subscribe_view_settled();
+        let mut again_alerts = again.state().subscribe_no_holder_alert();
+        tokio::time::timeout(Duration::from_secs(60), again_alerts.wait_for(|alert| *alert))
+            .await
+            .expect("alert resumed in bounded (paused) time")
+            .expect("lease client alive");
+        assert!(Instant::now() < restarted + NO_HOLDER_ALERT_AFTER);
+        assert!(*settled.borrow_and_update());
+        again_task.abort();
     }
 
     /// A failed pull of the recorded checkpoint is not asked for again until

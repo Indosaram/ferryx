@@ -102,6 +102,7 @@ impl Relay {
                 .as_ref()
                 .and_then(|row| lease::release_report(row, epoch, now)),
             checkpoint_id: row.and_then(|row| row.checkpoint_id),
+            no_holder: None,
         }
     }
 }

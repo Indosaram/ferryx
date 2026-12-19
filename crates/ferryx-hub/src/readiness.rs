@@ -641,20 +641,74 @@ pub async fn self_check(
     let Some((id, line)) = queued else {
         return Ok(false);
     };
-    let own_line: crate::holder::HolderGate = std::sync::Arc::new(|| true);
-    match crate::holder::scope(
-        own_line,
-        crate::chat::reply::deliver_stored_posted(pool, id, home_session, &line),
-    )
-    .await
-    {
-        Ok(Some(posted)) => {
-            crate::report_feedback::posted_from_outbox(pool, id, &posted).await?;
-        }
-        Ok(None) => tracing::warn!("hub self-check line is queued; no transport took it"),
+    match post_line(pool, id, home_session, &line).await {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!("hub self-check line is queued; no transport took it"),
         Err(error) => tracing::warn!(%error, "hub self-check line not posted; retried later"),
     }
     Ok(true)
+}
+
+/// Posts the self-check line in outbox row `id` under a holder gate of its own (the line is
+/// about this machine, a standby's included); true when a transport took it.
+async fn post_line(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+    home_session: &str,
+    line: &str,
+) -> crate::error::Result<bool> {
+    let own_line: crate::holder::HolderGate = std::sync::Arc::new(|| true);
+    let posted = crate::holder::scope(
+        own_line,
+        crate::chat::reply::deliver_stored_posted(pool, id, home_session, line),
+    )
+    .await?;
+    let Some(posted) = posted else {
+        return Ok(false);
+    };
+    crate::report_feedback::posted_from_outbox(pool, id, &posted).await?;
+    Ok(true)
+}
+
+/// Where the newest self-check line stands ([`deliver_self_check_line`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineDelivery {
+    /// It reached its channel.
+    Delivered,
+    /// It is still queued: no transport took it yet.
+    Pending,
+    /// No self-check line is queued (or the newest one was cancelled).
+    Missing,
+}
+
+/// Posts the newest uncancelled self-check line again when it is still queued, under its own
+/// holder gate like [`self_check`]: the daemon retries a standby's line this way, since a
+/// standby never runs the holder's flush of queued replies. Reports where the line stands.
+pub async fn deliver_self_check_line(pool: &sqlx::SqlitePool) -> crate::error::Result<LineDelivery> {
+    let newest: Option<(i64, String, String, bool)> = sqlx::query_as(
+        "SELECT id, session_key, text, delivered_at IS NOT NULL FROM chat_outbox
+          WHERE cancelled_at IS NULL
+            AND id IN (SELECT outbox_id FROM report_delivery_parts
+                        WHERE json_extract(report_json, '$.topic_key') = ?)
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(BOOT_CHECK_TOPIC)
+    .fetch_optional(pool)
+    .await?;
+    let Some((id, home_session, line, delivered)) = newest else {
+        return Ok(LineDelivery::Missing);
+    };
+    if delivered {
+        return Ok(LineDelivery::Delivered);
+    }
+    match post_line(pool, id, &home_session, &line).await {
+        Ok(true) => Ok(LineDelivery::Delivered),
+        Ok(false) => Ok(LineDelivery::Pending),
+        Err(error) => {
+            tracing::warn!(%error, "hub self-check line not posted; retried later");
+            Ok(LineDelivery::Pending)
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1133,6 +1187,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(baseline, "1", "a positive baseline is never replaced by 0");
+    }
+
+    /// A standby's line no transport took stays queued; a later delivery pass posts it once
+    /// a transport is up, then reports it delivered without posting it again. A cancelled
+    /// line is not retried.
+    #[tokio::test]
+    async fn a_queued_self_check_line_is_delivered_by_a_later_pass() {
+        let pool = crate::storage::memory().await.unwrap();
+        let no_holder = BootFacts {
+            lease: Some(crate::control::LiveLease {
+                no_holder_past_ttl: true,
+                ..standby(None)
+            }),
+            ..healthy()
+        };
+        assert!(start(&pool, &sent(false), &no_holder, false).await);
+        let retry = |transport: std::sync::Arc<Sent>| {
+            let pool = pool.clone();
+            async move {
+                crate::chat::reply::with_transport(transport, deliver_self_check_line(&pool))
+                    .await
+                    .expect("delivery pass")
+            }
+        };
+        assert_eq!(retry(sent(false)).await, LineDelivery::Pending);
+        let transport = sent(true);
+        assert_eq!(retry(transport.clone()).await, LineDelivery::Delivered);
+        assert_eq!(retry(transport.clone()).await, LineDelivery::Delivered);
+        let posts = transport.0.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].contains("no machine holds") || posts[0].contains("맡은 머신이 없어요"));
+
+        // A healthy outcome cancels nothing delivered and queues nothing: no line to retry.
+        sqlx::query("UPDATE chat_outbox SET cancelled_at = 'now'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(retry(sent(true)).await, LineDelivery::Missing);
     }
 
     #[tokio::test]

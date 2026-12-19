@@ -288,10 +288,13 @@ impl GenerationEffects for DaemonEffects {
     }
 
     async fn self_check(&self, launch: &HubLaunch) {
+        // Skipped while the lease view settles; a standby posts with its checkpoint's keys.
+        let Some(delivery) = self_check_delivery(launch).await else {
+            return;
+        };
         let facts = boot_facts(launch).await;
-        let home = launch.hub.home_session().storage_key();
-        if let Err(error) = ferryx_hub::readiness::self_check(&launch.hub.pool, &home, &facts).await
-        {
+        let check = ferryx_hub::readiness::self_check(&launch.hub.pool, &delivery.home, &facts);
+        if let Err(error) = delivery.run(check).await {
             tracing::warn!(%error, "hub start self-check did not run");
         }
     }

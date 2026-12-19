@@ -2232,6 +2232,7 @@ mod tests {
                 reason_code: Some("LEASE_HELD".into()),
                 lease_capable_machines: None,
                 released: None,
+                no_holder: None,
             };
             // A stale ack for another request id is ignored; the matching one answers.
             for request_id in ["stale-id", request.request_id()] {
@@ -2253,6 +2254,7 @@ mod tests {
                 .supervisor_lease_request(
                     SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                         request_id: "early".into(),
+                        no_holder_reported: false,
                     }),
                     Duration::from_secs(5),
                 )
@@ -2280,6 +2282,7 @@ mod tests {
             .supervisor_lease_request(
                 SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                     request_id: "q1".into(),
+                    no_holder_reported: false,
                 }),
                 Duration::from_secs(5),
             )
@@ -2331,6 +2334,7 @@ mod tests {
                 SupervisorLeaseRequest::SupervisorLeaseQuery(
                     crate::remote::protocol::SupervisorLeaseQuery {
                         request_id: "q".into(),
+                        no_holder_reported: false,
                     },
                 ),
                 Duration::from_secs(5),

@@ -18,7 +18,7 @@ use crate::account::store::store_sqlite::codec::{
     supervisor_lease_from_row, table_exists, SUPERVISOR_LEASE_SELECT,
 };
 use crate::account::store::SupervisorLeaseRecord;
-use crate::remote::protocol::SupervisorLeaseReleased;
+use crate::remote::protocol::{SupervisorLeaseNoHolder, SupervisorLeaseReleased};
 
 pub use crate::account::store::store_sqlite::{lease_read, lease_transaction};
 
@@ -38,6 +38,9 @@ pub const LEASE_UNSUPPORTED: &str = "LEASE_UNSUPPORTED";
 const LEASES_TABLE: &str = "supervisor_leases";
 const FENCES_TABLE: &str = "supervisor_lease_fences";
 const EPOCH_TABLE: &str = "supervisor_relay_epoch";
+/// Schema v8: who told the owner about the account's current span without a holder. A store
+/// without it (a replica that predates v8) records nobody and reads nobody.
+const NO_HOLDER_REPORTS_TABLE: &str = "supervisor_lease_no_holder_reports";
 const COUNTER_MASK: u64 = 0xFFFF_FFFF;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,6 +326,9 @@ pub fn acquire(
                 Some(row),
             );
             write_lease(conn, &lease)?;
+            if row.released {
+                end_no_holder_span(conn, user_id)?;
+            }
             return Ok(lease);
         }
 
@@ -362,7 +368,20 @@ pub fn acquire(
         existing.as_ref(),
     );
     write_lease(conn, &lease)?;
+    end_no_holder_span(conn, user_id)?;
     Ok(lease)
+}
+
+/// A machine holds the account's lease again: its no-holder span and that span's report end.
+fn end_no_holder_span(conn: &Connection, user_id: &str) -> Result<(), LeaseError> {
+    if table_exists(conn, NO_HOLDER_REPORTS_TABLE)? {
+        conn.execute(
+            "DELETE FROM supervisor_lease_no_holder_reports WHERE user_id = ?1",
+            params![user_id],
+        )
+        .map_err(sql_error("Failed to clear the no-holder report"))?;
+    }
+    Ok(())
 }
 
 /// A move's reservation of `row` (a [`release_to`] at the row's own fence): the target and the
@@ -494,6 +513,65 @@ fn release_inner(
     };
     write_lease(conn, &lease)?;
     Ok(true)
+}
+
+/// When the free lease `row` went free, relay time: its release, or its expiry plus grace.
+fn free_since(row: &SupervisorLeaseRecord) -> u64 {
+    if row.released {
+        row.expires_at
+    } else {
+        row.expires_at.saturating_add(GRACE_SECS)
+    }
+}
+
+/// What a query answer that shows the account's lease free reports about the span: how long
+/// `row` has been free and the first machine that told the owner. A span is the free row as
+/// it stands (fence and expiry); a grant ends it ([`acquire`] drops the report), and a report
+/// recorded for another row never counts. `report` names the asking machine when it told the
+/// owner: recorded unless another machine already did for this span. Read-only stores
+/// (`report` `None`) and stores that predate the report table record nothing.
+pub fn no_holder_span(
+    conn: &Connection,
+    user_id: &str,
+    row: Option<&SupervisorLeaseRecord>,
+    now: u64,
+    report: Option<&str>,
+) -> Result<SupervisorLeaseNoHolder, LeaseError> {
+    let free_for_secs = row.map(|row| now.saturating_sub(free_since(row)));
+    if !table_exists(conn, NO_HOLDER_REPORTS_TABLE)? {
+        return Ok(SupervisorLeaseNoHolder {
+            free_for_secs,
+            reported_by: None,
+        });
+    }
+    let (fence, expires_at) = row.map_or((0, 0), |row| (row.fence as i64, row.expires_at as i64));
+    let read = || {
+        conn.query_row(
+            "SELECT machine_id FROM supervisor_lease_no_holder_reports \
+             WHERE user_id = ?1 AND fence = ?2 AND expires_at = ?3",
+            params![user_id, fence, expires_at],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_error("Failed to read the no-holder report"))
+    };
+    let mut reported_by = read()?;
+    if let (None, Some(machine_id)) = (&reported_by, report) {
+        conn.execute(
+            "INSERT INTO supervisor_lease_no_holder_reports \
+             (user_id, machine_id, reported_at, fence, expires_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(user_id) DO UPDATE SET machine_id = excluded.machine_id, \
+             reported_at = excluded.reported_at, fence = excluded.fence, \
+             expires_at = excluded.expires_at",
+            params![user_id, machine_id, now as i64, fence, expires_at],
+        )
+        .map_err(sql_error("Failed to record the no-holder report"))?;
+        reported_by = Some(machine_id.to_owned());
+    }
+    Ok(SupervisorLeaseNoHolder {
+        free_for_secs,
+        reported_by,
+    })
 }
 
 /// Reads the account's lease from the store in `dir`; works on a read-only replica and reports
@@ -1019,5 +1097,52 @@ mod tests {
             .save(dir.path())
             .expect("save store without lease");
         assert_eq!(row(dir.path()), renewed);
+    }
+
+    fn span(
+        dir: &std::path::Path,
+        now: u64,
+        report: Option<&str>,
+    ) -> SupervisorLeaseNoHolder {
+        lease_transaction(dir, |tx| {
+            let row = current(tx, USER)?;
+            no_holder_span(tx, USER, row.as_ref(), now, report)
+        })
+        .expect("span")
+    }
+
+    /// The first machine that reports a free span is kept for that span (a later reporter does
+    /// not replace it), the span's age runs from the release on the relay's clock, and the
+    /// next grant ends the span: a later free span starts with nobody reported.
+    #[test]
+    fn a_no_holder_span_keeps_its_first_reporter_until_a_grant() {
+        let dir = seeded();
+        assert_eq!(
+            span(dir.path(), T0, Some(A)),
+            SupervisorLeaseNoHolder {
+                free_for_secs: None,
+                reported_by: Some(A.into()),
+            },
+            "an account that never had a holder"
+        );
+        let first = acq(dir.path(), A, T0, Some("ck1"), false).expect("A acquires");
+        assert!(rel(dir.path(), A, first.fence, T0 + 10, None).unwrap());
+        let free = span(dir.path(), T0 + 40, None);
+        assert_eq!(free.free_for_secs, Some(30));
+        assert_eq!(free.reported_by, None, "the grant ended the earlier span");
+        assert_eq!(span(dir.path(), T0 + 300, Some(B)).reported_by, Some(B.into()));
+        assert_eq!(
+            span(dir.path(), T0 + 400, Some(A)).reported_by,
+            Some(B.into()),
+            "the first reporter stays"
+        );
+        assert_eq!(span(dir.path(), T0 + 500, None).free_for_secs, Some(490));
+
+        acq(dir.path(), B, T0 + 600, Some("ck1"), false).expect("B takes it");
+        // B lapses: a new span (expiry plus grace) that nobody has reported yet.
+        let lapsed = past_grace(&row(dir.path()));
+        let next = span(dir.path(), lapsed + 5, None);
+        assert_eq!(next.free_for_secs, Some(5));
+        assert_eq!(next.reported_by, None);
     }
 }

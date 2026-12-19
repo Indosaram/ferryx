@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -25,6 +25,8 @@ const SIDEBAR_DOC_SCHEMA_VERSION: u32 = 6;
 
 /// Schema version written by the machine device key migration.
 const DEVICE_KEY_SCHEMA_VERSION: u32 = 7;
+/// Who told the owner that no machine holds an account's supervisor lease, per free span.
+const NO_HOLDER_REPORT_SCHEMA_VERSION: u32 = 8;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -289,6 +291,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     if user_version < DEVICE_KEY_SCHEMA_VERSION && !read_only {
         migrate_to_v7(conn)?;
     }
+    if user_version < NO_HOLDER_REPORT_SCHEMA_VERSION && !read_only {
+        migrate_to_v8(conn)?;
+    }
 
     Ok(())
 }
@@ -514,6 +519,33 @@ fn migrate_to_v7(conn: &mut Connection) -> Result<(), String> {
         })?;
     tx.commit()
         .map_err(|error| format!("Failed to commit v7 device key migration: {error}"))
+}
+
+/// Additive no-holder report migration: per account, the first machine that told the owner
+/// that no machine holds the supervisor lease, and the free lease row (fence, expiry) that
+/// span is about. `account::supervisor_lease` owns every read and write.
+fn migrate_to_v8(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v8 migration transaction: {error}"))?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS supervisor_lease_no_holder_reports (
+            user_id TEXT PRIMARY KEY,
+            machine_id TEXT NOT NULL,
+            reported_at INTEGER NOT NULL,
+            fence INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .map_err(|error| format!("Failed to apply v8 no-holder report migration: {error}"))?;
+    tx.pragma_update(None, "user_version", NO_HOLDER_REPORT_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {NO_HOLDER_REPORT_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v8 no-holder report migration: {error}"))
 }
 
 #[cfg(test)]
