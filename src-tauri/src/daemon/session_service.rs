@@ -4172,6 +4172,7 @@ impl DaemonSessionService {
             },
             self.terminal_service.output_hub().clone(),
             paired_hosts.clone(),
+            Some((cols, rows)),
         ) {
             Ok((id, _)) => id,
             Err(error) => {
