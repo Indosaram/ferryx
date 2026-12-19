@@ -13,6 +13,11 @@ import { SettingsDialog } from "../components/SettingsDialog";
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 const section = params.get("section") ?? "general";
+// Nav gating QA: features=off renders Browser/Notifications as disabled rows;
+// signedout=1 renders Plan as a disabled row.
+if (params.get("features") === "off") {
+  window.localStorage.setItem("ferryx.ui.advancedFeatures", "false");
+}
 
 document.documentElement.dataset.theme = theme;
 window.localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme }));
