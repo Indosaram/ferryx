@@ -84,10 +84,10 @@ afterEach(() => {
 });
 
 describe("SettingsDialog plan navigation", () => {
-  it("does not offer the Plan section while signed out", () => {
+  it("shows the Plan row as disabled while signed out", () => {
     render(<SettingsDialog open onClose={vi.fn()} initialSection="shortcuts" />);
 
-    expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Plan" })).toBeDisabled();
   });
 
   it("offers the Plan section for a stored account session and mounts it on demand", async () => {
@@ -100,7 +100,7 @@ describe("SettingsDialog plan navigation", () => {
     expect(await settledTestId("plan-summary")).toHaveAttribute("data-plan", "free");
   });
 
-  it("shows the Plan section when the sign-in happens inside the same open dialog", async () => {
+  it("enables the Plan row when the sign-in happens inside the same open dialog", async () => {
     const calls: string[] = [];
     vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
       const url =
@@ -111,9 +111,12 @@ describe("SettingsDialog plan navigation", () => {
 
     render(<SettingsDialog open onClose={vi.fn()} initialSection="remote" />);
 
-    expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Plan" })).toBeDisabled();
 
-    const planNavSignal = observeDom(() => screen.queryByRole("button", { name: "Plan" }));
+    const planNavSignal = observeDom(() => {
+      const button = screen.queryByRole("button", { name: "Plan" });
+      return button && !button.hasAttribute("disabled") ? button : null;
+    });
     fireEvent.click(screen.getByRole("button", { name: "Stub sign in" }));
 
     const planNav = await settle(planNavSignal);
@@ -125,7 +128,7 @@ describe("SettingsDialog plan navigation", () => {
     );
   });
 
-  it("drops the Plan navigation and falls back to General when the server answers 404", async () => {
+  it("disables the Plan row and falls back to General when the server answers 404", async () => {
     storeAccountSessionToken("session-token-1", DEFAULT_RELAY_ORIGIN);
     vi.stubGlobal("fetch", async () => jsonResponse({ code: "NOT_FOUND", message: "not found" }, 404));
 
@@ -133,7 +136,7 @@ describe("SettingsDialog plan navigation", () => {
     render(<SettingsDialog open onClose={vi.fn()} initialSection="plan" />);
 
     expect(await fallbackSignal).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Plan" })).toBeDisabled();
     expect(screen.queryByTestId("plan-summary")).toBeNull();
   });
 });

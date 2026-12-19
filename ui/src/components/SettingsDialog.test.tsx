@@ -706,6 +706,7 @@ describe("SettingsDialog", () => {
 
     const nav = screen.getByTestId("settings-nav");
     expect(within(nav).queryByRole("button", { name: "Workspace" })).toBeNull();
+    expect(within(nav).queryByRole("heading", { name: "Workspace" })).not.toBeNull();
     expect(screen.queryByText("Registered Projects")).toBeNull();
   });
 
