@@ -93,14 +93,18 @@ async fn a_stale_former_holder_runs_none_of_the_holders_jobs() {
     let former = Pinning::of(Some("mach-s"));
 
     assert!(settle_unpinned_for(&pool, &former, Some(&Role::Provisional)).await);
-    let started = run_pass(&pool, &former, &CronLanes::default()).await.unwrap();
+    let started = run_pass(&pool, &former, &CronLanes::default())
+        .await
+        .unwrap();
     assert!(started.is_empty());
     assert_eq!(pin_of(&path, "pro-job").await, None);
 
     let confirmed = standby_under(Some("mach-pro"));
     assert!(!settle_unpinned_for(&pool, &former, Some(&confirmed)).await);
     assert_eq!(pin_of(&path, "pro-job").await.as_deref(), Some("mach-pro"));
-    let started = run_pass(&pool, &former, &CronLanes::default()).await.unwrap();
+    let started = run_pass(&pool, &former, &CronLanes::default())
+        .await
+        .unwrap();
     assert!(started.is_empty());
     assert!(run_statuses(&path, "pro-job").await.is_empty());
 }

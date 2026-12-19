@@ -6276,7 +6276,11 @@ mod tests {
             .unwrap();
         let mut ids: Vec<_> = claimed.iter().map(|job| job.id.as_str()).collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["mine"], "an unpinned row waits for the lease to settle it");
+        assert_eq!(
+            ids,
+            ["mine"],
+            "an unpinned row waits for the lease to settle it"
+        );
         let theirs: Option<String> =
             sqlx::query_scalar("SELECT next_run_at FROM scheduled_jobs WHERE id = 'theirs'")
                 .fetch_one(&pool)

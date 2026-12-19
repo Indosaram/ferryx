@@ -166,9 +166,12 @@ async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
             wait
         };
         let role_changed = async {
-            match roles.as_mut() {
-                Some(roles) if roles.changed().await.is_ok() => {}
-                _ => std::future::pending::<()>().await,
+            let alive = match roles.as_mut() {
+                Some(roles) => roles.changed().await.is_ok(),
+                None => false,
+            };
+            if !alive {
+                std::future::pending::<()>().await;
             }
         };
         tokio::select! {

@@ -178,11 +178,11 @@ pub async fn settle_unpinned(pool: &SqlitePool, owner: &str) -> Result<u64> {
 
 /// Whether any row still waits for its pin.
 pub async fn has_unpinned(pool: &SqlitePool) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE machine_id IS NULL)",
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE machine_id IS NULL)")
+            .fetch_one(pool)
+            .await?,
     )
-    .fetch_one(pool)
-    .await?)
 }
 
 /// Records in a staged import which machine's checkpoint it is ([`IMPORT_SOURCE_KEY`]).
@@ -277,7 +277,9 @@ pub async fn merge_database(
         .execute(&mut conn)
         .await?;
     let merged = merge_attached(&mut conn, pinning, authority, other_unpinned).await;
-    let detached = sqlx::query("DETACH DATABASE other").execute(&mut conn).await;
+    let detached = sqlx::query("DETACH DATABASE other")
+        .execute(&mut conn)
+        .await;
     let _ = conn.close().await;
     let merged = merged?;
     detached?;
@@ -396,7 +398,9 @@ fn local_payload(local: &str, defining: &str) -> String {
             None => fields.remove(key),
         };
     }
-    let done = local.get("repeat").and_then(|repeat| repeat.get("completed"));
+    let done = local
+        .get("repeat")
+        .and_then(|repeat| repeat.get("completed"));
     if let Some(repeat) = fields.get_mut("repeat").and_then(Value::as_object_mut) {
         match done {
             Some(done) => repeat.insert("completed".to_owned(), done.clone()),
@@ -640,12 +644,14 @@ mod tests {
     }
 
     async fn tombstone(pool: &SqlitePool, id: &str, deleted: &str) {
-        sqlx::query("INSERT INTO cron_job_tombstones(job_id, machine_id, deleted_at) VALUES(?, NULL, ?)")
-            .bind(id)
-            .bind(deleted)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO cron_job_tombstones(job_id, machine_id, deleted_at) VALUES(?, NULL, ?)",
+        )
+        .bind(id)
+        .bind(deleted)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     type Row = (Option<String>, Option<String>, String);
@@ -810,18 +816,34 @@ mod tests {
         job(&holder, "edited", Some("m-s"), T1, T2).await;
         job(&holder, "stale-there", Some("m-s"), T0, T0).await;
         job(&holder, "legacy-there", None, T1, T2).await;
-        sqlx::query("UPDATE scheduled_jobs SET payload_json = '{\"prompt\":\"new\"}' WHERE id = 'edited'")
-            .execute(&holder)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE scheduled_jobs SET payload_json = '{\"prompt\":\"new\"}' WHERE id = 'edited'",
+        )
+        .execute(&holder)
+        .await
+        .unwrap();
         tombstone(&holder, "deleted-there", T1).await;
         crate::storage::close_fully(&holder).await;
 
         let (local, _) = file_db(&dir.0, "hub.sqlite").await;
         job(&local, "re-pinned-to-me", Some("m-h"), T0, T0).await;
-        job(&local, "re-pinned-away", Some("m-s"), T0, "2026-01-05T00:00:00Z").await;
+        job(
+            &local,
+            "re-pinned-away",
+            Some("m-s"),
+            T0,
+            "2026-01-05T00:00:00Z",
+        )
+        .await;
         job(&local, "edited", Some("m-s"), T0, "2026-01-05T00:00:00Z").await;
-        job(&local, "stale-there", Some("m-s"), T1, "2026-01-06T00:00:00Z").await;
+        job(
+            &local,
+            "stale-there",
+            Some("m-s"),
+            T1,
+            "2026-01-06T00:00:00Z",
+        )
+        .await;
         job(&local, "deleted-there", Some("m-s"), T0, T0).await;
         sqlx::query("UPDATE scheduled_jobs SET payload_json = '{\"prompt\":\"old\",\"last_status\":\"succeeded\"}' WHERE id = 'edited'")
             .execute(&local)
@@ -858,12 +880,7 @@ mod tests {
         assert_eq!(pin(&local, "legacy-there").await.as_deref(), Some("m-h"));
         assert_eq!(
             claimed(&local, &standby).await,
-            [
-                "created-for-me",
-                "edited",
-                "re-pinned-to-me",
-                "stale-there"
-            ]
+            ["created-for-me", "edited", "re-pinned-to-me", "stale-there"]
         );
         crate::storage::close_fully(&local).await;
     }
