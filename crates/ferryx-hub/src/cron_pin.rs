@@ -15,17 +15,22 @@
 //! rows itself.
 //!
 //! Definitions and run state have different authorities. The lease holder's database is the
-//! authority for a job's definition (schedule, payload, enabled, pin, deletion); each machine is
-//! the authority for the run state (`next_run_at`, failures, scheduler payload keys, `cron_runs`,
-//! `cron_missed`) of the jobs pinned to it. [`merge_database`] applies that rule both ways: a
+//! authority for a job's definition (schedule, payload, the owner's enabled setting, pin,
+//! deletion); each machine is the authority for the run state (`next_run_at`, failures,
+//! scheduler payload keys, a job its scheduler turned off, `cron_runs`, `cron_missed`) of the
+//! jobs pinned to it. Only the holder writes definitions ([`definition_refusal`]): no
+//! transport carries a standby's edit to the holder, so one there would be overwritten by the
+//! holder's copy or never seen by it. [`merge_database`] applies that rule both ways: a
 //! standby merges every checkpoint it pulls from the holder ([`merge_checkpoint`]), and a
 //! promotion that imports the holder's checkpoint puts this machine's run state back from the
 //! database the import replaced ([`settle_opened`]). Definitions are ordered by `defined_at`
-//! (owner writes only; `updated_at` also moves on every run), and a deletion
+//! (owner writes only; `updated_at` also moves on every run), the owner's enabled setting by
+//! `enabled_at`, and a deletion
 //! (`cron_job_tombstones`) wins over a copy defined no later than it.
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::RwLock;
+use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
@@ -44,12 +49,81 @@ pub const IMPORT_SOURCE_KEY: &str = "cron_import_source";
 /// pulls one every `PUBLISH_EVERY` (300 s, `supervisor_checkpoint`), plus a margin. A job
 /// re-pinned away from another machine first runs on its new machine no earlier than this
 /// after the re-pin, so the two never both run it.
-pub const DEFINITION_PROPAGATION: std::time::Duration =
-    std::time::Duration::from_secs(2 * 300 + 60);
+pub const DEFINITION_PROPAGATION: Duration = Duration::from_secs(2 * 300 + 60);
 
 /// Columns a merged definition never carries: the key and the run state, owned by the machine
 /// the job is pinned to.
 const RUN_COLUMNS: [&str; 4] = ["id", "next_run_at", "consecutive_failures", "updated_at"];
+
+/// Owner-facing text of a job definition write on a lease standby.
+pub const STANDBY_DEFINITION_REFUSAL: &str = "this machine is on lease standby: create, edit, \
+     pause, re-pin and delete cron jobs on the lease holder, whose job definitions every \
+     machine merges (an edit here would never reach it)";
+
+/// Why this process may not write a job definition: it is a lease standby (or serves beside
+/// one). The holder, a provisional holder and an unleased hub may.
+pub fn definition_refusal() -> Option<&'static str> {
+    let standby = crate::holder::standby_refusal().is_some() || !crate::holder::is_holder_now();
+    standby.then_some(STANDBY_DEFINITION_REFUSAL)
+}
+
+/// How long unpinned rows may wait for a relay-granted lease before `hub status` reports them
+/// as a problem rather than a warning.
+pub const UNSETTLED_GRACE: Duration = Duration::from_secs(10 * 60);
+
+/// Since when this process has seen unpinned rows it does not run (one per process).
+#[derive(Debug, Default)]
+pub struct UnsettledClock(std::sync::Mutex<Option<std::time::Instant>>);
+
+impl UnsettledClock {
+    /// Records `count` unpinned rows seen at `now`; how long they have waited, `None` at 0.
+    pub fn observe(&self, count: u64, now: std::time::Instant) -> Option<Duration> {
+        let mut since = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if count == 0 {
+            *since = None;
+            return None;
+        }
+        Some(now.saturating_duration_since(*since.get_or_insert(now)))
+    }
+}
+
+static UNSETTLED: UnsettledClock = UnsettledClock(std::sync::Mutex::new(None));
+
+/// Unpinned rows on a machine with an account machine id, and how long this process has seen
+/// them waiting: no enrolled machine runs them until a relay-granted lease or the owner's
+/// re-pin settles them. `None` when there are none (or this machine runs them itself).
+pub async fn unsettled(pool: &SqlitePool) -> Result<Option<(u64, Duration)>> {
+    if current().machine.is_none() {
+        return Ok(None);
+    }
+    observe_unpinned(pool).await
+}
+
+async fn observe_unpinned(pool: &SqlitePool) -> Result<Option<(u64, Duration)>> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE machine_id IS NULL")
+            .fetch_one(pool)
+            .await?;
+    let count = u64::try_from(count).unwrap_or(0);
+    Ok(UNSETTLED
+        .observe(count, std::time::Instant::now())
+        .map(|age| (count, age)))
+}
+
+/// The `hub status` line for `count` unpinned rows waiting `age`, and whether it is a problem
+/// (past [`UNSETTLED_GRACE`]) rather than a warning.
+pub fn unsettled_line(count: u64, age: Duration) -> (bool, String) {
+    let minutes = age.as_secs() / 60;
+    (
+        age >= UNSETTLED_GRACE,
+        format!(
+            "{count} cron job(s) from before machine pinning run on no machine: no relay-granted \
+             lease has settled them for {minutes} min (a relay without lease support never \
+             will); re-pin each on the lease holder with machine_id \
+             (PUT /api/cron/jobs/<id> {{\"machine_id\": \"<machine>\"}})"
+        ),
+    )
+}
 
 /// The machine this process runs jobs for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -186,13 +260,9 @@ pub async fn settle_unpinned(pool: &SqlitePool, owner: &str) -> Result<u64> {
     Ok(adopt_unpinned(&mut conn, owner).await?)
 }
 
-/// Whether any row still waits for its pin.
+/// Whether any row still waits for its pin (also starts [`unsettled`]'s clock).
 pub async fn has_unpinned(pool: &SqlitePool) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE machine_id IS NULL)")
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(observe_unpinned(pool).await?.is_some())
 }
 
 /// Records in a staged import which machine's checkpoint it is ([`IMPORT_SOURCE_KEY`]).
@@ -274,8 +344,10 @@ pub enum Authority {
 /// database from the holder's copy of that job, and pins the unpinned rows the holder lacks to
 /// the holder (`other_unpinned`); the run state of a job not taken is never written. For the
 /// jobs pinned to this machine the run state comes from this machine's side (`pool` for
-/// [`Authority::Definitions`], `other` for [`Authority::RunState`]); a definition that changed
-/// the schedule, enabled flag or pin takes the defining side's next run. A row `other` leaves
+/// [`Authority::Definitions`], `other` for [`Authority::RunState`]), `enabled` included unless
+/// the defining copy is newer and the owner set `enabled` after this machine's copy did
+/// (`enabled_at`); a newer definition that changed the schedule or pin, or set `enabled`,
+/// takes the defining side's next run. A row `other` leaves
 /// unpinned gets `other_unpinned`. Returns the jobs added, changed or deleted.
 ///
 /// The merge holds a pooled connection (never a detached one) and the write lock from before it
@@ -320,6 +392,8 @@ struct JobState {
     defined: Option<DateTime<Utc>>,
     expression: String,
     enabled: i64,
+    /// When the owner last set `enabled`; `None` for a row from before it was recorded.
+    enabled_at: Option<String>,
     next: Option<String>,
     payload: String,
     machine: Option<String>,
@@ -352,30 +426,37 @@ async fn load_jobs(
     } else {
         "NULL"
     };
+    let enabled_at = if shared_table_has(conn, schema, "scheduled_jobs", "enabled_at").await? {
+        "enabled_at"
+    } else {
+        "NULL"
+    };
     type Row = (
         String,
         Option<String>,
         String,
         i64,
         Option<String>,
+        Option<String>,
         String,
         Option<String>,
         i64,
     );
     let rows: Vec<Row> = sqlx::query_as(&format!(
-        "SELECT id, {defined}, expression, enabled, next_run_at, payload_json, {machine},
-                consecutive_failures FROM {schema}.scheduled_jobs"
+        "SELECT id, {defined}, expression, enabled, {enabled_at}, next_run_at, payload_json,
+                {machine}, consecutive_failures FROM {schema}.scheduled_jobs"
     ))
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows
         .into_iter()
         .map(
-            |(id, defined, expression, enabled, next, payload, machine, failures)| {
+            |(id, defined, expression, enabled, enabled_at, next, payload, machine, failures)| {
                 let job = JobState {
                     defined: defined.as_deref().and_then(instant),
                     expression,
                     enabled,
+                    enabled_at,
                     next,
                     payload,
                     machine,
@@ -408,6 +489,17 @@ async fn load_tombstones(
 /// Whether a deletion at `deleted` wins over a copy defined at `defined`.
 fn deleted_after(deleted: Option<&Option<DateTime<Utc>>>, defined: Option<DateTime<Utc>>) -> bool {
     deleted.is_some_and(|deleted| *deleted >= defined)
+}
+
+fn instant_of(text: &Option<String>) -> Option<DateTime<Utc>> {
+    text.as_deref().and_then(instant)
+}
+
+/// The next occurrence of an enabled job from now, for a merged job whose next run neither side
+/// can keep (`None` when the expression has none).
+fn next_from_now(expression: &str, payload: &str) -> Option<String> {
+    let payload: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+    crate::dashboard_api::first_run_at(expression, &payload).ok()
 }
 
 /// `defining`'s payload with this machine's scheduler keys (and repeat count) from `local`.
@@ -537,24 +629,50 @@ async fn merge_attached(
         let Some(local) = local else {
             continue;
         };
-        let same_schedule = (local.machine.as_deref() == pin || local.machine.is_none())
-            && local.expression == defining.expression
-            && local.enabled == defining.enabled;
-        let next = if same_schedule {
-            &local.next
+        // The defining copy carries `enabled` only when it is a newer definition in which the
+        // owner set it after this machine's copy did; otherwise a job this machine's scheduler
+        // turned off (breaker, retirement, repeat limit) stays off with its next run.
+        let newer = defining.defined > local.defined;
+        let owner_set = newer && instant_of(&defining.enabled_at) > instant_of(&local.enabled_at);
+        let (enabled, enabled_at) = if owner_set {
+            (defining.enabled, &defining.enabled_at)
         } else {
-            &defining.next
+            (local.enabled, &local.enabled_at)
+        };
+        let same_schedule = !newer
+            || ((local.machine.as_deref() == pin || local.machine.is_none())
+                && local.expression == defining.expression);
+        let payload = local_payload(&local.payload, &defining.payload);
+        // A kept schedule keeps this machine's next run, NULL included: that is a run in
+        // flight, whose end schedules the next one.
+        let next = if enabled == 0 {
+            None
+        } else if same_schedule && !owner_set {
+            local.next.clone()
+        } else {
+            defining
+                .next
+                .clone()
+                .or_else(|| next_from_now(&defining.expression, &payload))
         };
         sqlx::query(
             "UPDATE main.scheduled_jobs SET next_run_at = ?, payload_json = ?,
-                 consecutive_failures = ? WHERE id = ?",
+                 consecutive_failures = ?, enabled = ? WHERE id = ?",
         )
-        .bind(next)
-        .bind(local_payload(&local.payload, &defining.payload))
+        .bind(&next)
+        .bind(&payload)
         .bind(local.failures)
+        .bind(enabled)
         .bind(id)
         .execute(&mut *tx)
         .await?;
+        if job_columns.iter().any(|column| column == "enabled_at") {
+            sqlx::query("UPDATE main.scheduled_jobs SET enabled_at = ? WHERE id = ?")
+                .bind(enabled_at)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
         if authority == Authority::RunState {
             runs_from_other.push(id.clone());
         }
@@ -747,6 +865,110 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    /// Sets `enabled` and the owner's `enabled_at` (`None`: the scheduler turned it, not the owner).
+    async fn enabled(pool: &SqlitePool, id: &str, on: bool, owner_at: Option<&str>) {
+        sqlx::query(
+            "UPDATE scheduled_jobs SET enabled = ?, enabled_at = COALESCE(?, enabled_at),
+                 next_run_at = CASE WHEN ? THEN next_run_at END WHERE id = ?",
+        )
+        .bind(i64::from(on))
+        .bind(owner_at)
+        .bind(on)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn is_enabled(pool: &SqlitePool, id: &str) -> bool {
+        sqlx::query_scalar::<_, i64>("SELECT enabled FROM scheduled_jobs WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            == 1
+    }
+
+    /// A job this machine's scheduler turned off (breaker, retirement, repeat limit) stays off
+    /// across a holder swap, a pulled merge and a holder model edit of its stale copy; only the
+    /// owner's later pause or resume carries `enabled`.
+    #[tokio::test]
+    async fn a_job_the_scheduler_turned_off_stays_off_across_merges() {
+        let dir = ScratchDir::new();
+        // Holder swap: the imported holder checkpoint still has the job on.
+        let (previous, previous_path) = file_db(&dir.0, "hub.sqlite.pre-move-1").await;
+        for id in ["tripped", "owner-resumed"] {
+            job(&previous, id, Some("m-a"), T0, T0).await;
+            enabled(&previous, id, true, Some(T0)).await;
+            enabled(&previous, id, false, None).await;
+        }
+        crate::storage::close_fully(&previous).await;
+        let (imported, _) = file_db(&dir.0, "hub.sqlite").await;
+        job(&imported, "tripped", Some("m-a"), T0, T0).await;
+        enabled(&imported, "tripped", true, Some(T0)).await;
+        job(&imported, "owner-resumed", Some("m-a"), T2, T2).await;
+        enabled(&imported, "owner-resumed", true, Some(T2)).await;
+        let here = Pinning::of(Some("m-a"));
+        settle_opened(&imported, Some(&previous_path), &here)
+            .await
+            .unwrap();
+        assert!(!is_enabled(&imported, "tripped").await);
+        assert_eq!(next(&imported, "tripped").await, None, "no stale run fires");
+        assert!(is_enabled(&imported, "owner-resumed").await);
+        assert_eq!(next(&imported, "owner-resumed").await.as_deref(), Some(T2));
+        assert!(claimed(&imported, &here).await == ["owner-resumed"]);
+        crate::storage::close_fully(&imported).await;
+
+        // A standby's pull: the holder's model edit of its stale copy, and an owner pause.
+        let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
+        for id in ["retired", "paused-there", "untouched"] {
+            job(&holder, id, Some("m-s"), T0, T0).await;
+            enabled(&holder, id, true, Some(T0)).await;
+        }
+        crate::cron_exec::set_model_override(&holder, "retired", Some("p/model-x"))
+            .await
+            .unwrap();
+        enabled(&holder, "paused-there", false, Some(T2)).await;
+        sqlx::query("UPDATE scheduled_jobs SET defined_at = ? WHERE id = 'paused-there'")
+            .bind(T2)
+            .execute(&holder)
+            .await
+            .unwrap();
+        crate::storage::close_fully(&holder).await;
+        let (local, _) = file_db(&dir.0, "local.sqlite").await;
+        for id in ["retired", "paused-there", "untouched"] {
+            job(&local, id, Some("m-s"), T0, T1).await;
+            enabled(&local, id, true, Some(T0)).await;
+        }
+        enabled(&local, "retired", false, None).await;
+        enabled(&local, "untouched", false, None).await;
+        let standby = Pinning::of(Some("m-s"));
+        merge_database(&local, &holder_path, &standby, Authority::Definitions, Some("m-h"))
+            .await
+            .unwrap();
+        let (retired_next, _, payload) = row(&local, "retired").await.unwrap();
+        assert!(!is_enabled(&local, "retired").await, "a model edit is not a resume");
+        assert_eq!(retired_next, None);
+        assert!(payload.contains("p/model-x"), "the edit itself applies");
+        assert!(!is_enabled(&local, "untouched").await);
+        assert!(!is_enabled(&local, "paused-there").await, "the owner's pause applies");
+        assert!(claimed(&local, &standby).await.is_empty());
+        crate::storage::close_fully(&local).await;
+    }
+
+    /// Unpinned rows start a clock when first seen; it resets once none are left.
+    #[test]
+    fn the_unsettled_clock_reports_how_long_rows_waited() {
+        let clock = UnsettledClock::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(clock.observe(3, t0), Some(Duration::ZERO));
+        let late = clock.observe(3, t0 + UNSETTLED_GRACE).unwrap();
+        assert!(unsettled_line(3, late).0, "past the grace it is a problem");
+        assert!(!unsettled_line(3, Duration::from_secs(60)).0);
+        assert_eq!(clock.observe(0, t0 + UNSETTLED_GRACE), None);
+        assert_eq!(clock.observe(1, t0 + UNSETTLED_GRACE * 2), Some(Duration::ZERO));
     }
 
     /// The round-3 scenario: standby Y promoted on the Pro's old checkpoint, so Y's copy pins

@@ -290,6 +290,9 @@ pub async fn set_model_override(
     job_id: &str,
     model: Option<&str>,
 ) -> Result<Option<String>> {
+    if let Some(refusal) = crate::cron_pin::definition_refusal() {
+        return Err(HubError::message(refusal));
+    }
     let model = model.map(validate_model_id).transpose()?;
     let mut tx = pool.begin().await?;
     let stored: Option<String> =

@@ -542,7 +542,9 @@ pub async fn unmapped_hosts(pool: &sqlx::SqlitePool) -> Vec<String> {
 
 /// The `status` reply. Counts and states only: no tokens, message text, or watcher stderr.
 /// `healthy` is false when the hub is stopped, HTTP is not bound, a configured Slack app has
-/// no open socket, or an inbox watcher's last run failed; each reason is in `problems`. A
+/// no open socket, an inbox watcher's last run failed, or cron jobs from before machine pinning
+/// have waited past [`crate::cron_pin::UNSETTLED_GRACE`] for their machine; each reason is in
+/// `problems`. A
 /// standby's stopped hub is healthy, unless it has known no holder for longer than the TTL.
 /// `warnings` are informational and never affect `healthy` (account machines without lease
 /// support: a sleeping peer or a restarted relay can list one that is fine).
@@ -635,6 +637,17 @@ pub async fn status_report_with(
     .fetch_one(pool)
     .await
     .unwrap_or((0, 0));
+    // Rows from before pinning that no relay-granted lease settled run on no machine; a relay
+    // without lease support never settles them, so past the grace the owner must re-pin them.
+    let unsettled = crate::cron_pin::unsettled(pool).await.ok().flatten();
+    if let Some((count, age)) = unsettled {
+        let (problem, line) = crate::cron_pin::unsettled_line(count, age);
+        if problem {
+            problems.push(line);
+        } else {
+            warnings.push(line);
+        }
+    }
     let watchers: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT source, status, updated_at FROM inbox_watcher_health ORDER BY source",
     )
@@ -652,7 +665,7 @@ pub async fn status_report_with(
         let holder = live.lease.as_ref().and_then(LiveLease::known_holder);
         json!({"jobs": null, "enabled": null, "standby": true, "holder": holder})
     } else {
-        json!({"jobs": jobs, "enabled": enabled})
+        json!({"jobs": jobs, "enabled": enabled, "unsettled": unsettled.map(|(count, _)| count)})
     };
     let notify = crate::sessions::watch::effective_notify_mode(pool)
         .await
