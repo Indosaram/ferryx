@@ -333,7 +333,7 @@ pub const CATALOG: &[Command] = &[
         name: "service",
         summary: "Install, inspect or remove the OS background service for the daemon",
         output: "text or json (--json)",
-        subcommands: &[sub!("install", &[], &[JSON]), sub!("status", &[], &[JSON]), sub!("uninstall", &[], &[JSON])],
+        subcommands: &[sub!("install", &[], &[JSON]), sub!("status", &[], &[JSON]), sub!("restart", &[], &[JSON]), sub!("uninstall", &[], &[JSON])],
         exit_codes: &[("0", "ok"), ("1", "failure (including install not completed)"), ("2", "usage error")],
     },
     Command {

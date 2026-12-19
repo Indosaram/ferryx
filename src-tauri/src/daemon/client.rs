@@ -2765,7 +2765,7 @@ pub(crate) const HANDOVER_BUSY_RETRY_DELAYS: [Duration; 3] = [
 
 /// How long an accepted RequestUpgrade is watched for its result: the request's 30 s expiry, plus
 /// the candidate's abort and the decision record.
-const HANDOVER_RESULT_WINDOW: Duration =
+pub(crate) const HANDOVER_RESULT_WINDOW: Duration =
     Duration::from_millis(crate::daemon::handover_request::REQUEST_TTL_MS + 30_000);
 
 /// How an upgrade attempt follows up an accepted RequestUpgrade.
@@ -2836,6 +2836,48 @@ async fn control_reports_generation(runtime_dir: &Path, generation_key: &str) ->
         hello,
         Ok(Some(ControlReply::Hello(hello))) if hello.generation_key.as_deref() == Some(generation_key)
     )
+}
+
+/// Watches an accepted handover until either the candidate records an abort outcome or the
+/// control endpoint answers from a successor PID (`pid != previous_pid`). Unlike
+/// [`await_handover_result`], this also handles same-generation restarts where `generation_key`
+/// is unchanged.
+pub(crate) async fn await_handover_takeover(
+    runtime_dir: &Path,
+    generation_key: &str,
+    previous_pid: u32,
+    requested_at_unix_ms: u64,
+    window: Duration,
+) -> Result<u32, HandoverResult> {
+    use crate::daemon::control::{self, ControlConnection, ControlReply, ControlRequest};
+
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        let dir = runtime_dir.to_path_buf();
+        let key = generation_key.to_string();
+        let recorded = crate::ipc::run_blocking(move || {
+            Ok(crate::daemon::handover_request::take_outcome(
+                &dir,
+                &key,
+                requested_at_unix_ms,
+            ))
+        })
+        .await;
+        if let Ok(Some(outcome)) = recorded {
+            return Err(HandoverResult::Aborted(outcome.code));
+        }
+        if let Ok(ControlConnection::Connected(mut client)) = control::connect(runtime_dir).await {
+            if let Ok(ControlReply::Hello(hello)) = client.call(&ControlRequest::Hello).await {
+                if hello.pid != 0 && hello.pid != previous_pid {
+                    return Ok(hello.pid);
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(HandoverResult::Unknown);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// Watches an accepted RequestUpgrade until the candidate recorded an outcome or the control
@@ -2966,8 +3008,9 @@ where
     }
 }
 
-/// Stages this GUI's daemon runtime (todo 3) for a RequestUpgrade.
-async fn stage_own_runtime() -> Result<crate::daemon::runtime_stage::StagedRuntime, String> {
+/// Stages this executable's daemon runtime (todo 3) for a RequestUpgrade.
+pub(crate) async fn stage_own_runtime(
+) -> Result<crate::daemon::runtime_stage::StagedRuntime, String> {
     let root = crate::daemon::server::daemon_runtime_root()
         .ok_or_else(|| "Cannot determine the daemon runtime directory".to_string())?;
     let exe =
