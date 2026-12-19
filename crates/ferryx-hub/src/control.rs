@@ -1804,7 +1804,7 @@ mod tests {
         .await;
         assert_eq!(
             holder["cron"],
-            json!({"jobs": 0, "enabled": 0}),
+            json!({"jobs": 0, "enabled": 0, "unsettled": null}),
             "a holder still counts"
         );
     }
