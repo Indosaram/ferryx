@@ -1308,31 +1308,24 @@ pub trait SupervisedHost {
 pub struct Supervision<'a> {
     pub log: &'a RestartLog,
     pub policy: RestartPolicy,
+    /// Retained for signature compatibility with legacy keeper tests; ignored in single-daemon mode.
     pub keeper: &'a dyn KeeperPresence,
-    /// How long the startup gate keeps probing while no keeper is live: [`KEEPER_STARTUP_WAIT`] when
-    /// the keeper's job is installed, zero when nothing will ever start one.
+    /// Retained for signature compatibility with legacy keeper tests; ignored in single-daemon mode.
     pub startup_keeper_wait: Duration,
 }
 
-// Note: the PTY keeper sidecar is retired; single-daemon supervision starts directly without
-// waiting on or refusing for a live keeper.
-
 /// One supervised daemon lifetime after another until the loop decides to stop.
 ///
-/// Three rules, in this order:
+/// Two rules, in this order:
 ///
 /// 1. **One supervisor per runtime.** [`SupervisedHost::exclusive_ownership`] is asked first, and a
 ///    refusal starts nothing: another supervisor already serves this runtime, so starting a second
 ///    daemon would only race it for the instance lock. The refusal is recorded and the loop returns
 ///    without writing a banner, because "the daemon was not started" would be false.
-/// 2. **The keeper gate is evaluated before supervision starts**, not only before a restart. A
-///    runtime the gate refuses still gets exactly one daemon, through
-///    [`SupervisedHost::spawn_unattended`], and this process then stops instead of supervising. There
-///    is therefore no state in which supervised restart exists without a keeper that also owns the
-///    sessions, and no code path in which a crash is answered by an unsupervised relaunch: the
-///    unattended start is outside the loop and the loop's own start is `spawn_daemon`.
-/// 3. **The gate is re-checked before every restart**, because a keeper can die - or stop owning -
-///    while the daemon is running.
+/// 2. **Direct single-daemon supervision.** Because PTYs are owned directly by `ferryx --daemon`
+///    (the separate PTY keeper sidecar is retired) and preserved across planned upgrades via rolling
+///    `SCM_RIGHTS` handover, supervision starts immediately without waiting on or refusing for a
+///    keeper, and recovers abnormal crashes under the bounded [`RestartPolicy`].
 pub fn run_supervision(host: &mut dyn SupervisedHost, supervision: &Supervision<'_>) -> StopReason {
     let log = supervision.log;
     let policy = &supervision.policy;
@@ -1823,7 +1816,6 @@ mod tests {
         host: &mut ScriptedHost,
         keeper: &dyn KeeperPresence,
     ) -> (StopReason, String) {
-        let log = RestartLog::at(dir.join(RESTART_LOG_NAME));
         run_waiting(dir, host, keeper, Duration::ZERO)
     }
 

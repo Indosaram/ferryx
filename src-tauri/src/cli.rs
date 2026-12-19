@@ -6230,13 +6230,12 @@ pub fn run_daemon_crash_supervisor(args: &[String]) -> i32 {
                 return 0;
             }
         };
-        let keeper = crash_supervisor::KeeperSocketProbe::for_runtime();
         let stop = crash_supervisor::run_supervision(
             &mut host,
             &crash_supervisor::Supervision {
                 log: &log,
                 policy: crash_supervisor::RestartPolicy::for_runtime(),
-                keeper: &keeper,
+                keeper: &crash_supervisor::NoKeeper,
                 startup_keeper_wait: std::time::Duration::ZERO,
             },
         );
