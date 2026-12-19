@@ -508,7 +508,9 @@ impl SupervisorLeaseState {
                     *self.inner.no_holder_since.lock() = Some(since);
                 }
             }
-            (_, true) => *self.inner.span_since.lock() = None,
+            // A free answer without the span (an acquire refused for its checkpoint) keeps the
+            // span this machine knows: only a holder ends it.
+            (_, true) => {}
             (_, false) => {
                 *self.inner.span_reporter.lock() = None;
                 *self.inner.span_since.lock() = None;
@@ -3327,6 +3329,43 @@ mod tests {
             None,
             "an owner-stopped hub never alerts"
         );
+    }
+
+    /// An acquire refused for its checkpoint shows the lease free but carries no span: the span
+    /// this machine knows stays (a self-check then still finds its line told), and only an answer
+    /// that shows a holder ends it.
+    #[test]
+    fn a_free_answer_without_the_span_keeps_the_known_span() {
+        let latched = PersistedLease {
+            last_role: LastRole::Standby,
+            lease_capable: true,
+            ..Default::default()
+        };
+        let (state, _) = state_at(Some("acct"), Some(latched));
+        state.handle(Event::SessionOpened {
+            lease_capable: true,
+        });
+        let mut free = free_ack("mach-b");
+        free.no_holder = Some(crate::remote::protocol::SupervisorLeaseNoHolder {
+            free_for_secs: Some(0),
+            since: Some(1),
+            fence: Some(3),
+            reported_by: None,
+        });
+        state.note_ack(&free);
+        assert_eq!(state.no_holder_span(), Some((3, 1)));
+
+        let mut refused = free_ack("mach-b");
+        refused.outcome = SupervisorLeaseOutcome::Refused;
+        refused.reason_code =
+            Some(crate::daemon::supervisor_lease_role::LEASE_CHECKPOINT_MISMATCH.into());
+        state.note_ack(&refused);
+        assert_eq!(state.no_holder_span(), Some((3, 1)));
+
+        let mut held = free_ack("mach-c");
+        held.outcome = SupervisorLeaseOutcome::Granted;
+        state.note_ack(&held);
+        assert_eq!(state.no_holder_span(), None, "a holder ends the span");
     }
 
     #[test]
