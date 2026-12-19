@@ -498,10 +498,6 @@ async fn only_a_confirmed_holder_writes_a_cron_model_edit() {
             ferryx_hub::cron_pin::STANDBY_DEFINITION_REFUSAL,
         ),
         (
-            Role::Provisional,
-            ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL,
-        ),
-        (
             Role::Holder { fence: 0 },
             ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL,
         ),
@@ -520,10 +516,13 @@ async fn only_a_confirmed_holder_writes_a_cron_model_edit() {
             "nothing was written"
         );
     }
-    set_lease_gate(Some(Arc::new(FixedRole(Role::Holder { fence: 7 }))));
-    let reply = cron_model_reply(&pool, "nightly", Some("p/model")).await;
-    assert_eq!(reply["status"], "ok", "{reply}");
-    assert!(defined_at(&path, "nightly").await.is_some());
+    // With no relay client, a provisional boot is the last holder of a one-machine account.
+    for role in [Role::Provisional, Role::Holder { fence: 7 }] {
+        set_lease_gate(Some(Arc::new(FixedRole(role))));
+        let reply = cron_model_reply(&pool, "nightly", Some("p/model")).await;
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert!(defined_at(&path, "nightly").await.is_some());
+    }
     set_lease_gate(None);
     ferryx_hub::cron_pin::install(Pinning::default());
     ferryx_hub::storage::close_fully(&pool).await;
