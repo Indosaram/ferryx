@@ -73,8 +73,9 @@ describe("BrowserAgentApprovalCard", () => {
     // afterwards and its change event never reached the listener (a webview (re)load raced
     // the emit). The card must not stay blind until the next event it happens to hear: any
     // later wake-up re-reads the authoritative overview, so a request the event stream
-    // missed still renders. The backend here models the missed emit exactly: the listener
-    // fires, but the overview already holds the request the missed event carried.
+    // missed still renders. A surface that trusts the event payload instead leaves the card
+    // hidden here, because this wake-up carries an empty list while the backend holds the
+    // request.
     backend([]);
     render(<BrowserAgentApprovalCard />);
     await vi.waitFor(() => expect(agent.onBrowserAgentApprovals).toHaveBeenCalled());
@@ -90,7 +91,8 @@ describe("BrowserAgentApprovalCard", () => {
   it("drops a card whose request the backend no longer holds", async () => {
     // The same re-read keeps the list honest the other way: a card whose request expired or
     // was answered elsewhere disappears on the next wake-up even when its removal event was
-    // the one that got lost.
+    // the one that got lost. A surface that trusts the event payload keeps the stale request
+    // on screen, because this wake-up still carries it.
     backend([grant]);
     render(<BrowserAgentApprovalCard />);
     expect(await screen.findByText("Let qa-a use http://127.0.0.1:18761?")).toBeInTheDocument();
