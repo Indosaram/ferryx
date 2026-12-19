@@ -81,8 +81,8 @@ export type SidebarWorktreeNode = {
 export type SidebarProjectNode = {
   groupId: string;
   label: string;
-  /** Git remote owner (org or user) shown under the label; null for local-only projects. */
-  owner: string | null;
+  /** Git remote owner (org or user) shown under the label; absent for local-only projects. */
+  owner?: string | null;
   hostLabel: string | null;
   members: { workspaceId: string; kind: SidebarMemberKind; machineId: string | null }[];
   primaryWorkspaceId: string;

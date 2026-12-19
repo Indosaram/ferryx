@@ -106,7 +106,7 @@ export function SidebarProjectHeader({
         disabled={inert}
         onClick={onSelect}
         aria-current={active ? "true" : undefined}
-        aria-label={owner ? `${label}, ${owner}` : label}
+        aria-label={label}
         title={title}
         className={cn(
           "flex min-w-0 flex-1 items-center gap-1.5 rounded-sm py-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none",

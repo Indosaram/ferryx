@@ -282,7 +282,6 @@ function TouchWorktreeSection({
                     <button
                       type="button"
                       aria-expanded={!isCollapsed}
-                      aria-label={owner ? `${headerText}, ${owner}` : headerText}
                       data-testid="remote-sidebar-group-toggle"
                       onClick={() => toggleGroup(project.groupId)}
                       className="flex min-h-11 min-w-0 items-center gap-1 rounded py-0.5 text-left text-phone-label font-medium uppercase tracking-[0.02em] text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
