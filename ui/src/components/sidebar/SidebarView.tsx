@@ -146,6 +146,7 @@ export function SidebarView({
     const header = (
       <SidebarProjectHeader
         label={project.label}
+        owner={project.owner}
         expanded={expanded}
         active={project.members.some((member) => member.workspaceId === activeWorkspaceId)}
         slot={live.projects[project.groupId] ?? { kind: "none" }}

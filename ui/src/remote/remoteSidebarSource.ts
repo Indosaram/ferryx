@@ -88,6 +88,7 @@ function isProjectNode(value: unknown): boolean {
   if (!p) return false;
   const status = p.status === null ? null : objectOf(p.status);
   return isString(p.groupId) && isString(p.label) && isNullableString(p.hostLabel) && isString(p.primaryWorkspaceId) &&
+    (p.owner === undefined || isNullableString(p.owner)) &&
     (p.status === null || (status !== null && STATUS_KINDS.includes(status.kind) && isString(status.label))) &&
     Array.isArray(p.members) && p.members.every(isMemberNode) && isStringList(p.filterLabels) &&
     Array.isArray(p.worktrees) && p.worktrees.every(isWorktreeNode) && isNullableString(p.worktreesEmptyHint);
