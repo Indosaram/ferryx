@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import { AudioLines, Loader2, Mic, Square } from "lucide-react";
+import { AudioLines, Loader2, Square } from "lucide-react";
 import { cn } from "../../lib/cn";
 import type { VoiceCallPort, VoiceCallStatus } from "../../lib/voiceCall";
 import { conversationAvailability, runConversationTurn, type ConversationTurn, type ConversationHost } from "../../lib/voiceConversation";
@@ -86,10 +86,8 @@ export function VoiceConversationButton({
         ) : phase === "recording" ? (
           <Square aria-hidden="true" className="size-3.5 fill-current group-data-[voice=primary]/voice:size-3" />
         ) : (
-          <>
-            <Mic aria-hidden="true" className="size-5 group-data-[voice=primary]/voice:hidden" />
-            <AudioLines aria-hidden="true" className="hidden size-4 group-data-[voice=primary]/voice:block" />
-          </>
+          // Talk, not dictate: the waveform keeps it apart from a composer's dictation mic.
+          <AudioLines aria-hidden="true" className="size-5 group-data-[voice=primary]/voice:size-4" />
         )}
       </button>
       {error !== null && (

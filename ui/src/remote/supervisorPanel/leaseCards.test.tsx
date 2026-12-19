@@ -9,6 +9,7 @@ import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import { accountHost, newHostMemory, panelClaimants, pendingHint, type PhoneSupervisor } from "../home/usePhoneSupervisor";
 import type { AdoptArchivedResult } from "../remoteSupervisor";
 import { supervisorLeaseCards } from "./leaseCards";
+import { unmappedHostsText } from "../../components/supervisorPanel/LeaseStatus";
 import { pickSetupHost } from "./panelHost";
 
 afterEach(cleanup);
@@ -148,6 +149,27 @@ describe("supervisor lease cards", () => {
     renderLease([machine({ machineId: "laptop", label: "Laptop", snapshot: standbyHub({ holderPaired: false, unmappedHosts: ["host-9"] }) })]);
     expect(screen.getByTestId("supervisor-standby-unpaired")).toHaveTextContent("Laptop is not paired to Studio");
     expect(screen.getByTestId("supervisor-standby-unmapped")).toHaveTextContent("host-9");
+  });
+
+  it("never prints raw relay host keys or ids: unmapped ones are counted, an opaque source is another computer", () => {
+    const snap = standbyHub({
+      unmappedHosts: [
+        "unmapped:https://relay.ferryx.dev/host/144b31e7-c956-4819-ac1f-a27fa89bcd77",
+        "unmapped:https://relay.ferryx.dev/host/36b219b4-88e1-4612-9ac2-d41bd4830064",
+      ],
+      adoptable: [{ goalId: "g", title: "Ship it", supervisorId: "s", fromMachine: "7e0e383d-3528-4466-acb3-d7263f47963c" }],
+    });
+    renderLease([machine({ machineId: "laptop", label: "Laptop", snapshot: snap })]);
+    const unmapped = screen.getByTestId("supervisor-standby-unmapped");
+    expect(unmapped).toHaveTextContent("Some goals name 2 computers Laptop does not know.");
+    expect(unmapped.textContent).not.toMatch(/relay\.ferryx\.dev|unmapped:/);
+    expect(screen.getByTestId("supervisor-adoptable-goal")).toHaveTextContent("Adoptable from another computer");
+  });
+
+  it("names readable unmapped hosts and counts the rest", () => {
+    expect(unmappedHostsText(["host-9", "unmapped:https://relay.ferryx.dev/host/a"])).toBe("computers (host-9, 1 other)");
+    expect(unmappedHostsText(["unmapped:https://relay.ferryx.dev/host/a"])).toBe("a computer");
+    expect(unmappedHostsText(["host-9"])).toBe("a computer (host-9)");
   });
 
   it("warns about dropped observations and a blocked takeover on a standby", () => {

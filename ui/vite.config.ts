@@ -82,16 +82,26 @@ const devRelayProxy = {
   configure: logRelayProxyErrors,
 };
 
+/** The version of the app a bundle ships in, read from that app's Tauri config. */
+export function appVersion(tauriConfPath: string): string {
+  return JSON.parse(readFileSync(tauriConfPath, "utf8")).version as string;
+}
+
 /**
- * Build identity stamped into the bundle: version, source revision (dirty-marked), build clock.
+ * Build identity stamped into the bundle: app version, source revision (dirty-marked), build clock.
  * A phone that shows an older stamp than the host serves is running a stale client.
+ *
+ * The version is the app's (ui/package.json is a private workspace at 0.1.0), and "dirty" means
+ * the UI sources this bundle is built from differ from the commit. Only ui/ counts: an app build
+ * runs this from inside `tauri build`, after its own steps have rewritten tracked files elsewhere
+ * (the patched mobile tauri.conf.json, `bun add` in mobile/, Cargo.lock), and none of those is
+ * in the bundle - checking the whole tree marked every clean app build +dirty.
  */
-function buildStamp(): string {
-  const version = JSON.parse(readFileSync(path.resolve(__dirname, "package.json"), "utf8")).version as string;
+export function buildStamp(version: string): string {
   let revision = "unknown";
   try {
     const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: __dirname }).toString().trim();
-    const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: __dirname }).toString().trim().length > 0;
+    const dirty = execFileSync("git", ["status", "--porcelain", "--", "."], { cwd: __dirname }).toString().trim().length > 0;
     revision = `${sha}${dirty ? "+dirty" : ""}`;
   } catch {
     revision = "unknown";
@@ -103,7 +113,8 @@ function buildStamp(): string {
 export default defineConfig({
   plugins: [react()],
   define: {
-    __FERRYX_BUILD__: JSON.stringify(buildStamp()),
+    // The desktop app serves this bundle as its remote client.
+    __FERRYX_BUILD__: JSON.stringify(buildStamp(appVersion(path.resolve(__dirname, "../src-tauri/tauri.conf.json")))),
   },
   resolve: {
     alias: {

@@ -2103,6 +2103,8 @@ describe("RemoteBrowser component", () => {
       expect(screen.getByText("Something went wrong. Try again.")).toBeDefined();
       expect(screen.getByTestId("remote-browser-closed-reason").textContent).toMatch(/Readiness deadline expired/i);
       expect(screen.getByTestId("remote-browser-closed-reason").closest("details")).not.toHaveAttribute("open");
+      // The closed overlay is the only copy: no second line sits under its Details toggle.
+      expect(screen.queryByText("The browser disconnected")).toBeNull();
     } finally {
       vi.useRealTimers();
     }

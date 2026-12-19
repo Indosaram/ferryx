@@ -54,6 +54,7 @@ import {
   structuredChatActivity,
   structuredChatMessages,
   structuredChatRunning,
+  structuredTurnClosed,
   structuredComposerCapabilities,
   structuredSettingsForControl,
 } from "./structuredChatParts";
@@ -745,10 +746,16 @@ export function useStructuredChat({
   const sessionEnded = state.summary?.state === "ended";
   // `SessionSummary.activeTurnId` names the turn in flight when the gateway reports it. Absent
   // means "not reported", so the journal's own probe still decides; present it wins, because the
-  // gateway knows a turn the last part cannot show (a turn that has not written a part yet).
+  // gateway knows a turn the last part cannot show (a turn that has not written a part yet) -
+  // until that turn's own terminal part lands, which a stale summary cannot outvote.
   const activeTurnId = state.summary?.activeTurnId ?? null;
   const running = useMemo(
-    () => (sessionEnded ? false : activeTurnId !== null ? true : structuredChatRunning(state.parts)),
+    () =>
+      sessionEnded
+        ? false
+        : activeTurnId !== null && !structuredTurnClosed(state.parts, activeTurnId)
+          ? true
+          : structuredChatRunning(state.parts),
     [activeTurnId, sessionEnded, state.parts],
   );
   const runningRef = useRef(running);

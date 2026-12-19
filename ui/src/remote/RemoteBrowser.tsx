@@ -626,7 +626,7 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
                 {showAction ? <span className="mt-3">{showAction}</span> : null}
               </>
             )}
-            {status === "closed" && <span>The browser disconnected</span>}
+            {/* closed is told by the overlay below; a second line here would sit under its copy */}
           </div>
         )}
 

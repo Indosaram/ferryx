@@ -50,6 +50,7 @@ import {
   sidebarRowOption,
   sshOwnerTarget,
   useRemoteDesktopSidebar,
+  workspaceDisplayLabel,
   type RemoteContextOption,
   type RemoteTerminalItem,
   type RemoteTerminalTabInfo,
@@ -61,6 +62,7 @@ import { sidebarAttentionByMachine } from "./remoteSidebarLive";
 import { isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
+import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
 import { RemoteWorktreeDeleteSheet, WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
@@ -437,11 +439,13 @@ export function selectionErrorMessage(error: unknown, machineName?: string | nul
 
 /** One plain sentence per picker failure cause, naming the computer that failed; machine codes
  * never reach the picker. */
-function pickerFailureMessage(status: { errorCode?: string; machine: { displayName: string } }): string {
+function pickerFailureMessage(status: {
+  errorCode?: string;
+  machine: { displayName: string; machineId: string; platform?: string };
+}): string {
   const code = status.errorCode ?? null;
   if (code === "UNAUTHORIZED") return "You were signed out. Sign in again to see your worktrees.";
-  const name = status.machine.displayName.trim();
-  return userFacingError({ code: code ?? undefined }, { action: `load worktrees from ${name || "your computer"}` });
+  return userFacingError({ code: code ?? undefined }, { action: `load worktrees from ${machineDisplayLabel(status.machine)}` });
 }
 
 /** The worktree name a typed label becomes: lowercase letters, numbers and single dashes. */
@@ -4144,7 +4148,7 @@ export const RemoteHostConnection: React.FC<{
     } catch (error) {
       if (!attemptIsCurrent()) return false;
       console.warn("Selection failed", error);
-      setCreationError(selectionErrorMessage(error, activeTunnelConnection?.machine.displayName));
+      setCreationError(selectionErrorMessage(error, activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null));
       clearPendingSelection();
       if (source === "restore") {
         const failure = continuityRestoreFailureFor(error instanceof SelectionFailure ? error : null);
@@ -4665,7 +4669,7 @@ export const RemoteHostConnection: React.FC<{
     : tunnelResume !== "idle" || eventsDownLong || directRouteFailure !== null
       ? "reconnecting"
       : "connected";
-  const connectionMachineName = activeTunnelConnection?.machine.displayName || "your computer";
+  const connectionMachineName = activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : "your computer";
   /* Several failures can be known at once (a refused resume, a forced direct route that did not
      answer); the strip names the one with the highest precedence. A transient one waits out its
      grace so a blip never flashes; a stale or changed credential shows at once. */
@@ -5094,6 +5098,26 @@ export const RemoteHostConnection: React.FC<{
     sessionEpochsRef.current.clear();
     setSessionEpochs({});
   }, [sessionEpochsActiveMachine]);
+
+  /* The incarnation the terminal attach names. A session picked from the Sessions sheet or the
+     tab strip is often a desktop pane whose epoch no session-list read recorded yet; its pane row,
+     the machine inventory and the gateway's own answer (the value the route compares against, as
+     for chat) all carry it. Missing every one of those, the attach used to dead-end on
+     "Connecting" with a Retry that could not help. */
+  const terminalDaemonEpoch = effectiveSessionId
+    ? sessionEpochs[effectiveSessionId] ??
+      sessionEpochsRef.current.get(effectiveSessionId) ??
+      (model.context.activeTerminal?.sessionId === effectiveSessionId ? model.context.daemonEpoch : undefined) ??
+      model.context.terminalTabs?.find((tab) => tab.sessionId === effectiveSessionId)?.daemonEpoch ??
+      activeMachineInventory?.entries.find((entry) => entry.sessionId === effectiveSessionId)?.daemonEpoch ??
+      chatGateway?.daemonEpoch ??
+      undefined
+    : undefined;
+  /** Asked by the terminal when it still has no epoch: look it up now (a Retry is a fresh ask). */
+  const resolveTerminalEpoch = useCallback((sessionId: string) => {
+    sessionEpochMissesRef.current.delete(sessionId);
+    void getSessionDaemonEpoch(sessionId);
+  }, [getSessionDaemonEpoch]);
 
   const handleMachineAgentStateFrame = useCallback((raw: string) => {
     const frame = parseMachineAgentStateFrame(raw);
@@ -7735,7 +7759,7 @@ export const RemoteHostConnection: React.FC<{
   // The Fleet destination: every account computer's resources and account switches, each over
   // that computer's own authenticated fetch.
   const fleetHosts = useMemo<PhoneFleetHost[]>(
-    () => accountDiscovery.machines.map((machine) => ({ hostId: machine.machineId, name: machine.displayName, displayName: machine.displayName })),
+    () => accountDiscovery.machines.map((machine) => ({ hostId: machine.machineId, name: machineDisplayLabel(machine), displayName: machineDisplayLabel(machine) })),
     [accountDiscovery.machines],
   );
   const fleetInvoke = useMemo(() => phoneFleetInvoke(phoneSupervisor.fetchFor), [phoneSupervisor.fetchFor]);
@@ -8136,6 +8160,7 @@ export const RemoteHostConnection: React.FC<{
     worktreeSlug: model.context.worktreeSlug,
     worktreeLabel: model.context.worktreeLabel,
     activeMachineId,
+    activeSessionId: effectiveSessionId,
   });
   const sessionSheetTabs: RemoteTerminalTabInfo[] = sessionStripTabs.map((tab) => tab.pane ?? {
     id: tab.key,
@@ -8182,16 +8207,18 @@ export const RemoteHostConnection: React.FC<{
     (tab) => tab.id === model.context.activeTabId,
   );
   // A plain shell's tab label is its own OSC title (`user@host:/long/path`), which says nothing
-  // a phone header can use; the header names the worktree instead. An agent pane keeps its name.
-  // The same holds for a session no pane shows (its title is the OSC title too) and for a context
-  // without a worktree label: the checkout's own name - label, slug, path basename - stands in.
+  // a phone header can use; the header names the worktree instead. So does an agent pane: its
+  // label is whatever title the agent sets (Claude writes the repo name, so starting it renamed a
+  // worktree header to "ferryx"), and the agent itself is shown by the header's logo. The same
+  // holds for a session no pane shows and for a context without a worktree label: the checkout's
+  // own name - label, slug, path basename - stands in, and an agent's title only when none exists.
   const checkoutName =
     model.context.worktreeLabel ??
     model.context.worktreeSlug ??
     (model.context.worktreePath ?? "").split(/[\\/]/).filter(Boolean).pop() ??
     null;
   const agentTitle = activeTerminalTab?.agentType ? activeTerminalTab.label : null;
-  const mobileTitle = agentTitle ?? checkoutName ?? model.context.workspaceId ?? "Ferryx";
+  const mobileTitle = checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
   const mobileAgentType = activeTerminalTab?.agentType ?? null;
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
   const mobileAttention = firstWaiting
@@ -8989,10 +9016,10 @@ export const RemoteHostConnection: React.FC<{
                   <StructuredChatPane
                     transport={structuredChatTransport}
                     sessionId={chatStructuredSessionId}
-                    workspaceLabel={model.context.workspaceId ?? undefined}
+                    workspaceLabel={workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
                     showHeader={desktopSidebar}
                     headerTitle={`${activeStructuredProvider} · structured`}
-                    headerSubtitle={model.context.worktreeLabel ?? model.context.workspaceId ?? undefined}
+                    headerSubtitle={model.context.worktreeLabel ?? workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
                     onBack={() => setSelectorOpen(true)}
                     toolCallVisibility={paneChatPreferences.toolCallVisibility}
                     announceLevel={paneChatPreferences.announceLevel}
@@ -9009,8 +9036,8 @@ export const RemoteHostConnection: React.FC<{
                   model.context.workspaceId ??
                   undefined
                 }
-                headerSubtitle={model.context.worktreeLabel ?? model.context.workspaceId ?? undefined}
-                workspaceLabel={model.context.workspaceId ?? undefined}
+                headerSubtitle={model.context.worktreeLabel ?? workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
+                workspaceLabel={workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
                 worktreeLabel={model.context.worktreeLabel ?? undefined}
                 agentType={chatAgentType}
                 onBack={() => setSelectorOpen(true)}
@@ -9161,8 +9188,8 @@ export const RemoteHostConnection: React.FC<{
               onSwipeNextTab={handleSwipeNextTab}
               onSocketLifecycle={handleTerminalSocketLifecycle}
               isAccountSession={Boolean(activeTunnelConnection)}
-              daemonEpoch={sessionEpochs[effectiveSessionId] ?? sessionEpochsRef.current.get(effectiveSessionId) ??
-                (model.context.activeTerminal?.sessionId === effectiveSessionId ? model.context.daemonEpoch : undefined)}
+              daemonEpoch={terminalDaemonEpoch}
+              onEpochUnknown={resolveTerminalEpoch}
               onAgentStateFrame={handleMachineAgentStateFrame}
               createWebSocket={terminalCreateWebSocket}
               takeover={terminalRetry.takeoverSessionId === effectiveSessionId}
@@ -9232,7 +9259,7 @@ export const RemoteHostConnection: React.FC<{
         connectionLabel={
           accountPreselection
             ? undefined
-            : activeTunnelConnection?.machine.displayName ||
+            : (activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null) ||
               CONNECTION_SHORT[transport.type] ||
               transport.type
         }

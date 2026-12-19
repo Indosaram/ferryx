@@ -3009,8 +3009,10 @@ describe("Remote UI Components", () => {
       // 3. Retained chat mode: switching to chat preserves accessible context surface state
       fireEvent.click(screen.getByTestId("remote-view-mode-chat"));
       expect(screen.queryByTestId("remote-terminal")).toBeNull();
-      // Assert actual accessible context surface state in mobile-top-bar and drawer trigger
-      expect(within(screen.getByTestId("mobile-top-bar")).getByText("Dev Server")).toBeInTheDocument();
+      // Assert actual accessible context surface state in mobile-top-bar and drawer trigger: the
+      // header keeps naming the worktree, not the agent pane's own title.
+      expect(within(screen.getByTestId("mobile-top-bar")).getByText("main")).toBeInTheDocument();
+      expect(within(screen.getByTestId("mobile-top-bar")).queryByText("Dev Server")).toBeNull();
       expect(screen.getByRole("button", { name: /Change workspace context/i })).toBeInTheDocument();
 
       // Switching back to terminal mode preserves session-dev

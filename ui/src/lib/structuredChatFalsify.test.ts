@@ -633,7 +633,7 @@ describe("claim 5: optimistic echo", () => {
 // Claim 6 - capabilities reach the composer pickers.
 // =============================================================================================
 describe("claim 6: capabilities to pickers", () => {
-  it("lights up the model list with its efforts, the permission option and the slash commands", async () => {
+  it("lights up the model list with its efforts, the permission control and the slash commands", async () => {
     const fake = makeFake();
     const { result } = mountChat(fake);
     await waitFor(() => expect(result.current.composerCapabilities).not.toBeNull());
@@ -641,8 +641,9 @@ describe("claim 6: capabilities to pickers", () => {
     expect(capabilities.models?.choices).toEqual([
       { id: "gpt-5", label: "GPT-5", efforts: ["low", "high"] },
     ]);
-    expect(capabilities.options.map((option) => option.id)).toContain("permissionMode");
-    expect(capabilities.options[0].values).toEqual(["supervised", "full-access"]);
+    // The permission modes arrive once, as the permission control, never as a second option row.
+    expect(capabilities.options).toEqual([]);
+    expect(result.current.permissionControl?.modes).toEqual(["supervised", "full-access"]);
     expect(capabilities.slashCommands.map((command) => command.name)).toEqual(["/compact"]);
     expect(capabilities.followUp).toEqual({ queue: true, steer: true });
   });

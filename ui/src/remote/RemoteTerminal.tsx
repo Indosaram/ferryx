@@ -70,6 +70,12 @@ type RemoteTerminalProps = {
   readonly title?: string;
   readonly transportUrl?: string;
   readonly onTransportFailure?: () => void;
+  /**
+   * An account session whose daemon epoch the caller does not know yet. The route is fine, so
+   * this is not a transport failure: the caller looks the epoch up and hands it in, which redials.
+   * Without it the dial falls back to `onTransportFailure`.
+   */
+  readonly onEpochUnknown?: (sessionId: string) => void;
   readonly onBack?: () => void;
   /** Opens a file path tapped in the terminal in the read-only viewer, read under this session's root. */
   readonly onOpenFile?: (path: string, line?: number) => void;
@@ -866,6 +872,7 @@ export function RemoteTerminal({
   title,
   transportUrl = window.location.origin,
   onTransportFailure,
+  onEpochUnknown,
   onBack,
   onOpenFile,
   embedded = false,
@@ -894,6 +901,9 @@ export function RemoteTerminal({
   const socketRef = useRef<WebSocket | WebSocketLike | null>(null);
   const dialEpochRef = useRef(0);
   const retryOwnerRef = useRef<() => void>(() => {});
+  // Read at dial time, so a caller's new callback identity never redials the socket on its own.
+  const onEpochUnknownRef = useRef(onEpochUnknown);
+  onEpochUnknownRef.current = onEpochUnknown;
   // Displacement is one dial's worth of authority, never a standing preference. Armed by the
   // prop reaching true and spent by the one attempt it arms: a later automatic reconnect goes
   // through ordinary admission and is refused again while the other device still holds the pane.
@@ -1509,6 +1519,8 @@ export function RemoteTerminal({
     let observedSocketId: string | null = null;
     let staleCompletionsRejected = 0;
     let exitSettlements: number | null = null;
+    /** This mount has shown the session's output on an earlier dial: it was live, then went away. */
+    let presentedBefore = false;
     let currentIncarnation: string | null = null;
     let replayGapsObserved = 0;
     const cancelledAttemptIds = new Set<string>();
@@ -1680,6 +1692,31 @@ export function RemoteTerminal({
         if (!disposed && attemptSeq === dialSequence) scheduleRedial();
         return;
       }
+      // A session this mount was attached to that the redial then finds gone has ended: a shell
+      // quit with `exit` on a host that closes the socket without the `exit` frame (an older
+      // desktop, or the session reaped before the frame went out) is refused SESSION_EXPIRED.
+      // That is the exit, not an expiry, so it gets the exited copy and the Back to chat card.
+      if (refusal === "SESSION_EXPIRED" && (presentedBefore || presentationSequence > 0)) {
+        outcomeGatesRetry = true;
+        latestValidatedOutcome = {
+          type: "terminalOutcome",
+          target: {
+            sessionId: socketRequest.sessionId,
+            backendSessionId: socketRequest.sessionId,
+            daemonEpoch: daemonEpoch == null ? "" : String(daemonEpoch).trim(),
+          },
+          incarnation: currentIncarnation ?? "",
+          generation: null,
+          state: "affirmative_exit",
+          blockedReason: null,
+          exitCode: null,
+          upgradeRefusal: false,
+        };
+        setTerminalOutcome(latestValidatedOutcome);
+        if (exitSettlements === null) exitSettlements = 1;
+        clearReconnectTimer();
+        return;
+      }
       if (refusal !== null && REFUSAL_REASONS.has(refusal)) {
         outcomeGatesRetry = true;
         const refusalDetailRaw = error && typeof error === "object" ? (error as { detail?: unknown }).detail : undefined;
@@ -1785,6 +1822,7 @@ export function RemoteTerminal({
       dialEpochRef.current = sequence;
       identityConfirmed = false;
       observedSocketId = null;
+      if (presentationSequence > 0) presentedBefore = true;
       presentationSequence = 0;
       pendingCompletion = true;
       let failureHandled = false;
@@ -2177,7 +2215,9 @@ export function RemoteTerminal({
         if (!epoch) {
           const errMsg = `Cannot connect terminal: daemonEpoch is missing for session ${socketRequest.sessionId}`;
           console.error(errMsg);
-          if (onTransportFailure) onTransportFailure();
+          const reportEpochUnknown = onEpochUnknownRef.current;
+          if (reportEpochUnknown) reportEpochUnknown(socketRequest.sessionId);
+          else if (onTransportFailure) onTransportFailure();
           return;
         }
         // The machine tunnel renders the grid server-side (Ghostty mirror); geometry stays

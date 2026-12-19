@@ -209,6 +209,28 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
     expect(within(bar).queryByText("indo@host:/Volumes/repo/src")).toBeNull();
   });
 
+  it("keeps the worktree name in the header after an agent starts and titles its pane", async () => {
+    const state = {
+      activeContext: {
+        ...baseState.activeContext,
+        worktreeSlug: "qa2-mobile",
+        worktreeLabel: "qa2-mobile",
+        activeTabId: "tab-agent",
+        terminalTabs: [
+          // Claude sets the pane title to the repo name.
+          { id: "tab-agent", sessionId: "sess-1", label: "ferryx", agentType: "claude", worktreeLabel: "qa2-mobile" },
+        ],
+      },
+    };
+    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(state))));
+
+    render(<RemoteApp />);
+
+    const bar = await screen.findByTestId("mobile-top-bar");
+    await waitFor(() => expect(within(bar).getByText("qa2-mobile")).toBeInTheDocument());
+    expect(within(bar).queryByText("ferryx")).toBeNull();
+  });
+
   it("keeps the terminal tab strip beside the terminal only, so chat has one header row", async () => {
     vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(baseState))));
 

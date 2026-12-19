@@ -858,6 +858,23 @@ describe("useStructuredChat gap lane", () => {
     );
     await waitFor(() => expect(idleLane.result.current.messages).toHaveLength(2));
     expect(idleLane.result.current.isRunning).toBe(false);
+    idleLane.unmount();
+
+    // A summary that still names a turn whose own error already landed (an older desktop after a
+    // usage limit) does not keep Stop up: the turn's terminal part is the later word.
+    const stale = pagingTransport({
+      parts: [
+        at(1, { turnId: "t1", type: "userMessage", text: "go" }),
+        at(2, { turnId: "t1", type: "error", message: "You've hit your weekly limit" }),
+      ],
+      activeTurnId: "t1",
+    });
+    const staleLane = renderHook(() =>
+      useStructuredChat({ transport: stale.transport, sessionId: "s1", pollMs: 0 }),
+    );
+    await waitFor(() => expect(staleLane.result.current.messages).toHaveLength(2));
+    expect(staleLane.result.current.isRunning).toBe(false);
+    expect(staleLane.result.current.activityState).toBe("idle");
   });
 
   it("saves a queued row's new text in place, keeping its position", async () => {

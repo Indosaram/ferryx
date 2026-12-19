@@ -69,10 +69,19 @@ describe("MobileChatWorkspace", () => {
     );
 
     expect(screen.getByTestId("chat-empty-state")).toBeInTheDocument();
+    // Sized by the stream, not the layout viewport: vh ignores the soft keyboard (QA round 2).
+    expect(screen.getByTestId("chat-empty-state").className).not.toMatch(/vh\]/);
     expect(screen.getByTestId("chat-empty-context")).toHaveTextContent("ferryx-ui · main");
     expect(screen.getByText("Messages go to the agent in this session's terminal.")).toBeInTheDocument();
     expect(screen.queryByText("How can I help you today?")).not.toBeInTheDocument();
     expect(screen.queryByTestId(/starter-prompt-/)).not.toBeInTheDocument();
+  });
+
+  it("1b. names the checkout alone when the workspace id is opaque", () => {
+    // RemoteApp passes no workspace label for an `ssh:<hash>` id; the worktree still names it.
+    render(<MobileChatWorkspace messages={[]} onSendMessage={vi.fn()} worktreeLabel="ferryx" />);
+
+    expect(screen.getByTestId("chat-empty-context")).toHaveTextContent(/^ferryx$/);
   });
 
   it("2. header shows monospace workspace · worktree subtitle when provided", () => {

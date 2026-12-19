@@ -1,11 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoalescedRunner } from "./coalescedRunner";
-import { contextName } from "./RemoteSessionList";
+import { contextName, workspaceDisplayLabel } from "./RemoteSessionList";
 
 describe("contextName", () => {
   it("names an SSH-host project by its folder, never its opaque id", () => {
     expect(contextName({ workspaceId: "ssh:6016f094", worktreeLabel: "mhc", worktreeSlug: null })).toBe("mhc");
     expect(contextName({ workspaceId: "noveling", worktreeLabel: "main", worktreeSlug: null })).toBe("noveling / main");
+  });
+});
+
+describe("workspaceDisplayLabel", () => {
+  it("drops opaque SSH and paired-daemon ids so the checkout names the project", () => {
+    expect(workspaceDisplayLabel("ssh:a2e59ff7f3f535e1a657262af0fb29c1")).toBeNull();
+    expect(workspaceDisplayLabel("daemon:host-1:ws")).toBeNull();
+    expect(workspaceDisplayLabel("  ")).toBeNull();
+    expect(workspaceDisplayLabel(null)).toBeNull();
+    expect(workspaceDisplayLabel("ferryx")).toBe("ferryx");
   });
 });
 

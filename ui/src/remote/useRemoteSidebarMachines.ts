@@ -2,6 +2,7 @@
 // account over its tunnel, a direct pairing reads its one gateway. Change frames arrive through
 // the frame bus RemoteApp already feeds from its single events socket.
 import { useMemo, useRef } from "react";
+import { machineDisplayLabel } from "../lib/machineLabel";
 import { normalizeHostPlatform } from "../lib/platform";
 
 import type { AccountMachineView } from "./accountSession";
@@ -84,7 +85,7 @@ export function useRemoteSidebarMachines(input: RemoteSidebarMachinesInput): Rem
         return {
           machineId: machine.machineId,
           platform: normalizeHostPlatform(machine.platform),
-          label: machine.displayName || machine.machineId,
+          label: machineDisplayLabel(machine),
           fetchLike: link ? tunnelSupervisorFetch(link.transport, link.deviceToken) : null,
           subscribe: subscribe(machine.machineId),
           connectionId: link ? `${idOf(link.transport)}:${link.deviceToken}` : "unlinked",

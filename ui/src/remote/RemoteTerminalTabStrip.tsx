@@ -28,6 +28,9 @@ type StripContext = {
   readonly worktreeSlug: string | null;
   readonly worktreeLabel: string | null;
   readonly activeMachineId: string | null;
+  /** The session the view shows. An account selection records the session id as the active tab,
+      which never equals a desktop pane's own id, so a pane showing that session is the active one. */
+  readonly activeSessionId?: string | null;
 };
 
 function ariaLabel(label: string, foreignWorktree: string | null, activity: RemoteInventoryActivityState | null) {
@@ -57,13 +60,16 @@ function paneTab(tab: RemoteTerminalTabInfo, active: boolean, contextLabel: stri
  */
 export function stripTabs(inventory: RemoteInventoryModel, activeTabId: string | null, context: StripContext): RemoteStripTab[] {
   const tabs: RemoteStripTab[] = [];
+  const activeSessionId = context.activeSessionId ?? null;
+  const paneActive = (pane: RemoteTerminalTabInfo) =>
+    pane.id === activeTabId || (activeSessionId !== null && pane.sessionId === activeSessionId);
   for (const project of inventory.projects) {
     const machineMatches = context.activeMachineId === null || project.machineId === null || project.machineId === context.activeMachineId;
     for (const worktree of project.worktrees) {
       const current = machineMatches && worktree.workspaceId === context.workspaceId && (worktree.slug ?? null) === (context.worktreeSlug ?? null);
       for (const entry of worktree.entries) {
-        if (entry.kind === "pane") tabs.push(paneTab(entry.tab, entry.tab.id === activeTabId, context.worktreeLabel));
-        else if (entry.pane) tabs.push(paneTab(entry.pane, entry.pane.id === activeTabId, context.worktreeLabel));
+        if (entry.kind === "pane") tabs.push(paneTab(entry.tab, paneActive(entry.tab), context.worktreeLabel));
+        else if (entry.pane) tabs.push(paneTab(entry.pane, paneActive(entry.pane), context.worktreeLabel));
         else if (current) {
           tabs.push({
             key: entry.key,
@@ -80,7 +86,7 @@ export function stripTabs(inventory: RemoteInventoryModel, activeTabId: string |
       }
     }
   }
-  for (const tab of inventory.orphanPanes) tabs.push(paneTab(tab, tab.id === activeTabId, context.worktreeLabel));
+  for (const tab of inventory.orphanPanes) tabs.push(paneTab(tab, paneActive(tab), context.worktreeLabel));
   return tabs;
 }
 

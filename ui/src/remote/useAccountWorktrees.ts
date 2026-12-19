@@ -17,6 +17,7 @@ import { TunnelError, type TunnelResponse, type TunnelTransport } from "./attach
 import { suggestDeviceName } from "./deviceIdentity";
 import { userFacingCode, userFacingError } from "./userFacingError";
 import { getOrCreateInstallationId } from "../lib/storageKeys";
+import { isOpaqueMachineId, machineDisplayLabel } from "../lib/machineLabel";
 import { type RemoteContextOption } from "./RemoteSessionList";
 import {
   applySessionActivity,
@@ -563,7 +564,7 @@ export function useAccountWorktrees(
           (p) => p.availability === "ready" && p.workspaceId && p.workspaceId.trim().length > 0,
         );
 
-        const machineName = machine.displayName || machine.machineId;
+        const machineName = machineDisplayLabel(machine);
         const projectLabels = Object.fromEntries(workspaceLabelsFromCatalog(projsData));
         const projectRepoRoots: Record<string, string> = {};
         for (const project of projsData.projects ?? []) {
@@ -1083,7 +1084,12 @@ export function useAccountWorktrees(
   for (const machine of machines) {
     const status = machineStatuses[machine.machineId];
     if (!status) continue;
-    const machineName = status.machine.displayName || machine.displayName || machine.machineId;
+    const machineName = machineDisplayLabel({
+      machineId: machine.machineId,
+      // The live status names the machine first; the account record stands in when it cannot.
+      displayName: [status.machine.displayName, machine.displayName].find((name) => name && !isOpaqueMachineId(name)) ?? null,
+      platform: status.machine.platform || machine.platform,
+    });
     const machinePlatform = status.machine.platform || machine.platform || "remote";
     const machineOnline = status.machine.online !== false;
     /* Snapshot options describe worktrees; session rows are rebuilt from the live

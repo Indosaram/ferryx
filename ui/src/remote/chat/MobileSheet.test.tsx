@@ -168,6 +168,27 @@ describe("MobileSheet", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
+  it("keeps the close button out of the drag surface so a tap on it is never eaten", () => {
+    const onOpenChange = vi.fn();
+    render(<MobileSheet open onOpenChange={onOpenChange} title="Actions" ariaLabel="Actions" testId="sheet" />);
+
+    const close = screen.getByRole("button", { name: "Close Actions" });
+    // touch-action is intersected down the tree: no ancestor inside the sheet may pin it to none.
+    for (let node: HTMLElement | null = close; node && node !== document.body; node = node.parentElement) {
+      expect(node.style.touchAction).not.toBe("none");
+    }
+    // A press that wanders on the X stays a tap: no drag starts and the click still closes.
+    const dialog = screen.getByRole("dialog", { name: "Actions" });
+    fireEvent.pointerDown(close, { clientX: 100, clientY: 450, button: 0 });
+    fireEvent.pointerMove(close, { clientX: 100, clientY: 480 });
+    fireEvent.pointerUp(close, { clientX: 100, clientY: 480 });
+    expect(dialog.style.transform).toBe("");
+    fireEvent.click(close);
+    expect(onOpenChange).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect((screen.getByTestId("sheet-handle").querySelector("h2") as HTMLElement).style.touchAction).toBe("none");
+  });
+
   it("moves focus into the sheet on open and restores it to the trigger on close", () => {
     render(<FocusHarness />);
 

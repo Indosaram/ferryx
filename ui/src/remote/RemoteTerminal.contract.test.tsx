@@ -718,6 +718,42 @@ describe("remote terminal grid contract", () => {
     view.unmount();
   });
 
+  it("reads a live session the redial finds expired as exited when the host sent no exit frame", async () => {
+    // Given: a live terminal on a host that closes an exited shell's socket without `exit`.
+    vi.useFakeTimers();
+    const sockets: MockWebSocket[] = [];
+    const createWebSocket = vi.fn((): MockWebSocket | Promise<never> => {
+      if (sockets.length > 0) return Promise.reject(new TunnelError("SESSION_EXPIRED", "gone", 410));
+      const ws = new SynchronousCloseWebSocket("mock://machine-silent-exit");
+      sockets.push(ws);
+      return ws;
+    });
+    const sessionId = "machine-silent-exit";
+    const onBack = vi.fn();
+    const view = render(
+      <RemoteTerminal sessionId={sessionId} token="unused" isAccountSession daemonEpoch="7" onBack={onBack} createWebSocket={createWebSocket} />,
+    );
+    await sockets[0].waitForHandlers();
+    act(() => sockets[0].onmessage?.({ data: JSON.stringify({ type: "grid", cols: 80, rows: 20, cursor: hiddenCursor, lines: [] }) }));
+
+    // When: the socket closes and the redial is refused because the session is gone.
+    await act(async () => {
+      sockets[0].onclose?.();
+      await vi.advanceTimersByTimeAsync(20000);
+    });
+
+    // Then: the exited copy and its Back to chat card, never the expired copy, and no more dials.
+    expect(createWebSocket.mock.calls.length).toBeGreaterThanOrEqual(2);
+    const dials = createWebSocket.mock.calls.length;
+    expect(screen.getByTestId("remote-terminal-outcome")).toHaveTextContent("This terminal has exited.");
+    expect(screen.getByTestId("remote-terminal-outcome")).not.toHaveTextContent(/expired/i);
+    fireEvent.click(screen.getByTestId("remote-terminal-exit-back"));
+    expect(onBack).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+    expect(createWebSocket).toHaveBeenCalledTimes(dials);
+    view.unmount();
+  });
+
   it("offers Back to chat on a finished shell and leaves the terminal alone", async () => {
     const sockets: MockWebSocket[] = [];
     const createWebSocket = vi.fn(() => {
@@ -1069,6 +1105,44 @@ describe("remote terminal grid contract", () => {
     expect(consoleErrorSpy).toHaveBeenCalledWith(
       expect.stringContaining("daemonEpoch is missing for session session-unknown-epoch"),
     );
+  });
+
+  it("asks the caller for a missing epoch instead of failing the route, and attaches once it arrives", async () => {
+    const createWebSocket = vi.fn((_path: string) => new MockWebSocket("mock://epoch-late"));
+    const onTransportFailure = vi.fn();
+    const onEpochUnknown = vi.fn();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const view = render(
+      <RemoteTerminal
+        sessionId="session-late-epoch"
+        token="token-unused"
+        isAccountSession
+        createWebSocket={createWebSocket}
+        onTransportFailure={onTransportFailure}
+        onEpochUnknown={onEpochUnknown}
+      />,
+    );
+
+    await waitFor(() => expect(onEpochUnknown).toHaveBeenCalledWith("session-late-epoch"));
+    expect(onTransportFailure).not.toHaveBeenCalled();
+    expect(createWebSocket).not.toHaveBeenCalled();
+
+    // The caller resolves it (a Sessions-sheet pick of a desktop pane): the same mount dials.
+    view.rerender(
+      <RemoteTerminal
+        sessionId="session-late-epoch"
+        token="token-unused"
+        isAccountSession
+        daemonEpoch="9"
+        createWebSocket={createWebSocket}
+        onTransportFailure={onTransportFailure}
+        onEpochUnknown={onEpochUnknown}
+      />,
+    );
+    await waitFor(() => expect(createWebSocket).toHaveBeenCalledTimes(1));
+    expect(String(createWebSocket.mock.calls[0]?.[0])).toContain("daemonEpoch=9");
+    view.unmount();
   });
 
   it("reports whether a socket opened or closed before opening", () => {

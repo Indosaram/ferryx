@@ -6,6 +6,7 @@
 import { useState } from 'react';
 
 import { cn } from '../../lib/cn';
+import { isOpaqueMachineId } from '../../lib/machineLabel';
 import { leaseNotices, type SupervisorHubState } from '../../lib/supervisorModel';
 
 /** What an Adopt answers: the desktop IPC and the remote route both fit. */
@@ -75,6 +76,18 @@ export function LeaseNotices({ hub, here, touch }: { hub: SupervisorHubState; he
   );
 }
 
+/**
+ * The hosts goals name that this computer cannot map, as a person reads them. Most arrive as
+ * `unmapped:<relay host url>` keys, which name nothing on screen: those are only counted.
+ */
+export function unmappedHostsText(unmapped: readonly string[]): string {
+  const named = unmapped.filter((host) => !isOpaqueMachineId(host));
+  const unnamed = unmapped.length - named.length;
+  if (named.length === 0) return unnamed === 1 ? 'a computer' : `${unnamed} computers`;
+  const others = unnamed === 0 ? [] : [unnamed === 1 ? '1 other' : `${unnamed} others`];
+  return `${unmapped.length === 1 ? 'a computer' : 'computers'} (${[...named, ...others].join(', ')})`;
+}
+
 export type StandbyCardProps = {
   hub: SupervisorHubState;
   /** This computer's name in the text: "This computer" on the desktop, the machine label on the phone. */
@@ -114,7 +127,7 @@ export function StandbyCard({ hub, here, fallbackHolder, adoptArchived, touch, m
       ) : null}
       {unmapped.length > 0 ? (
         <p data-testid="supervisor-standby-unmapped">
-          Some goals name a computer {here} does not know ({unmapped.join(', ')}). They stay held until it is paired.
+          Some goals name {unmappedHostsText(unmapped)} {here} does not know. They stay held until it is paired.
         </p>
       ) : null}
       {adoptable.length > 0 ? (
@@ -123,7 +136,11 @@ export function StandbyCard({ hub, here, fallbackHolder, adoptArchived, touch, m
             <li key={goal.goalId} data-testid="supervisor-adoptable-goal" data-goal-id={goal.goalId} className="flex min-w-0 items-center gap-2">
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-foreground">{goal.title}</span>
-                <span className="block truncate">Adoptable from {goal.fromMachine || here}</span>
+                <span className="block truncate">
+                  {/* A source named by a raw relay host id is only "another computer" to a person. */}
+                  Adoptable from{' '}
+                  {!goal.fromMachine ? here : isOpaqueMachineId(goal.fromMachine) ? 'another computer' : goal.fromMachine}
+                </span>
               </span>
               {adoptArchived ? (
                 <button

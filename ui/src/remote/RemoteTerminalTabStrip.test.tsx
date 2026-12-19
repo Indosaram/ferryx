@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { RemoteTerminalTabStrip, type RemoteStripTab } from "./RemoteTerminalTabStrip";
+import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
 import type { RemoteTerminalTabInfo } from "./RemoteSessionList";
 
 function tab(key: string, overrides: Partial<RemoteStripTab> = {}): RemoteStripTab {
@@ -74,5 +74,24 @@ describe("RemoteTerminalTabStrip", () => {
     // Then: no "? / N" placeholder is rendered
     expect(screen.queryByText(/\?\s*\/\s*2/)).toBeNull();
     expect(screen.queryByLabelText(/Terminal position/)).toBeNull();
+  });
+});
+
+describe("stripTabs", () => {
+  const panes: RemoteTerminalTabInfo[] = [
+    { id: "leaf-1", label: "maho code - ferryx", sessionId: "sess-1" },
+    { id: "leaf-2", label: "Terminal", sessionId: "sess-2" },
+  ];
+  const context = { workspaceId: "ws", worktreeSlug: null, worktreeLabel: "main", activeMachineId: null };
+
+  it("marks the pane showing the attached session active when the active tab is a session id", () => {
+    // An account pick records the session id as the active tab; desktop panes carry their own ids.
+    const tabs = stripTabs({ projects: [], orphanPanes: panes }, "sess-2", { ...context, activeSessionId: "sess-2" });
+    expect(tabs.map((entry) => entry.active)).toEqual([false, true]);
+  });
+
+  it("still marks a pane active by its own id", () => {
+    const tabs = stripTabs({ projects: [], orphanPanes: panes }, "leaf-1", context);
+    expect(tabs.map((entry) => entry.active)).toEqual([true, false]);
   });
 });

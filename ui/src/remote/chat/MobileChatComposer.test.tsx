@@ -11,6 +11,7 @@ import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, fireEvent } from "@testing-library/react";
 import { MobileChatComposer } from "./MobileChatComposer";
+import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
 import type { ReferenceFileReceipt } from "./referenceTypes";
 
 function stagedFile(overrides: Partial<ReferenceFileReceipt> = {}): ReferenceFileReceipt {
@@ -600,5 +601,43 @@ describe("composer capabilities and dictation", () => {
     late?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: "nope" }, length: 1 }] });
     expect(onValueChange).not.toHaveBeenCalledWith(expect.stringContaining("nope"));
     expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("shows one mic: a talk button that cannot run stays out beside dictation", () => {
+    class FakeSpeech {
+      continuous = false;
+      interimResults = false;
+      onresult: ((event: unknown) => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      onend: (() => void) | null = null;
+      start() {}
+      stop() {}
+      abort() {}
+    }
+    (window as { SpeechRecognition?: unknown }).SpeechRecognition = FakeSpeech;
+    const port = {
+      status: async () => null,
+      record: async () => null,
+      transcribe: async () => "",
+      speak: async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 }),
+      play: async () => undefined,
+      stopRecording: () => undefined,
+      stopPlayback: () => undefined,
+    } as unknown as VoiceConversationProps["port"];
+    const unavailable = {
+      port,
+      host: { send: () => "" },
+      status: { available: false, reason: "Voice is not configured on this hub." },
+    } as unknown as VoiceConversationProps;
+    const view = render(<MobileChatComposer onSend={vi.fn()} voiceConversation={unavailable} />);
+    expect(screen.getByTestId("dictation-mic-button")).toBeInTheDocument();
+    expect(screen.queryByTestId("voice-conversation-button")).not.toBeInTheDocument();
+
+    // A hub that can talk keeps its button, drawn as a waveform rather than a second mic.
+    const ready = { ...unavailable, status: { ...unavailable.status, available: true, reason: null } } as VoiceConversationProps;
+    view.rerender(<MobileChatComposer onSend={vi.fn()} voiceConversation={ready} />);
+    const talk = screen.getByTestId("voice-conversation-button");
+    expect(talk.querySelector(".lucide-mic")).toBeNull();
+    expect(screen.getAllByRole("button").filter((button) => button.querySelector(".lucide-mic"))).toHaveLength(1);
   });
 });

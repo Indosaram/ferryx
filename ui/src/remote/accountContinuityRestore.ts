@@ -1,3 +1,4 @@
+import { machineDisplayLabel } from "../lib/machineLabel";
 import type { AccountContinuityPointer, AccountLastSelectedTarget } from "./accountSession";
 import { isPathWithinWorktree } from "./remoteSessionInventory";
 import type { AccountWorktreeOption, UseAccountWorktreesResult } from "./useAccountWorktrees";
@@ -108,6 +109,6 @@ export function resolveWaitingLastTarget(
   const status = discovery.machineStatuses[target.machineId]?.status;
   const offline = !machine.online || status === "offline";
   return offline || status === "error"
-    ? { ...target, machineName: machine.displayName || "Your computer", offline }
+    ? { ...target, machineName: machineDisplayLabel(machine), offline }
     : null;
 }

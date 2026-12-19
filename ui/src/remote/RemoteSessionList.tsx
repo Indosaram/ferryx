@@ -479,6 +479,16 @@ export function contextName(context: Pick<RemoteContext, "workspaceId" | "worktr
   return worktree ? `${workspace} / ${worktree}` : workspace;
 }
 
+/**
+ * The workspace as a person reads it, or null when its id is an opaque handle (an SSH-host
+ * project's `ssh:<hash>`, a paired daemon's `daemon:<id>`): those are named by their checkout.
+ */
+export function workspaceDisplayLabel(workspaceId: string | null | undefined): string | null {
+  const id = workspaceId?.trim();
+  if (!id || id.startsWith("ssh:") || id.startsWith("daemon:")) return null;
+  return id;
+}
+
 export function getRemoteDocumentTitle(model: RemoteWorkspaceModel): string {
   if (!model.context.activeTerminal && (!model.context.terminalTabs || model.context.terminalTabs.length === 0)) {
     return "Ferryx";
@@ -866,6 +876,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
       worktreeSlug: model.context.worktreeSlug,
       worktreeLabel: model.context.worktreeLabel,
       activeMachineId,
+      activeSessionId: model.context.activeTerminal?.sessionId ?? null,
     }),
     [activeMachineId, inventory, model.context],
   );

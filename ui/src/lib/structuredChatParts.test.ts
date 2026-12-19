@@ -195,12 +195,16 @@ describe("structured stream as workspace messages", () => {
     ]);
   });
 
-  it("falls back to the last notice or tool summary when an assistant run has no prose", () => {
+  it("draws an error once, as its notice part, not again as the message body", () => {
     const messages = structuredChatMessages([
       at(1, { turnId: "t1", type: "userMessage", text: "go" }),
-      at(2, { turnId: "t1", type: "error", message: "provider died" }),
+      at(2, { turnId: "t1", type: "error", message: "You've hit your weekly limit" }),
     ]);
-    expect(messages[1].content).toBe("provider died");
+    expect(messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+    expect(messages[1].content).toBe("");
+    expect(messages[1].referenceParts).toEqual([
+      { kind: "notice", text: "You've hit your weekly limit", source: "error" },
+    ]);
   });
 
   it("draws no empty assistant bubble for a run that has nothing to show", () => {
@@ -360,7 +364,7 @@ describe("structured capabilities as composer controls", () => {
     slashCommands: ["/compact"],
   };
 
-  it("lights up models, efforts, permissions and slash commands", () => {
+  it("lights up models, efforts and slash commands", () => {
     const composer = structuredComposerCapabilities(
       { ...capabilities, permissionModes: [...capabilities.permissionModes] },
       { model: "gpt-5", permissionMode: "supervised" },
@@ -371,12 +375,9 @@ describe("structured capabilities as composer controls", () => {
       choices: [{ id: "gpt-5", label: "GPT-5", efforts: ["low", "high"] }],
       apply: "command",
     });
-    expect(composer?.options[0]).toMatchObject({
-      id: STRUCTURED_CONTROL_PERMISSION_ID,
-      values: ["supervised", "full-access"],
-      current: "supervised",
-      apply: "command",
-    });
+    // Permission modes reach the composer once, as the lane's permissionControl: an option row
+    // here drew a second picker over the same setting.
+    expect(composer?.options).toEqual([]);
     expect(composer?.slashCommands).toEqual([{ name: "/compact", description: null }]);
     expect(composer?.followUp).toEqual({ queue: true, steer: true });
   });
@@ -388,10 +389,7 @@ describe("structured capabilities as composer controls", () => {
     expect(structuredComposerCapabilities(null, {})).toBeNull();
   });
 
-  it("draws no permission picker for an agent that advertises no permission mode", () => {
-    const composer = structuredComposerCapabilities({ ...capabilities, permissionModes: [] }, {});
-    expect(composer?.options).toEqual([]);
-  });
+
 
   it("maps a control change to the settings it asks for", () => {
     expect(structuredSettingsForControl({ controlId: "model", valueId: "gpt-5" })).toEqual({ model: "gpt-5" });

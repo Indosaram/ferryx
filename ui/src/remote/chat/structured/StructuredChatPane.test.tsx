@@ -94,7 +94,10 @@ describe("StructuredChatPane", () => {
     expect(screen.getByText("STRUCTURED_USER_MARKER")).toBeInTheDocument();
     // the composer's model and permission controls are armed from the session's settings
     await waitFor(() => expect(screen.getByTestId("composer-model-control")).toHaveValue("gpt-5"));
-    expect(screen.getByTestId("composer-option-permissionMode")).toHaveValue("supervised");
+    expect(screen.getByTestId("composer-permission-control")).toHaveValue("supervised");
+    // one permission picker: the composer's own, not a second generic option row
+    expect(screen.queryByTestId("composer-option-permissionMode")).toBeNull();
+    expect(screen.getAllByRole("combobox").filter((select) => /full-access/.test(select.textContent ?? ""))).toHaveLength(1);
   });
 
   it("mounts the approval card for a pending request and answers it with the picked decision", async () => {

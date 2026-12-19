@@ -873,7 +873,7 @@ const MobileChatWorkspaceBody: React.FC<
         aria-busy={isRunning}
         className="messages-timeline-scroll flex-1 min-h-0 overflow-y-auto px-3 pt-4 pb-14 overscroll-contain select-text sm:px-5"
       >
-        <div className="mx-auto w-full max-w-[60rem] space-y-3.5">
+        <div className="mx-auto flex min-h-full w-full max-w-[60rem] flex-col space-y-3.5">
         {warnings && warnings.length > 0 ? (
           <div
             data-testid="chat-history-warning"
@@ -899,9 +899,12 @@ const MobileChatWorkspaceBody: React.FC<
           />
         ) : null}
         {!hasMessages ? (
+          /* Centered in the room the stream really has. A viewport-height floor (40vh) ignores the
+             soft keyboard, which shrinks the visual viewport but not vh, and pushed the heading
+             below the composer; as a flex filler it starts at the top once room runs out. */
           <div
             data-testid="chat-empty-state"
-            className="mx-auto flex min-h-[40vh] w-full max-w-2xl flex-col items-center justify-center gap-6 px-1 my-auto select-text"
+            className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-center gap-6 px-1 select-text"
           >
             {/* t3code's DraftHeroProjectHeading: one question naming the project, centered. */}
             <div data-testid="chat-draft-hero" className="w-full text-center">
@@ -916,12 +919,12 @@ const MobileChatWorkspaceBody: React.FC<
                 )}
               </h1>
               <div className="mt-3 w-full space-y-1 border-l border-chat-border pl-3 text-left">
-                {workspaceLabel ? (
+                {workspaceLabel || worktreeLabel ? (
                   <div
                     data-testid="chat-empty-context"
                     className="font-mono text-xs text-chat-foreground-secondary truncate"
                   >
-                    {`${workspaceLabel}${worktreeLabel ? ` · ${worktreeLabel}` : ""}`}
+                    {[workspaceLabel, worktreeLabel].filter(Boolean).join(" · ")}
                   </div>
                 ) : null}
                 <p className="text-sm text-chat-foreground">

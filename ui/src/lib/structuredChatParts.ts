@@ -10,8 +10,6 @@
 import type { MobileChatMessageProps } from "../remote/chat/MobileChatMessage";
 import type {
   ReferenceComposerCapabilities,
-  ReferenceComposerOption,
-  ReferenceComposerOptionApply,
   ReferencePart,
   ReferencePrompt,
   ReferenceToolStatus,
@@ -153,9 +151,11 @@ export function structuredChatMessages(parts: readonly StructuredPart[]): Mobile
     const referenceParts = run
       .map(structuredPartToReferencePart)
       .filter((part): part is ReferencePart => part !== null);
-    const content = messageBody(run) || (runIsUser ? "" : summaryText(referenceParts));
+    // The body is the agent's prose only. A notice (an error such as a usage limit, a plan) draws
+    // as its own part; copying it into the body as well showed the same message twice.
+    const content = messageBody(run);
     // A run of nothing drawable (an open approval, a usage total) would draw an empty assistant
-    // bubble. `referenceParts` stays as-is so a tool call or diff still shows without prose.
+    // bubble. `referenceParts` stays as-is so a tool call, diff or notice still shows without prose.
     if (content.length === 0 && (runIsUser || referenceParts.length === 0)) {
       run = [];
       return;
@@ -194,19 +194,6 @@ export function structuredChatMessages(parts: readonly StructuredPart[]): Mobile
   }
   flush();
   return messages;
-}
-
-/**
- * A one-line body for an assistant run that carried no assistant prose of its own. Only a notice
- * qualifies: a tool or diff part already draws as its own card, so repeating its summary here
- * would say the same thing twice.
- */
-function summaryText(referenceParts: readonly ReferencePart[]): string {
-  for (let index = referenceParts.length - 1; index >= 0; index -= 1) {
-    const part = referenceParts[index];
-    if (part.kind === "notice") return part.text;
-  }
-  return "";
 }
 
 /** The turn a `turnId` names, as the workspace's per-message parts. */
@@ -263,6 +250,20 @@ export function structuredChatRunning(parts: readonly StructuredPart[]): boolean
       // Unreachable: `lastReadableTail` never hands back a part that says nothing about a turn.
       return false;
   }
+}
+
+/**
+ * Has the stream already closed the turn the gateway names as active?
+ *
+ * `SessionSummary.activeTurnId` is a snapshot, and an older desktop keeps naming a turn after it
+ * ended (a usage limit error, a final usage total), which left Stop and Interrupt up after the
+ * reply. The turn's own terminal part is the later word: once its newest readable part is a
+ * usage total or an error, the turn is over whatever the summary still says. A turn with no part
+ * yet is not closed - that is exactly the turn only the gateway can see.
+ */
+export function structuredTurnClosed(parts: readonly StructuredPart[], turnId: string): boolean {
+  const tail = lastReadableTail(parts.filter((part) => part.turnId === turnId));
+  return tail !== null && (tail.type === "usage" || tail.type === "error");
 }
 
 /**
@@ -347,35 +348,21 @@ export function structuredApprovalDecisionFor(index: number): "accept" | "accept
   }
 }
 
-function optionApply(): ReferenceComposerOptionApply {
-  return "command";
-}
-
 /**
- * The structured capabilities as the composer's control model: models with their efforts, the
- * permission modes as one option, and the agent's slash commands. Each apply is `command`
- * because the lane really does PUT `/settings` (or send the command text), unlike the
- * reference's `start-only`/`agent-picker` paths.
+ * The structured capabilities as the composer's control model: models with their efforts and the
+ * agent's slash commands. Each apply is `command` because the lane really does PUT `/settings`
+ * (or send the command text), unlike the reference's `start-only`/`agent-picker` paths.
+ *
+ * The permission modes are not an option row here: the lane hands them to the composer as its
+ * `permissionControl` (structuredChatControls.ts), and listing them twice drew two permission
+ * pickers over one setting - the rule `composerControlsFromCapabilities` already keeps for the
+ * terminal chat (workspace/seams.ts).
  */
 export function structuredComposerCapabilities(
   capabilities: StructuredCapabilities | null,
   settings: StructuredSessionSettings,
 ): ReferenceComposerCapabilities | null {
   if (capabilities === null) return null;
-  // referenceTypes.ts:302 - "Missing models, options, or slash entries hide that UI." An agent
-  // that advertises no permission modes gets no permission picker: offering the four the store
-  // knows would let the user pick a mode this provider never claimed.
-  const modes = STRUCTURED_PERMISSION_MODES.filter((mode) => capabilities.permissionModes.includes(mode));
-  const permission: ReferenceComposerOption | null =
-    modes.length === 0
-      ? null
-      : {
-          id: STRUCTURED_CONTROL_PERMISSION_ID,
-          label: "Permissions",
-          values: modes,
-          current: settings.permissionMode ?? null,
-          apply: optionApply(),
-        };
   const models =
     capabilities.models.length === 0
       ? null
@@ -390,7 +377,7 @@ export function structuredComposerCapabilities(
         };
   return {
     models,
-    options: permission === null ? [] : [permission],
+    options: [],
     slashCommands: capabilities.slashCommands.map((name) => ({ name, description: null })),
     followUp: { queue: true, steer: capabilities.steer },
   };

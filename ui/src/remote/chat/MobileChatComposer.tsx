@@ -82,6 +82,7 @@ import {
 } from "./composer/promptStash";
 import { unescapeMarkdownText } from "./composer/markdown";
 import { VoiceConversationButton, type VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
+import { conversationAvailability } from "../../lib/voiceConversation";
 
 export type { ChatAttachment };
 
@@ -2040,7 +2041,12 @@ export const MobileChatComposer = React.forwardRef<
                   <Users aria-hidden="true" className="size-5" />
                 </button>
               ) : null}
-              {voiceConversation ? <VoiceConversationButton {...voiceConversation} /> : null}
+              {/* One mic: with dictation on offer, a talk button that cannot run (voice not set up on
+                  the hub, or its status still unknown) would only sit beside it as a second, dead one. */}
+              {voiceConversation &&
+              (!dictation.available || conversationAvailability(voiceConversation.status) === null) ? (
+                <VoiceConversationButton {...voiceConversation} />
+              ) : null}
 
               {isRunning && (
                 <button

@@ -294,15 +294,23 @@ export function MobileSheet({
           isClosing ? "animate-sheet-out" : "animate-sheet-in",
         )}
       >
-        {/* the grabber and title row are pure drag surface: the browser gets no pan there */}
-        <div data-testid={testId ? `${testId}-handle` : undefined} className="shrink-0" style={{ touchAction: "none" }}>
-          <div aria-hidden="true" className="flex justify-center pt-2">
+        {/* The grabber and the title are pure drag surface: the browser gets no pan there. The close
+            button stays out of it: under a touch-action:none ancestor, or with a gesture armed on
+            it, iOS WebKit drops the tap's click, which left the X dead while a swipe still closed. */}
+        <div data-testid={testId ? `${testId}-handle` : undefined} className="shrink-0">
+          <div aria-hidden="true" className="flex justify-center pt-2" style={{ touchAction: "none" }}>
             <span className="block h-[5px] w-9 rounded-full bg-chat-border" />
           </div>
           <div className="flex items-center justify-between gap-3 py-1 pl-4 pr-2">
-            <h2 className="min-w-0 truncate text-[0.9375rem] font-semibold text-chat-foreground">{title}</h2>
+            <h2
+              className="min-w-0 flex-1 truncate text-[0.9375rem] font-semibold text-chat-foreground"
+              style={{ touchAction: "none" }}
+            >
+              {title}
+            </h2>
             <button
               type="button"
+              data-no-drag-dismiss
               aria-label={closeAriaLabel ?? `Close ${ariaLabel}`}
               title={closeAriaLabel ?? `Close ${ariaLabel}`}
               onClick={() => onOpenChange(false)}
