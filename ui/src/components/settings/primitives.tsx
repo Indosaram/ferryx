@@ -53,7 +53,7 @@ export function SettingsGroup({
         <div className="min-w-0">
           <h3 className="text-[12.5px] font-semibold text-foreground">{title}</h3>
           {description ? (
-            <p className="mt-0.5 text-[11.5px] leading-4 text-muted-foreground">{description}</p>
+            <p className="mt-0.5 text-[12px] leading-4 text-muted-foreground">{description}</p>
           ) : null}
         </div>
         {action ? <div className="flex shrink-0 items-center gap-2">{action}</div> : null}
@@ -86,7 +86,7 @@ export function SettingRow({
       <div className="min-w-0 max-w-[520px]">
         <div className="text-[13px] font-medium leading-[18px] text-foreground">{heading}</div>
         {description ? (
-          <div className="mt-0.5 text-[11.5px] leading-[16px] text-muted-foreground">{description}</div>
+          <div className="mt-0.5 text-[12px] leading-[16px] text-muted-foreground">{description}</div>
         ) : null}
       </div>
       <div className="shrink-0">{children}</div>
@@ -113,7 +113,7 @@ export function SettingField({
       </label>
       {children}
       {description ? (
-        <p className="mt-1.5 text-[11.5px] leading-[16px] text-muted-foreground">{description}</p>
+        <p className="mt-1.5 text-[12px] leading-[16px] text-muted-foreground">{description}</p>
       ) : null}
     </div>
   );
@@ -162,7 +162,7 @@ export const AlertText = forwardRef<
   <p
     ref={ref}
     role={role}
-    className={cn("text-[11.5px] text-destructive", className)}
+    className={cn("text-[12px] text-destructive", className)}
     {...props}
   />
 ));

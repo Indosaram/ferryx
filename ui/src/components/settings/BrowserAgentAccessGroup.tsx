@@ -77,7 +77,7 @@ export function BrowserAgentAccessGroup() {
               </MicroButton>
             </div>
             {controller.grants.length === 0 ? (
-              <p className="mt-1 text-[11.5px] text-muted-foreground">No sites allowed.</p>
+              <p className="mt-1 text-[12px] text-muted-foreground">No sites allowed.</p>
             ) : (
               <ul className="mt-1 space-y-1">
                 {controller.grants.map((grant) => {
@@ -105,7 +105,7 @@ export function BrowserAgentAccessGroup() {
                           {grant.persistent ? ", kept" : ", this session"})
                         </span>
                         {risk === "evalAll" ? (
-                          <span role="note" className="block text-[11.5px] font-medium text-destructive">
+                          <span role="note" className="block text-[12px] font-medium text-destructive">
                             Can run scripts on every website you open. Saved passwords are blocked everywhere while this
                             stays.
                           </span>

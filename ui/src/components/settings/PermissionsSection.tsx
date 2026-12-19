@@ -215,7 +215,7 @@ export function PermissionsSection() {
                   (loading ? "Checking permission status…" : "Allows terminal tools and git worktrees to inspect project files without folder access prompts.")}
               </p>
               {isMacHost && !status?.fullDiskAccess.granted && (
-                <div className="pt-1 flex items-center gap-1.5 text-[11.5px] text-status-warning">
+                <div className="pt-1 flex items-center gap-1.5 text-[12px] text-status-warning">
                   <Info className="size-3.5 shrink-0" />
                   <span>
                     Prevents &ldquo;Ferryx would like to access your Photo Library&rdquo; and Documents/Downloads prompts.
@@ -350,7 +350,7 @@ export function PermissionsSection() {
           <Button
             variant="secondary"
             size="sm"
-            className="h-7 text-[11.5px]"
+            className="h-7 text-[12px]"
             data-testid="rerun-permissions-onboarding"
             onClick={handleRerunOnboarding}
           >

@@ -186,7 +186,7 @@ export function TerminalSection({
             variant="outline"
             size="sm"
             onClick={onUseImported}
-            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11.5px] text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[12px] text-muted-foreground hover:bg-accent hover:text-foreground"
           >
             <RotateCcw className="size-3" />
             Use imported
@@ -196,7 +196,7 @@ export function TerminalSection({
         <div className="px-4 py-3">
           <div className="text-[12.5px] text-muted-foreground">{source}</div>
           {sourcePath ? (
-            <div className="mt-0.5 truncate font-mono text-[11.5px] text-muted-foreground/65">
+            <div className="mt-0.5 truncate font-mono text-[12px] text-muted-foreground/65">
               {sourcePath}
             </div>
           ) : null}
@@ -289,7 +289,7 @@ export function TerminalSection({
             >
               Compress idle scrollback
             </Label>
-            <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+            <div className="mt-0.5 text-[12px] text-muted-foreground">
               Compresses older scrollback in memory while a terminal is idle. History stays fully searchable.
             </div>
           </div>
@@ -344,7 +344,7 @@ export function TerminalSection({
               >
                 macOS Option as Alt
               </Label>
-              <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+              <div className="mt-0.5 text-[12px] text-muted-foreground">
                 Maps the Option key to terminal Meta/Alt behavior.
               </div>
             </div>

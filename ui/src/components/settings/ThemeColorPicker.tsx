@@ -78,7 +78,7 @@ export const ThemeColorField = memo(function ThemeColorField({
               setText(value);
             }
           }}
-          className={`h-7 w-[112px] rounded border bg-background px-2 font-mono text-[11.5px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+          className={`h-7 w-[112px] rounded border bg-background px-2 font-mono text-[12px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
             invalid ? "border-destructive" : "border-input"
           }`}
         />

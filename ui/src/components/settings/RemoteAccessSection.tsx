@@ -181,7 +181,7 @@ export function PairingInviteQr({ result, testId = "pairing-invite-qr" }: {
         />
       ) : null}
       {result.omittedHintCount > 0 ? (
-        <p data-testid={`${testId}-omitted`} className="text-[11.5px] text-muted-foreground">
+        <p data-testid={`${testId}-omitted`} className="text-[12px] text-muted-foreground">
           Some network shortcuts were left out of the QR code. The phone will refresh its routes after connecting.
         </p>
       ) : null}
@@ -253,7 +253,7 @@ export function PairDeviceCard({ disabled, className = "mt-8 space-y-3", onMinte
     <section aria-label="Pair a device" className={className}>
       <h3 className="text-[12.5px] font-semibold">Pair a device</h3>
       <Card className="space-y-3 rounded-lg border border-border bg-card p-3 shadow-none">
-        <p className="text-[11.5px] text-muted-foreground">
+        <p className="text-[12px] text-muted-foreground">
           Open Ferryx on your phone or browser and enter this code. Choose what the device may do.
         </p>
         <SegmentedControl<PairingRole>
@@ -269,16 +269,16 @@ export function PairDeviceCard({ disabled, className = "mt-8 space-y-3", onMinte
             <span data-testid="pair-device-code" className="font-mono text-[22px] tracking-[0.3em] text-foreground">
               {pairing.code}
             </span>
-            <span data-testid="pair-device-countdown" role="timer" className="text-[11.5px] text-muted-foreground">
+            <span data-testid="pair-device-countdown" role="timer" className="text-[12px] text-muted-foreground">
               Expires in {formatCountdown(remaining)}
             </span>
-            <span data-testid="pair-device-role" data-role={pairing.role} className="text-[11.5px] text-muted-foreground">
+            <span data-testid="pair-device-role" data-role={pairing.role} className="text-[12px] text-muted-foreground">
               Grants: {ROLE_OPTIONS.find((option) => option.value === pairing.role)?.label}
             </span>
           </div>
         ) : null}
         {inviteQr ? <PairingInviteQr result={inviteQr} /> : null}
-        {expired ? <p className="text-[11.5px] text-muted-foreground">This code has expired.</p> : null}
+        {expired ? <p className="text-[12px] text-muted-foreground">This code has expired.</p> : null}
         {error ? <AlertText>{error}</AlertText> : null}
         {!pairing || expired ? (
           <Button type="button" variant="outline" size="sm" disabled={disabled || busy} onClick={() => void mint()}>
@@ -345,7 +345,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
         <div className="space-y-1 border-b border-border/40 py-3">
           <div className="text-[13px] font-medium text-foreground">Excluded devices</div>
           {controlDevices.length === 0 ? (
-            <p className="text-[11.5px] text-muted-foreground">No paired devices with a Control grant.</p>
+            <p className="text-[12px] text-muted-foreground">No paired devices with a Control grant.</p>
           ) : (
             <ul aria-label="Agent control devices" className="space-y-1">
               {controlDevices.map((dev) => {
@@ -373,11 +373,11 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
         <div className="space-y-1 py-3">
           <div className="text-[13px] font-medium text-foreground">Recent activity</div>
           {settings.audit.length === 0 ? (
-            <p className="text-[11.5px] text-muted-foreground">No agent control activity yet.</p>
+            <p className="text-[12px] text-muted-foreground">No agent control activity yet.</p>
           ) : (
             <ol aria-label="Agent control audit" className="max-h-64 space-y-1 overflow-y-auto">
               {settings.audit.slice(0, 50).map((record, index) => (
-                <li key={`${record.atMs}-${index}`} className="font-mono text-[11.5px] text-muted-foreground">
+                <li key={`${record.atMs}-${index}`} className="font-mono text-[12px] text-muted-foreground">
                   {new Date(record.atMs).toLocaleString()} {record.deviceId} {record.op}
                   {record.sessionId ? ` ${record.sessionId}` : ""} {record.code}
                   {record.text ? ` "${record.text}"` : ""}
@@ -411,7 +411,7 @@ function GatewayReadiness({ status }: { readonly status: RemoteGatewayStatus }) 
       return unreachable;
     }
   }
-  return <Badge variant="secondary" role="status" className={`mb-4 text-[11.5px] ${ready ? "text-status-success" : "text-status-warning"}`}>{label}</Badge>;
+  return <Badge variant="secondary" role="status" className={`mb-4 text-[12px] ${ready ? "text-status-success" : "text-status-warning"}`}>{label}</Badge>;
 }
 
 /** hideTitle: the embedding container already shows the "Access to This Machine" title. */
@@ -533,10 +533,10 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false, pa
       {actionError ? (
         <Alert
           variant="destructive"
-          className="mb-4 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[11.5px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
+          className="mb-4 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
         >
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <AlertDescription className="text-[11.5px] leading-normal">{actionError}</AlertDescription>
+          <AlertDescription className="text-[12px] leading-normal">{actionError}</AlertDescription>
         </Alert>
       ) : null}
       {status?.enabled ? (
@@ -577,7 +577,7 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false, pa
         <div className="flex flex-col gap-2 border-b border-border/40 py-3 last:border-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
           <div className="max-w-[480px] space-y-0.5">
             <div className="text-[13px] font-medium text-foreground">Relay / Signaling Server URL</div>
-            <p className="text-[11.5px] text-muted-foreground">
+            <p className="text-[12px] text-muted-foreground">
               Use an HTTPS URL for your own relay. Apply it to this machine; sign in to the same account origin separately to find its machines.
             </p>
           </div>
@@ -654,12 +654,12 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false, pa
                       variant="secondary"
                       data-testid="device-access-scope"
                       data-scope={dev.accessScope ?? "mirror"}
-                      className="rounded bg-muted px-1.5 py-0.5 text-[11.5px] text-muted-foreground shadow-none"
+                      className="rounded bg-muted px-1.5 py-0.5 text-[12px] text-muted-foreground shadow-none"
                     >
                       {dev.accessScope === "machine" ? "Paired machine" : "Mirror"}
                     </Badge>
                   </div>
-                  <div className="text-[11.5px] text-muted-foreground">
+                  <div className="text-[12px] text-muted-foreground">
                     {dev.lastSeenAt ? `Last active ${new Date(dev.lastSeenAt).toLocaleString()}` : `Device ID: ${dev.id}`}
                   </div>
                   <SegmentedControl<DevicePermission>

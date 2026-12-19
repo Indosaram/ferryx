@@ -132,9 +132,9 @@ export function MachineRow({ rowKey, name, actionName, kindLabel, pathChip, stat
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="truncate text-[13px] font-medium text-foreground">{name}</span>
-          <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[11.5px]">{kindLabel}</Badge>
+          <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[12px]">{kindLabel}</Badge>
           <MachineStatusLabel status={status} title={statusTitle} />
-          <span className="shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 text-[11.5px] text-muted-foreground">{pathChip}</span>
+          <span className="shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 text-[12px] text-muted-foreground">{pathChip}</span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {primary ? (
@@ -199,15 +199,15 @@ export function CloudMachineRow({ name, provider, state, sandboxId, transport, o
       <div className="min-w-0 space-y-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="truncate text-[13px] font-medium text-foreground">{name}</span>
-          <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[11.5px]" data-testid="cloud-provider-badge">{`cloud:${provider}`}</Badge>
+          <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[12px]" data-testid="cloud-provider-badge">{`cloud:${provider}`}</Badge>
           <span role="status" data-code={state} className={`text-[12.5px] font-medium ${stateClass}`}>
             {state}
           </span>
           {transport ? (
-            <span className="shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 text-[11.5px] text-muted-foreground">{transport}</span>
+            <span className="shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 text-[12px] text-muted-foreground">{transport}</span>
           ) : null}
         </div>
-        <p className="truncate text-[11.5px] text-muted-foreground">{sandboxId}</p>
+        <p className="truncate text-[12px] text-muted-foreground">{sandboxId}</p>
       </div>
       {onDelete ? (
         <MicroButton

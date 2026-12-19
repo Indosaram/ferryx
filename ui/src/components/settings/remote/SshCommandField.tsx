@@ -48,7 +48,7 @@ export function SshCommandField({ disabled, onParsed, compact }: {
   const invalid = text.trim() !== "" && result === null;
   return (
     <div className="space-y-1">
-      <Label htmlFor={id} className={compact ? "text-[12.5px]" : "text-[11.5px] font-medium"}>SSH command or address</Label>
+      <Label htmlFor={id} className={compact ? "text-[12.5px]" : "text-[12px] font-medium"}>SSH command or address</Label>
       <Input
         id={id}
         aria-label="SSH command or address"
@@ -77,7 +77,7 @@ export function SshCommandField({ disabled, onParsed, compact }: {
           if (result) onParsed(result);
         }}
       />
-      <p id={`${id}-hint`} role="status" className={invalid ? "text-[11.5px] text-destructive" : "flex items-center gap-1 text-[11.5px] text-muted-foreground"}>
+      <p id={`${id}-hint`} role="status" className={invalid ? "text-[12px] text-destructive" : "flex items-center gap-1 text-[12px] text-muted-foreground"}>
         {result ? (
           <>
             <CheckCircle2 className="size-3 shrink-0 text-status-success" aria-hidden="true" />

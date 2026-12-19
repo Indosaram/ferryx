@@ -943,7 +943,7 @@ export function RemoteSection({
         <div className="flex flex-wrap items-center gap-2">
           <span
             data-testid="remote-machine-filter-pill"
-            className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 py-0.5 pl-2.5 pr-1 text-[11.5px] text-muted-foreground"
+            className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 py-0.5 pl-2.5 pr-1 text-[12px] text-muted-foreground"
           >
             Showing SSH machines
             <button

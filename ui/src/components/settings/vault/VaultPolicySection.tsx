@@ -49,7 +49,7 @@ export function VaultPolicySection() {
         <div
           role="alert"
           data-testid="vault-policy-integrity"
-          className="flex items-start gap-2 rounded-md bg-status-warning-container p-2 text-[11.5px] text-status-warning-on"
+          className="flex items-start gap-2 rounded-md bg-status-warning-container p-2 text-[12px] text-status-warning-on"
         >
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
           <div>
@@ -58,7 +58,7 @@ export function VaultPolicySection() {
           </div>
         </div>
       ) : null}
-      <label className="block space-y-1 text-[11.5px]">
+      <label className="block space-y-1 text-[12px]">
         <span className="text-muted-foreground">Policy TOML</span>
         <textarea
           value={toml}
@@ -67,12 +67,12 @@ export function VaultPolicySection() {
           aria-label="Policy TOML"
           rows={10}
           spellCheck={false}
-          className="w-full rounded-md border border-input bg-background p-2 font-mono text-[11.5px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="w-full rounded-md border border-input bg-background p-2 font-mono text-[12px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         />
       </label>
       <div className="flex items-center justify-end gap-2">
         {saved ? (
-          <span role="status" data-testid="vault-policy-saved" className="text-[11.5px] text-muted-foreground">
+          <span role="status" data-testid="vault-policy-saved" className="text-[12px] text-muted-foreground">
             Policy saved.
           </span>
         ) : null}

@@ -416,7 +416,7 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
       ) : null}
 
       {resetPath ? (
-        <p data-testid="ssh-tunnels-quarantined-path" className="break-all font-mono text-[11.5px] text-muted-foreground">
+        <p data-testid="ssh-tunnels-quarantined-path" className="break-all font-mono text-[12px] text-muted-foreground">
           {resetPath}
         </p>
       ) : null}
@@ -431,7 +431,7 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
         <div data-testid="ssh-tunnels-partial" className="space-y-2 rounded border border-status-warning/40 bg-status-warning/10 p-2 text-[12.5px]">
           <p>
             Some saved definitions could not be read:{" "}
-            <span data-testid="ssh-tunnels-invalid-hosts" className="font-mono text-[11.5px]">
+            <span data-testid="ssh-tunnels-invalid-hosts" className="font-mono text-[12px]">
               {status?.invalidHosts.join(", ")}
             </span>
           </p>
@@ -467,18 +467,18 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
               >
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium text-foreground">{spec.label}</span>
-                  <span className="font-mono text-[11.5px] text-muted-foreground">:{spec.localPort ?? "auto"}</span>
-                  <span className="font-mono text-[11.5px] text-muted-foreground">
+                  <span className="font-mono text-[12px] text-muted-foreground">:{spec.localPort ?? "auto"}</span>
+                  <span className="font-mono text-[12px] text-muted-foreground">
                     {spec.remoteHost}:{spec.remotePort}
                   </span>
-                  <span data-testid={`ssh-tunnel-enabled-${spec.id}`} className="text-[11.5px] text-muted-foreground">
+                  <span data-testid={`ssh-tunnel-enabled-${spec.id}`} className="text-[12px] text-muted-foreground">
                     {spec.enabled ? "Enabled" : "Disabled"}
                   </span>
-                  <span data-testid={`ssh-tunnel-state-${spec.id}`} data-state={state} className="text-[11.5px] text-muted-foreground">
+                  <span data-testid={`ssh-tunnel-state-${spec.id}`} data-state={state} className="text-[12px] text-muted-foreground">
                     {state}
                   </span>
                   {view?.failure ? (
-                    <span data-testid={`ssh-tunnel-failure-${spec.id}`} data-failure={view.failure} className="text-[11.5px] text-destructive">
+                    <span data-testid={`ssh-tunnel-failure-${spec.id}`} data-failure={view.failure} className="text-[12px] text-destructive">
                       {describeTunnelFailure(view.failure, view.failurePiece)}
                     </span>
                   ) : null}

@@ -82,7 +82,7 @@ export function SiteSettingsGroup() {
         </AlertText>
       ) : null}
       {entries !== null && sites.length === 0 ? (
-        <div className="px-3 py-2 text-[11.5px] text-muted-foreground" data-testid="site-settings-empty">
+        <div className="px-3 py-2 text-[12px] text-muted-foreground" data-testid="site-settings-empty">
           No remembered site permissions.
         </div>
       ) : null}

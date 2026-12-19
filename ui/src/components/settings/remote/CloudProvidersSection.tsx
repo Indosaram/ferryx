@@ -123,7 +123,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <p className="text-[11.5px] text-muted-foreground">
+          <p className="text-[12px] text-muted-foreground">
             {readyCount} of {providers.length} ready
           </p>
           <Button
@@ -178,9 +178,9 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
                     <span className="rounded border border-border/70 bg-muted/40 px-1.5 text-[10px] text-muted-foreground">
                       {provider.transport}
                     </span>
-                    <span className="text-[11.5px] text-muted-foreground">{provider.freeQuota}</span>
+                    <span className="text-[12px] text-muted-foreground">{provider.freeQuota}</span>
                   </div>
-                  <p className="text-[11.5px] text-muted-foreground">{provider.note}</p>
+                  <p className="text-[12px] text-muted-foreground">{provider.note}</p>
                 </div>
 
                 {hasKeys ? (
@@ -203,7 +203,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
               {isEditing ? (
                 <div className="space-y-2 border-t border-border/60 pt-2">
                   {provider.secretKeys.map((keyName) => (
-                    <label key={keyName} className="block space-y-1 text-[11.5px] text-muted-foreground">
+                    <label key={keyName} className="block space-y-1 text-[12px] text-muted-foreground">
                       <span className="font-mono">{keyName}</span>
                       <Input
                         type={PLAIN_TEXT_KEYS.has(keyName) ? "text" : "password"}

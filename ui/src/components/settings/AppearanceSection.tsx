@@ -296,7 +296,7 @@ export function ThemeLibrary({
 
         <div className="space-y-2">
           <p className="text-[12.5px] font-medium text-foreground">Curated T3 Code themes</p>
-          <p className="text-[11.5px] text-muted-foreground">
+          <p className="text-[12px] text-muted-foreground">
             Click a theme to activate it, or click its light/dark circle to assign independent light and dark themes.
           </p>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -326,7 +326,7 @@ export function ThemeLibrary({
                     <span className="block truncate text-[12.5px] font-medium text-foreground">
                       {curated.label}
                     </span>
-                    <span className="block text-[11.5px] text-muted-foreground">
+                    <span className="block text-[12px] text-muted-foreground">
                       Light &amp; Dark
                     </span>
                   </button>
@@ -376,7 +376,7 @@ export function ThemeLibrary({
                       />
                       <div>
                         <p className="text-[12.5px] font-medium text-foreground">{doc.name}</p>
-                        <p className="text-[11.5px] text-muted-foreground">
+                        <p className="text-[12px] text-muted-foreground">
                           Published · {doc.appearance}
                           {doc.css ? " · CSS" : ""}
                           {hasBackground ? " · Wallpaper" : ""}

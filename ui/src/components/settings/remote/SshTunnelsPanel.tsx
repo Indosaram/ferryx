@@ -66,7 +66,7 @@ function StateBadge({ row, stale }: { row: TunnelRow; stale: boolean }) {
       data-testid="tunnel-state"
       data-state={badge.state}
       data-attempt={row.state === "reconnecting" ? String(row.attempt) : undefined}
-      className={`h-4 shrink-0 px-1.5 py-0 text-[11.5px] ${classes}`}
+      className={`h-4 shrink-0 px-1.5 py-0 text-[12px] ${classes}`}
     >
       {badge.label}
     </Badge>
@@ -99,16 +99,16 @@ function TunnelRowView({ row, hostLabel, stale, busy, dismissible, onRestore, on
     >
       <div className="flex flex-wrap items-center gap-2">
         <span className="truncate text-[13px] font-medium text-foreground">{row.label}</span>
-        <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[11.5px]">{hostLabel}</Badge>
+        <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[12px]">{hostLabel}</Badge>
         <StateBadge row={row} stale={stale} />
         {row.state === "reconnecting" ? (
-          <span className="text-[11.5px] text-muted-foreground" data-testid="tunnel-attempt">
+          <span className="text-[12px] text-muted-foreground" data-testid="tunnel-attempt">
             attempt {row.attempt}
           </span>
         ) : null}
-        <span className="ml-auto text-[11.5px] text-muted-foreground" data-testid="tunnel-since">{formatSince(row.since)}</span>
+        <span className="ml-auto text-[12px] text-muted-foreground" data-testid="tunnel-since">{formatSince(row.since)}</span>
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11.5px] text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[12px] text-muted-foreground">
         <span data-testid="tunnel-local-port">localhost:{row.localPort}</span>
         <ArrowRight aria-hidden="true" className="size-3" />
         <span data-testid="tunnel-remote-target">{`${row.remoteHost}:${row.remotePort}`}</span>

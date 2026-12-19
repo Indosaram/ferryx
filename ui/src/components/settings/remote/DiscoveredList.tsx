@@ -47,7 +47,7 @@ export function DiscoveredList({ hosts, banner, refreshing, onSetUp, onRetryDisc
                   <span className="truncate text-[13px] font-medium text-foreground">{host.label}</span>
                   <MachineStatusLabel status={status} title={target?.lastError || status.label} />
                 </div>
-                <div className="truncate font-mono text-[11.5px] text-muted-foreground">{host.hostname}</div>
+                <div className="truncate font-mono text-[12px] text-muted-foreground">{host.hostname}</div>
                 {target?.diagnostic ? (
                   <p role="note" className="break-words text-[12.5px] text-muted-foreground">
                     {target.diagnostic.details?.stage ?? target.diagnostic.code}: {target.diagnostic.message}

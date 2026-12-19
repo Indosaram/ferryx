@@ -249,7 +249,7 @@ export function BrowserEngineGroup() {
           <div className="flex items-center gap-2">
             <Badge
               variant={installed ? "secondary" : "outline"}
-              className="max-w-[200px] gap-1 text-[11.5px] font-medium"
+              className="max-w-[200px] gap-1 text-[12px] font-medium"
               data-testid="browser-engine-state"
               data-state={stateKey}
               title={stateLabel}
@@ -292,12 +292,12 @@ export function BrowserEngineGroup() {
         </SettingRow>
 
         {inactive ? (
-          <p className="border-b border-border/40 py-2 text-[11.5px] text-muted-foreground" data-testid="browser-engine-inactive">
+          <p className="border-b border-border/40 py-2 text-[12px] text-muted-foreground" data-testid="browser-engine-inactive">
             {inactive}
           </p>
         ) : null}
 
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-b border-border/40 py-3 text-[11.5px]">
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-b border-border/40 py-3 text-[12px]">
           <dt className="text-muted-foreground">Download size</dt>
           <dd className="text-foreground" data-testid="browser-engine-download-size">{sizes.download}</dd>
           <dt className="text-muted-foreground">Disk use</dt>
@@ -332,7 +332,7 @@ export function BrowserEngineGroup() {
               />
             </div>
             {percent !== null ? (
-              <p className="text-[11.5px] text-muted-foreground" data-testid="browser-engine-percent">{percent}%</p>
+              <p className="text-[12px] text-muted-foreground" data-testid="browser-engine-percent">{percent}%</p>
             ) : null}
           </div>
         ) : null}
@@ -377,7 +377,7 @@ export function BrowserEngineGroup() {
               <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />
               <div className="min-w-0">
                 <p className="text-[12.5px] text-foreground" data-testid="browser-engine-error-message">{failure.message}</p>
-                <p className="truncate text-[11.5px] text-muted-foreground" title={failure.code} data-testid="browser-engine-error-code">
+                <p className="truncate text-[12px] text-muted-foreground" title={failure.code} data-testid="browser-engine-error-code">
                   {failure.code}
                 </p>
               </div>

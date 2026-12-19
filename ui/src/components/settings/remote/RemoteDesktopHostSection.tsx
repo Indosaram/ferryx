@@ -200,7 +200,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
         {state ? (
           <span
             className={cn(
-              "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11.5px] font-medium",
+              "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[12px] font-medium",
               isRunning
                 ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
                 : "border-status-idle-border/40 bg-status-idle-container text-status-idle-on",
@@ -260,7 +260,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             type="button"
             size="sm"
             variant="outline"
-            className="h-7 px-2.5 text-[11.5px]"
+            className="h-7 px-2.5 text-[12px]"
             disabled={pairingBusy}
             onClick={handleGeneratePin}
           >
@@ -279,7 +279,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
               type="button"
               aria-label="Copy pairing PIN"
               onClick={handleCopyPin}
-              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               {pinCopied ? <Check aria-hidden="true" className="size-3.5 text-status-success" /> : <Copy aria-hidden="true" className="size-3.5" />}
               <span>{pinCopied ? "Copied" : "Copy"}</span>
@@ -297,7 +297,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
           <h3 className="flex items-center gap-1.5 text-[12.5px] font-medium text-status-warning">
             <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0" />
             <span>Pending guest requests</span>
-            <span className="ml-auto tabular-nums text-[11.5px] text-muted-foreground">{state.pending.length}</span>
+            <span className="ml-auto tabular-nums text-[12px] text-muted-foreground">{state.pending.length}</span>
           </h3>
           <ul aria-label="Pending guest requests" className="space-y-1.5">
             {state.pending.map((req) => (
@@ -327,7 +327,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             <span>Active sessions</span>
           </h3>
           {state && state.sessions.length > 0 ? (
-            <span className="tabular-nums text-[11.5px] text-status-success">{state.sessions.length}</span>
+            <span className="tabular-nums text-[12px] text-status-success">{state.sessions.length}</span>
           ) : null}
         </div>
         {state && state.sessions.length > 0 ? (
@@ -354,7 +354,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             <span>Trusted devices</span>
           </h3>
           {devices.length > 0 ? (
-            <span className="tabular-nums text-[11.5px] text-muted-foreground">{devices.length}</span>
+            <span className="tabular-nums text-[12px] text-muted-foreground">{devices.length}</span>
           ) : null}
         </div>
         {devices.length > 0 ? (

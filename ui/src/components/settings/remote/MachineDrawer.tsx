@@ -27,7 +27,7 @@ export interface SshTestState {
 function Field({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
   return (
     <div className="min-w-0">
-      <dt className="text-[11.5px] font-semibold text-foreground/80">{label}</dt>
+      <dt className="text-[12px] font-semibold text-foreground/80">{label}</dt>
       <dd className={`break-all text-[12.5px] text-muted-foreground ${mono ? "font-mono" : ""}`}>{value}</dd>
     </div>
   );
@@ -309,7 +309,7 @@ function SshDetails(props: SshDetailsProps) {
           data-testid={`ssh-runtime-${host.id}`}
           data-platform={test.environment.platform}
           data-git={String(test.environment.git)}
-          className="space-y-0.5 break-all rounded border border-border/60 bg-muted/20 p-2 text-[11.5px]"
+          className="space-y-0.5 break-all rounded border border-border/60 bg-muted/20 p-2 text-[12px]"
         >
           <div><span className="font-semibold">Platform:</span> {test.environment.platform} ({test.environment.executor})</div>
           <div><span className="font-semibold">Git:</span> {test.environment.git ? "Installed" : "Not installed"}</div>
@@ -328,7 +328,7 @@ function SshDetails(props: SshDetailsProps) {
         <Button type="button" variant="outline" size="sm" aria-label={`Remove agent integration on ${host.label}`} disabled={busy || Boolean(host.disabled)} onClick={props.onRemoveIntegration}>
           Remove integration
         </Button>
-        {props.removalResult ? <span className="self-center text-[11.5px] text-muted-foreground">{props.removalResult}</span> : null}
+        {props.removalResult ? <span className="self-center text-[12px] text-muted-foreground">{props.removalResult}</span> : null}
         <Button type="button" variant="outline" size="sm" aria-label={`Edit ${host.label}`} disabled={busy} onClick={props.onEdit}>Edit</Button>
         {host.authMethod === "password" ? (
           <Button type="button" variant="outline" size="sm" aria-label={`Clear saved password for ${host.label}`} disabled={busy} onClick={props.onClearPassword}>

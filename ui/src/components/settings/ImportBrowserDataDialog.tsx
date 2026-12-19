@@ -162,12 +162,12 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
             </select>
           </label>
           {loadError ? (
-            <div role="alert" className="text-[11.5px] text-destructive">
+            <div role="alert" className="text-[12px] text-destructive">
               Finding browsers failed: {loadError}
             </div>
           ) : null}
           {sources !== null && sources.length === 0 && !loadError ? (
-            <div className="text-[11.5px] text-muted-foreground">No other browsers were found on this computer.</div>
+            <div className="text-[12px] text-muted-foreground">No other browsers were found on this computer.</div>
           ) : null}
 
           <label className="grid gap-1 text-[12.5px]">
@@ -224,13 +224,13 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
                 </label>
               ))}
               {source.requiresFullDiskAccess ? (
-                <div className="text-[11.5px] text-muted-foreground">
+                <div className="text-[12px] text-muted-foreground">
                   macOS asks for Full Disk Access before Ferryx can read {source.name}.
                 </div>
               ) : null}
               {needsPasswordCsv ? (
                 <div className="grid gap-1">
-                  <div className="text-[11.5px] text-muted-foreground">
+                  <div className="text-[12px] text-muted-foreground">
                     {source.name} passwords: export them to a CSV file first (File › Export › Passwords).
                   </div>
                   <FilePicker file={passwordFile} disabled={running} onChoose={() => void chooseFile(["csv"])} />
@@ -246,7 +246,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
               <li key={result.type} className={result.error ? "text-destructive" : "text-foreground"}>
                 {describeBrowserImportResult(result)}
                 {result.notes.map((note) => (
-                  <div key={note} className="text-[11.5px] text-muted-foreground">
+                  <div key={note} className="text-[12px] text-muted-foreground">
                     {note}
                   </div>
                 ))}
@@ -285,7 +285,7 @@ function FilePicker({ file, disabled, onChoose }: { file: string | null; disable
       <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={onChoose}>
         Choose file…
       </Button>
-      <span className="min-w-0 truncate font-mono text-[11.5px] text-muted-foreground">{file ?? "No file chosen"}</span>
+      <span className="min-w-0 truncate font-mono text-[12px] text-muted-foreground">{file ?? "No file chosen"}</span>
     </div>
   );
 }

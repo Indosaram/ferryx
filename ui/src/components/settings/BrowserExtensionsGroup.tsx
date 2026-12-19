@@ -90,15 +90,15 @@ function ExtensionRow({
               <span className="truncate text-[13px] font-medium text-foreground" title={extension.name}>
                 {extension.name}
               </span>
-              <span className="shrink-0 text-[11.5px] text-muted-foreground">{extension.version}</span>
+              <span className="shrink-0 text-[12px] text-muted-foreground">{extension.version}</span>
               {busy ? <Loader2 className="size-3 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" /> : null}
             </div>
             {extension.description ? (
-              <p className="truncate text-[11.5px] text-muted-foreground" title={extension.description}>
+              <p className="truncate text-[12px] text-muted-foreground" title={extension.description}>
                 {extension.description}
               </p>
             ) : null}
-            <div className="mt-0.5 flex items-center gap-2 text-[11.5px]">
+            <div className="mt-0.5 flex items-center gap-2 text-[12px]">
               {extension.optionsUrl ? (
                 <button
                   type="button"
@@ -382,7 +382,7 @@ export function BrowserExtensionsGroup() {
       ) : null}
 
       {listing == null && loading ? (
-        <div className="flex items-center gap-2 py-3 text-[11.5px] text-muted-foreground" data-testid="browser-extensions-loading">
+        <div className="flex items-center gap-2 py-3 text-[12px] text-muted-foreground" data-testid="browser-extensions-loading">
           <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
           Loading extensions...
         </div>

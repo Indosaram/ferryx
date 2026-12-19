@@ -67,7 +67,7 @@ export function DefaultBrowserGroup() {
     <SettingsGroup title="Default Browser">
       <SettingRow label="Default browser" description={describe(status, note)}>
         <div className="flex flex-col items-end gap-1">
-          <span className="text-[11.5px] text-muted-foreground" data-testid="default-browser-status">
+          <span className="text-[12px] text-muted-foreground" data-testid="default-browser-status">
             {!status ? "..." : isDefault ? "Default" : "Not default"}
           </span>
           {isDefault ? null : (

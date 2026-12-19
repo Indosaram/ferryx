@@ -322,7 +322,7 @@ function NavButton({
       type="button"
       onClick={onClick}
       aria-current={active ? "page" : undefined}
-      className={`no-drag flex h-[34px] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] transition-colors ${
+      className={`no-drag flex h-[38px] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] transition-colors ${
         active ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
       }`}
     >

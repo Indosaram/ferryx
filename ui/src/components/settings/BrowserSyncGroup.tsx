@@ -244,7 +244,7 @@ export function BrowserSyncGroup() {
                                 key={`${space.id}-${index}`}
                                 type="button"
                                 data-testid="sync-remote-tab"
-                                className="block w-full truncate pl-6 text-left text-[11.5px] text-muted-foreground hover:text-foreground"
+                                className="block w-full truncate pl-6 text-left text-[12px] text-muted-foreground hover:text-foreground"
                                 title={tab.url}
                                 onClick={() => openBrowserUrlInNewTab(tab.url)}
                               >
@@ -257,7 +257,7 @@ export function BrowserSyncGroup() {
                   );
                 })}
               </ul>
-              <p className="mt-2 text-[11.5px] text-muted-foreground">
+              <p className="mt-2 text-[12px] text-muted-foreground">
                 {formatBytes(meta.usedBytes)} of {formatBytes(meta.quotaBytes)} used
               </p>
             </div>

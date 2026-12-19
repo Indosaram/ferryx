@@ -75,7 +75,7 @@ export function MachineList({
           <h2 id="remote-my-machines" className="text-[13px] font-semibold text-foreground">My machines</h2>
           <p className="text-[12.5px] text-muted-foreground">Connect to another machine.</p>
         </div>
-        <p className="text-[11.5px] text-muted-foreground">{total} {total === 1 ? "machine" : "machines"}</p>
+        <p className="text-[12px] text-muted-foreground">{total} {total === 1 ? "machine" : "machines"}</p>
       </header>
       <div className="flex flex-wrap items-center gap-2">
         <Input

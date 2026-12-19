@@ -39,12 +39,12 @@ export function BrowserMcpRegistrationSection() {
   return (
     <div className="border-t border-border px-3 py-2" data-testid="browser-mcp-registration">
       <p className="text-[13px] font-medium">Browser tools for coding agents</p>
-      <p className="mt-0.5 text-[11.5px] text-muted-foreground">
+      <p className="mt-0.5 text-[12px] text-muted-foreground">
         Adds the Ferryx browser MCP server to an agent's config. The agent still has to pair (`ferryx browser controllers
         pair --name &lt;label&gt;`) and you approve every site it asks for.
       </p>
       {rows === null && !error ? (
-        <p className="mt-1 text-[11.5px] text-muted-foreground">Reading agent configs...</p>
+        <p className="mt-1 text-[12px] text-muted-foreground">Reading agent configs...</p>
       ) : null}
       <ul className="mt-1 space-y-1">
         {supported.map((row) => {

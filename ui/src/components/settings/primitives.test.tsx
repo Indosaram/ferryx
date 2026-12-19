@@ -99,7 +99,7 @@ describe("settings compact control primitives", () => {
     expect(alert.tagName).toBe("P");
     expect(alert).toHaveTextContent("Failed to save");
     expect(alert).toHaveAttribute("data-testid", "settings-error");
-    expect(alert).toHaveClass("text-[11.5px]", "text-destructive", "mt-1");
+    expect(alert).toHaveClass("text-[12px]", "text-destructive", "mt-1");
     expect(ref.current).toBe(alert);
   });
 

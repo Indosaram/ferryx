@@ -22,12 +22,12 @@ export function AccountBar({ accountOrigin, showNoMachinesHint, onSignOut }: Acc
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
-            <Badge variant="outline" className="h-4 border-primary/30 bg-primary/10 px-1.5 py-0 text-[11.5px] text-primary">
+            <Badge variant="outline" className="h-4 border-primary/30 bg-primary/10 px-1.5 py-0 text-[12px] text-primary">
               Account Active
             </Badge>
             <span>Ferryx Account</span>
           </div>
-          <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
+          <p className="mt-0.5 truncate text-[12px] text-muted-foreground">
             {host} · Enrolled machines on this account are listed below.
           </p>
         </div>
@@ -40,7 +40,7 @@ export function AccountBar({ accountOrigin, showNoMachinesHint, onSignOut }: Acc
       </div>
 
       {showNoMachinesHint ? (
-        <p className="text-[11.5px] text-muted-foreground">No account machines yet. A machine on your account pairs itself once it signs in.</p>
+        <p className="text-[12px] text-muted-foreground">No account machines yet. A machine on your account pairs itself once it signs in.</p>
       ) : null}
     </section>
   );

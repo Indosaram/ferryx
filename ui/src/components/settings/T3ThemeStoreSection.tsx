@@ -66,7 +66,7 @@ export function T3ThemeStoreSection({ onInstallThemes, activeThemeId, installedI
     <div className="space-y-2.5 rounded-lg border border-border bg-background/60 p-3">
       <div>
         <p className="text-[12.5px] font-medium text-foreground">t3code theme store</p>
-        <p className="text-[11.5px] text-muted-foreground">
+        <p className="text-[12px] text-muted-foreground">
           Community T3Code themes from t3themes.com.
         </p>
       </div>
@@ -85,7 +85,7 @@ export function T3ThemeStoreSection({ onInstallThemes, activeThemeId, installedI
           size="sm"
           disabled={loading}
           onClick={() => void handleLoad()}
-          className="h-8 shrink-0 gap-1.5 px-3 text-[11.5px]"
+          className="h-8 shrink-0 gap-1.5 px-3 text-[12px]"
         >
           {loading ? <Loader2 className="size-3 animate-spin" aria-hidden="true" /> : <Search className="size-3" aria-hidden="true" />}
           {loaded ? "Reload" : "Browse"}
@@ -93,18 +93,18 @@ export function T3ThemeStoreSection({ onInstallThemes, activeThemeId, installedI
       </div>
 
       {error ? (
-        <p role="alert" className="text-[11.5px] text-destructive">
+        <p role="alert" className="text-[12px] text-destructive">
           {error}
         </p>
       ) : null}
       {message ? (
-        <p role="status" className="text-[11.5px] text-muted-foreground">
+        <p role="status" className="text-[12px] text-muted-foreground">
           {message}
         </p>
       ) : null}
 
       {loaded && visible.length === 0 ? (
-        <p className="text-[11.5px] text-muted-foreground">No store theme matches that filter.</p>
+        <p className="text-[12px] text-muted-foreground">No store theme matches that filter.</p>
       ) : null}
 
       {visible.length > 0 ? (
@@ -128,9 +128,9 @@ export function T3ThemeStoreSection({ onInstallThemes, activeThemeId, installedI
                 />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[12.5px] font-medium text-foreground">{theme.name}</p>
-                  {status === "active" ? <span className="text-[11.5px] text-primary">Active</span> : null}
-                  {status === "installed" ? <span className="text-[11.5px] text-muted-foreground">Installed</span> : null}
-                  <p className="truncate text-[11.5px] text-muted-foreground">
+                  {status === "active" ? <span className="text-[12px] text-primary">Active</span> : null}
+                  {status === "installed" ? <span className="text-[12px] text-muted-foreground">Installed</span> : null}
+                  <p className="truncate text-[12px] text-muted-foreground">
                     {theme.author ?? "Unknown author"} · {theme.base}
                     {theme.description ? ` · ${theme.description}` : ""}
                   </p>
@@ -141,7 +141,7 @@ export function T3ThemeStoreSection({ onInstallThemes, activeThemeId, installedI
                 variant="outline"
                 size="sm"
                 onClick={() => handleInstall(theme)}
-                className="h-7 shrink-0 gap-1 px-2.5 text-[11.5px]"
+                className="h-7 shrink-0 gap-1 px-2.5 text-[12px]"
               >
                 <Download className="size-3" aria-hidden="true" />
                 Install
