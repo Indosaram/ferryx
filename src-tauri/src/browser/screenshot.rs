@@ -95,6 +95,21 @@ pub async fn take_browser_screenshot<R: tauri::Runtime>(
     take_browser_screenshot_with_source(&source, webview_label, target_path).await
 }
 
+/// The webview-tab screenshot with the tab named for the post-approval reshow grace, so a tab
+/// the approval card hid waits on the manager's visibility signal before the capture (todo 75).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub async fn take_browser_screenshot_with_reshow<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    webview_label: &str,
+    out_path: &str,
+    manager: std::sync::Arc<crate::browser::BrowserManager>,
+    browser_id: &str,
+) -> Result<String, IpcError> {
+    let target_path = resolve_screenshot_path(out_path)?;
+    let source = TauriBrowserSnapshotSource::new(app.clone()).with_reshow_tab(manager, browser_id);
+    take_browser_screenshot_with_source(&source, webview_label, target_path).await
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub async fn take_browser_screenshot<R: tauri::Runtime>(
     app: &AppHandle<R>,
