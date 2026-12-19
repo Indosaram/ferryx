@@ -44,7 +44,8 @@ pub const IMPORT_SOURCE_KEY: &str = "cron_import_source";
 /// pulls one every `PUBLISH_EVERY` (300 s, `supervisor_checkpoint`), plus a margin. A job
 /// re-pinned away from another machine first runs on its new machine no earlier than this
 /// after the re-pin, so the two never both run it.
-pub const DEFINITION_PROPAGATION: std::time::Duration = std::time::Duration::from_secs(2 * 300 + 60);
+pub const DEFINITION_PROPAGATION: std::time::Duration =
+    std::time::Duration::from_secs(2 * 300 + 60);
 
 /// Columns a merged definition never carries: the key and the run state, owned by the machine
 /// the job is pinned to.
@@ -815,7 +816,11 @@ mod tests {
         claim.commit().await.unwrap();
         assert_eq!(merge.await.unwrap().unwrap(), 1);
         assert_eq!(next(&local, "same").await, None);
-        assert_eq!(next(&local, "edited").await, None, "the claimed run is not replayed");
+        assert_eq!(
+            next(&local, "edited").await,
+            None,
+            "the claimed run is not replayed"
+        );
         crate::storage::close_fully(&local).await;
     }
 

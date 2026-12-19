@@ -706,8 +706,18 @@ const JOB_COLUMNS: &str = "id, session_key, expression, payload_json, enabled, n
      created_at, updated_at, machine_id, defined_at";
 
 fn job_view(row: JobRow) -> Value {
-    let (id, session_key, expression, payload_json, enabled, next, created, updated, machine, defined) =
-        row;
+    let (
+        id,
+        session_key,
+        expression,
+        payload_json,
+        enabled,
+        next,
+        created,
+        updated,
+        machine,
+        defined,
+    ) = row;
     let (payload, error) = match serde_json::from_str::<Value>(&payload_json) {
         Ok(payload) => (payload, Value::Null),
         Err(error) => (Value::Null, Value::String(error.to_string())),
@@ -1015,7 +1025,11 @@ fn first_run_after(
     payload: &Value,
     after: chrono::DateTime<chrono::Utc>,
 ) -> Result<String, ApiError> {
-    crate::schedule::next_run_tz(expression, after, crate::schedule::payload_timezone(payload))
+    crate::schedule::next_run_tz(
+        expression,
+        after,
+        crate::schedule::payload_timezone(payload),
+    )
     .map(|next| next.to_rfc3339())
     .map_err(|error| ApiError::bad_request(error.to_string()))
 }
@@ -2271,7 +2285,11 @@ mod tests {
         crate::holder::scope(standby, async {
             let edit = json!({"payload": {"prompt": "x"}});
             let (status, _) = call(&app, "PUT", "/api/cron/jobs/lost", Some(edit), &[]).await;
-            assert_eq!(status, StatusCode::CONFLICT, "a standby edits no foreign job");
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "a standby edits no foreign job"
+            );
             let mixed = json!({"machine_id": "m-x", "enabled": false});
             let (status, _) = call(&app, "PUT", "/api/cron/jobs/lost", Some(mixed), &[]).await;
             assert_eq!(
@@ -2296,7 +2314,11 @@ mod tests {
 
         let edit = json!({"payload": {"prompt": "x"}});
         let (status, edited) = call(&app, "PUT", "/api/cron/jobs/lost", Some(edit), &[]).await;
-        assert_eq!(status, StatusCode::OK, "the holder edits another machine's job");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the holder edits another machine's job"
+        );
         assert_eq!(edited["payload"]["prompt"], "x");
         assert!(edited["pin"]["pending_until"].is_string(), "pending on m-x");
 
@@ -2317,7 +2339,11 @@ mod tests {
             "m-y does not run it while m-x still may: {first}"
         );
         let (status, _) = call(&app, "POST", "/api/cron/jobs/lost/pause", None, &[]).await;
-        assert_eq!(status, StatusCode::OK, "the holder pauses another machine's job");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the holder pauses another machine's job"
+        );
 
         let (status, _) = call(
             &app,

@@ -73,7 +73,10 @@ fn unpinned_jobs_wait_for_a_relay_confirmed_holder() {
         unpinned_owner(Some(&Role::Holder { fence: 9 }), here).as_deref(),
         Some("mach-s")
     );
-    assert_eq!(unpinned_owner(Some(&standby_under(Some("mach-pro"))), here), None);
+    assert_eq!(
+        unpinned_owner(Some(&standby_under(Some("mach-pro"))), here),
+        None
+    );
     assert_eq!(unpinned_owner(Some(&standby_under(None)), here), None);
     assert_eq!(unpinned_owner(Some(&Role::Provisional), here), None);
     let unleased = Role::Unleased {
