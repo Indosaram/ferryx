@@ -9185,7 +9185,12 @@ async fn wait_for_post_approval_reshow(manager: &BrowserManager, browser_id: &st
     let webview_signal = crate::browser::manager::browser_visibility_changed();
     loop {
         // Subscribe before reading, so a show between the read and the wait is not lost.
-        let changed = if engine { engine_signal } else { webview_signal }.notified();
+        let changed = if engine {
+            engine_signal
+        } else {
+            webview_signal
+        }
+        .notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
         let hidden = if engine {
