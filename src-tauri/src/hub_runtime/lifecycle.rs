@@ -85,6 +85,7 @@ pub(super) async fn park() {
     }
     BOOT_TASKS.abort_all();
     CRON_TASKS.abort_all();
+    forget_cron_pool();
     *LEASE_HANDLE.write().unwrap_or_else(|e| e.into_inner()) = None;
     install_lease_stop(None);
     set_lease_gate(None);

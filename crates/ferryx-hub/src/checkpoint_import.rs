@@ -197,6 +197,40 @@ fn unpack(archive: &Path, staging: &Path) -> Result<Unpacked, ImportError> {
     unpack_with_limit(archive, staging, CHECKPOINT_MAX_ARCHIVE_BYTES)
 }
 
+/// Streams only the hub database of the checkpoint `archive` to `dest` (owner-only) and
+/// returns its manifest. Blocking.
+pub fn extract_database(archive: &Path, dest: &Path) -> Result<CheckpointManifest, ImportError> {
+    let bytes = fs::metadata(archive)?.len();
+    if bytes > CHECKPOINT_MAX_COMPRESSED_BYTES {
+        return Err(CheckpointError::TooLarge {
+            bytes,
+            budget: CHECKPOINT_MAX_COMPRESSED_BYTES,
+        }
+        .into());
+    }
+    let compressed = fs::read(archive)?;
+    let (mut manifest, mut has_db) = (None, false);
+    visit_archive(&compressed, CHECKPOINT_MAX_ARCHIVE_BYTES, |name, entry| {
+        match name {
+            ARCHIVE_DATABASE => {
+                stream_private(entry, dest)?;
+                has_db = true;
+            }
+            ARCHIVE_MANIFEST => manifest = Some(read_buffered(entry)?),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    let manifest = manifest.ok_or_else(|| invalid(format!("missing {ARCHIVE_MANIFEST}")))?;
+    let manifest: CheckpointManifest =
+        serde_json::from_slice(&manifest).map_err(|error| invalid(error.to_string()))?;
+    validate_manifest(&manifest)?;
+    if !has_db {
+        return Err(invalid(format!("missing {ARCHIVE_DATABASE}")));
+    }
+    Ok(manifest)
+}
+
 /// Streams `entry` into a new owner-only file at `path`.
 fn stream_private(entry: &mut dyn Read, path: &Path) -> Result<(), CheckpointError> {
     let mut file = create_private(path)?;
@@ -1057,9 +1091,9 @@ async fn stage_database(
 /// [`crate::hub::Hub::open`] calls this; a process opening beside the daemon (`ferryx-cli mcp`)
 /// uses [`crate::storage::connect`] and leaves the staged file for the daemon.
 ///
-/// After a swap this machine's own jobs, their runs and its deletions are put back from the
-/// replaced database, so the import never replays, rewinds or revives them; then every
-/// unpinned row is pinned to the machine it came from ([`crate::cron_pin::settle_opened`]).
+/// After a swap this machine's run state, its own jobs the holder does not know yet and its
+/// deletions are put back from the replaced database, so the import never replays, rewinds or
+/// revives them ([`crate::cron_pin::settle_opened`]).
 pub async fn open_with_staged_swap(
     db_path: &Path,
     now_ts: i64,
@@ -1073,7 +1107,7 @@ pub async fn open_with_staged_swap(
     }
     let pool = crate::storage::connect(db_path).await?;
     let pinning = crate::cron_pin::current();
-    crate::cron_pin::settle_opened(&pool, db_path, replaced.as_deref(), &pinning).await?;
+    crate::cron_pin::settle_opened(&pool, replaced.as_deref(), &pinning).await?;
     Ok(pool)
 }
 
@@ -1653,6 +1687,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(source, "machine-a", "the import records its source machine");
+        let extracted = fx.root.join("extracted.sqlite");
+        let manifest = extract_database(&fx.archive, &extracted).unwrap();
+        assert_eq!(manifest.source_machine_id, "machine-a");
+        assert!(extracted.exists(), "the database alone is extracted");
         type Held = (String, Option<String>, Option<String>, Option<String>);
         let held: Held = sqlx::query_as(
             "SELECT run_state, state_detail, held_from, held_detail FROM supervisor_goals WHERE goal_id = ?",

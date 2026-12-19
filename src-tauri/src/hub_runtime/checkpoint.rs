@@ -49,6 +49,18 @@ pub fn operator_agent_control() -> Arc<dyn AgentControl> {
 /// first after [`FIRST_PUBLISH_RETRY`] (a young holder publishes its first checkpoint within
 /// that), then backing off to [`crate::supervisor_checkpoint::PUBLISH_EVERY`]; the
 /// publisher's periodic pull takes over once the identity is known.
+/// A standby's pull of the holder's checkpoint ([`crate::supervisor_move::pull_from_holder`]),
+/// then the merge of its job definitions into this machine's database
+/// ([`merge_pulled_definitions`]): a job the holder created, edited, re-pinned or deleted for
+/// this machine reaches it with each pull.
+async fn pull_and_merge_definitions() -> bool {
+    let pulled = crate::supervisor_move::pull_from_holder().await;
+    if pulled {
+        merge_pulled_definitions().await;
+    }
+    pulled
+}
+
 pub(super) async fn archive_on_first_standby(
     roles: tokio::sync::watch::Receiver<crate::daemon::supervisor_lease_role::Role>,
     own_machine_id: String,
@@ -58,7 +70,7 @@ pub(super) async fn archive_on_first_standby(
         own_machine_id,
         FIRST_PUBLISH_RETRY,
         crate::supervisor_checkpoint::PUBLISH_EVERY,
-        crate::supervisor_move::pull_from_holder,
+        pull_and_merge_definitions,
         crate::supervisor_move::known_holder_supervisor_id,
     )
     .await;
@@ -555,7 +567,7 @@ pub(super) fn spawn_checkpoint_publisher() -> tokio::task::JoinHandle<()> {
             if holder {
                 publish_for_hold(&launch, &mut hold_unpublished, &mut unnamed_publishes).await;
             } else {
-                crate::supervisor_move::pull_from_holder().await;
+                pull_and_merge_definitions().await;
             }
         }
     })

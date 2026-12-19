@@ -1,4 +1,4 @@
-//! Which machine runs a scheduled job.
+//! Which machine runs a scheduled job, and which copy of a job wins.
 //!
 //! Every `scheduled_jobs` row names the machine that runs it (`machine_id`, the account machine
 //! id the supervisor lease uses). Each daemon runs the rows pinned to itself on every lease role
@@ -7,28 +7,29 @@
 //! is offline is not run anywhere; its machine records the missed occurrences when it is back
 //! (`cron_missed`). Only an explicit re-pin by the owner moves a job.
 //!
-//! A NULL pin is a row from before pinning. When the daemon opens its database it pins such
-//! rows to the machine they came from ([`Pinning::unpinned_origin`]): the checkpoint source an
-//! import recorded in `hub_meta` ([`IMPORT_SOURCE_KEY`]); else this machine when it last held
-//! the supervisor lease; else, when the database shows it was imported (an import status file,
-//! a `hub.sqlite.pre-move-*` backup) or the lease last left this machine on standby, the
-//! holder the lease named (or [`UNKNOWN_MACHINE`]); else, a database nothing was ever imported
-//! into, this machine. So a standby's old imported copy of the holder's jobs never becomes the
-//! standby's.
+//! A NULL pin is a row from before pinning. No enrolled machine runs it: the daemon pins such
+//! rows only from relay-confirmed lease facts ([`settle_unpinned`], called by the scheduler with
+//! the confirmed holder). A machine with no account machine id has nothing to pin to and runs
+//! its unpinned rows itself.
 //!
-//! Run state lives where the job runs. Each machine keeps its own hub database; the holder's
-//! checkpoint is imported onto standbys, replacing their database. The holder never runs or
-//! edits a job pinned to another machine, so its copy of a standby's job is at best stale: when
-//! an import replaces a database, the importing machine's own jobs and their runs are put back
-//! from the database it replaced ([`carry_local_jobs`]), so an occurrence is never run twice and
-//! `next_run_at` never goes backwards; the machine's own deletions (`cron_job_tombstones`) are
-//! applied to the import, so a deleted job does not come back with the holder's copy.
+//! Definitions and run state have different authorities. The lease holder's database is the
+//! authority for a job's definition (schedule, payload, enabled, pin, deletion); each machine is
+//! the authority for the run state (`next_run_at`, failures, scheduler payload keys, `cron_runs`,
+//! `cron_missed`) of the jobs pinned to it. [`merge_database`] applies that rule both ways: a
+//! standby merges every checkpoint it pulls from the holder ([`merge_checkpoint`]), and a
+//! promotion that imports the holder's checkpoint puts this machine's run state back from the
+//! database the import replaced ([`settle_opened`]). Definitions are ordered by `defined_at`
+//! (owner writes only; `updated_at` also moves on every run), and a deletion
+//! (`cron_job_tombstones`) wins over a copy defined no later than it.
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::RwLock;
 
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde_json::Value;
 use sqlx::{Connection, SqlitePool};
 
-use crate::error::Result;
+use crate::error::{HubError, Result};
 
 /// The pin of a job whose machine is not known: no machine runs it until the owner re-pins it.
 pub const UNKNOWN_MACHINE: &str = "unknown";
@@ -36,47 +37,28 @@ pub const UNKNOWN_MACHINE: &str = "unknown";
 /// `hub_meta` key holding the machine whose checkpoint was imported into this database.
 pub const IMPORT_SOURCE_KEY: &str = "cron_import_source";
 
-/// The supervisor lease role this machine last persisted.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum LastLease {
-    /// No lease was ever persisted (an account-less or never-leased install).
-    #[default]
-    Unknown,
-    Holder,
-    /// On standby under `holder` (when the lease named it).
-    Standby {
-        holder: Option<String>,
-    },
-}
+/// Columns a merged definition never carries: the key and the run state, owned by the machine
+/// the job is pinned to.
+const RUN_COLUMNS: [&str; 4] = ["id", "next_run_at", "consecutive_failures", "updated_at"];
 
 /// The machine this process runs jobs for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pinning {
     /// This machine's account machine id; `None` without an enrollment.
     pub machine: Option<String>,
-    /// The lease role this machine last persisted.
-    pub lease: LastLease,
 }
 
 impl Pinning {
     pub fn of(machine: Option<&str>) -> Self {
         Self {
             machine: machine.map(str::to_owned),
-            lease: LastLease::Unknown,
         }
     }
 
-    pub fn with_lease(self, lease: LastLease) -> Self {
-        Self { lease, ..self }
-    }
-
-    /// Whether a job pinned to `machine_id` runs here. An unpinned row (pinned when the
-    /// database is opened) is this database's own.
+    /// Whether a job pinned to `machine_id` runs here. An unpinned row runs only on a machine
+    /// without an account machine id.
     pub fn owns(&self, machine_id: Option<&str>) -> bool {
-        match machine_id {
-            None => true,
-            Some(machine) => self.machine.as_deref() == Some(machine),
-        }
+        self.machine.as_deref() == machine_id
     }
 
     /// The machine a job is pinned to: `requested` when the caller named one, else this one.
@@ -88,59 +70,19 @@ impl Pinning {
             .or_else(|| self.machine.clone())
     }
 
-    /// Why a job pinned to `machine_id` is not this machine's to run or edit.
+    /// Why a job pinned to `machine_id` is not this machine's to run or edit. An unpinned row
+    /// is not refused: it waits for its pin, and the owner may still edit or re-pin it.
     pub fn refusal(&self, job_id: &str, machine_id: Option<&str>) -> Option<String> {
         match machine_id {
+            None => None,
             _ if self.owns(machine_id) => None,
             Some(UNKNOWN_MACHINE) => Some(format!(
                 "cron job {job_id} is pinned to no known machine; re-pin it with machine_id"
             )),
-            machine => Some(format!(
-                "cron job {job_id} is pinned to machine {}; run or edit it on that machine, or re-pin it with machine_id",
-                machine.unwrap_or_default()
+            Some(machine) => Some(format!(
+                "cron job {job_id} is pinned to machine {machine}; run or edit it on that machine, or re-pin it with machine_id"
             )),
         }
-    }
-
-    /// The machine the unpinned rows of this machine's live database came from (see the module
-    /// docs). `source` is the import source recorded in the database, `imported` whether the
-    /// database shows it was imported. `None` (no enrollment, nothing known) leaves them
-    /// unpinned.
-    pub fn unpinned_origin(&self, source: Option<&str>, imported: bool) -> Option<String> {
-        if let Some(source) = source.map(str::trim).filter(|source| !source.is_empty()) {
-            return Some(source.to_owned());
-        }
-        if self.lease == LastLease::Holder {
-            return self.machine.clone();
-        }
-        self.origin_from_evidence(imported)
-    }
-
-    /// [`Pinning::unpinned_origin`] for a database an import just replaced. Replacing happens
-    /// at a promotion, when the lease already says this machine holds it, so only the
-    /// database's own provenance counts.
-    fn replaced_origin(&self, source: Option<&str>, imported: bool) -> Option<String> {
-        match source.map(str::trim).filter(|source| !source.is_empty()) {
-            Some(source) => Some(source.to_owned()),
-            None => self.origin_from_evidence(imported),
-        }
-    }
-
-    fn origin_from_evidence(&self, imported: bool) -> Option<String> {
-        let standby_holder = match &self.lease {
-            LastLease::Standby { holder } => Some(holder.as_deref()),
-            _ => None,
-        };
-        if !imported && standby_holder.is_none() {
-            return self.machine.clone();
-        }
-        Some(
-            standby_holder
-                .flatten()
-                .filter(|holder| Some(*holder) != self.machine.as_deref())
-                .unwrap_or(UNKNOWN_MACHINE)
-                .to_owned(),
-        )
     }
 }
 
@@ -180,8 +122,8 @@ pub async fn refusal_for(pool: &SqlitePool, job_id: &str) -> Result<Option<Strin
     })
 }
 
-/// Records that this machine deleted its job `job_id` (pinned to `machine_id`), so an import
-/// that still carries the holder's copy does not bring it back ([`carry_local_jobs`]).
+/// Records that `job_id` (pinned to `machine_id`) was deleted, so a merge of a copy defined
+/// before the deletion does not bring it back.
 pub async fn record_tombstone(
     pool: &SqlitePool,
     job_id: &str,
@@ -215,7 +157,7 @@ pub async fn adopt_unpinned(
     conn: &mut sqlx::SqliteConnection,
     machine: &str,
 ) -> std::result::Result<u64, sqlx::Error> {
-    if !has_machine_column(conn, "main").await? {
+    if !shared_table_has(conn, "main", "scheduled_jobs", "machine_id").await? {
         return Ok(0);
     }
     Ok(
@@ -227,8 +169,23 @@ pub async fn adopt_unpinned(
     )
 }
 
-/// Records in a staged import which machine's checkpoint it is, so the importer pins any row
-/// the exporter left unpinned to that machine ([`IMPORT_SOURCE_KEY`]).
+/// Pins the unpinned rows to `owner`, the machine relay-confirmed lease facts name (the
+/// scheduler's caller decides). Returns the rows pinned.
+pub async fn settle_unpinned(pool: &SqlitePool, owner: &str) -> Result<u64> {
+    let mut conn = pool.acquire().await?;
+    Ok(adopt_unpinned(&mut conn, owner).await?)
+}
+
+/// Whether any row still waits for its pin.
+pub async fn has_unpinned(pool: &SqlitePool) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE machine_id IS NULL)",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Records in a staged import which machine's checkpoint it is ([`IMPORT_SOURCE_KEY`]).
 pub async fn record_import_source(
     conn: &mut sqlx::SqliteConnection,
     source: &str,
@@ -244,243 +201,397 @@ pub async fn record_import_source(
     Ok(())
 }
 
-async fn has_machine_column(
-    conn: &mut sqlx::SqliteConnection,
-    schema: &str,
-) -> std::result::Result<bool, sqlx::Error> {
-    let columns: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pragma_table_info('scheduled_jobs', ?) WHERE name = 'machine_id'",
-    )
-    .bind(schema)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(columns > 0)
-}
-
-async fn import_source(
-    conn: &mut sqlx::SqliteConnection,
-    schema: &str,
-) -> std::result::Result<Option<String>, sqlx::Error> {
-    let tables: i64 = sqlx::query_scalar(&format!(
-        "SELECT count(*) FROM {schema}.sqlite_master WHERE type = 'table' AND name = 'hub_meta'"
-    ))
-    .fetch_one(&mut *conn)
-    .await?;
-    if tables == 0 {
-        return Ok(None);
-    }
-    sqlx::query_scalar(&format!(
-        "SELECT value FROM {schema}.hub_meta WHERE key = ?"
-    ))
-    .bind(IMPORT_SOURCE_KEY)
-    .fetch_optional(&mut *conn)
-    .await
-}
-
-/// Whether the hub directory of `db_path` shows an import: the import status file, or a
-/// `<db>.pre-move-<ts>` backup other than `except` (the one this open's swap just made).
-fn import_evidence(db_path: &Path, except: Option<&Path>, status_counts: bool) -> bool {
-    let (Some(dir), Some(name)) = (db_path.parent(), db_path.file_name()) else {
-        return false;
-    };
-    if status_counts
-        && dir
-            .join(crate::checkpoint_import::IMPORT_STATUS_FILE)
-            .exists()
-    {
-        return true;
-    }
-    let backup = format!("{}.pre-move-", name.to_string_lossy());
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let file = entry.file_name().to_string_lossy().into_owned();
-        let stamp = file.strip_prefix(&backup).unwrap_or_default();
-        !stamp.is_empty()
-            && stamp.bytes().all(|byte| byte.is_ascii_digit())
-            && except != Some(entry.path().as_path())
-    })
-}
-
-/// What the daemon does once it opened (and migrated) its hub database at `db_path`. When an
-/// import replaced the database, `previous` is the replaced file: this machine's own jobs are
-/// put back from it ([`carry_local_jobs`]). Then every unpinned row is pinned to the machine it
-/// came from ([`Pinning::unpinned_origin`]).
+/// What the daemon does once it opened (and migrated) its hub database. When an import
+/// replaced the database, `previous` is the replaced file: this machine's run state, its own
+/// jobs the holder does not know yet and its deletions are put back from it
+/// ([`merge_database`] with the replaced database as the run-state authority). Unpinned rows
+/// stay unpinned: only the lease settles them.
 pub async fn settle_opened(
     pool: &SqlitePool,
-    db_path: &Path,
     previous: Option<&Path>,
     pinning: &Pinning,
 ) -> Result<()> {
-    let (path, except) = (db_path.to_owned(), previous.map(Path::to_owned));
-    let (live_imported, earlier_import) = tokio::task::spawn_blocking(move || {
-        (
-            import_evidence(&path, None, true),
-            import_evidence(&path, except.as_deref(), false),
-        )
-    })
-    .await
-    .map_err(|error| crate::error::HubError::message(format!("hub directory: {error}")))?;
     if let Some(previous) = previous {
-        let carried = carry_local_jobs(pool, previous, pinning, earlier_import).await?;
+        let carried = merge_database(pool, previous, pinning, Authority::RunState, None).await?;
         tracing::info!(carried, previous = %previous.display(), "this machine's cron jobs were kept across the imported database");
-    }
-    let mut conn = pool.acquire().await?;
-    let source = import_source(&mut conn, "main").await?;
-    let imported = live_imported || previous.is_some();
-    if let Some(origin) = pinning.unpinned_origin(source.as_deref(), imported) {
-        let pinned = adopt_unpinned(&mut conn, &origin).await?;
-        if pinned > 0 {
-            tracing::info!(pinned, %origin, "unpinned cron jobs were pinned to the machine they came from");
-        }
     }
     Ok(())
 }
 
-/// After an import replaced the database (`pool`), puts back this machine's own jobs from the
-/// database it replaced (`previous`, kept as `hub.sqlite.pre-move-<ts>`) with their run history:
-/// rows pinned to this machine there, and unpinned rows when the replaced database was this
-/// machine's own ([`Pinning::unpinned_origin`] with `earlier_import`: whether it was itself an
-/// import). A row the import pins to another machine (the owner re-pinned it) is not replaced.
-/// Jobs this machine deleted (`cron_job_tombstones`) are removed from the import. Jobs the
-/// import pins here that the previous database does not have (created for this machine on the
-/// holder) are kept. Returns the jobs carried.
-pub async fn carry_local_jobs(
-    pool: &SqlitePool,
-    previous: &Path,
-    pinning: &Pinning,
-    earlier_import: bool,
-) -> Result<u64> {
-    let mut conn = pool.acquire().await?.detach();
-    sqlx::query("ATTACH DATABASE ? AS prev")
-        .bind(previous.to_string_lossy().into_owned())
-        .execute(&mut conn)
-        .await?;
-    let carried = carry_attached(&mut conn, pinning, earlier_import).await;
-    let detached = sqlx::query("DETACH DATABASE prev").execute(&mut conn).await;
-    let _ = conn.close().await;
-    let carried = carried?;
-    detached?;
-    Ok(carried)
+/// Merges the job definitions of the holder checkpoint `archive` (stored by a standby's pull)
+/// into this machine's live database. Blocking work runs off the runtime. Returns the jobs
+/// added, changed or deleted.
+pub async fn merge_checkpoint(pool: &SqlitePool, archive: &Path, pinning: &Pinning) -> Result<u64> {
+    let dir = std::env::temp_dir().join(format!("ferryx-cron-defs-{}", uuid::Uuid::new_v4()));
+    let (archive, db) = (archive.to_owned(), dir.join("hub.sqlite"));
+    let extracted = {
+        let (dir, db) = (dir.clone(), db.clone());
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            crate::checkpoint_import::extract_database(&archive, &db)
+                .map_err(|error| std::io::Error::other(error.to_string()))
+        })
+        .await
+        .map_err(|error| HubError::message(format!("checkpoint read: {error}")))?
+    };
+    let merged = match extracted {
+        Ok(manifest) => {
+            let source = Some(manifest.source_machine_id.trim())
+                .filter(|source| !source.is_empty())
+                .unwrap_or(UNKNOWN_MACHINE);
+            merge_database(pool, &db, pinning, Authority::Definitions, Some(source)).await
+        }
+        Err(error) => Err(HubError::message(format!("checkpoint read: {error}"))),
+    };
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
+    merged
 }
 
-async fn carry_attached(
+/// Which side of a merge [`merge_database`] treats as more than a source of definitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authority {
+    /// The other database is the holder's: it brings definitions, this one keeps run state.
+    Definitions,
+    /// The other database is this machine's previous one: it brings the run state of the jobs
+    /// pinned here (and their definitions where newer), and only for those jobs.
+    RunState,
+}
+
+/// Merges the jobs of the database file `other` into `pool`'s database. For each job the newer
+/// definition (`defined_at`) wins, with its pin; a tombstone on either side deletes a copy
+/// defined no later than it. For the jobs pinned to this machine the run state comes from this
+/// machine's side (`pool` for [`Authority::Definitions`], `other` for
+/// [`Authority::RunState`]); a definition that changed the schedule, enabled flag or pin takes
+/// the defining side's next run. A row `other` leaves unpinned gets `other_unpinned`. Returns
+/// the jobs added, changed or deleted.
+pub async fn merge_database(
+    pool: &SqlitePool,
+    other: &Path,
+    pinning: &Pinning,
+    authority: Authority,
+    other_unpinned: Option<&str>,
+) -> Result<u64> {
+    let mut conn = pool.acquire().await?.detach();
+    sqlx::query("ATTACH DATABASE ? AS other")
+        .bind(other.to_string_lossy().into_owned())
+        .execute(&mut conn)
+        .await?;
+    let merged = merge_attached(&mut conn, pinning, authority, other_unpinned).await;
+    let detached = sqlx::query("DETACH DATABASE other").execute(&mut conn).await;
+    let _ = conn.close().await;
+    let merged = merged?;
+    detached?;
+    Ok(merged)
+}
+
+#[derive(Debug, Clone)]
+struct JobState {
+    defined: Option<DateTime<Utc>>,
+    expression: String,
+    enabled: i64,
+    next: Option<String>,
+    payload: String,
+    machine: Option<String>,
+    failures: i64,
+}
+
+/// Parses a stored timestamp: RFC 3339, or SQLite's `CURRENT_TIMESTAMP` form.
+fn instant(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .map(|at| at.with_timezone(&Utc))
+        .ok()
+        .or_else(|| {
+            NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
+                .ok()
+                .map(|at| at.and_utc())
+        })
+}
+
+async fn load_jobs(
+    conn: &mut sqlx::SqliteConnection,
+    schema: &str,
+) -> Result<HashMap<String, JobState>> {
+    let defined = if shared_table_has(conn, schema, "scheduled_jobs", "defined_at").await? {
+        "COALESCE(defined_at, created_at)"
+    } else {
+        "created_at"
+    };
+    let machine = if shared_table_has(conn, schema, "scheduled_jobs", "machine_id").await? {
+        "machine_id"
+    } else {
+        "NULL"
+    };
+    type Row = (
+        String,
+        Option<String>,
+        String,
+        i64,
+        Option<String>,
+        String,
+        Option<String>,
+        i64,
+    );
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT id, {defined}, expression, enabled, next_run_at, payload_json, {machine},
+                consecutive_failures FROM {schema}.scheduled_jobs"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, defined, expression, enabled, next, payload, machine, failures)| {
+                let job = JobState {
+                    defined: defined.as_deref().and_then(instant),
+                    expression,
+                    enabled,
+                    next,
+                    payload,
+                    machine,
+                    failures,
+                };
+                (id, job)
+            },
+        )
+        .collect())
+}
+
+async fn load_tombstones(
+    conn: &mut sqlx::SqliteConnection,
+    schema: &str,
+) -> Result<HashMap<String, Option<DateTime<Utc>>>> {
+    if !table_exists(conn, schema, "cron_job_tombstones").await? {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+        "SELECT job_id, deleted_at FROM {schema}.cron_job_tombstones"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, deleted)| (id, instant(&deleted)))
+        .collect())
+}
+
+/// Whether a deletion at `deleted` wins over a copy defined at `defined`.
+fn deleted_after(deleted: Option<&Option<DateTime<Utc>>>, defined: Option<DateTime<Utc>>) -> bool {
+    deleted.is_some_and(|deleted| *deleted >= defined)
+}
+
+/// `defining`'s payload with this machine's scheduler keys (and repeat count) from `local`.
+fn local_payload(local: &str, defining: &str) -> String {
+    let (Ok(local), Ok(mut merged)) = (
+        serde_json::from_str::<Value>(local),
+        serde_json::from_str::<Value>(defining),
+    ) else {
+        return defining.to_owned();
+    };
+    let (Some(local), Some(fields)) = (local.as_object(), merged.as_object_mut()) else {
+        return defining.to_owned();
+    };
+    for key in crate::dashboard_api::SCHEDULER_OWNED_PAYLOAD_KEYS {
+        match local.get(key) {
+            Some(value) => fields.insert(key.to_owned(), value.clone()),
+            None => fields.remove(key),
+        };
+    }
+    let done = local.get("repeat").and_then(|repeat| repeat.get("completed"));
+    if let Some(repeat) = fields.get_mut("repeat").and_then(Value::as_object_mut) {
+        match done {
+            Some(done) => repeat.insert("completed".to_owned(), done.clone()),
+            None => repeat.remove("completed"),
+        };
+    }
+    merged.to_string()
+}
+
+async fn merge_attached(
     conn: &mut sqlx::SqliteConnection,
     pinning: &Pinning,
-    earlier_import: bool,
+    authority: Authority,
+    other_unpinned: Option<&str>,
 ) -> Result<u64> {
-    let machine = pinning.machine.as_deref();
     let job_columns = shared_columns(conn, "scheduled_jobs").await?;
     if job_columns.is_empty() {
         return Ok(0);
     }
-    let source = import_source(conn, "prev").await?;
-    let unpinned_local = pinning
-        .replaced_origin(source.as_deref(), earlier_import)
-        .is_some_and(|origin| Some(origin.as_str()) == machine);
-    let unpinned = if unpinned_local { "1" } else { "0" };
-    let prev_pinned = has_machine_column(conn, "prev").await?;
-    // `?1` is this machine's id throughout.
-    let local_jobs = if prev_pinned {
-        format!(
-            "SELECT id FROM prev.scheduled_jobs
-             WHERE (machine_id IS ?1 AND machine_id IS NOT NULL) OR (machine_id IS NULL AND {unpinned})"
-        )
-    } else {
-        format!("SELECT id FROM prev.scheduled_jobs WHERE {unpinned}")
+    let machine = pinning.machine.as_deref();
+    let others = load_jobs(conn, "other").await?;
+    let mains = load_jobs(conn, "main").await?;
+    let other_tombstones = load_tombstones(conn, "other").await?;
+    let main_tombstones = load_tombstones(conn, "main").await?;
+    let quote = |columns: &[&String]| {
+        columns
+            .iter()
+            .map(|column| format!("\"{column}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
-    let kept = format!(
-        "({local_jobs}) AND id NOT IN
-            (SELECT id FROM main.scheduled_jobs WHERE machine_id IS NOT NULL AND machine_id IS NOT ?1)"
+    let all = quote(&job_columns.iter().collect::<Vec<_>>());
+    let definition = quote(
+        &job_columns
+            .iter()
+            .filter(|column| !RUN_COLUMNS.contains(&column.as_str()))
+            .collect::<Vec<_>>(),
     );
-    let run_columns = shared_columns(conn, "cron_runs").await?;
-    let tombstones = shared_columns(conn, "cron_job_tombstones").await?;
+    let ids: BTreeSet<&String> = others.keys().chain(mains.keys()).collect();
+    let mut runs_from_other = Vec::new();
+    let mut changed = 0;
     let mut tx = conn.begin().await?;
-    let jobs = job_columns.join(", ");
-    let carried = sqlx::query(&format!(
-        "INSERT OR REPLACE INTO main.scheduled_jobs({jobs})
-         SELECT {jobs} FROM prev.scheduled_jobs WHERE id IN {kept}"
-    ))
-    .bind(machine)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if machine.is_some() {
-        sqlx::query(&format!(
-            "UPDATE main.scheduled_jobs SET machine_id = ?1 WHERE machine_id IS NULL AND id IN {kept}"
-        ))
-        .bind(machine)
-        .execute(&mut *tx)
-        .await?;
-    }
-    if !run_columns.is_empty() {
-        let runs = run_columns.join(", ");
-        sqlx::query(&format!(
-            "INSERT OR REPLACE INTO main.cron_runs({runs})
-             SELECT {runs} FROM prev.cron_runs WHERE job_id IN {kept}"
-        ))
-        .bind(machine)
-        .execute(&mut *tx)
-        .await?;
-    }
-    if !tombstones.is_empty() {
+    for id in ids {
+        let (other, main) = (others.get(id), mains.get(id));
+        let other_pin = other.map(|job| job.machine.as_deref().or(other_unpinned));
+        let take = match (other, main) {
+            (Some(other), None) => !deleted_after(main_tombstones.get(id), other.defined),
+            (Some(other), Some(main)) => other.defined > main.defined,
+            _ => false,
+        } && (authority == Authority::Definitions || other_pin == Some(machine));
+        if !take {
+            if let Some(main) = main {
+                if deleted_after(other_tombstones.get(id), main.defined) {
+                    sqlx::query("DELETE FROM main.scheduled_jobs WHERE id = ?")
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                    changed += 1;
+                    continue;
+                }
+            }
+        }
+        if take {
+            let statement = if main.is_some() {
+                format!(
+                    "UPDATE main.scheduled_jobs SET ({definition}) =
+                        (SELECT {definition} FROM other.scheduled_jobs WHERE id = ?1)
+                     WHERE id = ?1"
+                )
+            } else {
+                format!(
+                    "INSERT INTO main.scheduled_jobs({all})
+                     SELECT {all} FROM other.scheduled_jobs WHERE id = ?1"
+                )
+            };
+            sqlx::query(&statement).bind(id).execute(&mut *tx).await?;
+            if other.is_some_and(|job| job.machine.is_none()) && other_unpinned.is_some() {
+                sqlx::query("UPDATE main.scheduled_jobs SET machine_id = ? WHERE id = ?")
+                    .bind(other_unpinned)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            changed += 1;
+        }
+        let (pin, defining) = match (take, other, main) {
+            (true, Some(other), _) => (other_pin.flatten(), other),
+            (_, _, Some(main)) => (main.machine.as_deref(), main),
+            _ => continue,
+        };
+        if !pinning.owns(pin) {
+            continue;
+        }
+        let local = match authority {
+            Authority::Definitions => main,
+            Authority::RunState => other,
+        };
+        let Some(local) = local else {
+            continue;
+        };
+        let same_schedule = local.machine.as_deref() == pin
+            && local.expression == defining.expression
+            && local.enabled == defining.enabled;
+        let next = if same_schedule {
+            &local.next
+        } else {
+            &defining.next
+        };
         sqlx::query(
-            "DELETE FROM main.scheduled_jobs WHERE machine_id IS ?1 AND id IN
-                (SELECT job_id FROM prev.cron_job_tombstones WHERE machine_id IS ?1)",
+            "UPDATE main.scheduled_jobs SET next_run_at = ?, payload_json = ?,
+                 consecutive_failures = ? WHERE id = ?",
         )
-        .bind(machine)
+        .bind(next)
+        .bind(local_payload(&local.payload, &defining.payload))
+        .bind(local.failures)
+        .bind(id)
         .execute(&mut *tx)
         .await?;
-        let columns = tombstones.join(", ");
-        sqlx::query(&format!(
-            "INSERT OR REPLACE INTO main.cron_job_tombstones({columns})
-             SELECT {columns} FROM prev.cron_job_tombstones WHERE machine_id IS ?1"
-        ))
-        .bind(machine)
+        if authority == Authority::RunState {
+            runs_from_other.push(id.clone());
+        }
+    }
+    for table in ["cron_runs", "cron_missed"] {
+        let columns = shared_columns(&mut *tx, table).await?;
+        if columns.is_empty() {
+            continue;
+        }
+        let columns = quote(&columns.iter().collect::<Vec<_>>());
+        for id in &runs_from_other {
+            sqlx::query(&format!(
+                "INSERT OR REPLACE INTO main.{table}({columns})
+                 SELECT {columns} FROM other.{table} WHERE job_id = ?"
+            ))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    if !other_tombstones.is_empty() {
+        sqlx::query(
+            "INSERT INTO main.cron_job_tombstones(job_id, machine_id, deleted_at)
+             SELECT job_id, machine_id, deleted_at FROM other.cron_job_tombstones WHERE true
+             ON CONFLICT(job_id) DO UPDATE SET machine_id = excluded.machine_id,
+                 deleted_at = excluded.deleted_at
+             WHERE excluded.deleted_at > cron_job_tombstones.deleted_at",
+        )
         .execute(&mut *tx)
         .await?;
     }
     tx.commit().await?;
-    Ok(carried)
+    Ok(changed)
 }
 
-/// The columns `table` has in both `main` and `prev`, so a previous database one migration
-/// behind still carries what it has.
+async fn table_exists(
+    conn: &mut sqlx::SqliteConnection,
+    schema: &str,
+    table: &str,
+) -> std::result::Result<bool, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?)"
+    ))
+    .bind(table)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+async fn shared_table_has(
+    conn: &mut sqlx::SqliteConnection,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> std::result::Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?, ?) WHERE name = ?)")
+        .bind(table)
+        .bind(schema)
+        .bind(column)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+/// The columns `table` has in both `main` and `other`, so a database one migration behind
+/// still merges what it has.
 async fn shared_columns(conn: &mut sqlx::SqliteConnection, table: &str) -> Result<Vec<String>> {
     let main: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?, 'main')")
         .bind(table)
         .fetch_all(&mut *conn)
         .await?;
-    let prev: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?, 'prev')")
+    let other: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?, 'other')")
         .bind(table)
         .fetch_all(&mut *conn)
         .await?;
     Ok(main
         .into_iter()
-        .filter(|column| prev.contains(column))
-        .map(|column| format!("\"{column}\""))
+        .filter(|column| other.contains(column))
         .collect())
-}
-
-/// A scratch hub directory for tests, removed on drop.
-#[cfg(test)]
-pub(crate) struct ScratchDir(pub std::path::PathBuf);
-
-#[cfg(test)]
-impl ScratchDir {
-    pub(crate) fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("ferryx-cron-pin-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-#[cfg(test)]
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 #[cfg(test)]
@@ -488,49 +599,89 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ferryx-cron-pin-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const T0: &str = "2026-01-01T00:00:00Z";
+    const T1: &str = "2026-01-02T00:00:00Z";
+    const T2: &str = "2026-01-03T00:00:00Z";
+
     async fn file_db(dir: &Path, name: &str) -> (SqlitePool, PathBuf) {
         let path = dir.join(name);
         (crate::storage::connect(&path).await.unwrap(), path)
     }
 
-    async fn job(pool: &SqlitePool, id: &str, machine: Option<&str>, next: &str) {
+    async fn job(pool: &SqlitePool, id: &str, machine: Option<&str>, defined: &str, next: &str) {
         sqlx::query(
-            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, machine_id)
-             VALUES(?, 'every 1h', '{}', 1, ?, ?)",
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, machine_id, defined_at)
+             VALUES(?, 'every 1h', '{}', 1, ?, ?, ?)",
         )
         .bind(id)
         .bind(next)
         .bind(machine)
+        .bind(defined)
         .execute(pool)
         .await
         .unwrap();
     }
 
-    async fn row(pool: &SqlitePool, id: &str) -> Option<(Option<String>, Option<String>)> {
-        sqlx::query_as("SELECT next_run_at, machine_id FROM scheduled_jobs WHERE id = ?")
+    async fn tombstone(pool: &SqlitePool, id: &str, deleted: &str) {
+        sqlx::query("INSERT INTO cron_job_tombstones(job_id, machine_id, deleted_at) VALUES(?, NULL, ?)")
             .bind(id)
-            .fetch_optional(pool)
+            .bind(deleted)
+            .execute(pool)
             .await
-            .unwrap()
+            .unwrap();
+    }
+
+    type Row = (Option<String>, Option<String>, String);
+
+    async fn row(pool: &SqlitePool, id: &str) -> Option<Row> {
+        sqlx::query_as(
+            "SELECT next_run_at, machine_id, payload_json FROM scheduled_jobs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
     }
 
     async fn pin(pool: &SqlitePool, id: &str) -> Option<String> {
         row(pool, id).await.unwrap().1
     }
 
-    fn standby_under(holder: &str) -> Pinning {
-        Pinning::of(Some("m-s")).with_lease(LastLease::Standby {
-            holder: Some(holder.into()),
-        })
+    async fn next(pool: &SqlitePool, id: &str) -> Option<String> {
+        row(pool, id).await.unwrap().0
     }
 
-    /// Twenty-six jobs of the holder, unpinned, as an old import left them on every machine.
-    async fn imported_copy(dir: &Path) -> (SqlitePool, PathBuf) {
-        let (pool, path) = file_db(dir, "hub.sqlite").await;
-        for index in 0..26 {
-            job(&pool, &format!("pro-{index}"), None, "2026-01-01T00:00:00Z").await;
-        }
-        (pool, path)
+    async fn claimed(pool: &SqlitePool, pinning: &Pinning) -> Vec<String> {
+        let mut ids: Vec<String> = crate::schedule::claim_due_as(
+            pool,
+            "2027-01-01T00:00:00Z".parse().unwrap(),
+            std::process::id(),
+            pinning,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|job| job.id)
+        .collect();
+        ids.sort_unstable();
+        ids
     }
 
     #[test]
@@ -539,270 +690,181 @@ mod tests {
         assert!(here.owns(Some("m-a")));
         assert!(!here.owns(Some("m-b")));
         assert!(!here.owns(Some(UNKNOWN_MACHINE)));
-        assert!(here.owns(None), "an unpinned row is this database's own");
+        assert!(!here.owns(None), "an unpinned row waits for the lease");
+        assert!(Pinning::default().owns(None));
         assert!(here.refusal("j", Some("m-b")).is_some());
         assert!(here.refusal("j", Some(UNKNOWN_MACHINE)).is_some());
+        assert!(here.refusal("j", None).is_none());
         assert!(here.refusal("j", Some("m-a")).is_none());
         assert_eq!(here.pin_for(None).as_deref(), Some("m-a"));
         assert_eq!(here.pin_for(Some(" m-b ")).as_deref(), Some("m-b"));
         assert_eq!(here.pin_for(Some("  ")).as_deref(), Some("m-a"));
-        assert!(!Pinning::default().owns(Some("m-a")));
         assert_eq!(Pinning::default().pin_for(None), None);
     }
 
-    #[test]
-    fn unpinned_rows_go_to_their_origin() {
-        let lone = Pinning::of(Some("m-a"));
-        assert_eq!(lone.unpinned_origin(None, false).as_deref(), Some("m-a"));
-        assert_eq!(
-            lone.unpinned_origin(None, true).as_deref(),
-            Some(UNKNOWN_MACHINE),
-            "an imported database with no recorded source is nobody's"
-        );
-        assert_eq!(
-            lone.unpinned_origin(Some("m-x"), false).as_deref(),
-            Some("m-x")
-        );
-        let holder = lone.clone().with_lease(LastLease::Holder);
-        assert_eq!(holder.unpinned_origin(None, true).as_deref(), Some("m-a"));
-        assert_eq!(
-            holder.replaced_origin(None, true).as_deref(),
-            Some(UNKNOWN_MACHINE),
-            "a promotion's lease says nothing about the replaced copy"
-        );
-        let standby = standby_under("m-h");
-        assert_eq!(standby.unpinned_origin(None, false).as_deref(), Some("m-h"));
-        let anonymous = Pinning::of(Some("m-s")).with_lease(LastLease::Standby { holder: None });
-        assert_eq!(
-            anonymous.unpinned_origin(None, false).as_deref(),
-            Some(UNKNOWN_MACHINE)
-        );
-    }
-
-    /// A never-imported single machine pins its rows to itself; a job pinned elsewhere is never
-    /// re-pinned; without an enrollment rows stay unpinned.
+    /// A former holder reopening its stale copy of the holder's jobs pins and runs none of
+    /// them; they are settled only to the machine the lease names.
     #[tokio::test]
-    async fn a_never_imported_machine_pins_its_rows_to_itself() {
+    async fn opening_settles_no_unpinned_row() {
         let dir = ScratchDir::new();
-        let (pool, path) = file_db(&dir.0, "hub.sqlite").await;
-        job(&pool, "legacy", None, "2026-01-01T00:00:00Z").await;
-        job(&pool, "theirs", Some("m-b"), "2026-01-01T00:00:00Z").await;
-        let here = Pinning::of(Some("m-a"));
-        settle_opened(&pool, &path, None, &here).await.unwrap();
-        settle_opened(&pool, &path, None, &here).await.unwrap();
-        assert_eq!(pin(&pool, "legacy").await.as_deref(), Some("m-a"));
-        assert_eq!(pin(&pool, "theirs").await.as_deref(), Some("m-b"));
-        crate::storage::close_fully(&pool).await;
+        let (pool, _) = file_db(&dir.0, "hub.sqlite").await;
+        for index in 0..26 {
+            job(&pool, &format!("pro-{index}"), None, T0, T0).await;
+        }
+        let former = Pinning::of(Some("m-s"));
+        settle_opened(&pool, None, &former).await.unwrap();
+        assert_eq!(pin(&pool, "pro-0").await, None);
+        assert!(claimed(&pool, &former).await.is_empty());
+        assert!(has_unpinned(&pool).await.unwrap());
 
-        let other = ScratchDir::new();
-        let (unenrolled, path) = file_db(&other.0, "hub.sqlite").await;
-        job(&unenrolled, "legacy", None, "2026-01-01T00:00:00Z").await;
-        settle_opened(&unenrolled, &path, None, &Pinning::default())
-            .await
-            .unwrap();
-        assert_eq!(pin(&unenrolled, "legacy").await, None);
-        crate::storage::close_fully(&unenrolled).await;
-    }
-
-    /// The blocker: a standby whose database is an old imported copy of the holder's (an
-    /// import status file beside it) pins none of the holder's jobs to itself, so its scheduler
-    /// claims none of them.
-    #[tokio::test]
-    async fn a_standby_with_an_imported_copy_runs_none_of_the_holders_jobs() {
-        let dir = ScratchDir::new();
-        let (pool, path) = imported_copy(&dir.0).await;
-        std::fs::write(
-            dir.0.join(crate::checkpoint_import::IMPORT_STATUS_FILE),
-            b"{}",
-        )
-        .unwrap();
-        let standby = standby_under("m-pro");
-        settle_opened(&pool, &path, None, &standby).await.unwrap();
-        let pins: Vec<Option<String>> =
-            sqlx::query_scalar("SELECT DISTINCT machine_id FROM scheduled_jobs")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(pins, [Some("m-pro".to_owned())]);
-        let claimed =
-            crate::schedule::claim_due_as(&pool, chrono::Utc::now(), std::process::id(), &standby)
-                .await
-                .unwrap();
-        assert!(claimed.is_empty(), "the standby runs none of them");
-        crate::storage::close_fully(&pool).await;
-
-        // The same copy on a standby that never saw an import file: the lease alone decides.
-        let lone = ScratchDir::new();
-        let (pool, path) = imported_copy(&lone.0).await;
-        settle_opened(&pool, &path, None, &standby).await.unwrap();
-        assert_eq!(pin(&pool, "pro-0").await.as_deref(), Some("m-pro"));
+        assert_eq!(settle_unpinned(&pool, "m-pro").await.unwrap(), 26);
+        assert!(!has_unpinned(&pool).await.unwrap());
+        assert!(claimed(&pool, &former).await.is_empty());
+        assert_eq!(claimed(&pool, &Pinning::of(Some("m-pro"))).await.len(), 26);
         crate::storage::close_fully(&pool).await;
     }
 
-    /// The holder keeps all its jobs, also when its database was once imported from another
-    /// holder (a pre-move backup beside it, no recorded source).
+    /// A promotion imported the holder's copy. This machine's run state, its job the holder
+    /// does not know and its newer edit are kept; the holder's re-pin and deletion win; an old
+    /// unpinned copy of the holder's jobs is not carried.
     #[tokio::test]
-    async fn the_holder_keeps_its_jobs_even_after_an_old_import() {
+    async fn an_import_keeps_this_machines_run_state() {
         let dir = ScratchDir::new();
-        let (pool, path) = imported_copy(&dir.0).await;
-        std::fs::write(dir.0.join("hub.sqlite.pre-move-1700000000"), b"old").unwrap();
-        let pro = Pinning::of(Some("m-pro")).with_lease(LastLease::Holder);
-        settle_opened(&pool, &path, None, &pro).await.unwrap();
-        let mine: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE machine_id = 'm-pro'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(mine, 26);
-        let claimed =
-            crate::schedule::claim_due_as(&pool, chrono::Utc::now(), std::process::id(), &pro)
-                .await
-                .unwrap();
-        assert_eq!(claimed.len(), 26);
-        crate::storage::close_fully(&pool).await;
-    }
-
-    /// An import records its source, and an unpinned row in it goes to that machine.
-    #[tokio::test]
-    async fn a_recorded_import_source_decides_first() {
-        let dir = ScratchDir::new();
-        let (pool, path) = file_db(&dir.0, "hub.sqlite").await;
-        job(&pool, "legacy", None, "2026-01-01T00:00:00Z").await;
-        let mut conn = pool.acquire().await.unwrap();
-        record_import_source(&mut conn, "m-x").await.unwrap();
-        drop(conn);
-        let holder = Pinning::of(Some("m-a")).with_lease(LastLease::Holder);
-        settle_opened(&pool, &path, None, &holder).await.unwrap();
-        assert_eq!(pin(&pool, "legacy").await.as_deref(), Some("m-x"));
-        crate::storage::close_fully(&pool).await;
-    }
-
-    /// An import replaced a standby's database with the holder's copy, which still has the
-    /// standby's job at an occurrence the standby already ran: the standby's own row and run
-    /// survive, the holder's jobs keep the holder's state, a job created for this machine on
-    /// the holder is kept, and a job the owner re-pinned on the holder stays re-pinned.
-    #[tokio::test]
-    async fn an_import_keeps_this_machines_jobs_and_runs() {
-        let dir = ScratchDir::new();
-        let previous_path = dir.0.join("hub.sqlite.pre-move-1800000000");
-        let (previous, _) = file_db(&dir.0, "hub.sqlite.pre-move-1800000000").await;
-        job(&previous, "mine", Some("m-a"), "2026-01-02T10:00:00Z").await;
-        job(&previous, "mine-legacy", None, "2026-01-02T10:00:00Z").await;
-        job(&previous, "moved", Some("m-a"), "2026-01-02T10:00:00Z").await;
-        job(&previous, "holders", Some("m-b"), "2026-01-01T00:00:00Z").await;
-        sqlx::query("INSERT INTO cron_runs(id, job_id, status, started_at) VALUES('r-mine', 'mine', 'succeeded', '2026-01-02T09:00:00Z')")
+        let (previous, previous_path) = file_db(&dir.0, "hub.sqlite.pre-move-1").await;
+        job(&previous, "mine", Some("m-a"), T0, "2026-02-01T10:00:00Z").await;
+        job(&previous, "local-only", Some("m-a"), T1, T1).await;
+        job(&previous, "moved", Some("m-a"), T0, T0).await;
+        job(&previous, "deleted-there", Some("m-a"), T0, T0).await;
+        job(&previous, "pro-legacy", None, T0, T0).await;
+        sqlx::query("INSERT INTO cron_runs(id, job_id, status, started_at) VALUES('r-mine', 'mine', 'succeeded', '2026-02-01T09:00:00Z')")
             .execute(&previous)
             .await
             .unwrap();
         crate::storage::close_fully(&previous).await;
 
-        let (imported, path) = file_db(&dir.0, "hub.sqlite").await;
-        job(&imported, "mine", Some("m-a"), "2026-01-02T09:00:00Z").await;
-        job(&imported, "moved", Some("m-b"), "2026-01-02T09:00:00Z").await;
-        job(&imported, "holders", Some("m-b"), "2026-01-02T11:00:00Z").await;
-        job(&imported, "new-for-me", Some("m-a"), "2026-01-03T00:00:00Z").await;
-        let mut conn = imported.acquire().await.unwrap();
-        record_import_source(&mut conn, "m-b").await.unwrap();
-        drop(conn);
+        let (imported, _) = file_db(&dir.0, "hub.sqlite").await;
+        job(&imported, "mine", Some("m-a"), T0, "2026-02-01T09:00:00Z").await;
+        job(&imported, "moved", Some("m-b"), T1, T1).await;
+        job(&imported, "pro-legacy", Some("m-pro"), T0, T2).await;
+        tombstone(&imported, "deleted-there", T1).await;
 
-        let here = Pinning::of(Some("m-a")).with_lease(LastLease::Holder);
-        settle_opened(&imported, &path, Some(&previous_path), &here)
+        let here = Pinning::of(Some("m-a"));
+        settle_opened(&imported, Some(&previous_path), &here)
             .await
             .unwrap();
-
         assert_eq!(
-            row(&imported, "mine").await.unwrap(),
-            (Some("2026-01-02T10:00:00Z".into()), Some("m-a".into())),
-            "the occurrence the standby ran is not replayed"
+            next(&imported, "mine").await.as_deref(),
+            Some("2026-02-01T10:00:00Z"),
+            "the occurrence this machine ran is not replayed"
         );
-        assert_eq!(
-            row(&imported, "mine-legacy").await.unwrap(),
-            (Some("2026-01-02T10:00:00Z".into()), Some("m-a".into())),
-            "an unpinned row of a never-imported replaced database was this machine's"
-        );
+        assert!(row(&imported, "local-only").await.is_some());
         assert_eq!(pin(&imported, "moved").await.as_deref(), Some("m-b"));
-        assert_eq!(
-            row(&imported, "holders").await.unwrap(),
-            (Some("2026-01-02T11:00:00Z".into()), Some("m-b".into())),
-            "the holder's own job keeps the holder's state"
-        );
-        assert!(row(&imported, "new-for-me").await.is_some());
+        assert!(row(&imported, "deleted-there").await.is_none());
+        assert_eq!(pin(&imported, "pro-legacy").await.as_deref(), Some("m-pro"));
+        assert_eq!(next(&imported, "pro-legacy").await.as_deref(), Some(T2));
         let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cron_runs WHERE id = 'r-mine'")
             .fetch_one(&imported)
             .await
             .unwrap();
-        assert_eq!(runs, 1, "the standby's run history is carried");
+        assert_eq!(runs, 1, "the run history is carried");
         let attached: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_database_list WHERE name = 'prev'")
+            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_database_list WHERE name = 'other'")
                 .fetch_one(&imported)
                 .await
                 .unwrap();
-        assert_eq!(
-            attached, 0,
-            "no pooled connection keeps the previous database attached"
-        );
+        assert_eq!(attached, 0, "no pooled connection keeps it attached");
         crate::storage::close_fully(&imported).await;
     }
 
-    /// The blocker's second path: the replaced database was itself an old import (an earlier
-    /// pre-move backup) whose unpinned rows are the holder's. They are not carried over the
-    /// fresh import, even though the promotion's lease already says this machine holds it.
+    /// This machine's deletion wins over a copy defined before it, never over one recreated
+    /// after it.
     #[tokio::test]
-    async fn an_old_imported_copy_is_not_carried_over_a_fresh_import() {
+    async fn a_deletion_wins_only_over_an_older_definition() {
         let dir = ScratchDir::new();
-        std::fs::write(dir.0.join("hub.sqlite.pre-move-1700000000"), b"older").unwrap();
-        let previous_path = dir.0.join("hub.sqlite.pre-move-1800000000");
-        let (previous, _) = file_db(&dir.0, "hub.sqlite.pre-move-1800000000").await;
-        job(&previous, "pro-0", None, "2026-01-01T00:00:00Z").await;
+        let (previous, previous_path) = file_db(&dir.0, "hub.sqlite.pre-move-1").await;
+        tombstone(&previous, "gone", T1).await;
+        tombstone(&previous, "recreated", T1).await;
         crate::storage::close_fully(&previous).await;
-        let (imported, path) = file_db(&dir.0, "hub.sqlite").await;
-        job(&imported, "pro-0", Some("m-pro"), "2026-01-05T00:00:00Z").await;
+        let (imported, _) = file_db(&dir.0, "hub.sqlite").await;
+        job(&imported, "gone", Some("m-s"), T0, T0).await;
+        job(&imported, "recreated", Some("m-s"), T2, T2).await;
 
-        let promoted = Pinning::of(Some("m-s")).with_lease(LastLease::Holder);
-        settle_opened(&imported, &path, Some(&previous_path), &promoted)
-            .await
-            .unwrap();
-        assert_eq!(
-            row(&imported, "pro-0").await.unwrap(),
-            (Some("2026-01-05T00:00:00Z".into()), Some("m-pro".into()))
-        );
-        crate::storage::close_fully(&imported).await;
-    }
-
-    /// A job pinned here that this machine deleted does not come back with the holder's copy,
-    /// and the deletion survives the next import too.
-    #[tokio::test]
-    async fn a_local_delete_is_not_undone_by_an_import() {
-        let dir = ScratchDir::new();
-        let previous_path = dir.0.join("hub.sqlite.pre-move-1800000000");
-        let (previous, _) = file_db(&dir.0, "hub.sqlite.pre-move-1800000000").await;
-        record_tombstone(&previous, "gone", Some("m-s"))
-            .await
-            .unwrap();
-        record_tombstone(&previous, "theirs", Some("m-h"))
-            .await
-            .unwrap();
-        crate::storage::close_fully(&previous).await;
-        let (imported, path) = file_db(&dir.0, "hub.sqlite").await;
-        job(&imported, "gone", Some("m-s"), "2026-01-05T00:00:00Z").await;
-        job(&imported, "theirs", Some("m-h"), "2026-01-05T00:00:00Z").await;
-
-        let here = standby_under("m-h");
-        settle_opened(&imported, &path, Some(&previous_path), &here)
+        settle_opened(&imported, Some(&previous_path), &Pinning::of(Some("m-s")))
             .await
             .unwrap();
         assert!(row(&imported, "gone").await.is_none());
-        assert!(
-            row(&imported, "theirs").await.is_some(),
-            "only this machine's deletions apply"
-        );
-        let kept: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM cron_job_tombstones WHERE job_id = 'gone' AND machine_id = 'm-s'",
+        assert!(row(&imported, "recreated").await.is_some());
+        crate::storage::close_fully(&imported).await;
+    }
+
+    /// A standby merging the holder's checkpoint: a job created or re-pinned for it arrives,
+    /// one re-pinned away stops here, the holder's edit and deletion apply, an older holder
+    /// copy changes nothing, and this machine keeps its run state.
+    #[tokio::test]
+    async fn a_standby_takes_the_holders_definitions_and_keeps_its_run_state() {
+        let dir = ScratchDir::new();
+        let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
+        job(&holder, "created-for-me", Some("m-s"), T1, T2).await;
+        job(&holder, "re-pinned-to-me", Some("m-s"), T1, T2).await;
+        job(&holder, "re-pinned-away", Some("m-x"), T1, T2).await;
+        job(&holder, "edited", Some("m-s"), T1, T2).await;
+        job(&holder, "stale-there", Some("m-s"), T0, T0).await;
+        job(&holder, "legacy-there", None, T1, T2).await;
+        sqlx::query("UPDATE scheduled_jobs SET payload_json = '{\"prompt\":\"new\"}' WHERE id = 'edited'")
+            .execute(&holder)
+            .await
+            .unwrap();
+        tombstone(&holder, "deleted-there", T1).await;
+        crate::storage::close_fully(&holder).await;
+
+        let (local, _) = file_db(&dir.0, "hub.sqlite").await;
+        job(&local, "re-pinned-to-me", Some("m-h"), T0, T0).await;
+        job(&local, "re-pinned-away", Some("m-s"), T0, "2026-01-05T00:00:00Z").await;
+        job(&local, "edited", Some("m-s"), T0, "2026-01-05T00:00:00Z").await;
+        job(&local, "stale-there", Some("m-s"), T1, "2026-01-06T00:00:00Z").await;
+        job(&local, "deleted-there", Some("m-s"), T0, T0).await;
+        sqlx::query("UPDATE scheduled_jobs SET payload_json = '{\"prompt\":\"old\",\"last_status\":\"succeeded\"}' WHERE id = 'edited'")
+            .execute(&local)
+            .await
+            .unwrap();
+
+        let standby = Pinning::of(Some("m-s"));
+        merge_database(
+            &local,
+            &holder_path,
+            &standby,
+            Authority::Definitions,
+            Some("m-h"),
         )
-        .fetch_one(&imported)
         .await
         .unwrap();
-        assert_eq!(kept, 1, "the tombstone moves into the new database");
-        crate::storage::close_fully(&imported).await;
+        assert_eq!(pin(&local, "created-for-me").await.as_deref(), Some("m-s"));
+        assert_eq!(
+            row(&local, "re-pinned-to-me").await.unwrap().0.as_deref(),
+            Some(T2),
+            "a job new to this machine starts on the holder's schedule"
+        );
+        assert_eq!(pin(&local, "re-pinned-away").await.as_deref(), Some("m-x"));
+        let (next_edited, _, payload) = row(&local, "edited").await.unwrap();
+        assert_eq!(next_edited.as_deref(), Some("2026-01-05T00:00:00Z"));
+        let payload: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["prompt"], "new");
+        assert_eq!(payload["last_status"], "succeeded");
+        assert_eq!(
+            next(&local, "stale-there").await.as_deref(),
+            Some("2026-01-06T00:00:00Z")
+        );
+        assert!(row(&local, "deleted-there").await.is_none());
+        assert_eq!(pin(&local, "legacy-there").await.as_deref(), Some("m-h"));
+        assert_eq!(
+            claimed(&local, &standby).await,
+            [
+                "created-for-me",
+                "edited",
+                "re-pinned-to-me",
+                "stale-there"
+            ]
+        );
+        crate::storage::close_fully(&local).await;
     }
 }

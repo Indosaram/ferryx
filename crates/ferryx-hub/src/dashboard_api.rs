@@ -730,12 +730,17 @@ fn job_view(row: JobRow) -> Value {
 }
 
 /// Where the job runs, as the owner fixes it: `here`, `other` (pinned to another machine; only
-/// a re-pin is accepted here) or `unknown` (no machine runs it until it is re-pinned).
+/// a re-pin is accepted here), `unknown` (no machine runs it until it is re-pinned) or
+/// `unsettled` (from before pinning; no machine runs it until the lease confirms its holder).
+/// A job defined on the holder for another machine reaches that machine with the next
+/// checkpoint it pulls.
 fn pin_view(machine: Option<&str>) -> Value {
+    let pinning = crate::cron_pin::current();
     let state = match machine {
         Some(crate::cron_pin::UNKNOWN_MACHINE) => "unknown",
-        machine if crate::cron_pin::current().owns(machine) => "here",
-        _ => "other",
+        machine if pinning.owns(machine) => "here",
+        None => "unsettled",
+        Some(_) => "other",
     };
     json!({"state": state, "runs_here": state == "here"})
 }
@@ -910,8 +915,8 @@ pub async fn install_cron_preset(
     let now = now_rfc3339();
     let machine = crate::cron_pin::current().pin_for(input.machine_id.as_deref());
     let inserted = sqlx::query(
-        "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json, created_at, updated_at, machine_id)
-         VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+        "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json, created_at, updated_at, machine_id, defined_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
     )
     .bind(&id)
     .bind(&session_key)
@@ -923,6 +928,7 @@ pub async fn install_cron_preset(
     .bind(&now)
     .bind(&now)
     .bind(&machine)
+    .bind(&now)
     .execute(&state.pool)
     .await?;
 
@@ -1016,8 +1022,8 @@ pub async fn create_cron_job(
     let now = now_rfc3339();
     let machine = crate::cron_pin::current().pin_for(input.machine_id.as_deref());
     let inserted = sqlx::query(
-        "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json, created_at, updated_at, machine_id)
-         VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+        "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json, created_at, updated_at, machine_id, defined_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
     )
     .bind(&id)
     .bind(&session_key)
@@ -1029,6 +1035,7 @@ pub async fn create_cron_job(
     .bind(&now)
     .bind(&now)
     .bind(&machine)
+    .bind(&now)
     .execute(&state.pool)
     .await?;
     if inserted.rows_affected() == 0 {
@@ -1058,7 +1065,7 @@ pub struct CronJobUpdateInput {
 }
 
 /// Payload keys the scheduler maintains while a job runs; an edit must not reset them.
-const SCHEDULER_OWNED_PAYLOAD_KEYS: [&str; 6] = [
+pub(crate) const SCHEDULER_OWNED_PAYLOAD_KEYS: [&str; 6] = [
     "last_status",
     "last_run_at",
     "last_occurrence",
@@ -1153,9 +1160,10 @@ pub async fn update_cron_job(
     } else {
         None
     };
+    let now = now_rfc3339();
     sqlx::query(
         "UPDATE scheduled_jobs SET session_key = ?, expression = ?, payload_json = ?, delivery_json = ?,
-         enabled = ?, next_run_at = ?, updated_at = ?, machine_id = ? WHERE id = ?",
+         enabled = ?, next_run_at = ?, updated_at = ?, defined_at = ?, machine_id = ? WHERE id = ?",
     )
     .bind(&session_key)
     .bind(&expression)
@@ -1163,7 +1171,8 @@ pub async fn update_cron_job(
     .bind(&delivery)
     .bind(i64::from(enabled))
     .bind(&next)
-    .bind(now_rfc3339())
+    .bind(&now)
+    .bind(&now)
     .bind(&machine)
     .bind(&id)
     .execute(&state.pool)
@@ -1258,29 +1267,30 @@ pub async fn delete_cron_job(
 }
 
 /// The owner moves a job to the machine `target` names (this one when empty): the one edit
-/// accepted for a job pinned to another or no known machine. The job keeps its schedule; a
-/// job pinned here that had no next run gets one.
+/// accepted for a job pinned to another or no known machine. An enabled job is scheduled from
+/// now on its new machine, so a stale `next_run_at` never fires there as a catch-up.
 async fn repin_cron_job(pool: &SqlitePool, id: &str, target: &str) -> ApiResult<Json<Value>> {
-    let (_, _, expression, payload_json, enabled, next, _, _, _) = fetch_job(pool, id)
+    let (_, _, expression, payload_json, enabled, _, _, _, _) = fetch_job(pool, id)
         .await?
         .ok_or_else(|| ApiError::not_found("cron job"))?;
-    let pinning = crate::cron_pin::current();
-    let machine = pinning
+    let machine = crate::cron_pin::current()
         .pin_for(Some(target))
         .ok_or_else(|| ApiError::bad_request("machine_id must name a machine"))?;
-    let next = match next {
-        None if enabled == 1 && pinning.owns(Some(&machine)) => {
-            let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
-            Some(first_run_at(&expression, &payload)?)
-        }
-        next => next,
+    let next = if enabled == 1 {
+        let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+        Some(first_run_at(&expression, &payload)?)
+    } else {
+        None
     };
+    let now = now_rfc3339();
     sqlx::query(
-        "UPDATE scheduled_jobs SET machine_id = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+        "UPDATE scheduled_jobs SET machine_id = ?, next_run_at = ?, updated_at = ?, defined_at = ?
+         WHERE id = ?",
     )
     .bind(&machine)
     .bind(&next)
-    .bind(now_rfc3339())
+    .bind(&now)
+    .bind(&now)
     .bind(id)
     .execute(pool)
     .await?;
@@ -1309,12 +1319,15 @@ pub async fn set_cron_enabled(
     } else {
         None
     };
+    let now = now_rfc3339();
     sqlx::query(
-        "UPDATE scheduled_jobs SET enabled = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+        "UPDATE scheduled_jobs SET enabled = ?, next_run_at = ?, updated_at = ?, defined_at = ?
+         WHERE id = ?",
     )
     .bind(i64::from(enabled))
     .bind(&next)
-    .bind(now_rfc3339())
+    .bind(&now)
+    .bind(&now)
     .bind(id)
     .execute(pool)
     .await?;

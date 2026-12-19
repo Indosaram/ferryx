@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::daemon::supervisor_lease_role::Role;
 use ferryx_hub::cron_pin::Pinning;
 
 /// A hub database in a temp dir; rows are written and read beside the pool with rusqlite.
@@ -15,7 +16,11 @@ async fn hub_db() -> (
 }
 
 async fn due_job(path: &std::path::Path, id: &str, machine: &str) {
-    let (path, id, machine) = (path.to_owned(), id.to_owned(), machine.to_owned());
+    due_job_pinned(path, id, Some(machine)).await;
+}
+
+async fn due_job_pinned(path: &std::path::Path, id: &str, machine: Option<&str>) {
+    let (path, id, machine) = (path.to_owned(), id.to_owned(), machine.map(str::to_owned));
     tokio::task::spawn_blocking(move || {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT).unwrap();
@@ -29,6 +34,108 @@ async fn due_job(path: &std::path::Path, id: &str, machine: &str) {
     })
     .await
     .unwrap();
+}
+
+async fn pin_of(path: &std::path::Path, id: &str) -> Option<String> {
+    let (path, id) = (path.to_owned(), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT)
+            .unwrap();
+        conn.query_row(
+            "SELECT machine_id FROM scheduled_jobs WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+fn standby_under(holder: Option<&str>) -> Role {
+    Role::Standby {
+        holder_machine_id: holder.map(str::to_owned),
+        holder_label: None,
+        fence: holder.map(|_| 4),
+    }
+}
+
+/// Unpinned jobs are settled only from what the relay confirmed: a granted lease, or the
+/// holder a relay answer named. A persisted or provisional role settles nothing.
+#[test]
+fn unpinned_jobs_wait_for_a_relay_confirmed_holder() {
+    let here = Some("mach-s");
+    assert_eq!(unpinned_owner(None, here).as_deref(), Some("mach-s"));
+    assert_eq!(
+        unpinned_owner(Some(&Role::Holder { fence: 9 }), here).as_deref(),
+        Some("mach-s")
+    );
+    assert_eq!(
+        unpinned_owner(Some(&standby_under(Some("mach-pro"))), here).as_deref(),
+        Some("mach-pro")
+    );
+    assert_eq!(unpinned_owner(Some(&standby_under(None)), here), None);
+    assert_eq!(unpinned_owner(Some(&Role::Provisional), here), None);
+    let unleased = Role::Unleased {
+        reason: "LEASE_UNSUPPORTED".into(),
+    };
+    assert_eq!(unpinned_owner(Some(&unleased), here), None);
+    assert_eq!(unpinned_owner(Some(&Role::Holder { fence: 9 }), None), None);
+}
+
+/// A former holder whose database still holds the Pro's jobs unpinned runs none of them, not
+/// while its role is only provisional and not once the relay names the Pro as holder.
+#[tokio::test]
+async fn a_stale_former_holder_runs_none_of_the_holders_jobs() {
+    let (_dir, path, pool) = hub_db().await;
+    due_job_pinned(&path, "pro-job", None).await;
+    let former = Pinning::of(Some("mach-s"));
+
+    assert!(settle_unpinned_for(&pool, &former, Some(&Role::Provisional)).await);
+    let started = run_pass(&pool, &former, &CronLanes::default()).await.unwrap();
+    assert!(started.is_empty());
+    assert_eq!(pin_of(&path, "pro-job").await, None);
+
+    let confirmed = standby_under(Some("mach-pro"));
+    assert!(!settle_unpinned_for(&pool, &former, Some(&confirmed)).await);
+    assert_eq!(pin_of(&path, "pro-job").await.as_deref(), Some("mach-pro"));
+    let started = run_pass(&pool, &former, &CronLanes::default()).await.unwrap();
+    assert!(started.is_empty());
+    assert!(run_statuses(&path, "pro-job").await.is_empty());
+}
+
+/// `hub stop` (the lease released: standby with no holder), an upgrade that reopens the
+/// database, then `hub start` (the relay grants the lease): the Pro keeps and runs all its
+/// jobs, the pinned one and the one from before pinning; none is pinned to `unknown`.
+#[tokio::test]
+async fn stop_upgrade_start_keeps_the_pros_jobs_on_the_pro() {
+    let (_dir, path, pool) = hub_db().await;
+    due_job(&path, "pinned", "mach-pro").await;
+    due_job_pinned(&path, "legacy", None).await;
+    ferryx_hub::control::mark_stopped(&pool).await.unwrap();
+    let pro = Pinning::of(Some("mach-pro"));
+    let released = standby_under(None);
+    assert!(settle_unpinned_for(&pool, &pro, Some(&released)).await);
+    assert!(run_pass(&pool, &pro, &CronLanes::default()).await.is_none());
+
+    ferryx_hub::cron_pin::settle_opened(&pool, None, &pro)
+        .await
+        .unwrap();
+    assert!(settle_unpinned_for(&pool, &pro, Some(&released)).await);
+    assert_eq!(pin_of(&path, "legacy").await, None, "not pinned to unknown");
+
+    ferryx_hub::control::clear_stopped(&pool).await.unwrap();
+    assert!(!settle_unpinned_for(&pool, &pro, Some(&Role::Holder { fence: 5 })).await);
+    assert_eq!(pin_of(&path, "legacy").await.as_deref(), Some("mach-pro"));
+    assert_eq!(pin_of(&path, "pinned").await.as_deref(), Some("mach-pro"));
+    let started = run_pass(&pool, &pro, &CronLanes::default()).await.unwrap();
+    assert_eq!(started.len(), 2);
+    for run in started {
+        run.await.unwrap();
+    }
+    assert_eq!(run_statuses(&path, "legacy").await, ["succeeded"]);
+    assert_eq!(run_statuses(&path, "pinned").await, ["succeeded"]);
 }
 
 async fn run_statuses(path: &std::path::Path, id: &str) -> Vec<String> {

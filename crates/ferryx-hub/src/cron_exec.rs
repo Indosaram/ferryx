@@ -315,12 +315,16 @@ pub async fn set_model_override(
             object.remove(MODEL_OVERRIDE_KEY);
         }
     }
-    sqlx::query("UPDATE scheduled_jobs SET payload_json = ?, updated_at = ? WHERE id = ?")
-        .bind(payload.to_string())
-        .bind(crate::storage::now_rfc3339())
-        .bind(job_id)
-        .execute(&mut *tx)
-        .await?;
+    let now = crate::storage::now_rfc3339();
+    sqlx::query(
+        "UPDATE scheduled_jobs SET payload_json = ?, updated_at = ?, defined_at = ? WHERE id = ?",
+    )
+    .bind(payload.to_string())
+    .bind(&now)
+    .bind(&now)
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Some(
         job_model(&payload).unwrap_or_else(|| DEFAULT_MODEL_LABEL.into()),

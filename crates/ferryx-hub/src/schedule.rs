@@ -2039,9 +2039,11 @@ pub fn payload_timezone(payload: &Value) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-/// SQL predicate over `scheduled_jobs` binding this machine's id: a job pinned to it, or an
-/// unpinned row this database's own machine wrote ([`crate::cron_pin::Pinning::owns`]).
-const OWNED_JOB: &str = "(machine_id IS NULL OR machine_id = ?)";
+/// SQL predicate over `scheduled_jobs` binding this machine's id: a job pinned to it. An
+/// unpinned row is claimed by no enrolled machine until the lease settles its pin; only a
+/// machine without an account machine id (nothing to pin to) runs its unpinned rows
+/// ([`crate::cron_pin::Pinning::owns`]).
+const OWNED_JOB: &str = "machine_id IS ?";
 
 /// Most missed occurrences counted for one late claim, so a minutely job whose machine was
 /// away for months costs a bounded loop.
@@ -6274,7 +6276,7 @@ mod tests {
             .unwrap();
         let mut ids: Vec<_> = claimed.iter().map(|job| job.id.as_str()).collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["legacy", "mine"]);
+        assert_eq!(ids, ["mine"], "an unpinned row waits for the lease to settle it");
         let theirs: Option<String> =
             sqlx::query_scalar("SELECT next_run_at FROM scheduled_jobs WHERE id = 'theirs'")
                 .fetch_one(&pool)
@@ -6306,6 +6308,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["theirs"],
             "each occurrence is claimed once, by its own machine"
+        );
+        let unenrolled = claim_due_as(
+            &pool,
+            now,
+            std::process::id(),
+            &crate::cron_pin::Pinning::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unenrolled
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>(),
+            ["legacy"],
+            "a machine with no machine id runs its unpinned rows"
         );
     }
 
