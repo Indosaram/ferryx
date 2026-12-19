@@ -179,6 +179,17 @@ pub async fn is_stopped(pool: &sqlx::SqlitePool) -> Result<bool> {
     Ok(value.as_deref() != Some("0"))
 }
 
+/// Whether the owner stopped the hub (`hub stop` persisted `hub_stopped=1`). Unlike
+/// [`is_stopped`], a database that was never started is not stopped: cron runs on every lease
+/// role until the owner stops the hub.
+pub async fn stopped_by_owner(pool: &sqlx::SqlitePool) -> Result<bool> {
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'hub_stopped'")
+            .fetch_optional(pool)
+            .await?;
+    Ok(value.as_deref() == Some("1"))
+}
+
 pub fn control_line(op: ControlOp) -> String {
     match op {
         ControlOp::Stop => "{\"op\":\"stop\"}\n".to_owned(),

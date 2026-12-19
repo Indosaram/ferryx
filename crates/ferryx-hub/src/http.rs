@@ -252,6 +252,15 @@ async fn trigger_cron(State(state): State<HttpState>, UrlPath(id): UrlPath<Strin
             .into_response();
     };
     let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+    match crate::cron_pin::refusal_for(&state.pool, &id).await {
+        Ok(None) => {}
+        Ok(Some(refusal)) => {
+            return (StatusCode::CONFLICT, Json(json!({"error": refusal}))).into_response()
+        }
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
+    }
     if crate::schedule::publishing(&id, &payload) {
         return (
             StatusCode::CONFLICT,

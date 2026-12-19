@@ -1049,30 +1049,29 @@ async fn stage_database(
 /// [`crate::hub::Hub::open`] calls this; a process opening beside the daemon (`ferryx-cli mcp`)
 /// uses [`crate::storage::connect`] and leaves the staged file for the daemon.
 ///
-/// After a swap this machine's own jobs and their runs are put back from the replaced database
-/// ([`crate::cron_pin::carry_local_jobs`]), so the import never replays or rewinds them.
+/// After a swap the imported rows left unpinned are pinned away from this machine and this
+/// machine's own jobs and their runs are put back from the replaced database, so the import
+/// never replays or rewinds them; then rows from before pinning are pinned to this machine
+/// ([`crate::cron_pin::settle_opened`]).
 pub async fn open_with_staged_swap(
     db_path: &Path,
     now_ts: i64,
 ) -> crate::error::Result<SqlitePool> {
-    let mut replaced = None;
+    let (mut swapped, mut replaced) = (false, None);
     if let Some(dir) = db_path.parent() {
         let dir = dir.to_owned();
-        replaced = tokio::task::spawn_blocking(move || apply_staged_swap(&dir, now_ts))
-            .await
-            .map_err(|error| crate::error::HubError::message(format!("staged swap: {error}")))??;
+        (swapped, replaced) = tokio::task::spawn_blocking(move || {
+            let staged = dir.join(INCOMING_DB).exists();
+            let replaced = apply_staged_swap(&dir, now_ts)?;
+            io::Result::Ok((staged && !dir.join(INCOMING_DB).exists(), replaced))
+        })
+        .await
+        .map_err(|error| crate::error::HubError::message(format!("staged swap: {error}")))??;
     }
     let pool = crate::storage::connect(db_path).await?;
-    if let (Some(previous), Some(machine)) = (replaced, crate::cron_pin::current().machine) {
-        match crate::cron_pin::carry_local_jobs(&pool, &previous, &machine).await {
-            Ok(carried) => {
-                tracing::info!(carried, previous = %previous.display(), "this machine's cron jobs were kept across the staged swap")
-            }
-            Err(error) => {
-                tracing::warn!(%error, previous = %previous.display(), "this machine's cron jobs were not carried across the staged swap")
-            }
-        }
-    }
+    let machine = crate::cron_pin::current().machine;
+    crate::cron_pin::settle_opened(&pool, swapped, replaced.as_deref(), machine.as_deref())
+        .await?;
     Ok(pool)
 }
 

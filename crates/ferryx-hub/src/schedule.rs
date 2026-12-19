@@ -1248,6 +1248,16 @@ pub async fn run_native_job(
             error: Some(format!("cron job {job_id} not found")),
         });
     };
+    if let Some(refusal) = crate::cron_pin::refusal_for(pool, job_id).await? {
+        return Ok(RunReceipt {
+            job_id: job_id.to_owned(),
+            run_id: String::new(),
+            status: "failed".into(),
+            output: None,
+            last_delivery_error: None,
+            error: Some(refusal),
+        });
+    }
     let payload: Value = serde_json::from_str(&payload_json)
         .map_err(|error| HubError::message(format!("invalid cron payload: {error}")))?;
     if enabled != 1 && !force {
@@ -1932,11 +1942,23 @@ pub async fn renew_leases(
 /// clears `next_run_at` only while it still holds the occurrence this scheduler read, so two
 /// schedulers on one database (a draining predecessor next to its successor) never both run
 /// the same occurrence: the loser's UPDATE changes no row and it opens no run.
-/// Stale runs a dead or handed-over owner left behind are recovered first.
+/// Stale runs a dead or handed-over owner left behind are recovered first. Only jobs pinned to
+/// this process's machine are claimed ([`crate::cron_pin::current`]).
 pub async fn claim_due(
     pool: &SqlitePool,
     now: DateTime<Utc>,
     owner_pid: u32,
+) -> Result<Vec<ClaimedJob>> {
+    claim_due_as(pool, now, owner_pid, &crate::cron_pin::current()).await
+}
+
+/// [`claim_due`] for the jobs `pinning` owns. Occurrences the job's machine let pass while
+/// its scheduler was not running are recorded in `cron_missed`; only the latest runs.
+pub async fn claim_due_as(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    owner_pid: u32,
+    pinning: &crate::cron_pin::Pinning,
 ) -> Result<Vec<ClaimedJob>> {
     recover_stale_runs(pool, now, process_alive).await?;
     clear_resumed_pauses(pool, now).await?;
@@ -1945,15 +1967,17 @@ pub async fn claim_due(
     let lease = (now + LEASE).to_rfc3339();
     // Compare parsed UTC instants rather than raw RFC3339 strings so jobs stored with non-UTC
     // offsets (e.g. `+09:00`) or `Z` suffixes agree with `next_wait` and never cause a 0ms spin.
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, next_run_at FROM scheduled_jobs WHERE enabled = 1 AND next_run_at IS NOT NULL",
-    )
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
+        "SELECT id, next_run_at, expression, payload_json FROM scheduled_jobs
+         WHERE enabled = 1 AND next_run_at IS NOT NULL AND {OWNED_JOB}"
+    ))
+    .bind(&pinning.machine)
     .fetch_all(pool)
     .await?;
-    let mut due_rows: Vec<(DateTime<Utc>, String, String)> = rows
+    let mut due_rows: Vec<(DateTime<Utc>, String, String, String, String)> = rows
         .into_iter()
-        .filter_map(|(id, observed)| match parse_instant(&observed) {
-            Some(at) => (at <= now).then_some((at, id, observed)),
+        .filter_map(|(id, observed, expression, payload)| match parse_instant(&observed) {
+            Some(at) => (at <= now).then_some((at, id, observed, expression, payload)),
             None => {
                 warn_unparseable_next_run_at_once(&id, &observed);
                 None
@@ -1962,7 +1986,7 @@ pub async fn claim_due(
         .collect();
     due_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut claimed = Vec::new();
-    for (_, id, observed) in due_rows {
+    for (at, id, observed, expression, payload_json) in due_rows {
         let occurrence = Some(observed.clone());
         let mut tx = pool.begin_write().await?;
         let won = sqlx::query(
@@ -1981,6 +2005,7 @@ pub async fn claim_due(
             continue;
         }
         let run_id = uuid::Uuid::new_v4().to_string();
+        record_missed(&mut tx, &id, pinning, at, &expression, &payload_json, now).await?;
         sqlx::query("INSERT INTO cron_runs(id, job_id, status, owner_pid, lease_until, started_at, started_by) VALUES(?,?, 'running', ?, ?, ?, ?)")
             .bind(&run_id)
             .bind(&id)
@@ -2010,6 +2035,61 @@ pub fn payload_timezone(payload: &Value) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|name| !name.is_empty())
+}
+
+/// SQL predicate over `scheduled_jobs` binding this machine's id: a job pinned to it, or an
+/// unpinned row this database's own machine wrote ([`crate::cron_pin::Pinning::owns`]).
+const OWNED_JOB: &str = "(machine_id IS NULL OR machine_id = ?)";
+
+/// Most missed occurrences counted for one late claim, so a minutely job whose machine was
+/// away for months costs a bounded loop.
+const MISSED_COUNT_CAP: i64 = 10_000;
+
+/// Records the occurrences of `job_id` that fell after the one claimed now (`due_at`) and are
+/// already past: its machine was offline or its scheduler was not running, so they were missed.
+/// They are not replayed and no other machine ran them.
+async fn record_missed(
+    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    job_id: &str,
+    pinning: &crate::cron_pin::Pinning,
+    due_at: DateTime<Utc>,
+    expression: &str,
+    payload_json: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let payload: Value = serde_json::from_str(payload_json).unwrap_or(Value::Null);
+    let expression = job_expression(expression, &payload);
+    let timezone = payload_timezone(&payload);
+    let (mut missed, mut first, mut at) = (0_i64, None, due_at);
+    while missed < MISSED_COUNT_CAP {
+        let Ok(next) = next_run_tz(&expression, at, timezone) else {
+            break;
+        };
+        if next > now || next <= at {
+            break;
+        }
+        first.get_or_insert(next);
+        missed += 1;
+        at = next;
+    }
+    let Some(first) = first else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO cron_missed(id, job_id, machine_id, first_missed_at, last_missed_at, missed, recorded_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(job_id)
+    .bind(&pinning.machine)
+    .bind(first.to_rfc3339())
+    .bind(at.to_rfc3339())
+    .bind(missed)
+    .bind(now.to_rfc3339())
+    .execute(&mut **tx)
+    .await?;
+    tracing::info!(%job_id, missed, "cron occurrences were missed while this machine's scheduler was not running");
+    Ok(())
 }
 
 fn job_expression(column: &str, payload: &Value) -> String {
@@ -2408,9 +2488,21 @@ pub fn poke_scheduler() {
 }
 
 pub async fn next_wait(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Duration> {
-    let scheduled_rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, next_run_at FROM scheduled_jobs WHERE enabled = 1 AND next_run_at IS NOT NULL",
-    )
+    next_wait_as(pool, now, &crate::cron_pin::current()).await
+}
+
+/// [`next_wait`] over the jobs `pinning` owns: a due job pinned to another machine is never
+/// claimed here, so waking for it would spin the scheduler.
+pub async fn next_wait_as(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    pinning: &crate::cron_pin::Pinning,
+) -> Result<Duration> {
+    let scheduled_rows: Vec<(String, String)> = sqlx::query_as(&format!(
+        "SELECT id, next_run_at FROM scheduled_jobs
+         WHERE enabled = 1 AND next_run_at IS NOT NULL AND {OWNED_JOB}"
+    ))
+    .bind(&pinning.machine)
     .fetch_all(pool)
     .await?;
     // A running row becomes reclaimable when its lease expires (dead owner, or an expired
@@ -2519,6 +2611,14 @@ pub async fn next_wait_now(pool: &SqlitePool) -> Result<Duration> {
     next_wait(pool, Utc::now()).await
 }
 
+/// [`next_wait_now`] over the jobs `pinning` owns.
+pub async fn next_wait_now_as(
+    pool: &SqlitePool,
+    pinning: &crate::cron_pin::Pinning,
+) -> Result<Duration> {
+    next_wait_as(pool, Utc::now(), pinning).await
+}
+
 pub async fn drive_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<DueDelivery>> {
     drive_due_with(
         pool,
@@ -2587,11 +2687,19 @@ pub async fn drive_due_outcome_with(
 
 /// Confirms due outages and claims every due job for immediate dispatch.
 pub async fn claim_due_now(pool: &SqlitePool) -> Result<Vec<ClaimedJob>> {
+    claim_due_now_as(pool, &crate::cron_pin::current()).await
+}
+
+/// [`claim_due_now`] for the jobs `pinning` owns.
+pub async fn claim_due_now_as(
+    pool: &SqlitePool,
+    pinning: &crate::cron_pin::Pinning,
+) -> Result<Vec<ClaimedJob>> {
     let now = Utc::now();
     if let Err(error) = confirm_due_outages(pool, now).await {
         tracing::warn!(%error, "due cron outages were not confirmed");
     }
-    claim_due(pool, now, std::process::id()).await
+    claim_due_as(pool, now, std::process::id(), pinning).await
 }
 
 /// Classifies long-running or agent-backed jobs so the scheduler can isolate them
@@ -6136,5 +6244,80 @@ mod tests {
             fast_finished < slow_finished,
             "fast-job ({fast_finished}) must finish before slow-job ({slow_finished})"
         );
+    }
+
+    async fn pinned_job(pool: &SqlitePool, id: &str, machine: Option<&str>, next: DateTime<Utc>) {
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json, machine_id) VALUES(?, 'every 10m', '{}', 1, ?, '[]', ?)")
+            .bind(id)
+            .bind(next.to_rfc3339())
+            .bind(machine)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Each machine claims only its own jobs, whatever its lease role: a job pinned to another
+    /// machine is never claimed and never wakes this scheduler.
+    #[tokio::test]
+    async fn a_machine_claims_only_the_jobs_pinned_to_it() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        pinned_job(&pool, "mine", Some("m-a"), now - TimeDelta::seconds(1)).await;
+        pinned_job(&pool, "theirs", Some("m-b"), now - TimeDelta::seconds(1)).await;
+        pinned_job(&pool, "legacy", None, now - TimeDelta::seconds(1)).await;
+        let here = crate::cron_pin::Pinning::of(Some("m-a"));
+
+        let claimed = claim_due_as(&pool, now, std::process::id(), &here)
+            .await
+            .unwrap();
+        let mut ids: Vec<_> = claimed.iter().map(|job| job.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["legacy", "mine"]);
+        let theirs: Option<String> =
+            sqlx::query_scalar("SELECT next_run_at FROM scheduled_jobs WHERE id = 'theirs'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(theirs.is_some(), "the other machine's occurrence is left alone");
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cron_runs WHERE job_id = 'theirs'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 0);
+        assert!(
+            next_wait_as(&pool, now, &here).await.unwrap() > Duration::ZERO,
+            "a due job pinned elsewhere does not spin this scheduler"
+        );
+
+        let there = crate::cron_pin::Pinning::of(Some("m-b"));
+        let claimed = claim_due_as(&pool, now, std::process::id(), &there)
+            .await
+            .unwrap();
+        assert_eq!(
+            claimed.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
+            ["theirs"],
+            "each occurrence is claimed once, by its own machine"
+        );
+    }
+
+    /// A machine back from being offline runs its overdue occurrence once and records the ones
+    /// it let pass as missed; nothing ran them elsewhere.
+    #[tokio::test]
+    async fn occurrences_a_machine_let_pass_are_recorded_missed() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        pinned_job(&pool, "mine", Some("m-a"), now - TimeDelta::minutes(35)).await;
+        let here = crate::cron_pin::Pinning::of(Some("m-a"));
+
+        let claimed = claim_due_as(&pool, now, std::process::id(), &here)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        let (missed, machine): (i64, Option<String>) =
+            sqlx::query_as("SELECT missed, machine_id FROM cron_missed WHERE job_id = 'mine'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((missed, machine.as_deref()), (3, Some("m-a")));
     }
 }

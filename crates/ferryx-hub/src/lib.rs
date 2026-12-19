@@ -23,6 +23,7 @@ pub mod context;
 pub mod control;
 pub mod cron;
 pub mod cron_exec;
+pub mod cron_pin;
 pub mod cron_presets;
 pub mod cron_remediate;
 pub mod dashboard_api;

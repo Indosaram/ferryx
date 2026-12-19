@@ -84,6 +84,7 @@ pub(super) async fn park() {
         return;
     }
     BOOT_TASKS.abort_all();
+    CRON_TASKS.abort_all();
     *LEASE_HANDLE.write().unwrap_or_else(|e| e.into_inner()) = None;
     install_lease_stop(None);
     set_lease_gate(None);
@@ -227,6 +228,8 @@ where
         return Err(HubStartError::Storage(error.to_string()));
     }
     crate::supervisor_checkpoint::shared().set_hub_stopped(false);
+    // The cron scheduler idles while the owner's stop stands; wake it.
+    ferryx_hub::schedule::poke_scheduler();
     let mut slot = running.lock().await;
     if slot.is_some() {
         return Ok(false);
@@ -248,6 +251,9 @@ pub(super) trait GenerationEffects: Send + Sync {
     async fn spawn(&self, launch: &HubLaunch) -> Generation;
     /// Runs the hub's start self-check and posts its line when the outcome changed.
     async fn self_check(&self, _launch: &HubLaunch) {}
+    /// Starts (or restarts on the launch's pool) the cron scheduler and sockets, which run on
+    /// every lease role.
+    async fn start_cron(&self, _launch: &HubLaunch) {}
 }
 
 /// The daemon's real effects.
@@ -287,6 +293,11 @@ impl GenerationEffects for DaemonEffects {
         {
             tracing::warn!(%error, "hub start self-check did not run");
         }
+    }
+
+    async fn start_cron(&self, launch: &HubLaunch) {
+        install_pinning().await;
+        start_cron(launch.hub.pool.clone());
     }
 }
 
@@ -488,6 +499,7 @@ pub(super) async fn promote_generation() -> Option<Generation> {
                 launch.hub = hub;
                 publish_hub(&launch, &running);
                 panel_autonomy::install(&launch).await;
+                launch.effects.start_cron(&launch).await;
                 tracing::info!(path = %database.display(), "hub reopened on the staged database");
             }
             Err(error) => {
@@ -536,7 +548,7 @@ pub async fn start_supervisor(state: &RemoteGatewayState, by: &str) -> Result<bo
 pub fn retire_for_handover() {
     // The lease client is aborted with the other hub tasks, without a release: the handover
     // (plan todo 9) freezes the lease and hands it to the successor on commit.
-    let boot = BOOT_TASKS.retire().unwrap_or(0);
+    let boot = BOOT_TASKS.retire().unwrap_or(0) + CRON_TASKS.retire().unwrap_or(0);
     if let Some(aborted) = HUB_TASKS.retire().map(|aborted| aborted + boot) {
         tracing::info!(aborted, "hub stopped at handover commit; the successor owns Slack, cron, :9119 and control.sock");
     }
@@ -649,6 +661,9 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
         DaemonClient::new(),
         Some(Arc::clone(server.remote_state())),
     ));
+    // Before the open: it pins the database's unpinned cron jobs to this machine and keeps this
+    // machine's jobs across an imported database (`ferryx_hub::cron_pin`).
+    install_pinning().await;
     let hub = Hub::open(config.clone(), bridge.clone())
         .await
         .map_err(|error| error.to_string())?;
@@ -805,6 +820,8 @@ where
     // Before the boot generation's flush, so a line an earlier outcome left queued is
     // cancelled rather than posted late.
     launch.effects.self_check(&launch).await;
+    // Cron runs on every lease role; only the generation below waits for the lease.
+    launch.effects.start_cron(&launch).await;
     let running = boot_hub(&launch, stopped, lease.as_deref()).await;
     let follower = tokio::spawn(follow_lease(
         lease_decisions,

@@ -329,6 +329,13 @@ pub(super) async fn publish_checkpoint_naming(
 /// one paired hosts know it by), not the enrollment's `machine_record_id`, which the relay
 /// never sees. `local` without an enrollment.
 pub(crate) async fn lease_machine_id() -> String {
+    account_machine_id()
+        .await
+        .unwrap_or_else(|| "local".to_owned())
+}
+
+/// This machine's account machine id ([`lease_machine_id`]), `None` without an enrollment.
+pub(crate) async fn account_machine_id() -> Option<String> {
     crate::ipc::run_blocking(|| {
         if crate::account::enroll_client::load_enrollment_record().is_none() {
             return Ok(None);
@@ -341,7 +348,6 @@ pub(crate) async fn lease_machine_id() -> String {
     .await
     .ok()
     .flatten()
-    .unwrap_or_else(|| "local".to_owned())
 }
 
 /// The holder side of a move (`POST /api/v1/supervisor/release-to`): quiesces the generation,

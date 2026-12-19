@@ -592,8 +592,8 @@ async fn rewrite_copy(
         .execute(&mut *conn)
         .await?;
     }
-    // An unpinned job leaves pinned to the exporting machine: its database is the authoritative
-    // one, where unpinned rows run (see `crate::cron_pin`).
+    // An unpinned job was written by the exporting machine: it leaves pinned to it, so no
+    // importer takes it for its own (see `crate::cron_pin`).
     if let Some(machine) = own.strip_prefix(MACHINE_HOST_PREFIX) {
         crate::cron_pin::adopt_unpinned(&mut conn, machine).await?;
     }

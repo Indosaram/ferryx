@@ -89,6 +89,8 @@ pub(super) async fn control_reply(
             let persisted = ferryx_hub::control::mark_stopped(&launch.hub.pool).await;
             if persisted.is_ok() {
                 crate::supervisor_checkpoint::shared().set_hub_stopped(true);
+                // The cron scheduler reads the stop on its next pass; wake it now.
+                ferryx_hub::schedule::poke_scheduler();
             }
             let previous = running.lock().await.take();
             if let Some(generation) = previous {

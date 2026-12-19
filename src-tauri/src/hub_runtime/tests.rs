@@ -342,6 +342,8 @@ struct CountingEffects {
     panes: std::sync::atomic::AtomicUsize,
     spawned: tokio::sync::watch::Sender<usize>,
     pools: std::sync::Mutex<Vec<ferryx_hub::goals::SqlitePool>>,
+    /// The pools the cron scheduler was started on.
+    crons: std::sync::Mutex<Vec<ferryx_hub::goals::SqlitePool>>,
 }
 
 impl CountingEffects {
@@ -351,6 +353,7 @@ impl CountingEffects {
             panes: std::sync::atomic::AtomicUsize::new(0),
             spawned: tokio::sync::watch::channel(0).0,
             pools: std::sync::Mutex::new(Vec::new()),
+            crons: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -383,6 +386,10 @@ impl GenerationEffects for CountingEffects {
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         }
+    }
+
+    async fn start_cron(&self, launch: &HubLaunch) {
+        self.crons.lock().unwrap().push(launch.hub.pool.clone());
     }
 }
 
@@ -599,6 +606,7 @@ async fn own_process_origin() -> crate::daemon::supervisor_peer::PeerOrigin {
 
 mod bridge;
 mod cli;
+mod cron;
 #[cfg(unix)]
 mod cross_machine;
 mod generation;

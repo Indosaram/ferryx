@@ -698,13 +698,14 @@ type JobRow = (
     Option<String>,
     String,
     String,
+    Option<String>,
 );
 
 const JOB_COLUMNS: &str =
-    "id, session_key, expression, payload_json, enabled, next_run_at, created_at, updated_at";
+    "id, session_key, expression, payload_json, enabled, next_run_at, created_at, updated_at, machine_id";
 
 fn job_view(row: JobRow) -> Value {
-    let (id, session_key, expression, payload_json, enabled, next, created, updated) = row;
+    let (id, session_key, expression, payload_json, enabled, next, created, updated, machine) = row;
     let (payload, error) = match serde_json::from_str::<Value>(&payload_json) {
         Ok(payload) => (payload, Value::Null),
         Err(error) => (Value::Null, Value::String(error.to_string())),
@@ -720,10 +721,24 @@ fn job_view(row: JobRow) -> Value {
         "payload": payload,
         "enabled": enabled == 1,
         "next_run_at": next,
+        "machine_id": machine,
         "created_at": created,
         "updated_at": updated,
         "error": error,
     })
+}
+
+/// Refuses an edit of a job pinned to another machine: only that machine runs it, so an edit
+/// of this database's copy would never take effect there.
+async fn refuse_foreign(pool: &SqlitePool, id: &str) -> ApiResult<()> {
+    match crate::cron_pin::refusal_for(pool, id).await {
+        Ok(None) => Ok(()),
+        Ok(Some(refusal)) => Err(ApiError::new(StatusCode::CONFLICT, refusal)),
+        Err(error) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.to_string(),
+        )),
+    }
 }
 
 async fn fetch_job(pool: &SqlitePool, id: &str) -> Result<Option<JobRow>, sqlx::Error> {
@@ -775,6 +790,9 @@ pub struct InstallCronPresetInput {
     pub enabled: Option<bool>,
     #[serde(default = "default_true")]
     pub dedupe: bool,
+    /// The machine that runs the job; this machine when omitted.
+    #[serde(default)]
+    pub machine_id: Option<String>,
 }
 
 impl Default for InstallCronPresetInput {
@@ -787,6 +805,7 @@ impl Default for InstallCronPresetInput {
             timezone: None,
             enabled: None,
             dedupe: true,
+            machine_id: None,
         }
     }
 }
@@ -877,9 +896,10 @@ pub async fn install_cron_preset(
         uuid::Uuid::new_v4().to_string()
     };
     let now = now_rfc3339();
+    let machine = crate::cron_pin::current().pin_for(input.machine_id.as_deref());
     let inserted = sqlx::query(
-        "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json, created_at, updated_at)
-         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+        "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json, created_at, updated_at, machine_id)
+         VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
     )
     .bind(&id)
     .bind(&session_key)
@@ -890,6 +910,7 @@ pub async fn install_cron_preset(
     .bind(&delivery)
     .bind(&now)
     .bind(&now)
+    .bind(&machine)
     .execute(&state.pool)
     .await?;
 
@@ -946,6 +967,8 @@ pub struct CronJobInput {
     payload: Value,
     session_key: Option<String>,
     enabled: Option<bool>,
+    /// The machine that runs the job; this machine when omitted.
+    machine_id: Option<String>,
 }
 
 /// `POST /api/cron/jobs`. omo registered the job with its first run; ferryx used to insert it
@@ -976,9 +999,10 @@ pub async fn create_cron_job(
     let next = first_run_at(&expression, &input.payload)?;
     let session_key = input.session_key.filter(|key| !key.trim().is_empty());
     let now = now_rfc3339();
+    let machine = crate::cron_pin::current().pin_for(input.machine_id.as_deref());
     let inserted = sqlx::query(
-        "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json, created_at, updated_at)
-         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+        "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json, created_at, updated_at, machine_id)
+         VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
     )
     .bind(&id)
     .bind(&session_key)
@@ -989,6 +1013,7 @@ pub async fn create_cron_job(
     .bind(&delivery)
     .bind(&now)
     .bind(&now)
+    .bind(&machine)
     .execute(&state.pool)
     .await?;
     if inserted.rows_affected() == 0 {
@@ -1010,6 +1035,8 @@ pub struct CronJobUpdateInput {
     payload: Option<Value>,
     session_key: Option<String>,
     enabled: Option<bool>,
+    /// Pins the job to another machine; only the machine it is pinned to edits it.
+    machine_id: Option<String>,
 }
 
 /// Payload keys the scheduler maintains while a job runs; an edit must not reset them.
@@ -1053,10 +1080,15 @@ pub async fn update_cron_job(
     UrlPath(id): UrlPath<String>,
     Json(input): Json<CronJobUpdateInput>,
 ) -> ApiResult<Json<Value>> {
-    let (_, old_session, old_expression, old_payload_json, old_enabled, _, _, _) =
+    let (_, old_session, old_expression, old_payload_json, old_enabled, _, _, _, old_machine) =
         fetch_job(&state.pool, &id)
             .await?
             .ok_or_else(|| ApiError::not_found("cron job"))?;
+    refuse_foreign(&state.pool, &id).await?;
+    let machine = match input.machine_id {
+        Some(machine) => crate::cron_pin::current().pin_for(Some(&machine)),
+        None => old_machine,
+    };
     let expression = match input.expression {
         Some(expression) if expression.trim().is_empty() => {
             return Err(ApiError::bad_request("expression must not be empty"))
@@ -1095,7 +1127,7 @@ pub async fn update_cron_job(
     };
     sqlx::query(
         "UPDATE scheduled_jobs SET session_key = ?, expression = ?, payload_json = ?, delivery_json = ?,
-         enabled = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+         enabled = ?, next_run_at = ?, updated_at = ?, machine_id = ? WHERE id = ?",
     )
     .bind(&session_key)
     .bind(&expression)
@@ -1104,6 +1136,7 @@ pub async fn update_cron_job(
     .bind(i64::from(enabled))
     .bind(&next)
     .bind(now_rfc3339())
+    .bind(&machine)
     .bind(&id)
     .execute(&state.pool)
     .await?;
@@ -1161,6 +1194,7 @@ pub async fn set_cron_job_model(
     Json(input): Json<CronModelInput>,
 ) -> ApiResult<Json<Value>> {
     let model = input.model.filter(|model| !model.trim().is_empty());
+    refuse_foreign(&state.pool, &id).await?;
     crate::cron_exec::set_model_override(&state.pool, &id, model.as_deref())
         .await
         .map_err(|error| ApiError::bad_request(error.to_string()))?
@@ -1175,6 +1209,7 @@ pub async fn delete_cron_job(
     State(state): State<HttpState>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Response> {
+    refuse_foreign(&state.pool, &id).await?;
     let deleted = sqlx::query("DELETE FROM scheduled_jobs WHERE id = ?")
         .bind(&id)
         .execute(&state.pool)
@@ -1194,9 +1229,10 @@ pub async fn set_cron_enabled(
     id: &str,
     enabled: bool,
 ) -> ApiResult<Json<Value>> {
-    let (_, _, expression, payload_json, _, _, _, _) = fetch_job(pool, id)
+    let (_, _, expression, payload_json, _, _, _, _, _) = fetch_job(pool, id)
         .await?
         .ok_or_else(|| ApiError::not_found("cron job"))?;
+    refuse_foreign(pool, id).await?;
     let next = if enabled {
         let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
         Some(first_run_at(&expression, &payload)?)

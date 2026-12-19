@@ -68,6 +68,7 @@ mod checkpoint;
 mod cli;
 mod control;
 mod control_socket;
+mod cron;
 mod engine_api;
 mod generation;
 mod lease;
@@ -89,6 +90,7 @@ pub use panel::*;
 pub(crate) use observer::*;
 
 use control_socket::*;
+use cron::*;
 use generation::*;
 
 /// Capability a daemon advertises once it serves `DaemonRequest::SupervisorSetup`.

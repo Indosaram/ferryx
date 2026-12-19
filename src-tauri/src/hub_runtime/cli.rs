@@ -396,11 +396,12 @@ pub(super) fn run_now_in_process(
         .build()
         .map_err(|error| error.to_string())?;
     let receipt = runtime
-        .block_on(ferryx_hub::schedule::run_now_in_process(
-            database,
-            &request.job,
-            &request.started_by,
-        ))
+        .block_on(async {
+            // The job runs here only when it is pinned to this machine.
+            install_pinning().await;
+            ferryx_hub::schedule::run_now_in_process(database, &request.job, &request.started_by)
+                .await
+        })
         .map_err(|error| error.to_string())?;
     serde_json::to_string(&receipt).map_err(|error| error.to_string())
 }
