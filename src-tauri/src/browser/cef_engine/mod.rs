@@ -1788,6 +1788,12 @@ pub fn is_hidden(browser_id: &str) -> bool {
 static VISIBILITY_CHANGED: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
+/// The signal an engine tab's visibility change wakes, so a shared waiter (the screenshot
+/// layer above the engines) can wait on a CEF tab being shown without a fixed sleep.
+pub fn visibility_changed() -> &'static tokio::sync::Notify {
+    &VISIBILITY_CHANGED
+}
+
 /// Waits until `browser_id` is no longer hidden, for at most `timeout`. True when it is shown
 /// (or is not an engine tab Ferryx hid).
 pub async fn wait_shown(browser_id: &str, timeout: Duration) -> bool {
