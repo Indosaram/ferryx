@@ -20,6 +20,13 @@ pub enum ControlOp {
     ReportStatus(i64),
     ReportMutate(Box<crate::report_mutation::Request>),
     ReportAdopt(Box<crate::report_adoption::Request>),
+    /// `ferryx hub cron model <id> <provider/model | --clear>`: the daemon writes the job's
+    /// model override, so the lease role it alone knows decides whether this machine may
+    /// write job definitions ([`crate::cron_pin::definition_refusal`]).
+    CronModel {
+        job: String,
+        model: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -76,6 +83,23 @@ pub fn parse_control(line: &str) -> Result<ControlOp> {
         Some("report_status") => value.get("outbox_id").and_then(Value::as_i64)
             .filter(|id| *id > 0).map(ControlOp::ReportStatus)
             .ok_or_else(|| HubError::message("report_status needs a positive outbox_id")),
+        Some("cron_model") => {
+            let job = value
+                .get("job")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|job| !job.is_empty())
+                .ok_or_else(|| HubError::message("cron_model needs a job id"))?;
+            let model = match value.get("model") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(model)) => Some(model.clone()),
+                Some(_) => return Err(HubError::message("cron_model model must be a string or null")),
+            };
+            Ok(ControlOp::CronModel {
+                job: job.to_owned(),
+                model,
+            })
+        }
         Some("report_adopt") => {
             let mut payload = value.clone();
             if let Some(object) = payload.as_object_mut() { object.remove("op"); }
@@ -112,7 +136,7 @@ pub fn parse_control(line: &str) -> Result<ControlOp> {
             Ok(ControlOp::Report(Box::new(request)))
         }
         _ => Err(HubError::message(
-            "hub control expected stop, start, status, approve_rerun, report, report_status, report_mutate, or report_adopt",
+            "hub control expected stop, start, status, approve_rerun, cron_model, report, report_status, report_mutate, or report_adopt",
         )),
     }
 }
@@ -200,6 +224,9 @@ pub fn control_line(op: ControlOp) -> String {
         }
         ControlOp::ReportStatus(id) => {
             format!("{}\n", json!({"op":"report_status", "outbox_id":id}))
+        }
+        ControlOp::CronModel { job, model } => {
+            format!("{}\n", json!({"op": "cron_model", "job": job, "model": model}))
         }
         ControlOp::ReportAdopt(request) => {
             let mut value = json!(request);
@@ -648,6 +675,13 @@ pub async fn status_report_with(
             warnings.push(line);
         }
     }
+    // A standby that has not merged a fresh holder checkpoint since it started (or a machine
+    // the relay has not confirmed yet) claims none of its jobs: one may have been re-pinned
+    // away while it was offline.
+    let claim_hold = crate::cron_pin::claim_hold();
+    if let Some(hold) = claim_hold {
+        warnings.push(format!("cron claims no job yet: {hold}"));
+    }
     let watchers: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT source, status, updated_at FROM inbox_watcher_health ORDER BY source",
     )
@@ -665,7 +699,12 @@ pub async fn status_report_with(
         let holder = live.lease.as_ref().and_then(LiveLease::known_holder);
         json!({"jobs": null, "enabled": null, "standby": true, "holder": holder})
     } else {
-        json!({"jobs": jobs, "enabled": enabled, "unsettled": unsettled.map(|(count, _)| count)})
+        json!({
+            "jobs": jobs,
+            "enabled": enabled,
+            "unsettled": unsettled.map(|(count, _)| count),
+            "claim_hold": claim_hold,
+        })
     };
     let notify = crate::sessions::watch::effective_notify_mode(pool)
         .await
@@ -866,6 +905,20 @@ pub async fn send_control(path: &std::path::Path, op: ControlOp) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The CLI's model edit travels to the daemon as one line and back unchanged.
+    #[test]
+    fn a_cron_model_edit_round_trips_through_the_control_line() {
+        for model in [Some("p/m".to_owned()), None] {
+            let op = ControlOp::CronModel {
+                job: "nightly".into(),
+                model,
+            };
+            assert_eq!(parse_control(&control_line(op.clone())).unwrap(), op);
+        }
+        assert!(parse_control("{\"op\":\"cron_model\",\"job\":\" \"}").is_err());
+        assert!(parse_control("{\"op\":\"cron_model\",\"job\":\"j\",\"model\":1}").is_err());
+    }
 
     #[test]
     fn stop_start_and_status_are_the_only_ops() {
@@ -1804,7 +1857,7 @@ mod tests {
         .await;
         assert_eq!(
             holder["cron"],
-            json!({"jobs": 0, "enabled": 0, "unsettled": null}),
+            json!({"jobs": 0, "enabled": 0, "unsettled": null, "claim_hold": null}),
             "a holder still counts"
         );
     }

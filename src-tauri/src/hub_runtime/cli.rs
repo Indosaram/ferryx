@@ -144,7 +144,8 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
 
 /// `ferryx hub cron list` prints each job with the model it runs on; `ferryx hub cron model
 /// <id> <provider/model>` pins one job to a model and `--clear` returns it to the background
-/// model. Edits go to the hub database directly, so the daemon does not need a restart: the
+/// model. The daemon writes the edit over the owner-only hub control socket, because only it
+/// knows whether this machine may write job definitions (the confirmed lease holder); the
 /// scheduler reads the payload at every run. `ferryx hub cron approve-rerun <problem-id>`
 /// approves one more verified rerun of a cron problem waiting on the owner, over the owner-only
 /// hub control socket. `ferryx hub cron run-now <job-id> [--json] [--started-by <caller>]` runs
@@ -202,6 +203,10 @@ pub(super) fn hub_cron_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let op = match op {
+        Op::Model(id, model) => return cron_model_over_control_socket(&runtime, id, model),
+        op => op,
+    };
     runtime.block_on(async move {
         let config = HubConfig::load().unwrap_or_default();
         let path = config
@@ -235,25 +240,60 @@ pub(super) fn hub_cron_cli(args: &[String]) -> i32 {
                 }
                 0
             }
-            Op::Model(id, model) => {
-                match ferryx_hub::cron_exec::set_model_override(&pool, &id, model.as_deref()).await
-                {
-                    Ok(Some(now)) => {
-                        println!("{id} {now}");
-                        0
-                    }
-                    Ok(None) => {
-                        eprintln!("cron job {id} not found");
-                        1
-                    }
-                    Err(error) => {
-                        eprintln!("cron model: {error}");
-                        2
-                    }
-                }
-            }
+            // Sent to the daemon above.
+            Op::Model(..) => 2,
         }
     })
+}
+
+/// `ferryx hub cron model`: the `cron_model` control op, written by the daemon. Exit 0 with
+/// `<id> <model>`, 1 when the job or the daemon is missing, 2 when the edit is refused.
+fn cron_model_over_control_socket(
+    runtime: &tokio::runtime::Runtime,
+    job: String,
+    model: Option<String>,
+) -> i32 {
+    // Never the holder by default: nothing here knows the lease.
+    ferryx_hub::holder::set_enrolled(true);
+    #[cfg(unix)]
+    {
+        let path = ferryx_hub::control::control_socket(&home_dir());
+        let op = ferryx_hub::control::ControlOp::CronModel {
+            job: job.clone(),
+            model,
+        };
+        let reply = match runtime.block_on(ferryx_hub::control::send_control(&path, op)) {
+            Ok(reply) => reply,
+            Err(error) => {
+                eprintln!("cron model: the hub daemon is not reachable on its control socket ({error}); the daemon writes cron job edits");
+                return 1;
+            }
+        };
+        let reply: Value = serde_json::from_str(reply.trim()).unwrap_or(Value::Null);
+        match reply["status"].as_str() {
+            Some("ok") => {
+                println!("{job} {}", reply["model"].as_str().unwrap_or_default());
+                0
+            }
+            _ if reply["code"] == "not_found" => {
+                eprintln!("cron job {job} not found");
+                1
+            }
+            _ => {
+                eprintln!(
+                    "cron model: {}",
+                    reply["error"].as_str().unwrap_or("the daemon refused the edit")
+                );
+                2
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (runtime, job, model);
+        eprintln!("cron model: this platform has no hub control socket; edit the job's model in the hub dashboard on the lease holder");
+        2
+    }
 }
 
 impl RunNow {

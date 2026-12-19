@@ -18,9 +18,10 @@
 //! authority for a job's definition (schedule, payload, the owner's enabled setting, pin,
 //! deletion); each machine is the authority for the run state (`next_run_at`, failures,
 //! scheduler payload keys, a job its scheduler turned off, `cron_runs`, `cron_missed`) of the
-//! jobs pinned to it. Only the holder writes definitions ([`definition_refusal`]): no
-//! transport carries a standby's edit to the holder, so one there would be overwritten by the
-//! holder's copy or never seen by it. [`merge_database`] applies that rule both ways: a
+//! jobs pinned to it. Only the relay-confirmed holder (or a machine no relay arbitrates) writes
+//! definitions ([`definition_refusal`]): no transport carries a standby's edit to the holder,
+//! and a provisional holder may turn out to be a standby, so an edit there would fork from the
+//! holder's copy. [`merge_database`] applies that rule both ways: a
 //! standby merges every checkpoint it pulls from the holder ([`merge_checkpoint`]), and a
 //! promotion that imports the holder's checkpoint puts this machine's run state back from the
 //! database the import replaced ([`settle_opened`]). Definitions are ordered by `defined_at`
@@ -60,11 +61,47 @@ pub const STANDBY_DEFINITION_REFUSAL: &str = "this machine is on lease standby: 
      pause, re-pin and delete cron jobs on the lease holder, whose job definitions every \
      machine merges (an edit here would never reach it)";
 
-/// Why this process may not write a job definition: it is a lease standby (or serves beside
-/// one). The holder, a provisional holder and an unleased hub may.
+/// Owner-facing text of a job definition write while the relay has not confirmed this
+/// machine's lease (provisional, or not answered yet).
+pub const UNCONFIRMED_DEFINITION_REFUSAL: &str = "the relay has not confirmed this machine's \
+     supervisor lease yet: cron job definitions are written only on a confirmed lease holder, \
+     so an edit here could fork from the holder's; try again once the lease is confirmed";
+
+/// The daemon's answer to [`definition_refusal`], from its lease role.
+pub type DefinitionGate = std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>;
+
+static DEFINITION_GATE: RwLock<Option<DefinitionGate>> = RwLock::new(None);
+
+/// Installs the daemon's [`DefinitionGate`].
+pub fn install_definition_gate(gate: Option<DefinitionGate>) {
+    *DEFINITION_GATE.write().unwrap_or_else(|e| e.into_inner()) = gate;
+}
+
+/// Why this process may not write a job definition: the daemon's [`DefinitionGate`] when
+/// installed (only a relay-confirmed holder, or a machine no relay arbitrates, writes), else a
+/// lease standby (or a process serving beside one) refuses.
 pub fn definition_refusal() -> Option<&'static str> {
+    let gate = DEFINITION_GATE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(gate) = gate {
+        return gate();
+    }
     let standby = crate::holder::standby_refusal().is_some() || !crate::holder::is_holder_now();
     standby.then_some(STANDBY_DEFINITION_REFUSAL)
+}
+
+static CLAIM_HOLD: RwLock<Option<&'static str>> = RwLock::new(None);
+
+/// Records why this machine's scheduler claims no job right now (`None`: it claims).
+pub fn set_claim_hold(hold: Option<&'static str>) {
+    *CLAIM_HOLD.write().unwrap_or_else(|e| e.into_inner()) = hold;
+}
+
+/// Why this machine's scheduler claims no job right now, for `hub status`.
+pub fn claim_hold() -> Option<&'static str> {
+    *CLAIM_HOLD.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// How long unpinned rows may wait for a relay-granted lease before `hub status` reports them
@@ -300,8 +337,12 @@ pub async fn settle_opened(
 
 /// Merges the job definitions of the holder checkpoint `archive` (stored by a standby's pull)
 /// into this machine's live database. Blocking work runs off the runtime. Returns the jobs
-/// added, changed or deleted.
-pub async fn merge_checkpoint(pool: &SqlitePool, archive: &Path, pinning: &Pinning) -> Result<u64> {
+/// added, changed or deleted, and when the holder created the checkpoint.
+pub async fn merge_checkpoint(
+    pool: &SqlitePool,
+    archive: &Path,
+    pinning: &Pinning,
+) -> Result<(u64, Option<DateTime<Utc>>)> {
     let dir = std::env::temp_dir().join(format!("ferryx-cron-defs-{}", uuid::Uuid::new_v4()));
     let (archive, db) = (archive.to_owned(), dir.join("hub.sqlite"));
     let extracted = {
@@ -319,7 +360,10 @@ pub async fn merge_checkpoint(pool: &SqlitePool, archive: &Path, pinning: &Pinni
             let source = Some(manifest.source_machine_id.trim())
                 .filter(|source| !source.is_empty())
                 .unwrap_or(UNKNOWN_MACHINE);
-            merge_database(pool, &db, pinning, Authority::Definitions, Some(source)).await
+            let created = instant(&manifest.created_at);
+            merge_database(pool, &db, pinning, Authority::Definitions, Some(source))
+                .await
+                .map(|changed| (changed, created))
         }
         Err(error) => Err(HubError::message(format!("checkpoint read: {error}"))),
     };

@@ -18,6 +18,13 @@ pub const SUPERVISOR_HOLDER_REPAIR_REQUIRED: &str = "SUPERVISOR_HOLDER_REPAIR_RE
 
 static GATE: RwLock<Option<HolderGate>> = RwLock::new(None);
 
+/// Whether [`install`] ran in this process (a daemon installs `None` for an unleased hub).
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by a process that has an account machine id but is not the daemon (an operator
+/// command): with no gate installed it is not the holder.
+static ENROLLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Set in a process that learned it runs beside a standby daemon (`ferryx-cli mcp`): every
 /// supervisor read or write it would serve from the hub database is refused with this.
 static STANDBY: RwLock<Option<crate::supervisor::request::RequestFailure>> = RwLock::new(None);
@@ -30,6 +37,19 @@ tokio::task_local! {
 /// Installs (or with `None` removes) the daemon's holder predicate.
 pub fn install(gate: Option<HolderGate>) {
     *GATE.write().unwrap_or_else(|e| e.into_inner()) = gate;
+    INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Marks this process as enrolled in an account (it has an account machine id). Until a gate
+/// is installed, such a process is not the holder: only its daemon knows the lease.
+pub fn set_enrolled(enrolled: bool) {
+    ENROLLED.store(enrolled, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The answer with no gate installed: an unleased hub (the daemon installed none, or nothing
+/// is enrolled) acts; an enrolled process that never installed one does not.
+fn ungated_holder(installed: bool, enrolled: bool) -> bool {
+    installed || !enrolled
 }
 
 /// Marks this process as serving beside a standby (or clears it with `None`).
@@ -61,7 +81,13 @@ pub fn is_holder_now() -> bool {
         return holder;
     }
     let gate = GATE.read().unwrap_or_else(|e| e.into_inner()).clone();
-    gate.is_none_or(|gate| gate())
+    match gate {
+        Some(gate) => gate(),
+        None => ungated_holder(
+            INSTALLED.load(std::sync::atomic::Ordering::SeqCst),
+            ENROLLED.load(std::sync::atomic::Ordering::SeqCst),
+        ),
+    }
 }
 
 /// Runs `future` with `gate` as the holder predicate of this task only.
@@ -130,6 +156,15 @@ pub fn standby_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An enrolled operator process with no gate is not the holder; a daemon that installed
+    /// none (unleased) and an account-less process are.
+    #[test]
+    fn an_enrolled_process_without_a_gate_is_not_the_holder() {
+        assert!(!ungated_holder(false, true));
+        assert!(ungated_holder(true, true));
+        assert!(ungated_holder(false, false));
+    }
 
     #[tokio::test]
     async fn a_scoped_gate_wins_and_nothing_installed_passes() {

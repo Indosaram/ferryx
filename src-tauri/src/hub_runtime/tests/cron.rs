@@ -67,23 +67,23 @@ fn standby_under(holder: Option<&str>) -> Role {
 #[test]
 fn unpinned_jobs_wait_for_a_relay_confirmed_holder() {
     let here = Some("mach-s");
-    assert_eq!(unpinned_owner(None, here), None);
-    assert_eq!(unpinned_owner(Some(&Role::Holder { fence: 0 }), here), None);
+    assert_eq!(unpinned_owner(None, here, false), None);
+    assert_eq!(unpinned_owner(Some(&Role::Holder { fence: 0 }), here, false), None);
     assert_eq!(
-        unpinned_owner(Some(&Role::Holder { fence: 9 }), here).as_deref(),
+        unpinned_owner(Some(&Role::Holder { fence: 9 }), here, false).as_deref(),
         Some("mach-s")
     );
     assert_eq!(
-        unpinned_owner(Some(&standby_under(Some("mach-pro"))), here),
+        unpinned_owner(Some(&standby_under(Some("mach-pro"))), here, false),
         None
     );
-    assert_eq!(unpinned_owner(Some(&standby_under(None)), here), None);
-    assert_eq!(unpinned_owner(Some(&Role::Provisional), here), None);
+    assert_eq!(unpinned_owner(Some(&standby_under(None)), here, false), None);
+    assert_eq!(unpinned_owner(Some(&Role::Provisional), here, false), None);
     let unleased = Role::Unleased {
         reason: "LEASE_UNSUPPORTED".into(),
     };
-    assert_eq!(unpinned_owner(Some(&unleased), here), None);
-    assert_eq!(unpinned_owner(Some(&Role::Holder { fence: 9 }), None), None);
+    assert_eq!(unpinned_owner(Some(&unleased), here, false), None);
+    assert_eq!(unpinned_owner(Some(&Role::Holder { fence: 9 }), None, false), None);
 }
 
 /// A former holder whose database still holds the Pro's jobs unpinned runs none of them, not
@@ -95,16 +95,16 @@ async fn a_stale_former_holder_runs_none_of_the_holders_jobs() {
     due_job_pinned(&path, "pro-job", None).await;
     let former = Pinning::of(Some("mach-s"));
 
-    assert!(settle_unpinned_for(&pool, &former, Some(&Role::Provisional)).await);
+    assert!(settle_unpinned_for(&pool, &former, Some(&Role::Provisional), false).await);
     let started = run_pass(&pool, &former, &CronLanes::default())
         .await
         .unwrap();
     assert!(started.is_empty());
     assert_eq!(pin_of(&path, "pro-job").await, None);
 
-    assert!(settle_unpinned_for(&pool, &former, Some(&Role::Holder { fence: 0 })).await);
+    assert!(settle_unpinned_for(&pool, &former, Some(&Role::Holder { fence: 0 }), false).await);
     let confirmed = standby_under(Some("mach-pro"));
-    assert!(settle_unpinned_for(&pool, &former, Some(&confirmed)).await);
+    assert!(settle_unpinned_for(&pool, &former, Some(&confirmed), false).await);
     assert_eq!(pin_of(&path, "pro-job").await, None);
     let started = run_pass(&pool, &former, &CronLanes::default())
         .await
@@ -124,17 +124,17 @@ async fn stop_upgrade_start_keeps_the_pros_jobs_on_the_pro() {
     ferryx_hub::control::mark_stopped(&pool).await.unwrap();
     let pro = Pinning::of(Some("mach-pro"));
     let released = standby_under(None);
-    assert!(settle_unpinned_for(&pool, &pro, Some(&released)).await);
+    assert!(settle_unpinned_for(&pool, &pro, Some(&released), false).await);
     assert!(run_pass(&pool, &pro, &CronLanes::default()).await.is_none());
 
     ferryx_hub::cron_pin::settle_opened(&pool, None, &pro)
         .await
         .unwrap();
-    assert!(settle_unpinned_for(&pool, &pro, Some(&released)).await);
+    assert!(settle_unpinned_for(&pool, &pro, Some(&released), false).await);
     assert_eq!(pin_of(&path, "legacy").await, None, "not pinned to unknown");
 
     ferryx_hub::control::clear_stopped(&pool).await.unwrap();
-    assert!(!settle_unpinned_for(&pool, &pro, Some(&Role::Holder { fence: 5 })).await);
+    assert!(!settle_unpinned_for(&pool, &pro, Some(&Role::Holder { fence: 5 }), false).await);
     assert_eq!(pin_of(&path, "legacy").await.as_deref(), Some("mach-pro"));
     assert_eq!(pin_of(&path, "pinned").await.as_deref(), Some("mach-pro"));
     let started = run_pass(&pool, &pro, &CronLanes::default()).await.unwrap();
@@ -240,4 +240,149 @@ fn a_re_pin_waits_out_a_publish_and_a_pull() {
         ferryx_hub::cron_pin::DEFINITION_PROPAGATION
             > 2 * crate::supervisor_checkpoint::PUBLISH_EVERY
     );
+}
+
+/// A relay that never arbitrates the lease leaves the machine a fence-0 holder for good: once
+/// a relay session said so, its unpinned jobs are its own and run; before any relay answer
+/// they still wait.
+#[tokio::test]
+async fn a_relay_without_lease_support_settles_unpinned_jobs_here() {
+    assert_eq!(next_relay_lease(RELAY_LEASE_UNKNOWN, None), RELAY_LEASE_UNKNOWN);
+    assert_eq!(
+        next_relay_lease(RELAY_LEASE_UNKNOWN, Some(false)),
+        RELAY_LEASE_UNSUPPORTED
+    );
+    assert_eq!(
+        next_relay_lease(RELAY_LEASE_UNSUPPORTED, None),
+        RELAY_LEASE_UNSUPPORTED,
+        "a closed session changes nothing"
+    );
+    assert_eq!(
+        next_relay_lease(RELAY_LEASE_UNSUPPORTED, Some(true)),
+        RELAY_LEASE_CAPABLE
+    );
+
+    let (_dir, path, pool) = hub_db().await;
+    due_job_pinned(&path, "legacy", None).await;
+    let here = Pinning::of(Some("mach-a"));
+    let unconfirmed = Role::Holder { fence: 0 };
+    assert!(settle_unpinned_for(&pool, &here, Some(&unconfirmed), false).await);
+    assert_eq!(pin_of(&path, "legacy").await, None, "no relay answer yet");
+    assert!(!settle_unpinned_for(&pool, &here, Some(&unconfirmed), true).await);
+    assert_eq!(pin_of(&path, "legacy").await.as_deref(), Some("mach-a"));
+    let started = run_pass(&pool, &here, &CronLanes::default()).await.unwrap();
+    assert_eq!(started.len(), 1, "the job runs here");
+    for run in started {
+        run.await.unwrap();
+    }
+    ferryx_hub::storage::close_fully(&pool).await;
+}
+
+/// An enrolled machine claims none of its jobs until it knows none was re-pinned away while it
+/// was offline: a standby (or unleased machine) until it merged a fresh holder checkpoint, a
+/// provisional or unconfirmed holder until the relay grants it the lease or such a merge. The
+/// confirmed holder, a machine no relay arbitrates and an account-less machine claim at once.
+#[test]
+fn an_enrolled_machine_claims_only_once_its_definitions_are_current() {
+    let here = Some("mach-a");
+    let standby = standby_under(Some("mach-h"));
+    let unleased = Role::Unleased {
+        reason: "LEASE_UNSUPPORTED".into(),
+    };
+    for role in [&standby, &unleased] {
+        assert_eq!(
+            claim_hold_for(here, Some(role), false, false),
+            Some(HOLD_FOR_CHECKPOINT)
+        );
+        assert_eq!(claim_hold_for(here, Some(role), false, true), None);
+    }
+    for role in [Role::Provisional, Role::Holder { fence: 0 }] {
+        assert_eq!(
+            claim_hold_for(here, Some(&role), false, false),
+            Some(HOLD_FOR_RELAY)
+        );
+        assert_eq!(claim_hold_for(here, Some(&role), false, true), None);
+    }
+    assert_eq!(
+        claim_hold_for(here, Some(&Role::Holder { fence: 0 }), true, false),
+        None
+    );
+    assert_eq!(
+        claim_hold_for(here, Some(&Role::Holder { fence: 3 }), false, false),
+        None
+    );
+    assert_eq!(claim_hold_for(here, None, false, false), None);
+    assert_eq!(claim_hold_for(None, Some(&standby), false, false), None);
+
+    let now = chrono::Utc::now();
+    let window =
+        chrono::TimeDelta::from_std(ferryx_hub::cron_pin::DEFINITION_PROPAGATION).unwrap();
+    assert!(fresh_checkpoint(Some(now - window), now));
+    assert!(!fresh_checkpoint(
+        Some(now - window - chrono::TimeDelta::seconds(1)),
+        now
+    ));
+    assert!(!fresh_checkpoint(None, now));
+}
+
+/// A fixed lease role on the test's thread.
+struct FixedRole(Role);
+
+#[async_trait]
+impl LeaseGate for FixedRole {
+    fn allows_hub(&self) -> bool {
+        self.0.runs_hub()
+    }
+
+    fn current_role(&self) -> Role {
+        self.0.clone()
+    }
+
+    async fn try_acquire(&self) -> Option<Role> {
+        Some(self.0.clone())
+    }
+}
+
+async fn defined_at(path: &std::path::Path, id: &str) -> Option<String> {
+    let (path, id) = (path.to_owned(), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT).unwrap();
+        conn.query_row(
+            "SELECT defined_at FROM scheduled_jobs WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// `ferryx hub cron model` is written by the daemon (`cron_model` on control.sock), whose lease
+/// role decides: a standby, a provisional and an unconfirmed holder write nothing (no
+/// `defined_at` bump that could win a merge); the confirmed holder writes.
+#[tokio::test]
+async fn only_a_confirmed_holder_writes_a_cron_model_edit() {
+    let (_dir, path, pool) = hub_db().await;
+    due_job(&path, "nightly", "mach-a").await;
+    ferryx_hub::cron_pin::install_definition_gate(Some(Arc::new(definition_refusal_now)));
+    let refused = [
+        (standby_under(Some("mach-h")), ferryx_hub::cron_pin::STANDBY_DEFINITION_REFUSAL),
+        (Role::Provisional, ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL),
+        (Role::Holder { fence: 0 }, ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL),
+    ];
+    for (role, refusal) in refused {
+        set_lease_gate(Some(Arc::new(FixedRole(role))));
+        let reply = cron_model_reply(&pool, "nightly", Some("p/model")).await;
+        assert_eq!(reply["status"], "failed", "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains(refusal), "{reply}");
+        assert_eq!(defined_at(&path, "nightly").await, None, "nothing was written");
+    }
+    set_lease_gate(Some(Arc::new(FixedRole(Role::Holder { fence: 7 }))));
+    let reply = cron_model_reply(&pool, "nightly", Some("p/model")).await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert!(defined_at(&path, "nightly").await.is_some());
+    set_lease_gate(None);
+    ferryx_hub::storage::close_fully(&pool).await;
 }

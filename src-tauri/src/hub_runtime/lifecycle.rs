@@ -707,6 +707,9 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
         move || remote.relay_client.read().clone(),
         move |relay: crate::remote::relay_client::RelayClient, wanted, carried| {
             let handover_manager = Arc::clone(&handover);
+            // The cron scheduler learns from the relay's sessions whether any relay arbitrates
+            // the lease; one that never does leaves this machine the single job writer.
+            follow_relay_lease(&relay);
             async move {
                 let (gate, task) =
                     spawn_lease_client(relay, wanted, handover_manager, carried).await;

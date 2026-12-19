@@ -59,7 +59,7 @@ pub(super) fn serve_control() {
 /// The reply to a control line that names no known op.
 #[cfg(unix)]
 pub(super) const CONTROL_USAGE: &str =
-    "{\"status\":\"failed\",\"error\":\"expected stop, start, status, approve_rerun, report, report_status, report_mutate, or report_adopt\"}\n";
+    "{\"status\":\"failed\",\"error\":\"expected stop, start, status, approve_rerun, cron_model, report, report_status, report_mutate, or report_adopt\"}\n";
 
 /// The answer to one control line. A parked hub answers `stop` (it is stopped) and `status`
 /// without opening; every other op opens it first.
@@ -67,6 +67,14 @@ pub(super) const CONTROL_USAGE: &str =
 pub(super) async fn control_reply(
     parsed: Result<ferryx_hub::control::ControlOp, ferryx_hub::error::HubError>,
 ) -> String {
+    // A model edit needs no running hub: a parked one is edited on a short-lived connection.
+    if let Ok(ferryx_hub::control::ControlOp::CronModel { job, model }) = &parsed {
+        let reply = match operator_hub_pool().await {
+            Ok(pool) => cron_model_reply(&pool, job, model.as_deref()).await,
+            Err(error) => json!({"status": "failed", "op": "cron_model", "error": error}),
+        };
+        return format!("{reply}\n");
+    }
     if hub_parked() {
         match &parsed {
             Ok(ferryx_hub::control::ControlOp::Stop) => {
@@ -150,6 +158,8 @@ pub(super) async fn control_reply(
             let reply = ferryx_hub::control::report_status_reply(&launch.hub.pool, id).await;
             return format!("{reply}\n");
         }
+        // Answered before the parked check above.
+        Ok(ferryx_hub::control::ControlOp::CronModel { .. }) => CONTROL_USAGE,
         Ok(op @ (ferryx_hub::control::ControlOp::ReportAdopt(_)
         | ferryx_hub::control::ControlOp::ReportMutate(_)
         | ferryx_hub::control::ControlOp::Report(_))) => {
