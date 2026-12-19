@@ -1,7 +1,5 @@
 // The supervisor's words, shared by the desktop workspace, the sidebar panel, the wide remote
 // and the phone, so one thing has one name on every surface.
-import type { PanelView } from '../../lib/supervisorPanel/model';
-import { needsYouCount } from '../../lib/supervisorPanel/model';
 
 export const SUPERVISOR_COPY = {
   title: 'Supervisor',
@@ -46,12 +44,3 @@ export function stoppedNotice(title: string): string {
   return `Stopped ${title}`;
 }
 
-/** The header's one-line summary, the same on every surface. */
-export function supervisorSummary(view: Pick<PanelView, 'paused' | 'decisions' | 'waitingCount'> | null, sessionCount: number): string {
-  if (!view) return SUPERVISOR_COPY.loading;
-  const sessions = `${sessionCount} ${sessionCount === 1 ? 'session' : 'sessions'}`;
-  if (view.paused) return `Paused · watching ${sessions}`;
-  const needs = needsYouCount(view);
-  if (needs > 0) return `${needs} ${needs === 1 ? 'needs' : 'need'} you · watching ${sessions}`;
-  return `Watching ${sessions}`;
-}

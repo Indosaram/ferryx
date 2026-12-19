@@ -151,7 +151,9 @@ async fn test_forward_bridges_attach_and_beats_slow_relay_in_race() {
         |cand| async move {
             let start = std::time::Instant::now();
             if cand.path == AttachPath::Relay {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                // The relay never answers, so only the SSH forward can win; the selector aborts
+                // this candidate once the SSH candidate succeeds.
+                std::future::pending::<()>().await;
                 return Ok(("relay", start.elapsed()));
             }
             let addr = cand.base_origin.strip_prefix("http://").unwrap();
@@ -172,6 +174,16 @@ async fn test_forward_bridges_attach_and_beats_slow_relay_in_race() {
     assert_eq!(winner.path, AttachPath::SshForward);
     assert_eq!(winner.channel, "ssh");
     abort.abort();
+}
+
+#[test]
+fn a_linked_machine_forwards_to_the_port_its_probe_reported() {
+    record_linked_gateway_port("machine-linked-port", 47123);
+    assert_eq!(forward_gateway_port("machine-linked-port", &[]), 47123);
+    assert_eq!(
+        forward_gateway_port("machine-never-linked", &[]),
+        crate::remote::state::REMOTE_GATEWAY_PORT
+    );
 }
 
 #[tokio::test]
@@ -615,4 +627,152 @@ async fn cli_ssh_grant_line_joins_the_desk_grant_parser_for_enrolled_and_empty_e
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ssh_host_id.as_deref(), Some(host_id.as_str()));
     }
+}
+
+/// `remote ssh-grant` exiting `SSH_GRANT_EXIT_NO_DAEMON` is the absent-daemon signal; any other
+/// exit, or the same text with another exit code, is a plain grant failure. Details survive.
+#[test]
+fn ssh_grant_exit_code_alone_names_an_absent_daemon() {
+    let failed = |exit: i32| {
+        IpcError::new(
+            crate::ipc::IpcErrorCode::IoError,
+            "SSH command failed: HOST_UNAVAILABLE: No daemon is running on this machine",
+        )
+        .with_details(serde_json::json!({ "stage": "execution", "exitCode": exit }))
+    };
+    let absent = ssh_grant_error(failed(crate::cli::SSH_GRANT_EXIT_NO_DAEMON));
+    assert_eq!(absent.code, SSH_DAEMON_NOT_RUNNING);
+    assert_eq!(
+        absent.details.as_deref().unwrap()["exitCode"],
+        crate::cli::SSH_GRANT_EXIT_NO_DAEMON
+    );
+    assert_eq!(ssh_grant_error(failed(1)).code, "SSH_GRANT_FAILED");
+    let transport = IpcError::new(crate::ipc::IpcErrorCode::Timeout, "timed out");
+    assert_eq!(ssh_grant_error(transport).code, "SSH_GRANT_FAILED");
+}
+
+/// A grant refused by a daemon older than the installed CLI is SSH_DAEMON_UPGRADE_REQUIRED with
+/// both versions; the same exit without the version line stays a plain grant failure.
+#[test]
+fn ssh_grant_outdated_daemon_exit_names_both_versions() {
+    let failed = |stderr: &str| {
+        IpcError::new(
+            crate::ipc::IpcErrorCode::IoError,
+            "SSH command failed (exit 4)",
+        )
+        .with_details(serde_json::json!({
+            "stage": "execution",
+            "exitCode": crate::cli::SSH_GRANT_EXIT_DAEMON_OUTDATED,
+            "stderr": stderr,
+        }))
+    };
+    let outdated = ssh_grant_error(failed(
+        "warning\n{\"runningVersion\":\"2026.1216.1\",\"installedVersion\":\"2026.1217.1\"}\n",
+    ));
+    assert_eq!(
+        outdated.code,
+        crate::ssh::daemon_route::SSH_DAEMON_UPGRADE_REQUIRED
+    );
+    let details = outdated.details.as_deref().unwrap();
+    assert_eq!(details["runningVersion"], "2026.1216.1");
+    assert_eq!(details["installedVersion"], "2026.1217.1");
+    assert_eq!(ssh_grant_error(failed("garbled")).code, "SSH_GRANT_FAILED");
+}
+
+fn parked_forward(origin: &str) -> (ForwardHandle, tokio::task::JoinHandle<()>) {
+    let task = tokio::spawn(std::future::pending::<()>());
+    let handle = ForwardHandle {
+        origin: origin.to_owned(),
+        accept_task: task.abort_handle(),
+    };
+    (handle, task)
+}
+
+#[test]
+fn relinking_drops_the_superseded_pair_in_both_directions() {
+    let mut state = SshLinkState::default();
+    state.link("ssh-a", "machine-1");
+    // The machine is now proven through another SSH host.
+    state.link("ssh-b", "machine-1");
+    assert_eq!(
+        state.machine_to_ssh.get("machine-1").map(String::as_str),
+        Some("ssh-b")
+    );
+    assert!(!state.ssh_to_machine.contains_key("ssh-a"));
+    // The SSH host now reaches another machine.
+    state.link("ssh-b", "machine-2");
+    assert!(!state.machine_to_ssh.contains_key("machine-1"));
+    assert_eq!(
+        state.ssh_to_machine.get("ssh-b").map(String::as_str),
+        Some("machine-2")
+    );
+    assert_eq!(state.machine_to_ssh.len(), 1);
+    assert_eq!(state.ssh_to_machine.len(), 1);
+}
+
+#[tokio::test]
+async fn an_edited_or_removed_ssh_host_stops_its_forward() {
+    let kept = sample_host("ssh-kept", "kept", "10.0.0.1", Some("indo"));
+    let edited = sample_host("ssh-edited", "edited", "10.0.0.2", Some("indo"));
+    let removed = sample_host("ssh-removed", "removed", "10.0.0.3", Some("indo"));
+    let probed = sample_host("ssh-probed", "probed", "10.0.0.4", Some("indo"));
+    let mut state = SshLinkState::default();
+    let mut tasks = Vec::new();
+    for (n, host) in [&kept, &edited, &removed, &probed].into_iter().enumerate() {
+        let origin = format!("http://127.0.0.1:{}", n + 1);
+        let (handle, task) = parked_forward(&origin);
+        state.origin_to_ssh.insert(origin, host.id.clone());
+        state.forwards.insert(ForwardKey::of(host, 43821), handle);
+        tasks.push(task);
+    }
+    let previous = vec![kept.clone(), edited.clone(), removed.clone()];
+    let mut moved = edited.clone();
+    moved.port = Some(2222);
+
+    state.retain_current_forwards(Some(previous.as_slice()), &[kept.clone(), moved]);
+
+    let left: HashSet<&str> = state.forwards.keys().map(|k| k.host_id.as_str()).collect();
+    assert_eq!(left, HashSet::from(["ssh-kept", "ssh-probed"]));
+    assert!(!state.origin_to_ssh.contains_key("http://127.0.0.1:2"));
+    assert!(!state.origin_to_ssh.contains_key("http://127.0.0.1:3"));
+    let mut tasks = tasks.into_iter();
+    let kept_task = tasks.next().unwrap();
+    for stale in tasks.by_ref().take(2) {
+        let ended = tokio::time::timeout(Duration::from_secs(5), stale)
+            .await
+            .expect("a dropped forward stops listening");
+        assert!(ended.unwrap_err().is_cancelled());
+    }
+    let probed_task = tasks.next().unwrap();
+    assert!(
+        !kept_task.is_finished(),
+        "an unchanged host keeps its forward"
+    );
+    assert!(
+        !probed_task.is_finished(),
+        "a probed host no list named keeps its forward"
+    );
+}
+
+#[tokio::test]
+async fn an_ended_forward_is_forgotten_only_while_it_is_still_recorded() {
+    let host = sample_host("ssh-ended", "ended", "10.0.0.5", Some("indo"));
+    let key = ForwardKey::of(&host, 43821);
+    let mut state = SshLinkState::default();
+    let (handle, _task) = parked_forward("http://127.0.0.1:5");
+    state.forwards.insert(key.clone(), handle);
+    state
+        .origin_to_ssh
+        .insert("http://127.0.0.1:5".into(), host.id.clone());
+
+    // An older forward under the same key ends after a newer one replaced it.
+    state.forget_forward(&key, "http://127.0.0.1:6");
+    assert!(state.forwards.contains_key(&key));
+
+    state.forget_forward(&key, "http://127.0.0.1:5");
+    assert!(
+        state.forwards.is_empty(),
+        "no dead candidate stays recorded"
+    );
+    assert!(state.origin_to_ssh.is_empty());
 }

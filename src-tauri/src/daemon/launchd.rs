@@ -280,7 +280,7 @@ pub fn launchctl_job_pid(print: &str) -> Option<u32> {
 /// The isolation variables a job must carry so the process it starts serves the *runtime the plist
 /// was written for* rather than the user's. Same keys, same order as
 /// [`generation::QA_JOB_ENV`], which both job generators already use.
-pub const JOB_ENV_KEYS: [&str; 4] = generation::QA_JOB_ENV;
+pub const JOB_ENV_KEYS: [&str; 5] = generation::QA_JOB_ENV;
 
 /// Inserts an `EnvironmentVariables` dict into a rendered plist; an empty list returns the plist
 /// unchanged, so a production job still carries no `EnvironmentVariables` key at all.
@@ -485,12 +485,14 @@ pub(crate) mod generation {
     /// runtime the QA GUI uses, so the job's daemon serves that runtime and not the user's. Only a
     /// QA-named job (`FERRYX_DAEMON_SUPERVISOR_NAME` set) forwards anything; every other job keeps
     /// a plist with no `EnvironmentVariables` at all. Same keys as the Windows watchdog's
-    /// `FORWARDED_ENV`.
-    pub(crate) const QA_JOB_ENV: [&str; 4] = [
+    /// `FORWARDED_ENV`. `FERRYX_HUB` travels too: a QA run sets it to `off`, and without it the
+    /// job's daemon opened the user's hub in `~/.ferryx/hub`.
+    pub(crate) const QA_JOB_ENV: [&str; 5] = [
         "FERRYX_DATA_DIR",
         "FERRYX_RUNTIME_DIR",
         "FERRYX_SESSION_DIR",
         crate::daemon::supervisor::SUPERVISOR_NAME_ENV,
+        "FERRYX_HUB",
     ];
 
     /// QA barrier channel of a `local-split-qa` build, forwarded with the isolation variables so

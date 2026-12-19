@@ -3,10 +3,10 @@
 //!
 //! ## Why this file exists, and what it is NOT
 //!
-//! The combined gate's Phase 3 script (`scripts/qa/phase3-pty-crash-survival.acceptance.mjs`) is
-//! frozen to its author, and it asserts whole-process survival outcomes. It therefore cannot state
-//! the *byte-level* resume contract cheaply or deterministically: every one of its cases needs a
-//! daemon binary, a 60-session fixture, or an 8 MiB PTY run reported only as a summary.
+//! The combined gate's former Phase 3 script (`phase3-pty-crash-survival.acceptance.mjs`, retired
+//! with the keeper) asserted whole-process survival outcomes. It could not state the *byte-level*
+//! resume contract cheaply or deterministically: every one of its cases needed a daemon binary, a
+//! 60-session fixture, or an 8 MiB PTY run reported only as a summary.
 //!
 //! This file covers the same contract at the one surface both a daemon and a keeper agree on - the
 //! real framing protocol against a **real** `ferryx-ptykeeper` process. Nothing here is a source-text

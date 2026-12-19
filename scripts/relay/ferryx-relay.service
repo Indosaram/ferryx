@@ -16,6 +16,10 @@ Environment=FERRYX_ACCOUNT_RELAY_ORIGIN=https://@PUBLIC_HOSTNAME@
 Environment=FERRYX_ACCOUNT_DATA_DIR=@DATA_DIR@
 Environment=FERRYX_RELAY_DATA_DIR=@RELAY_DATA_DIR@
 Environment=FERRYX_UI_DIST_DIR=@UI_DIST_DIR@
+# Cloudflare (the Tunnel on the primary, Load Balancing on failover) is the only ingress, so
+# account per-address limits key on the cf-connecting-ip it sets; without this every client
+# would share the tunnel's loopback peer address.
+Environment=FERRYX_ACCOUNT_TRUST_PROXY_HEADERS=cloudflare
 EnvironmentFile=-/etc/ferryx/relay.env
 ExecStart=@BINARY@ --port @PORT@
 Restart=always

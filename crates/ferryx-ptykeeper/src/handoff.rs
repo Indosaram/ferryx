@@ -108,6 +108,7 @@ pub struct HandoffClient {
     stream: UnixStream,
     next_sequence: u64,
     capabilities: Vec<String>,
+    keeper_pid: Option<u32>,
 }
 
 impl HandoffClient {
@@ -119,6 +120,7 @@ impl HandoffClient {
             stream,
             next_sequence: 0,
             capabilities: Vec::new(),
+            keeper_pid: None,
         };
         let ack = client.call(
             Kind::Hello,
@@ -137,7 +139,15 @@ impl HandoffClient {
                     .collect()
             })
             .unwrap_or_default();
+        client.keeper_pid = ack.payload["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok());
         Ok(client)
+    }
+
+    /// The keeper's pid, as its `HELLO_ACK` reported it.
+    pub fn keeper_pid(&self) -> Option<u32> {
+        self.keeper_pid
     }
 
     /// Whether the keeper serves `ACQUIRE_PTY` (an older keeper is paged with `REPLAY` instead).
@@ -145,6 +155,15 @@ impl HandoffClient {
         self.capabilities
             .iter()
             .any(|c| c == crate::CAPABILITY_FD_HANDOFF)
+    }
+
+    /// The pid of the process at the other end of this connection, as the kernel reports it. A
+    /// caller compares it with [`Self::keeper_pid`] before acting on that pid.
+    pub fn peer_pid(&self) -> Option<u32> {
+        protocol::peer_credentials(self.stream.as_raw_fd())
+            .ok()?
+            .pid
+            .and_then(|pid| u32::try_from(pid).ok())
     }
 
     fn call(&mut self, kind: Kind, payload: Value) -> Result<Frame, HandoffError> {
@@ -374,6 +393,13 @@ impl DirectPty {
     pub fn stop_writing(&mut self) {
         let _ = self.log.raw_mut().release_writer();
     }
+
+    /// The master, for a caller that reads the PTY with its own reader from now on. The writer role
+    /// of the shared log is given up first, since nothing will publish into it again.
+    pub fn into_master(mut self) -> OwnedFd {
+        self.stop_writing();
+        self.master
+    }
 }
 
 /// Input written straight to an acquired PTY's master, so keystrokes do not cross the keeper socket
@@ -473,6 +499,7 @@ mod tests {
             stream: ours,
             next_sequence: 0,
             capabilities: Vec::new(),
+            keeper_pid: None,
         };
         let error = client.call(Kind::Hello, json!({})).unwrap_err();
         peer.join().unwrap();

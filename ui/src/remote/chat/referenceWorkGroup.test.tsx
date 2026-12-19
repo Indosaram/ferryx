@@ -224,6 +224,23 @@ describe("turn usage", () => {
     );
     expect(screen.queryByTestId("reference-turn-usage")).not.toBeInTheDocument();
   });
+
+  it("shows nothing for a CLI-written turn with a placeholder model and zero usage", () => {
+    render(
+      <MobileChatMessage
+        id="synthetic"
+        role="assistant"
+        content=""
+        referenceMeta={{
+          provider: "claude",
+          model: "<synthetic>",
+          usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        }}
+        referenceParts={[{ kind: "text", text: "You've hit your weekly limit" }]}
+      />,
+    );
+    expect(screen.queryByTestId("reference-turn-usage")).not.toBeInTheDocument();
+  });
 });
 
 describe("payload details", () => {

@@ -346,6 +346,13 @@ pub(crate) async fn queue(
             "only a sendTurn is queued in the chat outbox",
         ));
     };
+    // Images would overrun the outbox's byte bound and sit on disk as base64: refused instead.
+    if !input.attachments.is_empty() {
+        return Err(RequestFailure::new(
+            ops::CHAT_ATTACHMENTS_NOT_QUEUEABLE,
+            "images are not queued while the supervisor holder is unreachable",
+        ));
+    }
     let Some(request_id) = input.request_id.clone() else {
         return Err(RequestFailure::new(
             "INVALID_REQUEST",

@@ -1351,7 +1351,7 @@ async fn native_terminal_attach<R: Runtime>(
             token.as_ref().map(|token| token.last_sequence),
             after_sequence,
         );
-        let mut attachment = match daemon_client.attach(&session_id, after_seq).await {
+        let mut attachment = match daemon_client.attach_native(&session_id, after_seq).await {
             Ok(attachment) => attachment,
             // The fence already aborted the old stream, so a failed request must not leave the pane
             // stranded: fall back to a full replay, which needs no cursor to be correct.
@@ -1361,7 +1361,7 @@ async fn native_terminal_attach<R: Runtime>(
                     %err,
                     "tail attach failed after fencing the resident stream; retrying with full history"
                 );
-                daemon_client.attach(&session_id, None).await?
+                daemon_client.attach_native(&session_id, None).await?
             }
             Err(err) => return Err(err),
         };
@@ -1377,7 +1377,7 @@ async fn native_terminal_attach<R: Runtime>(
                 && !token.continues_pty_lifetime()
             {
                 attachment.stream_task.abort();
-                attachment = daemon_client.attach(&session_id, None).await?;
+                attachment = daemon_client.attach_native(&session_id, None).await?;
             }
         }
         // A pane binding and the attach answer can carry epochs from two different domains, and
@@ -5192,6 +5192,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task,
                 },
@@ -6626,6 +6627,7 @@ mod tests {
                         pty_cols: Some(80),
                         pty_rows: Some(24),
                         remote_generation: None,
+                        vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                         messages,
                         stream_task,
                     },
@@ -6752,6 +6754,7 @@ mod tests {
                         pty_cols: Some(80),
                         pty_rows: Some(24),
                         remote_generation: None,
+                        vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                         messages,
                         stream_task,
                     },
@@ -6812,6 +6815,7 @@ mod tests {
                         pty_cols: Some(80),
                         pty_rows: Some(24),
                         remote_generation: None,
+                        vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                         messages,
                         stream_task,
                     },

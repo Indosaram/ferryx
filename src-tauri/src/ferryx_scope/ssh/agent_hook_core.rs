@@ -1,9 +1,6 @@
 //! The `agent-hook <agent> <event>` reporter hook-style agents run on each lifecycle hook.
 //!
-//! Shared source: the desktop binary runs it as `ferryx agent-hook` (`cli/agent_hook.rs`) and the
-//! SSH remote helper as `ferryx-remote-helper agent-hook` (`process.rs` `run`), so a hook on an SSH
-//! host sends exactly the line a local pane sends. Keep it to `std`, `serde_json`, `sha2` and the
-//! sibling `agent_guard_core`: the remote helper crate has no other dependency this file could use.
+//! The desktop binary runs it as `ferryx agent-hook` (`cli/agent_hook.rs`).
 //!
 //! On a pre-exec event the reporter also runs the local guard (`agent_guard_core`) and prints the
 //! decision in the one deny shape that was measured, Claude's `PreToolUse` `permissionDecision`.
@@ -53,8 +50,6 @@ pub const MAX_REPORT_FILE_CHARS: usize = 512;
 /// `permission_prompt` copy arrives about five seconds after `PermissionRequest`, so an approval
 /// given in between would be re-blocked by the late copy. Codex never fired `Notification` or
 /// `SessionEnd`.
-// The remote helper binary reads only `run`; the table serves the desktop installer.
-#[allow(dead_code)]
 pub const HOOK_AGENTS: [(&str, &[&str]); 7] = [
     (
         "claude",
@@ -337,8 +332,6 @@ fn runs_under_another_agent(agent: &str, env: &impl Fn(&str) -> Option<String>) 
 
 /// The endpoint and the exact line to send for one hook invocation, or `None` when nothing is
 /// reported: not a Ferryx pane, no endpoint, or an event outside the agent's table.
-// The remote helper binary reaches the report only through `run`, which carries a guard decision.
-#[allow(dead_code)]
 pub fn prepare(
     agent: &str,
     event: &str,
@@ -494,8 +487,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
 
 /// [`run`], plus session context and the pre-exec guard. For an event that
 /// [`takes_session_context`], `context(agent, event, payload)` may return text that is printed in
-/// the agent's hook output shape; the SSH remote helper passes none, the desktop reporter asks its
-/// daemon (`cli/agent_hook.rs`). For a pre-exec event ([`deny_protocol`]), `decide` returns the
+/// the agent's hook output shape; the desktop reporter asks its daemon (`cli/agent_hook.rs`). For a pre-exec event ([`deny_protocol`]), `decide` returns the
 /// guard's decision, normally [`guard_decision`].
 pub fn run_with(
     args: impl IntoIterator<Item = OsString>,
@@ -1285,8 +1277,7 @@ pub fn redact_secrets(text: &str) -> String {
     words.join(" ")
 }
 
-/// The measured hook payloads (`cli/fixtures/agent_hook/`) and the state each must report, shared
-/// by the desktop crate's tests and the remote helper crate's, which compile this same file.
+/// The measured hook payloads (`cli/fixtures/agent_hook/`) and the state each must report.
 #[cfg(test)]
 pub mod fixtures {
     pub fn fixture(name: &str) -> &'static str {
@@ -1410,8 +1401,8 @@ pub mod fixtures {
         }
     }
 
-    /// Every measured fixture, with the state its event must report. One table for both reporters:
-    /// the desktop's tests (`cli/agent_hook.rs`) and the remote helper's read it from here.
+    /// Every measured fixture, with the state its event must report. The desktop's tests
+    /// (`cli/agent_hook.rs`) read it from here.
     pub const EXPECTED: [(&str, &str, &str, Option<&str>); 41] = [
         (
             "claude",
@@ -1545,19 +1536,16 @@ mod shared_tests {
         }
     }
 
-    fn helper_env(key: &str) -> Option<String> {
+    fn tcp_env(key: &str) -> Option<String> {
         match key {
             "FERRYX_SESSION_ID" => Some("pane-1".into()),
             "FERRYX_AGENT_STATE_PORT" => Some("41234".into()),
-            "FERRYX_AGENT_STATE_TOKEN" => Some("helper-token".into()),
+            "FERRYX_AGENT_STATE_TOKEN" => Some("tcp-token".into()),
             _ => None,
         }
     }
 
-    /// Runs in both crates. In the remote helper crate it proves `ferryx-remote-helper agent-hook`
-    /// maps every measured payload; in the desktop crate the same assertions cover `ferryx
-    /// agent-hook`. Every table agent must keep a reporting row, so dropping one agent's mapping
-    /// from either reporter fails here.
+    /// Every table agent must keep a reporting row, so dropping one agent's mapping fails here.
     #[test]
     fn every_measured_fixture_reports_the_same_line_on_both_remote_endpoints() {
         for (agent, _) in HOOK_AGENTS {
@@ -1570,12 +1558,9 @@ mod shared_tests {
         }
         for (agent, event, name, expected) in EXPECTED {
             let direct = prepare(agent, event, fixture(name).as_bytes(), &socket_env);
-            let helper = prepare(agent, event, fixture(name).as_bytes(), &helper_env);
+            let tcp = prepare(agent, event, fixture(name).as_bytes(), &tcp_env);
             let Some(state) = expected else {
-                assert!(
-                    direct.is_none() && helper.is_none(),
-                    "{name} must not report"
-                );
+                assert!(direct.is_none() && tcp.is_none(), "{name} must not report");
                 continue;
             };
             let (endpoint, line) = direct.unwrap_or_else(|| panic!("{name} must report"));
@@ -1587,35 +1572,20 @@ mod shared_tests {
             assert_eq!(report["state"], state, "{name}");
             assert_eq!(report["agent"], agent, "{name}");
             assert_eq!(report["sessionId"], "pane-1", "{name}");
-            // A helper-spawned pane reaches the helper's TCP ingress (`agent_state.rs`), which
-            // requires the token; otherwise the line is the same report.
-            let (endpoint, line) = helper.unwrap_or_else(|| panic!("{name} must report over TCP"));
+            // A pane with only the loopback TCP ingress sends the token; otherwise the line is the
+            // same report.
+            let (endpoint, line) = tcp.unwrap_or_else(|| panic!("{name} must report over TCP"));
             assert_eq!(
                 endpoint,
                 Endpoint::Tcp {
                     port: 41234,
-                    token: "helper-token".into()
+                    token: "tcp-token".into()
                 }
             );
             let mut over_tcp: Value = serde_json::from_str(line.trim_end()).unwrap();
-            assert_eq!(over_tcp["token"], "helper-token");
+            assert_eq!(over_tcp["token"], "tcp-token");
             over_tcp.as_object_mut().unwrap().remove("token");
             assert_eq!(over_tcp, report, "{name}");
-        }
-    }
-
-    /// The remote helper answers `agent-hook` without a runtime root; without the dispatch it
-    /// would fail with REMOTE_RUNTIME_MISSING (or print its usage) and the agent would show a
-    /// failing hook.
-    #[test]
-    fn the_helper_answers_agent_hook_without_a_runtime_root() {
-        for args in [
-            vec!["agent-hook", "nobody", "Stop"],
-            vec!["agent-hook", "claude"],
-            vec!["agent-hook"],
-        ] {
-            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
-            assert_eq!(super::super::process::run(args.clone()), Ok(()), "{args:?}");
         }
     }
 }

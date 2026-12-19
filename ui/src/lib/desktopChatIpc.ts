@@ -15,7 +15,7 @@ import type {
 } from "../remote/chat/referenceTypes";
 import type { ScopeErrorCode, TargetRef } from "./scopedContracts";
 
-interface WireError { readonly error: { readonly code: string; readonly message: string } }
+interface WireError { readonly error: { readonly code: string; readonly message: string; readonly details?: unknown } }
 type WireBody<T> = T | WireError | { readonly ok: true; readonly data: T };
 
 async function request<T>(input: DesktopChatRequest, signal: AbortSignal): Promise<DesktopChatResult<T>> {
@@ -24,7 +24,8 @@ async function request<T>(input: DesktopChatRequest, signal: AbortSignal): Promi
   signal.throwIfAborted();
   const body = reply.body;
   if (typeof body === "object" && body !== null && "error" in body) {
-    return { ok: false, code: body.error.code, message: body.error.message };
+    const { code, message, details } = body.error;
+    return details === undefined || details === null ? { ok: false, code, message } : { ok: false, code, message, details };
   }
   if (reply.status < 200 || reply.status >= 300) {
     return { ok: false, code: input.kind === "history" || input.kind === "prompt" ? "INTERNAL" : "OPERATION_OUTCOME_UNKNOWN", message: `Chat request failed (${reply.status})` };
@@ -57,9 +58,9 @@ export function desktopChatIdentity(): Promise<DesktopChatIdentity> {
 interface FileReply { readonly status: number; readonly body: unknown }
 
 function fileChatError(reply: FileReply, fallback: string): ReferenceFileError {
-  const body = reply.body as { error?: { code?: string; message?: string } } | null;
+  const body = reply.body as { error?: { code?: string; message?: string; details?: unknown } } | null;
   const code = typeof body?.error?.code === "string" ? body.error.code : "INTERNAL";
-  return new ReferenceFileError(code as ScopeErrorCode, body?.error?.message || fallback);
+  return new ReferenceFileError(code as ScopeErrorCode, body?.error?.message || fallback, false, body?.error?.details);
 }
 
 /**
@@ -68,8 +69,10 @@ function fileChatError(reply: FileReply, fallback: string): ReferenceFileError {
  * the browser: the bytes go to the pane's own host and come back as a receipt whose mention is
  * the path the pane's agent can open.
  *
- * The bridge resolves the staging directory from the pane the daemon owns, so a session whose
- * working directory lives on a paired host is refused exactly as the route refuses it.
+ * The bridge resolves the staging directory from the pane the daemon owns. A pane this computer's
+ * daemon proxies for a paired host (a `daemon-session:` id) is staged by that host: the daemon
+ * forwards the bytes to the owner's own file route and its receipt comes back unchanged, so the
+ * mention resolves from the agent's working directory on the machine it runs on.
  */
 export function desktopChatFileStagingTransport(sessionId: string): ReferenceFileStagingTransport {
   return {

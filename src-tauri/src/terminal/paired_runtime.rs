@@ -557,6 +557,42 @@ fn publish_outcome(
     });
 }
 
+/// A failing recovery streak logs its first failure, every change of failure code, and otherwise
+/// at most once per interval, so a proxy that keeps failing is visible without flooding the log.
+const RECOVERY_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct RecoveryFailureLog {
+    code: Option<String>,
+    failures: u64,
+    suppressed: u64,
+    logged_at: Option<tokio::time::Instant>,
+}
+
+impl RecoveryFailureLog {
+    /// Counts one failure; returns how many were held back since the last log when this one
+    /// should be logged.
+    fn failed(&mut self, code: &str, now: tokio::time::Instant) -> Option<u64> {
+        self.failures += 1;
+        let due = self.code.as_deref() != Some(code)
+            || self
+                .logged_at
+                .is_none_or(|at| now.duration_since(at) >= RECOVERY_LOG_INTERVAL);
+        self.code = Some(code.to_owned());
+        if !due {
+            self.suppressed += 1;
+            return None;
+        }
+        self.logged_at = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+
+    /// Ends the streak; returns how many failures it held.
+    fn recovered(&mut self) -> u64 {
+        std::mem::take(self).failures
+    }
+}
+
 #[cfg(feature = "local-split-qa")]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -921,11 +957,15 @@ impl Runtime {
         .await
         .map_err(|_| "OWNER_UNAVAILABLE")?
     }
+    /// `geometry` is the viewer's last known size for the pane. A replacement proxy starts with
+    /// it, so its first attach (and every reattach after a transport flap) re-asserts the size
+    /// instead of leaving the host PTY at whatever it restored when the old socket dropped.
     pub fn get_or_rearm(
         &self,
         descriptor: super::paired_daemon::Descriptor,
         hub: Arc<super::output_hub::TerminalOutputHub>,
         service: crate::paired_host::service::PairedHostService,
+        geometry: Option<(u16, u16)>,
     ) -> Result<(String, Epoch), crate::paired_host::client::ClientError> {
         let _installation = self.installation.lock();
         let id = crate::remote::machine_protocol::proxy_backend_id(
@@ -957,6 +997,9 @@ impl Runtime {
         let retained = self.descriptor(&id).unwrap_or(descriptor);
         let mut proxy = Proxy::new(retained, hub)?;
         proxy.set_recovery(service);
+        if let Some((cols, rows)) = geometry {
+            proxy.remember_geometry(cols, rows);
+        }
         self.install(proxy)
             .map_err(|code| crate::paired_host::client::ClientError::local(&code))?;
         Ok((id, Epoch(0)))
@@ -1160,6 +1203,7 @@ impl Runtime {
             #[cfg(test)]
             let (recovery_events, _) = tokio::sync::broadcast::channel(64);
             let mut recovery_at = proxy.can_recover().then(tokio::time::Instant::now);
+            let mut failure_log = RecoveryFailureLog::default();
             #[cfg(test)]
             let mut next_recovery_hold = None;
             #[cfg(test)]
@@ -1345,6 +1389,9 @@ impl Runtime {
                         if let Some(g) = proxy.controller() {
                             if let Err(failure) = proxy.ping(g).await {
                                 proxy.recovery_failed(&failure);
+                                if let Some(suppressed) = failure_log.failed(&failure.code, tokio::time::Instant::now()) {
+                                    tracing::warn!(session_id = %task_id, code = %failure.code, suppressed, "paired proxy keepalive failed; recovering");
+                                }
                                 recovery_at = Some(tokio::time::Instant::now() + proxy.recovery_delay());
                                 #[cfg(test)]
                                 let _ = recovery_events.send(RecoveryTestEvent::Scheduled);
@@ -1493,6 +1540,24 @@ impl Runtime {
                             if let Err(failure) = &result {
                                 proxy.recovery_failed(failure);
                                 proxy.backoff_recovery();
+                                if let Some(suppressed) = failure_log.failed(&failure.code, tokio::time::Instant::now()) {
+                                    tracing::warn!(
+                                        session_id = %task_id,
+                                        host_id = %recovery_host,
+                                        code = %failure.code,
+                                        consecutive_failures = failure_log.failures,
+                                        suppressed,
+                                        blocked = proxy.blocked_reason().unwrap_or(""),
+                                        exited = proxy.exited(),
+                                        retry_in_ms = proxy.can_recover().then(|| proxy.recovery_delay().as_millis() as u64),
+                                        "paired proxy recovery attempt failed"
+                                    );
+                                }
+                            } else {
+                                let failures = failure_log.recovered();
+                                if failures > 0 {
+                                    tracing::info!(session_id = %task_id, host_id = %recovery_host, failures, "paired proxy recovered");
+                                }
                             }
                             #[cfg(test)]
                             let _ = recovery_events.send(RecoveryTestEvent::Completed { failed: result.is_err() });
@@ -1513,6 +1578,9 @@ impl Runtime {
                             }
                             Err(failure) => {
                                 proxy.recovery_failed(&failure);
+                                if let Some(suppressed) = failure_log.failed(&failure.code, tokio::time::Instant::now()) {
+                                    tracing::warn!(session_id = %task_id, code = %failure.code, suppressed, "paired proxy stream lost; recovering");
+                                }
                                 #[cfg(test)]
                                 let _ = recovery_events.send(RecoveryTestEvent::Completed { failed: true });
                             }
@@ -2380,7 +2448,7 @@ mod tests {
         let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
         let hub = Arc::new(TerminalOutputHub::new(32));
         let (id, _) = runtime
-            .get_or_rearm(descriptor.clone(), hub.clone(), service.clone())
+            .get_or_rearm(descriptor.clone(), hub.clone(), service.clone(), None)
             .unwrap();
         let incarnation = runtime.session_incarnation(&id).unwrap();
         let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
@@ -2423,7 +2491,9 @@ mod tests {
                 .message,
             "PAIRED_NOT_SENT"
         );
-        runtime.get_or_rearm(descriptor, hub, service).unwrap();
+        runtime
+            .get_or_rearm(descriptor, hub, service, None)
+            .unwrap();
         second.commands.send(FixtureCommand::Attach).await.unwrap();
         let resize = tokio::time::timeout(Duration::from_secs(5), second.received.recv())
             .await
@@ -2460,6 +2530,101 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// A proxy replaced after its actor went away (reap, close race, daemon restore) must still
+    /// know the viewer's size: the host restored the PTY to its own baseline when the old socket
+    /// dropped, and the GUI never re-sends a size it already applied.
+    #[tokio::test]
+    async fn replacement_proxy_reasserts_viewer_geometry_on_first_attach() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(32);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor.clone(), hub.clone(), service.clone(), None)
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first.commands.send(FixtureCommand::Attach).await.unwrap();
+        let mut outcome = runtime.subscribe_recovery_outcome(&id).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            outcome.wait_for(|outcome| outcome.state == "proxy_attached"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        runtime.detach(&id).await.unwrap();
+        drop(first);
+
+        let (replacement, _) = runtime
+            .get_or_rearm(descriptor, hub, service, Some((439, 97)))
+            .unwrap();
+        assert_eq!(replacement, id);
+        let mut second = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        second.commands.send(FixtureCommand::Attach).await.unwrap();
+        let resize = tokio::time::timeout(Duration::from_secs(5), second.received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = resize else {
+            panic!("expected the viewer geometry on the replacement's first attach")
+        };
+        let geometry: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(geometry["type"], "resize");
+        assert_eq!(geometry["cols"], 439);
+        assert_eq!(geometry["rows"], 97);
+        runtime.detach(&id).await.unwrap();
+        drop(second);
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn recovery_failure_log_reports_new_codes_and_rate_limits_repeats() {
+        let start = tokio::time::Instant::now();
+        let mut log = RecoveryFailureLog::default();
+        assert_eq!(log.failed("HOST_UNAVAILABLE", start), Some(0));
+        assert_eq!(
+            log.failed("HOST_UNAVAILABLE", start + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            log.failed("HOST_UNAVAILABLE", start + Duration::from_secs(2)),
+            None
+        );
+        // A different code is news and carries what was held back.
+        assert_eq!(
+            log.failed("TIMEOUT", start + Duration::from_secs(3)),
+            Some(2)
+        );
+        assert_eq!(log.failed("TIMEOUT", start + Duration::from_secs(4)), None);
+        // The same code is logged again once the interval has passed.
+        assert_eq!(
+            log.failed(
+                "TIMEOUT",
+                start + Duration::from_secs(3) + RECOVERY_LOG_INTERVAL
+            ),
+            Some(1)
+        );
+        assert_eq!(log.recovered(), 6);
+        // A new streak starts fresh.
+        assert_eq!(
+            log.failed(
+                "TIMEOUT",
+                start + Duration::from_secs(5) + RECOVERY_LOG_INTERVAL
+            ),
+            Some(0)
+        );
+        assert_eq!(log.recovered(), 1);
+    }
+
     #[tokio::test]
     async fn recovery_consistency_paired_close_preempts_held_handshake() {
         let root = tempfile::tempdir().unwrap();
@@ -2469,7 +2634,7 @@ mod tests {
         let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
         let hub = Arc::new(TerminalOutputHub::new(32));
         let (id, _) = runtime
-            .get_or_rearm(descriptor.clone(), hub, service)
+            .get_or_rearm(descriptor.clone(), hub, service, None)
             .unwrap();
         let held = arrivals.recv().await.unwrap();
         runtime.detach(&id).await.unwrap();
@@ -2493,6 +2658,7 @@ mod tests {
                 descriptor.clone(),
                 Arc::new(TerminalOutputHub::new(32)),
                 service.clone(),
+                None,
             )
             .unwrap();
         let held = arrivals.recv().await.unwrap();
@@ -2559,6 +2725,7 @@ mod tests {
                 descriptor.clone(),
                 Arc::new(TerminalOutputHub::new(32)),
                 service,
+                None,
             )
             .unwrap();
         let socket = arrivals.recv().await.unwrap();
@@ -2609,7 +2776,7 @@ mod tests {
             let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
             let hub = Arc::new(TerminalOutputHub::new(32));
             let (id, _) = runtime
-                .get_or_rearm(descriptor, hub.clone(), service)
+                .get_or_rearm(descriptor, hub.clone(), service, None)
                 .unwrap();
             let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
             let socket = arrivals.recv().await.unwrap();
@@ -2705,7 +2872,7 @@ mod tests {
         let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
         let hub = Arc::new(TerminalOutputHub::new(32));
         let (id, _) = runtime
-            .get_or_rearm(descriptor, hub.clone(), service)
+            .get_or_rearm(descriptor, hub.clone(), service, None)
             .unwrap();
         let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
         let mut socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
@@ -2759,7 +2926,7 @@ mod tests {
         let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
         let hub = Arc::new(TerminalOutputHub::new(32));
         let (id, _) = runtime
-            .get_or_rearm(descriptor, hub.clone(), service)
+            .get_or_rearm(descriptor, hub.clone(), service, None)
             .unwrap();
         let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
         let socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
@@ -2824,7 +2991,7 @@ mod tests {
         let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
         let hub = Arc::new(TerminalOutputHub::new(32));
         let (id, _) = runtime
-            .get_or_rearm(descriptor, hub.clone(), service)
+            .get_or_rearm(descriptor, hub.clone(), service, None)
             .unwrap();
         let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
         let socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
@@ -2960,7 +3127,7 @@ mod tests {
         let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
         let hub = Arc::new(TerminalOutputHub::new(32));
         let (id, _) = runtime
-            .get_or_rearm(descriptor.clone(), hub.clone(), service.clone())
+            .get_or_rearm(descriptor.clone(), hub.clone(), service.clone(), None)
             .unwrap();
         let incarnation = runtime.session_incarnation(&id).unwrap();
         let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;

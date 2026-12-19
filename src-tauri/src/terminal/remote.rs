@@ -79,9 +79,7 @@ impl RemoteFailure {
                 let stage = details
                     .and_then(|d| d.get("stage"))
                     .and_then(|v| v.as_str());
-                if stage == Some("helper_missing")
-                    || error.code == crate::ipc::IpcErrorCode::CliExecutableNotFound
-                {
+                if error.code == crate::ipc::IpcErrorCode::CliExecutableNotFound {
                     RemoteFailureKind::Missing
                 } else if error.code != crate::ipc::IpcErrorCode::IoError {
                     RemoteFailureKind::Protocol
@@ -532,7 +530,10 @@ impl RemoteRuntime {
         *self.agent_sink.write() = Some(sink);
     }
     /// Only this method invokes pty.spawn. Caller supplies an immutable, durable request ID.
-    pub async fn create(
+    /// A product SSH pane opens on the target's daemon instead, so only the transport QA
+    /// create reaches this.
+    #[cfg(feature = "local-split-qa")]
+    async fn create(
         &self,
         config: RemoteSessionConfig,
         mut params: SpawnParams,
@@ -561,7 +562,7 @@ impl RemoteRuntime {
             client
                 .project_register(&config.project_id, &config.project_path)
                 .await?;
-            client.pty_spawn_retry(&params, &client_request_id).await
+            client.pty_spawn(&params).await
         }
         .await;
         // No reconnect path is allowed to call create, including uncertain spawn results.
@@ -838,6 +839,7 @@ impl RemoteRuntime {
     pub fn output_demand(&self, id: &str) -> Option<OutputDemand> {
         self.entry(id).ok().map(|e| *e.demand.borrow())
     }
+    #[cfg(any(test, feature = "local-split-qa"))]
     fn insert(
         &self,
         d: RemoteSessionDescriptor,
@@ -879,8 +881,10 @@ impl RemoteRuntime {
         let id = d.backend_session_id.clone();
         self.hub.register_session(&id);
         self.hub.record_initial_size(&id, d.cols, d.rows);
-        // The remote helper keeps no screen mirror, so this daemon answers the OSC 7501 query.
+        // The remote helper keeps no screen mirror, so this daemon answers OSC 7501 and
+        // unattached VT queries for the session.
         self.hub.enable_program_status(&id);
+        self.hub.enable_daemon_query_replies(&id);
         let details = RemoteSessionDetails {
             descriptor: d,
             state: RemoteConnectionState::Reconnecting,
@@ -1080,17 +1084,36 @@ impl RemoteRuntime {
         ),
         RemoteFailure,
     > {
+        let (attachment, ranges, generation, _ownership) =
+            self.attach_snapshot_with_generation_ranges_for_owner(id, after_sequence, false)?;
+        Ok((attachment, ranges, generation))
+    }
+
+    pub(crate) fn attach_snapshot_with_generation_ranges_for_owner(
+        &self,
+        id: &str,
+        after_sequence: Option<u64>,
+        claim_native_owner: bool,
+    ) -> Result<
+        (
+            crate::terminal::output_hub::SessionAttachment,
+            Vec<crate::terminal::output_hub::HistoryRange>,
+            u64,
+            crate::terminal::output_hub::AttachedQueryOwnership,
+        ),
+        RemoteFailure,
+    > {
         let e = self.entry(id)?;
         let s = e.state.lock();
         let generation = s.details.generation;
-        let (mut attachment, ranges) = self
+        let (mut attachment, ranges, ownership) = self
             .hub
-            .subscribe_with_sequence_ranges(id, after_sequence)
+            .subscribe_with_sequence_ranges_for_owner(id, after_sequence, claim_native_owner)
             .ok_or_else(|| {
                 RemoteFailure::new(RemoteFailureKind::Missing, "Session not found in hub")
             })?;
         let ranges = clean_replay(&mut attachment, ranges, after_sequence);
-        Ok((attachment, ranges, generation))
+        Ok((attachment, ranges, generation, ownership))
     }
     fn launch(&self, entry: &Arc<Entry>, initial: Option<Arc<dyn Transport>>) {
         let mut state = entry.state.lock();
@@ -1515,6 +1538,7 @@ impl RemoteRuntime {
             self.hub.record_initial_size(&id, d.cols, d.rows);
         }
         self.hub.enable_program_status(&id);
+        self.hub.enable_daemon_query_replies(&id);
         let details = RemoteSessionDetails {
             descriptor: d,
             state: RemoteConnectionState::Connected,

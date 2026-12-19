@@ -13,6 +13,7 @@ use axum::{
 use futures_util::{Sink as _, Stream as _};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::remote::relay_client::DATA_HANDSHAKE_TIMEOUT;
 use crate::remote::session_transport::{
     connect_registered_gateway, establish_session, serve_secure_gateway, AttachPeerRegistry,
     SessionTransport,
@@ -38,45 +39,75 @@ async fn attach_ws(ws: WebSocketUpgrade, State(deps): State<Arc<AttachRouterDeps
 }
 
 async fn serve_direct_attach(socket: axum::extract::ws::WebSocket, deps: Arc<AttachRouterDeps>) {
-    let Ok(attach) = crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
-    else {
-        return;
+    let loaded = crate::ipc::run_blocking(|| {
+        let attach = crate::remote::attach_identity::load_or_generate_canonical_attach_identity();
+        let machine_id = crate::remote::auth::canonical_identity_dir()
+            .ok()
+            .and_then(|dir| crate::remote::auth::load_or_generate_machine_identity(&dir).ok())
+            .map(|identity| identity.machine_id)
+            .unwrap_or_default();
+        let enrollment_epoch = crate::account::enroll_client::load_enrollment_record()
+            .map(|record| record.enrollment_epoch)
+            .unwrap_or_default();
+        Ok((attach, machine_id, enrollment_epoch))
+    })
+    .await;
+    let (attach, machine_id, enrollment_epoch) = match loaded {
+        Ok((Ok(attach), machine_id, enrollment_epoch)) => (attach, machine_id, enrollment_epoch),
+        Ok((Err(error), _, _)) => {
+            tracing::warn!("direct attach refused: no machine attach identity: {error}");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!("direct attach refused: identity load failed: {error}");
+            return;
+        }
     };
-    let machine_id = crate::remote::auth::canonical_identity_dir()
-        .ok()
-        .and_then(|dir| crate::remote::auth::load_or_generate_machine_identity(&dir).ok())
-        .map(|identity| identity.machine_id)
-        .unwrap_or_default();
-    let enrollment_epoch = crate::account::enroll_client::load_enrollment_record()
-        .map(|record| record.enrollment_epoch)
-        .unwrap_or_default();
     let stream = AxumWebSocketStream::new(socket);
-    let opened = establish_session(
-        stream,
-        true,
-        Some(&attach),
-        &machine_id,
-        "direct",
-        &enrollment_epoch,
-        {
-            let authorize = Arc::clone(&deps.authorize);
-            move |key| authorize(key)
-        },
+    // A peer that never finishes the handshake must not hold this connection open.
+    let opened = tokio::time::timeout(
+        DATA_HANDSHAKE_TIMEOUT,
+        establish_session(
+            stream,
+            true,
+            Some(&attach),
+            &machine_id,
+            "direct",
+            &enrollment_epoch,
+            {
+                let authorize = Arc::clone(&deps.authorize);
+                move |key| authorize(key)
+            },
+        ),
     )
     .await;
-    if let Ok(SessionTransport::Attached { secure, device_key }) = opened {
-        let gateway_addr = deps.gateway_addr.clone();
-        let registry = Arc::clone(&deps.attach_peers);
-        let _ = serve_secure_gateway(secure, move || {
-            let gateway_addr = gateway_addr.clone();
-            let registry = Arc::clone(&registry);
-            async move { connect_registered_gateway(gateway_addr, device_key, &registry).await }
-        })
-        .await;
-    }
+    let (secure, device_key) = match opened {
+        Ok(Ok(SessionTransport::Attached { secure, device_key })) => (secure, device_key),
+        // Asked for an opaque session, the handshake never answers plaintext.
+        Ok(Ok(SessionTransport::Plain(_))) => return,
+        Ok(Err(error)) => {
+            tracing::debug!("direct attach handshake failed: {error}");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!("direct attach handshake timed out");
+            return;
+        }
+    };
+    let gateway_addr = deps.gateway_addr.clone();
+    let registry = Arc::clone(&deps.attach_peers);
+    let _ = serve_secure_gateway(secure, move || {
+        let gateway_addr = gateway_addr.clone();
+        let registry = Arc::clone(&registry);
+        async move { connect_registered_gateway(gateway_addr, device_key, &registry).await }
+    })
+    .await;
 }
 
 /// Bridges axum's websocket into the byte-stream shape the shared attach handshake needs.
+/// The largest WebSocket message one `poll_write` sends, the relay mux segment size.
+const MAX_WRITE_MESSAGE: usize = 32 * 1024;
+
 pub(crate) struct AxumWebSocketStream {
     socket: axum::extract::ws::WebSocket,
     read_buffer: Vec<u8>,
@@ -146,6 +177,9 @@ impl AsyncWrite for AxumWebSocketStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(std::io::Error::other(error))),
             Poll::Ready(Ok(())) => {
+                // One message per write must fit an end-to-end attach frame (MAX_ATTACH_FRAME);
+                // a writer that flushes a large buffer at once (russh) gets a partial write.
+                let data = &data[..data.len().min(MAX_WRITE_MESSAGE)];
                 match Pin::new(&mut self.socket)
                     .start_send(axum::extract::ws::Message::Binary(data.to_vec().into()))
                 {

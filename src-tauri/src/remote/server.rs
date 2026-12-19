@@ -415,6 +415,7 @@ fn valid_socket_target(target: &str) -> bool {
         || target == super::exec_api::EXEC_SOCKET_TARGET
         || target == super::tcp_forward::TCP_FORWARD_TARGET
         || target == super::tcp_forward::PREVIEW_FORWARD_TARGET
+        || target == super::ssh_server::SSH_TARGET
 }
 
 /// Mints a single-use ticket for one WebSocket upgrade.
@@ -1379,12 +1380,23 @@ async fn get_workspace_state(
 
     if let Some(services) = state.machine_services.as_ref() {
         for tab in active_context.terminal_tabs.iter_mut() {
+            let Some(session_id) = tab.session_id.as_deref() else {
+                continue;
+            };
+            if session_id.starts_with("standby:") {
+                continue;
+            }
             if tab.activity_state.is_none() {
-                if let Some(session_id) = tab.session_id.as_deref() {
-                    if !session_id.starts_with("standby:") {
-                        tab.activity_state = services.sessions.session_activity_state(session_id);
-                    }
-                }
+                tab.activity_state = services.sessions.session_activity_state(session_id);
+            }
+            // The desktop names a pane's agent only once its activity says so; the daemon
+            // already knows it from the process table. The phone's chat needs that name to read
+            // the agent's transcript, so an unnamed live pane takes the daemon's, and a name the
+            // daemon saw exit is dropped rather than left to show a stopped agent as running.
+            if services.sessions.session_agent_released(session_id) {
+                tab.agent_type = None;
+            } else if tab.agent_type.is_none() && tab.running != Some(false) {
+                tab.agent_type = services.sessions.session_agent_type(session_id);
             }
         }
     }
@@ -3465,6 +3477,10 @@ async fn handle_machine_terminal_socket(
         start_sequence: Epoch(snapshot.history_start_sequence.unwrap_or(0)),
         end_sequence: Epoch(snapshot.history_end_sequence.unwrap_or(0)),
         replay_gap: gap,
+        host_answers_vt_queries: state
+            .terminal_service
+            .output_hub()
+            .daemon_query_replies_enabled(&target.session_id),
     };
     let Ok(boundary) = serde_json::to_string(&boundary) else {
         return;
@@ -6406,21 +6422,26 @@ fn gateway_capability_names(
         capabilities.push(super::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(super::resources_api::RESOURCE_USAGE_CAPABILITY);
         capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
+        capabilities.push(GIT_ROOT_CHECKOUT_CAPABILITY);
         if terminal_ready {
             capabilities.push("terminalCreateV1");
             capabilities.push("terminalStreamV1");
             capabilities.push(super::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY);
             capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
+            capabilities.push(super::machine_protocol::SHELL_PREFERENCE_CAPABILITY);
             capabilities.extend(reference_chat_control_capabilities());
         }
         if catalog_ok {
             capabilities.push(super::dag_api::DAG_STREAM_CAPABILITY);
         }
         // The forwarded RPC socket needs nothing but the machine Control scope this branch
-        // already requires: it is the plainest route in the set, not the heaviest.
+        // already requires: it is the plainest route in the set, not the heaviest. Only a unix
+        // host has a socket to forward to; elsewhere the route only answers a close.
+        #[cfg(unix)]
         capabilities.push(super::cloud_socket::SOCKET_FORWARD_CAPABILITY);
         capabilities.push(super::exec_api::EXEC_CAPABILITY);
         capabilities.push(super::tcp_forward::TCP_FORWARD_CAPABILITY);
+        capabilities.push(super::ssh_server::SSH_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
@@ -6435,6 +6456,9 @@ fn gateway_capability_names(
         capabilities.push(super::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
         // One browser command per request, on the same backend the remote UI already drives.
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
+        // A paired desktop opens Structured Chat beside one of this host's panes and drives it
+        // here; the routes already require this branch's machine Control scope for every write.
+        capabilities.push(super::structured_chat_forward::STRUCTURED_CHAT_CAPABILITY);
         if supervisor {
             capabilities.push(supervisor_api::SUPERVISOR_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
@@ -6585,6 +6609,7 @@ mod gateway_capability_name_tests {
         let names = gateway_capability_names(true, true, true, true, false, false);
         assert!(names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
         assert!(names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
+        assert!(names.contains(&crate::remote::ssh_server::SSH_CAPABILITY));
     }
 
     #[test]
@@ -6602,10 +6627,29 @@ mod gateway_capability_name_tests {
     }
 
     #[test]
+    fn only_machine_control_is_offered_structured_chat_for_a_paired_pane() {
+        let capability = crate::remote::structured_chat_forward::STRUCTURED_CHAT_CAPABILITY;
+        assert_eq!(capability, "structuredChatV1");
+        assert!(
+            gateway_capability_names(true, true, true, false, false, false).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(true, true, false, true, true, true).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(true, false, true, true, true, true).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(false, true, true, true, true, true).contains(&capability)
+        );
+    }
+
+    #[test]
     fn a_view_device_is_never_offered_exec_or_tcp_forward() {
         let names = gateway_capability_names(true, true, false, true, false, false);
         assert!(!names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
         assert!(!names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
+        assert!(!names.contains(&crate::remote::ssh_server::SSH_CAPABILITY));
     }
 }
 
@@ -7069,6 +7113,7 @@ async fn worktree_list_boundary(
                 crate::remote::machine_protocol::Worktree {
                     workspace_id: ws_id.clone(),
                     managed: identity.is_some(),
+                    root: row.path == manager_clone.repo_root(),
                     identity,
                     path: row.path.to_string_lossy().into_owned(),
                     head: row.head,
@@ -7103,6 +7148,8 @@ async fn worktree_list_boundary(
                 let worktrees = vec![crate::remote::machine_protocol::Worktree {
                     workspace_id: workspace_id.clone(),
                     managed: false,
+                    // An SSH project's checkout lives on another host: no local git write.
+                    root: false,
                     identity: None,
                     path: project.repo_root.clone(),
                     head: String::new(),
@@ -8619,6 +8666,7 @@ mod paired_browser_command_tests {
             installation_id: None,
             attach_public_key: None,
             account_machine_id: None,
+            ssh_login_grant: false,
         }
     }
 
@@ -9799,7 +9847,7 @@ impl reference_prompts::ReferenceAnswerScreenReader for ReferenceGatewayScreenRe
 }
 
 /// The HTTP status a frozen ScopeErrorCode maps to on this gateway.
-fn reference_chat_status(code: ScopeErrorCode) -> StatusCode {
+pub(crate) fn reference_chat_status(code: ScopeErrorCode) -> StatusCode {
     match code {
         ScopeErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
         ScopeErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
@@ -9819,7 +9867,7 @@ fn reference_chat_status(code: ScopeErrorCode) -> StatusCode {
 }
 
 /// The wire string a frozen ScopeErrorCode carries.
-fn reference_chat_wire_code(code: ScopeErrorCode) -> &'static str {
+pub(crate) fn reference_chat_wire_code(code: ScopeErrorCode) -> &'static str {
     match code {
         ScopeErrorCode::InvalidRequest => "INVALID_REQUEST",
         ScopeErrorCode::Unauthorized => "UNAUTHORIZED",
@@ -9882,7 +9930,8 @@ pub(crate) fn reference_chat_refusal_reply(
             message: error.message.clone(),
             retryable: error.retryable,
             request_id: uuid::Uuid::new_v4().to_string(),
-            details: serde_json::Map::new(),
+            // A forwarded refusal names the owning host and its cause here.
+            details: error.details.as_object().cloned().unwrap_or_default(),
         },
     };
     crate::daemon::protocol::DesktopReferenceChatReply {
@@ -12361,6 +12410,7 @@ fn desktop_reference_device() -> DeviceInfo {
         installation_id: None,
         attach_public_key: None,
         account_machine_id: None,
+        ssh_login_grant: false,
     }
 }
 
@@ -12775,7 +12825,7 @@ use crate::structured_chat::{
 
 /// The largest structured-chat body a route reads off the wire. Text and attachment paths only;
 /// file bytes are never uploaded here.
-const STRUCTURED_CHAT_BODY_MAX: usize = 256 * 1024;
+pub(crate) const STRUCTURED_CHAT_BODY_MAX: usize = 256 * 1024;
 
 /// The store every structured-chat route shares, opened lazily on the async path.
 async fn structured_chat_store() -> Result<&'static Arc<StructuredChatStore>, Refusal> {
@@ -12786,6 +12836,15 @@ async fn structured_chat_store() -> Result<&'static Arc<StructuredChatStore>, Re
         .await
         // `Refusal` is pointer-sized, so the route handlers keep a small error type.
         .map_err(|error| Refusal::from(structured_chat_error(error)))
+}
+
+/// The store the routes share, for a test that stands a session in it without a provider.
+#[cfg(test)]
+pub(crate) async fn structured_chat_test_store() -> &'static Arc<StructuredChatStore> {
+    match structured_chat_store().await {
+        Ok(store) => store,
+        Err(_) => panic!("the structured-chat store must open"),
+    }
 }
 
 /// The HTTP status a structured-chat failure maps to.
@@ -12868,11 +12927,23 @@ async fn structured_chat_create(
     let mut body: CreateSessionBody = structured_chat_body(request).await?;
     structured_chat_bind_terminal(state.session_backend.as_ref(), &mut body).await?;
     let store = structured_chat_store().await?;
+    let extra_roots = structured_chat_workspace_roots(&state).await;
+    let summary = store
+        .create_session_with_roots(&body, &extra_roots)
+        .await
+        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
+    Ok(structured_chat_ok(
+        serde_json::to_value(summary).expect("summary serializes"),
+    ))
+}
+
+/// The registered workspace roots a structured chat may also run in, beside the user's home.
+async fn structured_chat_workspace_roots(state: &RemoteGatewayState) -> Vec<std::path::PathBuf> {
     let workspaces = state
         .machine_services
         .as_ref()
         .map(|services| Arc::clone(&services.workspaces));
-    let extra_roots: Vec<std::path::PathBuf> = match workspaces {
+    match workspaces {
         Some(workspaces) => crate::ipc::run_blocking(move || {
             Ok(workspaces
                 .catalog()
@@ -12895,14 +12966,185 @@ async fn structured_chat_create(
         .await
         .unwrap_or_default(),
         None => Vec::new(),
-    };
-    let summary = store
-        .create_session_with_roots(&body, &extra_roots)
+    }
+}
+
+/// POST /api/v1/structured-chat/sessions/open-for-pane
+///
+/// Opens the structured chat that sits beside one of THIS host's terminal panes, for a paired
+/// desktop that proxies the pane. The caller names the pane and the daemon incarnation it
+/// attached to, never a path: the directory is the pane's own live cwd on this host, and only its
+/// relative label goes back. A running session for the same provider in that directory is
+/// reused, so reopening never starts a second provider. A pane of another incarnation is
+/// `TARGET_EXPIRED`; an unknown or ended pane is `NOT_FOUND`.
+async fn structured_chat_open_for_pane(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Result<Response, Refusal> {
+    use super::structured_chat_forward::{OpenForPaneBody, OpenedForPane};
+    structured_chat_admit_mutation(&state, &headers).await?;
+    let body: OpenForPaneBody = structured_chat_body(request).await?;
+    let current = state
+        .daemon_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    if body.daemon_epoch.0 != current {
+        return Err(structured_chat_pane_expired(format!(
+            "the pane names daemon incarnation {}; this host is at {current}",
+            body.daemon_epoch.0
+        )));
+    }
+    structured_chat_pane_validate(&state, &body).await?;
+    let cwd =
+        structured_chat_terminal_cwd(state.session_backend.as_ref(), &body.pane_session_id).await?;
+    let extra_roots = structured_chat_workspace_roots(&state).await;
+    let (canonical, cwd_label) = {
+        let cwd = cwd.clone();
+        let roots = extra_roots.clone();
+        crate::ipc::run_blocking(move || {
+            let canonical =
+                std::fs::canonicalize(&cwd).unwrap_or_else(|_| std::path::PathBuf::from(&cwd));
+            let label = structured_chat_relative_label(&canonical, &roots);
+            Ok((canonical, label))
+        })
         .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
+        .map_err(|error| {
+            Refusal::from(structured_chat_error(
+                crate::structured_chat::StructuredChatError::Provider(error.to_string()),
+            ))
+        })?
+    };
+    // Opens for the same provider in the same directory run one at a time, so two racing for one
+    // pane cannot both find no session and start two providers. Opens for any other pane or
+    // provider never wait on this one, however long its provider takes to start.
+    let gate = open_for_pane_gate(&body.provider, &canonical);
+    let _opening = gate.lock().await;
+    let store = structured_chat_store().await?;
+    let summary = match store.running_session_for(&body.provider, &canonical).await {
+        Some(running) => running,
+        None => {
+            let create = CreateSessionBody {
+                provider: body.provider.clone(),
+                cwd,
+                terminal_session_id: Some(body.pane_session_id.clone()),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                execution_mode: None,
+                agent_name: None,
+                fast_mode: None,
+                additional_dirs: Vec::new(),
+            };
+            store
+                .create_session_with_roots(&create, &extra_roots)
+                .await
+                .map_err(|error| Refusal::from(structured_chat_error(error)))?
+        }
+    };
     Ok(structured_chat_ok(
-        serde_json::to_value(summary).expect("summary serializes"),
+        serde_json::to_value(OpenedForPane {
+            session_id: summary.session_id,
+            cwd_label,
+        })
+        .expect("an opened session serializes"),
     ))
+}
+
+/// The lock one open-for-pane holds for `provider` in the canonical directory `cwd`.
+///
+/// Every caller for the same pair gets the same lock while any of them still holds it; a pair
+/// nobody holds is dropped from the table, so the table only grows with opens in flight.
+pub(crate) fn open_for_pane_gate(provider: &str, cwd: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{LazyLock, PoisonError, Weak};
+    type Gates = std::collections::HashMap<(String, PathBuf), Weak<tokio::sync::Mutex<()>>>;
+    static GATES: LazyLock<std::sync::Mutex<Gates>> = LazyLock::new(Default::default);
+    let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    let key = (provider.to_owned(), cwd.to_path_buf());
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+/// The label a pane's directory is shown by off this host: its path under the deepest registered
+/// workspace root (`.` for the root itself), else only its final name. Never a host path.
+fn structured_chat_relative_label(
+    canonical: &std::path::Path,
+    roots: &[std::path::PathBuf],
+) -> String {
+    roots
+        .iter()
+        .filter_map(|root| {
+            let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            canonical
+                .strip_prefix(&root)
+                .ok()
+                .map(|rest| (root.components().count(), rest.to_path_buf()))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, rest)| {
+            let rest = rest.to_string_lossy().replace('\\', "/");
+            if rest.is_empty() {
+                ".".to_owned()
+            } else {
+                rest
+            }
+        })
+        .unwrap_or_else(|| {
+            canonical
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".to_owned())
+        })
+}
+
+/// The refusal a pane of another daemon incarnation earns: the caller re-attaches, never retries.
+fn structured_chat_pane_expired(message: String) -> Refusal {
+    let mut details = serde_json::Map::new();
+    details.insert("cause".into(), serde_json::Value::from("expired"));
+    Refusal::from(machine_error_with_details(
+        StatusCode::GONE,
+        "TARGET_EXPIRED",
+        &message,
+        details,
+    ))
+}
+
+/// This host's own fence: the pane must be live here in the named incarnation and owner.
+async fn structured_chat_pane_validate(
+    state: &Arc<RemoteGatewayState>,
+    body: &super::structured_chat_forward::OpenForPaneBody,
+) -> Result<(), Refusal> {
+    let services = state.machine_services.as_ref().ok_or_else(|| {
+        Refusal::from(machine_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MACHINE_SERVICE_UNAVAILABLE",
+        ))
+    })?;
+    let identity = load_gateway_identity(Arc::clone(state)).await?;
+    let target = crate::remote::machine_protocol::RemoteTerminalTarget {
+        machine_id: identity.machine_id,
+        daemon_epoch: body.daemon_epoch,
+        session_id: body.pane_session_id.clone(),
+    };
+    match services.sessions.validate_machine_target(&target).await {
+        Ok(_) => Ok(()),
+        Err(code) => Err(match code.as_str() {
+            "STALE_EPOCH" | "SESSION_OWNERSHIP_CHANGED" => structured_chat_pane_expired(format!(
+                "this host no longer serves that pane: {code}"
+            )),
+            "MACHINE_SERVICE_UNAVAILABLE" => Refusal::from(machine_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MACHINE_SERVICE_UNAVAILABLE",
+            )),
+            _ => Refusal::from(structured_chat_error(
+                crate::structured_chat::StructuredChatError::NotFound,
+            )),
+        }),
+    }
 }
 
 /// The directory a chat opened beside a host terminal runs in: the shell's live cwd, else the
@@ -14033,17 +14275,35 @@ async fn agent_history_search_route(
 fn worktree_write_target<T: serde::de::DeserializeOwned>(
     body: TeamBody,
 ) -> Result<(String, String, T), Response> {
+    match checkout_write_target(body)? {
+        (workspace_id, Some(slug), request) => Ok((workspace_id, slug, request)),
+        (_, None, _) => Err(machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST")),
+    }
+}
+
+/// Advertised by a host whose remote commit and push accept a body without `slug`: the write
+/// then targets the workspace's own root checkout.
+pub(crate) const GIT_ROOT_CHECKOUT_CAPABILITY: &str = "gitRootCheckout";
+
+/// [`worktree_write_target`] for a commit or push, which may also target the workspace's root
+/// checkout: an absent (or null) `slug` names that root, never any other path. An empty or
+/// non-string slug is still refused.
+fn checkout_write_target<T: serde::de::DeserializeOwned>(
+    body: TeamBody,
+) -> Result<(String, Option<String>, T), Response> {
     let invalid = || machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
     let Ok(Json(mut value)) = body else {
         return Err(invalid());
     };
     let fields = value.as_object_mut().ok_or_else(invalid)?;
-    let mut take = |name: &str| match fields.remove(name) {
-        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
-        _ => None,
+    let workspace_id = match fields.remove("workspaceId") {
+        Some(serde_json::Value::String(text)) if !text.is_empty() => text,
+        _ => return Err(invalid()),
     };
-    let (Some(workspace_id), Some(slug)) = (take("workspaceId"), take("slug")) else {
-        return Err(invalid());
+    let slug = match fields.remove("slug") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
+        Some(_) => return Err(invalid()),
     };
     let request = serde_json::from_value(value).map_err(|_| invalid())?;
     Ok((workspace_id, slug, request))
@@ -14062,7 +14322,8 @@ async fn companion_store() -> Result<Arc<super::companion_state::CompanionStateS
     .map_err(ipc_refusal)
 }
 
-/// `POST /api/v1/worktrees/commit`: a fenced commit in one managed worktree, with a receipt.
+/// `POST /api/v1/worktrees/commit`: a fenced commit in one managed worktree, or in the
+/// workspace's root checkout when the body names no slug, with a receipt.
 async fn worktree_commit_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -14071,7 +14332,7 @@ async fn worktree_commit_route(
     if let Err(response) = machine_control_device(&state, &headers) {
         return *response;
     }
-    let (workspace_id, slug, request) = match worktree_write_target(body) {
+    let (workspace_id, slug, request) = match checkout_write_target(body) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -14093,7 +14354,8 @@ async fn worktree_commit_route(
     }
 }
 
-/// `POST /api/v1/worktrees/push`: a fenced, never forced push of one managed worktree.
+/// `POST /api/v1/worktrees/push`: a fenced, never forced push of one managed worktree, or of
+/// the workspace's root checkout when the body names no slug.
 async fn worktree_push_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -14102,7 +14364,7 @@ async fn worktree_push_route(
     if let Err(response) = machine_control_device(&state, &headers) {
         return *response;
     }
-    let (workspace_id, slug, request) = match worktree_write_target(body) {
+    let (workspace_id, slug, request) = match checkout_write_target(body) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -14617,6 +14879,12 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 )),
         )
         .route(
+            "/api/v1/structured-chat/sessions/open-for-pane",
+            post(structured_chat_open_for_pane).layer(axum::extract::DefaultBodyLimit::max(
+                STRUCTURED_CHAT_BODY_MAX,
+            )),
+        )
+        .route(
             "/api/v1/structured-chat/sessions/{sessionId}/turns",
             post(structured_chat_turn).layer(axum::extract::DefaultBodyLimit::max(
                 STRUCTURED_CHAT_BODY_MAX,
@@ -14957,7 +15225,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/supervisor/peer/chat",
             post(supervisor_chat_peer_api::http_peer_chat).layer(
                 axum::extract::DefaultBodyLimit::max(
-                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                    ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
                 ),
             ),
         )
@@ -14987,7 +15255,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/supervisor/chat/threads/{id}/turns",
             post(supervisor_chat_api::http_send_turn).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
             )),
         )
         .route(
@@ -15211,6 +15479,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/tunnel/tcp",
             get(super::tcp_forward::ws_tcp_forward_handler),
         )
+        .route("/api/v1/tunnel/ssh", get(super::ssh_server::ws_ssh_handler))
         // Team-machine routes. Each is listed in `relay_server::E2E_ONLY_ROUTES`, so the relay's
         // plaintext proxy never forwards it and it is reachable only inside a paired E2E channel
         // or on this host's own listeners.
@@ -15323,26 +15592,49 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 service: Arc::clone(service),
                 authority: Arc::clone(&state.auth_manager)
                     as Arc<dyn super::web_login::WebLoginBearerAuthority>,
-                bound_port: state.config.read().port,
+                bound_port: resolved_gateway_port(&state),
             },
         ));
     }
 
     if cfg!(not(test)) {
-        let auth = Arc::clone(&state.auth_manager);
-        // The gateway this router belongs to: the port its loopback listener binds
-        // (`config.port`, set before the router is built), so a QA daemon on its own port never
-        // forwards attaches to a production gateway on the same host.
-        let gateway_port = state.config.read().port;
-        let deps = Arc::new(crate::remote::attach_router::AttachRouterDeps {
-            gateway_addr: format!("127.0.0.1:{gateway_port}"),
-            authorize: Arc::new(move |key| auth.authorizes_attach_key_bytes(key)),
-            attach_peers: Arc::clone(&state.attach_peers),
-        });
+        // The gateway this router belongs to: the port its loopback listener actually bound
+        // (`resolved_gateway_port`), so a loopback-only grant server or QA daemon on a non-default
+        // port never forwards attaches to 43821 on the same host.
+        let deps = attach_router_deps(&state);
         router = router.merge(crate::remote::attach_router::attach_router(deps));
     }
 
     router
+}
+
+/// The port the gateway listener is actually bound to, falling back to `state.config.read().port`
+/// before a listener is bound (for example in router-only unit tests).
+///
+/// Loopback-only grant listeners (`start_loopback_only_remote_server`) and ephemeral binds
+/// (`config.port == 0`) listen on a port that differs from `state.config.read().port` without
+/// mutating the saved config; `state.bound_address` carries the true listening port.
+pub(crate) fn resolved_gateway_port(state: &RemoteGatewayState) -> u16 {
+    state
+        .bound_address
+        .read()
+        .as_deref()
+        .and_then(|address| address.parse::<SocketAddr>().ok())
+        .map(|address| address.port())
+        .filter(|&port| port != 0)
+        .unwrap_or_else(|| state.config.read().port)
+}
+
+fn attach_router_deps(
+    state: &Arc<RemoteGatewayState>,
+) -> Arc<crate::remote::attach_router::AttachRouterDeps> {
+    let auth = Arc::clone(&state.auth_manager);
+    let gateway_port = resolved_gateway_port(state);
+    Arc::new(crate::remote::attach_router::AttachRouterDeps {
+        gateway_addr: format!("127.0.0.1:{gateway_port}"),
+        authorize: Arc::new(move |key| auth.authorizes_attach_key_bytes(key)),
+        attach_peers: Arc::clone(&state.attach_peers),
+    })
 }
 
 /// Response header carrying the replacement bearer token after a transparent rotation.
@@ -15517,7 +15809,7 @@ fn web_session_cookie_device(
     let Some(service) = WEB_LOGIN_SERVICE.get() else {
         return Ok(None);
     };
-    let bound_port = state.config.read().port;
+    let bound_port = resolved_gateway_port(state);
     let cookie_prefix = format!("{}=", super::web_login::session_cookie_name(bound_port));
     let carries_cookie = request
         .headers()
@@ -15797,10 +16089,15 @@ impl RemoteServerHandle {
 /// Binds a single listener and spawns the axum server loop on it, wiring the
 /// shutdown receiver and `is_running`/`bound_address` bookkeeping. Returns
 /// the bound local address, a shutdown sender and the listener for the caller to hold.
+///
+/// Builds the router after binding and publishing `state.bound_address` (when
+/// `track_bound_address` is set) so routes wired inside `create_remote_router` — notably
+/// `attach_router`'s loopback target and web-login cookie naming — see the real bound port even
+/// for loopback-only grant servers and ephemeral (`port == 0`) binds.
 async fn bind_and_serve(
     bind_addr: SocketAddr,
     state: Arc<RemoteGatewayState>,
-    router: Router,
+    build_router: impl FnOnce() -> Router,
     track_bound_address: bool,
 ) -> Result<
     (
@@ -15820,9 +16117,15 @@ async fn bind_and_serve(
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
-    if track_bound_address {
+    let epoch = track_bound_address.then(|| {
         *state.bound_address.write() = Some(local_addr.to_string());
-    }
+        state
+            .primary_listener_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    });
+
+    let router = build_router();
 
     let listener = GatewayListener::new(listener, local_addr);
     let closer = listener.clone();
@@ -15844,7 +16147,12 @@ async fn bind_and_serve(
         .await
         .ok();
 
-        if track_bound_address {
+        if epoch.is_some_and(|epoch| {
+            state_clone
+                .primary_listener_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == epoch
+        }) {
             *state_clone.is_running.write() = false;
             *state_clone.bound_address.write() = None;
             // The gateway is no longer serving, so it must stop advertising itself: a stale
@@ -15896,9 +16204,43 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     resolver: Arc<dyn crate::remote::state::InterfaceResolver>,
     allow_insecure_direct: bool,
 ) -> Result<(RemoteServerHandle, SocketAddr), String> {
-    let config = state.config.read().clone();
-    if config.mode == RemoteNetworkMode::Off {
-        return Err("Remote gateway is OFF".into());
+    start_remote_server_inner(state, resolver, allow_insecure_direct, None).await
+}
+
+/// Starts only the baseline loopback listener on `port` while the saved mode stays `Off`, for a
+/// grant to a caller that reaches it through an SSH forward. No external interface, no relay;
+/// the saved config is neither read for a mode nor changed.
+pub async fn start_loopback_only_remote_server(
+    state: Arc<RemoteGatewayState>,
+    port: u16,
+) -> Result<(RemoteServerHandle, SocketAddr), String> {
+    start_remote_server_inner(
+        state,
+        Arc::new(crate::remote::state::SystemInterfaceResolver),
+        false,
+        Some(port),
+    )
+    .await
+}
+
+/// `loopback_only_port`: [`start_loopback_only_remote_server`]; `None` serves the saved mode.
+async fn start_remote_server_inner(
+    state: Arc<RemoteGatewayState>,
+    resolver: Arc<dyn crate::remote::state::InterfaceResolver>,
+    allow_insecure_direct: bool,
+    loopback_only_port: Option<u16>,
+) -> Result<(RemoteServerHandle, SocketAddr), String> {
+    let mut config = state.config.read().clone();
+    match loopback_only_port {
+        Some(port) => {
+            config.mode = RemoteNetworkMode::Off;
+            config.relay_url = None;
+            config.port = port;
+        }
+        None if config.mode == RemoteNetworkMode::Off => {
+            return Err("Remote gateway is OFF".into());
+        }
+        None => {}
     }
 
     let relay_url = config
@@ -15939,9 +16281,14 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     let loopback_addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, config.port).into();
     reference_chat_sweep_recorded_staging(&state);
     ensure_web_login_service().await;
-    let router = create_remote_router(Arc::clone(&state));
-    let (primary_local_addr, shutdown_tx, primary_listener) =
-        bind_and_serve(loopback_addr, Arc::clone(&state), router, true).await?;
+    let router_state = Arc::clone(&state);
+    let (primary_local_addr, shutdown_tx, primary_listener) = bind_and_serve(
+        loopback_addr,
+        Arc::clone(&state),
+        move || create_remote_router(router_state),
+        true,
+    )
+    .await?;
     let mut listeners = vec![primary_listener];
 
     *state.is_running.write() = true;
@@ -15965,7 +16312,11 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     // Resolution or bind failures abort startup and tear down the loopback
     // listener that was already bound above, rather than ever widening the
     // bind to 0.0.0.0 as a fallback.
-    let resolved = resolver.resolve(config.mode);
+    let resolved = if loopback_only_port.is_some() {
+        Ok(None)
+    } else {
+        resolver.resolve(config.mode)
+    };
     let mut gate_status = DirectGatewayGateStatus::LoopbackOnly;
     match resolved {
         // The baseline loopback listener already covers loopback addresses;
@@ -16015,9 +16366,15 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
 
                 // Use the actual bound loopback port when the caller requested
                 // an OS-assigned port (0), so the external listener matches it.
-                let extra_router = create_remote_router(Arc::clone(&state));
+                let extra_router_state = Arc::clone(&state);
                 let extra_bind_addr = external_listener_bind_addr(extra_addr);
-                match bind_and_serve(extra_bind_addr, Arc::clone(&state), extra_router, false).await
+                match bind_and_serve(
+                    extra_bind_addr,
+                    Arc::clone(&state),
+                    move || create_remote_router(extra_router_state),
+                    false,
+                )
+                .await
                 {
                     Ok((_extra_local_addr, extra_shutdown_tx, extra_listener)) => {
                         extra_shutdown_txs.push(extra_shutdown_tx);
@@ -18383,6 +18740,110 @@ mod tests {
         assert!(s.running);
 
         let _ = terminal_service.close_session(&session_id).await;
+    }
+
+    #[tokio::test]
+    async fn workspace_state_names_an_unnamed_pane_by_the_daemon_sighted_agent() {
+        // Given the desktop published panes without an agent name, when the daemon has sighted
+        // `claude` in one pane and seen it leave another, then the phone gets `claude` for the
+        // first only; a name the desktop published itself is kept while the agent runs and
+        // dropped once the daemon saw it exit.
+        let root = tempfile::tempdir().unwrap();
+        let server = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("data/config")),
+            Some(root.path().join("data/auth")),
+        );
+        let state = server.remote_state().clone();
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "agent-name")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let hub = state
+            .machine_services
+            .as_ref()
+            .expect("daemon services")
+            .sessions
+            .agent_state_hub();
+        for (session_id, origin) in [
+            (
+                "pty-observed",
+                crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
+            ),
+            (
+                "pty-released",
+                crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+            ),
+            (
+                "pty-named",
+                crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
+            ),
+            (
+                "pty-exited",
+                crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+            ),
+        ] {
+            hub.publish_canonical(crate::daemon::agent_state::AgentState {
+                session_id: session_id.into(),
+                state: "idle".into(),
+                agent: Some("claude".into()),
+                provider_session: None,
+                detail: None,
+                origin,
+                outcome: None,
+                kind: None,
+            });
+        }
+        let selection: RemoteActiveDesktopSelection = serde_json::from_value(serde_json::json!({
+            "workspaceId": "default",
+            "terminalTabs": [
+                { "id": "tab-observed", "label": "Claude Code", "sessionId": "pty-observed" },
+                { "id": "tab-released", "label": "zsh", "sessionId": "pty-released" },
+                {
+                    "id": "tab-named",
+                    "label": "codex",
+                    "sessionId": "pty-named",
+                    "agentType": "codex"
+                },
+                {
+                    "id": "tab-exited",
+                    "label": "Claude Code",
+                    "sessionId": "pty-exited",
+                    "agentType": "claude"
+                }
+            ]
+        }))
+        .expect("publication decodes");
+        state.set_active_selection(selection);
+
+        let workspace = get_workspace_state(State(Arc::clone(&state)), headers)
+            .await
+            .expect("workspace state")
+            .0;
+        let agent_of = |tab_id: &str| {
+            workspace
+                .active_context
+                .terminal_tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .unwrap_or_else(|| panic!("{tab_id} is listed"))
+                .agent_type
+                .clone()
+        };
+        assert_eq!(agent_of("tab-observed").as_deref(), Some("claude"));
+        assert_eq!(agent_of("tab-released"), None);
+        assert_eq!(agent_of("tab-named").as_deref(), Some("codex"));
+        assert_eq!(agent_of("tab-exited"), None);
+        drop(state);
+        drop(server);
     }
 
     #[tokio::test]
@@ -21569,6 +22030,7 @@ mod tests {
             crate::remote::dag_api::DAG_SOCKET_TARGET,
             crate::remote::exec_api::EXEC_SOCKET_TARGET,
             crate::remote::tcp_forward::TCP_FORWARD_TARGET,
+            crate::remote::ssh_server::SSH_TARGET,
             crate::remote::cloud_socket::SOCKET_FORWARD_TARGET,
         ] {
             let ticket = socket_ticket(target).await;
@@ -21616,5 +22078,77 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn resolved_gateway_port_prefers_bound_address_over_default_config_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(RemoteGatewayState::new_with_paths(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+            Some(dir.path().join("remote-config.json")),
+            Some(dir.path().join("remote-auth.json")),
+        ));
+        assert_eq!(
+            resolved_gateway_port(&state),
+            crate::remote::state::REMOTE_GATEWAY_PORT
+        );
+
+        *state.bound_address.write() = Some("127.0.0.1:43951".to_string());
+        assert_eq!(resolved_gateway_port(&state), 43951);
+        assert_eq!(attach_router_deps(&state).gateway_addr, "127.0.0.1:43951");
+    }
+
+    #[tokio::test]
+    async fn loopback_only_server_on_non_default_port_routes_attach_exchange_to_bound_port() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(RemoteGatewayState::new_with_paths(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+            Some(dir.path().join("remote-config.json")),
+            Some(dir.path().join("remote-auth.json")),
+        ));
+        assert_eq!(
+            state.config.read().port,
+            crate::remote::state::REMOTE_GATEWAY_PORT
+        );
+        assert_eq!(state.config.read().mode, RemoteNetworkMode::Off);
+
+        let (handle, addr) = start_loopback_only_remote_server(Arc::clone(&state), 0)
+            .await
+            .expect("loopback-only grant server binds an ephemeral port");
+        assert_ne!(addr.port(), crate::remote::state::REMOTE_GATEWAY_PORT);
+        // Saved config stays untouched while the attach router targets the actual bound port.
+        assert_eq!(
+            state.config.read().port,
+            crate::remote::state::REMOTE_GATEWAY_PORT
+        );
+        assert_eq!(state.config.read().mode, RemoteNetworkMode::Off);
+        assert_eq!(resolved_gateway_port(&state), addr.port());
+
+        let deps = attach_router_deps(&state);
+        assert_eq!(deps.gateway_addr, format!("127.0.0.1:{}", addr.port()));
+
+        let attach_key = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+        let grant_code = state
+            .auth_manager
+            .issue_ssh_login_grant(&attach_key)
+            .expect("ssh login grant code");
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("http://{}/api/v1/pair/exchange", deps.gateway_addr))
+            .json(&serde_json::json!({
+                "code": grant_code,
+                "deviceName": "ssh-grant-test",
+            }))
+            .send()
+            .await
+            .expect("exchange hits the bound loopback-only port");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        handle.stop();
     }
 }

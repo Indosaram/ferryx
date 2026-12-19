@@ -164,7 +164,10 @@ directory under the host's `/tmp`, started in a terminal session, and its exit s
 stderr are read back; the session, the directory and any `/tmp` project registration it made are
 removed afterwards. The run starts in its own process group (`setsid`, or `perl` `setpgrp` on
 macOS, which has no `setsid`), so a timeout sends SIGTERM to the script and every compiler it
-started. A host that answers `closeSession` with `OPERATION_OUTCOME_UNKNOWN` is sent `exit` in that
+started; a release run interrupted by SIGINT, SIGTERM or SIGHUP does the same before it removes
+the run directory. Hosts that advertise `execV1` still take this path, because `execV1` on hosts
+already deployed does not stop a remote command's whole process group when its client goes away.
+A host that answers `closeSession` with `OPERATION_OUTCOME_UNKNOWN` is sent `exit` in that
 shell instead; any other refusal is not. `unregisterProject` is retried while it reports
 `PROJECT_BUSY` or `STALE_REVISION`, and all of the cleanup, retries included, stops after 30 s.
 Cleanup that still fails, including a run directory the host kept, is a `Warning:` on stderr: it
@@ -919,71 +922,18 @@ All four must exit 0, and both `spctl` results must report `source=Notarized Dev
 missing helper bundle, a helper that fails verification, or a helper Gatekeeper rejects blocks
 the release: the app could not stage a daemon runtime on users' machines.
 
-### PTY keeper payload and the rollback floor
+### The PTY keeper is retired
 
-Every macOS release also ships the PTY keeper at
-`Contents/Resources/keeper/ferryx-ptykeeper`, built from `crates/ferryx-ptykeeper` by
-`scripts/lib/keeper-bundle.mjs` and asserted present on the built bundle before anything is
-signed, archived or notarized. A release that cannot show the keeper fails. The generation
-directory name is the **app version**, not the keeper crate version
-(`keeper_generation_version()` in `src-tauri/src/daemon/keeper_launchd.rs`); a constant crate
-version would collide with the previous release's directory and trip the daemon's
-immutable-bytes refusal on every upgrade. `keeper.json` beside the binary records the app
-version, the crate version, protocol major/minor and the sha256 of the shipped bytes.
+No release ships the PTY keeper. At startup the daemon adopts every PTY a running keeper still
+owns (`daemon::keeper_adopt`), asks it to exit, and then deletes its launchd plist
+(`~/Library/LaunchAgents/com.ferryx.ptykeeper.plist`) and its `~/.ferryx/keeper/<version>/`
+generations. A keeper that still owns a PTY the daemon could not adopt is left running and the
+daemon logs `KEEPER_ADOPT_PARTIAL`.
 
-The keeper's dSYM is archived and UUID-gated with the other shipped binaries, so a SIGSEGV in
-the process that owns every PTY master can be symbolicated.
-
-#### The archive is the authority for the keeper
-
-`scripts/assert-updater-archive-layout.mjs` runs on the packed `Ferryx.app.tar.gz` before
-`latest.json` is published, and refuses the archive unless all of these hold. Each one closes a way
-the keeper can ship present-but-unusable:
-
-- `keeper.json.sha256` equals the sha256 of the archived `ferryx-ptykeeper` member. `target/` and
-  the build tree are not evidence for this: they hold pre-strip, pre-sign bytes.
-- the archived member has an execute bit. An archive that stores it `0644` produces a generation
-  directory that exists and cannot exec.
-- `keeper.json.version` equals the archive's own `Info.plist` `CFBundleShortVersionString`, because
-  the generation directory is `~/.ferryx/keeper/<version>/`.
-- `keeper.json.protocolMajor` is `1` (`KEEPER_PROTOCOL_MAJOR`). Compatibility is additive-only
-  within a major; a payload from another major installs and then fails every frame.
-- per architecture, the keeper's `LC_BUILD_VERSION`/`LC_VERSION_MIN_MACOSX` minimum is no newer than
-  the daemon slice of the same architecture. The comparison is against the daemon binary, **not**
-  against `LSMinimumSystemVersion`: arm64 legitimately declares `11.0` while the app still supports
-  `10.15` through its x86_64 slice, so a flat comparison would refuse every correct universal build.
-- `Contents/Resources/keeper/latest.json` exists and states `keeper.oldestSafeRollbackVersion`, and
-  that floor's version is this archive's generation.
-
-The Mach-O reader is `scripts/lib/keeper-macho.mjs` (pure JS, both header forms), so this needs no
-Xcode and no `otool`. The full check — including the seal comparison that no single artifact can
-answer — is `.omo/evidence/keeper-shipping/GATE-PROCEDURE.md`.
-
-The checker judges the shape of an archive that carries a keeper; it does not by itself demand one.
-The demand comes from `requireKeeper: true` on both macOS build paths, which refuses to seal a bundle
-with no payload, and from `refreshBundleSidecars` refusing a keeper binary that has no `keeper.json`
-beside it. Those two are what make the list above unavoidable rather than merely available.
-
-#### The keeper job must be independent of the app
-
-The plan requires the keeper to be its own launchd service, executable from **outside** the app
-bundle, so replacing the app cannot take the process that owns every PTY master down with it. The
-daemon renders that plist at install time (`keeper_launchd::generate_keeper_launchd_plist`); the
-packaging side judges a real install's capture:
-
-```bash
-plutil -convert xml1 -o - "$HOME/Library/LaunchAgents/com.ferryx.ptykeeper.plist" > /tmp/keeper-job.xml
-```
-
-`scripts/lib/keeper-launchd-job.mjs` reads that capture without `plutil` and refuses a job whose
-label is the daemon's (`com.ferryx.daemon`) or the QA label (`com.ferryx.qa.ptykeeper`), whose
-`ProgramArguments[0]` is a path inside `Ferryx.app` or a previous generation rather than
-`~/.ferryx/keeper/<version>/ferryx-ptykeeper`, that carries any argument at all, that restarts on a
-clean exit (`KeepAlive.SuccessfulExit` must be false, or a second keeper that found the lock held
-would fight the running one), that drops `AbandonProcessGroup` (launchd would signal the PTY
-children), or that shares the daemon's `daemon.stdout.log`/`daemon.stderr.log` names. A capture that
-cannot be read fails closed. `scripts/release-keeper-launchd.test.mjs` also diffs the module's
-renderer against the Rust `format!` literal, so the two cannot drift apart silently.
+Both macOS build paths therefore refuse a bundle that still carries `Contents/Resources/keeper`
+(`refreshBundleSidecars` in `scripts/lib/release-platforms.mjs`), and
+`scripts/assert-updater-archive-layout.mjs` refuses a packed `Ferryx.app.tar.gz` with any member
+under that directory.
 
 `keeper.oldestSafeRollbackVersion` in `latest.json` (and `compatibility`/`sessionKeeper` in
 `provenance.json`) comes from the checked-in ledger `packaging/keeper/releases.json`
@@ -1049,14 +999,11 @@ git commit -m "chore(release): record keeper generation <version>"
 An empty ledger (the first keeper release) is accepted since there is no floor to lose yet, but the
 file must exist on disk. Do not commit a `.pending` file; it is ignored and must stay local.
 
-Rollback enforcement runs on macOS: `ferryx-cli service rollback <version>` calls
-`rollback::run_rollback`, which calls `decide_rollback`, which delegates to
-`keeper_launchd::rollback_gate` on that target. Two refusals come out of it, and both read the
-floor this pipeline publishes: a target below `oldestSafeRollbackVersion` is `BelowFloor`, and a
-target that ships no keeper is refused while any keeper-owned session is live. Every other target
-re-implements the same two rules inline. So a floor written here is enforced — but only on macOS,
-and only against a manifest the executable can find beside itself
-(`Contents/Resources/latest.json` or `Contents/Resources/keeper/latest.json`).
+Rollback no longer reads this floor. `ferryx-cli service rollback <version>` calls
+`rollback::run_rollback`, whose `decide_rollback` refuses while any keeper-owned session is live
+(a keeper session the daemon could not adopt) and otherwise allows any staged generation. The ledger
+and the published `keeper.oldestSafeRollbackVersion` are kept so older builds that still read the
+floor see the same value.
 
 ## Mobile (Android/iOS)
 

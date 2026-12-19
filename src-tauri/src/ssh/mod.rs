@@ -2,11 +2,13 @@ pub mod bridge;
 pub mod browse;
 pub mod config;
 pub mod daemon_probe;
+pub mod daemon_route;
 pub mod direct;
 pub mod exec;
-pub mod helper_assets;
 #[path = "../ferryx_scope/ssh/mod.rs"]
 pub mod helper_runtime;
+/// Persisted helper descriptors and the helper drain. Remove in the release after
+/// `remove-ssh-remote-helper`.
 pub mod helper_setup;
 pub mod manual;
 pub mod master;

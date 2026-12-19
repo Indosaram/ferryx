@@ -23,6 +23,15 @@ pub enum HubError {
     /// the lane and points to adoption. Its wire code is [`HubError::code`].
     #[error("LEGACY_LANE_HISTORICAL: {0}")]
     LegacyLaneHistorical(String),
+    /// A structured rejection returned by the `ferryx-browser` authority over its control socket
+    /// (for example, `BROWSER_FORBIDDEN` for a missing eval grant or file capability, or
+    /// `BROWSER_CONTROLLER_PAIRING_REQUIRED`).
+    #[error("ferryx-browser error ({code}): {message}")]
+    BrowserRejected {
+        code: String,
+        message: String,
+        details: Option<serde_json::Value>,
+    },
     /// A memory write larger than [`crate::sync::MEMORY_CONTENT_MAX_BYTES`]; wire code
     /// `MEMORY_TOO_LARGE`.
     #[error("MEMORY_TOO_LARGE: {0}")]

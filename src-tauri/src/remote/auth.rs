@@ -338,6 +338,10 @@ pub struct DeviceInfo {
     /// (`/api/v1/events`) and the driver lease calls of paired browser commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_machine_id: Option<String>,
+    /// Set only when this device was created by exchanging an SSH login grant
+    /// (`AuthManager::issue_ssh_login_grant`). Absent in older files, which read as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_login_grant: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -357,6 +361,9 @@ struct PairingCode {
     attach_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account_machine_id: Option<String>,
+    /// An SSH login grant; its exchanged device carries `DeviceInfo::ssh_login_grant`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ssh_login_grant: bool,
 }
 
 /// Issue time of one bearer token and the token it was rotated to, if any.
@@ -415,6 +422,8 @@ struct PersistedPairingCode {
     attach_public_key: Option<String>,
     #[serde(default)]
     account_machine_id: Option<String>,
+    #[serde(default)]
+    ssh_login_grant: bool,
 }
 
 impl From<PersistedPairingCode> for PairingCode {
@@ -438,6 +447,7 @@ impl From<PersistedPairingCode> for PairingCode {
             approved_token: persisted.approved_token,
             attach_public_key: persisted.attach_public_key,
             account_machine_id: persisted.account_machine_id,
+            ssh_login_grant: persisted.ssh_login_grant,
         }
     }
 }
@@ -881,6 +891,7 @@ impl AuthManager {
                 approved_token: None,
                 attach_public_key: None,
                 account_machine_id: None,
+                ssh_login_grant: false,
             },
         );
         window.note_issued(now);
@@ -906,7 +917,14 @@ impl AuthManager {
         token: &str,
         permission: DevicePermission,
     ) {
-        self.issue_pairing_capability(token, permission, DeviceAccessScope::Mirror, None, None);
+        self.issue_pairing_capability(
+            token,
+            permission,
+            DeviceAccessScope::Mirror,
+            None,
+            None,
+            false,
+        );
     }
 
     pub(crate) fn register_scoped_pairing_capability(
@@ -916,7 +934,7 @@ impl AuthManager {
         access_scope: DeviceAccessScope,
     ) -> Result<(), MachineGrantError> {
         validate_machine_grant(permission, access_scope)?;
-        self.issue_pairing_capability(token, permission, access_scope, None, None);
+        self.issue_pairing_capability(token, permission, access_scope, None, None, false);
         Ok(())
     }
 
@@ -930,7 +948,14 @@ impl AuthManager {
         attach_public_key: Option<String>,
     ) -> Result<(), MachineGrantError> {
         validate_machine_grant(permission, access_scope)?;
-        self.issue_pairing_capability(token, permission, access_scope, attach_public_key, None);
+        self.issue_pairing_capability(
+            token,
+            permission,
+            access_scope,
+            attach_public_key,
+            None,
+            false,
+        );
         Ok(())
     }
 
@@ -952,6 +977,7 @@ impl AuthManager {
             access_scope,
             attach_public_key,
             account_machine_id,
+            false,
         );
         Ok(())
     }
@@ -963,6 +989,7 @@ impl AuthManager {
         access_scope: DeviceAccessScope,
         attach_public_key: Option<String>,
         account_machine_id: Option<String>,
+        ssh_login_grant: bool,
     ) {
         let _transaction = self.begin_transaction().ok();
         let mut window = self.pairing_window.write();
@@ -979,6 +1006,7 @@ impl AuthManager {
                 approved_token: None,
                 attach_public_key,
                 account_machine_id,
+                ssh_login_grant,
             },
         );
         window.note_issued(now);
@@ -1012,6 +1040,7 @@ impl AuthManager {
             DeviceAccessScope::Machine,
             Some(attach_public_key.to_owned()),
             None,
+            true,
         );
         Ok(token)
     }
@@ -1175,6 +1204,7 @@ impl AuthManager {
                     installation_id: effective_installation_id,
                     attach_public_key: pairing.attach_public_key.clone(),
                     account_machine_id: pairing.account_machine_id.clone(),
+                    ssh_login_grant: pairing.ssh_login_grant,
                 };
                 self.devices
                     .write()
@@ -1243,6 +1273,7 @@ impl AuthManager {
             installation_id: effective_installation_id,
             attach_public_key: pairing.attach_public_key.clone(),
             account_machine_id: pairing.account_machine_id.clone(),
+            ssh_login_grant: pairing.ssh_login_grant,
         };
 
         self.devices.write().insert(device_id.clone(), info.clone());
@@ -1308,6 +1339,7 @@ impl AuthManager {
             installation_id: None,
             attach_public_key: pairing.attach_public_key.clone(),
             account_machine_id: pairing.account_machine_id.clone(),
+            ssh_login_grant: pairing.ssh_login_grant,
         };
 
         self.devices.write().insert(device_id.clone(), info.clone());
@@ -1618,6 +1650,15 @@ impl AuthManager {
             }
         }
         touched
+    }
+
+    /// Whether a live (unrevoked, not idle-expired) device was created by exchanging an SSH
+    /// login grant: its holder reattaches through an SSH forward to this machine's loopback
+    /// gateway. PIN, relay and account pairings never count.
+    pub(crate) fn holds_live_ssh_login_grant_device(&self) -> bool {
+        self.list_devices()
+            .iter()
+            .any(|device| device.ssh_login_grant)
     }
 
     pub fn list_devices(&self) -> Vec<DeviceInfo> {
@@ -3187,6 +3228,7 @@ mod tests {
                     installation_id: None,
                     attach_public_key: Some("tombstone-key".to_string()),
                     account_machine_id: None,
+                    ssh_login_grant: false,
                 },
             );
         }

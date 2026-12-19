@@ -3,7 +3,12 @@
 //! `HostMux` runs `ferryx-remote-helper bridge --mux` over a single supervised `ssh` child and
 //! hands out `MuxStream`s, each an ordinary helper connection inside it. `BridgeConnection` reads
 //! and writes a `MuxStream` exactly as it does a per-connection `ssh` child's stdio, so the RPC
-//! layer above is unchanged. Wire format: `ferryx_scope/ssh/process/mux.rs`.
+//! layer above is unchanged. It only reaches helpers an earlier release left running for persisted
+//! SSH sessions; remove it in the release after `remove-ssh-remote-helper`.
+//!
+//! Wire format, both directions: `u32 BE length of the rest | u32 BE channel | u8 kind | payload`.
+//! `DATA` carries a slice of one helper frame, at most `MUX_SEGMENT` bytes. Channel 0 is reserved
+//! for the hello and ping exchange.
 //!
 //! Invariants the code alone does not convey:
 //! - A mux is keyed by `master::ConnectionKey` plus the helper root, so two hosts never share one
@@ -15,9 +20,6 @@
 //!   then remembered as legacy for `LEGACY_RETRY` and callers fall back to `bridge --stdio`.
 
 use super::bridge::{BridgeConnection, BridgeError};
-use super::helper_runtime::process::{
-    read_mux_frame, write_mux_frame, MuxFrame, MuxKind, MUX_HELLO_MAGIC, MUX_PROTOCOL, MUX_SEGMENT,
-};
 use super::helper_setup::HelperLocation;
 use super::master::ConnectionKey;
 use super::runtime::RemoteEnvironment;
@@ -66,6 +68,52 @@ pub const MUX_SILENCE_LIMIT: Duration = Duration::from_secs(45);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a host that answered without `bridge --mux` keeps the per-connection path.
 const LEGACY_RETRY: Duration = Duration::from_secs(600);
+
+const MUX_HELLO_MAGIC: &str = "ferryx-mux";
+const MUX_PROTOCOL: u32 = 1;
+/// Largest `DATA` payload the helper accepts.
+const MUX_SEGMENT: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum MuxKind {
+    Hello = 1,
+    Open = 2,
+    Data = 3,
+    Close = 4,
+    Ping = 5,
+    Pong = 6,
+}
+
+impl MuxKind {
+    fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            1 => Self::Hello,
+            2 => Self::Open,
+            3 => Self::Data,
+            4 => Self::Close,
+            5 => Self::Ping,
+            6 => Self::Pong,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MuxFrame {
+    channel: u32,
+    kind: MuxKind,
+    payload: Vec<u8>,
+}
+
+fn encode_mux_frame(frame: &MuxFrame) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(9 + frame.payload.len());
+    bytes.extend_from_slice(&((5 + frame.payload.len()) as u32).to_be_bytes());
+    bytes.extend_from_slice(&frame.channel.to_be_bytes());
+    bytes.push(frame.kind as u8);
+    bytes.extend_from_slice(&frame.payload);
+    bytes
+}
 
 /// Set `FERRYX_SSH_MUX=0` to force one `ssh` per helper connection, as before.
 pub fn enabled() -> bool {
@@ -234,8 +282,7 @@ async fn try_existing(key: &MuxKey) -> Option<Acquired> {
     }
 }
 
-/// True when a live mux already reaches the helper for `host`/`location`: the helper daemon is
-/// running, so `ensure_started` (one more `ssh` round trip) can be skipped.
+/// True when a live mux already reaches the helper for `host`/`location`.
 pub fn is_live(host: &SshHost, location: &HelperLocation) -> bool {
     let key = MuxKey::of(host, location);
     matches!(
@@ -545,11 +592,13 @@ async fn read_frame_async<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Op
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).await?;
-    let mut framed = Vec::with_capacity(4 + len);
-    framed.extend_from_slice(&(len as u32).to_be_bytes());
-    framed.extend_from_slice(&body);
-    read_mux_frame(&mut io::Cursor::new(framed))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let kind = MuxKind::from_u8(body[4])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mux frame kind"))?;
+    Ok(Some(MuxFrame {
+        channel: u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+        kind,
+        payload: body[5..].to_vec(),
+    }))
 }
 
 async fn write_task<W: AsyncWrite + Unpin>(
@@ -597,9 +646,7 @@ async fn write_task<W: AsyncWrite + Unpin>(
         let Some(frame) = next else {
             break;
         };
-        let mut bytes = Vec::with_capacity(9 + frame.payload.len());
-        if write_mux_frame(&mut bytes, &frame).is_err()
-            || writer.write_all(&bytes).await.is_err()
+        if writer.write_all(&encode_mux_frame(&frame)).await.is_err()
             || writer.flush().await.is_err()
         {
             break;

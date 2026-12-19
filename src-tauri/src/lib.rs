@@ -15,6 +15,7 @@ pub mod account;
 pub mod agent_accounts;
 pub mod agent_control;
 pub mod agent_detect;
+pub mod agent_history;
 pub mod agent_transcript;
 pub mod attribution;
 pub mod browser;
@@ -23,12 +24,8 @@ pub mod clipboard_image;
 pub mod cloud_host;
 pub mod daemon;
 pub mod dag;
-pub mod hub_runtime;
-pub mod supervisor_checkpoint;
-pub mod supervisor_move;
-pub use dag::journal as dag_journal;
-pub mod agent_history;
 pub mod host_boot;
+pub mod hub_runtime;
 pub mod ipc;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux_file_drop;
@@ -52,6 +49,8 @@ pub mod session;
 mod shortcut_dispatch;
 pub mod ssh;
 pub mod structured_chat;
+pub mod supervisor_checkpoint;
+pub mod supervisor_move;
 #[cfg(feature = "desktop")]
 pub mod system_file_drop;
 pub mod terminal;
@@ -63,12 +62,11 @@ pub mod tray;
 pub mod util;
 pub mod vault;
 #[cfg(feature = "desktop")]
-pub mod window_registry;
-pub mod worktree;
-pub use worktree::naming as worktree_naming;
-#[cfg(feature = "desktop")]
 pub mod watchdog;
 pub mod webview_recovery;
+#[cfg(feature = "desktop")]
+pub mod window_registry;
+pub mod worktree;
 
 #[cfg(feature = "desktop")]
 use crate::daemon::DaemonClient;
@@ -2735,6 +2733,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::reference_chat::cmd_desktop_reference_chat_file_stage,
         crate::ipc::reference_chat::cmd_desktop_reference_chat_file_remove,
         crate::ipc::structured_chat::cmd_structured_chat,
+        crate::ipc::structured_chat::cmd_paired_structured_chat,
         cmd_project_register,
         cmd_sync_desktop_local_projects,
         cmd_project_catalog,
@@ -2760,8 +2759,6 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::ssh::cmd_ssh_clear_password,
         ipc::ssh::cmd_ssh_prepare_integration,
         ipc::ssh::cmd_ssh_remove_integration,
-        ipc::ssh::cmd_ssh_install_project_helper,
-        ipc::ssh::cmd_ssh_provision_helper,
         ipc::ssh::cmd_ssh_install_ferryx_node,
         ipc::ssh::cmd_ssh_helper_update_state,
         ipc::ssh::cmd_ssh_paste_clipboard_image,
@@ -2788,6 +2785,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::native_menu::cmd_native_sidebar_context_menu,
         cmd_worktree_list,
         cmd_worktree_list_external,
+        cmd_detect_external_worktree_configs,
         cmd_worktree_settings_get,
         cmd_worktree_settings_set,
         cmd_worktree_create,
@@ -2856,6 +2854,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::mail::cmd_mail_open_attachment,
         ipc::mail::cmd_mail_save_attachment,
         ipc::supervisor::cmd_lane_lifecycle,
+        ipc::supervisor::cmd_hub_cron,
         ipc::supervisor::cmd_supervisor_converse,
         ipc::supervisor_chat::cmd_supervisor_chat,
         ipc::supervisor::cmd_supervisor_transcript_export,

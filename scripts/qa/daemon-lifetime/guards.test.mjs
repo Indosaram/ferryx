@@ -149,7 +149,6 @@ test('mac teardown keeps a refused kill diagnosable: the pid is re-probed and it
     if (method === 'exec') return { status: 0, stdout: '/tmp/qa/ferryx\n/usr/lib/libSystem.B.dylib\n', stderr: '' };
     if (method === 'teardownRecorded') return { killed: [], refused, gone: [] };
     if (method === 'probe') return { executable: '/tmp/qa/ferryx', startTime: 'Thu Nov 19 12:31:02 2026' };
-    if (method === 'removeSshHelperRoots') return { removed: [], kept: [] };
     if (method === 'table') return [];
     if (method === 'exists') return false;
     return null;
@@ -175,7 +174,6 @@ test('a mac teardown refusal that cannot be probed is a teardown error, never a 
     if (method === 'exec' && params.command === 'node') return { status: 0, stdout: '[]', stderr: '' };
     if (method === 'teardownRecorded') return { killed: [], refused };
     if (method === 'probe') throw new Error('PID_GONE');
-    if (method === 'removeSshHelperRoots') return { removed: [], kept: [] };
     if (method === 'table') return [];
     if (method === 'exists') return false;
     return null;

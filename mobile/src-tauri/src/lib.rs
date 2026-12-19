@@ -31,6 +31,7 @@ pub fn run() {
             apns::get_screen_captured,
             attach_bridge::get_client_attach_public_key,
             attach_bridge::native_direct_probe,
+            attach_bridge::clear_machine_attach_pin,
             preview_proxy::preview_start,
             preview_proxy::preview_stop,
             preview_proxy::preview_stop_all,

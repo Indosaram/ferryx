@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as tauri from "./tauri";
 
 import {
+  chatBindingOf,
   clearSleepingSessions,
   createStandbyBackendSessionId,
   getSessionProcessState,
@@ -315,5 +316,32 @@ describe("sessionLifecycle", () => {
     setSessionRebindHandler(null);
     closeSpy.mockRestore();
     spawnSpy.mockRestore();
+  });
+});
+
+describe("chatBindingOf", () => {
+  const pane = (backendSessionId: string | null, extra: Record<string, unknown> = {}) =>
+    ({ backendSessionId, lifecycle: "running", ...extra }) as Parameters<typeof chatBindingOf>[1];
+
+  it("serves chat for every local pane and for a remote pane this daemon proxies", () => {
+    expect(chatBindingOf(false, pane("backend-1"))).toBe("capable");
+    expect(chatBindingOf(false, undefined)).toBe("capable");
+    expect(chatBindingOf(true, pane("daemon-session:x"))).toBe("capable");
+  });
+
+  it("waits on a remote pane that is not bound yet and reports one whose spawn or reconnect failed", () => {
+    expect(chatBindingOf(true, pane(null))).toBe("connecting");
+    expect(chatBindingOf(true, undefined)).toBe("connecting");
+    expect(chatBindingOf(true, pane(createStandbyBackendSessionId("s1")))).toBe("connecting");
+    expect(chatBindingOf(true, pane(null, { lifecycle: "exited" }))).toBe("failed");
+    expect(chatBindingOf(true, pane(null, { lifecycle: "failed" }))).toBe("failed");
+    expect(chatBindingOf(true, pane(createStandbyBackendSessionId("s1"), { reconnectLifecycle: "failed" }))).toBe("failed");
+  });
+
+  it("asks a remote pane bound some other way to reopen through this daemon", () => {
+    expect(chatBindingOf(true, pane("backend-1", { workspaceId: `daemon:${"a".repeat(64)}` }))).toBe("legacy");
+    expect(chatBindingOf(true, pane("ssh-legacy-1", { workspaceId: "ssh:remote" }))).toBe("legacy");
+    expect(chatBindingOf(true, pane(null, { workspaceId: "ssh:remote", lifecycle: "starting" }))).toBe("connecting");
+    expect(chatBindingOf(true, pane("daemon-session:x", { workspaceId: "ssh:remote" }))).toBe("capable");
   });
 });

@@ -5,9 +5,6 @@
 //! repository in `<data>/worktree-settings.json`. Everything that parses names also accepts the
 //! legacy Orca layout (`.orca-worktrees`, `orca/<ws>/<slug>`) and the old SSH `wt-<slug>`
 //! directory, so existing checkouts and branches keep working without being moved.
-//!
-//! This file depends only on `std`, `serde` and `serde_json` because the standalone SSH helper
-//! includes it with `#[path]`.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

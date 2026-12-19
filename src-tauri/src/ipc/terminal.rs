@@ -1159,7 +1159,7 @@ pub(crate) fn infer_worktree_slug(
     })
 }
 
-fn paired_resume_startup(
+pub(crate) fn paired_resume_startup(
     startup: Option<&TerminalStartup>,
 ) -> crate::remote::machine_protocol::Startup {
     match startup {
@@ -5321,6 +5321,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             inherit_from_session_id: resolved_inherit.clone(),
             cwd_relative: initial_cwd_relative,
             startup: paired_resume_startup(request.startup.as_ref()),
+            shell: None,
         };
 
         let mut active_request_id = client_request_id.clone();
@@ -5381,14 +5382,24 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                             if let Some(mut updated_project) = stored_project.clone() {
                                 updated_project.remote_workspace_id = current_id.clone();
                                 let dir = data_dir.clone();
-                                let _ = run_blocking(move || {
-                                    let _ = crate::paired_host::projects::save_stored_project(
+                                let saved = run_blocking(move || {
+                                    crate::paired_host::projects::save_stored_project(
                                         &dir,
                                         updated_project,
-                                    );
-                                    Ok::<_, IpcError>(())
+                                    )
+                                    .map_err(|error| IpcError::internal(error.to_string()))
                                 })
                                 .await;
+                                if let Err(error) = saved {
+                                    // The session itself is fine; only the next spawn has to
+                                    // recover the rotated id again.
+                                    tracing::warn!(
+                                        code = %error.code,
+                                        %error,
+                                        workspace_id = %request.workspace_id,
+                                        "Could not store the recovered paired workspace id"
+                                    );
+                                }
                             }
                             let recovery_request_id = uuid::Uuid::new_v4().to_string();
                             active_request_id = recovery_request_id.clone();
@@ -5591,11 +5602,21 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                     host_id: host_id.clone(),
                 },
             };
-            let _ = run_blocking(move || {
-                let _ = crate::paired_host::projects::save_stored_project(&dir, p);
-                Ok::<_, IpcError>(())
+            let saved = run_blocking(move || {
+                crate::paired_host::projects::save_stored_project(&dir, p)
+                    .map_err(|error| IpcError::internal(error.to_string()))
             })
             .await;
+            if let Err(error) = saved {
+                // The remote session is already running and attached, so failing the spawn here
+                // would strand it; the store is what a later spawn of this workspace resolves.
+                tracing::warn!(
+                    code = %error.code,
+                    %error,
+                    workspace_id = %request.workspace_id,
+                    "Could not store the paired project for later sessions"
+                );
+            }
         }
 
         // The attach fence proves identity by comparing the pane binding's incarnation with the
@@ -7131,6 +7152,7 @@ mod tests {
                 pty_cols: None,
                 pty_rows: None,
                 remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task,
             },
@@ -7194,6 +7216,7 @@ mod tests {
                 pty_cols: None,
                 pty_rows: None,
                 remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task,
             },
@@ -7326,6 +7349,7 @@ mod tests {
                 pty_cols: None,
                 pty_rows: None,
                 remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task,
             },
@@ -7408,6 +7432,7 @@ mod tests {
                 pty_cols: None,
                 pty_rows: None,
                 remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task,
             },
@@ -7489,6 +7514,7 @@ mod tests {
                 pty_cols: None,
                 pty_rows: None,
                 remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task: tokio::spawn(std::future::pending::<()>()),
             },
@@ -8034,6 +8060,7 @@ mod tests {
             inherit_from_session_id: None,
             cwd_relative: Some("sub".into()),
             startup: crate::remote::machine_protocol::Startup::Shell,
+            shell: None,
         };
         apply_recovered_paired_workspace_id(&mut req, "fresh-ws-id", "new-req-id".into());
         assert_eq!(req.request_id, "new-req-id");

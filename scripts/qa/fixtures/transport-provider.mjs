@@ -178,7 +178,7 @@ export class TransportFaultSocket extends EventEmitter {
   }
 }
 
-/** Concrete protocol-1 helper client, same framing as ssh-helper-survival.mjs.
+/** Concrete protocol-1 helper client (u32 BE length + JSON frames).
  * One request at a time; a post-send disconnect rejects without resubmission.
  * Socket and token are supplied from verifier-owned temporary helper store.
  */

@@ -28,6 +28,7 @@ fn create_attachment(
         end_sequence: None,
         gap: None,
         remote_generation: None,
+        vt_query_ownership: ferryx_lib::daemon::protocol::VtQueryOwnership::Client,
         history: bytes::Bytes::new(),
         history_segments: Vec::new(),
         pty_cols: None,

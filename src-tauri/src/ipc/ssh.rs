@@ -77,10 +77,19 @@ pub struct SshTargetSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub environment: Option<crate::ssh::runtime::RemoteEnvironment>,
+    /// Whether a discovered target is set up (runs an attach-capable Ferryx daemon). The wire
+    /// name predates the daemon route and stays for the UI.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub helper: Option<crate::ssh::helper_setup::HelperProbeState>,
+    pub helper: Option<TargetSetupState>,
     pub diagnostic: Option<IpcError>,
     pub checked_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TargetSetupState {
+    Installed,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,7 +487,7 @@ mod tailscale_sync_tests {
                     reachable: true,
                     last_error: None,
                     environment: None,
-                    helper: Some(crate::ssh::helper_setup::HelperProbeState::Installed),
+                    helper: Some(TargetSetupState::Installed),
                     diagnostic: None,
                     checked_at: 1,
                 })
@@ -786,19 +795,13 @@ mod tailscale_sync_tests {
         .await
         .unwrap();
         assert!(failed.reachable);
-        assert_eq!(
-            failed.helper,
-            Some(crate::ssh::helper_setup::HelperProbeState::Unknown)
-        );
+        assert_eq!(failed.helper, Some(TargetSetupState::Unknown));
         assert!(failed.diagnostic.is_some());
         let ready =
             sync_tailscale_target_with(h, || async { Ok(env.clone()) }, |_| async { Ok(()) })
                 .await
                 .unwrap();
-        assert_eq!(
-            ready.helper,
-            Some(crate::ssh::helper_setup::HelperProbeState::Installed)
-        );
+        assert_eq!(ready.helper, Some(TargetSetupState::Installed));
         assert!(ready.diagnostic.is_none());
     }
 }
@@ -1174,18 +1177,12 @@ pub async fn ssh_test_connection_summary(host: SshHost) -> SshTargetSummary {
         Ok(environment) => (Some(environment), None),
         Err(error) => (None, Some(error)),
     };
-    // Non-installing helper check, only when the host is reachable. Any probe
-    // failure (timeout, transport error) classifies to Unknown, never an Err.
-    let helper = match &environment {
-        Some(environment) => Some(crate::ssh::helper_setup::probe_ready(&host, environment).await),
-        None => None,
-    };
     SshTargetSummary {
         host,
         reachable,
         last_error: diagnostic.as_ref().map(|e| e.message.clone()),
         environment,
-        helper,
+        helper: None,
         diagnostic,
         checked_at: now_millis(),
     }
@@ -1302,28 +1299,6 @@ async fn clear_password_in_daemon(
             "Daemon does not support SSH password credentials",
         )),
     }
-}
-
-#[cfg(feature = "desktop")]
-/// Explicit user-selected artifact installation; no build or download is performed.
-#[tauri::command]
-pub async fn cmd_ssh_install_project_helper<R: Runtime>(
-    app: AppHandle<R>,
-    workspace_id: String,
-    local_binary: PathBuf,
-) -> Result<crate::ssh::helper_setup::HelperLocation, IpcError> {
-    let store = get_ssh_store_path(&app)?;
-    let (_, host) =
-        super::run_blocking(move || crate::ssh::projects::resolve(&store, &workspace_id)).await?;
-    let environment = crate::ssh::runtime::detect(&host).await?;
-    let location = crate::ssh::helper_setup::qualified_location(
-        &host,
-        &environment,
-        crate::ssh::helper_runtime::process::HELPER_VERSION,
-    )?;
-    crate::ssh::helper_setup::install(&host, &environment, &location, &local_binary).await?;
-    crate::ssh::helper_setup::ensure_started(&host, &environment, &location).await?;
-    Ok(location)
 }
 
 #[cfg(feature = "desktop")]
@@ -1448,21 +1423,131 @@ pub(crate) fn node_install_stdin(install_key: &str) -> Result<Vec<u8>, IpcError>
     Ok(bytes)
 }
 
-/// Remote POSIX command for a validated origin. install.sh is downloaded to a temp file (curl,
-/// else wget) rather than piped into `sh -s`: a piped script would occupy sh's stdin, and
-/// `--key-stdin` must read the key line from the ssh stdin instead.
-pub(crate) fn node_install_command(origin: &str) -> String {
-    let script_url = crate::ssh::direct::quote_posix(&format!("{origin}/install.sh"));
-    let origin = crate::ssh::direct::quote_posix(origin);
+/// What the downloaded installer does after placing `ferryx-cli`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeInstallMode<'a> {
+    /// Run `ferryx-cli up` with the install key read from the ssh stdin (account enrollment).
+    #[cfg(any(feature = "desktop", test))]
+    Account,
+    /// Install exactly `version` into `~/.ferryx/bin` and stop: no account, no key. The SSH
+    /// login is the credential, and the caller starts the daemon with `service install`.
+    DaemonOnly { version: &'a str },
+}
+
+/// Remote command that runs the public one-line installer (install.sh, or install.ps1 on a
+/// PowerShell target) from a validated origin. The installer downloads and verifies the binary
+/// against SHA256SUMS; this command only fetches the installer and passes its options.
+///
+/// On POSIX, install.sh is downloaded to a temp file (curl, else wget) rather than piped into
+/// `sh -s`: a piped script would occupy sh's stdin, and `--key-stdin` must read the key line
+/// from the ssh stdin instead. A failed installer download exits [`NODE_INSTALL_DOWNLOAD_EXIT`].
+pub(crate) fn node_install_command(
+    executor: crate::ssh::runtime::RemoteExecutor,
+    origin: &str,
+    mode: NodeInstallMode<'_>,
+) -> String {
+    use crate::ssh::runtime::RemoteExecutor;
     let download = NODE_INSTALL_DOWNLOAD_EXIT;
-    format!(
-        "tmp=$(mktemp 2>/dev/null || mktemp -t ferryx-install) || exit {download}; \
-         trap 'rm -f \"$tmp\"' EXIT; \
-         if command -v curl >/dev/null 2>&1; then curl -fsSL {script_url} -o \"$tmp\" || exit {download}; \
-         elif command -v wget >/dev/null 2>&1; then wget -qO \"$tmp\" {script_url} || exit {download}; \
-         else echo 'ferryx: curl or wget is required' >&2; exit {download}; fi; \
-         FERRYX_ORIGIN={origin} sh \"$tmp\" --key-stdin --json"
-    )
+    match executor {
+        RemoteExecutor::Sh => {
+            let quote = crate::ssh::direct::quote_posix;
+            let script_url = quote(&format!("{origin}/install.sh"));
+            let run = match mode {
+                #[cfg(any(feature = "desktop", test))]
+                NodeInstallMode::Account => format!(
+                    "FERRYX_ORIGIN={} sh \"$tmp\" --key-stdin --json",
+                    quote(origin)
+                ),
+                NodeInstallMode::DaemonOnly { version } => format!(
+                    "FERRYX_ORIGIN={} FERRYX_VERSION={} FERRYX_INSTALL_DIR=\"$HOME/.ferryx/bin\" \
+                     sh \"$tmp\" --no-up </dev/null",
+                    quote(origin),
+                    quote(version)
+                ),
+            };
+            format!(
+                "tmp=$(mktemp 2>/dev/null || mktemp -t ferryx-install) || exit {download}; \
+                 trap 'rm -f \"$tmp\"' EXIT; \
+                 if command -v curl >/dev/null 2>&1; then curl -fsSL {script_url} -o \"$tmp\" || exit {download}; \
+                 elif command -v wget >/dev/null 2>&1; then wget -qO \"$tmp\" {script_url} || exit {download}; \
+                 else echo 'ferryx: curl or wget is required' >&2; exit {download}; fi; \
+                 {run}"
+            )
+        }
+        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => {
+            let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+            let script_url = quote(&format!("{origin}/install.ps1"));
+            let (env, args) = match mode {
+                #[cfg(any(feature = "desktop", test))]
+                NodeInstallMode::Account => (String::new(), "-KeyStdin -Json"),
+                NodeInstallMode::DaemonOnly { version } => (
+                    format!(
+                        "$env:FERRYX_VERSION={}; \
+                         $env:FERRYX_INSTALL_DIR=(Join-Path $env:USERPROFILE '.ferryx\\bin'); ",
+                        quote(version)
+                    ),
+                    "-NoUp",
+                ),
+            };
+            // install.ps1 is run as a script block, its documented `irm | iex` form, so no
+            // execution policy applies; `exit` in it ends this process with its exit code.
+            executor.command(&format!(
+                "try {{ [Net.ServicePointManager]::SecurityProtocol = \
+                 [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }} catch {{ }}; \
+                 try {{ $s=(Invoke-WebRequest -UseBasicParsing -Uri {script_url}).Content; \
+                 if ($s -is [byte[]]) {{ $s=[Text.Encoding]::UTF8.GetString($s) }} }} \
+                 catch {{ [Console]::Error.WriteLine('ferryx: could not download install.ps1: ' + $_.Exception.Message); exit {download} }}; \
+                 $ErrorActionPreference='Continue'; $env:FERRYX_ORIGIN={origin}; {env}\
+                 & ([scriptblock]::Create([string]$s)) {args}; exit $LASTEXITCODE",
+                origin = quote(origin),
+            ))
+        }
+    }
+}
+
+/// The version the target must run: the desktop's own, so both daemons speak one protocol.
+pub(crate) fn node_install_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Release origin for the no-account install: `FERRYX_ORIGIN` in the daemon's environment
+/// (validated like the account origin), else the public relay.
+pub(crate) fn daemon_install_origin() -> Result<String, IpcError> {
+    match std::env::var("FERRYX_ORIGIN") {
+        Ok(origin) if !origin.trim().is_empty() => validate_install_origin(&origin),
+        _ => Ok(crate::cloud_host::enroll::RELAY_ORIGIN.to_string()),
+    }
+}
+
+/// Installs the pinned `ferryx-cli` on `host` with no account, then registers its user service.
+/// Failures are `SSH_NODE_INSTALL_FAILED` with stage `transport`, `download`, `install` or
+/// `service`. `progress` is told each phase as it starts.
+pub(crate) async fn install_ferryx_daemon(
+    host: &SshHost,
+    progress: impl Fn(&'static str),
+) -> Result<(), IpcError> {
+    let origin = daemon_install_origin()?;
+    let executor = crate::ssh::runtime::detect(host)
+        .await
+        .map_err(|error| node_install_failure(error, ""))?
+        .executor;
+    progress("installing");
+    let command = node_install_command(
+        executor,
+        &origin,
+        NodeInstallMode::DaemonOnly {
+            version: node_install_version(),
+        },
+    );
+    let plan = crate::ssh::direct::ssh_plan(host, command, false)
+        .map_err(|error| node_install_failure(error, ""))?;
+    crate::ssh::direct::bounded_output(&plan, NODE_INSTALL_TIMEOUT)
+        .await
+        .map_err(|error| node_install_failure(error, ""))?;
+    progress("starting");
+    crate::ssh::daemon_route::start_daemon(host)
+        .await
+        .map_err(|error| node_install_failure_at(error, "", "service"))
 }
 
 /// Redacts the key, then keeps the last [`NODE_INSTALL_STDERR_TAIL_BYTES`] bytes on a char boundary.
@@ -1483,6 +1568,11 @@ pub(crate) fn node_install_stderr_tail(stderr: &str, install_key: &str) -> Strin
 
 /// Maps a structured `bounded_output_with_stdin` error to `SSH_NODE_INSTALL_FAILED`.
 pub(crate) fn node_install_failure(error: IpcError, install_key: &str) -> IpcError {
+    node_install_failure_at(error, install_key, "install")
+}
+
+/// [`node_install_failure`] for a remote command whose own failure is `command_stage`.
+fn node_install_failure_at(error: IpcError, install_key: &str, command_stage: &str) -> IpcError {
     let details = error.details.as_ref();
     let exit_code = details
         .and_then(|details| details.get("exitCode"))
@@ -1497,7 +1587,7 @@ pub(crate) fn node_install_failure(error: IpcError, install_key: &str) -> IpcErr
     let stage = match (source_stage, exit_code) {
         (Some("execution"), Some(SSH_TRANSPORT_EXIT)) => "transport",
         (Some("execution"), Some(NODE_INSTALL_DOWNLOAD_EXIT)) => "download",
-        (Some("execution"), _) => "install",
+        (Some("execution"), _) => command_stage,
         _ => "transport",
     };
     node_install_error(
@@ -1539,203 +1629,16 @@ pub async fn cmd_ssh_install_ferryx_node<R: Runtime>(
     let input = node_install_stdin(&install_key)?;
     let path = get_ssh_store_path(&app)?;
     let host = run_blocking(move || crate::ssh::projects::enabled_host(&path, &host_id)).await?;
-    let plan = crate::ssh::direct::ssh_plan(&host, node_install_command(&origin), false)?;
+    let executor = crate::ssh::runtime::detect(&host)
+        .await
+        .map_err(|error| node_install_failure(error, &install_key))?
+        .executor;
+    let command = node_install_command(executor, &origin, NodeInstallMode::Account);
+    let plan = crate::ssh::direct::ssh_plan(&host, command, false)?;
     let output = crate::ssh::direct::bounded_output_with_stdin(&plan, NODE_INSTALL_TIMEOUT, input)
         .await
         .map_err(|error| node_install_failure(error, &install_key))?;
     parse_node_install_report(&output)
-}
-
-pub fn resolve_bundled_helper_binary(target_triple: &str) -> Result<PathBuf, IpcError> {
-    let parsed_target = match target_triple {
-        "x86_64-unknown-linux-gnu" => crate::ssh::helper_assets::HelperTarget::LinuxX86_64,
-        "aarch64-unknown-linux-gnu" => crate::ssh::helper_assets::HelperTarget::LinuxAarch64,
-        "x86_64-apple-darwin" => crate::ssh::helper_assets::HelperTarget::DarwinX86_64,
-        "aarch64-apple-darwin" => crate::ssh::helper_assets::HelperTarget::DarwinAarch64,
-        "x86_64-pc-windows-msvc" => crate::ssh::helper_assets::HelperTarget::WindowsX64,
-        _ => {
-            return Err(IpcError::new(
-                IpcErrorCode::Unsupported,
-                format!("Unsupported target triple for helper asset: '{target_triple}'"),
-            ));
-        }
-    };
-
-    let mut helper_dir_candidates = Vec::new();
-
-    if let Ok(exe) = std::env::current_exe() {
-        // A staged daemon generation carries its own copy (`runtime_stage::HELPER_ASSETS_DIR`).
-        if let Some(staged) = crate::daemon::runtime_stage::helper_assets_dir_near(&exe) {
-            helper_dir_candidates.push(staged);
-        }
-        if let Some(exe_dir) = exe.parent() {
-            helper_dir_candidates.push(exe_dir.join("helpers"));
-            helper_dir_candidates.push(exe_dir.join("../Resources/helpers"));
-            helper_dir_candidates.push(exe_dir.join("resources/helpers"));
-        }
-    }
-
-    helper_dir_candidates.push(PathBuf::from("src-tauri/resources/helpers"));
-    helper_dir_candidates.push(PathBuf::from("resources/helpers"));
-    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        helper_dir_candidates.push(PathBuf::from(manifest_dir).join("resources/helpers"));
-    }
-
-    for dir in &helper_dir_candidates {
-        if dir.join("manifest.json").is_file() {
-            let resolved =
-                crate::ssh::helper_assets::resolve_current_helper_asset(dir, parsed_target)?;
-            return Ok(resolved.binary_path);
-        }
-    }
-
-    Err(IpcError::new(
-        IpcErrorCode::CliExecutableNotFound,
-        format!("Bundled helper binary for target '{target_triple}' not found"),
-    ))
-}
-
-#[cfg(feature = "desktop")]
-pub fn bundled_helper_path<R: Runtime>(
-    app: &AppHandle<R>,
-    target_triple: &str,
-) -> Result<PathBuf, IpcError> {
-    let parsed_target = match target_triple {
-        "x86_64-unknown-linux-gnu" => crate::ssh::helper_assets::HelperTarget::LinuxX86_64,
-        "aarch64-unknown-linux-gnu" => crate::ssh::helper_assets::HelperTarget::LinuxAarch64,
-        "x86_64-apple-darwin" => crate::ssh::helper_assets::HelperTarget::DarwinX86_64,
-        "aarch64-apple-darwin" => crate::ssh::helper_assets::HelperTarget::DarwinAarch64,
-        "x86_64-pc-windows-msvc" => crate::ssh::helper_assets::HelperTarget::WindowsX64,
-        _ => {
-            return Err(IpcError::new(
-                IpcErrorCode::Unsupported,
-                format!("Unsupported target triple for helper asset: '{target_triple}'"),
-            ));
-        }
-    };
-
-    let mut helper_dir_candidates = Vec::new();
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        helper_dir_candidates.push(resource_dir.join("helpers"));
-        helper_dir_candidates.push(resource_dir.join("resources").join("helpers"));
-    }
-
-    for dir in &helper_dir_candidates {
-        if dir.join("manifest.json").is_file() {
-            let resolved =
-                crate::ssh::helper_assets::resolve_current_helper_asset(dir, parsed_target)?;
-            return Ok(resolved.binary_path);
-        }
-    }
-
-    resolve_bundled_helper_binary(target_triple)
-}
-
-#[cfg(feature = "desktop")]
-pub fn bundled_helper_version<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
-    let mut candidates = Vec::new();
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.push(resource_dir.join("helpers").join("manifest.json"));
-        candidates.push(
-            resource_dir
-                .join("resources")
-                .join("helpers")
-                .join("manifest.json"),
-        );
-    }
-    candidates.push(PathBuf::from("src-tauri/resources/helpers/manifest.json"));
-    candidates.push(PathBuf::from("resources/helpers/manifest.json"));
-    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        candidates.push(
-            PathBuf::from(manifest_dir)
-                .join("resources/helpers")
-                .join("manifest.json"),
-        );
-    }
-
-    for candidate in candidates {
-        if candidate.is_file() {
-            if let Ok(bytes) = std::fs::read(&candidate) {
-                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if let Some(v) = val.get("helperVersion").and_then(|v| v.as_str()) {
-                        return Some(v.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-pub async fn resolve_remote_target_triple(
-    host: &SshHost,
-    env: &crate::ssh::runtime::RemoteEnvironment,
-) -> Result<String, IpcError> {
-    match env.platform {
-        crate::ssh::runtime::RemotePlatform::Windows => Ok("x86_64-pc-windows-msvc".to_string()),
-        crate::ssh::runtime::RemotePlatform::Posix => {
-            let script = "uname -s; uname -m";
-            let plan = crate::ssh::direct::ssh_plan(host, env.executor.command(script), false)?;
-            let output =
-                crate::ssh::direct::bounded_output(&plan, std::time::Duration::from_secs(3))
-                    .await
-                    .map_err(|e| {
-                        IpcError::new(
-                            IpcErrorCode::Unsupported,
-                            format!("Failed to determine remote architecture: {e}"),
-                        )
-                    })?;
-            let text = std::str::from_utf8(&output).map_err(|_| {
-                IpcError::new(
-                    IpcErrorCode::Unsupported,
-                    "Remote architecture probe returned non-UTF8 output",
-                )
-            })?;
-            let lines: Vec<&str> = text
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            let (os, arch) = match lines.as_slice() {
-                [os, arch, ..] => (*os, *arch),
-                [os] => (*os, "x86_64"),
-                _ => {
-                    return Err(IpcError::new(
-                        IpcErrorCode::Unsupported,
-                        "Could not detect remote operating system or architecture for provisioning",
-                    ));
-                }
-            };
-
-            let target = crate::ssh::helper_assets::resolve_target_from_probe(os, arch)?;
-            Ok(target.triple().to_string())
-        }
-    }
-}
-
-pub async fn ensure_qualified_ssh_helper(
-    host: &crate::ssh::SshHost,
-    environment: &crate::ssh::runtime::RemoteEnvironment,
-) -> Result<crate::ssh::helper_setup::HelperLocation, IpcError> {
-    let location = crate::ssh::helper_setup::qualified_location(
-        host,
-        environment,
-        crate::ssh::helper_runtime::process::HELPER_VERSION,
-    )?;
-
-    if crate::ssh::helper_setup::probe_ready_at(host, environment, &location).await
-        == crate::ssh::helper_setup::HelperProbeState::Installed
-    {
-        return Ok(location);
-    }
-
-    let target_triple = resolve_remote_target_triple(host, environment).await?;
-    let binary_path =
-        crate::ipc::run_blocking(move || resolve_bundled_helper_binary(&target_triple)).await?;
-
-    crate::ssh::helper_setup::install(host, environment, &location, &binary_path).await?;
-    crate::ssh::helper_setup::ensure_started(host, environment, &location).await?;
-    Ok(location)
 }
 
 #[cfg(feature = "desktop")]
@@ -1789,6 +1692,7 @@ pub async fn cmd_ssh_sync_tailscale<R: Runtime>(
     }
 }
 
+#[cfg(feature = "desktop")]
 async fn sync_tailscale_peers(
     path: PathBuf,
     status: crate::remote::discovery::tailscale::TailscaleSshStatus,
@@ -1873,7 +1777,7 @@ where
                 reachable: false,
                 last_error: Some(diagnostic.message.clone()),
                 environment: None,
-                helper: Some(crate::ssh::helper_setup::HelperProbeState::Unknown),
+                helper: Some(TargetSetupState::Unknown),
                 diagnostic: Some(diagnostic),
                 checked_at: now_millis(),
             };
@@ -1944,6 +1848,7 @@ where
 //
 // `None` means the file could not be read at all, which is not the same as "the user has no
 // aliases": pruning config rows against an unreadable file would erase every imported alias.
+#[cfg(feature = "desktop")]
 fn system_ssh_config_for_sync() -> Option<Vec<SshHost>> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let text = std::fs::read_to_string(PathBuf::from(home).join(".ssh/config")).ok()?;
@@ -1953,6 +1858,7 @@ fn system_ssh_config_for_sync() -> Option<Vec<SshHost>> {
     ))
 }
 
+#[cfg(feature = "desktop")]
 async fn sync_tailscale_target(
     host: SshHost,
     os: Option<String>,
@@ -1968,7 +1874,7 @@ async fn sync_tailscale_target(
                 reachable: false,
                 last_error: Some("Unsupported Tailscale peer operating system".into()),
                 environment: None,
-                helper: Some(crate::ssh::helper_setup::HelperProbeState::Unknown),
+                helper: Some(TargetSetupState::Unknown),
                 diagnostic: Some(
                     IpcError::new(
                         IpcErrorCode::Unsupported,
@@ -1986,9 +1892,13 @@ async fn sync_tailscale_target(
     sync_tailscale_target_with(
         host,
         move || async move { crate::ssh::runtime::detect_for(&probe_host, platform).await },
-        move |environment| async move {
-            let location = ensure_qualified_ssh_helper(&provision_host, &environment).await?;
-            crate::ssh::helper_setup::ensure_started(&provision_host, &environment, &location).await
+        // A target is ready once it runs an attach-capable Ferryx daemon; its panes open there.
+        // Nothing is installed on it from here.
+        move |_environment| async move {
+            crate::ssh::daemon_route::require_daemon(
+                &provision_host.id,
+                crate::ssh::daemon_probe::probe(&provision_host).await?,
+            )
         },
     )
     .await
@@ -2020,14 +1930,14 @@ where
         }
     };
     let helper = match provision(environment.clone()).await {
-        Ok(()) => Some(crate::ssh::helper_setup::HelperProbeState::Installed),
+        Ok(()) => Some(TargetSetupState::Installed),
         Err(error) => {
             return Ok(SshTargetSummary {
                 host,
                 reachable: true,
                 last_error: Some(error.message.clone()),
                 environment: Some(environment),
-                helper: Some(crate::ssh::helper_setup::HelperProbeState::Unknown),
+                helper: Some(TargetSetupState::Unknown),
                 diagnostic: Some(error),
                 checked_at: now_millis(),
             });
@@ -2273,87 +2183,31 @@ fn tailnet_host_matches(
         && host.hostname.eq_ignore_ascii_case(short_dns)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The "Installing Ferryx" state of the SSH host behind a workspace: `phase` is `installing`
+/// or `starting` while the daemon installs Ferryx there for a pane it is opening.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelperUpdateState {
-    pub installed: bool,
-    pub remote_version: Option<String>,
-    pub bundled_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bundled_path: Option<PathBuf>,
-    /// Backend-computed upgrade decision so the UI never re-implements version
-    /// comparison. `None` when no probe ran (runtime detection failed) or no
-    /// bundled version is known.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decision: Option<crate::ssh::helper_setup::HelperUpgradeDecision>,
+    pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 #[cfg(feature = "desktop")]
-#[tauri::command]
-pub async fn cmd_ssh_provision_helper(
-    host: SshHost,
-    local_binary: PathBuf,
-) -> Result<crate::ssh::helper_setup::HelperLocation, IpcError> {
-    let environment = crate::ssh::runtime::detect(&host).await?;
-    crate::ssh::helper_setup::provision_qualified(
-        &host,
-        &environment,
-        &local_binary,
-        crate::ssh::helper_runtime::process::HELPER_VERSION,
-    )
-    .await
-}
-
-#[cfg(feature = "desktop")]
+/// Whether the daemon is installing Ferryx on the SSH host of `workspace_id` right now.
 #[tauri::command]
 pub async fn cmd_ssh_helper_update_state<R: Runtime>(
     app: AppHandle<R>,
-    host: SshHost,
+    daemon_client: tauri::State<'_, std::sync::Arc<crate::daemon::client::DaemonClient>>,
+    workspace_id: String,
 ) -> Result<HelperUpdateState, IpcError> {
-    let bundled_ver = bundled_helper_version(&app);
-
-    let env = match crate::ssh::runtime::detect(&host).await {
-        Ok(e) => e,
-        Err(_) => {
-            return Ok(HelperUpdateState {
-                installed: false,
-                remote_version: None,
-                bundled_version: bundled_ver,
-                bundled_path: None,
-                // No probe ran: claim nothing actionable, matching the honest tri-state.
-                decision: None,
-            });
-        }
-    };
-
-    let probe = crate::ssh::helper_setup::probe_ready(&host, &env).await;
-    let installed = probe == crate::ssh::helper_setup::HelperProbeState::Installed;
-
-    let remote_version = if installed {
-        crate::ssh::helper_setup::installed_version(&host, &env).await
-    } else {
-        None
-    };
-
-    let bundled_path = match resolve_remote_target_triple(&host, &env).await {
-        Ok(triple) => bundled_helper_path(&app, &triple).ok(),
-        Err(_) => None,
-    };
-
-    let decision = bundled_ver.as_deref().map(|bundled| {
-        crate::ssh::helper_setup::decide_helper_upgrade(
-            installed,
-            remote_version.as_deref(),
-            bundled,
-        )
-    });
-
+    let store = get_ssh_store_path(&app)?;
+    let (_, host) =
+        run_blocking(move || crate::ssh::projects::resolve(&store, &workspace_id)).await?;
+    let phase = daemon_client.ssh_install_progress(host.id.clone()).await?;
     Ok(HelperUpdateState {
-        installed,
-        remote_version,
-        bundled_version: bundled_ver,
-        decision,
-        bundled_path,
+        host_id: host.id,
+        phase,
     })
 }
 
@@ -2857,10 +2711,18 @@ Host dev-box
         error.details.as_ref().and_then(|details| details.get(key))
     }
 
+    fn account_install_command(origin: &str) -> String {
+        node_install_command(
+            crate::ssh::runtime::RemoteExecutor::Sh,
+            origin,
+            NodeInstallMode::Account,
+        )
+    }
+
     #[test]
     fn node_install_command_never_contains_the_key() {
         let origin = validate_install_origin("https://ferryx.dev/").expect("https origin");
-        let command = node_install_command(&origin);
+        let command = account_install_command(&origin);
         assert!(!command.contains(TEST_KEY));
         assert!(!command.contains("fxk_"));
         assert!(command.contains("--key-stdin --json"));
@@ -2873,12 +2735,111 @@ Host dev-box
     #[test]
     fn node_install_command_quotes_the_origin() {
         let origin = validate_install_origin("https://ferryx.dev").expect("https origin");
-        let command = node_install_command(&origin);
+        let command = account_install_command(&origin);
         assert!(command.contains("FERRYX_ORIGIN='https://ferryx.dev' sh"));
         assert!(command.contains("curl -fsSL 'https://ferryx.dev/install.sh'"));
         let tricky = "https://ex.test/a'b";
-        let quoted = node_install_command(tricky);
+        let quoted = account_install_command(tricky);
         assert!(quoted.contains("FERRYX_ORIGIN='https://ex.test/a'\\''b' sh"));
+    }
+
+    fn decode_powershell(command: &str) -> String {
+        use base64::Engine as _;
+        let encoded = command.rsplit(' ').next().expect("encoded command");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64");
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        String::from_utf16(&units).expect("utf-16")
+    }
+
+    #[test]
+    fn daemon_install_command_sh_pins_the_version_without_an_account() {
+        let command = node_install_command(
+            crate::ssh::runtime::RemoteExecutor::Sh,
+            "https://relay.ferryx.dev",
+            NodeInstallMode::DaemonOnly {
+                version: "2026.1216.1",
+            },
+        );
+        assert!(command.contains("curl -fsSL 'https://relay.ferryx.dev/install.sh'"));
+        assert!(command.contains("wget -qO"));
+        assert!(command.contains(
+            "FERRYX_ORIGIN='https://relay.ferryx.dev' FERRYX_VERSION='2026.1216.1' \
+             FERRYX_INSTALL_DIR=\"$HOME/.ferryx/bin\" sh \"$tmp\" --no-up </dev/null"
+        ));
+        // No curl and no wget is the download stage, like a failed fetch.
+        assert!(command.contains("else echo 'ferryx: curl or wget is required' >&2; exit 97; fi"));
+        for absent in ["--key", "--json", "FERRYX_INSTALL_KEY", " up", "fxk_"] {
+            assert!(!command.contains(absent), "{absent}");
+        }
+    }
+
+    #[test]
+    fn daemon_install_command_powershell_runs_install_ps1_without_an_account() {
+        for executor in [
+            crate::ssh::runtime::RemoteExecutor::Powershell,
+            crate::ssh::runtime::RemoteExecutor::Pwsh,
+        ] {
+            let command = node_install_command(
+                executor,
+                "https://ex.test/a'b",
+                NodeInstallMode::DaemonOnly {
+                    version: "2026.1216.1",
+                },
+            );
+            assert!(command.contains(" -EncodedCommand "));
+            let script = decode_powershell(&command);
+            assert!(script.contains("-Uri 'https://ex.test/a''b/install.ps1'"));
+            assert!(script.contains("exit 97"));
+            assert!(script.contains("$env:FERRYX_ORIGIN='https://ex.test/a''b';"));
+            assert!(script.contains("$env:FERRYX_VERSION='2026.1216.1';"));
+            assert!(script
+                .contains("$env:FERRYX_INSTALL_DIR=(Join-Path $env:USERPROFILE '.ferryx\\bin');"));
+            assert!(
+                script.contains("& ([scriptblock]::Create([string]$s)) -NoUp; exit $LASTEXITCODE")
+            );
+            assert!(!script.contains("-KeyStdin") && !script.contains("FERRYX_INSTALL_KEY"));
+        }
+        let account = decode_powershell(&node_install_command(
+            crate::ssh::runtime::RemoteExecutor::Pwsh,
+            "https://relay.ferryx.dev",
+            NodeInstallMode::Account,
+        ));
+        assert!(account.contains("-KeyStdin -Json"));
+        assert!(!account.contains("FERRYX_VERSION"));
+    }
+
+    #[test]
+    fn daemon_install_pins_the_desktop_version_in_the_installer_grammar() {
+        let version = node_install_version();
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        assert!(version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())));
+    }
+
+    #[test]
+    fn service_failure_after_install_is_the_service_stage() {
+        let error = node_install_failure_at(
+            IpcError::new(IpcErrorCode::IoError, "failed").with_details(serde_json::json!({
+                "stage": "execution",
+                "exitCode": 1,
+                "stderr": "service install failed",
+            })),
+            "",
+            "service",
+        );
+        assert_eq!(node_install_code(&error), Some(SSH_NODE_INSTALL_FAILED));
+        assert_eq!(
+            detail(&error, "stage").and_then(|v| v.as_str()),
+            Some("service")
+        );
     }
 
     #[test]

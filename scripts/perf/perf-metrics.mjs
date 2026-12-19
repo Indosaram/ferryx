@@ -6,7 +6,7 @@
 const MIB = 1024 * 1024;
 
 export const RESULT_SCHEMA_VERSION = 1;
-export const SCENARIOS = Object.freeze(['idle', 'busy', 'helper', 'gui']);
+export const SCENARIOS = Object.freeze(['idle', 'busy', 'gui']);
 /** Every per-process metric in result.json, in the order summary.md prints them. */
 export const METRICS = Object.freeze([
   'cpuPctAvg',
@@ -420,10 +420,7 @@ export function baselineMismatches(baseline, current) {
   const problems = [];
   if (baseline?.platform !== current.platform) problems.push(`platform ${baseline?.platform} != ${current.platform}`);
   if (baseline?.scenario !== current.scenario) problems.push(`scenario ${baseline?.scenario} != ${current.scenario}`);
-  const keys = current.scenario === 'helper'
-    ? ['minutes', 'bytesPerTick', 'ptys', 'dagSubs']
-    : ['sessions', 'minutes', 'bytesPerTick', 'keeper'];
-  for (const key of keys) {
+  for (const key of ['sessions', 'minutes', 'bytesPerTick', 'keeper']) {
     const before = baseline?.params?.[key];
     const now = current.params?.[key];
     if (before !== now) problems.push(`params.${key} ${JSON.stringify(before)} != ${JSON.stringify(now)}`);
@@ -455,8 +452,6 @@ const sumRoles = (result, roles, metric) => {
  * The machine-checkable rows of the plan's `## Success criteria` table for one result:
  *   IS-1 idle:  daemon wakeupsPerSec <= 2, daemon childForks == 0, keeper cpuPctAvg <= 0.02,
  *               tunnelSidecarWrites == 0                       (row run: --sessions 20 --minutes 10)
- *   IS-1/IS-7 helper: helper cpuPctAvg <= 0.05 (idle only); helper threadsMax <= 12 on unix
- *               (row run: 40 PTYs, 4 DAG subscriptions, 10 minutes)
  *   IS-2 busy:  daemon+keeper cpuSecPerMiBOut <= 60% of baseline           (--sessions 50, baseline)
  *   IS-2 gui:   daemon+keeper+gui cpuSecPerMiBOut <= 60% of baseline       (gui --bytes-per-tick, --sessions 50, baseline)
  *   IS-3 busy:  daemon+keeper footprintMiBMax <= 70% of baseline          (--sessions 50 --minutes 10)
@@ -467,7 +462,6 @@ const sumRoles = (result, roles, metric) => {
  */
 export const GATE_ROWS = Object.freeze({
   idle: { sessions: 20, minutes: 10 },
-  helper: { ptys: 40, dagSubs: 4, minutes: 10 },
   busy: { sessions: 50, minutes: 10 },
   gui: { sessions: 50 },
 });
@@ -482,7 +476,7 @@ function shortfall(params, need) {
   return missing;
 }
 
-export function evaluateIsGates(result, baseline = null, platform = result.platform ?? '') {
+export function evaluateIsGates(result, baseline = null) {
   const gates = [];
   const params = result.params ?? {};
   const rows = GATE_ROWS[result.scenario] ?? {};
@@ -493,7 +487,6 @@ export function evaluateIsGates(result, baseline = null, platform = result.platf
   };
   const skip = (gate, detail) => gates.push({ gate, status: 'skipped', detail });
   const metric = (role, name) => result.processes?.[role]?.[name] ?? null;
-  const unix = !String(platform).startsWith('win32');
   if (result.scenario === 'idle') {
     const wake = metric('daemon', 'wakeupsPerSec');
     add('IS-1 daemon.wakeupsPerSec <= 2', wake !== null && wake <= 2, `${wake}`);
@@ -506,16 +499,6 @@ export function evaluateIsGates(result, baseline = null, platform = result.platf
       skip('IS-1 keeper.cpuPctAvg <= 0.02', 'no keeper in this run (every PTY is daemon-owned)');
     }
     add('IS-1/IS-5 tunnelSidecarWrites == 0', result.tunnelSidecarWrites === 0, `${result.tunnelSidecarWrites}`);
-  } else if (result.scenario === 'helper') {
-    const cpu = metric('helper', 'cpuPctAvg');
-    if ((params.bytesPerTick ?? 0) > 0) skip('IS-1/IS-7 helper.cpuPctAvg <= 0.05', 'not idle (--bytes-per-tick > 0)');
-    else add('IS-1/IS-7 helper.cpuPctAvg <= 0.05', cpu !== null && cpu <= 0.05, `${cpu}`);
-    if (unix) {
-      const threads = metric('helper', 'threadsMax');
-      add('IS-7 helper.threadsMax <= 12 (unix)', threads !== null && threads <= 12, `${threads}`);
-    } else {
-      skip('IS-7 helper.threadsMax <= 12 (unix)', 'Windows keeps one ConPTY reader thread per PTY');
-    }
   } else if (result.scenario === 'busy') {
     if (!baseline) {
       skip('IS-2 cpuSecPerMiBOut <= 60% of baseline', 'needs --compare <baseline.json>');

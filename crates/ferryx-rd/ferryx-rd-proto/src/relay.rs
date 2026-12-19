@@ -66,13 +66,31 @@ pub fn relay_host_id_ok(host_id: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
+/// Domain prefix of the host registration token. Host ids never contain `:`
+/// (`relay_host_id_ok`), so no connect token can equal a registration token.
+const RELAY_REGISTER_DOMAIN: &[u8] = b"register:";
+
+/// Token a client presents to connect to `host_id` (`RelayControl::Connect`).
+/// It cannot register that host: registration needs `relay_register_token`.
 #[must_use]
 pub fn relay_token(secret: &[u8], host_id: &str) -> String {
+    hmac_hex(secret, &[host_id.as_bytes()])
+}
+
+/// Token a host presents to register `host_id` (`RelayControl::Register`).
+#[must_use]
+pub fn relay_register_token(secret: &[u8], host_id: &str) -> String {
+    hmac_hex(secret, &[RELAY_REGISTER_DOMAIN, host_id.as_bytes()])
+}
+
+fn hmac_hex(secret: &[u8], parts: &[&[u8]]) -> String {
     let mut mac = match HmacSha256::new_from_slice(secret) {
         Ok(m) => m,
         Err(_) => return String::new(),
     };
-    mac.update(host_id.as_bytes());
+    for part in parts {
+        mac.update(part);
+    }
     let result = mac.finalize().into_bytes();
     const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -85,11 +103,17 @@ pub fn relay_token(secret: &[u8], host_id: &str) -> String {
 
 #[must_use]
 pub fn relay_token_matches(secret: &[u8], host_id: &str, presented: &str) -> bool {
-    if presented.len() != 64 {
-        return false;
-    }
-    let expected = relay_token(secret, host_id);
-    if expected.len() != 64 {
+    token_eq(&relay_token(secret, host_id), presented)
+}
+
+#[must_use]
+pub fn relay_register_token_matches(secret: &[u8], host_id: &str, presented: &str) -> bool {
+    token_eq(&relay_register_token(secret, host_id), presented)
+}
+
+/// Constant-time comparison of a presented hex token against the expected one.
+fn token_eq(expected: &str, presented: &str) -> bool {
+    if presented.len() != 64 || expected.len() != 64 {
         return false;
     }
     let mut diff = 0u8;
@@ -165,15 +189,36 @@ pub fn decode_relay_frame(input: &[u8]) -> Result<RelayFrame, CodecError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayControl {
-    Register { host_id: String, token: String },
-    Registered { host_id: String },
-    Connect { host_id: String, token: String },
-    Incoming { session_id: String },
-    Accept { session_id: String },
+    Register {
+        host_id: String,
+        token: String,
+    },
+    Registered {
+        host_id: String,
+    },
+    Connect {
+        host_id: String,
+        token: String,
+    },
+    Incoming {
+        session_id: String,
+    },
+    Accept {
+        session_id: String,
+    },
     Connected,
     Ping,
     Pong,
-    Error { code: String, message: String },
+    Error {
+        code: String,
+        message: String,
+    },
+    /// Either side ends one relayed session: the host when it could not open or
+    /// lost its local stream, the relay when the client went away.
+    SessionClosed {
+        session_id: String,
+        reason: String,
+    },
 }
 
 pub type RelayControlMessage = RelayControl;
@@ -205,6 +250,18 @@ mod tests {
         assert!(!relay_token_matches(wrong_secret, host_id, &token));
         assert!(!relay_token_matches(secret, "host-2", &token));
         assert!(!relay_token_matches(secret, host_id, "invalid-token"));
+    }
+
+    #[test]
+    fn register_and_connect_tokens_are_role_separated() {
+        let secret = b"test-secret";
+        let register = relay_register_token(secret, "host-1");
+        let connect = relay_token(secret, "host-1");
+        assert_eq!(register.len(), 64);
+        assert_ne!(register, connect);
+        assert!(relay_register_token_matches(secret, "host-1", &register));
+        assert!(!relay_register_token_matches(secret, "host-1", &connect));
+        assert!(!relay_token_matches(secret, "host-1", &register));
     }
 
     #[test]
@@ -276,6 +333,10 @@ mod tests {
             RelayControl::Error {
                 code: "host_not_found".to_string(),
                 message: "Host not found".to_string(),
+            },
+            RelayControl::SessionClosed {
+                session_id: "sess-1".to_string(),
+                reason: "local stream closed".to_string(),
             },
         ];
 

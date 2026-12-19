@@ -197,7 +197,8 @@ pub(crate) fn hook_command_for(exe: &str, windows: bool, agent: &str, event: &st
 }
 
 /// The reporter a hook command names: its executable and the platform of the host it runs on.
-/// Locally that is this daemon's own executable; for an SSH host it is the staged remote helper.
+/// Ferryx installs hooks only locally, so that is this daemon's own executable; an SSH target's
+/// daemon installs its own hooks the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reporter {
     pub exe: String,
@@ -242,9 +243,10 @@ fn ferryx_command_event<'a>(command: &'a str, agent: &str) -> Option<&'a str> {
     // Split on both separators: the desktop recognises entries it wrote for a remote host of the
     // other platform, and `Path` only knows this one's.
     let name = exe.rsplit(['/', '\\']).next()?;
-    // `ferryx-daemon.exe` is the staged Windows daemon; `ferryx-remote-helper` is the reporter
-    // the SSH integration installs on a remote host (`ssh/remote_hooks.rs`); it runs the same
-    // `agent-hook` code.
+    // `ferryx-daemon.exe` is the staged Windows daemon. `ferryx-remote-helper` is the reporter
+    // earlier releases installed on SSH hosts; it stays recognised so removing the integration
+    // (`ssh/remote_hooks.rs`) still strips those entries.
+    // Remove in the release after remove-ssh-remote-helper.
     matches!(
         name,
         "ferryx"
@@ -938,7 +940,8 @@ fn strip_for(shape: HookShape) -> Option<StripShape> {
 
 /// The text an install leaves in a settings file whose current text is `existing` (`None` when
 /// the file is absent), or `None` when the file must stay as it is. The same merge
-/// [`install_hooks_into`] applies, on text, so the SSH integration can run it for a remote file.
+/// [`install_hooks_into`] applies, on text. Only the SSH legacy-install test fixture uses it.
+#[cfg(test)]
 pub(crate) fn merged_settings_text(
     shape: HookShape,
     agent: &str,

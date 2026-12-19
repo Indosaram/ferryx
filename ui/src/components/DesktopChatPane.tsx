@@ -4,6 +4,8 @@ import type { MobileChatComposerHandle } from "../remote/chat/MobileChatComposer
 import { ReferencePromptCard } from "../remote/chat/ReferencePromptCard";
 import type { DesktopChatIdentity, DesktopChatTransport } from "../lib/desktopChat";
 import { useDesktopChat, type DesktopChatFileStaging } from "../lib/desktopChatLane";
+import { chatHostRefusalOf } from "../lib/chatHostRefusal";
+import { ChatHostRefusalBanner } from "../remote/chat/ChatHostRefusalBanner";
 import { answerAttachSeam, composerControlsFromCapabilities } from "../remote/chat/workspace/seams";
 import { referenceTargetKey } from "../remote/chat/referenceTypes";
 import { referenceAnswerAttachmentStore } from "../remote/chat/promptAttach/referencePromptAttach";
@@ -107,6 +109,14 @@ export function DesktopChatPane({
   // are content hashes, so without it the same question asked in two panes would share one
   // answer set. Null before the lane has a target, and then the card keys per upload callback.
   const answerScope = lane.target === null ? null : referenceTargetKey(lane.target);
+  // A file refusal that names the owning host is shown in the host banner, not twice.
+  const attachError = lane.attachError !== null && chatHostRefusalOf(lane.attachError) === null
+    ? lane.attachError.message
+    : null;
+
+  // A host that refuses the very first read leaves nothing to chat in: the pane shows the refusal
+  // alone (with Retry / View terminal) rather than an empty transcript and a composer under it.
+  const refusedBeforeHistory = lane.hostRefusal !== null && !lane.historyLoaded;
 
   // The pane's requests resolved: the answer sets staged under it belong to a question the
   // thread has moved past, so they are pruned rather than kept for a card that will not return.
@@ -144,55 +154,66 @@ export function DesktopChatPane({
       className={className ?? "flex h-full min-h-0 w-full flex-col"}
     >
       {/* DesktopReferenceChatKind currently omits file staging; show attach only when a caller supplies fileStaging. */}
-      <MobileChatWorkspace
-        active={paneActive}
-        showAttachments={fileStaging !== undefined}
-        stagedFiles={lane.stagedFiles}
-        onAttachFiles={(files, caret) => void lane.attachFiles(files, caret)}
-        onRemoveStagedFile={(attachmentId) => void lane.removeStagedFile(attachmentId)}
-        attaching={lane.attaching}
-        attachError={lane.attachError?.message ?? null}
-        headerTitle={title ?? "Chat"}
-        headerSubtitle={session.cwd}
-        worktreeLabel={worktreeLabel}
-        agentType={session.agentType ?? null}
-        onOpenTerminal={onViewTerminal}
-        messages={lane.messages}
-        warnings={lane.warnings}
-        isRunning={lane.isRunning}
-        activityState={lane.isRunning && lane.prompt === null ? "thinking" : "idle"}
-        onSendMessage={lane.send}
-        voiceConversation={voiceConversation}
-        onStopExecution={() => void lane.stop()}
-        pageDisclosure={lane.pageDisclosure}
-        hasOlderPage={lane.hasOlderPage}
-        loadedOlder={lane.loadedOlder}
-        olderState={lane.olderState}
-        onLoadOlder={() => void lane.loadOlder()}
-        draft={lane.draft}
-        onDraftChange={lane.setDraft}
-        draftUnsaved={lane.draftUnsaved}
-        promptCard={promptCard}
-        composerHandleRef={composerRef}
-        composerWarning={lane.composerWarning}
-        composerWarningAction={lane.composerWarningAction}
-        composerPlaceholder={lane.composerPlaceholder}
-        composerCapabilities={derivedControls.capabilities}
-        chipSources={derivedControls.chipSources}
-        permissionControl={derivedControls.permissionControl}
-        executionModeControl={derivedControls.executionModeControl}
-        thinkingControl={derivedControls.thinkingControl}
-        onInterrupt={() => void lane.stop()}
-        sentPrompts={sentPrompts}
-        toolCallVisibility={toolCallVisibility}
-        announceLevel={announceLevel}
-        onSaveImage={onSaveImage ?? imageActions.onSaveImage}
-        onCopyImage={onCopyImage ?? imageActions.onCopyImage}
-        onOpenFile={onOpenFile}
-        onOpenExternal={onOpenExternal}
-        disabled={lane.exited || lane.target === null}
-        dictationSuspended={!visible}
-      />
+      {lane.hostRefusal !== null ? (
+        <ChatHostRefusalBanner
+          refusal={lane.hostRefusal}
+          onRetry={() => void lane.retryHost()}
+          onShowTerminal={onViewTerminal}
+        />
+      ) : null}
+      {refusedBeforeHistory ? null : (
+        <div className="min-h-0 flex-1">
+          <MobileChatWorkspace
+            active={paneActive}
+            showAttachments={fileStaging !== undefined}
+            stagedFiles={lane.stagedFiles}
+            onAttachFiles={(files, caret) => void lane.attachFiles(files, caret)}
+            onRemoveStagedFile={(attachmentId) => void lane.removeStagedFile(attachmentId)}
+            attaching={lane.attaching}
+            attachError={attachError}
+            headerTitle={title ?? "Chat"}
+            headerSubtitle={session.cwd}
+            worktreeLabel={worktreeLabel}
+            agentType={session.agentType ?? null}
+            onOpenTerminal={onViewTerminal}
+            messages={lane.messages}
+            warnings={lane.warnings}
+            isRunning={lane.isRunning}
+            activityState={lane.isRunning && lane.prompt === null ? "thinking" : "idle"}
+            onSendMessage={lane.send}
+            voiceConversation={voiceConversation}
+            onStopExecution={() => void lane.stop()}
+            pageDisclosure={lane.pageDisclosure}
+            hasOlderPage={lane.hasOlderPage}
+            loadedOlder={lane.loadedOlder}
+            olderState={lane.olderState}
+            onLoadOlder={() => void lane.loadOlder()}
+            draft={lane.draft}
+            onDraftChange={lane.setDraft}
+            draftUnsaved={lane.draftUnsaved}
+            promptCard={promptCard}
+            composerHandleRef={composerRef}
+            composerWarning={lane.composerWarning}
+            composerWarningAction={lane.composerWarningAction}
+            composerPlaceholder={lane.composerPlaceholder}
+            composerCapabilities={derivedControls.capabilities}
+            chipSources={derivedControls.chipSources}
+            permissionControl={derivedControls.permissionControl}
+            executionModeControl={derivedControls.executionModeControl}
+            thinkingControl={derivedControls.thinkingControl}
+            onInterrupt={() => void lane.stop()}
+            sentPrompts={sentPrompts}
+            toolCallVisibility={toolCallVisibility}
+            announceLevel={announceLevel}
+            onSaveImage={onSaveImage ?? imageActions.onSaveImage}
+            onCopyImage={onCopyImage ?? imageActions.onCopyImage}
+            onOpenFile={onOpenFile}
+            onOpenExternal={onOpenExternal}
+            disabled={lane.exited || lane.target === null}
+            dictationSuspended={!visible}
+          />
+        </div>
+      )}
     </div>
   );
 }

@@ -123,3 +123,52 @@ fn recover_deleted_project_only_from_unique_ready_same_host_path() {
         None
     );
 }
+
+fn stored(host: &str, remote: &str) -> Project {
+    let metadata: m::Project = serde_json::from_value(serde_json::json!({
+        "workspaceId": remote,
+        "repoRoot": format!("/repo/{remote}"),
+        "gitRoot": null,
+        "gitCommonDir": null,
+        "gitRemote": null,
+        "gitBranch": null,
+        "gitHead": null,
+        "availability": "ready",
+        "revision": "1"
+    }))
+    .unwrap();
+    project(host, metadata)
+}
+
+#[test]
+fn concurrent_saves_keep_every_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let savers: Vec<_> = (0..8)
+        .map(|n| {
+            let dir = dir.path().to_path_buf();
+            let start = std::sync::Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                save_stored_project(&dir, stored("host-a", &format!("ws-{n}"))).unwrap();
+            })
+        })
+        .collect();
+    for saver in savers {
+        saver.join().unwrap();
+    }
+    assert_eq!(read_stored_projects(dir.path()).unwrap().len(), 8);
+}
+
+#[test]
+fn a_corrupt_store_is_an_error_and_is_left_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(store_path(dir.path()), b"{not json").unwrap();
+    assert!(read_stored_projects(dir.path()).is_err());
+    assert!(save_stored_project(dir.path(), stored("host-a", "ws-new")).is_err());
+    assert_eq!(
+        std::fs::read(store_path(dir.path())).unwrap(),
+        b"{not json",
+        "a failed save must not replace the projects already stored"
+    );
+}

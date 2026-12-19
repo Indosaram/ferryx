@@ -24,6 +24,44 @@ fn served_session_cwd_falls_back_when_the_stored_value_is_probe_output() {
     );
 }
 
+#[tokio::test]
+async fn an_agent_the_daemon_saw_exit_is_no_longer_the_panes_agent() {
+    // Given the process table sighted `claude` in a pane, then the pane's agent is `claude`;
+    // when the daemon sees that process leave, then the pane has no agent (the retained frame
+    // still carries the old name) and the release is reported.
+    let root = tempfile::tempdir().unwrap();
+    let owner = DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    );
+    let service = owner.session_service.clone();
+    let hub = service.agent_state_hub();
+    let publish = |origin| {
+        hub.publish_canonical(crate::daemon::agent_state::AgentState {
+            session_id: "pty-agent".into(),
+            state: "idle".into(),
+            agent: Some("claude".into()),
+            provider_session: None,
+            detail: None,
+            origin,
+            outcome: None,
+            kind: None,
+        });
+    };
+    publish(crate::daemon::protocol::AgentStateOrigin::ProcessObserved);
+    assert_eq!(
+        service.session_agent_type("pty-agent").as_deref(),
+        Some("claude")
+    );
+    assert!(!service.session_agent_released("pty-agent"));
+
+    publish(crate::daemon::protocol::AgentStateOrigin::ProcessReleased);
+    assert_eq!(service.session_agent_type("pty-agent"), None);
+    assert!(service.session_agent_released("pty-agent"));
+    drop(service);
+    drop(owner);
+}
+
 #[cfg(target_os = "macos")]
 #[path = "session_service_crash_tests.rs"]
 mod crash;
@@ -340,6 +378,7 @@ fn request(workspace: String) -> CreateSessionRequest {
         inherit_from_session_id: None,
         cwd_relative: None,
         startup: Startup::Shell,
+        shell: None,
     }
 }
 
@@ -544,6 +583,54 @@ async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_o
     else {
         panic!("the close is journaled as completed, not left pending or unknown");
     };
+    drop(service);
+    drop(owner);
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
+}
+
+/// The SSH machine's shell setting reaches the target's daemon in `shell`, and the pane runs that
+/// program instead of the host's default shell.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_machine_create_with_a_shell_runs_that_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, owner, mut request) = fixture().await;
+    let service = owner.session_service.clone();
+    let program = root.path().join("chosen shell");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nprintf 'CHOSEN-%s\\n' SHELL\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    request.shell = Some(program.to_string_lossy().into_owned());
+    let id = service
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            target(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
+        .await
+        .expect("the pane spawns with the chosen shell");
+    let (mut output, mut events) = service.terminal_service.attach(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !String::from_utf8_lossy(&output).contains("CHOSEN-SHELL") {
+            match events.recv().await {
+                Ok(chunk) => output.extend_from_slice(&chunk.bytes),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(error) => panic!("pane output ended: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the pane runs the shell the request named");
+    service.terminal_service.close_session(&id).await.unwrap();
+    service.wait_machine_lifecycle(&id).await.unwrap();
     drop(service);
     drop(owner);
     tokio::task::spawn_blocking(move || root.close().unwrap())
@@ -1465,7 +1552,9 @@ async fn a_session_has_exactly_one_daemon_engine_after_attach() {
         .await
         .expect("the metadata owner ran")
         .unwrap();
-    let (attachment, _) = hub.subscribe_with_screen_mirror(&session_id, None).unwrap();
+    let (attachment, _, _) = hub
+        .subscribe_with_screen_mirror_for_owner(&session_id, None, false)
+        .unwrap();
     drop(attachment);
     let mut subscriber = crate::remote::mirror::GridSubscriber::new(120, 40);
     hub.grid_frame(&session_id, &mut subscriber).unwrap();
@@ -2053,7 +2142,6 @@ async fn projector_child_spawn(
                 rows,
                 shell: None,
             },
-            None,
             None,
         )
         .await

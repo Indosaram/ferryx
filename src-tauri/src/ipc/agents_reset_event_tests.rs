@@ -54,6 +54,7 @@ async fn reset_scenario(succeeds: bool) {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         },

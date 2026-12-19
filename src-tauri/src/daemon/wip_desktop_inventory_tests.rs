@@ -68,8 +68,6 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
             &request.workspace_id,
             crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
             None,
-            #[cfg(test)]
-            None,
         )
         .await
         .expect("desktop GUI spawn");
@@ -399,8 +397,6 @@ async fn desktop_gui_session_lifecycle_machine_events() {
             "desktop-gui-event-req",
             &request.workspace_id,
             crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
-            None,
-            #[cfg(test)]
             None,
         )
         .await

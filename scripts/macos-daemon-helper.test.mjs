@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
   HELPER_BUNDLE_ID,
+  HELPER_BUNDLE_NAME,
+  HELPER_EXECUTABLE,
+  assembleDaemonBundleFromBinary,
   assembleDaemonHelper,
   helperBundlePath,
   helperExec,
@@ -188,82 +190,6 @@ test("assembleDaemonHelper + finalizeMacosBundle: signed helper inside a signed 
   }
 });
 
-test("finalizeMacosBundle: the sealed app verifies with the manifest refreshed from the signed helper bytes", (t) => {
-  if (skipUnlessMacos(t)) return;
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-manifest-seal-verify-"));
-  try {
-    const version = "2026.1118.2";
-    const appPath = createFixtureApp(tmp, version);
-    const helpersDir = join(appPath, "Contents", "Resources", "helpers", "aarch64-apple-darwin");
-    mkdirSync(helpersDir, { recursive: true });
-    copyFileSync("/usr/bin/true", join(helpersDir, "ferryx-remote-helper"));
-    const manifestPath = join(appPath, "Contents", "Resources", "helpers", "manifest.json");
-    // The staged manifest describes the unsigned helper, exactly as the staged
-    // resources ship it; signing the helper invalidates these values.
-    writeFileSync(
-      manifestPath,
-      JSON.stringify(
-        {
-          schemaVersion: 1,
-          helperVersion: version,
-          artifacts: [
-            {
-              target: "aarch64-apple-darwin",
-              filename: "ferryx-remote-helper",
-              sha256: "0".repeat(64),
-              byteLength: 1,
-            },
-          ],
-        },
-        null,
-        2,
-      ) + "\n",
-    );
-    const describesSignedHelper = () => {
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-      const artifact = manifest.artifacts[0];
-      const bytes = readFileSync(join(appPath, "Contents", "Resources", "helpers", artifact.target, artifact.filename));
-      return (
-        artifact.sha256 === createHash("sha256").update(bytes).digest("hex") &&
-        artifact.byteLength === bytes.length
-      );
-    };
-
-    const workspaceDir = join(tmp, "workspace");
-    mkdirSync(workspaceDir, { recursive: true });
-    const calls = [];
-    finalizeMacosBundle({
-      appPath,
-      dmgPath: null,
-      workspaceDir,
-      signingIdentity: "-",
-      notaryProfile: "FixtureProfile",
-      approveNotarization: false,
-      exec: fakeNotarizationExec(calls),
-    });
-
-    assert.equal(describesSignedHelper(), true, "the manifest is re-derived from the signed helper bytes");
-    assert.equal(
-      verifyStrict(appPath, { deep: true }).status,
-      0,
-      "the sealed app verifies, so the manifest rewrite landed before the seal",
-    );
-
-    // The old order wrote the manifest after the seal; reproduce that one write
-    // and the seal breaks exactly as Apple reported it for 2026.1118.2.
-    writeFileSync(manifestPath, `${readFileSync(manifestPath, "utf8")}\n`);
-    const tampered = verifyStrict(appPath);
-    assert.notEqual(tampered.status, 0, "a manifest write after the seal invalidates the app signature");
-    assert.match(
-      `${tampered.stdout}\n${tampered.stderr}`,
-      /manifest\.json/,
-      "codesign names the rewritten manifest as the modified file",
-    );
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
 test("assembleDaemonHelper: an app without entitlements records an empty file and signs without --entitlements", (t) => {
   if (skipUnlessMacos(t)) return;
   const tmp = mkdtempSync(join(tmpdir(), "ferryx-daemon-helper-noent-"));
@@ -288,6 +214,57 @@ test("assembleDaemonHelper: an app without entitlements records an empty file an
     assert.ok(!helperSign.includes("--entitlements"), "no entitlements are invented");
     assert.ok(!helperSign.includes("--timestamp"), "ad-hoc identity signs without a secure timestamp");
     assert.equal(verifyStrict(helper.helperPath).status, 0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("assembleDaemonBundleFromBinary: builds and signs a standalone Ferryx Daemon.app from a bare CLI binary", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-cli-daemon-helper-"));
+  try {
+    const cliBin = join(tmp, "ferryx-cli");
+    writeFileSync(cliBin, "mock-cli-binary");
+    const bundlePath = join(tmp, HELPER_BUNDLE_NAME);
+    const calls = [];
+    const mockExec = (cmd, args) => {
+      calls.push([cmd, ...args]);
+      return { stdout: "", stderr: "" };
+    };
+
+    const built = assembleDaemonBundleFromBinary({
+      executablePath: cliBin,
+      bundlePath,
+      version: "2026.1216.2",
+      identity: "Developer ID Application: Test (TEAM123456)",
+      exec: mockExec,
+    });
+
+    assert.equal(built.helperPath, bundlePath);
+    assert.equal(built.bundleId, HELPER_BUNDLE_ID);
+    assert.equal(built.version, "2026.1216.2");
+    assert.equal(readFileSync(join(bundlePath, "Contents", "MacOS", HELPER_EXECUTABLE), "utf8"), "mock-cli-binary");
+    const plist = readFileSync(join(bundlePath, "Contents", "Info.plist"), "utf8");
+    assert.match(plist, /<key>CFBundleIdentifier<\/key>\s*<string>com\.ferryx\.app\.daemon<\/string>/);
+    assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>2026\.1216\.2<\/string>/);
+    assert.deepEqual(calls, [[
+      "codesign",
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--sign",
+      "Developer ID Application: Test (TEAM123456)",
+      bundlePath,
+    ]]);
+
+    assert.throws(
+      () => assembleDaemonBundleFromBinary({ executablePath: cliBin, bundlePath, version: "1.0.0", identity: "", exec: mockExec }),
+      /requires a codesign identity/,
+    );
+    assert.throws(
+      () => assembleDaemonBundleFromBinary({ executablePath: cliBin, bundlePath, version: "", identity: "-", exec: mockExec }),
+      /requires a non-empty version/,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

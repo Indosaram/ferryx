@@ -16,13 +16,16 @@ pub const DIRECT_DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// How often [`spawn_liveness_watch`] sends its probe.
 const LIVENESS_PROBE_INTERVAL: Duration = Duration::from_millis(500);
-/// A connection whose peer acknowledged nothing for this long (or four RTTs, if longer) is
-/// closed as lost. The QUIC idle timeout alone takes 20 s, and longer still when only one
-/// direction is dropped, because the packets that still arrive keep resetting it.
+/// A connection whose peer acknowledged nothing for this long (or four RTTs, if longer) after a
+/// probe was sent is closed as lost. The QUIC idle timeout alone takes 20 s, and longer still
+/// when only one direction is dropped, because the packets that still arrive keep resetting it.
 pub const LIVENESS_DEADLINE: Duration = Duration::from_secs(2);
 /// How often the watch reads the connection's ACK count. Detection lands at most this much after
 /// the deadline.
 const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// A gap this long between two wakes of the watch means this process was not running (a stalled
+/// runtime, timer coalescing such as App Nap, a suspended machine), not that the peer was silent.
+const LIVENESS_STALL: Duration = Duration::from_secs(1);
 /// The probe datagram. Its first byte is not `DATAGRAM_WIRE_VERSION`, so every host that
 /// accepts datagrams drops it unread (`decode_datagram_frame`); it exists only to be ACKed.
 const LIVENESS_PROBE: &[u8] = &[0x00];
@@ -56,9 +59,68 @@ pub fn make_transport_config() -> Result<Arc<TransportConfig>, DirectTransportEr
     Ok(Arc::new(transport))
 }
 
+/// The verdict half of [`spawn_liveness_watch`], apart from the connection so it can be tested.
+///
+/// Silence is counted from the first probe that is still unanswered, never from the last ACK:
+/// only probes this watch sent can draw ACKs on an idle connection, so time in which no probe was
+/// out (the watch did not run, or the probe could not be sent) says nothing about the peer.
+#[derive(Debug)]
+struct LivenessClock {
+    acks: u64,
+    last_wake: tokio::time::Instant,
+    last_probe: Option<tokio::time::Instant>,
+    unanswered_since: Option<tokio::time::Instant>,
+}
+
+impl LivenessClock {
+    fn new(acks: u64, now: tokio::time::Instant) -> Self {
+        Self {
+            acks,
+            last_wake: now,
+            last_probe: None,
+            unanswered_since: None,
+        }
+    }
+
+    /// Records one wake. Returns how long the oldest unanswered probe has waited once that is at
+    /// least `deadline`: the peer is lost.
+    fn observe(
+        &mut self,
+        now: tokio::time::Instant,
+        acks: u64,
+        deadline: Duration,
+    ) -> Option<Duration> {
+        let stalled = now.duration_since(self.last_wake) >= LIVENESS_STALL;
+        self.last_wake = now;
+        if acks != self.acks {
+            self.acks = acks;
+            self.unanswered_since = None;
+            return None;
+        }
+        if stalled {
+            // The ACKs may be sitting unread behind the stall; ask again before judging.
+            self.unanswered_since = None;
+            self.last_probe = None;
+            return None;
+        }
+        let waited = now.duration_since(self.unanswered_since?);
+        (waited >= deadline).then_some(waited)
+    }
+
+    fn probe_due(&self, now: tokio::time::Instant) -> bool {
+        self.last_probe
+            .is_none_or(|at| now.duration_since(at) >= LIVENESS_PROBE_INTERVAL)
+    }
+
+    fn probe_sent(&mut self, now: tokio::time::Instant) {
+        self.last_probe = Some(now);
+        self.unanswered_since.get_or_insert(now);
+    }
+}
+
 /// Watches a direct connection from the client side and closes it once the peer stops
 /// acknowledging, so whoever awaits `closed()` falls back to the relay within
-/// [`LIVENESS_DEADLINE`] of the last ACK.
+/// [`LIVENESS_DEADLINE`] of the first unanswered probe.
 ///
 /// A probe datagram every [`LIVENESS_PROBE_INTERVAL`] guarantees an ACK-eliciting packet even
 /// while the client only receives: the QUIC keep-alive restarts on every received packet, so on
@@ -75,30 +137,30 @@ pub fn spawn_liveness_watch(connection: Connection) -> tokio::task::JoinHandle<(
         tokio::pin!(closed);
         let mut check = tokio::time::interval(LIVENESS_CHECK_INTERVAL);
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut acks = connection.stats().frame_rx.acks;
-        let mut heard = tokio::time::Instant::now();
-        let mut probed: Option<tokio::time::Instant> = None;
+        let mut clock = LivenessClock::new(
+            connection.stats().frame_rx.acks,
+            tokio::time::Instant::now(),
+        );
         loop {
-            let now = tokio::select! {
+            tokio::select! {
                 _ = &mut closed => return,
-                now = check.tick() => now,
-            };
-            let seen = connection.stats().frame_rx.acks;
-            if seen != acks {
-                acks = seen;
-                heard = now;
-            } else if now.duration_since(heard) >= LIVENESS_DEADLINE.max(connection.rtt() * 4) {
+                _ = check.tick() => {}
+            }
+            // The tick's own instant is when it was due, not when this task ran.
+            let now = tokio::time::Instant::now();
+            let deadline = LIVENESS_DEADLINE.max(connection.rtt() * 4);
+            if let Some(silent) = clock.observe(now, connection.stats().frame_rx.acks, deadline) {
                 tracing::info!(
-                    silent_ms = now.duration_since(heard).as_millis() as u64,
+                    silent_ms = silent.as_millis() as u64,
                     "direct path stopped acknowledging; closing it"
                 );
                 connection.close(VarInt::from_u32(LIVENESS_CLOSE_CODE), b"liveness lost");
                 return;
             }
-            if probed.is_none_or(|at| now.duration_since(at) >= LIVENESS_PROBE_INTERVAL) {
-                probed = Some(now);
-                if let Err(error) = connection.send_datagram(Bytes::from_static(LIVENESS_PROBE)) {
-                    tracing::debug!(%error, "direct liveness probe not sent");
+            if clock.probe_due(now) {
+                match connection.send_datagram(Bytes::from_static(LIVENESS_PROBE)) {
+                    Ok(()) => clock.probe_sent(now),
+                    Err(error) => tracing::debug!(%error, "direct liveness probe not sent"),
                 }
             }
         }
@@ -184,4 +246,95 @@ pub fn create_quic_endpoint(
     endpoint.set_default_client_config(client_config);
 
     Ok(endpoint)
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+
+    const TICK: Duration = LIVENESS_CHECK_INTERVAL;
+
+    /// Steps one regular wake: observe, then probe when due, as the watch does.
+    fn wake(clock: &mut LivenessClock, now: tokio::time::Instant, acks: u64) -> Option<Duration> {
+        let verdict = clock.observe(now, acks, LIVENESS_DEADLINE);
+        if verdict.is_none() && clock.probe_due(now) {
+            clock.probe_sent(now);
+        }
+        verdict
+    }
+
+    #[test]
+    fn answered_probes_keep_the_connection_forever() {
+        let start = tokio::time::Instant::now();
+        let mut clock = LivenessClock::new(0, start);
+        let mut acks = 0;
+        for step in 1..=2_000u32 {
+            let now = start + TICK * step;
+            // Every probe is answered before the next wake.
+            assert_eq!(wake(&mut clock, now, acks), None, "step {step}");
+            if clock.last_probe == Some(now) {
+                acks += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn unanswered_probes_close_within_the_deadline() {
+        let start = tokio::time::Instant::now();
+        let mut clock = LivenessClock::new(7, start);
+        let mut lost_at = None;
+        for step in 1..=40u32 {
+            let now = start + TICK * step;
+            if let Some(silent) = wake(&mut clock, now, 7) {
+                lost_at = Some((now, silent));
+                break;
+            }
+        }
+        let (at, silent) = lost_at.expect("a silent peer is detected");
+        let first_probe = start + TICK;
+        assert!(silent >= LIVENESS_DEADLINE);
+        assert!(
+            at.duration_since(first_probe) <= LIVENESS_DEADLINE + TICK,
+            "closed {:?} after the first unanswered probe",
+            at.duration_since(first_probe)
+        );
+    }
+
+    /// The watch not running is not the peer going quiet: before the fix a wake after a long
+    /// stall compared against the last ACK and closed a healthy connection on the spot.
+    #[test]
+    fn a_stalled_watch_reprobes_instead_of_closing() {
+        let start = tokio::time::Instant::now();
+        let mut clock = LivenessClock::new(0, start);
+        assert_eq!(wake(&mut clock, start + TICK, 0), None);
+        // The probe is answered, then the process sleeps for ten seconds with a probe out.
+        assert_eq!(wake(&mut clock, start + TICK * 2, 1), None);
+        assert_eq!(wake(&mut clock, start + TICK * 3, 1), None);
+        let woke = start + TICK * 3 + Duration::from_secs(10);
+        assert_eq!(
+            wake(&mut clock, woke, 1),
+            None,
+            "no verdict on the stalled wake"
+        );
+        assert_eq!(
+            clock.last_probe,
+            Some(woke),
+            "a fresh probe goes out at once"
+        );
+        // The fresh probe is answered: the connection lives on.
+        assert_eq!(wake(&mut clock, woke + TICK, 2), None);
+    }
+
+    /// A probe that could not be sent starts no clock.
+    #[test]
+    fn time_without_a_probe_out_is_not_silence() {
+        let start = tokio::time::Instant::now();
+        let mut clock = LivenessClock::new(0, start);
+        for step in 1..=40u32 {
+            assert_eq!(
+                clock.observe(start + TICK * step, 0, LIVENESS_DEADLINE),
+                None
+            );
+        }
+    }
 }

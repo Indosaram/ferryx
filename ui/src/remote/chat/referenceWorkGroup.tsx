@@ -269,11 +269,16 @@ export function referenceWorkGroupLabel(
 export function referenceTurnUsageText(meta: ReferenceTurnMeta | null | undefined): string | null {
   if (meta == null) return null;
   const bits: string[] = [];
-  if (typeof meta.model === "string" && meta.model.length > 0) bits.push(meta.model);
+  // A bracketed model (Claude Code's `<synthetic>`) names a turn the CLI wrote itself, such as a
+  // rate-limit notice: it is not a model the reader chose, so it is not shown.
+  if (typeof meta.model === "string" && meta.model.length > 0 && !/^<.*>$/.test(meta.model)) {
+    bits.push(meta.model);
+  }
   const usage = meta.usage;
   if (usage != null) {
+    // A zero count says nothing was spent on that side; only counts that were spent are shown.
     const push = (value: number | null | undefined, label: string) => {
-      if (typeof value === "number") bits.push(`${value} ${label}`);
+      if (typeof value === "number" && value > 0) bits.push(`${value} ${label}`);
     };
     push(usage.inputTokens, "in");
     push(usage.outputTokens, "out");

@@ -14,8 +14,10 @@ import { laneLifecycleKey } from "../lib/sidebarPersistence";
 import type { PanelActions } from "../lib/supervisorPanel/actions";
 import { panelSnapshotFixture } from "../lib/supervisorPanel/fixtures";
 import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../lib/unifiedSupervisor";
+import { useVoiceConversation } from "../lib/useVoiceConversation";
 import type { VoiceCallPort } from "../lib/voiceCall";
 import { PhoneHomeView } from "../remote/home/PhoneHomeView";
+import { seededSupervisorChat } from "./supervisorChatQaSeed";
 import type { PhoneDestination } from "../remote/home/usePhoneNavigation";
 import { WorktreesHome } from "../remote/home/WorktreesHome";
 import { RemoteSidebar } from "../remote/RemoteSidebar";
@@ -212,8 +214,14 @@ function useQaActions() {
   return { snapshot, actions, lastOpened };
 }
 
-function QaMobileApp({ initialTab }: { readonly initialTab: PhoneDestination }) {
-  const { snapshot, actions, lastOpened } = useQaActions();
+function QaMobileApp({ initialTab, state }: { readonly initialTab: PhoneDestination; readonly state: string | null }) {
+  const { snapshot: liveSnapshot, actions, lastOpened } = useQaActions();
+  const snapshot =
+    state === "empty" ? { ...liveSnapshot, decisions: [], handling: [], log: [], sessions: liveSnapshot.sessions.filter((s) => s.state !== "blocked") } : liveSnapshot;
+  const chat = useMemo(
+    () => ({ direct: { client: seededSupervisorChat(QA_NOW, { empty: state === "empty" }), holderLabel: "MacBook Pro" } }),
+    [state],
+  );
   const [tab, setTab] = useState<PhoneDestination>(initialTab);
   return (
     <div
@@ -233,6 +241,7 @@ function QaMobileApp({ initialTab }: { readonly initialTab: PhoneDestination }) 
           onOpenAccount: () => undefined,
           onOpenAppearance: () => undefined,
           voice: { port: qaVoicePort, view: qaUnifiedView, client: qaUnifiedClient, projectId: "ferryx" },
+          chat,
         }}
         worktrees={
           <WorktreesHome onOpenAccount={() => undefined}>
@@ -253,8 +262,20 @@ function QaMobileApp({ initialTab }: { readonly initialTab: PhoneDestination }) 
   );
 }
 
-function QaDesktopApp() {
+function QaDesktopApp({ state }: { readonly state: string | null }) {
   const { snapshot, actions, lastOpened } = useQaActions();
+  const chat = useMemo(() => ({ client: seededSupervisorChat(QA_NOW, { empty: state === "empty" }) }), [state]);
+  const voiceConversation = useVoiceConversation({ port: qaVoicePort, send: () => undefined });
+  const shown =
+    state === "loading"
+      ? null
+      : state === "setup"
+        ? { ...snapshot, setupRequired: true }
+        : state === "paused"
+          ? { ...snapshot, paused: true }
+          : state === "empty"
+            ? { ...snapshot, decisions: [], handling: [], log: [], sessions: snapshot.sessions.filter((s) => s.state !== "blocked") }
+            : snapshot;
   return (
     <div
       data-testid="qa-desktop-shell"
@@ -264,7 +285,7 @@ function QaDesktopApp() {
       <DesktopActivityBar
         mode="supervisor"
         onModeChange={() => undefined}
-        supervisorBadge={snapshot.decisions.length || null}
+        supervisorBadge={shown?.decisions.length || null}
         worktreesBadge={2}
         sidebarOpen={true}
         onToggleSidebar={() => undefined}
@@ -273,11 +294,16 @@ function QaDesktopApp() {
         isMac={true}
       />
       <DesktopSupervisorWorkspace
-        snapshot={snapshot}
+        snapshot={shown}
         actions={actions}
         nowMs={QA_NOW}
+        computerLabel="MacBook Pro"
+        connection={{ updatedAtMs: QA_NOW - 20_000, error: null }}
         call={{ view: qaUnifiedView, client: qaUnifiedClient, projectId: "ferryx", port: () => qaVoicePort }}
         trafficLightClearancePx={28}
+        readOnly={state === "readonly"}
+        chat={chat}
+        voiceConversation={voiceConversation}
       />
     </div>
   );
@@ -348,9 +374,9 @@ if (rootEl) {
   ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>
       {mode === "v10-mobile" ? (
-        <QaMobileApp initialTab={params.get("tab") === "worktrees" ? "worktrees" : "supervisor"} />
+        <QaMobileApp initialTab={params.get("tab") === "worktrees" ? "worktrees" : "supervisor"} state={params.get("state")} />
       ) : mode === "v10-desktop" ? (
-        <QaDesktopApp />
+        <QaDesktopApp state={params.get("state")} />
       ) : mode === "standby" ? (
         <QaStandbyApp layout={params.get("layout") === "sidebar" ? "sidebar" : "workspace"} offline={params.get("offline") === "1"} />
       ) : (

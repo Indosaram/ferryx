@@ -10,6 +10,7 @@ import { localSplitIntent, retryLocalSplit, cancelLocalSplit } from "../lib/loca
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { canReplaceShellSession } from "../lib/shellReplacement";
 import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
+import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
 import { usePageHidden } from "../lib/pageVisibility";
@@ -180,6 +181,7 @@ export function TerminalPane({
   const isRemoteGone = session.backendUnavailableReason === REMOTE_SESSION_GONE_REASON &&
     isStandbyBackendSessionId(session.backendSessionId);
   const isSpawning = session.reconnectLifecycle === "spawning" || session.reconnectLifecycle === "validating";
+  const sshInstallPhase = useSshInstallPhase(session.workspaceId, isSshSession && isSpawning);
   const remoteState = session.remoteConnectionState;
   const recoveryState = session.recoveryState;
   // Automatic SSH recovery gave up after its attempt limit: the pane shows the disconnected branch
@@ -770,7 +772,7 @@ export function TerminalPane({
                   : isRecoveryExited
                     ? "Remote session exited"
                     : isSshReconnecting
-                  ? "Reconnecting..."
+                  ? sshInstallTitle(sshInstallPhase) ?? "Reconnecting..."
                   : isSshExpired
                     ? "Remote session ended"
                     : isSshLegacyLost

@@ -110,13 +110,22 @@ export const KIND_DEFINITIONS = Object.freeze({
     stableAlias: "ferryx-cli-linux-arm64",
     allowedExtensions: ["ferryx-cli-linux-arm64"],
   },
-  // Intel Macs: the one x86_64 macOS artifact (AGENTS.md "macOS Is arm64 Only").
+  // Intel Macs: the thin x86_64 CLI and its daemon-bundle tarball (no FFmpeg, per AGENTS.md
+  // "macOS Is arm64 Only", while still carrying the signed `Ferryx Daemon.app` wrapper so
+  // Intel SSH targets keep a stable bundle-id TCC identity across upgrades).
   "cli-darwin-amd64": {
     permittedHost: "macbook",
     isUpdater: false,
     expectedTargets: [],
     stableAlias: "ferryx-cli-darwin-amd64",
     allowedExtensions: ["ferryx-cli-darwin-amd64"],
+  },
+  "cli-bundle-darwin-amd64": {
+    permittedHost: "macbook",
+    isUpdater: false,
+    expectedTargets: [],
+    stableAlias: "ferryx-cli-darwin-amd64.tar.gz",
+    allowedExtensions: ["ferryx-cli-darwin-amd64.tar.gz"],
   },
   "cli-windows-amd64": {
     permittedHost: "maho-win",
@@ -509,6 +518,7 @@ export function requiredKinds(plan) {
     "cli-bundle-darwin-arm64",
     "cli-linux-arm64",
     "cli-darwin-amd64",
+    "cli-bundle-darwin-amd64",
     "cli-windows-amd64",
     "rd-client-linux-amd64",
     "rd-client-darwin-arm64",

@@ -477,8 +477,9 @@ describe("DesktopSupervisorWorkspace chat", () => {
     const { fake, chat } = await chatFixture();
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} />);
 
-    const section = screen.getByTestId("supervisor-chat-section");
-    expect(within(section).getByTestId("supervisor-chat-surface").dataset.variant).toBe("desktop");
+    expect(screen.getByTestId("desktop-supervisor-workspace").dataset.layout).toBe("chat");
+    const section = screen.getByTestId("supervisor-chat-surface");
+    expect(section.dataset.variant).toBe("desktop");
     fireEvent.click(await within(section).findByTestId("chat-thread-row"));
     await within(section).findByTestId("chat-turns-empty");
     fireEvent.change(within(section).getByTestId("chat-composer-input"), { target: { value: "status?" } });
@@ -492,8 +493,9 @@ describe("DesktopSupervisorWorkspace chat", () => {
     const { fake, chat } = await chatFixture();
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} readOnly />);
 
-    expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
-    const section = screen.getByTestId("supervisor-chat-section");
+    const section = screen.getByTestId("supervisor-chat-surface");
+    // The decisions sit in the chat feed as cards, shown but not answerable.
+    expect(within(section).getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
     expect(await within(section).findByTestId("chat-new-thread")).toBeDisabled();
     expect(within(section).getByTestId("chat-new-thread-reason")).toHaveTextContent("unreachable");
 
@@ -523,8 +525,9 @@ describe("DesktopSupervisorWorkspace chat", () => {
     expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
   });
 
-  it("renders no chat section without a chat client", () => {
+  it("renders no chat without a chat client", () => {
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} />);
-    expect(screen.queryByTestId("supervisor-chat-section")).toBeNull();
+    expect(screen.queryByTestId("supervisor-chat-surface")).toBeNull();
+    expect(screen.getByTestId("desktop-supervisor-workspace").dataset.layout).toBeUndefined();
   });
 });

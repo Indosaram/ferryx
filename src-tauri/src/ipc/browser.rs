@@ -4426,6 +4426,11 @@ pub fn set_browser_session_visible<R: tauri::Runtime>(
     visible: bool,
 ) -> Result<(), IpcError> {
     manager.set_visible(browser_id, visible)?;
+    // A remote viewer's producer parks while the page is hidden; wake it now instead of at its
+    // slow re-check, so frames resume the moment the desktop shows the page.
+    if let Some(service) = crate::browser::remote_service::get_active_service() {
+        service.notify_visibility_changed();
+    }
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::set_visible(browser_id, visible) {
         return Ok(());
@@ -9910,6 +9915,19 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                             "url": state.url,
                             "generation": state.generation.to_string(),
                         })),
+                    })
+                }
+                "show" => {
+                    // The phone's "Show on computer" for a page the desktop is not showing (its
+                    // viewer is parked while hidden): the `browser focus` CLI step without moving
+                    // keyboard focus into the page.
+                    set_browser_session_visible(&self.app, &self.manager, &ctx.browser_id, true)
+                        .map_err(ipc_to_remote)?;
+                    present_browser_session_window(&self.app, &self.manager, &ctx.browser_id)
+                        .map_err(ipc_to_remote)?;
+                    Ok(BrowserCommandResult {
+                        success: true,
+                        value: None,
                     })
                 }
                 "back" => {

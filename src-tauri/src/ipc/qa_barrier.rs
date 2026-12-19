@@ -3267,6 +3267,7 @@ fn run_headless_stages(
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task,
                 },

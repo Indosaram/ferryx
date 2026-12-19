@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest";
 import { RemoteApp } from "./RemoteApp";
 import { RemoteTerminal } from "./RemoteTerminal";
+import { withSymbolFontFallback } from "./terminalFonts";
 import { remoteHostKey, remoteHostStore } from "../state/remoteHostStore";
 import { getRemoteAuthToken, setRemoteAuthToken } from "../lib/remoteClient";
 import { FALLBACK_PREFERENCES, resetTerminalPreferencesCache, saveTerminalSettings } from "../lib/terminalSettings";
@@ -82,6 +83,13 @@ async function bounded<T>(signal: Promise<T>): Promise<T> {
       timer = setTimeout(() => reject(new Error("Expected preferences signal did not arrive")), 1500);
     })]);
   } finally { clearTimeout(timer); }
+}
+
+/** Opening another host lands in Chat (the chat-first rule), so its terminal is asked for again. */
+async function switchHostInTerminal(hostKey: string): Promise<void> {
+  await act(async () => { remoteHostStore.setActiveHost(hostKey); });
+  await act(async () => {});
+  await act(async () => { fireEvent.click(screen.getByTestId("remote-view-mode-terminal")); });
 }
 
 function appearance(fontSize: number, background: string) {
@@ -189,10 +197,10 @@ it("migrates real scoped auth and loads only the selected host's preferences acr
   await release(local, 17, "#112233");
   expectAppearance(17, "rgb(17, 34, 51)");
 
-  await act(async () => { remoteHostStore.setActiveHost(remoteHostKey(relay, "machine-a")); });
+  await switchHostInTerminal(remoteHostKey(relay, "machine-a"));
   await bounded(a.arrived.promise);
   expect(screen.getByTestId("remote-terminal-grid").style.fontSize).not.toBe("17px");
-  await act(async () => { remoteHostStore.setActiveHost(remoteHostKey(relay, "machine-b")); });
+  await switchHostInTerminal(remoteHostKey(relay, "machine-b"));
   await bounded(b.arrived.promise);
   await release(b, 23, "#445566");
   expectAppearance(23, "rgb(68, 85, 102)");
@@ -201,7 +209,7 @@ it("migrates real scoped auth and loads only the selected host's preferences acr
   expect(document.documentElement.style.getPropertyValue("--terminal")).toBe("#445566");
 
   const returnedA = gate(baseA);
-  await act(async () => { remoteHostStore.setActiveHost(remoteHostKey(relay, "machine-a")); });
+  await switchHostInTerminal(remoteHostKey(relay, "machine-a"));
   await bounded(returnedA.arrived.promise);
   expect(screen.getByTestId("remote-terminal-grid").style.fontSize).not.toBe("23px");
   await release(returnedA, 19, "#778899");
@@ -230,7 +238,7 @@ it("rejects late preferences after an in-place credential change and retains loc
   expectAppearance(25, "rgb(34, 51, 68)");
   act(() => { saveTerminalSettings({ fontSize: 21, fontFamily: "LocalFont", scrollback: 10000 }); });
   expectAppearance(21, "rgb(34, 51, 68)");
-  expect(screen.getByTestId("remote-terminal-grid").style.fontFamily).toBe("LocalFont");
+  expect(screen.getByTestId("remote-terminal-grid").style.fontFamily).toBe(withSymbolFontFallback("LocalFont"));
   expect(requests.some((r) => r.authorization === "Bearer old-device")).toBe(true);
   expect(requests.at(-1)?.authorization).toBe("Bearer new-device");
 });

@@ -1,6 +1,6 @@
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -10,28 +10,42 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path, State,
     },
+    http::HeaderMap,
     response::IntoResponse,
     routing::get,
     Json, Router,
 };
 use dashmap::DashMap;
 use ferryx_rd_proto::{
-    decode_relay_frame, relay_host_id_ok, relay_token_matches, RelayControl, RELAY_CHANNEL_UDP,
-    RELAY_FRAME_HEADER_LEN, RELAY_MAX_PAYLOAD_LEN, RELAY_MAX_SESSIONS_PER_HOST,
+    decode_relay_frame, relay_host_id_ok, relay_register_token_matches, relay_token_matches,
+    RelayControl, RELAY_CHANNEL_UDP, RELAY_FRAME_HEADER_LEN, RELAY_MAX_PAYLOAD_LEN,
+    RELAY_MAX_SESSIONS_PER_HOST,
 };
 use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use thiserror::Error;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Notify},
     task::JoinHandle,
 };
 use uuid::Uuid;
 
 const DEFAULT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE: Duration = Duration::from_secs(60);
 const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(30);
 const DEFAULT_SESSION_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_CONNECTS_PER_MINUTE: u32 = 100;
+/// Window of the per-address attempt limit.
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Bound on queued control and TCP-channel messages per socket. A peer that falls
+/// this far behind is closed instead of being buffered without limit.
+const CONTROL_QUEUE_DEPTH: usize = 256;
+/// Slots of a control lane that client data never takes, so relay-originated control
+/// (incoming, session-closed, heartbeat, pong) still fits while clients upload at full speed.
+const CONTROL_RESERVE: usize = 32;
+/// How long an ordered frame from a client may wait for room in its host's lane. Past it only
+/// that client's session ends; the host and its other sessions keep going.
+const CLIENT_FRAME_WAIT: Duration = Duration::from_secs(10);
 /// Bound on queued UDP-channel frames per socket; a full queue drops the newest
 /// datagram, exactly like a congested UDP path would.
 const MEDIA_QUEUE_DEPTH: usize = 256;
@@ -39,6 +53,8 @@ const MEDIA_QUEUE_DEPTH: usize = 256;
 const WRITE_BATCH: usize = 64;
 /// How long a closing socket's writer may keep draining queued messages.
 const WRITER_CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// Set by the Fly proxy to the real client address; behind it the TCP peer is the proxy.
+const FLY_CLIENT_IP: &str = "fly-client-ip";
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -56,6 +72,11 @@ pub struct RelayConfig {
     pub max_session_duration: Duration,
     pub connects_per_minute: u32,
     pub accept_timeout: Duration,
+    /// How long a new socket may take to send its register/connect message.
+    pub auth_timeout: Duration,
+    /// Rate-limit by the `Fly-Client-IP` header. Only safe behind the Fly proxy,
+    /// which sets it; anywhere else a client could pick its own address.
+    pub trust_fly_client_ip: bool,
 }
 
 impl RelayConfig {
@@ -69,6 +90,8 @@ impl RelayConfig {
             max_session_duration: DEFAULT_SESSION_LIMIT,
             connects_per_minute: DEFAULT_CONNECTS_PER_MINUTE,
             accept_timeout: DEFAULT_ACCEPT_TIMEOUT,
+            auth_timeout: DEFAULT_AUTH_TIMEOUT,
+            trust_fly_client_ip: false,
         }
     }
 }
@@ -81,7 +104,10 @@ pub fn config_from_secret(secret: Option<&str>) -> Result<RelayConfig, RelayErro
 }
 
 pub fn config_from_env() -> Result<RelayConfig, RelayError> {
-    config_from_secret(std::env::var("RELAY_AUTH_SECRET").ok().as_deref())
+    let mut config = config_from_secret(std::env::var("RELAY_AUTH_SECRET").ok().as_deref())?;
+    // Fly sets FLY_APP_NAME on its machines, whose only ingress is its proxy.
+    config.trust_fly_client_ip = std::env::var_os("FLY_APP_NAME").is_some();
+    Ok(config)
 }
 
 #[derive(Clone)]
@@ -94,41 +120,76 @@ struct StateInner {
     hosts: DashMap<String, Lane>,
     sessions: DashMap<String, Session>,
     rates: DashMap<IpAddr, Vec<Instant>>,
+    rates_pruned: Mutex<Instant>,
 }
 
 /// Outbound queues of one websocket. Text/control messages and TCP-channel frames
-/// share an unbounded, ordered lane and are never dropped; UDP-channel frames go
-/// through a bounded lane and are dropped when it is full, so a slow peer can
-/// neither grow relay memory without limit nor stall the reader that feeds it.
+/// share an ordered lane that never drops: when it fills, the socket is closed.
+/// UDP-channel frames go through their own lane and are dropped when it is full.
+/// Either way a slow peer can neither grow relay memory without limit nor stall
+/// the reader that feeds it.
 #[derive(Clone)]
 struct Lane {
-    control: mpsc::UnboundedSender<Message>,
+    control: mpsc::Sender<Message>,
     media: mpsc::Sender<Message>,
+    /// Asks the socket's read loop to end: its control lane overflowed, or (for a
+    /// host) a newer registration replaced it.
+    closer: Arc<Notify>,
+    /// Woken by the writer after it takes a batch off the lanes, so a client frame
+    /// waiting for room can retry.
+    drained: Arc<Notify>,
 }
 
 struct LaneReceivers {
-    control: mpsc::UnboundedReceiver<Message>,
+    control: mpsc::Receiver<Message>,
     media: mpsc::Receiver<Message>,
+    drained: Arc<Notify>,
+}
+
+/// Outcome of queueing a client frame toward its host.
+#[derive(Debug, PartialEq, Eq)]
+enum Queued {
+    Sent,
+    /// The host socket is gone.
+    Gone,
+    /// The host lane stayed full for the whole wait.
+    Stalled,
 }
 
 impl Lane {
     fn new() -> (Self, LaneReceivers) {
-        let (control, control_rx) = mpsc::unbounded_channel();
+        let (control, control_rx) = mpsc::channel(CONTROL_QUEUE_DEPTH);
         let (media, media_rx) = mpsc::channel(MEDIA_QUEUE_DEPTH);
+        let drained = Arc::new(Notify::new());
         (
-            Self { control, media },
+            Self {
+                control,
+                media,
+                closer: Arc::new(Notify::new()),
+                drained: Arc::clone(&drained),
+            },
             LaneReceivers {
                 control: control_rx,
                 media: media_rx,
+                drained,
             },
         )
     }
 
+    /// Queues an ordered message; returns false when the socket is gone or its
+    /// lane is full, in which case the socket is told to close.
     fn send_control(&self, message: Message) -> bool {
-        self.control.send(message).is_ok()
+        match self.control.try_send(message) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.close();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 
-    /// Queues a relay frame; returns false only when the socket is gone.
+    /// Queues a relay frame; returns false only when the socket is gone or closing.
     fn send_frame(&self, channel: u8, message: Message) -> bool {
         if channel != RELAY_CHANNEL_UDP {
             return self.send_control(message);
@@ -137,6 +198,50 @@ impl Lane {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
+    }
+
+    /// Queues a frame a client sent toward its host. Closing the host socket on a full lane
+    /// would end every session on it, so an ordered frame instead waits for the writer to
+    /// drain, leaving `CONTROL_RESERVE` slots for relay-originated control, which cannot wait.
+    /// It gives up after `wait`, and the caller then ends only its own session. UDP frames
+    /// are still dropped when their lane is full.
+    async fn send_client_frame(&self, channel: u8, message: Message, wait: Duration) -> Queued {
+        if channel == RELAY_CHANNEL_UDP {
+            return if self.send_frame(channel, message) {
+                Queued::Sent
+            } else {
+                Queued::Gone
+            };
+        }
+        let room = async move {
+            let mut message = message;
+            loop {
+                // Registered before the capacity check, so a drain in between still wakes us.
+                let drained = self.drained.notified();
+                tokio::pin!(drained);
+                drained.as_mut().enable();
+                if self.control.is_closed() {
+                    return Queued::Gone;
+                }
+                if self.control.capacity() > CONTROL_RESERVE {
+                    match self.control.try_send(message) {
+                        Ok(()) => return Queued::Sent,
+                        Err(mpsc::error::TrySendError::Closed(_)) => return Queued::Gone,
+                        // Another sender took the room between the check and the send.
+                        Err(mpsc::error::TrySendError::Full(back)) => message = back,
+                    }
+                }
+                drained.await;
+            }
+        };
+        tokio::time::timeout(wait, room)
+            .await
+            .unwrap_or(Queued::Stalled)
+    }
+
+    /// Stores a wake-up even when the read loop is not waiting at this instant.
+    fn close(&self) {
+        self.closer.notify_one();
     }
 
     fn same_channel(&self, other: &Lane) -> bool {
@@ -172,6 +277,7 @@ fn spawn_writer(mut sink: SplitSink<WebSocket, Message>, mut rx: LaneReceivers) 
                     return;
                 }
             }
+            rx.drained.notify_waiters();
             if sink.flush().await.is_err() {
                 break;
             }
@@ -187,10 +293,13 @@ async fn finish_writer(mut writer: JoinHandle<()>) {
     writer.abort();
 }
 
+/// Outcome the host reports for a pending session: accepted, or refused with a reason.
+type AcceptResult = Result<(), String>;
+
 struct Session {
     host_id: String,
     client_tx: Lane,
-    accept_tx: Mutex<Option<oneshot::Sender<()>>>,
+    accept_tx: Mutex<Option<oneshot::Sender<AcceptResult>>>,
     created: Instant,
 }
 
@@ -202,19 +311,42 @@ impl AppState {
                 hosts: DashMap::new(),
                 sessions: DashMap::new(),
                 rates: DashMap::new(),
+                rates_pruned: Mutex::new(Instant::now()),
             }),
         }
     }
 
-    fn allow_connect(&self, ip: IpAddr) -> bool {
-        let mut hits = self.inner.rates.entry(ip).or_default();
+    /// Per-address limit shared by host registrations and client connects.
+    fn allow_attempt(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        hits.retain(|stamp| now.saturating_duration_since(*stamp) < Duration::from_secs(60));
+        self.prune_rates(now);
+        let mut hits = self.inner.rates.entry(ip).or_default();
+        hits.retain(|stamp| now.saturating_duration_since(*stamp) < RATE_WINDOW);
         if hits.len() as u32 >= self.inner.config.connects_per_minute {
             return false;
         }
         hits.push(now);
         true
+    }
+
+    /// Forgets addresses with no attempt inside the window, at most once per
+    /// window, so the map only holds recently active addresses.
+    fn prune_rates(&self, now: Instant) {
+        {
+            let mut pruned = self
+                .inner
+                .rates_pruned
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if now.saturating_duration_since(*pruned) < RATE_WINDOW {
+                return;
+            }
+            *pruned = now;
+        }
+        self.inner.rates.retain(|_, hits| {
+            hits.retain(|stamp| now.saturating_duration_since(*stamp) < RATE_WINDOW);
+            !hits.is_empty()
+        });
     }
 
     fn session_count(&self, host_id: &str) -> usize {
@@ -225,8 +357,7 @@ impl AppState {
             .count()
     }
 
-    fn drop_host(&self, host_id: &str) {
-        self.inner.hosts.remove(host_id);
+    fn drop_sessions(&self, host_id: &str) {
         let doomed: Vec<String> = self
             .inner
             .sessions
@@ -236,6 +367,59 @@ impl AppState {
             .collect();
         for id in doomed {
             self.inner.sessions.remove(&id);
+        }
+    }
+
+    /// Installs `lane` as the host's registration and closes the socket it replaces.
+    fn replace_host(&self, host_id: &str, lane: Lane) {
+        self.drop_sessions(host_id);
+        if let Some(replaced) = self.inner.hosts.insert(host_id.to_owned(), lane) {
+            replaced.close();
+        }
+    }
+
+    /// Unregisters the host only while `lane` is still its registration, so a
+    /// replaced socket that exits late cannot drop the registration replacing it.
+    fn release_host(&self, host_id: &str, lane: &Lane) {
+        let removed = self
+            .inner
+            .hosts
+            .remove_if(host_id, |_, live| live.same_channel(lane));
+        if removed.is_some() {
+            self.drop_sessions(host_id);
+        }
+    }
+
+    /// Counts and inserts while holding the host entry, so concurrent connects
+    /// cannot exceed the per-host limit. Returns the host's lane, or the error to
+    /// send the client.
+    fn open_session(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        session: Session,
+    ) -> Result<Lane, Message> {
+        let Some(host) = self.inner.hosts.get_mut(host_id) else {
+            return Err(error_message("not_found", "host is not registered"));
+        };
+        if self.session_count(host_id) >= self.inner.config.max_sessions_per_host {
+            return Err(error_message("session_limit", "too many sessions"));
+        }
+        self.inner.sessions.insert(session_id.to_owned(), session);
+        Ok(host.value().clone())
+    }
+
+    /// Forgets a session the host was told about and, if it was still live, tells
+    /// the host to drop its side too. Whoever removes the entry tells the host.
+    fn end_session(&self, session_id: &str, host_tx: &Lane, reason: &str) {
+        if self.inner.sessions.remove(session_id).is_none() {
+            return;
+        }
+        if let Ok(message) = text_message(&RelayControl::SessionClosed {
+            session_id: session_id.to_owned(),
+            reason: reason.to_owned(),
+        }) {
+            let _ = host_tx.send_control(message);
         }
     }
 }
@@ -253,20 +437,41 @@ async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
-async fn register(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+fn client_ip(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    if state.inner.config.trust_fly_client_ip {
+        let forwarded = headers
+            .get(FLY_CLIENT_IP)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<IpAddr>().ok());
+        if let Some(ip) = forwarded {
+            return ip;
+        }
+    }
+    peer.ip()
+}
+
+async fn register(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let ip = client_ip(&state, &headers, peer);
     ws.max_message_size(state.inner.config.max_payload_len + RELAY_FRAME_HEADER_LEN + 64)
-        .on_upgrade(move |socket| host_socket(socket, state))
+        .on_upgrade(move |socket| host_socket(socket, state, ip))
 }
 
 async fn connect_route(
     ws: WebSocketUpgrade,
     Path(host_id): Path<String>,
+    headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    let ip = client_ip(&state, &headers, peer);
     let limit = state.inner.config.max_payload_len + RELAY_FRAME_HEADER_LEN + 64;
     ws.max_message_size(limit)
-        .on_upgrade(move |socket| client_socket(socket, state, host_id, peer.ip()))
+        .on_upgrade(move |socket| client_socket(socket, state, host_id, ip))
 }
 
 fn text_message(control: &RelayControl) -> Result<Message, serde_json::Error> {
@@ -281,15 +486,36 @@ fn error_message(code: &str, message: &str) -> Message {
     text_message(&control).unwrap_or(Message::Close(None))
 }
 
-async fn host_socket(mut socket: WebSocket, state: AppState) {
-    let first = match socket.recv().await {
-        Some(Ok(Message::Text(text))) => text.to_string(),
-        _ => {
-            let _ = socket
-                .send(error_message("unauthorized", "expected register"))
-                .await;
-            return;
-        }
+/// The first, unauthenticated message of a socket, bounded so a silent peer
+/// cannot hold a connection open before it has proven anything.
+async fn first_text(socket: &mut WebSocket, auth_timeout: Duration) -> Option<String> {
+    match tokio::time::timeout(auth_timeout, socket.recv()).await {
+        Ok(Some(Ok(Message::Text(text)))) => Some(text.to_string()),
+        _ => None,
+    }
+}
+
+/// The registration token, or the connect token that hosts built before role-separated
+/// tokens still present on `/register`.
+// COMPAT: remove the `relay_token_matches` arm one release after role-separated
+// registration tokens shipped; until then a connect token can still register its host.
+fn register_token_accepted(secret: &[u8], host_id: &str, token: &str) -> bool {
+    relay_register_token_matches(secret, host_id, token)
+        || relay_token_matches(secret, host_id, token)
+}
+
+async fn host_socket(mut socket: WebSocket, state: AppState, ip: IpAddr) {
+    if !state.allow_attempt(ip) {
+        let _ = socket
+            .send(error_message("rate_limited", "too many attempts"))
+            .await;
+        return;
+    }
+    let Some(first) = first_text(&mut socket, state.inner.config.auth_timeout).await else {
+        let _ = socket
+            .send(error_message("unauthorized", "expected register"))
+            .await;
+        return;
     };
     let Ok(RelayControl::Register { host_id, token }) = serde_json::from_str(&first) else {
         let _ = socket
@@ -298,7 +524,7 @@ async fn host_socket(mut socket: WebSocket, state: AppState) {
         return;
     };
     if !relay_host_id_ok(&host_id)
-        || !relay_token_matches(&state.inner.config.auth_secret, &host_id, &token)
+        || !register_token_accepted(&state.inner.config.auth_secret, &host_id, &token)
     {
         let _ = socket
             .send(error_message("unauthorized", "invalid token"))
@@ -316,8 +542,7 @@ async fn host_socket(mut socket: WebSocket, state: AppState) {
     }
 
     let (tx, rx) = Lane::new();
-    state.drop_host(&host_id);
-    state.inner.hosts.insert(host_id.clone(), tx.clone());
+    state.replace_host(&host_id, tx.clone());
     tracing::info!(%host_id, "relay: host registered");
     let (sink, mut stream) = socket.split();
     let writer = spawn_writer(sink, rx);
@@ -353,10 +578,14 @@ async fn host_socket(mut socket: WebSocket, state: AppState) {
                     let _ = tx.send_control(message);
                 }
             }
+            _ = tx.closer.notified() => {
+                tracing::info!(%host_id, "relay: host socket replaced or too slow");
+                break;
+            }
             _ = tokio::time::sleep_until(last + idle) => break,
         }
     }
-    state.drop_host(&host_id);
+    state.release_host(&host_id, &tx);
     drop(tx);
     finish_writer(writer).await;
 }
@@ -382,7 +611,22 @@ fn handle_host_text(state: &AppState, host_id: &str, text: &str, tx: &Lane) {
                     .and_then(|mut guard| guard.take())
             };
             if let Some(sender) = sender {
-                let _ = sender.send(());
+                let _ = sender.send(Ok(()));
+            }
+        }
+        RelayControl::SessionClosed { session_id, reason } => {
+            // Removing the entry ends an established client's writer; a pending
+            // connect learns the host's reason instead of waiting out the timeout.
+            let Some((_, session)) = state
+                .inner
+                .sessions
+                .remove_if(&session_id, |_, session| session.host_id == host_id)
+            else {
+                return;
+            };
+            tracing::info!(%host_id, %session_id, %reason, "relay: host closed session");
+            if let Ok(Some(sender)) = session.accept_tx.into_inner() {
+                let _ = sender.send(Err(reason));
             }
         }
         _ => {
@@ -418,8 +662,7 @@ fn forward_from_host(state: &AppState, host_id: &str, bytes: Bytes, host_tx: &La
             > state.inner.config.max_session_duration
         {
             drop(session);
-            state.inner.sessions.remove(&key);
-            let _ = host_tx.send_control(error_message("session_expired", "session expired"));
+            state.end_session(&key, host_tx, "session expired");
             return true;
         }
         session.client_tx.clone()
@@ -430,26 +673,19 @@ fn forward_from_host(state: &AppState, host_id: &str, bytes: Bytes, host_tx: &La
 }
 
 async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, ip: IpAddr) {
-    if !state.allow_connect(ip) {
+    if !state.allow_attempt(ip) {
         let _ = socket
-            .send(error_message("rate_limited", "too many connects"))
+            .send(error_message("rate_limited", "too many attempts"))
             .await;
         return;
     }
-    if !state.inner.hosts.contains_key(&host_id) {
+    // Authenticate before anything about the host is revealed: an unknown host and
+    // a wrong token get the same answer.
+    let Some(first) = first_text(&mut socket, state.inner.config.auth_timeout).await else {
         let _ = socket
-            .send(error_message("not_found", "host is not registered"))
+            .send(error_message("unauthorized", "expected connect"))
             .await;
         return;
-    }
-    let first = match socket.recv().await {
-        Some(Ok(Message::Text(text))) => text.to_string(),
-        _ => {
-            let _ = socket
-                .send(error_message("unauthorized", "expected connect"))
-                .await;
-            return;
-        }
     };
     let Ok(RelayControl::Connect {
         host_id: claimed,
@@ -461,51 +697,40 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
             .await;
         return;
     };
-    if claimed != host_id || !relay_token_matches(&state.inner.config.auth_secret, &host_id, &token)
+    if claimed != host_id
+        || !relay_host_id_ok(&host_id)
+        || !relay_token_matches(&state.inner.config.auth_secret, &host_id, &token)
     {
         let _ = socket
             .send(error_message("unauthorized", "invalid token"))
             .await;
         return;
     }
-    if state.session_count(&host_id) >= state.inner.config.max_sessions_per_host {
-        let _ = socket
-            .send(error_message("session_limit", "too many sessions"))
-            .await;
-        return;
-    }
     let session_uuid = Uuid::new_v4();
     let session_id = session_uuid.to_string();
+    let Ok(incoming) = text_message(&RelayControl::Incoming {
+        session_id: session_id.clone(),
+    }) else {
+        return;
+    };
     let (accept_tx, accept_rx) = oneshot::channel();
     let (client_tx, client_rx) = Lane::new();
     // The session entry owns the only strong senders: when the session is removed
     // (host gone or this loop exits) the writer drains what is queued and ends.
     let control = client_tx.control.downgrade();
-    state.inner.sessions.insert(
-        session_id.clone(),
-        Session {
-            host_id: host_id.clone(),
-            client_tx,
-            accept_tx: Mutex::new(Some(accept_tx)),
-            created: Instant::now(),
-        },
-    );
-    let incoming = match text_message(&RelayControl::Incoming {
-        session_id: session_id.clone(),
-    }) {
-        Ok(message) => message,
-        Err(_) => {
-            state.inner.sessions.remove(&session_id);
+    let closer = Arc::clone(&client_tx.closer);
+    let session = Session {
+        host_id: host_id.clone(),
+        client_tx,
+        accept_tx: Mutex::new(Some(accept_tx)),
+        created: Instant::now(),
+    };
+    let host_tx = match state.open_session(&host_id, &session_id, session) {
+        Ok(host_tx) => host_tx,
+        Err(error) => {
+            let _ = socket.send(error).await;
             return;
         }
-    };
-    let host_tx = state.inner.hosts.get(&host_id).map(|entry| entry.clone());
-    let Some(host_tx) = host_tx else {
-        state.inner.sessions.remove(&session_id);
-        let _ = socket
-            .send(error_message("not_found", "host is not registered"))
-            .await;
-        return;
     };
     if !host_tx.send_control(incoming) {
         state.inner.sessions.remove(&session_id);
@@ -515,24 +740,31 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
         return;
     }
     tracing::info!(%host_id, %session_id, "relay: incoming sent to host");
-    let accepted = tokio::time::timeout(state.inner.config.accept_timeout, accept_rx).await;
-    if accepted.is_err() || accepted.ok().and_then(Result::ok).is_none() {
-        state.inner.sessions.remove(&session_id);
-        let _ = socket
-            .send(error_message("not_found", "host did not accept"))
-            .await;
-        return;
+    match tokio::time::timeout(state.inner.config.accept_timeout, accept_rx).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(reason))) => {
+            // The host refused and the entry is already gone.
+            let _ = socket.send(error_message("host_rejected", &reason)).await;
+            return;
+        }
+        Ok(Err(_)) | Err(_) => {
+            state.end_session(&session_id, &host_tx, "host did not accept");
+            let _ = socket
+                .send(error_message("not_found", "host did not accept"))
+                .await;
+            return;
+        }
     }
     let connected = match text_message(&RelayControl::Connected) {
         Ok(message) => message,
         Err(_) => {
-            state.inner.sessions.remove(&session_id);
+            state.end_session(&session_id, &host_tx, "relay failed");
             return;
         }
     };
     tracing::info!(%host_id, %session_id, "relay: session connected");
     if socket.send(connected).await.is_err() {
-        state.inner.sessions.remove(&session_id);
+        state.end_session(&session_id, &host_tx, "client disconnected");
         return;
     }
 
@@ -548,17 +780,33 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
                     Some(Ok(Message::Binary(bytes))) => {
                         last = tokio::time::Instant::now();
                         tracing::debug!(%session_id, len = bytes.len(), "relay: client bytes");
-                        if !forward_from_client(&state, &host_id, &session_id, &session_bytes, bytes, max_payload, &host_tx) {
-                            tracing::warn!(%session_id, "relay: closing client ws after bad frame");
+                        let forwarded = forward_from_client(
+                            &state,
+                            &host_id,
+                            &session_id,
+                            &session_bytes,
+                            bytes,
+                            max_payload,
+                            &host_tx,
+                        )
+                        .await;
+                        if let Err(error) = forwarded {
+                            let (code, message) = match error {
+                                ClientFrameError::Invalid => ("bad_frame", "invalid frame"),
+                                ClientFrameError::HostBusy => {
+                                    ("host_busy", "host is not reading this session")
+                                }
+                            };
+                            tracing::warn!(%session_id, code, "relay: closing client ws");
                             if let Some(control) = control.upgrade() {
-                                let _ = control.send(error_message("bad_frame", "invalid frame"));
+                                let _ = control.try_send(error_message(code, message));
                             }
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         if let Some(control) = control.upgrade() {
-                            let _ = control.send(Message::Pong(payload));
+                            let _ = control.try_send(Message::Pong(payload));
                         }
                     }
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {}
@@ -569,6 +817,10 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
                 tracing::warn!(%session_id, "relay: client writer ended");
                 break;
             }
+            _ = closer.notified() => {
+                tracing::warn!(%session_id, "relay: client too slow, closing");
+                break;
+            }
             _ = tokio::time::sleep_until(last + state.inner.config.idle_timeout) => {
                 tracing::warn!(%session_id, "relay: client ws idle timeout");
                 break;
@@ -576,11 +828,19 @@ async fn client_socket(mut socket: WebSocket, state: AppState, host_id: String, 
         }
     }
     tracing::info!(%session_id, "relay: client ws loop exited");
-    state.inner.sessions.remove(&session_id);
+    state.end_session(&session_id, &host_tx, "client disconnected");
     finish_writer(writer).await;
 }
 
-fn forward_from_client(
+/// Why a client frame was not forwarded.
+enum ClientFrameError {
+    /// Malformed, for another session, or the host is gone.
+    Invalid,
+    /// The host lane stayed full for `CLIENT_FRAME_WAIT`.
+    HostBusy,
+}
+
+async fn forward_from_client(
     state: &AppState,
     host_id: &str,
     session_id: &str,
@@ -588,33 +848,41 @@ fn forward_from_client(
     bytes: Bytes,
     max_payload: usize,
     host_tx: &Lane,
-) -> bool {
+) -> Result<(), ClientFrameError> {
     let Ok(frame) = decode_relay_frame(&bytes) else {
-        return false;
+        return Err(ClientFrameError::Invalid);
     };
     if frame.payload.len() > max_payload {
-        return false;
+        return Err(ClientFrameError::Invalid);
     }
     let bytes = if frame.session_id == [0_u8; 16] {
         let mut owned = bytes.to_vec();
         owned[..16].copy_from_slice(session_bytes);
         Bytes::from(owned)
     } else if frame.session_id != *session_bytes {
-        return false;
+        return Err(ClientFrameError::Invalid);
     } else {
         bytes
     };
     if !state.inner.sessions.contains_key(session_id) {
-        return false;
+        return Err(ClientFrameError::Invalid);
     }
     let Some(live_host) = state.inner.hosts.get(host_id) else {
-        return false;
+        return Err(ClientFrameError::Invalid);
     };
     if !live_host.same_channel(host_tx) {
-        return false;
+        return Err(ClientFrameError::Invalid);
     }
     drop(live_host);
-    host_tx.send_frame(frame.channel, Message::Binary(bytes))
+    let message = Message::Binary(bytes);
+    match host_tx
+        .send_client_frame(frame.channel, message, CLIENT_FRAME_WAIT)
+        .await
+    {
+        Queued::Sent => Ok(()),
+        Queued::Gone => Err(ClientFrameError::Invalid),
+        Queued::Stalled => Err(ClientFrameError::HostBusy),
+    }
 }
 
 #[cfg(test)]
@@ -623,12 +891,14 @@ mod tests {
 
     use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
     use ferryx_rd_proto::{
-        encode_relay_frame, relay_token, RelayControl, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP,
-        RELAY_MAX_PAYLOAD_LEN,
+        encode_relay_frame, relay_register_token, relay_token, RelayControl, RELAY_CHANNEL_TCP,
+        RELAY_CHANNEL_UDP, RELAY_MAX_PAYLOAD_LEN,
     };
     use futures_util::{SinkExt, StreamExt};
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::{
+        connect_async, tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -690,7 +960,7 @@ mod tests {
         host.send(WsMessage::Text(
             serde_json::to_string(&RelayControl::Register {
                 host_id: "host-1".into(),
-                token: token.clone(),
+                token: relay_register_token(b"test-secret", "host-1"),
             })
             .unwrap()
             .into(),
@@ -815,7 +1085,7 @@ mod tests {
         host.send(WsMessage::Text(
             serde_json::to_string(&RelayControl::Register {
                 host_id: "host-1".into(),
-                token: token.clone(),
+                token: relay_register_token(b"test-secret", "host-1"),
             })
             .unwrap()
             .into(),
@@ -881,7 +1151,7 @@ mod tests {
         host.send(WsMessage::Text(
             serde_json::to_string(&RelayControl::Register {
                 host_id: "host-1".into(),
-                token: token.clone(),
+                token: relay_register_token(b"test-secret", "host-1"),
             })
             .unwrap()
             .into(),
@@ -924,6 +1194,204 @@ mod tests {
             RelayControl::Error { code, .. } => assert_eq!(code, "bad_frame"),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    type TestSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    fn control_text(control: &RelayControl) -> WsMessage {
+        WsMessage::Text(serde_json::to_string(control).unwrap().into())
+    }
+
+    async fn register_host(addr: SocketAddr, host_id: &str) -> TestSocket {
+        let mut host = connect(addr, "/register").await;
+        host.send(control_text(&RelayControl::Register {
+            host_id: host_id.into(),
+            token: relay_register_token(b"test-secret", host_id),
+        }))
+        .await
+        .unwrap();
+        let registered: RelayControl = serde_json::from_str(&next_text(&mut host).await).unwrap();
+        assert!(matches!(registered, RelayControl::Registered { .. }));
+        host
+    }
+
+    async fn send_connect(addr: SocketAddr, host_id: &str, token: String) -> TestSocket {
+        let mut client = connect(addr, &format!("/connect/{host_id}")).await;
+        client
+            .send(control_text(&RelayControl::Connect {
+                host_id: host_id.into(),
+                token,
+            }))
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn error_code(socket: &mut TestSocket) -> String {
+        match serde_json::from_str::<RelayControl>(&next_text(socket).await).unwrap() {
+            RelayControl::Error { code, .. } => code,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn replaced_host_socket_exit_keeps_newer_registration() {
+        let addr = spawn_server(test_config()).await;
+        let mut stale = register_host(addr, "host-1").await;
+        let mut fresh = register_host(addr, "host-1").await;
+        // The relay closes the replaced socket only after its read loop has exited,
+        // so by then the exit must already have left the newer registration alone.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match stale.next().await {
+                    None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+        .expect("relay must close the replaced host socket");
+
+        let _client = send_connect(addr, "host-1", relay_token(b"test-secret", "host-1")).await;
+        let incoming: RelayControl = serde_json::from_str(&next_text(&mut fresh).await).unwrap();
+        assert!(matches!(incoming, RelayControl::Incoming { .. }));
+    }
+
+    #[tokio::test]
+    async fn register_token_cannot_connect() {
+        let addr = spawn_server(test_config()).await;
+        let _host = register_host(addr, "host-1").await;
+        let register_token = relay_register_token(b"test-secret", "host-1");
+        let mut client = send_connect(addr, "host-1", register_token).await;
+        assert_eq!(error_code(&mut client).await, "unauthorized");
+    }
+
+    /// Hosts built before role-separated tokens register with the connect token; the relay
+    /// still accepts it for one release (`register_token_accepted`).
+    #[tokio::test]
+    async fn legacy_connect_token_still_registers() {
+        let addr = spawn_server(test_config()).await;
+        let mut host = connect(addr, "/register").await;
+        host.send(control_text(&RelayControl::Register {
+            host_id: "host-1".into(),
+            token: relay_token(b"test-secret", "host-1"),
+        }))
+        .await
+        .unwrap();
+        let registered: RelayControl = serde_json::from_str(&next_text(&mut host).await).unwrap();
+        assert!(matches!(registered, RelayControl::Registered { .. }));
+
+        let _client = send_connect(addr, "host-1", relay_token(b"test-secret", "host-1")).await;
+        let incoming: RelayControl = serde_json::from_str(&next_text(&mut host).await).unwrap();
+        assert!(matches!(incoming, RelayControl::Incoming { .. }));
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_probe_cannot_tell_unknown_host_from_registered_one() {
+        let addr = spawn_server(test_config()).await;
+        let _host = register_host(addr, "host-1").await;
+        for host_id in ["host-1", "host-2"] {
+            let mut probe = send_connect(addr, host_id, "00".repeat(32)).await;
+            assert_eq!(error_code(&mut probe).await, "unauthorized");
+        }
+        // Only an authenticated client learns that the host is not registered.
+        let token = relay_token(b"test-secret", "host-2");
+        let mut client = send_connect(addr, "host-2", token).await;
+        assert_eq!(error_code(&mut client).await, "not_found");
+    }
+
+    #[tokio::test]
+    async fn silent_socket_is_refused_after_auth_timeout() {
+        let mut config = test_config();
+        config.auth_timeout = Duration::from_millis(50);
+        let addr = spawn_server(config).await;
+        let mut host = connect(addr, "/register").await;
+        let code = tokio::time::timeout(Duration::from_secs(5), error_code(&mut host))
+            .await
+            .expect("auth timeout must end a silent socket");
+        assert_eq!(code, "unauthorized");
+    }
+
+    #[tokio::test]
+    async fn host_rejection_reaches_the_client_and_frees_the_session() {
+        let addr = spawn_server(test_config()).await;
+        let mut host = register_host(addr, "host-1").await;
+        let mut client = send_connect(addr, "host-1", relay_token(b"test-secret", "host-1")).await;
+        let RelayControl::Incoming { session_id } =
+            serde_json::from_str(&next_text(&mut host).await).unwrap()
+        else {
+            panic!("expected incoming");
+        };
+        host.send(control_text(&RelayControl::SessionClosed {
+            session_id,
+            reason: "local host unreachable".into(),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(error_code(&mut client).await, "host_rejected");
+    }
+
+    #[test]
+    fn rate_map_forgets_addresses_idle_for_a_window() {
+        let state = AppState::new(test_config());
+        assert!(state.allow_attempt(IpAddr::from([192, 0, 2, 1])));
+        assert_eq!(state.inner.rates.len(), 1);
+        state.prune_rates(Instant::now() + 2 * RATE_WINDOW);
+        assert!(state.inner.rates.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_control_lane_refuses_and_closes_the_socket() {
+        let (lane, _rx) = Lane::new();
+        for _ in 0..CONTROL_QUEUE_DEPTH {
+            assert!(lane.send_control(Message::Text("control".into())));
+        }
+        assert!(!lane.send_frame(
+            RELAY_CHANNEL_TCP,
+            Message::Binary(Bytes::from_static(b"tcp"))
+        ));
+        tokio::time::timeout(Duration::from_secs(1), lane.closer.notified())
+            .await
+            .expect("overflow must ask the socket to close");
+    }
+
+    /// A fast client fills its host's lane only up to the reserve and then waits, so the host
+    /// socket (and every other session on it) is never closed for that client's sake.
+    #[tokio::test]
+    async fn client_frames_wait_for_room_and_never_close_the_host_lane() {
+        use futures_util::FutureExt;
+
+        let (lane, mut rx) = Lane::new();
+        let tcp = || Message::Binary(Bytes::from_static(b"tcp"));
+        for _ in 0..CONTROL_QUEUE_DEPTH - CONTROL_RESERVE {
+            let queued = lane
+                .send_client_frame(RELAY_CHANNEL_TCP, tcp(), CLIENT_FRAME_WAIT)
+                .await;
+            assert_eq!(queued, Queued::Sent);
+        }
+        // Nothing drains: the frame gives up after its wait instead of closing the lane.
+        let stalled = lane
+            .send_client_frame(RELAY_CHANNEL_TCP, tcp(), Duration::from_millis(20))
+            .await;
+        assert_eq!(stalled, Queued::Stalled);
+        assert!(lane.closer.notified().now_or_never().is_none());
+        // Relay-originated control still fits in the reserve.
+        assert!(lane.send_control(Message::Text("control".into())));
+
+        let waiting = tokio::spawn({
+            let lane = lane.clone();
+            let message = tcp();
+            async move {
+                lane.send_client_frame(RELAY_CHANNEL_TCP, message, CLIENT_FRAME_WAIT)
+                    .await
+            }
+        });
+        // The writer takes two messages, which leaves more than the reserve free.
+        rx.control.try_recv().unwrap();
+        rx.control.try_recv().unwrap();
+        rx.drained.notify_waiters();
+        assert_eq!(waiting.await.unwrap(), Queued::Sent);
+        assert!(lane.closer.notified().now_or_never().is_none());
     }
 
     #[test]

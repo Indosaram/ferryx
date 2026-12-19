@@ -145,7 +145,7 @@ function tailscaleSync(): TailscaleSyncResult {
   if (machineScenario) {
     return {
       hosts: [host, tailnetPeer],
-      targets: [targetFor(host), targetFor(tailnetPeer, { helper: "missing" })],
+      targets: [targetFor(host), targetFor(tailnetPeer, { helper: "unknown" })],
       discoveryError: null,
     };
   }

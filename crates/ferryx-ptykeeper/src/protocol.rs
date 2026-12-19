@@ -762,11 +762,21 @@ pub fn peer_credentials(fd: RawFd) -> Result<PeerCredentials, WireError> {
         if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
             return Err(WireError::Io(io::Error::last_os_error()));
         }
-        Ok(PeerCredentials {
-            uid,
-            gid,
-            pid: None,
-        })
+        // `LOCAL_PEERPID` names the process that connected (or, for a socketpair, created) the
+        // peer end. It is optional here: the uid check above is what admission needs.
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let pid = (unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                &mut pid as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        } == 0)
+            .then_some(pid);
+        Ok(PeerCredentials { uid, gid, pid })
     }
     #[cfg(target_os = "linux")]
     {
@@ -925,5 +935,6 @@ mod tests {
         let creds = peer_credentials(sender.as_raw_fd()).expect("credentials");
         assert_eq!(creds.uid, unsafe { libc::getuid() });
         assert_eq!(creds.gid, unsafe { libc::getgid() });
+        assert_eq!(creds.pid, Some(unsafe { libc::getpid() }));
     }
 }

@@ -203,6 +203,7 @@ const ROUTES: &[RouteEntry] = &[
     // Structured chat
     route("GET", "/api/v1/structured-chat/sessions", Device, "List structured-chat sessions."),
     route("POST", "/api/v1/structured-chat/sessions", Device, "Create a structured-chat session."),
+    route("POST", "/api/v1/structured-chat/sessions/open-for-pane", Device, "Open (or reuse) the structured chat beside one of this host's panes, for a paired desktop."),
     route("DELETE", "/api/v1/structured-chat/sessions/{sessionId}", Device, "Close a structured-chat session."),
     route("POST", "/api/v1/structured-chat/sessions/{sessionId}/turns", Device, "Send a turn."),
     route("GET", "/api/v1/structured-chat/sessions/{sessionId}/history", Device, "One page of history."),
@@ -238,6 +239,7 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/cloud/socket", Ticket, "WebSocket: raw forward to the host's RPC socket (machine Control devices)."),
     route("GET", "/api/v1/exec/stream", Ticket, "WebSocket: run one non-interactive command and stream its output (machine Control devices)."),
     route("GET", "/api/v1/tunnel/tcp", Ticket, "WebSocket: TCP port forward from the host (machine Control devices)."),
+    route("GET", "/api/v1/tunnel/ssh", Ticket, "WebSocket: built-in SSHv2 server (shell, exec, sftp, port forwards) for OpenSSH clients (machine Control devices)."),
     // Vault
     route("POST", "/api/v1/vault/join", Device, "Record a pending vault join."),
     route("POST", "/api/v1/vault/join/approve", Device, "Approve a pending vault join."),

@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 
 import type { TerminalActivityState } from "./activity";
-import { isPairedWorkspaceId, isRemoteWorkspaceId } from "./remoteProject";
+import { isChatCapableBinding, isPairedWorkspaceId, isRemoteWorkspaceId } from "./remoteProject";
 import { describeTerminal, getTerminalHistorySnapshot, hibernateTerminal, resumeTerminal, closeTerminal, spawnTerminalDetailed, toIpcError } from "./tauri";
 import type { SessionProcessState, TerminalSession } from "./types";
 import { safeRandomUUID } from "./uuid";
@@ -41,6 +41,44 @@ export function createStandbyBackendSessionId(sessionId: string): string {
 
 export function isStandbyBackendSessionId(sessionId: string | null | undefined): boolean {
   return typeof sessionId === "string" && sessionId.startsWith(STANDBY_BACKEND_PREFIX);
+}
+
+/**
+ * How a pane's binding stands for chat, the one rule the pane's own notice and the chat tip share.
+ *
+ * - `capable`: a local pane, or a remote one this computer's daemon proxies to its owner.
+ * - `connecting`: a remote pane not bound yet (spawning, or standby while it reconnects).
+ * - `failed`: a remote pane whose spawn was rejected (it exited with no backend) or whose
+ *   reconnect failed.
+ * - `legacy`: a remote pane bound some other way (a paired pane from before the proxy, or an SSH
+ *   pane restored onto its old remote helper); reopening it binds it through this daemon.
+ */
+export type ChatBinding = "capable" | "connecting" | "failed" | "legacy";
+
+export function chatBindingOf(
+  remoteProject: boolean,
+  session: Pick<TerminalSession, "backendSessionId" | "lifecycle" | "reconnectLifecycle" | "workspaceId"> | undefined,
+): ChatBinding {
+  const backendSessionId = session?.backendSessionId ?? null;
+  if (isChatCapableBinding(remoteProject, backendSessionId)) return "capable";
+  if (backendSessionId !== null && !isStandbyBackendSessionId(backendSessionId)) {
+    return "legacy";
+  }
+  const failed = session?.reconnectLifecycle === "failed" || session?.lifecycle === "failed" ||
+    (backendSessionId === null && session?.lifecycle === "exited");
+  return failed ? "failed" : "connecting";
+}
+
+/** The one-line notice a remote pane shows in place of chat it cannot serve yet. */
+export function chatBindingNotice(binding: Exclude<ChatBinding, "capable">, hostLabel: string): string {
+  switch (binding) {
+    case "legacy":
+      return `Chat needs Ferryx's daemon on ${hostLabel}. Reopen this pane to use chat.`;
+    case "failed":
+      return `Could not connect chat to ${hostLabel}.`;
+    case "connecting":
+      return `Connecting chat to ${hostLabel}...`;
+  }
 }
 
 export function getSessionProcessState(session: TerminalSession | null | undefined): SessionProcessState {

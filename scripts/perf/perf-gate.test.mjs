@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -14,7 +14,6 @@ import {
   daemonEndpoint,
   makeLayout,
   settlePanes,
-  stageSoakDaemon,
   takeBinaryFrames,
 } from '../lib/perf-fixture.mjs';
 import {
@@ -23,7 +22,6 @@ import {
   shownOutputLine,
   guiPanesHeld,
   guiRestoreProven,
-  helperPtysHeld,
   liveSessionCount,
   main,
   guiSessionState,
@@ -39,7 +37,7 @@ const EXE = process.platform === 'win32' ? '.exe' : '';
 
 function fakeBins() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-test-'));
-  for (const name of ['ferryx', 'ferryx-ptykeeper', 'ferryx-remote-helper']) {
+  for (const name of ['ferryx']) {
     writeFileSync(path.join(dir, name + EXE), '#!/bin/sh\n');
     chmodSync(path.join(dir, name + EXE), 0o755);
   }
@@ -50,15 +48,13 @@ describe('parseGateArgs', () => {
   const dir = fakeBins();
   const daemon = path.join(dir, `ferryx${EXE}`);
 
-  test('defaults per scenario and sibling binaries of --daemon-bin', () => {
+  test('defaults per scenario; the GUI binary defaults to --daemon-bin', () => {
     const idle = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o'], {});
     expect(idle).toMatchObject({ scenario: 'idle', sessions: 20, minutes: 10, bytesPerTick: 0, maxRegress: 5, gates: 'none', settleS: 10 });
-    expect(idle.helperBin).toBe(path.join(dir, `ferryx-remote-helper${EXE}`));
     expect(idle.guiBin).toBe(daemon);
     const busy = parseGateArgs(['busy', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '50'], {});
     expect(busy.bytesPerTick).toBe(12288);
-    const helper = parseGateArgs(['helper', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '4', '--dag-subs', '2'], {});
-    expect(helper).toMatchObject({ ptys: 4, dagSubs: 2 });
+    expect(() => parseGateArgs(['helper', '--daemon-bin', daemon, '--out', '/tmp/o'], {})).toThrow(/scenario must be one of idle\|busy\|gui/);
     const gated = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o', '--gates', 'is', '--compare', 'b.json', '--max-regress', '10'], {});
     expect(gated).toMatchObject({ gates: 'is', compare: 'b.json', maxRegress: 10 });
   });
@@ -220,17 +216,6 @@ describe('end-of-window workload check', () => {
     expect(liveSessionCount(null, ['a'])).toBe(0);
   });
 
-  test('helper PTYs are matched by target value, not object identity', () => {
-    const spawned = [{ hostId: 'h', ownerId: 'o', sessionId: 's1' }, { hostId: 'h', ownerId: 'o', sessionId: 's2' }];
-    const listed = [
-      { target: { sessionId: 's1', ownerId: 'o', hostId: 'h' }, exited: false },
-      { target: { hostId: 'h', ownerId: 'o', sessionId: 's2' }, exited: true },
-      { target: { hostId: 'h', ownerId: 'o', sessionId: 'other' }, exited: false },
-    ];
-    expect(helperPtysHeld(listed, spawned)).toBe(1);
-    expect(helperPtysHeld(null, spawned)).toBe(0);
-  });
-
   test('GUI panes still held in session_state.json', () => {
     expect(guiPanesHeld('{"x":"a","y":"c"}', ['a', 'b', 'c'])).toBe(2);
     expect(guiPanesHeld(null, ['a'])).toBe(0);
@@ -240,7 +225,6 @@ describe('end-of-window workload check', () => {
     const expected = { liveSessions: 4, keeperOwned: 4, guiPanes: 4 };
     expect(workloadShortfall(expected, { liveSessions: 4, keeperOwned: 4, guiPanes: 4 })).toEqual([]);
     expect(workloadShortfall(expected, { liveSessions: 3, keeperOwned: 4 })).toEqual(['liveSessions 3/4', 'guiPanes unknown/4']);
-    expect(workloadShortfall({ helperPtys: 4 }, { helperPtys: 0 })).toEqual(['helperPtys 0/4']);
   });
 });
 
@@ -310,33 +294,6 @@ describe('binary attach stream (binaryStreamV1)', () => {
     } finally {
       server.close();
       rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('stageSoakDaemon', () => {
-  // maho-mac, base 229fbc47a binaries driven by a newer harness checkout: the keeper generation must
-  // be the version the measured daemon was built with, not this checkout's, or the daemon refuses the
-  // keeper (scripts/soak-pty-footprint.mjs stages it this way).
-  test('names the keeper generation after the source tree the binaries were built from', () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-stage-'));
-    try {
-      const src = path.join(root, 'src');
-      mkdirSync(path.join(src, 'src-tauri'), { recursive: true });
-      mkdirSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'src'), { recursive: true });
-      writeFileSync(path.join(src, 'src-tauri', 'Cargo.toml'), '[package]\nname = "ferryx"\nversion = "2026.1208.1"\n');
-      writeFileSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'Cargo.toml'), '[package]\nname = "ferryx-ptykeeper"\nversion = "0.1.0"\n');
-      writeFileSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'src', 'lib.rs'), 'pub const PROTOCOL_MAJOR: u16 = 3;\npub const PROTOCOL_MINOR: u16 = 1;\n');
-      const bins = fakeBins();
-      const layout = makeLayout(path.join(root, 'run'));
-      const staged = stageSoakDaemon(layout, path.join(bins, `ferryx${EXE}`), path.join(bins, `ferryx-ptykeeper${EXE}`), 'darwin', src);
-      expect(staged).toBe(path.join(layout.root, 'Ferryx.app', 'Contents', 'MacOS', 'ferryx'));
-      const manifest = JSON.parse(readFileSync(path.join(layout.root, 'Ferryx.app', 'Contents', 'Resources', 'keeper', 'keeper.json'), 'utf8'));
-      expect(manifest).toMatchObject({ version: '2026.1208.1', crateVersion: '0.1.0', protocolMajor: 3, protocolMinor: 1 });
-      expect(stageSoakDaemon(layout, path.join(bins, `ferryx${EXE}`), path.join(bins, `ferryx-ptykeeper${EXE}`), 'linux', src)).toBe(path.join(bins, `ferryx${EXE}`));
-      rmSync(bins, { recursive: true, force: true });
-    } finally {
-      rmSync(root, { recursive: true, force: true });
     }
   });
 });

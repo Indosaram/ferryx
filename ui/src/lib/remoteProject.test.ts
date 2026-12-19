@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  isChatCapablePane,
+  isPairedProxySessionId,
   pasteClipboardImageLocally,
   pasteClipboardImageToRemote,
   quoteRemotePath,
@@ -246,5 +248,43 @@ describe("remoteProject adapter", () => {
       setEffectiveProjects(null);
       localStorage.removeItem(PROJECTS_STORAGE_KEY);
     }
+  });
+});
+
+describe("isChatCapablePane", () => {
+  const local = { workspaceId: "local", target: null };
+  const paired = { workspaceId: `daemon:${"a".repeat(64)}`, target: { kind: "pairedDaemon" } };
+  const ssh = { workspaceId: "ssh:remote", target: { kind: "ssh" } };
+
+  it("serves chat for every pane of a local project", () => {
+    expect(isChatCapablePane(local, "backend-1")).toBe(true);
+    expect(isChatCapablePane(local, null)).toBe(true);
+    expect(isChatCapablePane({ workspaceId: "local" }, undefined)).toBe(true);
+  });
+
+  it("serves chat in a remote project only for a daemon-proxied pane", () => {
+    expect(isChatCapablePane(paired, "daemon-session:x")).toBe(true);
+    expect(isChatCapablePane(ssh, "daemon-session:x")).toBe(true);
+    expect(isChatCapablePane(paired, "backend-1")).toBe(false);
+    expect(isChatCapablePane(ssh, "ssh-legacy-1")).toBe(false);
+    expect(isChatCapablePane(paired, null)).toBe(false);
+    expect(isChatCapablePane(ssh, null)).toBe(false);
+    expect(isChatCapablePane(ssh, "standby:session-1")).toBe(false);
+  });
+
+  it("treats a project as remote by its target kind or its workspace id prefix alone", () => {
+    expect(isChatCapablePane({ workspaceId: "local", target: { kind: "pairedDaemon" } }, "backend-1")).toBe(false);
+    expect(isChatCapablePane({ workspaceId: "local", target: { kind: "ssh" } }, "backend-1")).toBe(false);
+    expect(isChatCapablePane({ workspaceId: "daemon:abc" }, "backend-1")).toBe(false);
+    expect(isChatCapablePane({ workspaceId: "ssh:abc" }, "backend-1")).toBe(false);
+    expect(isChatCapablePane({ workspaceId: "ssh:abc" }, "daemon-session:x")).toBe(true);
+  });
+
+  it("names a pane this daemon proxies by its daemon-session id alone", () => {
+    expect(isPairedProxySessionId("daemon-session:x")).toBe(true);
+    expect(isPairedProxySessionId("backend-1")).toBe(false);
+    expect(isPairedProxySessionId("standby:daemon-session:x")).toBe(false);
+    expect(isPairedProxySessionId(null)).toBe(false);
+    expect(isPairedProxySessionId(undefined)).toBe(false);
   });
 });

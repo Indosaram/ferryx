@@ -5,9 +5,8 @@
  *
  * The plan ships phases 0-4 in ONE release and states that a single gate covers them all, with no
  * partial-release exemption. Before this file there was no such gate: each acceptance harness could
- * be run by hand, and nothing refused a release whose Phase 3 evidence was blocked, whose packaged
- * keeper payload described bytes the archive does not seal, or whose symbolication report described a
- * different binary. This file is that refusal.
+ * be run by hand, and nothing refused a release whose Phase 4 evidence was blocked, whose packaged
+ * app still carried a retired payload, or whose symbolication report described a different binary. This file is that refusal.
  *
  * What it is not: it does not implement any acceptance property. Every property is owned by the
  * harness that measures it, and this gate runs those harnesses and then judges their evidence:
@@ -34,16 +33,15 @@
  *            start a second one"). A source audit (st_01a1e627) found no launchd chain exercised
  *            anywhere in the tree, so that half is supplied as external evidence and fails closed
  *            when absent. See `evaluateLaunchdChainEvidence`.
- *   Phase 3  scripts/qa/phase3-pty-crash-survival.acceptance.mjs --keep --json
  *   Phase 4  scripts/qa/phase4-handover-failure-injection.acceptance.mjs --keep --json
- *   Risk row scripts/qa/pty-echo-p99-comparison.mjs      direct-daemon vs keeper-daemon p99.
+ *   Phase 3 (keeper crash survival) and the keeper p99 risk row left with the retired PTY keeper.
  *   Aux      `node --test` on the four host-agnostic test files, `scripts/build-host-claims.test.mjs`
  *            among them: that file is the only executable check on `fx_claim_release`'s refusal
  *            semantics, and the whole remote dispatch rests on those semantics.
  *
  * `phase2-launchd-chain` and `packaging-shipped-payload` are required steps, not optional extras:
- * the first is the only evidence launchd owns the supervisor, the second is the only place the
- * shipped keeper's digest and the rollback floor can be read. Both are `blocked` when their evidence
+ * the first is the only evidence launchd owns the supervisor, the second is the only check that the
+ * packaged app no longer carries the retired keeper payload. Both are `blocked` when their evidence
  * is absent, and a blocked step rejects - which is the difference between "missing evidence fails"
  * and "missing evidence is quietly skipped".
  *
@@ -55,7 +53,7 @@
  *     and a `pass` outcome for every required case id by name. A run that exits 0 while reporting a
  *     blocked case is rejected, and so is a run whose summary is absent or unparsable.
  *  2. **one candidate.** Every step is bound to one candidate identity: the commit, the plan digest,
- *     and the sha256 of the daemon, keeper and CLI bytes actually used. Each step records the
+ *     and the sha256 of the daemon and CLI bytes actually used. Each step records the
  *     candidate digest it ran under; any step whose record disagrees is rejected. When a release run
  *     directory is supplied, those bytes must also equal the bytes inside the shipped
  *     `artifacts/darwin/Ferryx.app.tar.gz`, so a `target/` binary cannot be substituted for the
@@ -64,14 +62,14 @@
  *     written under `<out>/steps/<id>/`, and the verdict names those paths. A step whose logs are
  *     missing is a failure, not a skip.
  *
- * A contract self-check is never counted as acceptance. `isolation-guard` (Phase 3/4) and the
+ * A contract self-check is never counted as acceptance. `isolation-guard` (Phase 4) and the
  * fixture-level `scripts/dsym-symbolication.test.mjs` are recorded as auxiliary checks: they must
  * pass, but a run in which they are the only thing that ran is rejected (`GATE_SELF_CHECK_ONLY`).
  * `phase4-handover-contract-audit.mjs --self-check` is deliberately not run as a gate step: it starts
  * no daemon and proves nothing about serving, and its own header says so.
  *
  * **Nothing executes locally.** Every executable step - both cargo suites, the three JS acceptance
- * harnesses, the p99 comparison and the aux test files - is dispatched through
+ * harnesses and the aux test files - is dispatched through
  * `scripts/build-remote.sh` to the host `scripts/pick-build-host.sh` claims (AGENTS.md: never a bare
  * ssh, because Tailscale SSH sends no exit-status). Only file reads, JSON judging and report writing
  * happen here. A step that could not run remotely is `blocked`, never skipped. The advisory soak is the
@@ -99,8 +97,8 @@
  * declare that in `DARWIN_REQUIRED_STEPS` and are judged against the platform the host itself
  * reported; no host name is ever guessed, and a Linux pass of such a step is a failure.
  *
- * The remote paths are named explicitly (`--remote-daemon-binary`, `--remote-keeper-binary`,
- * `--remote-cli-binary`) together with `--remote-worktree` and, for the Darwin-only half of phase 2,
+ * The remote paths are named explicitly (`--remote-daemon-binary`) together with
+ * `--remote-worktree` and, for the Darwin-only half of phase 2,
  * `--launchd-chain-evidence`. None of them has a default: a missing one makes its step `blocked`,
  * which is a rejection, never a silent local run.
  *
@@ -108,11 +106,8 @@
  *   bun scripts/qa/combined-release-gate.mjs --list
  *   bun scripts/qa/combined-release-gate.mjs \
  *     --run ~/ferryx-releases/<run> --commit-sha <40-hex> \
- *     --daemon-binary <shipped ferryx> --keeper-binary <shipped ferryx-ptykeeper> \
- *     --cli-binary <shipped ferryx-cli> \
- *     --remote-daemon-binary <path on build host> --remote-keeper-binary <path on build host> \
- *     --remote-cli-binary <path on build host> \
- *     --remote-generations <older>,<newer> --remote-daemon-generations <older>,<newer> \
+ *     --daemon-binary <shipped ferryx> --cli-binary <shipped ferryx-cli> \
+ *     --remote-daemon-binary <path on build host> \
  *     [--launchd-chain-evidence <dir>] [--out <dir>] [--soak-evidence <dir>] \
  *     [--candidate-snapshot <dir>] [--on-host] \
  *     [--verify-only] [--only <step>]... [--json]
@@ -141,8 +136,6 @@ import {
   evaluateSymbolicationEvidence,
 } from '../lib/release-symbolication.mjs';
 import { readTarGzMember, sha256Hex } from '../lib/dsym-symbolication.mjs';
-import { KEEPER_BINARY_NAME, KEEPER_MANIFEST_NAME, KEEPER_MANIFEST_SCHEMA, KEEPER_RESOURCE_DIR } from '../lib/keeper-bundle.mjs';
-import { KEEPER_MANIFEST_KEY, OLDEST_SAFE_ROLLBACK_KEY } from '../lib/release-keeper.mjs';
 
 /** This checkout, so every default path is this tree's own. */
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -158,8 +151,6 @@ export const SOAK_SCHEMA_VERSION = 3;
  * basis is read rather than assumed before `peak.totalBytes` is judged against the target.
  */
 export const SOAK_MEASUREMENTS = Object.freeze(['phys_footprint', 'rss']);
-/** `scripts/qa/pty-echo-p99-comparison.mjs`: REPORT_SCHEMA. */
-export const P99_SCHEMA = 'ferryx-pty-echo-p99/v1';
 
 /**
  * Marker each remote step prints once, before it runs anything, so the gate knows which host it
@@ -211,36 +202,11 @@ export const PLAN_ADMISSION_LIMIT = 192;
 /** Cases a harness may run that prove only its own contract, never the product. */
 const SELF_CHECK_CASE_IDS = Object.freeze(['isolation-guard', 'isolation_guard', 'self-check']);
 
-/**
- * The Phase 3 acceptance set from the plan's "Verification gates" and Phase 3 acceptance text.
- * `mixed-ownership-drain`, `rollback-refusal-names-keeper-count` and
- * `ownership-disable-attaches-keeper-sessions` are the plan's enable/disable/rollback harness with
- * both ownership types present at once. Note what is NOT here: there is no FD-migration predicate.
- * Plan rev 5 lines 149-152 make coexistence an ordering property (new spawns go to the keeper, direct
- * sessions drain where they are), and the Phase 3 author retracted the migration blocker in
- * `.omo/evidence/phase3-gate/CORRECTION-to-st_01a1e623.md`. A gate that demanded a migration seam
- * would be citing a withdrawn defect.
- */
-export const PHASE3_REQUIRED_CASES = Object.freeze([
-  'identity-60-session-sigkill',
-  'no-gap-history-altscreen-downtime-input',
-  'overflow-replay-gap-reset',
-  'stale-epoch-fenced',
-  'multi-generation-compat',
-  'mixed-generation-replacement-and-crash',
-  'graceful-app-replacement',
-  'mixed-ownership-drain',
-  'rollback-refusal-names-keeper-count',
-  'ownership-disable-attaches-keeper-sessions',
-]);
-
-/** Phase 4 (a), (b), (c-direct) and the keeper-owned half of (c). Plan lines 248-263. */
+/** Phase 4 (a), (b) and (c-direct); the keeper-owned half of (c) left with the keeper. Plan lines 248-263. */
 export const PHASE4_REQUIRED_CASES = Object.freeze([
   'a-successor-dies-before-decision',
   'b-successor-dies-after-decision',
   'c-predecessor-dies-before-decision-direct',
-  'c-keeper-owned-session-survives-predecessor-death',
-  'c-keeper-session-adopted-by-daemon',
 ]);
 
 /** Phase 1 Test A: the three pressure cases, plus the two that keep the counters honest. */
@@ -266,7 +232,7 @@ export const PHASE2_SUPERVISOR_TESTS = Object.freeze([
  *
  * `build-host-claims.test.mjs` is listed FIRST on purpose: it is the only executable check on
  * `fx_claim_release`'s refusal semantics, and every remote step in this gate depends on that code
- * handing the host back correctly. A candidate that passes phase 3 and fails this is still not a
+ * handing the host back correctly. A candidate that passes phase 4 and fails this is still not a
  * candidate, because its own evidence dispatch is unproven.
  *
  * All four are host-agnostic by construction (injected spawn/watch, in-process tar fixtures, pure
@@ -692,61 +658,9 @@ export function evaluateSoakEvidence({ exitCode, summary, plan = PLAN_SOAK }) {
 }
 
 /**
- * Judges the p99 comparison.
- *
- * The plan's risk row asks for a p99 echo benchmark against today's baseline and defines **no**
- * numeric threshold, so this gate requires the measurement (both comparable arms obtained through the
- * same daemon endpoint shape) and records the absence of a threshold as a stated gap. It does not
- * invent a number and it does not accept the incomparable `keeper-uds` arm as a substitute.
- */
-export function evaluateP99Evidence({ exitCode, report }) {
-  const problems = [];
-  if (exitCode !== 0) problems.push({ code: 'GATE_P99_EXIT', detail: `the p99 harness exited ${exitCode}` });
-  if (!report || typeof report !== 'object') {
-    problems.push({ code: 'GATE_P99_REPORT_MISSING', detail: 'no p99 report JSON was read' });
-    return { status: 'fail', problems, counts: null, gaps: [] };
-  }
-  if (report.schema !== P99_SCHEMA) {
-    problems.push({
-      code: 'GATE_P99_SCHEMA',
-      detail: `p99 report schema is ${JSON.stringify(report.schema ?? null)}, expected ${P99_SCHEMA}`,
-    });
-  }
-  if (report.failed === true) {
-    problems.push({ code: 'GATE_P99_FAILED', detail: `the p99 harness reported ${report.code ?? 'a gap'}` });
-  }
-  const comparison = report.comparison && typeof report.comparison === 'object' ? report.comparison : null;
-  if (!comparison || comparison.obtained !== true) {
-    problems.push({
-      code: 'GATE_P99_NO_COMPARISON',
-      detail: comparison?.whyNotDirectlyComparable ?? 'no direct-daemon vs keeper-daemon comparison was obtained',
-    });
-  }
-  for (const arm of ['direct-daemon', 'keeper-daemon']) {
-    const measured = report.arms?.[arm];
-    if (!measured || !Number.isInteger(measured.count) || measured.count <= 0) {
-      problems.push({ code: 'GATE_P99_ARM_ABSENT', detail: `arm ${arm} was not measured` });
-    }
-  }
-  return {
-    status: problems.length === 0 ? 'pass' : 'fail',
-    problems,
-    counts: comparison ? { p50DeltaMs: comparison.p50DeltaMs ?? null, p99DeltaMs: comparison.p99DeltaMs ?? null } : null,
-    gaps: [
-      {
-        code: 'GATE_P99_NO_THRESHOLD',
-        detail:
-          'plan rev 5 defines no numeric p99 target, so this comparison is a recorded measurement, not a ' +
-          'threshold gate; a pass here says the benchmark ran, not that latency is acceptable',
-      },
-    ],
-  };
-}
-
-/**
  * Reads the `__FERRYX_RECEIPT__` lines a remote step printed before it ran anything.
  *
- * The format is one `key=value` per line, repeated per key (`binary` up to three times). It is
+ * The format is one `key=value` per line, repeated per key (`binary` up to twice). It is
  * parsed rather than grepped so a missing key is a specific finding, and any line that is not a
  * well-formed pair is reported instead of being skipped: a truncated receipt must not read as a
  * receipt that simply omitted a field.
@@ -843,7 +757,7 @@ export function evaluateRemoteReceipt({ id, receipt, candidate, requiredBinaries
  * Two things this deliberately does not do. It does not require one host: which host a step lands on
  * is the picker's decision and pinning it would either narrow the roster or collide with the claim
  * `build-remote.sh` takes for itself. And it does not infer a platform from a host's name - the
- * platform is whatever the receipt says, because a name is a guess and a guess is how "phase 3
+ * platform is whatever the receipt says, because a name is a guess and a guess is how "phase 4
  * passed" quietly becomes a Linux claim about launchd.
  *
  * Only steps that produced a receipt take part. A step that ran no remote command (the packaging
@@ -1276,228 +1190,24 @@ export function evaluateLaunchdChainEvidence({ evidence, candidate }) {
   };
 }
 
-/** Where the keeper sits inside `Ferryx.app`, as the seal names it. */
-const KEEPER_SEAL_PATH = 'Resources/keeper/ferryx-ptykeeper';
+/** The retired keeper's payload members, which a packaged app must no longer carry. */
+export const RETIRED_KEEPER_MEMBERS = Object.freeze([
+  'Ferryx.app/Contents/Resources/keeper/ferryx-ptykeeper',
+  'Ferryx.app/Contents/Resources/keeper/keeper.json',
+  'Ferryx.app/Contents/Resources/keeper/latest.json',
+]);
 
 /**
- * The `<dict>` body of one top-level CodeResources section, or null when the section is absent.
- *
- * A single pattern over the whole document is wrong in both directions. `codesign` writes each digest
- * on its own indented line inside `<data>`, so a `([A-Za-z0-9+/=]+)` capture between `<data>` and
- * `</data>` matches nothing at all: measured against a real sealed bundle that pattern yields 0
- * entries, against 1467 once whitespace inside the element is allowed. And the sections are not
- * interchangeable - `files2` nests `<key>hash2</key><data>` inside each entry's `<dict>`, while
- * `rules`/`rules2` hold regex patterns such as `^Resources/` that a document-wide scan would record
- * as though they were sealed paths. Each section is bounded by the next top-level key, and `codesign`
- * writes `files`, `files2`, `rules` and `rules2` exactly once each.
+ * The packaged app must not carry the retired PTY keeper. The daemon adopts any keeper still running
+ * and installs none, so a payload in the archive would be signed, notarized and never run.
+ * `present` lists the members of [`RETIRED_KEEPER_MEMBERS`] found in the archive.
  */
-function codeResourcesSection(text, name) {
-  const marker = `<key>${name}</key>`;
-  const start = text.indexOf(marker);
-  if (start === -1) return null;
-  const from = start + marker.length;
-  let end = text.length;
-  for (const other of ['files', 'files2', 'rules', 'rules2']) {
-    if (other === name) continue;
-    const at = text.indexOf(`<key>${other}</key>`, from);
-    if (at !== -1 && at < end) end = at;
-  }
-  const body = text.slice(from, end);
-  const open = body.indexOf('<dict>');
-  return open === -1 ? null : body.slice(open);
-}
-
-/**
- * Every sealed path the document names, keyed by path with the digests recorded for it.
- *
- * `files` holds a bare `<data>` (SHA-1). `files2` holds `<dict><key>hash2</key><data>` (SHA-256), and
- * for nested code a `cdhash`/`requirement` pair instead of a file hash. Both are read so the keeper
- * can be checked against the SHA-256 `files2` records, which is the strong digest modern bundles
- * carry; a `files`-only SHA-1 is used when no `hash2` exists. Whitespace is stripped from every
- * captured digest because codesign wraps base64 across lines.
- */
-function readSealedEntries(text) {
-  const sealed = new Map();
-  const remember = (path, kind, raw) => {
-    const digest = raw.replace(/\s+/g, '');
-    if (!digest) return;
-    const entry = sealed.get(path) ?? {};
-    entry[kind] = digest;
-    sealed.set(path, entry);
-  };
-  const files = codeResourcesSection(text, 'files');
-  if (files) {
-    const pair = /<key>([^<]+)<\/key>\s*<data>([\s\S]*?)<\/data>/g;
-    for (let match = pair.exec(files); match; match = pair.exec(files)) remember(match[1], 'sha1', match[2]);
-  }
-  const files2 = codeResourcesSection(text, 'files2');
-  if (files2) {
-    const entry = /<key>([^<]+)<\/key>\s*<dict>([\s\S]*?)<\/dict>/g;
-    for (let match = entry.exec(files2); match; match = entry.exec(files2)) {
-      const hash2 = /<key>hash2<\/key>\s*<data>([\s\S]*?)<\/data>/.exec(match[2]);
-      if (hash2) {
-        remember(match[1], 'sha256', hash2[1]);
-        continue;
-      }
-      const hash = /<key>hash<\/key>\s*<data>([\s\S]*?)<\/data>/.exec(match[2]);
-      if (hash) remember(match[1], 'sha1', hash[1]);
-    }
-  }
-  return sealed;
-}
-
-/**
- * The code signature as the shipped archive records it.
- *
- * The hazard this closes is a signing-order one, reported by the packaging audit: `refreshKeeperDigest`
- * runs before `finalizeMacosBundle` re-signs the keeper, and re-signing appends a signature blob, so
- * `keeper.json` can describe bytes that no longer exist while the bundle still seals. `evaluateKeeperPayload`
- * catches that via the digest; this catches the other half - a keeper that is not in the seal at all,
- * which a digest match alone would not notice.
- *
- * The input is the archive's own `_CodeSignature/CodeResources`, never a summary of it: a JSON claim
- * that "the bundle is sealed" is exactly the synthetic evidence this gate refuses to accept. When the
- * resource is absent the step fails rather than being skipped, because an unsealed bundle cannot be
- * notarized and therefore cannot ship.
- */
-export function evaluateBundleSeal({ codeResourcesText, keeperBytes }) {
-  const problems = [];
-  if (typeof codeResourcesText !== 'string' || codeResourcesText.trim() === '') {
-    problems.push({
-      code: 'GATE_SEAL_MISSING',
-      detail: 'the packaged app carries no Contents/_CodeSignature/CodeResources, so the bundle is not sealed',
-    });
-    return { status: 'fail', problems, observed: null };
-  }
-  const sealed = readSealedEntries(codeResourcesText);
-
-  const digestOf = (bytes) => ({
-    sha256: createHash('sha256').update(bytes).digest('base64'),
-    sha1: createHash('sha1').update(bytes).digest('base64'),
-  });
-  const check = (label, resourcePath, bytes) => {
-    const recorded = sealed.get(resourcePath) ?? null;
-    if (!recorded || (!recorded.sha256 && !recorded.sha1)) {
-      problems.push({
-        code: 'GATE_SEAL_NOT_LISTED',
-        detail:
-          `${label} (${resourcePath}) has no file digest in CodeResources; the sealed bundle records neither ` +
-          'a SHA-1 nor a SHA-256 for it, so the shipped bytes are not covered',
-      });
-      return;
-    }
-    const digests = digestOf(bytes);
-    // `files2`' SHA-256 is the strong digest, so it decides whenever it is present.
-    const kind = recorded.sha256 ? 'sha256' : 'sha1';
-    if (recorded[kind] === digests[kind]) return;
-    problems.push({
-      code: 'GATE_SEAL_DIGEST_UNMATCHED',
-      detail:
-        `${label} hashes to ${kind}:${digests[kind]} but CodeResources records ${recorded[kind]} for it; ` +
-        'the shipped bytes are not the bytes that were sealed',
-    });
-  };
-
-  // Only the KEEPER is checked here. Apple records the main executable's hash in the CodeDirectory,
-  // not in `_CodeSignature/CodeResources`: in every real bundle this Mac holds (2026.1025.4,
-  // 2026.1026.1, 2026.1027.6) `MacOS/ferryx` is absent from the resource seal, which lists only
-  // `MacOS/ferryx-cli` (and, in bundles built before the `server` feature gate, `-account` and
-  // `-relay`) because those are nested code, not the bundle's own executable. Requiring it made
-  // this check impossible to satisfy on an honest build. The daemon bytes are not left unverified
-  // by dropping it: `buildCandidate` requires `--daemon-binary` to hash exactly to the packaged
-  // `Ferryx.app/Contents/MacOS/ferryx` member, so the shipped daemon is already bound to the
-  // candidate identity by digest.
-  if (keeperBytes && keeperBytes.length > 0) check('the keeper', KEEPER_SEAL_PATH, keeperBytes);
-  else problems.push({ code: 'GATE_SEAL_KEEPER_ABSENT', detail: 'no keeper bytes were available to check against the seal' });
-
-  return {
-    status: problems.length === 0 ? 'pass' : 'fail',
-    problems,
-    observed: { sealedEntries: sealed.size, keeperDigest: sealed.get(KEEPER_SEAL_PATH) ?? null },
-  };
-}
-
-/**
- * The keeper payload as it ships: `keeper.json` beside `ferryx-ptykeeper`, and its digest over the
- * exact bytes in the archive.
- *
- * This is checked on the packaged artifact because that is the only place a stale digest is visible.
- * `refreshKeeperDigest` runs before `finalizeMacosBundle`, so a keeper binary that is re-signed inside
- * the bundle would leave `keeper.json` describing bytes that no longer exist and the daemon's
- * `payload_digest` check would refuse the shipped keeper. Reported to the packaging owner
- * (st_01a1e60b); this gate only refuses to pass such a build.
- */
-export function evaluateKeeperPayload({ manifest, keeperBytes }) {
-  const problems = [];
-  if (!manifest || typeof manifest !== 'object') {
-    problems.push({ code: 'GATE_KEEPER_MANIFEST_MISSING', detail: `no ${KEEPER_MANIFEST_NAME} in the packaged bundle` });
-    return { status: 'fail', problems };
-  }
-  if (manifest.schema !== KEEPER_MANIFEST_SCHEMA) {
-    problems.push({
-      code: 'GATE_KEEPER_SCHEMA',
-      detail: `keeper manifest schema is ${JSON.stringify(manifest.schema ?? null)}, expected ${KEEPER_MANIFEST_SCHEMA}`,
-    });
-  }
-  if (typeof manifest.version !== 'string' || manifest.version.length === 0) {
-    problems.push({ code: 'GATE_KEEPER_VERSION', detail: 'the keeper manifest names no generation version' });
-  }
-  if (!keeperBytes || keeperBytes.length === 0) {
-    problems.push({ code: 'GATE_KEEPER_BINARY_MISSING', detail: `no ${KEEPER_BINARY_NAME} in the packaged bundle` });
-    return { status: 'fail', problems };
-  }
-  const actual = sha256Hex(keeperBytes);
-  if (manifest.sha256 !== actual) {
-    problems.push({
-      code: 'GATE_KEEPER_DIGEST_MISMATCH',
-      detail:
-        `${KEEPER_MANIFEST_NAME} records sha256 ${JSON.stringify(manifest.sha256 ?? null)} but the packaged ` +
-        `${KEEPER_BINARY_NAME} hashes to ${actual}; the shipped keeper would fail payload verification`,
-    });
-  }
-  if (manifest.bytes !== keeperBytes.length) {
-    problems.push({
-      code: 'GATE_KEEPER_BYTES_MISMATCH',
-      detail: `keeper.json records ${JSON.stringify(manifest.bytes ?? null)} bytes, the packaged binary is ${keeperBytes.length}`,
-    });
-  }
-  return { status: problems.length === 0 ? 'pass' : 'fail', problems, observed: { sha256: actual, bytes: keeperBytes.length } };
-}
-
-/**
- * The rollback floor as two shipped documents state it: the bundle's `keeper/latest.json` and the
- * published updater manifest. Plan Phase 3 requires the oldest safe rollback version in the release
- * manifest, and a bundle that states one floor while the release page promises another would make
- * `daemon::rollback` compare against a promise nobody published.
- *
- * `release-local.mjs` and `scripts/lib/keeper-rollback-manifest.mjs` each export a function of this
- * name with different inputs; neither is the authority this check needs (one is test-only, the other
- * is publish-time and reads the ledger). So this gate reads the two shipped documents itself and asks
- * the packaging owner to converge the two helpers.
- */
-export function evaluateRollbackFloor({ bundleManifest, publishedManifest }) {
-  const problems = [];
-  const bundleFloor = bundleManifest?.[KEEPER_MANIFEST_KEY]?.[OLDEST_SAFE_ROLLBACK_KEY];
-  const publishedFloor = publishedManifest?.[KEEPER_MANIFEST_KEY]?.[OLDEST_SAFE_ROLLBACK_KEY];
-  if (typeof bundleFloor !== 'string' || bundleFloor.length === 0) {
-    problems.push({
-      code: 'GATE_FLOOR_BUNDLE_MISSING',
-      detail: `the packaged keeper manifest states no ${OLDEST_SAFE_ROLLBACK_KEY}`,
-    });
-  }
-  if (typeof publishedFloor !== 'string' || publishedFloor.length === 0) {
-    problems.push({
-      code: 'GATE_FLOOR_PUBLISHED_MISSING',
-      detail: `the published latest.json states no keeper.${OLDEST_SAFE_ROLLBACK_KEY}`,
-    });
-  }
-  if (!problems.length && bundleFloor !== publishedFloor) {
-    problems.push({
-      code: 'GATE_FLOOR_MISMATCH',
-      detail: `the bundle states ${JSON.stringify(bundleFloor)} but the release publishes ${JSON.stringify(publishedFloor)}`,
-    });
-  }
-  return { status: problems.length === 0 ? 'pass' : 'fail', problems, observed: { bundleFloor, publishedFloor } };
+export function evaluateRetiredKeeperPayload({ present }) {
+  const problems = present.map((memberPath) => ({
+    code: 'GATE_RETIRED_KEEPER_SHIPPED',
+    detail: `the packaged artifact still carries ${memberPath}; the keeper is retired and must not ship`,
+  }));
+  return { status: problems.length === 0 ? 'pass' : 'fail', problems };
 }
 
 /**
@@ -1552,9 +1262,7 @@ export function requiredStepIds() {
     'phase1-budget-pressure',
     'phase2-supervisor',
     'phase2-launchd-chain',
-    'phase3-crash-survival',
     'phase4-handover-failure',
-    'risk-p99-echo',
     'aux-host-agnostic-tests',
     'packaging-shipped-payload',
   ];
@@ -1631,12 +1339,12 @@ function artifactMember(artifactPath, memberPath) {
 /**
  * Builds the candidate identity and refuses contradictions before anything runs.
  *
- * The shipped-bytes rule: when the packaged artifact is present, the daemon/keeper/CLI binaries the
+ * The shipped-bytes rule: when the packaged artifact is present, the daemon/CLI binaries the
  * harnesses will use must hash to the members inside it. A `target/release` binary is the same source
  * but not the same bytes as the stripped, signed artifact, so accepting it would let a release be
  * gated on something that does not ship.
  */
-export function buildCandidate({ runDir, commitSha, daemonBinary, keeperBinary, cliBinary, snapshot = null }) {
+export function buildCandidate({ runDir, commitSha, daemonBinary, cliBinary, snapshot = null }) {
   const problems = [];
   let plan = null;
   let planDigest = null;
@@ -1678,7 +1386,7 @@ export function buildCandidate({ runDir, commitSha, daemonBinary, keeperBinary, 
       detail: `--commit-sha ${commitSha} but plan.json names ${plan.commitSha}`,
     });
   }
-  for (const [label, path] of [['daemon', daemonBinary], ['keeper', keeperBinary], ['cli', cliBinary]]) {
+  for (const [label, path] of [['daemon', daemonBinary], ['cli', cliBinary]]) {
     if (!path) {
       problems.push({ code: 'GATE_BINARY_MISSING', detail: `--${label}-binary was not supplied` });
     } else if (!existsSync(path)) {
@@ -1691,7 +1399,6 @@ export function buildCandidate({ runDir, commitSha, daemonBinary, keeperBinary, 
 
   const binaries = {
     daemon: hashFile(daemonBinary),
-    keeper: hashFile(keeperBinary),
     cli: hashFile(cliBinary),
   };
 
@@ -1700,32 +1407,18 @@ export function buildCandidate({ runDir, commitSha, daemonBinary, keeperBinary, 
   if (runDir) {
     const artifactPath = join(runDir, PACKAGED_APP_ARTIFACT);
     const ferryx = artifactMember(artifactPath, PACKAGED_APP_MEMBER);
-    const keeper = artifactMember(artifactPath, `Ferryx.app/Contents/Resources/${KEEPER_RESOURCE_DIR}/${KEEPER_BINARY_NAME}`);
-    const keeperManifest = artifactMember(
-      artifactPath,
-      `Ferryx.app/Contents/Resources/${KEEPER_RESOURCE_DIR}/${KEEPER_MANIFEST_NAME}`,
-    );
-    const bundleFloor = artifactMember(
-      artifactPath,
-      `Ferryx.app/Contents/Resources/${KEEPER_RESOURCE_DIR}/latest.json`,
-    );
+    const retiredKeeper = RETIRED_KEEPER_MEMBERS.filter((memberPath) => artifactMember(artifactPath, memberPath) !== null);
     if (!ferryx) {
       problems.push({ code: 'GATE_ARTIFACT_MEMBER_MISSING', detail: `${artifactPath} has no ${PACKAGED_APP_MEMBER}` });
     }
     artifact = ferryx ? { sha256: ferryx.sha256, bytes: ferryx.bytes, path: artifactPath } : null;
-    packaged = { ferryx, keeper, keeperManifest, bundleFloor };
+    packaged = { ferryx, retiredKeeper };
     if (ferryx && ferryx.sha256 !== binaries.daemon.sha256) {
       problems.push({
         code: 'GATE_DAEMON_NOT_SHIPPED',
         detail:
           `--daemon-binary hashes to ${binaries.daemon.sha256} but the packaged ${PACKAGED_APP_MEMBER} hashes to ` +
           `${ferryx.sha256}; gate the shipped binary, not a build-tree one`,
-      });
-    }
-    if (keeper?.sha256 && keeper.sha256 !== binaries.keeper.sha256) {
-      problems.push({
-        code: 'GATE_KEEPER_NOT_SHIPPED',
-        detail: `--keeper-binary hashes to ${binaries.keeper.sha256} but the packaged keeper hashes to ${keeper.sha256}`,
       });
     }
   }
@@ -1752,9 +1445,7 @@ export function buildCandidate({ runDir, commitSha, daemonBinary, keeperBinary, 
     packaged: packaged
       ? {
           ferryx: packaged.ferryx?.sha256 ?? null,
-          keeper: packaged.keeper?.sha256 ?? null,
-          keeperManifest: packaged.keeperManifest?.sha256 ?? null,
-          bundleFloor: packaged.bundleFloor?.sha256 ?? null,
+          retiredKeeper: packaged.retiredKeeper,
         }
       : null,
   };
@@ -1768,8 +1459,7 @@ export function buildCandidate({ runDir, commitSha, daemonBinary, keeperBinary, 
 /**
  * Runs one step on the picker-claimed build host through `scripts/build-remote.sh`.
  *
- * EVERY executable step goes through here - cargo, the JS acceptance harnesses and the p99 comparison
- * alike. None of them run on this Mac: the task that produced this file forbids builds,
+ * EVERY executable step goes through here - cargo and the JS acceptance harnesses alike. None of them run on this Mac: the task that produced this file forbids builds,
  * tests and acceptance harnesses locally, and `build-remote.sh` is the only sanctioned executor
  * (AGENTS.md: never a bare ssh, because Tailscale SSH sends no exit-status). The wrapper reports the
  * remote status on a marker line, so a remote failure cannot arrive as a local exit 0.
@@ -2122,17 +1812,12 @@ function parseArgs(argv, env = process.env) {
     runDir: null,
     commitSha: null,
     daemonBinary: env.FERRYX_DAEMON_BIN ?? null,
-    keeperBinary: env.FERRYX_PTY_KEEPER_BIN ?? null,
     cliBinary: env.FERRYX_CLI_BIN ?? null,
     // The remote side. These have no default on purpose: a path guessed here would be a path this
     // gate never verified, and every remote step refuses to run without its own.
     remoteWorktree: env.FERRYX_REMOTE_WORKTREE ?? null,
     remoteRunDir: env.FERRYX_REMOTE_RUN_DIR ?? null,
     remoteDaemonBinary: env.FERRYX_REMOTE_DAEMON_BIN ?? null,
-    remoteKeeperBinary: env.FERRYX_REMOTE_KEEPER_BIN ?? null,
-    remoteCliBinary: env.FERRYX_REMOTE_CLI_BIN ?? null,
-    remoteGenerations: (env.FERRYX_REMOTE_PTY_KEEPER_GENERATIONS ?? '').split(',').map((v) => v.trim()).filter(Boolean),
-    remoteDaemonGenerations: (env.FERRYX_REMOTE_DAEMON_GENERATIONS ?? '').split(',').map((v) => v.trim()).filter(Boolean),
     launchdChainEvidence: null,
     // The frozen snapshot: a `stage-dirty-candidate.sh` output directory. Its meta/patch/manifest are
     // what the host is supposed to be running, so the gate binds to them instead of to whatever
@@ -2162,19 +1847,10 @@ function parseArgs(argv, env = process.env) {
       case '--run': options.runDir = resolve(take(++index, flag)); break;
       case '--commit-sha': options.commitSha = take(++index, flag); break;
       case '--daemon-binary': options.daemonBinary = take(++index, flag); break;
-      case '--keeper-binary': options.keeperBinary = take(++index, flag); break;
       case '--cli-binary': options.cliBinary = take(++index, flag); break;
       case '--remote-worktree': options.remoteWorktree = take(++index, flag); break;
       case '--remote-run-dir': options.remoteRunDir = take(++index, flag); break;
       case '--remote-daemon-binary': options.remoteDaemonBinary = take(++index, flag); break;
-      case '--remote-keeper-binary': options.remoteKeeperBinary = take(++index, flag); break;
-      case '--remote-cli-binary': options.remoteCliBinary = take(++index, flag); break;
-      case '--remote-generations':
-        options.remoteGenerations = take(++index, flag).split(',').map((v) => v.trim()).filter(Boolean);
-        break;
-      case '--remote-daemon-generations':
-        options.remoteDaemonGenerations = take(++index, flag).split(',').map((v) => v.trim()).filter(Boolean);
-        break;
       case '--launchd-chain-evidence': options.launchdChainEvidence = resolve(take(++index, flag)); break;
       case '--candidate-snapshot': options.candidateSnapshot = resolve(take(++index, flag)); break;
       case '--on-host': options.onHost = true; break;
@@ -2210,15 +1886,10 @@ Options:
   --run <dir>                 prepared release run directory (plan.json, artifacts, dsyms)
   --commit-sha <40-hex>       release commit (defaults to plan.json commitSha)
   --daemon-binary <path>      the shipped ferryx (must hash to the packaged artifact member)
-  --keeper-binary <path>      the shipped ferryx-ptykeeper
-  --cli-binary <path>         the shipped ferryx-cli (drives 'service rollback')
+  --cli-binary <path>         the shipped ferryx-cli (bound into the candidate identity)
   --remote-worktree <dir>     staged candidate worktree ON the build host (every remote step cd's here)
   --remote-run-dir <dir>      release run directory ON the build host (phase 0 reads its bundle/dsyms)
   --remote-daemon-binary <p>  ferryx path on the build host (re-hashed there, compared with --daemon-binary)
-  --remote-keeper-binary <p>  ferryx-ptykeeper path on the build host
-  --remote-cli-binary <p>     ferryx-cli path on the build host
-  --remote-generations a,b    two keeper builds on the build host
-  --remote-daemon-generations a,b  two daemon builds on the build host
   --launchd-chain-evidence <dir>  isolated launchd -> supervisor -> daemon capture from a Darwin host
   --candidate-snapshot <dir>  stage-dirty-candidate.sh output dir; binds the run to one frozen tree
   --on-host                   run already on the claimed host: execute in place, never claim again
@@ -2241,11 +1912,9 @@ function plannedSteps(options) {
     { id: 'phase1-footprint-soak', phase: 1, title: 'ADVISORY (rev 5.1): 60 min combined daemon+keeper footprint soak at 71 panes - recorded, never gating' },
     { id: 'phase2-supervisor', phase: 2, title: 'supervisor four-case harness plus no-keeper refusal' },
     { id: 'phase2-launchd-chain', phase: 2, title: 'isolated launchd job owns the supervisor and restarts it exactly once' },
-    { id: 'phase3-crash-survival', phase: 3, title: '60-session SIGKILL identity, replay gap, fencing, generations, graceful transfer, ownership' },
     { id: 'phase4-handover-failure', phase: 4, title: 'pre/post decision failure injection with observable serving assertions' },
-    { id: 'risk-p99-echo', phase: 'risk', title: 'direct-daemon vs keeper-daemon p99 echo comparison' },
     { id: 'aux-host-agnostic-tests', phase: 'aux', title: 'host-agnostic test files, build-host-claims among them' },
-    { id: 'packaging-shipped-payload', phase: 'packaging', title: 'packaged keeper payload digest, bundle seal and rollback floor agreement' },
+    { id: 'packaging-shipped-payload', phase: 'packaging', title: 'packaged app carries no retired keeper payload' },
   ];
 }
 
@@ -2269,8 +1938,6 @@ async function runSteps(options, context) {
   // the one outcome the task forbids outright.
   const REMOTE_FLAGS = {
     daemon: ['--remote-daemon-binary', () => options.remoteDaemonBinary],
-    keeper: ['--remote-keeper-binary', () => options.remoteKeeperBinary],
-    cli: ['--remote-cli-binary', () => options.remoteCliBinary],
   };
 
   const remoteContext = (labels) => {
@@ -2548,75 +2215,12 @@ async function runSteps(options, context) {
     }
   }
 
-  // -- Phase 3 -------------------------------------------------------------------------------
-  if (want('phase3-crash-survival')) {
-    const id = 'phase3-crash-survival';
-    if (options.remoteGenerations.length < 2 || options.remoteDaemonGenerations.length < 2) {
-      recordStep(blockedStep({
-        id,
-        phase: 3,
-        title: 'phase 3',
-        code: 'GATE_GENERATIONS_MISSING',
-        detail:
-          'the plan requires multi-release keeper compatibility across two app replacements, which needs ' +
-          '--remote-generations a,b and --remote-daemon-generations a,b naming builds on the build host ' +
-          '(different protocol versions)',
-      }));
-    } else {
-      const parts = [
-        'bun scripts/qa/phase3-pty-crash-survival.acceptance.mjs',
-        `--keeper-binary ${shq(options.remoteKeeperBinary ?? '')}`,
-        `--daemon-binary ${shq(options.remoteDaemonBinary ?? '')}`,
-        `--cli-binary ${shq(options.remoteCliBinary ?? '')}`,
-        `--generations ${shq(options.remoteGenerations.join(','))}`,
-        `--daemon-generations ${shq(options.remoteDaemonGenerations.join(','))}`,
-        '--sessions 60',
-        // --keep is mandatory: without it an all-pass run deletes the evidence the gate must retain.
-        '--keep',
-        '--json',
-      ];
-      for (const caseId of PHASE3_REQUIRED_CASES) parts.push(`--case ${shq(caseId)}`);
-      const remote = runRemoteStep({
-        id,
-        phase: 3,
-        slug: 'pty-phase3-crash-survival',
-        labels: ['daemon', 'keeper', 'cli'],
-        command: parts.join(' '),
-      });
-      if (remote.blocked) {
-        recordStep(blockedStep({ ...remote.blocked, title: 'phase 3: PTY crash survival' }));
-      } else {
-        const summary = lastJsonDocument(remote.run.stdout);
-        const evaluated = withReceipt(
-          evaluateHarnessStep({ id, exitCode: remote.run.exitCode, summary, requiredCases: PHASE3_REQUIRED_CASES }),
-          remote.receipt,
-        );
-        if (summary) writeFileSync(join(outDir, 'steps', id, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
-        recordStep({
-          id,
-          phase: 3,
-          title: 'phase 3: PTY crash survival',
-          status: evaluated.status,
-          exitCode: remote.run.exitCode,
-          command: remote.run.command,
-          logs: remote.run.logs,
-          counts: evaluated.counts,
-          problems: evaluated.problems,
-          receipt: remote.run.receipt,
-          remote: remote.run.remote,
-          detail: summary?.root ? `harness evidence retained on ${remote.run.remote.host ?? 'the build host'} at ${summary.root}` : null,
-        });
-      }
-    }
-  }
-
   // -- Phase 4 -------------------------------------------------------------------------------
   if (want('phase4-handover-failure')) {
     const id = 'phase4-handover-failure';
     const parts = [
       'bun scripts/qa/phase4-handover-failure-injection.acceptance.mjs',
       `--daemon-binary ${shq(options.remoteDaemonBinary ?? '')}`,
-      `--keeper-binary ${shq(options.remoteKeeperBinary ?? '')}`,
       '--keep',
       '--json',
     ];
@@ -2625,7 +2229,7 @@ async function runSteps(options, context) {
       id,
       phase: 4,
       slug: 'pty-phase4-handover-failure',
-      labels: ['daemon', 'keeper'],
+      labels: ['daemon'],
       command: parts.join(' '),
     });
     if (remote.blocked) {
@@ -2650,74 +2254,6 @@ async function runSteps(options, context) {
         receipt: remote.run.receipt,
         remote: remote.run.remote,
         detail: summary?.root ? `harness evidence retained on ${remote.run.remote.host ?? 'the build host'} at ${summary.root}` : null,
-      });
-    }
-  }
-
-  // -- Risk row: p99 echo comparison ----------------------------------------------------------
-  if (want('risk-p99-echo')) {
-    const id = 'risk-p99-echo';
-    // This step used to call `node` here, on whatever machine ran the gate. That is the one thing
-    // the plan forbids (`all cargo/clippy/test runs go through scripts/build-remote.sh - never a
-    // bare ssh and never on this Mac`), and it also handed the harness THIS Mac's binary paths,
-    // which do not exist on the host that would be measured. It is now a remote step like the rest.
-    //
-    // The report is a single JSON document on stdout and the harness has no `--out`, so it is framed
-    // on banded markers inside the one call - a second `build-remote.sh` call would take a second
-    // claim and could land on another host (the nested-claim hazard the staging runbook records).
-    const remote = runRemoteStep({
-      id,
-      phase: 'risk',
-      slug: 'pty-p99-echo',
-      labels: ['daemon', 'keeper'],
-      command:
-        // `--quiet` is not cosmetic: `build-remote.sh` merges the remote stdout and stderr into one
-        // stream, so a harness writing progress lines to stderr DURING the report would interleave
-        // them into the banded region and make a perfectly good report unparsable. `--quiet` silences
-        // that log; the report itself is a single atomic write on stdout.
-        // `--keep` is mandatory for the same reason it is in phase 3: the fixture is the raw evidence.
-        `printf '__FERRYX_P99_REPORT_BEGIN__\\n'; ` +
-        `bun scripts/qa/pty-echo-p99-comparison.mjs ` +
-        `--daemon-binary ${shq(options.remoteDaemonBinary ?? '')} ` +
-        `--keeper-binary ${shq(options.remoteKeeperBinary ?? '')} ` +
-        `--arms direct-daemon,keeper-daemon --quiet --keep --json; __fx_s=$?; ` +
-        `printf '__FERRYX_P99_REPORT_END__\\n'; ` +
-        `exit $__fx_s`,
-    });
-    if (remote.blocked) {
-      recordStep(blockedStep({ ...remote.blocked, title: 'risk row: p99 echo comparison' }));
-    } else {
-      const report = parseBandedJson(
-        remote.run.stdout,
-        '__FERRYX_P99_REPORT_BEGIN__',
-        '__FERRYX_P99_REPORT_END__',
-      );
-      const evaluated = withReceipt(
-        evaluateP99Evidence({ exitCode: remote.run.exitCode, report }),
-        remote.receipt,
-      );
-      if (report) writeFileSync(join(stepDir(outDir, id), 'report.json'), `${JSON.stringify(report, null, 2)}\n`);
-      // The kept fixture lives in the HOST's $TMPDIR under a `mkdtemp` name the harness chose, and it
-      // is recorded in the report rather than guessed at. This step used to print a
-      // `__FERRYX_EVIDENCE__` path that the harness never creates, which reads as evidence on the
-      // host that does not exist.
-      const keptRoot = report?.cleanup?.keptRoot ?? null;
-      recordStep({
-        id,
-        phase: 'risk',
-        title: 'risk row: p99 echo comparison',
-        status: evaluated.status,
-        exitCode: remote.run.exitCode,
-        command: remote.run.command,
-        logs: remote.run.logs,
-        counts: evaluated.counts,
-        problems: evaluated.problems,
-        gaps: evaluated.gaps,
-        receipt: remote.run.receipt,
-        remote: remote.run.remote,
-        detail: keptRoot
-          ? `kept fixture on ${remote.run.remote.host ?? 'the build host'} at ${keptRoot}`
-          : 'the harness kept no fixture root, so only its report was retained',
       });
     }
   }
@@ -2841,67 +2377,29 @@ async function runSteps(options, context) {
     }
   }
 
-  // -- Packaging: shipped keeper payload and rollback floor -----------------------------------
+  // -- Packaging: the retired keeper payload must not ship ------------------------------------
   if (want('packaging-shipped-payload')) {
     const id = 'packaging-shipped-payload';
-    if (!packaged?.keeperManifest) {
+    if (!packaged) {
       recordStep(blockedStep({
         id,
         phase: 'packaging',
-        title: 'packaged keeper payload',
-        code: 'GATE_PACKAGED_KEEPER_MISSING',
-        detail: 'the packaged artifact carries no Contents/Resources/keeper/keeper.json',
+        title: 'packaged app carries no retired keeper payload',
+        code: 'GATE_PACKAGED_ARTIFACT_MISSING',
+        detail: 'no release run directory was given, so the packaged artifact cannot be read',
       }));
     } else {
-      // Everything is read out of the packaged artifact, never out of a build tree: the digest a
-      // shipped keeper is verified against only exists in the tarball the user installs.
-      const artifactPath = join(runDir, PACKAGED_APP_ARTIFACT);
-      const artifactBytes = readFileSync(artifactPath);
-      const memberText = (name) => {
-        const read = readTarGzMember({ bytes: artifactBytes, memberPath: `Ferryx.app/Contents/Resources/${KEEPER_RESOURCE_DIR}/${name}` });
-        if (!read) return null;
-        writeFileSync(join(stepDir(outDir, id), name), read.bytes);
-        return read.bytes;
-      };
-      const manifestBytes = memberText(KEEPER_MANIFEST_NAME);
-      const keeperBytes = memberText(KEEPER_BINARY_NAME);
-      const bundleFloorBytes = memberText('latest.json');
-      const parseOrNull = (bytes) => {
-        if (!bytes) return null;
-        try {
-          return JSON.parse(bytes.toString('utf8'));
-        } catch {
-          return null;
-        }
-      };
-      const payload = evaluateKeeperPayload({ manifest: parseOrNull(manifestBytes), keeperBytes });
-      const bundleFloor = parseOrNull(bundleFloorBytes);
-      const publishedManifest = readJsonIfPresent(join(runDir, 'publish', 'latest.json'));
-      const floor = evaluateRollbackFloor({ bundleManifest: bundleFloor, publishedManifest });
-      // The seal, from the archive's own `_CodeSignature/CodeResources`. `evaluateBundleSeal` existed
-      // but nothing called it, so a keeper that was re-signed after `refreshKeeperDigest` would leave
-      // `keeper.json` describing bytes that no longer exist while the digest check still passed on
-      // the tarball member. Reading the seal from the shipped archive closes that gap: the member the
-      // digest names must also be the member the bundle seals.
-      const codeResources = readTarGzMember({
-        bytes: artifactBytes,
-        memberPath: 'Ferryx.app/Contents/_CodeSignature/CodeResources',
-      });
-      const seal = evaluateBundleSeal({
-        codeResourcesText: codeResources ? codeResources.bytes.toString('utf8') : null,
-        keeperBytes,
-      });
-      const problems = [...payload.problems, ...floor.problems, ...seal.problems];
+      const evaluated = evaluateRetiredKeeperPayload({ present: packaged.retiredKeeper });
       recordStep({
         id,
         phase: 'packaging',
-        title: 'packaged keeper payload digest, bundle seal and rollback floor',
-        status: problems.length === 0 ? 'pass' : 'fail',
+        title: 'packaged app carries no retired keeper payload',
+        status: evaluated.status,
         exitCode: null,
         command: null,
         logs: null,
-        counts: { keeperBytes: payload.observed?.bytes ?? null, sealedEntries: seal.observed?.sealedEntries ?? null },
-        problems,
+        counts: { retiredKeeperMembers: packaged.retiredKeeper.length },
+        problems: evaluated.problems,
       });
     }
   }
@@ -2972,8 +2470,6 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   }
   if (options.list) {
     for (const step of plannedSteps(options)) process.stdout.write(`${step.id}  (phase ${step.phase})  ${step.title}\n`);
-    process.stdout.write('\nphase 3 required cases:\n');
-    for (const id of PHASE3_REQUIRED_CASES) process.stdout.write(`  ${id}\n`);
     process.stdout.write('\nphase 4 required cases:\n');
     for (const id of PHASE4_REQUIRED_CASES) process.stdout.write(`  ${id}\n`);
     return 0;
@@ -2986,16 +2482,11 @@ async function main(argv = process.argv.slice(2), env = process.env) {
     const need = [
       ['--run', options.runDir],
       ['--daemon-binary', options.daemonBinary],
-      ['--keeper-binary', options.keeperBinary],
       ['--cli-binary', options.cliBinary],
       ['--remote-worktree', options.remoteWorktree],
       ['--remote-run-dir', options.remoteRunDir],
       ['--remote-daemon-binary', options.remoteDaemonBinary],
-      ['--remote-keeper-binary', options.remoteKeeperBinary],
-      ['--remote-cli-binary', options.remoteCliBinary],
       ['--launchd-chain-evidence', options.launchdChainEvidence],
-      ['--remote-generations', options.remoteGenerations.length >= 2 ? options.remoteGenerations.join(',') : null],
-      ['--remote-daemon-generations', options.remoteDaemonGenerations.length >= 2 ? options.remoteDaemonGenerations.join(',') : null],
     ];
     for (const [flag, value] of need) {
       lines.push(`${value ? 'given  ' : 'MISSING'} ${flag}${value ? ` = ${value}` : ' (the step that needs it will be BLOCKED)'}`);
@@ -3032,7 +2523,6 @@ async function main(argv = process.argv.slice(2), env = process.env) {
       runDir: options.runDir,
       commitSha: options.commitSha,
       daemonBinary: options.daemonBinary,
-      keeperBinary: options.keeperBinary,
       cliBinary: options.cliBinary,
       snapshot,
     });
@@ -3104,7 +2594,7 @@ async function main(argv = process.argv.slice(2), env = process.env) {
 
   // Cross-step identity: every receipted step must have run the same candidate on a host that reports
   // the right platform. `evaluateHostConsistency` was written for exactly this and had no caller, so a
-  // run in which phase 3 measured one keeper build and phase 4 measured another could still report
+  // run in which phase 0 measured one daemon build and phase 4 measured another could still report
   // `accepted`. Its problems fold into the same list the verdict is derived from.
   const consistency = evaluateHostConsistency({ steps });
   if (consistency.status !== 'pass') evaluated.problems.push(...consistency.problems);

@@ -7,18 +7,17 @@ here describe individual mechanisms (`spawn-lock.md`).
 ## The harness: `scripts/perf/perf-gate.mjs`
 
 ```bash
-bun scripts/perf/perf-gate.mjs <idle|busy|helper|gui> --out <dir> [flags]
+bun scripts/perf/perf-gate.mjs <idle|busy|gui> --out <dir> [flags]
 ```
 
 | Scenario | What runs |
 |---|---|
 | `idle` | N daemon sessions, no output |
 | `busy` | N daemon sessions; each session's child prints `--bytes-per-tick` bytes every second |
-| `helper` | `ferryx-remote-helper daemon` with P PTYs and S DAG subscriptions over its socket |
 | `gui` | the daemon plus the GUI binary restored onto a seeded `session_state.json` |
 
 Common flags: `--sessions N` (20), `--minutes D` (10), `--bytes-per-tick B` (12288 for busy),
-`--daemon-bin` / `--helper-bin` / `--gui-bin`, `--bin-git-sha`,
+`--daemon-bin` / `--gui-bin`, `--bin-git-sha`,
 `--compare <baseline.json>`, `--max-regress <pct>` (5), `--gates is|none`, `--sample-ms` (1000).
 The script header is the full reference: samplers per platform, exit codes, the GUI frontend
 caveat.
@@ -68,7 +67,8 @@ The output path, from the PTY to a viewer:
    daemon acknowledges in `AttachOk` switches the stream to binary frames: a 20-byte header
    (kind, flags, sequence, length), then the raw output bytes, so output skips JSON and base64.
    Without the acknowledgement the stream stays newline-delimited JSON.
-5. **Keeper-owned sessions** (macOS). With `fd-handoff-v1` the daemon takes a duplicate of the PTY
+5. **Keeper-owned sessions** (macOS, only sessions an earlier build left on the now-retired keeper,
+   until `daemon::keeper_adopt` moves them into the daemon). With `fd-handoff-v1` the daemon takes a duplicate of the PTY
    master from `ferryx-ptykeeper` and reads it directly into the keeper's shared-memory `RawLog`,
    so output no longer crosses the keeper socket; see `crates/ferryx-ptykeeper/src/lib.rs`.
 
@@ -80,10 +80,8 @@ Other parts of the overhaul:
   `control.sock` is served, and its database, login PATH, checkpoint publisher and lease client
   start when `hub start` or a supervisor surface needs them. The lease driver sleeps until its
   next deadline instead of ticking every second.
-- **Remote helper** (`src-tauri/src/ferryx_scope/ssh/`). One event-loop thread serves every
-  socket and PTY, with at most 4 worker threads. DAG subscriptions on one directory share a
-  change-driven watcher. Idle helpers exit, and older helpers are upgraded in place (see that
-  directory's `AGENTS.md`).
+- **Remote helper** (removed). The SSH remote helper no longer ships, so it has no perf scenario;
+  the rows below that measured it are kept as history.
 
 ## Before / after
 

@@ -10,11 +10,9 @@
 //! only after the chained hook succeeded inside a pane (`FERRYX_SESSION_ID` set).
 //!
 //! The wrappers are portable POSIX `sh`: native on macOS and Linux, and run by Git for Windows'
-//! bundled `sh.exe` on Windows. This module is compiled into the standalone remote helper as well,
-//! so it depends on `std` only.
+//! bundled `sh.exe` on Windows.
 
-// The remote helper stages these wrappers through a later integration step; until then its
-// binary does not call them.
+// Parts of this module are reached only from tests until a later integration step wires them.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::path::Path;

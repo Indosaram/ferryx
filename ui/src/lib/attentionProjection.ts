@@ -89,6 +89,8 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
         tabId: previous.tabId ?? item.tabId,
         decision: item.decision ?? previous.decision,
         locationLabel: previous.sessionId ? previous.locationLabel : item.locationLabel,
+        // The pane's own workspace names its machine (an SSH host), not the daemon running it.
+        hostLabel: (previous.sessionId ? previous.hostLabel : item.sessionId ? item.hostLabel : null) ?? newer.hostLabel,
       });
     }
   };

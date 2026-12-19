@@ -1,0 +1,13 @@
+/* Nerd Font icons (powerline, devicons, prompt glyphs) live in the Private Use Area, which no phone
+   or default desktop font covers. This MIT-licensed symbols-only font (Nerd Fonts 3.4.0, the copy
+   Ghostty bundles for the desktop terminal; license in fonts/SymbolsNerdFontMono-LICENSE.txt) is the
+   last fallback of the terminal font stack, and its unicode-range keeps the download to screens that
+   actually print one of its glyphs. */
+@font-face {
+  font-family: "Ferryx Symbols Nerd Font Mono";
+  src: url("./fonts/SymbolsNerdFontMono-Regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+23FB-23FE, U+2630, U+2665, U+26A1, U+276C-2771, U+2B58, U+E000-F8FF, U+F0001-F1AF0;
+}

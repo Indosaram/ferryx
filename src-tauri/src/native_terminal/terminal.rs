@@ -285,7 +285,16 @@ impl NativeTerminal {
             .store(capture, Ordering::Release);
     }
 
-    /// Drains the OSC 7501 support query replies kept since the last call, oldest first.
+    /// While PTY writes are suppressed, captures all VT query replies (such as DSR/CPR, DA,
+    /// DECRQM) for [`Self::take_program_status_replies`] instead of dropping them. Used by the
+    /// daemon's screen mirror when no native terminal surface owns query replies for the session.
+    pub fn set_vt_query_reply_capture(&self, capture: bool) {
+        self.context
+            .vt_query_reply_capture
+            .store(capture, Ordering::Release);
+    }
+
+    /// Drains the captured query replies kept since the last call, oldest first.
     pub fn take_program_status_replies(&self) -> Vec<Vec<u8>> {
         std::mem::take(&mut *self.context.program_status_replies.lock())
     }

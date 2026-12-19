@@ -16,32 +16,6 @@ pub(crate) fn ferryx_cli_binary() -> &'static Path {
     })
 }
 
-/// The debug `ferryx-remote-helper` that SSH tests install. `remote-helper` is its own Cargo
-/// project, so `cargo build --manifest-path remote-helper/Cargo.toml` puts it in the shared
-/// `CARGO_TARGET_DIR` when one is set - the profile directory this test binary runs from - and
-/// in `remote-helper/target` otherwise. Both are looked up; neither is assumed.
-pub(crate) fn remote_helper_binary() -> PathBuf {
-    let name = format!("ferryx-remote-helper{}", std::env::consts::EXE_SUFFIX);
-    let exe = std::env::current_exe().expect("test executable path");
-    let candidates: Vec<PathBuf> = cli_next_to_test(&exe)
-        .and_then(|cli| cli.parent().map(|profile| profile.join(&name)))
-        .into_iter()
-        .chain(
-            std::env::var_os("CARGO_TARGET_DIR")
-                .map(|dir| PathBuf::from(dir).join("debug").join(&name)),
-        )
-        .chain(std::iter::once(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../remote-helper/target/debug")
-                .join(&name),
-        ))
-        .collect();
-    let found = candidates.iter().find(|path| path.is_file()).unwrap_or_else(|| {
-        panic!("Explicit test prerequisite: build remote-helper before SSH daemon tests (looked in {candidates:?})")
-    });
-    found.canonicalize().unwrap_or_else(|_| found.clone())
-}
-
 /// Whether this process is held to file mode bits, so a test can provoke an I/O fault with `chmod`.
 ///
 /// Root (any process with `CAP_DAC_OVERRIDE`) reads, lists and writes paths whose mode denies it,

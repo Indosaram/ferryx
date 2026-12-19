@@ -1,5 +1,11 @@
 //! Ferryx PTY keeper.
 //!
+//! Retired: the daemon owns every PTY itself, installs no keeper and ships none. This crate stays
+//! only so `daemon/keeper_adopt.rs` can take over the PTYs a keeper from an earlier release still
+//! holds (its protocol, the `fd-handoff-v1` client and the shared output log), and so the tests can
+//! run a real keeper to adopt from. Remove it, with the `keeper_*` daemon modules, in the release
+//! after `remove-ssh-remote-helper`.
+//!
 //! The keeper owns `portable_pty` masters so a terminal session's child processes and their PTY
 //! file descriptors survive an abnormal daemon exit. It is deliberately FFI-free: it never links
 //! or calls `libghostty-vt` and never parses terminal output. Bytes are opaque here. Checkpoints
@@ -51,8 +57,6 @@ pub mod epoch;
 pub mod error;
 #[cfg(unix)]
 pub mod handoff;
-#[cfg(unix)]
-pub mod install;
 #[cfg(unix)]
 pub mod keeper;
 #[cfg(unix)]

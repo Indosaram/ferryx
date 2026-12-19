@@ -439,6 +439,51 @@ describe("attachTunnel RFC 6455 WebSocket transport", () => {
     expect(received).toEqual(["first", "second"]);
   });
 
+  it("replays a close that ended the stream before onclose was assigned, after earlier messages", async () => {
+    // Given an upgrade whose 101 response, one text frame and a close frame arrive in one chunk
+    const stream = new ScriptedByteStream();
+    const streamClosed = new Promise<void>((resolve) => {
+      const closeStream = stream.close.bind(stream);
+      stream.close = () => {
+        closeStream();
+        resolve();
+      };
+    });
+    const transport = createTunnelTransport(stream);
+    const wsPromise = transport.openWebSocket("/api/v1/terminal/sess-early-close");
+    await stream.waitForWrites(1);
+    const reqText = new TextDecoder().decode(concatAll(stream.written));
+    const secKey = reqText.match(/Sec-WebSocket-Key:\s*([^\r\n]+)/i)![1].trim();
+    const acceptKey = await computeAcceptKey(secKey);
+    const head = new TextEncoder().encode(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey}\r\n\r\n`,
+    );
+    const last = new TextEncoder().encode("last");
+    stream.pushIncoming(concatAll([
+      head,
+      new Uint8Array([0x81, last.length]), last,
+      // Close frame, code 1000.
+      new Uint8Array([0x88, 0x02, 0x03, 0xe8]),
+    ]));
+    const ws = await wsPromise;
+    await streamClosed;
+    expect(ws.readyState).toBe(WS_CLOSED);
+
+    // When the caller assigns onclose and then onmessage, only after the socket already closed
+    const order: string[] = [];
+    const closed = new Promise<number>((resolve) => {
+      ws.onclose = (event) => {
+        order.push("close");
+        resolve(event.code);
+      };
+    });
+    ws.onmessage = (event) => order.push(event.data as string);
+
+    // Then the close is still delivered, after the message that preceded it
+    expect(await closed).toBe(1000);
+    expect(order).toEqual(["last", "close"]);
+  });
+
   it("reassembles a server frame split across two incoming chunks", async () => {
     // Given an established WebSocket
     const stream = new ScriptedByteStream();
@@ -830,6 +875,8 @@ describe("attachTunnel HTTP shim deadlines and caps", () => {
     await stream.waitForWrites(1);
     stream.pushIncoming(`HTTP/1.1 200 OK\r\nX-Pad: ${"a".repeat(MAX_TUNNEL_RESPONSE_HEADER_BYTES + 1)}`);
     await expect(req).rejects.toThrow(/HTTP_HEADERS_TOO_LARGE/);
+    await expect(req).rejects.toBeInstanceOf(TunnelError);
+    await expect(req).rejects.toMatchObject({ code: "HTTP_HEADERS_TOO_LARGE" });
 
     const stream2 = new ScriptedByteStream();
     const transport2 = createTunnelTransport(stream2);
@@ -837,6 +884,7 @@ describe("attachTunnel HTTP shim deadlines and caps", () => {
     await stream2.waitForWrites(1);
     stream2.pushIncoming(`HTTP/1.1 200 OK\r\nContent-Length: ${MAX_TUNNEL_RESPONSE_BODY_BYTES + 1}\r\n\r\n`);
     await expect(req2).rejects.toThrow(/HTTP_BODY_TOO_LARGE/);
+    await expect(req2).rejects.toMatchObject({ code: "HTTP_BODY_TOO_LARGE" });
   });
 
   it("closes the stream after a parse failure so a queued request never reads leftover bytes", async () => {
@@ -1257,6 +1305,11 @@ describe("attachTunnel encrypted stream terminal path and ordering", () => {
       // Then the pending read and every later read report the error, not EOF
       await pendingResult;
       await expect(tunnel.stream!.read()).rejects.toThrow(/WEBSOCKET_ERROR/);
+      // The failure is typed and never stringifies the DOM event
+      await expect(tunnel.stream!.read()).rejects.toMatchObject({
+        code: "WEBSOCKET_ERROR",
+        message: expect.not.stringContaining("[object"),
+      });
       await expect(tunnel.stream!.write(new Uint8Array([1]))).rejects.toThrow(/STREAM_CLOSED/);
     } finally {
       vi.unstubAllGlobals();

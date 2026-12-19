@@ -324,15 +324,12 @@ describe("remote terminal grid contract", () => {
     expect(screen.queryByTestId("remote-terminal-outcome-unknown")).toBeNull();
     act(() => sockets[1].onmessage?.({ data: JSON.stringify({ ...frame, generation: null, state: "recovering", exitCode: null }) }));
     expect(screen.getByTestId("remote-terminal-outcome")).toHaveTextContent("This terminal has exited (code 7).");
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
-    await sockets[2].waitForHandlers();
-    act(() => sockets[2].onmessage?.({ data: JSON.stringify({ ...frame, generation: null, state: "recovering", exitCode: null }) }));
-    expect(screen.getByTestId("remote-terminal-outcome-unknown")).toBeInTheDocument();
-    expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
+    // A finished shell offers no Retry: re-attaching it could only be refused.
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     view.unmount();
   });
 
-  it.each(["blocked", "affirmative_exit"] as const)("ignores trailing presentation and control frames after %s until Retry", async (state) => {
+  it.each(["blocked"] as const)("ignores trailing presentation and control frames after %s until Retry", async (state) => {
     // Given: a live legacy owner receives an authoritative terminal outcome.
     mockLegacyTicketFetch();
     vi.stubGlobal("WebSocket", MockWebSocket);
@@ -684,6 +681,60 @@ describe("remote terminal grid contract", () => {
     });
     expect(createWebSocket).toHaveBeenCalledTimes(1);
     expect(qa.snapshot(target)).toMatchObject({ outcome: state, pendingTimers: 0 });
+    view.unmount();
+  });
+
+  it("shows a shell the user exited as exited, not expired, and never redials it", async () => {
+    // Given: a live terminal whose shell exits normally.
+    vi.useFakeTimers();
+    const sockets: MockWebSocket[] = [];
+    const createWebSocket = vi.fn(() => {
+      const ws = new SynchronousCloseWebSocket("mock://machine-exit");
+      sockets.push(ws);
+      return ws;
+    });
+    const sessionId = "machine-exit";
+    const view = render(<RemoteTerminal sessionId={sessionId} token="unused" isAccountSession daemonEpoch="7" createWebSocket={createWebSocket} />);
+    await sockets[0].waitForHandlers();
+
+    // When: the machine socket reports the exit and then closes.
+    act(() => sockets[0].onmessage?.({ data: JSON.stringify({
+      type: "exit", target: { machineId: "m1", daemonEpoch: "7", sessionId: "other" }, exit: { code: 0, signal: null },
+    }) }));
+    expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
+    act(() => sockets[0].onmessage?.({ data: JSON.stringify({
+      type: "exit", target: { machineId: "m1", daemonEpoch: "7", sessionId }, exit: { code: 0, signal: null },
+    }) }));
+    await act(async () => {
+      sockets[0].onclose?.();
+      await vi.advanceTimersByTimeAsync(20000);
+    });
+
+    // Then: the overlay says it exited, and no redial can turn that into SESSION_EXPIRED.
+    expect(screen.getByTestId("remote-terminal-outcome")).toHaveTextContent("This terminal has exited (code 0).");
+    expect(screen.getByTestId("remote-terminal-outcome")).not.toHaveTextContent(/expired/i);
+    expect(createWebSocket).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    view.unmount();
+  });
+
+  it("offers Back to chat on a finished shell and leaves the terminal alone", async () => {
+    const sockets: MockWebSocket[] = [];
+    const createWebSocket = vi.fn(() => {
+      const ws = new SynchronousCloseWebSocket("mock://exit-back");
+      sockets.push(ws);
+      return ws;
+    });
+    const onBack = vi.fn();
+    const view = render(<RemoteTerminal sessionId="exit-back" token="unused" isAccountSession daemonEpoch="3" onBack={onBack} createWebSocket={createWebSocket} />);
+    await sockets[0].waitForHandlers();
+    act(() => sockets[0].onmessage?.({ data: JSON.stringify({
+      type: "exit", target: { machineId: "m1", daemonEpoch: "3", sessionId: "exit-back" }, exit: { code: 0, signal: null },
+    }) }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    fireEvent.click(screen.getByTestId("remote-terminal-exit-back"));
+    expect(onBack).toHaveBeenCalledTimes(1);
+    expect(createWebSocket).toHaveBeenCalledTimes(1);
     view.unmount();
   });
 
@@ -3276,27 +3327,8 @@ describe("remote terminal grid contract", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
       expect(createWebSocket).toHaveBeenCalledTimes(2);
 
-      // Explicit Retry starts a new attempt before another outcome can be accepted.
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-      });
-      expect(createWebSocket).toHaveBeenCalledTimes(3);
-      await sockets[2].waitForHandlers();
-
-      // 3. Non-authoritative outcome on the new attempt retains Recovery outcome unknown
-      const nonAuthFrame = {
-        type: "terminalOutcome",
-        target: { ...target, backendSessionId: sessionId },
-        incarnation: "inc-auth-1",
-        generation: null,
-        state: "uncertain_state",
-        blockedReason: null,
-        exitCode: null,
-      };
-      act(() => sockets[2].onmessage?.({ data: JSON.stringify(nonAuthFrame) }));
-      expect(screen.getByTestId("remote-terminal-outcome-unknown")).toHaveTextContent("Connection status is unclear. Retry to reconnect to this terminal.");
-      expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
-
+      // A finished shell offers no Retry: re-attaching it could only be refused.
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
       view.unmount();
     });
 
@@ -3869,21 +3901,8 @@ describe("remote terminal grid contract", () => {
       act(() => ws.onmessage?.({ data: JSON.stringify(exitFrame) }));
       expect(connectionStatus()).toHaveTextContent("Exited");
 
-      // A new explicit attempt may report a different authoritative outcome.
-      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
-      const next = sockets[1];
-      await next.waitForHandlers();
-      const blockedFrame = {
-        type: "terminalOutcome",
-        target: { sessionId: "session-machine-1", backendSessionId: "session-machine-1", daemonEpoch: "epoch-header-test" },
-        incarnation: "inc-1",
-        generation: "1",
-        state: "blocked",
-        blockedReason: "auth_revoked",
-        exitCode: null,
-      };
-      act(() => next.onmessage?.({ data: JSON.stringify(blockedFrame) }));
-      expect(connectionStatus()).toHaveTextContent("Blocked");
+      // A finished shell offers no Retry: re-attaching it could only be refused.
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     });
 
     it("renders replay gap indicator on current owner gap frame and resets on session/dial, ignoring stale gaps", async () => {

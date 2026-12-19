@@ -423,15 +423,17 @@ describe("parseMachineAgentStateFrame", () => {
       .toEqual({ machineId: MACHINE, sessionId: "s-1a-working", daemonEpoch: "101", state: "done", agent: null, stateSource: "protocol", outcome: "error" });
     expect(parseMachineAgentStateFrame({ type: "agent_state", target, state: "blocked", stateSource: "protocol", kind: "question", detail: "<b>x</b>" }))
       .toEqual({ machineId: MACHINE, sessionId: "s-1a-working", daemonEpoch: "101", state: "waiting", agent: null, stateSource: "protocol", kind: "question" });
-    // A bare idle names no finished turn, so it reports nothing.
-    expect(parseMachineAgentStateFrame({ type: "agent_state", target, state: "idle", stateSource: "protocol" })).toBeNull();
+    // A bare idle names no finished turn: it only clears what an earlier frame learned.
+    expect(parseMachineAgentStateFrame({ type: "agent_state", target, state: "idle", stateSource: "protocol" })?.state).toBe("idle");
   });
 
   it("decodes a frame without the new fields exactly as before and ignores unknown values", () => {
     const target = { sessionId: "s-1" };
     expect(parseMachineAgentStateFrame({ type: "agent_state", target, state: "done" }))
       .toEqual({ machineId: null, sessionId: "s-1", daemonEpoch: null, state: "done", agent: null });
-    expect(parseMachineAgentStateFrame({ type: "agent_state", target, state: "idle" })).toBeNull();
+    expect(parseMachineAgentStateFrame({ type: "agent_state", target, state: "idle" })?.state).toBe("idle");
+    expect(parseMachineAgentStateFrame({ type: "agent_state", target, state: "exited" })?.state).toBe("idle");
+    expect(parseMachineAgentStateFrame({ type: "agent_state", target, state: "thinking-hard" })).toBeNull();
     expect(parseMachineAgentStateFrame({ type: "agent_state", target, state: "done", outcome: "cancelled", kind: "other" }))
       .toEqual({ machineId: null, sessionId: "s-1", daemonEpoch: null, state: "done", agent: null });
   });
@@ -485,7 +487,18 @@ describe("activity observations", () => {
   const parsed = parseSessionsPayload(MACHINE, boundaryPayload());
   const inventory = parsed.ok ? parsed.inventory : emptyInventory(MACHINE);
 
-  it("reads only explicit states from published context tabs", () => {
+  it("clears a learned working state on an idle frame, and on session exit at the next read", () => {
+    const working = applySessionActivity(inventory, [{ sessionId: "s-1a-working", state: "working", source: "agent_state" }]);
+    const idle = applySessionActivity(working, [{ sessionId: "s-1a-working", state: "idle", source: "agent_state" }]);
+    expect(idle?.entries.find((entry) => entry.sessionId === "s-1a-working")?.activityState).toBeNull();
+    // A /sessions row carries no activity: it neither clears nor invents one.
+    const refetched = mergeSessionInventory(working, inventory);
+    expect(refetched.entries.find((entry) => entry.sessionId === "s-1a-working")?.activityState).toBe("working");
+    const exited = { ...inventory, entries: inventory.entries.map((entry) => entry.sessionId === "s-1a-working" ? { ...entry, running: false } : entry) };
+    expect(mergeSessionInventory(working, exited).entries.find((entry) => entry.sessionId === "s-1a-working")?.activityState ?? null).toBeNull();
+  });
+
+  it("reads explicit states from published context tabs, and a published tab without one as idle", () => {
     const observations = observationsFromContextTabs(
       [
         { id: "tab-1a", sessionId: "s-1a-working", activityState: "working" },
@@ -495,7 +508,7 @@ describe("activity observations", () => {
       ],
       8_000,
     );
-    expect(observations).toHaveLength(2);
+    expect(observations).toHaveLength(3);
     expect(
       observations.map((observation) => ({
         sessionId: observation.sessionId,
@@ -506,6 +519,7 @@ describe("activity observations", () => {
     ).toEqual([
       { sessionId: "s-1a-working", state: "working", source: "context_tabs", agentType: null },
       { sessionId: "s-1b-waiting", state: "waiting", source: "context_tabs", agentType: "codex" },
+      { sessionId: "s-1c", state: "idle", source: "context_tabs", agentType: null },
     ]);
     for (const observation of observations) {
       expect(observation.observedAt).toBe(8_000);

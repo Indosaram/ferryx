@@ -361,6 +361,7 @@ mod tests {
             installation_id: None,
             attach_public_key: None,
             account_machine_id: account_machine_id.map(str::to_string),
+            ssh_login_grant: false,
         }
     }
 

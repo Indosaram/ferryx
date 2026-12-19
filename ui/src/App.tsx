@@ -265,7 +265,7 @@ import { getCachedSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { reconnectAgentSession } from "./lib/agentReconnect";
-import { isPairedWorkspaceId, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
+import { isChatCapablePane, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
 import { previewRequestForSource } from "./lib/filePreviewTabRegistry";
 import { healMissingSshRegistrations } from "./lib/sshRegistrationHeal";
 import { hasValidProjectTarget, projectRootWorktree, sshProjectWorktrees } from "./lib/projectIdentity";
@@ -276,7 +276,7 @@ import { accountSidebarCacheIsSource } from "./lib/accountSidebarSync";
 import { isAccountPlaceholderWorkspaceId, releaseEffectiveProjects, setEffectiveProjects } from "./lib/effectiveProjects";
 import { getStoredAccount } from "./remote/accountSession";
 import { scheduleAgentAutoResume, startAgentAutoResumeWatcher } from "./lib/agentAutoResume";
-import { isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON, setSessionRebindHandler, setSessionSleeping } from "./lib/sessionLifecycle";
+import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON, setSessionRebindHandler, setSessionSleeping } from "./lib/sessionLifecycle";
 import { flashPane } from "./lib/paneFlash";
 import { findSessionByBackendId, localBackendSessionId } from "./components/supervisorPanel/findSession";
 import { extractNormalizedProviderSession, getAgentReconnectAffordance, getContinuationAffordance, getInPlaceRestartStartup, isExitedContinuationSource } from "./lib/agentResumeAffordance";
@@ -619,12 +619,31 @@ function findBackendSessionId(
 }
 
 function hostIdForProject(project: RegisteredProject | undefined): string {
-  return project?.target?.kind === "pairedDaemon"
-    ? project.target.hostId
-    : project?.target?.kind === "ssh"
-      ? `ssh:${project.target.hostId}`
-      : LOCAL_HOST_ID;
+  // An SSH project's panes are PTYs of this computer's daemon, which reports them under its own
+  // host id; keying them by the SSH host would list one session twice in the inbox.
+  return project?.target?.kind === "pairedDaemon" ? project.target.hostId : LOCAL_HOST_ID;
 }
+
+/**
+ * The name a remote project's machine goes by: its SSH host label or the paired host's display name.
+ * A paired host with no label is named by its host id, the same fallback the daemon's forward lanes
+ * put in a refusal's `details.hostLabel`, so a pane's notice and its refusal banner name one host.
+ */
+function projectHostLabel(project: RegisteredProject): string | undefined {
+  const target = project.target;
+  if (target?.kind === "ssh") {
+    return typeof getCachedSshHosts === "function"
+      ? getCachedSshHosts()?.find((h) => h.id === target.hostId)?.label ?? target.hostId
+      : target.hostId;
+  }
+  if (target?.kind === "pairedDaemon") {
+    return remoteHostStore.getState().hosts[target.hostId]?.displayName?.trim() || target.hostId;
+  }
+  return undefined;
+}
+
+// "View another machine" mode keeps chat inside that machine's own view.
+const REMOTE_HOST_CHAT_REFUSAL = "Chat opens inside this machine's view; switch to Local to chat with your own panes.";
 
 function findSessionStatusByBackendId(
   backendSessionId: string | null | undefined,
@@ -2260,14 +2279,7 @@ function WorkspaceApp({
       if (projects.length === 0) return null;
       const target = activeProject.target;
       if (activeProject.gitRoot === null || target?.kind === "ssh" || target?.kind === "pairedDaemon") {
-        const hostLabel = target?.kind === "ssh"
-          ? (typeof getCachedSshHosts === "function"
-              ? getCachedSshHosts()?.find((h) => h.id === target.hostId)?.label ?? target.hostId
-              : target.hostId)
-          : target?.kind === "pairedDaemon"
-          ? (remoteHostStore.getState().hosts[target.hostId]?.displayName ?? "Remote")
-          : undefined;
-        return projectRootWorktree(activeProject, hostLabel);
+        return projectRootWorktree(activeProject, projectHostLabel(activeProject));
       }
       return null;
     },
@@ -4696,20 +4708,25 @@ function WorkspaceApp({
     [launchAgentInWorktree, refuseTerminalOpen],
   );
 
-  // Chat view reads the agent's local native history, so it is offered only for local projects.
-  const chatViewAvailable =
-    !activeRemoteHost &&
-    activeProject.target?.kind !== "ssh" &&
-    activeProject.target?.kind !== "pairedDaemon" &&
-    !isRemoteWorkspaceId(activeProject.workspaceId) &&
-    !isPairedWorkspaceId(activeProject.workspaceId);
-  const chatViewAvailableRef = useRef(chatViewAvailable);
-  chatViewAvailableRef.current = chatViewAvailable;
+  // New chats may start in any project's view; whether a pane shows chat is decided per pane:
+  // every local pane, and in an SSH or paired project only a pane this daemon proxies to its owner.
+  // "View another machine" mode has its own chat, so neither applies there.
+  const chatLaunchAvailable = !activeRemoteHost;
+  const chatLaunchAvailableRef = useRef(chatLaunchAvailable);
+  chatLaunchAvailableRef.current = chatLaunchAvailable;
+  const activeProjectHostLabel = projectHostLabel(activeProject);
+  const paneChatAvailable = useCallback((tabId: string, leafId: string) => {
+    if (activeRemoteHostRef.current) return false;
+    const live = stateRef.current;
+    const sessionId = live.layout.layoutsByTabId?.[tabId]?.sessionIdsByLeafId?.[leafId];
+    const session = sessionId ? live.sessions[sessionId] : undefined;
+    return isChatCapablePane(activeProjectRef.current, session?.backendSessionId);
+  }, []);
 
   const handleNewChat = useCallback(
     async (agent: { name: string; command: string; args: string }) => {
-      if (!chatViewAvailableRef.current) {
-        refuseTerminalOpen("chat-unavailable", "Chat view is only available for local projects.");
+      if (!chatLaunchAvailableRef.current) {
+        refuseTerminalOpen("chat-unavailable", REMOTE_HOST_CHAT_REFUSAL);
         return;
       }
       const targetWorktree = activeWorktreeRef.current ?? stateRef.current.worktrees[0];
@@ -4723,8 +4740,8 @@ function WorkspaceApp({
   );
 
   const handleNewChatShortcut = useCallback(() => {
-    if (!chatViewAvailableRef.current) {
-      refuseTerminalOpen("chat-unavailable", "Chat view is only available for local projects.");
+    if (!chatLaunchAvailableRef.current) {
+      refuseTerminalOpen("chat-unavailable", REMOTE_HOST_CHAT_REFUSAL);
       return;
     }
     const agent = pickChatAgent(
@@ -6130,7 +6147,7 @@ function WorkspaceApp({
 
   const handleSplitChat = useCallback(
     (tabId: string, direction: PaneDirection, agent: { name: string; command: string; args: string }) => {
-      if (!chatViewAvailableRef.current) return;
+      if (!chatLaunchAvailableRef.current) return;
       const command = agent.command.trim();
       if (!command) return;
       const tabLayout = stateRef.current.layout.layoutsByTabId?.[tabId];
@@ -6149,11 +6166,11 @@ function WorkspaceApp({
 
   const handleSetPaneView = useCallback(
     (tabId: string, leafId: string, view: PaneView) => {
-      // Leaving chat is always allowed; entering it is local-only.
-      if (view === "chat" && !chatViewAvailableRef.current) return;
+      // Leaving chat is always allowed; entering it needs a pane that serves chat.
+      if (view === "chat" && !paneChatAvailable(tabId, leafId)) return;
       setPaneView(tabId, leafId, view);
     },
-    [setPaneView],
+    [paneChatAvailable, setPaneView],
   );
 
   useEffect(() => {
@@ -7054,7 +7071,7 @@ function WorkspaceApp({
         // Browser mode answers these chords (or the user's rebinding) on the Maho tabs, the same
         // as the page-focused native path and the menu: new tab, close tab, command bar.
         "tab.newTerminal": inLayoutMode("tab-new-browser", handleAddTerminalTab),
-        "tab.newChat": chatViewAvailable ? handleNewChatShortcut : undefined,
+        "tab.newChat": chatLaunchAvailable ? handleNewChatShortcut : undefined,
         "tab.newBrowser": () => void createBrowserTab(newBrowserTabUrl()).catch(reportRuntimeError),
         "tab.reopenClosed": handleReopenClosedBrowserTab,
         "tab.close": inLayoutMode("tab-close", handleCloseActiveSurface),
@@ -7134,7 +7151,7 @@ function WorkspaceApp({
       activeRemoteHost,
       createBrowserTab,
       handleAddTerminalTab,
-      chatViewAvailable,
+      chatLaunchAvailable,
       handleNewChatShortcut,
       handleCloseActiveSurface,
       handleCyclePaneFocus,
@@ -7409,9 +7426,18 @@ function WorkspaceApp({
         ?? state.layout.tabs[0];
       const layout = tab ? state.layout.layoutsByTabId?.[tab.id] : undefined;
       const leafId = layout?.activeLeafId ?? (layout ? collectLeafIds(layout.root)[0] : null);
-      if (tab && leafId && chatViewAvailable) {
+      if (tab && leafId && paneChatAvailable(tab.id, leafId)) {
         handleSetPaneView(tab.id, leafId, "chat");
         return;
+      }
+      if (tab && leafId && !activeRemoteHost && isRemoteProject(activeProject)) {
+        // The pane's own notice, from the same classification (`chatBindingOf`).
+        const sessionId = layout?.sessionIdsByLeafId?.[leafId];
+        const binding = chatBindingOf(true, sessionId ? state.sessions[sessionId] : undefined);
+        if (binding !== "capable") {
+          toast.info(chatBindingNotice(binding, activeProjectHostLabel ?? "the remote machine"));
+          return;
+        }
       }
       toast.info("Chat view is unavailable for this pane. Open a project first.");
       return;
@@ -7441,9 +7467,12 @@ function WorkspaceApp({
     toast.info("Voice dictation is available in the remote chat composer.");
   }, [
     activeProject,
-    chatViewAvailable,
+    activeProjectHostLabel,
+    activeRemoteHost,
     handleSetPaneView,
+    paneChatAvailable,
     state.layout,
+    state.sessions,
   ]);
   const tipStarNag = useTipAndStarNag({
     enabled: isNativeRuntime && isPrimary,
@@ -7811,10 +7840,12 @@ function WorkspaceApp({
             onOpenSettings={handleOpenSettings}
             agents={launchableAgents}
             onLaunchAgent={handleLaunchAgent}
-            onNewChat={chatViewAvailable ? handleNewChat : undefined}
-            onSplitChat={chatViewAvailable ? handleSplitChat : undefined}
+            onNewChat={chatLaunchAvailable ? handleNewChat : undefined}
+            onSplitChat={chatLaunchAvailable ? handleSplitChat : undefined}
             onSetPaneView={handleSetPaneView}
-            chatViewAvailable={chatViewAvailable}
+            chatViewAvailable={chatLaunchAvailable}
+            chatRemoteProject={isRemoteProject(activeProject)}
+            remoteHostLabel={activeProjectHostLabel}
             renderChatPane={renderLocalChatPane}
             defaultAgentId={agentSettings.defaultAgentId}
             onNavigateBrowserTab={handleNavigateBrowserTab}

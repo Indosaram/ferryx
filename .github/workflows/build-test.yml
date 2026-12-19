@@ -126,12 +126,6 @@ jobs:
       - name: Test Frontend UI
         run: bun run --cwd ui test
 
-      # The ssh bridge and helper-setup suites execute the real helper binary: bridge_tests
-      # asserts `remote-helper/target/debug/ferryx-remote-helper` exists before any assertion
-      # runs, so without this step those tests fail on a missing file instead of on behaviour.
-      - name: Build remote helper (debug, required by ssh bridge suites)
-        run: cargo build --manifest-path remote-helper/Cargo.toml
-
       # The default remote-desktop feature links the pinned LGPL FFmpeg SDK that
       # .cargo/config.toml points FFMPEG_DIR at.
       - name: Fetch FFmpeg SDK (remote-desktop)
@@ -220,9 +214,7 @@ jobs:
         if: always()
         run: |
           df -h . "$RUNNER_TEMP"
-          for directory in src-tauri/target remote-helper/target; do
-            if [ -d "$directory" ]; then du -sh "$directory"; fi
-          done
+          if [ -d src-tauri/target ]; then du -sh src-tauri/target; fi
 
   # These leaf-crate suites pin MCP tool declarations to their dispatch arms separately
   # from src-tauri tests: a declaration without an arm produces "unknown tool" in production.
@@ -647,15 +639,6 @@ jobs:
             --lib \
             -- daemon::server::agent_state_transport_tests \
             --test-threads=1
-
-      # The ssh bridge and helper-setup suites execute the real helper binary: bridge_tests
-      # asserts `remote-helper/target/debug/ferryx-remote-helper` exists before any assertion
-      # runs, so without this step 15 bridge tests plus the upload-script test fail on a missing
-      # file rather than on behaviour. The release pipeline stages helpers through
-      # scripts/build-remote-helpers.mjs, but these suites only need the crate's debug build.
-      - name: Build remote helper (debug, required by ssh bridge suites)
-        if: matrix.os_name == 'linux'
-        run: cargo build --manifest-path remote-helper/Cargo.toml
 
       # Suites that cannot run on a hosted runner, each skipped with the reason it was measured
       # to fail. They stay verified on real hosts: the gateway suites on a tailnet, the PTY

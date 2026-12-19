@@ -11,12 +11,10 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, watch, writeFileSync, appendFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import os from 'node:os';
 import { GuardError, ProcessRegistry, isInside, assertRunId } from './guards.mjs';
 import { run, runToFd, tailOfFile, LOG_TAIL_LINES, probeIdentity, signalPid, subscribeExit, processTable, withDeadline } from './proc.mjs';
 import { connectData, connectControl } from './client.mjs';
 import { data as D, DsrResponder, DSR_REPLY, visibleText } from './wire.mjs';
-import { findSshHelpers, sshHostId } from './sshd.mjs';
 
 /**
  * An empty marker waits for any output; with visible, for output a person would see (a prompt,
@@ -139,12 +137,10 @@ export function parseAgentArgs(argv) {
   return out;
 }
 
-export function createAgent({ platform, runId, runDir, allowRoots = [], home = os.homedir(), table = () => processTable(platform), probe = (pid) => probeIdentity(pid, platform), signal = (pid, sig) => signalPid(pid, sig, platform) }) {
+export function createAgent({ platform, runId, runDir, allowRoots = [], probe = (pid) => probeIdentity(pid, platform), signal = (pid, sig) => signalPid(pid, sig, platform) }) {
   const ctx = { runId, platform };
   const roots = [runDir, ...allowRoots];
   const registry = new ProcessRegistry({ platform, probe, signal });
-  // Remote-helper daemons of this run's private sshd: pid (in the registry) and exact root dir.
-  const sshHelpers = new Map();
   const handles = new Map();
   const children = new Map();
   // One cursor-query responder for every data handle: a session re-attached from a second
@@ -386,36 +382,6 @@ export function createAgent({ platform, runId, runDir, allowRoots = [], home = o
         } catch (error) {
           out.refused.push({ ...entry, reason: error.message });
         }
-      }
-      return out;
-    },
-    // Records the remote-helper daemon(s) started for this run's private sshd host id: the pid by
-    // its exact executable, the root by its exact path. Only this run's host id is accepted.
-    recordSshHelper: async ({ hostId }) => {
-      if (hostId !== sshHostId(runId)) throw new GuardError('SSH_HELPER_NOT_OURS', `${hostId} is not this run's sshd host id`);
-      const out = [];
-      for (const h of findSshHelpers(await table(), { platform, home, hostId })) {
-        try {
-          if (!registry.has(h.pid)) await registry.record(h.pid, { role: 'ssh-helper', executable: h.executable });
-        } catch (error) {
-          if (error?.code !== 'PID_GONE') throw error;
-        }
-        sshHelpers.set(h.root, h.pid);
-        out.push(h);
-      }
-      return out;
-    },
-    // After teardownRecorded: removes each recorded helper root once its recorded pid has exited.
-    removeSshHelperRoots: async ({ deadlineMs = 15_000 } = {}) => {
-      const out = { removed: [], kept: [] };
-      for (const [root, pid] of sshHelpers) {
-        const sub = subscribeExit(pid, platform);
-        // The waiter's exit only wakes us; the pid's own probe decides that it is gone.
-        if ((await probe(pid)) !== null) await withDeadline(sub.exited, deadlineMs, `exit of ssh helper ${pid}`).catch(() => {});
-        sub.cancel();
-        if ((await probe(pid)) !== null) { out.kept.push({ root, pid, reason: 'helper pid still running' }); continue; }
-        rmSync(root, { recursive: true, force: true });
-        (existsSync(root) ? out.kept : out.removed).push({ root, pid });
       }
       return out;
     },

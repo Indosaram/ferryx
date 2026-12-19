@@ -18,6 +18,12 @@ use tokio::sync::broadcast;
 /// Retry backoff after a failed attempt or a lost connection.
 pub const RETRY_BASE: Duration = Duration::from_secs(30);
 pub const RETRY_MAX: Duration = Duration::from_secs(1800);
+/// A direct route has to stay up this long, counted from the attempt that published it, before
+/// its loss starts a fresh backoff run. A path that dies sooner keeps its streak, so it is
+/// re-punched after 30 s, 60 s, 120 s... instead of every 30 s for as long as it keeps dying.
+/// Every re-punch moves the open terminals: input sent while they move is refused, and the
+/// host may hand their size back to its own desktop.
+pub const DIRECT_STABLE_HOLD: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteState {
@@ -108,6 +114,8 @@ struct Entry {
     epoch: u64,
     failures: u32,
     retry_at: Option<Instant>,
+    /// When the current (or last) attempt began; a lost route's age is measured from here.
+    attempted_at: Option<Instant>,
     guard: Option<DirectGuard>,
 }
 
@@ -118,7 +126,21 @@ impl Default for Entry {
             epoch: 0,
             failures: 0,
             retry_at: None,
+            attempted_at: None,
             guard: None,
+        }
+    }
+}
+
+impl Entry {
+    /// Drops the retry backoff of a host that is not on a direct route or mid-attempt.
+    fn forget_backoff(&mut self) {
+        if !matches!(
+            self.state,
+            RouteState::Direct { .. } | RouteState::Attempting
+        ) {
+            self.failures = 0;
+            self.retry_at = None;
         }
     }
 }
@@ -144,6 +166,39 @@ pub static GLOBAL_DIRECT_ROUTES: LazyLock<DirectRoutes> = LazyLock::new(|| {
 
 /// Woken by [`DirectRoutes::clear_backoff_all`]; direct workers wait on it next to their backoff.
 pub static NETWORK_CHANGED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+/// Bumped by every network change before [`NETWORK_CHANGED`] wakes the waiters. A worker that
+/// was negotiating (not waiting) when the change came reads a newer value at its next wait, so
+/// `notify_waiters`, which leaves no permit behind, cannot lose the change for it.
+static NETWORK_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The current network epoch, the starting point for [`sleep_unless_network_changed`].
+pub fn network_epoch() -> u64 {
+    NETWORK_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Waits out `delay` unless the network changed since the epoch in `seen`, whether the change
+/// came before this call or during the wait. Returns `true` (with `seen` moved to the current
+/// epoch) when it did, `false` when the whole delay elapsed.
+pub async fn sleep_unless_network_changed(delay: Duration, seen: &mut u64) -> bool {
+    let notified = NETWORK_CHANGED.notified();
+    tokio::pin!(notified);
+    // Registered before the epoch is read, so a change between the read and the wait still
+    // wakes this waiter.
+    notified.as_mut().enable();
+    let current = network_epoch();
+    if current != *seen {
+        *seen = current;
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        _ = notified => {
+            *seen = network_epoch();
+            true
+        }
+    }
+}
 
 pub(crate) fn backoff(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(6);
@@ -260,13 +315,15 @@ impl DirectRoutes {
                 .next_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             entry.state = RouteState::Attempting;
+            entry.attempted_at = Some(now);
             entry.epoch
         };
         self.emit(host_id, epoch, RouteState::Attempting);
         Some(epoch)
     }
 
-    /// Publishes a verified direct route. A stale epoch drops the guard.
+    /// Publishes a verified direct route. A stale epoch drops the guard. The failure streak is
+    /// kept until the route proves stable ([`DIRECT_STABLE_HOLD`]), see `settle`.
     pub fn publish(&self, host_id: &str, epoch: u64, origin: String, guard: DirectGuard) -> bool {
         let stale = {
             let mut map = self.entries.lock();
@@ -275,7 +332,6 @@ impl DirectRoutes {
                     entry.state = RouteState::Direct {
                         origin: origin.clone(),
                     };
-                    entry.failures = 0;
                     entry.retry_at = None;
                     entry.guard = Some(guard);
                     None
@@ -339,17 +395,21 @@ impl DirectRoutes {
         {
             let mut map = self.entries.lock();
             for entry in map.values_mut() {
-                if !matches!(
-                    entry.state,
-                    RouteState::Direct { .. } | RouteState::Attempting
-                ) {
-                    entry.failures = 0;
-                    entry.retry_at = None;
-                }
+                entry.forget_backoff();
             }
         }
+        NETWORK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Workers sleeping out a backoff wake and retry now instead of finishing the old wait.
         NETWORK_CHANGED.notify_waiters();
+    }
+
+    /// Forgets one host's retry backoff, unless it is on a direct route or mid-attempt. Its
+    /// worker calls this when it learns of a network change it missed while negotiating: the
+    /// failure it just recorded may belong to the old network.
+    pub fn clear_backoff(&self, host_id: &str) {
+        if let Some(entry) = self.entries.lock().get_mut(host_id) {
+            entry.forget_backoff();
+        }
     }
 
     /// Drops any direct route (trust revoked, host forgotten, re-pair).
@@ -383,7 +443,15 @@ impl DirectRoutes {
                 return false;
             }
             entry.state = to;
-            entry.failures = entry.failures.saturating_add(1);
+            let stable = from_direct
+                && entry
+                    .attempted_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= DIRECT_STABLE_HOLD);
+            entry.failures = if stable {
+                1
+            } else {
+                entry.failures.saturating_add(1)
+            };
             entry.retry_at = Some(now + backoff(entry.failures));
             entry.guard.take()
         };

@@ -163,19 +163,44 @@ fn probe_budget(executor: RemoteExecutor, jump_host: bool) -> Duration {
 fn probe_script(executor: RemoteExecutor, marker: &str) -> String {
     match executor {
         RemoteExecutor::Sh => format!(
-            "c=; for p in \"$HOME/.ferryx/bin/ferryx-cli\" \"$(command -v ferryx-cli 2>/dev/null)\" \
-             \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli \
-             /Applications/Ferryx.app/Contents/MacOS/ferryx-cli; do \
-             if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then c=$p; break; fi; done; \
-             if [ -z \"$c\" ]; then printf '{marker}\\000none\\000\\000\\000'; exit 0; fi; \
+            "{} \
              v=$(\"$c\" --version </dev/null 2>/dev/null | head -n 1); \
              i=$(\"$c\" direct-trust identity </dev/null 2>/dev/null | tail -n 1); \
-             printf '{marker}\\000found\\000%s\\000%s\\000' \"$v\" \"$i\"; exit 0"
+             printf '{marker}\\000found\\000%s\\000%s\\000' \"$v\" \"$i\"; exit 0",
+            ferryx_cli_locator(
+                executor,
+                &format!("printf '{marker}\\000none\\000\\000\\000'; exit 0")
+            )
         ),
         // `Continue` because Windows PowerShell turns a native command's stderr into a
         // terminating error under the executor's `Stop` preference.
         RemoteExecutor::Powershell | RemoteExecutor::Pwsh => format!(
-            "$ErrorActionPreference='Continue'; $cands=@(); \
+            "$ErrorActionPreference='Continue'; {} \
+             $v=[string](& $c --version 2>$null | Select-Object -First 1); \
+             $i=[string](& $c direct-trust identity 2>$null | Select-Object -Last 1); \
+             [Console]::Write(('{marker}','found',$v,$i,'' -join [char]0)); exit 0",
+            ferryx_cli_locator(
+                executor,
+                &format!("[Console]::Write(('{marker}','none','','','' -join [char]0)); exit 0")
+            )
+        ),
+    }
+}
+
+/// Script prefix that sets `$c` to the first `ferryx-cli` in the standard install locations, or
+/// runs `on_missing` when there is none. The probe, `remote ssh-grant` and `service install` all
+/// use it, so they always agree on which CLI they drive.
+pub(crate) fn ferryx_cli_locator(executor: RemoteExecutor, on_missing: &str) -> String {
+    match executor {
+        RemoteExecutor::Sh => format!(
+            "c=; for p in \"$HOME/.ferryx/bin/ferryx-cli\" \"$(command -v ferryx-cli 2>/dev/null)\" \
+             \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli \
+             /Applications/Ferryx.app/Contents/MacOS/ferryx-cli; do \
+             if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then c=$p; break; fi; done; \
+             if [ -z \"$c\" ]; then {on_missing}; fi;"
+        ),
+        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => format!(
+            "$cands=@(); \
              if ($env:USERPROFILE) {{ $cands += (Join-Path $env:USERPROFILE '.ferryx\\bin\\ferryx-cli.exe') }}; \
              $g=Get-Command ferryx-cli.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; \
              if ($g) {{ $cands += $g.Source }}; \
@@ -183,10 +208,7 @@ fn probe_script(executor: RemoteExecutor, marker: &str) -> String {
              $cands += (Join-Path $env:LOCALAPPDATA 'Ferryx\\ferryx-cli.exe') }}; \
              if ($env:USERPROFILE) {{ $cands += (Join-Path $env:USERPROFILE '.local\\bin\\ferryx-cli.exe') }}; \
              $c=$null; foreach ($p in $cands) {{ if (Test-Path -LiteralPath $p -PathType Leaf) {{ $c=$p; break }} }}; \
-             if (-not $c) {{ [Console]::Write(('{marker}','none','','','' -join [char]0)); exit 0 }}; \
-             $v=[string](& $c --version 2>$null | Select-Object -First 1); \
-             $i=[string](& $c direct-trust identity 2>$null | Select-Object -Last 1); \
-             [Console]::Write(('{marker}','found',$v,$i,'' -join [char]0)); exit 0"
+             if (-not $c) {{ {on_missing} }};"
         ),
     }
 }

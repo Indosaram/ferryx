@@ -946,6 +946,34 @@ async fn gatefix_create_only_peer_receives_zero_socket_requests() {
     assert_eq!(serde_json::to_value(error).unwrap()["ambiguous"], false);
 }
 
+/// A create that names a shell needs a host that reads `shell`; an older host is refused before
+/// anything is sent, instead of opening its default shell.
+#[test]
+fn create_with_a_shell_requires_the_shell_preference_capability() {
+    let create = |shell: Option<&str>| Operation::CreateSession {
+        request: m::CreateSessionRequest {
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            workspace_id: "project".into(),
+            worktree: None,
+            worktree_path: None,
+            cols: 80,
+            rows: 24,
+            inherit_from_session_id: None,
+            cwd_relative: None,
+            startup: m::Startup::Shell,
+            shell: shell.map(str::to_owned),
+        },
+    };
+    assert_eq!(
+        create(Some("pwsh.exe")).route().unwrap().capability,
+        Some(m::SHELL_PREFERENCE_CAPABILITY)
+    );
+    assert_eq!(
+        create(None).route().unwrap().capability,
+        Some("terminalCreateV1")
+    );
+}
+
 #[test]
 fn operation_requires_machine_workspace_capability() {
     let operation = Operation::Operation {

@@ -143,6 +143,7 @@ pub fn status_for_code(code: &str) -> u16 {
         | crate::holder::SUPERVISOR_STANDBY
         | crate::supervisor_chat::ops::TURN_IN_PROGRESS
         | crate::supervisor_chat::ops::CHAT_OUTBOX_FULL
+        | crate::supervisor_chat::ops::CHAT_ATTACHMENTS_NOT_QUEUEABLE
         | crate::holder::SUPERVISOR_HOLDER_OUTDATED
         | crate::holder::SUPERVISOR_HOLDER_REPAIR_REQUIRED
         | "REMOTE_HOST_UNMAPPED"

@@ -140,14 +140,13 @@ function seed(projects: RegisteredProject[], active = projects[0]?.workspaceId) 
 async function mount() { await act(async () => { render(<App />); }); }
 // The Activity Bar selects the sidebar's view; the project tree is one rail button away.
 async function showWorktrees() { await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "Worktrees" })); }); }
-// A project header only opens and closes its group (643a9440); a project is switched to by
-// selecting one of its worktrees, here the plain root row of a non-git local project.
-// A remote root can share the path, so the row must not be the SSH project's.
-async function selectLocalProject(repoRoot = "/local", name = "local") {
-  const localRoot = () => Array.from(document.querySelectorAll<HTMLButtonElement>(`button[data-shortcut-worktree-path="${repoRoot}"]`))
-    .find((row) => !row.dataset.shortcutWorkspaceId?.startsWith("ssh:"));
-  if (!localRoot()) await act(async () => { fireEvent.click(screen.getByRole("button", { name: `Expand ${name}` })); });
-  await act(async () => { fireEvent.click(localRoot()!); });
+// A project header only opens and closes its group (643a94400); the sidebar switches projects by
+// selecting one of the project's worktrees, here its root row.
+async function selectProjectRoot(header: string, groupId: string, row: string) {
+  const toggle = screen.getByRole("button", { name: new RegExp(`^(Expand|Collapse) ${header}$`) });
+  if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => { fireEvent.click(toggle); });
+  const rows = screen.getByRole("list", { name: `${groupId} worktrees` });
+  await act(async () => { fireEvent.click(within(rows).getByRole("button", { name: new RegExp(`^${row}\\b`) })); });
 }
 // 7e8fdfb7 uses detailed spawn for new tabs so their durable identity is available immediately.
 beforeEach(() => {
@@ -687,7 +686,7 @@ describe("App SSH project lifecycle", () => {
 
     // When: the user switches project before the spawn returns, so the new tab is discarded.
     await showWorktrees();
-    await selectLocalProject("/other", "other");
+    await selectProjectRoot("other", "other", "other");
     await act(async () => {
       spawn.resolve({ sessionId: "late", daemonEpoch: "epoch", session: { sessionId: "late", incarnation: "life:late", cwd: "/local", cols: 80, rows: 24, running: true } });
       await spawn.promise;
@@ -703,8 +702,8 @@ describe("App SSH project lifecycle", () => {
     native.registerRemoteProject.mockReturnValueOnce(registration.promise);
     await mount();
     expect(screen.getByTestId("ssh-workspace-status")).toHaveAttribute("aria-busy", "true");
-    await showWorktrees();
-    await selectLocalProject();
+    // Switch the project alone, without opening a worktree: the sidebar no longer has such a path.
+    await act(async () => { native.remoteSelection!({ workspaceId: "local" }); });
     await act(async () => {
       registration.reject({ code: "SSH_CONNECT_FAILED", message: "Connection refused" });
       await registration.promise.catch(() => undefined);
@@ -909,7 +908,8 @@ describe("App SSH project lifecycle", () => {
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
     await act(async () => { restore.resolve(null); await restore.promise; });
     expect(native.spawnTerminalDetailed).toHaveBeenLastCalledWith(expect.objectContaining({ workspaceId: remote.workspaceId, cwd: remote.repoRoot }));
-    await selectLocalProject(local.repoRoot);
+    // The local root shares the remote root's path; its row must resolve to the local project.
+    await selectProjectRoot("local", "local", "repo");
     expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe(local.workspaceId);
     expect(native.registerProject.mock.calls.every(([request]) => request.workspaceId === "local")).toBe(true);
     expect(native.listWorktrees).toHaveBeenCalledWith("local");
@@ -997,8 +997,8 @@ describe("App SSH project lifecycle", () => {
     const registration = deferred<RegisteredRemoteProject>();
     native.registerRemoteProject.mockReturnValue(registration.promise);
     await mount();
-    await showWorktrees();
-    await selectLocalProject();
+    // Switch the project alone, without opening a worktree that would spawn a local terminal.
+    await act(async () => { native.remoteSelection!({ workspaceId: "local" }); });
     await act(async () => { registration.resolve({ ...registered, workspaceId: "ssh:changed", repoRoot: "/remote/changed" }); await registration.promise; });
     expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("local");
     expect(JSON.parse(localStorage.getItem(PROJECTS_STORAGE_KEY)!).some((project: RegisteredProject) => project.workspaceId === "ssh:changed")).toBe(false);

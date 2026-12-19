@@ -323,6 +323,10 @@ pub struct Worktree {
     #[serde(deserialize_with = "nullable_text")]
     pub prunable: Option<String>,
     pub managed: bool,
+    /// The workspace's own root git checkout (the repository the project was registered from).
+    /// A remote commit or push with no slug targets exactly this row; a plain folder has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -512,6 +516,10 @@ pub enum Attached {
         end_sequence: Epoch,
         #[serde(deserialize_with = "explicit_null")]
         replay_gap: Option<ReplayGap>,
+        /// True when the PTY-owning host answers VT queries for this session (via its local
+        /// native surface or daemon screen mirror), so remote viewers must not emit duplicates.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        host_answers_vt_queries: bool,
     },
 }
 
@@ -663,6 +671,10 @@ pub const LAYOUT_SYNC_CAPABILITY: &str = "layoutSyncV1";
 /// Capability name a host advertises when `POST /api/v1/sessions` accepts `worktreePath`
 /// for verified external/unmanaged Git worktrees of the target workspace.
 pub const EXTERNAL_WORKTREE_SPAWN_CAPABILITY: &str = "externalWorktreeSpawnV1";
+
+/// Capability name a host advertises when `POST /api/v1/sessions` accepts `shell`, the program
+/// a shell pane starts instead of the host's default shell.
+pub const SHELL_PREFERENCE_CAPABILITY: &str = "terminalShellPreferenceV1";
 
 /// Capability name a host advertises when its machine event socket (`/api/v1/events`) carries a
 /// `panel.session` frame for every agent transition. A peer without it is polled instead.

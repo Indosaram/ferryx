@@ -134,14 +134,23 @@ export function worktreeListRowProps(worktree: Worktree, context: WorktreeListRo
     activitySummary: context.activityByWorktreePath?.[worktree.path],
     ...(preview ? { preview } : {}),
     ...(context.summariesEnabled ? { summariesEnabled: true } : {}),
-    onSelect: context.onSelect,
+    onSelect: (row: Worktree) => context.onSelect(ownedWorktreeRow(row, effectiveWorkspaceId)),
     onCreateWorktree: context.onCreateWorktree,
     onDelete: context.onDelete,
     onResetAgentState: context.onResetAgentState,
     laneState: context.laneState ?? null,
     ...(context.onLaneAction ? { onLaneAction: (row: Worktree, action: LaneLifecycleAction) =>
-      context.onLaneAction?.(row.workspaceId || !effectiveWorkspaceId ? row : { ...row, workspaceId: effectiveWorkspaceId }, action) } : {}),
+      context.onLaneAction?.(ownedWorktreeRow(row, effectiveWorkspaceId), action) } : {}),
   };
+}
+
+/**
+ * The row as its list owns it. A row with no workspace of its own belongs to the list's project;
+ * stamping it keeps a local root that shares its path with a remote root from resolving, by path,
+ * to the remote project when it is selected.
+ */
+export function ownedWorktreeRow(row: Worktree, workspaceId: string | undefined): Worktree {
+  return row.workspaceId || !workspaceId ? row : { ...row, workspaceId };
 }
 
 export function agentsByWorktreePath(agents: readonly ActiveAgent[]): Map<string, ActiveAgent> {

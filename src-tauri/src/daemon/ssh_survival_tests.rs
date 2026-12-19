@@ -82,7 +82,7 @@ async fn settlement_barriers_prevent_retirement(cleanup_failure: bool, terminal_
         .scope(barrier.clone(), async {
             daemon
                 .session_service
-                .watch_remote_session("settlement-ssh")
+                .watch_remote_session_with_baseline("settlement-ssh", None)
                 .unwrap();
         })
         .await;
@@ -313,7 +313,7 @@ async fn ssh_retiring_connected_owner_survives_background_disconnect() {
         .scope(barrier.clone(), async {
             daemon
                 .session_service
-                .watch_remote_session("retiring-ssh")
+                .watch_remote_session_with_baseline("retiring-ssh", None)
                 .unwrap();
         })
         .await;
@@ -492,7 +492,7 @@ async fn disconnected_predecessor_is_retained(
     let mut events = daemon.remote_event_tx.subscribe();
     daemon
         .session_service
-        .watch_remote_session("retryable-ssh")
+        .watch_remote_session_with_baseline("retryable-ssh", None)
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -513,7 +513,7 @@ async fn disconnected_predecessor_is_retained(
     assert!(persisted_durable_ids(&daemon.remote_sessions_path).contains(&"retryable-ssh".into()));
     daemon
         .session_service
-        .watch_remote_session("other-dead-ssh")
+        .watch_remote_session_with_baseline("other-dead-ssh", None)
         .unwrap();
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(5), dead_output.recv())
@@ -683,7 +683,7 @@ async fn ssh_expired_session_settles_exited_and_preserves_agent_identity() {
         .unwrap();
     daemon
         .session_service
-        .watch_remote_session("ended-ssh")
+        .watch_remote_session_with_baseline("ended-ssh", None)
         .unwrap();
     let mut read = ssh_fixture_output(&target, 0, b"");
     read.chunks.clear();
@@ -799,7 +799,7 @@ async fn ssh_all_dead_predecessor_retires_but_connected_session_stays() {
     entry.notify_for_test();
     daemon
         .session_service
-        .watch_remote_session("dead-ssh")
+        .watch_remote_session_with_baseline("dead-ssh", None)
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), retired.wait_for(|done| *done))
         .await
@@ -2325,6 +2325,7 @@ async fn retained_ssh_agent_state_changes_reach_clients_attached_through_the_suc
         after_sequence: None,
         control_only: false,
         binary_output: false,
+        handles_vt_queries: false,
         history_as_segments: false,
     })
     .unwrap();
@@ -2905,7 +2906,7 @@ async fn legacy_status_dedup_watch_loop_sends_no_event_for_cursor_only_updates()
         .scope(barrier.clone(), async {
             daemon
                 .session_service
-                .watch_remote_session("cursor-ssh")
+                .watch_remote_session_with_baseline("cursor-ssh", None)
                 .unwrap();
         })
         .await;

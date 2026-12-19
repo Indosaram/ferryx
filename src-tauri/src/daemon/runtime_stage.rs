@@ -8,14 +8,19 @@
 //!
 //! Layout under [`crate::daemon::server::daemon_runtime_root`]:
 //! - macOS: `<root>/<key>/Ferryx Daemon.app`, a byte-for-byte `ditto` copy of the signed helper
-//!   bundle the release ships at `<App>.app/Contents/Helpers/Ferryx Daemon.app`. The staged copy
-//!   must pass `codesign --verify --strict`; nothing here builds or edits a bundle.
+//!   bundle the release ships either inside the desktop app
+//!   (`<App>.app/Contents/Helpers/Ferryx Daemon.app`) or beside a bare `ferryx-cli`
+//!   (`<install-dir>/Ferryx Daemon.app`). The staged copy must pass `codesign --verify --strict`
+//!   and carry the same `TeamIdentifier` as the shipping app or CLI; nothing here builds or edits
+//!   a bundle. Launching from `Ferryx Daemon.app` keeps macOS TCC grants keyed by bundle id
+//!   (`com.ferryx.app.daemon`, `client_type = 0`) across upgrades. A legacy bare `ferryx-cli`
+//!   without an adjacent `Ferryx Daemon.app` falls back to `<root>/<key>/ferryx` with a warning
+//!   that its TCC identity is path-based.
 //! - Linux: `<root>/<key>/ferryx` (source: the AppImage path when running from one).
 //! - Windows: `<root>\\<key>\\ferryx-daemon.exe`.
 //!
-//! Next to the executable, every generation also carries copies of the app's remote helper
-//! assets (`<key>/helpers`) and its bundled mhc payload (`<key>/mhc/<triple>`), so the staged
-//! daemon never reaches back into the app install for them.
+//! Next to the executable, every generation also carries a copy of the app's bundled mhc payload
+//! (`<key>/mhc/<triple>`), so the staged daemon never reaches back into the app install for it.
 
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -27,17 +32,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Directory name of the runtime root below the per-platform data directory.
 pub const RUNTIME_DIR_NAME: &str = "daemon-runtime";
-/// Name of the helper bundle under `<App>.app/Contents/Helpers` (scripts/macos-daemon-helper.mjs).
+/// Name of the helper bundle under `<App>.app/Contents/Helpers` or beside `ferryx-cli`
+/// (scripts/macos-daemon-helper.mjs).
 pub const HELPER_BUNDLE_NAME: &str = "Ferryx Daemon.app";
+/// Bundle identifier of `Ferryx Daemon.app` (shared by desktop and bare-CLI macOS installs so
+/// macOS TCC attributes both to one bundle identity across upgrades).
+pub const MACOS_DAEMON_BUNDLE_ID: &str = "com.ferryx.app.daemon";
 /// Executable name inside the helper bundle's `Contents/MacOS`.
 pub const HELPER_EXECUTABLE: &str = "ferryx";
+/// Sibling CLI executable name used to locate the shipping signer beside a CLI daemon bundle.
+#[cfg(any(target_os = "macos", test))]
+const CLI_FILE_NAME: &str = "ferryx-cli";
 /// File inside every generation dir (outside any bundle) recording when it was staged, in unix
 /// milliseconds; garbage collection keeps the newest generations by this value.
 pub const STAGED_AT_FILE: &str = ".staged-at";
-/// Dir inside every generation (outside any bundle, so the macOS signature stays sealed) holding a
-/// copy of the app's remote helper assets (`manifest.json` plus one binary per target): the staged
-/// daemon installs SSH helpers from here, since it no longer runs from the app install.
-pub const HELPER_ASSETS_DIR: &str = "helpers";
 /// Generations that garbage collection always keeps, newest first.
 pub const KEEP_NEWEST: usize = 2;
 const TMP_MARKER: &str = ".tmp-";
@@ -100,6 +108,10 @@ pub enum StageSource {
 }
 
 impl StageSource {
+    pub fn is_bundle(&self) -> bool {
+        matches!(self, Self::Bundle { .. })
+    }
+
     fn hashed_executable(&self) -> &Path {
         match self {
             Self::File { executable, .. } | Self::Bundle { executable, .. } => executable,
@@ -160,11 +172,72 @@ pub fn macos_helper_source(gui_executable: &Path) -> Result<StageSource, Runtime
     Ok(StageSource::Bundle { bundle, executable })
 }
 
-/// The platform's stage source for the running GUI. Linux callers pass
+/// The packaged `Ferryx Daemon.app` wrapper sitting beside a bare macOS `ferryx-cli` binary
+/// (`<dir>/ferryx-cli` -> `<dir>/Ferryx Daemon.app`), checking both the literal parent directory
+/// and the symlink-resolved parent directory.
+///
+/// Returns `Ok(None)` when no `Ferryx Daemon.app` exists beside the CLI (older tarballs or loose
+/// dev builds) so the caller can fall back to bare-executable staging while reporting path-based
+/// TCC identity. If a `Ferryx Daemon.app` entry is present beside the CLI but incomplete (missing
+/// `Contents/MacOS/ferryx` or `Contents/Info.plist`), fails closed with `HelperMissing`.
+pub(crate) fn macos_adjacent_helper_source(
+    cli_executable: &Path,
+) -> Result<Option<StageSource>, RuntimeStageError> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = cli_executable.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Ok(canon) = fs::canonicalize(cli_executable) {
+        if let Some(parent) = canon
+            .parent()
+            .filter(|parent| !dirs.iter().any(|dir| dir == parent))
+        {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        let bundle = dir.join(HELPER_BUNDLE_NAME);
+        if bundle.symlink_metadata().is_err() {
+            continue;
+        }
+        let executable = bundle
+            .join("Contents")
+            .join("MacOS")
+            .join(HELPER_EXECUTABLE);
+        let info_plist = bundle.join("Contents").join("Info.plist");
+        if !executable.is_file() || !info_plist.is_file() {
+            return Err(RuntimeStageError::HelperMissing { path: bundle });
+        }
+        return Ok(Some(StageSource::Bundle { bundle, executable }));
+    }
+    Ok(None)
+}
+
+/// The platform's stage source for the running GUI or CLI. Linux callers pass
 /// `supervisor_linux::daemon_executable` (the AppImage path when running from one).
 pub fn platform_source(source_exe: &Path) -> Result<StageSource, RuntimeStageError> {
-    if cfg!(target_os = "macos") {
-        return macos_helper_source(source_exe);
+    source_for_target(source_exe, cfg!(target_os = "macos"))
+}
+
+/// [`platform_source`] with the target spelled out, so both macOS branches are testable everywhere.
+/// On macOS:
+/// 1. An executable inside an app bundle stages that app's helper bundle (a missing helper is an
+///    error, never a silent fallback to the GUI executable).
+/// 2. A bare CLI with an adjacent `Ferryx Daemon.app` stages that wrapper bundle so launchd runs
+///    the signed `.app` and macOS TCC keys grants by bundle id (`com.ferryx.app.daemon`).
+/// 3. A bare CLI without an adjacent wrapper (older tarballs) falls back to staging the single
+///    executable file, and callers log/report that its TCC identity is path-based.
+pub(crate) fn source_for_target(
+    source_exe: &Path,
+    macos: bool,
+) -> Result<StageSource, RuntimeStageError> {
+    if macos {
+        if inside_app_bundle(source_exe) {
+            return macos_helper_source(source_exe);
+        }
+        if let Some(adjacent) = macos_adjacent_helper_source(source_exe)? {
+            return Ok(adjacent);
+        }
     }
     Ok(StageSource::File {
         executable: source_exe.to_path_buf(),
@@ -172,31 +245,129 @@ pub fn platform_source(source_exe: &Path) -> Result<StageSource, RuntimeStageErr
     })
 }
 
+/// How macOS TCC attributes a staged daemon executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacosTccIdentity {
+    /// Launched from `Ferryx Daemon.app` (`client_type = 0`, bundle id `com.ferryx.app.daemon`).
+    Bundle { bundle_id: &'static str },
+    /// Fallback bare executable without `Ferryx Daemon.app` (`client_type = 1`, path-based).
+    PathBased { executable: PathBuf },
+}
+
+impl MacosTccIdentity {
+    /// Label reported in `ServiceReport::tcc_identity` (`bundle:<id>` or `path-based`).
+    pub fn report_label(&self) -> String {
+        match self {
+            Self::Bundle { bundle_id } => format!("bundle:{bundle_id}"),
+            Self::PathBased { .. } => "path-based".to_string(),
+        }
+    }
+
+    /// Warning emitted when macOS TCC falls back to a path-based executable.
+    pub fn warning(&self) -> Option<String> {
+        match self {
+            Self::Bundle { .. } => None,
+            Self::PathBased { .. } => Some(format!(
+                "staged as a bare executable without {HELPER_BUNDLE_NAME}; \
+                 macOS TCC identity is path-based and will reset on upgrades"
+            )),
+        }
+    }
+}
+
+/// Classifies the macOS TCC identity of a staged daemon executable path.
+pub fn macos_tcc_identity_for_staged_executable(executable: &Path) -> MacosTccIdentity {
+    if inside_app_bundle(executable) {
+        MacosTccIdentity::Bundle {
+            bundle_id: MACOS_DAEMON_BUNDLE_ID,
+        }
+    } else {
+        MacosTccIdentity::PathBased {
+            executable: executable.to_path_buf(),
+        }
+    }
+}
+
+/// Predicts the macOS TCC identity that staging `source_exe` would produce, routing through
+/// [`macos_tcc_identity_for_staged_executable`] so live and predicted reports share one classifier.
+pub fn macos_tcc_identity_for_source_executable(
+    source_exe: &Path,
+) -> Result<MacosTccIdentity, RuntimeStageError> {
+    let source = source_for_target(source_exe, true)?;
+    Ok(macos_tcc_identity_for_staged_executable(
+        source.hashed_executable(),
+    ))
+}
+
+/// Resolves the staged daemon executable inside `<root>/<generation_key>`.
+///
+/// Rejects keys that are not a single normal path component so metadata read from `control.sock`
+/// or `owner.json` cannot escape `root`. Checks the macOS helper bundle before a bare executable.
+pub fn staged_executable_for_generation(root: &Path, generation_key: &str) -> Option<PathBuf> {
+    let mut components = Path::new(generation_key).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return None,
+    }
+    let generation_dir = root.join(generation_key);
+    let bundle = generation_dir
+        .join(HELPER_BUNDLE_NAME)
+        .join("Contents")
+        .join("MacOS")
+        .join(HELPER_EXECUTABLE);
+    if bundle.is_file() {
+        return Some(bundle);
+    }
+    let bare = generation_dir.join(DAEMON_FILE_NAME);
+    if bare.is_file() {
+        return Some(bare);
+    }
+    #[cfg(windows)]
+    {
+        let legacy = generation_dir.join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
+        if legacy.is_file() {
+            return Some(legacy);
+        }
+    }
+    None
+}
+
+/// Whether `executable` sits at `<X>.app/Contents/MacOS/<name>`.
+fn inside_app_bundle(executable: &Path) -> bool {
+    let Some(macos) = executable.parent() else {
+        return false;
+    };
+    let Some(contents) = macos.parent() else {
+        return false;
+    };
+    macos.file_name() == Some(OsStr::new("MacOS"))
+        && contents.file_name() == Some(OsStr::new("Contents"))
+        && contents
+            .parent()
+            .is_some_and(|app| app.extension() == Some(OsStr::new("app")))
+}
+
 /// Stages the runtime for `source_exe` under `root` for this build's version. Blocking: async
 /// callers go through [`stage_runtime_blocking`].
 pub fn stage_runtime(root: &Path, source_exe: &Path) -> Result<StagedRuntime, RuntimeStageError> {
-    let staged = stage_from(
-        root,
-        &platform_source(source_exe)?,
-        env!("CARGO_PKG_VERSION"),
-    )?;
+    let source = platform_source(source_exe)?;
+    let staged =
+        stage_from_with_signer(root, &source, env!("CARGO_PKG_VERSION"), Some(source_exe))?;
+    #[cfg(target_os = "macos")]
+    if let MacosTccIdentity::PathBased { executable } =
+        macos_tcc_identity_for_staged_executable(&staged.executable)
+    {
+        tracing::warn!(
+            source = %source_exe.display(),
+            staged = %executable.display(),
+            "macOS daemon staged as a bare executable without {HELPER_BUNDLE_NAME}; \
+             TCC identity is path-based and will reset on upgrades. \
+             Reinstall ferryx-cli from a darwin .tar.gz bundle to use {MACOS_DAEMON_BUNDLE_ID}."
+        );
+    }
     let generation = root.join(&staged.key);
     // The running process is the app being staged (or a staged generation of it); an AppImage
     // `source_exe` sits outside its mounted image, so look next to the live executable first.
-    let assets = std::env::current_exe()
-        .ok()
-        .and_then(|exe| helper_assets_dir_near(&exe))
-        .or_else(|| helper_assets_dir_near(source_exe));
-    match assets {
-        Some(assets) => {
-            if let Err(error) = ensure_helper_assets(&generation, &assets) {
-                tracing::warn!(%error, generation = %staged.key, "Could not stage the remote helper assets; SSH helper installs from this daemon will fail");
-            }
-        }
-        None => {
-            tracing::warn!(source = %source_exe.display(), "No remote helper assets next to the daemon source; SSH helper installs from this daemon will fail");
-        }
-    }
     let bundled_mhc = std::env::current_exe()
         .ok()
         .and_then(|exe| ferryx_hub::meta::supervisor::bundled_mhc_dir_near(&exe))
@@ -211,86 +382,16 @@ pub fn stage_runtime(root: &Path, source_exe: &Path) -> Result<StagedRuntime, Ru
             tracing::info!(source = %source_exe.display(), "No bundled mhc next to the daemon source; hub turns use mhc on PATH");
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let keeper = std::env::current_exe()
-            .ok()
-            .and_then(|exe| keeper_payload_near(&exe))
-            .or_else(|| keeper_payload_near(source_exe));
-        match keeper {
-            Some(keeper) => {
-                if let Err(error) = ensure_keeper_payload(&generation, &keeper) {
-                    tracing::warn!(%error, generation = %staged.key, "Could not stage the PTY keeper payload; supervised daemon restart stays off");
-                }
-            }
-            None => {
-                tracing::warn!(source = %source_exe.display(), "No PTY keeper payload next to the daemon source; supervised daemon restart stays off");
-            }
-        }
-    }
     #[cfg(feature = "remote-desktop")]
     stage_ffmpeg(&generation, source_exe, &staged.key);
     Ok(staged)
 }
 
-/// Dir inside a generation holding a copy of the app's PTY keeper payload
-/// (`Contents/Resources/keeper`: `ferryx-ptykeeper` and `keeper.json`). The staged daemon runs
-/// from the helper bundle, which has no Resources of its own, so without this copy it finds no
-/// keeper and supervised restart stays off.
-pub const KEEPER_PAYLOAD_DIR: &str = "keeper";
-
-/// The keeper payload for a GUI or helper executable: the app's `Contents/Resources/keeper`
-/// (from `Contents/MacOS` or from the helper's `Contents/Helpers/Ferryx Daemon.app/Contents/MacOS`)
-/// or a staged generation's `<key>/keeper`.
-pub fn keeper_payload_near(executable: &Path) -> Option<PathBuf> {
-    let exe_dir = executable.parent()?;
-    [
-        exe_dir.join("../Resources").join(KEEPER_PAYLOAD_DIR),
-        exe_dir
-            .join("../../../../Resources")
-            .join(KEEPER_PAYLOAD_DIR),
-        exe_dir.join("../../..").join(KEEPER_PAYLOAD_DIR),
-    ]
-    .into_iter()
-    .find(|dir| dir.join("ferryx-ptykeeper").is_file())
-}
-
-/// Copies the keeper payload into the generation once; an existing copy is never replaced.
-pub fn ensure_keeper_payload(generation: &Path, payload: &Path) -> Result<(), RuntimeStageError> {
-    let destination = generation.join(KEEPER_PAYLOAD_DIR);
-    if destination.join("ferryx-ptykeeper").is_file() {
-        return Ok(());
-    }
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let tmp = generation.join(format!(
-        "{KEEPER_PAYLOAD_DIR}{TMP_MARKER}{}-{}",
-        std::process::id(),
-        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = copy_tree(payload, &tmp)
-        .and_then(|()| sync_dir(&tmp).map_err(io_error(format!("sync {}", tmp.display()))))
-        .and_then(|()| match fs::rename(&tmp, &destination) {
-            Ok(()) => {
-                sync_dir(generation).map_err(io_error(format!("sync {}", generation.display())))
-            }
-            // Another stager won the rename.
-            Err(_) if destination.join("ferryx-ptykeeper").is_file() => Ok(()),
-            Err(error) => Err(io_error(format!(
-                "rename {} to {}",
-                tmp.display(),
-                destination.display()
-            ))(error)),
-        });
-    if tmp.exists() {
-        remove_tmp_dir(&tmp);
-    }
-    result
-}
-
 /// Dir inside a macOS/Linux generation holding the FFmpeg shared libraries a `remote-desktop`
 /// build links. build.rs points the staged executable's rpath at it (`@executable_path/../../../
-/// ffmpeg` from the staged helper bundle, `$ORIGIN/ffmpeg` on Linux). Windows has no rpath: the
-/// DLLs go beside the staged `ferryx-daemon.exe`.
+/// ffmpeg` from the staged helper bundle, `@executable_path/ffmpeg` from a staged bare CLI on
+/// macOS, `$ORIGIN/ffmpeg` on Linux). Windows has no rpath: the DLLs go beside the staged
+/// `ferryx-daemon.exe`.
 #[cfg(feature = "remote-desktop")]
 pub const FFMPEG_DIR: &str = "ffmpeg";
 
@@ -339,8 +440,10 @@ pub fn is_ffmpeg_library(file_name: &str, target_os: &str) -> bool {
 
 /// Where an install (or an already staged generation) keeps the FFmpeg libraries, relative to
 /// the directory of `executable`: macOS app `Contents/Frameworks` (from `Contents/MacOS` or from
-/// the helper's `Contents/Helpers/Ferryx Daemon.app/Contents/MacOS`) or a staged `<key>/ffmpeg`;
-/// Linux deb/AppImage `usr/lib/Ferryx/ffmpeg` or a staged `<key>/ffmpeg`; Windows the exe dir.
+/// the helper's `Contents/Helpers/Ferryx Daemon.app/Contents/MacOS`), a staged helper's
+/// `<key>/ffmpeg`, or a bare CLI / staged bare-CLI `<exe>/ffmpeg` (as laid out by `install.sh`
+/// and Homebrew `libexec`); Linux deb/AppImage `usr/lib/Ferryx/ffmpeg` or `<exe>/ffmpeg`; Windows
+/// the exe dir.
 #[cfg(feature = "remote-desktop")]
 pub fn ffmpeg_source_candidates(executable: &Path, target_os: &str) -> Vec<PathBuf> {
     let Some(exe_dir) = executable.parent() else {
@@ -351,6 +454,7 @@ pub fn ffmpeg_source_candidates(executable: &Path, target_os: &str) -> Vec<PathB
             exe_dir.join("../Frameworks"),
             exe_dir.join("../../../../Frameworks"),
             exe_dir.join("../../..").join(FFMPEG_DIR),
+            exe_dir.join(FFMPEG_DIR),
         ],
         "linux" => vec![
             exe_dir.join("../lib/Ferryx").join(FFMPEG_DIR),
@@ -387,16 +491,41 @@ pub fn ffmpeg_libraries_in(dir: &Path, target_os: &str) -> Vec<PathBuf> {
 /// the system FFmpeg.
 #[cfg(feature = "remote-desktop")]
 fn stage_ffmpeg(generation: &Path, source_exe: &Path, key: &str) {
-    let os = std::env::consts::OS;
-    let found = std::env::current_exe()
-        .ok()
+    let mut executables = vec![source_exe.to_path_buf()];
+    if let Ok(current) = std::env::current_exe() {
+        executables.push(current);
+    }
+    stage_ffmpeg_for_os(generation, &executables, key, std::env::consts::OS);
+}
+
+#[cfg(feature = "remote-desktop")]
+pub(crate) fn stage_ffmpeg_for_os(generation: &Path, executables: &[PathBuf], key: &str, os: &str) {
+    // Also check canonicalized paths so a symlinked CLI (e.g. Homebrew `bin/ferryx-cli` ->
+    // `../libexec/ferryx-cli`) finds the `ffmpeg/` directory beside its real executable.
+    let mut expanded = Vec::with_capacity(executables.len() * 2);
+    for exe in executables {
+        if !expanded.contains(exe) {
+            expanded.push(exe.clone());
+        }
+        if let Ok(canonical) = fs::canonicalize(exe) {
+            if !expanded.contains(&canonical) {
+                expanded.push(canonical);
+            }
+        }
+    }
+    let found = expanded
         .into_iter()
-        .chain(std::iter::once(source_exe.to_path_buf()))
         .flat_map(|exe| ffmpeg_source_candidates(&exe, os))
         .map(|dir| ffmpeg_libraries_in(&dir, os))
         .find(|libraries| !libraries.is_empty());
     let Some(libraries) = found else {
-        tracing::warn!(source = %source_exe.display(), "No bundled FFmpeg libraries next to the daemon source; the staged daemon relies on a system FFmpeg");
+        let source_label = executables
+            .first()
+            .map_or_else(|| "<none>".to_string(), |path| path.display().to_string());
+        tracing::warn!(
+            source = %source_label,
+            "No bundled FFmpeg libraries next to the daemon source; the staged daemon relies on a system FFmpeg"
+        );
         return;
     };
     if let Err(error) = ensure_ffmpeg(generation, &libraries, os) {
@@ -503,7 +632,7 @@ pub fn ensure_bundled_mhc(generation: &Path, mhc: &Path) -> Result<(), RuntimeSt
     result
 }
 
-/// [`copy_tree`] that hard-links each file first and copies only when linking fails.
+/// Recursive copy that hard-links each file first and copies only when linking fails.
 fn link_or_copy_tree(source: &Path, destination: &Path) -> Result<(), RuntimeStageError> {
     fs::create_dir_all(destination)
         .map_err(io_error(format!("create {}", destination.display())))?;
@@ -513,74 +642,6 @@ fn link_or_copy_tree(source: &Path, destination: &Path) -> Result<(), RuntimeSta
         if entry.path().is_dir() {
             link_or_copy_tree(&entry.path(), &target)?;
         } else if fs::hard_link(entry.path(), &target).is_err() {
-            fs::copy(entry.path(), &target)
-                .map_err(io_error(format!("copy {}", entry.path().display())))?;
-        }
-    }
-    Ok(())
-}
-
-/// The remote helper assets dir (one holding `manifest.json`) next to `executable`: an app
-/// install (Windows `<install dir>/helpers`, macOS `Contents/Resources/helpers`, Linux deb or
-/// AppImage `usr/lib/Ferryx/helpers`) or a staged generation (`<key>/helpers`, which is
-/// `../../../helpers` from a macOS staged bundle executable).
-pub fn helper_assets_dir_near(executable: &Path) -> Option<PathBuf> {
-    let exe_dir = executable.parent()?;
-    [
-        exe_dir.join(HELPER_ASSETS_DIR),
-        exe_dir.join("../Resources").join(HELPER_ASSETS_DIR),
-        exe_dir.join("resources").join(HELPER_ASSETS_DIR),
-        exe_dir.join("../lib/Ferryx").join(HELPER_ASSETS_DIR),
-        exe_dir.join("../../..").join(HELPER_ASSETS_DIR),
-    ]
-    .into_iter()
-    .find(|dir| dir.join("manifest.json").is_file())
-}
-
-/// Copies `assets` into `<generation>/helpers` unless it is already there. Also backfills
-/// generations staged before helper assets were staged. The copy lands complete (temp dir, then
-/// rename) and an existing assets dir is never overwritten.
-pub fn ensure_helper_assets(generation: &Path, assets: &Path) -> Result<(), RuntimeStageError> {
-    let destination = generation.join(HELPER_ASSETS_DIR);
-    if destination.join("manifest.json").is_file() {
-        return Ok(());
-    }
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let tmp = generation.join(format!(
-        "{HELPER_ASSETS_DIR}{TMP_MARKER}{}-{}",
-        std::process::id(),
-        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = copy_tree(assets, &tmp)
-        .and_then(|()| sync_dir(&tmp).map_err(io_error(format!("sync {}", tmp.display()))))
-        .and_then(|()| match fs::rename(&tmp, &destination) {
-            Ok(()) => {
-                sync_dir(generation).map_err(io_error(format!("sync {}", generation.display())))
-            }
-            // Another stager won the rename.
-            Err(_) if destination.join("manifest.json").is_file() => Ok(()),
-            Err(error) => Err(io_error(format!(
-                "rename {} to {}",
-                tmp.display(),
-                destination.display()
-            ))(error)),
-        });
-    if tmp.exists() {
-        remove_tmp_dir(&tmp);
-    }
-    result
-}
-
-/// Recursive byte copy (`fs::copy` keeps unix permission bits, so helper binaries stay executable).
-fn copy_tree(source: &Path, destination: &Path) -> Result<(), RuntimeStageError> {
-    fs::create_dir_all(destination)
-        .map_err(io_error(format!("create {}", destination.display())))?;
-    for entry in fs::read_dir(source).map_err(io_error(format!("read {}", source.display())))? {
-        let entry = entry.map_err(io_error(format!("read {}", source.display())))?;
-        let target = destination.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
             fs::copy(entry.path(), &target)
                 .map_err(io_error(format!("copy {}", entry.path().display())))?;
         }
@@ -616,12 +677,28 @@ pub fn stage_from(
     source: &StageSource,
     version: &str,
 ) -> Result<StagedRuntime, RuntimeStageError> {
+    stage_from_with_signer(root, source, version, None)
+}
+
+fn stage_from_with_signer(
+    root: &Path,
+    source: &StageSource,
+    version: &str,
+    invoking_exe: Option<&Path>,
+) -> Result<StagedRuntime, RuntimeStageError> {
     let source_hash = sha256_file(source.hashed_executable())?;
     let key = generation_key(version, &source_hash);
     let relative = source.staged_executable_relative();
     let final_dir = root.join(&key);
     if final_dir.exists() {
-        return reuse_existing(&final_dir, &key, &relative, &source_hash, source);
+        return reuse_existing(
+            &final_dir,
+            &key,
+            &relative,
+            &source_hash,
+            source,
+            invoking_exe,
+        );
     }
     fs::create_dir_all(root).map_err(io_error(format!("create {}", root.display())))?;
 
@@ -631,7 +708,7 @@ pub fn stage_from(
         std::process::id(),
         NEXT_TMP.fetch_add(1, Ordering::Relaxed)
     ));
-    if let Err(error) = fill_tmp_dir(&tmp_dir, source, &relative, &source_hash) {
+    if let Err(error) = fill_tmp_dir(&tmp_dir, source, &relative, &source_hash, invoking_exe) {
         remove_tmp_dir(&tmp_dir);
         return Err(error);
     }
@@ -647,7 +724,14 @@ pub fn stage_from(
         // same checks, and drop ours.
         Err(_) if final_dir.exists() => {
             remove_tmp_dir(&tmp_dir);
-            reuse_existing(&final_dir, &key, &relative, &source_hash, source)
+            reuse_existing(
+                &final_dir,
+                &key,
+                &relative,
+                &source_hash,
+                source,
+                invoking_exe,
+            )
         }
         Err(error) => {
             remove_tmp_dir(&tmp_dir);
@@ -666,6 +750,7 @@ fn reuse_existing(
     relative: &Path,
     source_hash: &[u8; 32],
     source: &StageSource,
+    invoking_exe: Option<&Path>,
 ) -> Result<StagedRuntime, RuntimeStageError> {
     let executable = final_dir.join(relative);
     let executable = if executable.is_file() {
@@ -692,7 +777,7 @@ fn reuse_existing(
         let bundle_name = bundle
             .file_name()
             .unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
-        verify_signature(&final_dir.join(bundle_name))?;
+        verify_signature_with_signer(&final_dir.join(bundle_name), bundle, invoking_exe)?;
     }
     Ok(StagedRuntime {
         key: key.to_string(),
@@ -705,6 +790,7 @@ fn fill_tmp_dir(
     source: &StageSource,
     relative: &Path,
     source_hash: &[u8; 32],
+    invoking_exe: Option<&Path>,
 ) -> Result<(), RuntimeStageError> {
     fs::create_dir(tmp_dir).map_err(io_error(format!("create {}", tmp_dir.display())))?;
     let staged_executable = tmp_dir.join(relative);
@@ -748,7 +834,7 @@ fn fill_tmp_dir(
         let bundle_name = bundle
             .file_name()
             .unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
-        verify_signature(&tmp_dir.join(bundle_name))?;
+        verify_signature_with_signer(&tmp_dir.join(bundle_name), bundle, invoking_exe)?;
     }
 
     let staged_at = SystemTime::now()
@@ -810,27 +896,177 @@ fn copy_bundle(source: &Path, destination: &Path) -> Result<(), RuntimeStageErro
     Ok(())
 }
 
-/// `codesign --verify --strict` on a staged bundle; there is no fallback to the GUI executable.
+/// `codesign --verify --strict` on a staged bundle, then the same-team check against the app that
+/// ships `source_bundle` (`<App>.app/Contents/Helpers/<bundle>`); there is no fallback to the GUI
+/// executable.
+///
+/// TCC keys the daemon's grants by bundle id plus a designated requirement. A Developer ID build's
+/// requirement names the team, so every later build of the same team still satisfies it; an ad-hoc
+/// build's requirement is its cdhash, which the next build never matches, so each upgrade loses
+/// the grants and macOS records new rows. A strict verify alone admits ad-hoc code, hence the team
+/// check.
 #[cfg(target_os = "macos")]
-fn verify_signature(bundle: &Path) -> Result<(), RuntimeStageError> {
+#[cfg_attr(not(test), allow(dead_code))]
+fn verify_signature(bundle: &Path, source_bundle: &Path) -> Result<(), RuntimeStageError> {
+    verify_signature_with_signer(bundle, source_bundle, None)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_signature_with_signer(
+    bundle: &Path,
+    source_bundle: &Path,
+    invoking_exe: Option<&Path>,
+) -> Result<(), RuntimeStageError> {
     let output = std::process::Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict"])
         .arg(bundle)
         .output()
         .map_err(io_error("run codesign"))?;
-    if output.status.success() {
-        return Ok(());
+    if !output.status.success() {
+        return Err(RuntimeStageError::SignatureInvalid {
+            path: bundle.to_path_buf(),
+            detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
     }
-    Err(RuntimeStageError::SignatureInvalid {
+    verify_same_team_with_signer(bundle, source_bundle, invoking_exe, codesign_display)
+}
+
+/// The team half of [`verify_signature`], with `describe` (`codesign -dvv` in production) injected
+/// so the wiring is testable everywhere.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(test), allow(dead_code))]
+fn verify_same_team(
+    bundle: &Path,
+    source_bundle: &Path,
+    describe: impl Fn(&Path) -> Result<Option<String>, RuntimeStageError>,
+) -> Result<(), RuntimeStageError> {
+    verify_same_team_with_signer(bundle, source_bundle, None, describe)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verify_same_team_with_signer(
+    bundle: &Path,
+    source_bundle: &Path,
+    invoking_exe: Option<&Path>,
+    describe: impl Fn(&Path) -> Result<Option<String>, RuntimeStageError>,
+) -> Result<(), RuntimeStageError> {
+    let Some(staged_display) = describe(bundle)? else {
+        return Err(RuntimeStageError::SignatureInvalid {
+            path: bundle.to_path_buf(),
+            detail: "codesign -dvv failed on a verified bundle".into(),
+        });
+    };
+    // A shipping app or CLI that cannot be found or described is treated as unsigned (a dev
+    // build): it admits only an ad-hoc runtime, so a failed read can never let a foreign-team
+    // daemon in.
+    let signer_display = match shipping_signer(source_bundle, invoking_exe) {
+        Some(signer) => describe(&signer)?,
+        None => None,
+    };
+    let app_team = signer_display.as_deref().and_then(team_identifier);
+    let staged_team = team_identifier(&staged_display);
+    check_same_team(app_team, staged_team).map_err(|detail| RuntimeStageError::SignatureInvalid {
         path: bundle.to_path_buf(),
-        detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        detail,
     })
+}
+
+/// The shipping code object whose `TeamIdentifier` a staged helper bundle must match:
+/// - Desktop layout (`<App>.app/Contents/Helpers/Ferryx Daemon.app`): the outer `<App>.app`.
+/// - Bare-CLI layout (`<dir>/Ferryx Daemon.app` beside `ferryx-cli`): the invoking CLI binary (or
+///   a sibling `<dir>/ferryx-cli`), so a Developer ID CLI only stages a same-team daemon bundle
+///   and an ad-hoc dev/QA CLI only stages an ad-hoc daemon bundle.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn shipping_signer(
+    source_bundle: &Path,
+    invoking_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(app) = shipping_app_bundle(source_bundle) {
+        return Some(app.to_path_buf());
+    }
+    let bundle_dir = source_bundle.parent()?;
+    if let Some(exe) = invoking_exe {
+        if exe.parent() == Some(bundle_dir) && exe.is_file() {
+            return Some(exe.to_path_buf());
+        }
+        if let Ok(canon_exe) = fs::canonicalize(exe) {
+            let canon_bundle_dir = fs::canonicalize(bundle_dir).ok();
+            let same_dir = canon_exe.parent() == Some(bundle_dir)
+                || canon_bundle_dir
+                    .as_deref()
+                    .is_some_and(|dir| canon_exe.parent() == Some(dir));
+            if same_dir && canon_exe.is_file() {
+                return Some(canon_exe);
+            }
+        }
+    }
+    let sibling_cli = bundle_dir.join(CLI_FILE_NAME);
+    sibling_cli.is_file().then_some(sibling_cli)
+}
+
+/// The app that ships a helper bundle laid out as [`macos_helper_source`] finds it
+/// (`<App>.app/Contents/Helpers/<bundle>`), or `None` for any other layout.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn shipping_app_bundle(source_bundle: &Path) -> Option<&Path> {
+    let helpers = source_bundle.parent()?;
+    let contents = helpers.parent()?;
+    let app = contents.parent()?;
+    if helpers.file_name() != Some(OsStr::new("Helpers"))
+        || contents.file_name() != Some(OsStr::new("Contents"))
+        || app.extension() != Some(OsStr::new("app"))
+    {
+        return None;
+    }
+    Some(app)
+}
+
+/// `codesign -dvv` output (it writes to stderr), or `None` when `path` is not signed code.
+#[cfg(target_os = "macos")]
+fn codesign_display(path: &Path) -> Result<Option<String>, RuntimeStageError> {
+    let output = std::process::Command::new("/usr/bin/codesign")
+        .arg("-dvv")
+        .arg(path)
+        .output()
+        .map_err(io_error("run codesign"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&output.stderr).into_owned()))
 }
 
 /// Only macOS ships the runtime as a signed bundle; the hash check covers the other platforms.
 #[cfg(not(target_os = "macos"))]
-fn verify_signature(_bundle: &Path) -> Result<(), RuntimeStageError> {
+fn verify_signature_with_signer(
+    _bundle: &Path,
+    _source_bundle: &Path,
+    _invoking_exe: Option<&Path>,
+) -> Result<(), RuntimeStageError> {
     Ok(())
+}
+
+/// The `TeamIdentifier=` value of `codesign -dvv` output; `None` for ad-hoc code (`not set`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn team_identifier(display: &str) -> Option<&str> {
+    display
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("TeamIdentifier="))
+        .map(str::trim)
+        .filter(|team| !team.is_empty() && *team != "not set")
+}
+
+/// A staged runtime must carry the app's team: a Developer ID app never stages an ad-hoc or
+/// foreign-team daemon, and only an ad-hoc (dev) app stages an ad-hoc one.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn check_same_team(app: Option<&str>, staged: Option<&str>) -> Result<(), String> {
+    if app == staged {
+        return Ok(());
+    }
+    let name = |team: Option<&str>| team.unwrap_or("none (ad-hoc)").to_string();
+    Err(format!(
+        "staged TeamIdentifier {} does not match the app's TeamIdentifier {}",
+        name(staged),
+        name(app)
+    ))
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -971,6 +1207,21 @@ fn normalized(path: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn macos_process_executable(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN).
+    let mut buffer = vec![0u8; 4 * 1024];
+    let capacity = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: the buffer is writable for its full length, which is passed as the size.
+    let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), capacity) };
+    let len = usize::try_from(len).ok().filter(|len| *len > 0)?;
+    buffer.truncate(len);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
+}
+
+#[cfg(target_os = "macos")]
 fn running_process_executables() -> io::Result<Vec<PathBuf>> {
     // SAFETY: a null buffer with size 0 asks libproc only for the current process count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -988,18 +1239,9 @@ fn running_process_executables() -> io::Result<Vec<PathBuf>> {
     pids.truncate(listed as usize);
     let mut executables = Vec::new();
     for pid in pids {
-        // PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN).
-        let mut buffer = vec![0u8; 4 * 1024];
-        // SAFETY: the buffer is writable for its full length, which is passed as the size.
-        let len =
-            unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
         // Exited since listing, or another user's process (which cannot run from our data dir).
-        if len <= 0 {
-            continue;
-        }
-        buffer.truncate(len as usize);
-        if let Ok(path) = String::from_utf8(buffer) {
-            executables.push(PathBuf::from(path));
+        if let Some(path) = u32::try_from(pid).ok().and_then(macos_process_executable) {
+            executables.push(path);
         }
     }
     Ok(executables)

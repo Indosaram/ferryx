@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -20,7 +19,6 @@ function fakeHost({
   version = "2026.1022.6",
   installed = "2026.1022.5",
   dirty = "",
-  helpers = 0,
   identity = true,
   envText = `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\nTAURI_SIGNING_PRIVATE_KEY_PASSWORD=pw\n`,
   tauri = 0,
@@ -45,7 +43,6 @@ function fakeHost({
       if (cmd === "cargo" && args[0] === "tauri") return { exit: tauri, out: "" };
       if (cmd === "git") return { exit: 0, out: dirty };
       if (cmd === "plutil") return { exit: 0, out: `${installed}\n` };
-      if (cmd === "node") return { exit: helpers, out: helpers ? "fingerprint mismatch" : "verified" };
       if (cmd === "security") {
         return { exit: 0, out: identity ? `  1) ABC "${DEFAULT_SIGNING_IDENTITY}"\n` : "0 valid identities found\n" };
       }
@@ -54,12 +51,11 @@ function fakeHost({
   };
 }
 
-test("a ready host passes the preflight and checks the helper fingerprint", () => {
+test("a ready host passes the preflight", () => {
   const host = fakeHost();
   const result = preflight(host);
   assert.deepEqual(result.failures, []);
   assert.equal(result.ok, true);
-  assert.ok(host.calls.some((call) => call.includes("build-remote-helpers.mjs --check-bundled /wt")));
 });
 
 test("an equal or older version than the installed app fails before the build", () => {
@@ -74,11 +70,10 @@ test("an equal or older version than the installed app fails before the build", 
 
 test("each missing prerequisite is named", () => {
   const result = preflight(
-    fakeHost({ dirty: " M src/lib.rs", helpers: 1, identity: false, envText: "", tauri: 1 }),
+    fakeHost({ dirty: " M src/lib.rs", identity: false, envText: "", tauri: 1 }),
   );
   const text = result.failures.join("\n");
   assert.match(text, /uncommitted changes/);
-  assert.match(text, /bundled remote helpers do not match source/);
   assert.match(text, /TAURI_SIGNING_PRIVATE_KEY missing/);
   assert.match(text, /signing identity not in the keychain/);
   assert.match(text, /cargo tauri is not available/);
@@ -111,30 +106,12 @@ function recordingSpawn({ cargoTauriBuild = 0 } = {}) {
   return { spawn, calls };
 }
 
-function finalizeFixture({ withPayload = true, withKeeper = true } = {}) {
+function finalizeFixture({ withPayload = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), "ferryx-finalize-only-"));
   const appPath = join(root, "Ferryx.app");
   mkdirSync(join(appPath, "Contents", "MacOS"), { recursive: true });
   writeFileSync(join(appPath, "Contents", "Info.plist"), "<plist><dict/></plist>");
   writeFileSync(join(appPath, "Contents", "MacOS", "ferryx"), "binary");
-  if (withKeeper) {
-    const keeperDir = join(appPath, "Contents", "Resources", "keeper");
-    mkdirSync(keeperDir, { recursive: true });
-    const binary = join(keeperDir, "ferryx-ptykeeper");
-    const payload = "keeper";
-    writeFileSync(binary, payload);
-    chmodSync(binary, 0o755);
-    writeFileSync(
-      join(keeperDir, "keeper.json"),
-      JSON.stringify({
-        schema: "ferryx-keeper-bundle/v1",
-        version: "2026.1205.1",
-        crateVersion: null,
-        protocol: 1,
-        sha256: createHash("sha256").update(payload).digest("hex"),
-      }),
-    );
-  }
   const ffmpegPayload = join(root, "payload", "aarch64-apple-darwin");
   if (withPayload) {
     mkdirSync(join(ffmpegPayload, "runtime"), { recursive: true });
@@ -196,7 +173,7 @@ test("--finalize-only signs the copied bundle and never spawns a compiler", asyn
   const compilers = calls.filter((call) => /^(cargo|rustc|tauri|bun|node|npx)\b/.test(call));
   assert.deepEqual(compilers, [], `finalize-only must not spawn a build command, saw: ${compilers.join("; ")}`);
   assert.ok(
-    !calls.some((call) => /\btauri build\b/.test(call) || /\bbuild-remote-helpers\.mjs\b/.test(call)),
+    !calls.some((call) => /\btauri build\b/.test(call)),
     "skips the preflight and the tauri build step",
   );
 });
@@ -211,7 +188,6 @@ test("the build mode does spawn cargo tauri build, so the spy is not vacuous", a
   writeFileSync(join(worktree, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: "9999.999.9" }));
   writeFileSync(join(worktree, "scripts", "fetch-mhc.mjs"), "");
   writeFileSync(join(worktree, "scripts", "stage-ffmpeg.mjs"), "");
-  writeFileSync(join(worktree, "scripts", "build-remote-helpers.mjs"), "");
   writeFileSync(join(repoDir, ".env"), `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\n`);
 
   const { spawn, calls } = recordingSpawn({ cargoTauriBuild: 1 });
@@ -229,7 +205,7 @@ test("a default build downloads no mhc; --offline-mhc fetches it and builds with
   mkdirSync(join(worktree, "scripts"), { recursive: true });
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(join(worktree, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: "9999.999.9" }));
-  for (const script of ["fetch-mhc.mjs", "stage-ffmpeg.mjs", "build-remote-helpers.mjs"]) {
+  for (const script of ["fetch-mhc.mjs", "stage-ffmpeg.mjs"]) {
     writeFileSync(join(worktree, "scripts", script), "");
   }
   writeFileSync(join(repoDir, ".env"), `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\n`);
@@ -255,22 +231,6 @@ test("--finalize-only on a bundle without the FFmpeg payload fails before notari
 
   assert.equal(code, 1);
   assert.match(errors.join("\n"), /FFmpeg runtime payload missing/);
-  assert.equal(deps.seen.finalize, 0, "no notarization submission");
-  assert.ok(!calls.some((call) => call.startsWith("xcrun")), "no notarytool invocation");
-});
-
-test("--finalize-only on a bundle without the keeper payload fails before notarizing", async () => {
-  // The build path installs the keeper in step 3; --finalize-only starts at step 4 and so never
-  // does. A bundle sealed without it is the keeper-less supervisor both release paths forbid: the
-  // daemon then owns its PTYs directly and a later handover cannot carry sessions over.
-  const { appPath, ffmpegPayload } = finalizeFixture({ withKeeper: false });
-  const { spawn, calls } = recordingSpawn();
-  const errors = [];
-  const deps = finalizeDeps({ error: (message) => errors.push(message) });
-  const code = await main(["--finalize-only", appPath, "--ffmpeg-payload", ffmpegPayload], { ...deps, spawn });
-
-  assert.equal(code, 1);
-  assert.match(errors.join("\n"), /keeper/i);
   assert.equal(deps.seen.finalize, 0, "no notarization submission");
   assert.ok(!calls.some((call) => call.startsWith("xcrun")), "no notarytool invocation");
 });

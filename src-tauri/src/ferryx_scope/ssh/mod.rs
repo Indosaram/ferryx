@@ -1,11 +1,8 @@
 pub mod agent_guard_core;
 pub mod agent_hook_core;
-pub mod config;
 pub mod git_hook_stage;
 pub mod git_shim_stage;
-pub mod helper;
 pub mod hygiene;
-pub mod process;
 
 pub fn private_file(path: &std::path::Path) -> Result<(), String> {
     #[cfg(unix)]

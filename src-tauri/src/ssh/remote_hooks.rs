@@ -1,30 +1,29 @@
-//! G4: the hook-style agents' state hooks on an SSH host.
+//! G4: removing the hook-style agents' state hooks that earlier releases installed on an SSH host.
 //!
-//! The local install (`daemon/agent_hook_install.rs`) uses these files, shapes, merge and strip,
-//! and so does this one, applied to the host's own files. The desktop reads each file over SSH,
-//! merges or strips it with the shared functions, and writes the result back only if the file
-//! still holds exactly the bytes it read. A concurrent edit on the host is therefore never
-//! overwritten. The command written is the staged remote helper's `agent-hook <agent> <event>`
-//! (`ferryx_scope/ssh/agent_hook_core.rs`). It sends the same `agentState` line as the desktop
-//! reporter, either to the pane's forwarded socket (`FERRYX_AGENT_STATE_SOCKET`) or to the
-//! helper's loopback TCP ingress (`FERRYX_AGENT_STATE_PORT` plus `FERRYX_AGENT_STATE_TOKEN`). On a
-//! Windows host the TCP ingress is the only channel.
+//! Those releases pointed each hook at the staged remote helper's `agent-hook <agent> <event>`.
+//! Ferryx no longer installs them (a daemon target installs its own hooks locally), but removing
+//! the integration still strips them. The local install (`daemon/agent_hook_install.rs`) owns the
+//! files, shapes and strip; this module applies them to the host's own files. The desktop reads
+//! each file over SSH, strips it with the shared functions, and writes the result back only if the
+//! file still holds exactly the bytes it read. A concurrent edit on the host is therefore never
+//! overwritten.
 //!
-//! The Ferryx agent skill (`SKILL_FILES`) rides the same read-compare-write path: it is written
-//! where the agent's config directory exists, and only a skill whose frontmatter still says
-//! `ferryx-managed: true` is replaced or deleted. As in the local install, a link (or Windows
+//! The Ferryx agent skill (`SKILL_FILES`) rides the same read-compare-write path: only a skill
+//! whose frontmatter still says `ferryx-managed: true` is deleted. As in the local install, a link (or Windows
 //! reparse point) under the skill's name is never read, written through or deleted, and removing
 //! the skill also takes its `ferryx` directory when nothing else is left in it.
 
-use super::helper_setup;
 use super::operations::RemoteRemovalReport;
 use super::runtime::{powershell_data, RemoteEnvironment, RemotePlatform};
 use super::{direct, SshHost};
 use crate::cli::agent_hook::HOOK_AGENTS;
 use crate::daemon::agent_hook_install::{
-    ferryx_script_event, hook_script_for, is_ferryx_skill, merged_settings_text,
-    script_file_name_for, stripped_settings_text, HookShape, Reporter, HOOK_FILES, SKILL_FILES,
-    SKILL_SOURCE,
+    ferryx_script_event, is_ferryx_skill, script_file_name_for, stripped_settings_text, HookShape,
+    HOOK_FILES, SKILL_FILES,
+};
+#[cfg(test)]
+use crate::daemon::agent_hook_install::{
+    hook_script_for, merged_settings_text, Reporter, SKILL_SOURCE,
 };
 use crate::ipc::IpcError;
 use std::future::Future;
@@ -204,8 +203,20 @@ pub(super) fn read_script(platform: RemotePlatform, file: &RemoteHookFile) -> St
 /// What a write replaces: the file must still be absent, or still hold exactly these bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Expect {
+    /// Only the legacy install the tests use creates a file.
+    #[cfg(test)]
     Absent,
     Bytes(Vec<u8>),
+}
+
+impl Expect {
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            #[cfg(test)]
+            Expect::Absent => Vec::new(),
+            Expect::Bytes(bytes) => bytes,
+        }
+    }
 }
 
 /// What a write does once the expectation holds.
@@ -228,6 +239,7 @@ pub(super) fn write_script(
     change: &Change,
 ) -> String {
     let old = match expect {
+        #[cfg(test)]
         Expect::Absent => 0,
         Expect::Bytes(bytes) => bytes.len(),
     };
@@ -239,6 +251,7 @@ pub(super) fn write_script(
     match platform {
         RemotePlatform::Posix => {
             let check = match expect {
+                #[cfg(test)]
                 Expect::Absent => {
                     "if [ -e \"$f\" ] || [ -L \"$f\" ]; then printf 'changed\\n'; exit 0; fi;"
                 }
@@ -283,6 +296,7 @@ pub(super) fn write_script(
         }
         RemotePlatform::Windows => {
             let check = match expect {
+                #[cfg(test)]
                 Expect::Absent => "$i",
                 Expect::Bytes(_) if skill => {
                     "(!$i -or $i.PSIsContainer -or (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ([Convert]::ToBase64String([IO.File]::ReadAllBytes($f)) -ne [Convert]::ToBase64String($old)))"
@@ -346,10 +360,7 @@ fn write_step(
     change: Change,
 ) -> Step {
     let script = write_script(platform, file, &expect, &change);
-    let mut bytes = match expect {
-        Expect::Absent => Vec::new(),
-        Expect::Bytes(bytes) => bytes,
-    };
+    let mut bytes = expect.into_bytes();
     if let Change::Write { bytes: new, .. } = change {
         bytes.extend_from_slice(&new);
     }
@@ -364,65 +375,6 @@ fn write_result(output: &[u8]) -> Result<&'static str, IpcError> {
         Some("changed") => Ok("changed"),
         Some("nodir") => Ok("nodir"),
         _ => Err(unexpected()),
-    }
-}
-
-/// The change an install makes to one file it found, or `None` to leave it.
-pub(super) fn install_change(
-    file: &RemoteHookFile,
-    reporter: &Reporter,
-    found: Found,
-) -> Option<(Expect, Change)> {
-    let (expect, existing) = match found {
-        Found::NoDir | Found::NotFile => return None,
-        Found::Absent => (Expect::Absent, None),
-        Found::File(bytes) => {
-            let text = String::from_utf8(bytes.clone()).ok()?;
-            (Expect::Bytes(bytes), Some(text))
-        }
-    };
-    match file.kind {
-        Kind::Settings(shape, events) => {
-            match merged_settings_text(shape, file.agent, events, reporter, existing.as_deref()) {
-                Ok(Some(text)) => Some((
-                    expect,
-                    Change::Write {
-                        bytes: text.into_bytes(),
-                        executable: false,
-                    },
-                )),
-                Ok(None) => None,
-                Err(error) => {
-                    tracing::warn!(agent = file.agent, file = %file.rel, %error, "Remote agent hook file left as is");
-                    None
-                }
-            }
-        }
-        Kind::Script(event) => {
-            let body = hook_script_for(reporter, file.agent, event);
-            match existing.as_deref() {
-                Some(text) if text == body => None,
-                // Cline runs one script per event: a script Ferryx did not write is the user's own.
-                Some(text) if ferryx_script_event(text, file.agent).is_none() => None,
-                _ => Some((
-                    expect,
-                    Change::Write {
-                        bytes: body.into_bytes(),
-                        executable: true,
-                    },
-                )),
-            }
-        }
-        Kind::Skill => match existing.as_deref() {
-            Some(text) if text == SKILL_SOURCE || !is_ferryx_skill(text) => None,
-            _ => Some((
-                expect,
-                Change::Write {
-                    bytes: SKILL_SOURCE.as_bytes().to_vec(),
-                    executable: false,
-                },
-            )),
-        },
     }
 }
 
@@ -455,63 +407,6 @@ pub(super) fn removal_change(
         Kind::Skill if is_ferryx_skill(&text) => Ok(Some((Expect::Bytes(bytes), Change::Delete))),
         Kind::Skill => Ok(None),
     }
-}
-
-/// Installs every agent's hooks through `exec`. Returns how many files were written.
-///
-/// Runs all independent `Step::Read` probes concurrently (bounded by [`HOOK_CONCURRENCY`]),
-/// computes changes locally, then executes only the needed `Step::Write` steps concurrently
-/// while preserving deterministic ordering and error propagation.
-pub(super) async fn install_with<F, Fut>(
-    platform: RemotePlatform,
-    reporter: &Reporter,
-    exec: F,
-) -> Result<usize, IpcError>
-where
-    F: Fn(Step) -> Fut,
-    Fut: Future<Output = Result<Vec<u8>, IpcError>>,
-{
-    use futures_util::stream::{self, StreamExt};
-
-    let exec_ref = &exec;
-    let mut reads = stream::iter(hook_files(platform))
-        .map(|file| async move {
-            let output = exec_ref(Step::Read(read_script(platform, &file))).await?;
-            let found = parse_found(&output)?;
-            Ok::<_, IpcError>((file, found))
-        })
-        .buffered(HOOK_CONCURRENCY);
-
-    let mut pending_writes = Vec::new();
-    while let Some(item) = reads.next().await {
-        let (file, found) = item?;
-        if let Some((expect, change)) = install_change(&file, reporter, found) {
-            pending_writes.push((file, expect, change));
-        }
-    }
-
-    let mut writes = stream::iter(pending_writes)
-        .map(|(file, expect, change)| async move {
-            let output = exec_ref(write_step(platform, &file, expect, change)).await?;
-            let status = write_result(&output)?;
-            Ok::<_, IpcError>((file, status))
-        })
-        .buffered(HOOK_CONCURRENCY);
-
-    let mut written = 0;
-    while let Some(item) = writes.next().await {
-        let (file, status) = item?;
-        match status {
-            "written" => written += 1,
-            "changed" => tracing::warn!(
-                agent = file.agent,
-                file = %file.rel,
-                "Remote agent hook file changed while installing; left as is"
-            ),
-            _ => {}
-        }
-    }
-    Ok(written)
 }
 
 /// The label one agent's hooks are reported under in a [`RemoteRemovalReport`].
@@ -591,77 +486,6 @@ where
     Ok(())
 }
 
-/// Checks helper existence (+ executability on POSIX) and `--capabilities` in one SSH round trip.
-fn probe_agent_hook_script(platform: RemotePlatform, exe: &str) -> String {
-    match platform {
-        RemotePlatform::Posix => format!(
-            "exe={}; if [ ! -f \"$exe\" ] || [ ! -x \"$exe\" ]; then exit 127; fi; exec \"$exe\" --capabilities",
-            direct::quote_posix(exe)
-        ),
-        RemotePlatform::Windows => format!(
-            "$exe = {}; if (-not [System.IO.File]::Exists($exe)) {{ exit 127; }}; & $exe --capabilities",
-            powershell_data(exe)
-        ),
-    }
-}
-
-/// The staged helper that the hook commands name. The version-qualified copy for this desktop's
-/// helper version is tried first, then the legacy unversioned one. Returns `None` when neither is
-/// staged, or when the staged one does not advertise `agentHookV1` in `--capabilities`: a hook
-/// naming a missing executable, or one without the subcommand, would fail in the agent's UI.
-async fn staged_reporter(host: &SshHost, environment: &RemoteEnvironment) -> Option<Reporter> {
-    use futures_util::stream::{self, StreamExt};
-
-    let locations = helper_setup::probe_locations(host, environment).ok()?;
-    let mut probes = stream::iter(locations)
-        .map(|location| async move {
-            let ready = answers_agent_hook(host, environment, &location.executable).await;
-            (location, ready)
-        })
-        .buffered(2);
-    while let Some((location, ready)) = probes.next().await {
-        if ready {
-            return Some(Reporter {
-                exe: location.executable,
-                windows: environment.platform == RemotePlatform::Windows,
-            });
-        }
-    }
-    None
-}
-
-/// Verifies the staged helper exists and its `--capabilities` report lists `agentHookV1`.
-async fn answers_agent_hook(host: &SshHost, environment: &RemoteEnvironment, exe: &str) -> bool {
-    let script = probe_agent_hook_script(environment.platform, exe);
-    let output = async {
-        let master = super::master::acquire(host).await.ok().flatten();
-        super::master::note_path("agent_hooks_probe", master.is_some());
-        let mut plan = direct::ssh_plan(host, environment.executor.command(&script), false)?;
-        if let Some(lease) = master.as_ref() {
-            direct::use_master(&mut plan, lease.socket());
-        }
-        direct::bounded_output(&plan, Duration::from_secs(10)).await
-    }
-    .await;
-    output.is_ok_and(|stdout| advertises_agent_hook(&stdout))
-}
-
-/// True when a `--capabilities` report lists `agentHookV1`.
-pub(super) fn advertises_agent_hook(stdout: &[u8]) -> bool {
-    std::str::from_utf8(stdout)
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
-        })
-        .and_then(|report| report.get("capabilities")?.as_array().cloned())
-        .is_some_and(|caps| {
-            caps.iter().any(|cap| {
-                cap.as_str() == Some(crate::ssh::helper_runtime::process::AGENT_HOOK_CAPABILITY)
-            })
-        })
-}
-
 async fn exec(
     host: &SshHost,
     environment: &RemoteEnvironment,
@@ -699,19 +523,6 @@ async fn exec(
     }
 }
 
-/// Installs the hook-style agents' hooks on the host, pointing at its staged remote helper.
-pub async fn install(host: &SshHost, environment: &RemoteEnvironment) -> Result<(), IpcError> {
-    let Some(reporter) = staged_reporter(host, environment).await else {
-        tracing::info!(host = %host.id, "No staged remote helper; remote agent hooks not installed");
-        return Ok(());
-    };
-    install_with(environment.platform, &reporter, |step| {
-        exec(host, environment, step)
-    })
-    .await?;
-    Ok(())
-}
-
 /// Deletes the Ferryx hook entries from the host's agent files, recording each agent in `report`.
 pub async fn remove(
     host: &SshHost,
@@ -723,6 +534,13 @@ pub async fn remove(
     })
     .await
 }
+
+/// Writes the hooks an earlier release installed, so the tests can remove them.
+#[cfg(test)]
+#[path = "remote_hooks_legacy_install.rs"]
+mod legacy_install;
+#[cfg(test)]
+use legacy_install::{install_change, install_with};
 
 #[cfg(test)]
 #[path = "remote_hooks_tests.rs"]
@@ -850,19 +668,5 @@ mod concurrency_tests {
         assert_eq!(report.absent, expected);
         assert!(report.removed.is_empty());
         assert!(report.kept_modified.is_empty());
-    }
-
-    #[test]
-    fn probe_agent_hook_script_combines_existence_check_and_capabilities() {
-        let posix = probe_agent_hook_script(RemotePlatform::Posix, "/home/u/.ferryx/helper");
-        assert!(posix.contains("[ ! -f \"$exe\" ] || [ ! -x \"$exe\" ]"));
-        assert!(posix.contains("--capabilities"));
-
-        let win = probe_agent_hook_script(
-            RemotePlatform::Windows,
-            r"C:\Users\u\.ferryx\bin\ferryx-remote-helper.exe",
-        );
-        assert!(win.contains("[System.IO.File]::Exists($exe)"));
-        assert!(win.contains("--capabilities"));
     }
 }

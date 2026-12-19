@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
-import type { ChatOp, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
+import type { ChatOp, HarnessView, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
+import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
@@ -75,6 +76,24 @@ async function seedThread(fake: FakeChatTransport, threadId: string, title: stri
 
 function sends(fake: FakeChatTransport) {
   return fake.calls.filter((op): op is Extract<ChatOp, { op: "sendTurn" }> => op.op === "sendTurn");
+}
+
+function harnessView(id: string, name: string, defaultModel: string, models: HarnessView["models"]): HarnessView {
+  return {
+    id,
+    name,
+    kind: id === "codex" ? "codex" : "claude_code",
+    command: id,
+    args: [],
+    defaultModel,
+    models,
+    byok: { provider: null, envVar: null, configured: false },
+    permissionMode: "supervised",
+    enabled: true,
+    available: true,
+    createdAt: AT,
+    updatedAt: AT,
+  };
 }
 
 function typeAndSend(text: string) {
@@ -156,6 +175,113 @@ describe("SupervisorChatSurface", () => {
     fake.state.outbox = [];
     await act(async () => fake.emit({ kind: "outboxChanged", machineId: "mach-fake", queued: 0, failed: 0 }));
     await waitFor(() => expect(screen.queryByTestId("chat-queued-turn")).toBeNull());
+  });
+
+  it("starts threads on the Settings harness and sends the picked model for the next reply only", async () => {
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [
+      harnessView("claude", "Claude Code", "claude-opus-5", [{ id: "claude-opus-5", name: "Opus 5", contextTokens: 1_000_000 }]),
+      harnessView("codex", "Codex", "gpt-6", [
+        { id: "gpt-6", name: "GPT-6", contextTokens: 400_000 },
+        { id: "gpt-6-mini", name: "GPT-6 mini", contextTokens: 128_000 },
+      ]),
+    ];
+    window.localStorage.setItem(SUPERVISOR_HARNESS_STORAGE_KEY, "codex");
+    try {
+      render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" />);
+      await screen.findByTestId("chat-threads-empty");
+      expect(screen.queryByTestId("chat-harness-select")).toBeNull();
+      await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^GPT-6$/));
+
+      fireEvent.click(screen.getByTestId("chat-model-chip"));
+      fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "GPT-6 mini" }));
+      fireEvent.click(screen.getByTestId("chat-access-mode"));
+      fireEvent.click(screen.getByTestId("chat-access-option-full_access"));
+      typeAndSend("ship it");
+
+      expect(await screen.findByText("echo: ship it")).toBeInTheDocument();
+      expect(fake.calls.find((op) => op.op === "createThread")).toMatchObject({ input: { harnessId: "codex", permissionMode: "full_access" } });
+      expect(sends(fake)[0].input.modelOverride).toBe("gpt-6-mini");
+      await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^GPT-6$/));
+
+      typeAndSend("again");
+      await screen.findByText("echo: again");
+      expect(sends(fake)[1].input.modelOverride).toBeUndefined();
+      expect(sends(fake)[1].input.permissionOverride).toBeUndefined();
+    } finally {
+      window.localStorage.removeItem(SUPERVISOR_HARNESS_STORAGE_KEY);
+    }
+  });
+
+  it("sends the shown effort and the staged images with the reply, then clears them", async () => {
+    Object.assign(URL, { createObjectURL: vi.fn((file: File) => `blob:${file.name}`), revokeObjectURL: vi.fn() });
+    const efforts = ["low", "medium", "high", "xhigh", "max"];
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [
+      harnessView("claude", "Claude Code", "claude-opus-5-5", [
+        { id: "claude-opus-5-5", name: "Opus 5.5", contextTokens: 1_000_000, images: true, efforts, defaultEffort: "medium" },
+        { id: "claude-sonnet-5-5", name: "Sonnet 5.5", contextTokens: 1_000_000, images: true, efforts, defaultEffort: "high" },
+      ]),
+    ];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "claude" } });
+    fake.calls.splice(0);
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    await waitFor(() => expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: Medium"));
+
+    const shot = new File(["PNG"], "shot.png", { type: "image/png" });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [shot] } });
+    expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
+    expect(screen.queryByTestId("chat-composer-attach-note")).toBeNull();
+    typeAndSend("what is this");
+
+    expect(await screen.findByText("echo: what is this")).toBeInTheDocument();
+    expect(sends(fake)[0].input).toMatchObject({
+      effortOverride: "medium",
+      attachments: [{ name: "shot.png", mime: "image/png", data: btoa("PNG") }],
+    });
+    await waitFor(() => expect(screen.queryByTestId("chat-composer-attachment")).toBeNull());
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:shot.png");
+
+    // Another model runs at its own default effort; a reply without images sends none.
+    fireEvent.click(screen.getByTestId("chat-model-chip"));
+    fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "Sonnet 5.5" }));
+    typeAndSend("and now");
+    await screen.findByText("echo: and now");
+    expect(sends(fake)[1].input).toMatchObject({ modelOverride: "claude-sonnet-5-5", effortOverride: "high" });
+    expect(sends(fake)[1].input.attachments).toBeUndefined();
+  });
+
+  it("offers attaching images only for a model that reads them", async () => {
+    Object.assign(URL, { createObjectURL: vi.fn((file: File) => `blob:${file.name}`), revokeObjectURL: vi.fn() });
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [
+      harnessView("claude", "Claude Code", "claude-opus-5-5", [
+        { id: "claude-opus-5-5", name: "Opus 5.5", images: true },
+        { id: "text-1", name: "Text One" },
+      ]),
+    ];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "claude" } });
+    fake.calls.splice(0);
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
+    expect(screen.queryByTestId("chat-effort")).toBeNull();
+
+    const shot = new File(["PNG"], "shot.png", { type: "image/png" });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [shot] } });
+    fireEvent.click(screen.getByTestId("chat-model-chip"));
+    fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "Text One" }));
+
+    expect(screen.getByTestId("chat-attach")).toBeDisabled();
+    expect(screen.getByTestId("chat-composer-attach-note")).toHaveTextContent("Text One can't read images");
+    fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "look" } });
+    expect(screen.getByTestId("chat-send")).toBeDisabled();
+    expect(sends(fake)).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove shot.png" }));
+    expect(screen.getByTestId("chat-send")).toBeEnabled();
+    expect(screen.queryByTestId("chat-composer-attach-note")).toBeNull();
   });
 
   it("retries a refused send with the same requestId", async () => {
@@ -324,8 +450,12 @@ describe("SupervisorChatSurface", () => {
 
   it("opens the memory sheet from the phone's thread list", async () => {
     const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
     render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="mobile" />);
-    fireEvent.click(await screen.findByTestId("chat-memory-button"));
+    // The phone lands in the latest chat; back leads to the thread list.
+    fireEvent.click(await screen.findByTestId("chat-back-to-threads"));
+    const list = await screen.findByTestId("chat-thread-list-panel");
+    fireEvent.click(within(list).getByTestId("chat-memory-button"));
     expect(await screen.findByTestId("synced-memory-drawer")).toHaveAttribute("data-variant", "mobile");
   });
 });

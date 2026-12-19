@@ -1,21 +1,19 @@
 //! The production daemon rollback: the one path `ferryx-cli service rollback <version>` reaches.
 //!
-//! The plan's rule is one sentence: a rollback is refused while any keeper-owned session lives,
-//! because a build that predates the keeper cannot discover or service one. That single refusal is
-//! what keeps a user from trading a surviving shell for an "older but working" binary. It is
+//! The rule is one sentence: a rollback is refused while any keeper-owned session lives, because
+//! the target build may predate the keeper or have retired it, and either way it cannot be trusted
+//! to discover or service that session. That single refusal keeps a user from trading a surviving
+//! shell for an "older but working" binary. It is
 //! implemented here, not in the caller, so every surface - the CLI today and any later one - reaches
 //! the same decision.
 //!
-//! Three inputs decide it, and each has exactly one honest answer:
+//! Two inputs decide it, and each has exactly one honest answer:
 //!
-//! * **the floor** - the oldest version that may be installed, published in the shipped release
-//!   manifest. The checked-in ledger in `packaging/keeper/releases.json` is a *build-time* input and
-//!   is not on a user's host; borrowing it at runtime would silently claim a floor the build does
-//!   not have. A missing, unreadable or malformed floor refuses the rollback
-//!   ([`ROLLBACK_FLOOR_UNVERIFIED`]): an unknown minimum is not a permissive minimum.
 //! * **the ownership** - read from the durable per-session table (`daemon::keeper_session`), because
 //!   ownership has to outlive the daemon that wrote it. An unreadable table refuses
-//!   ([`ROLLBACK_OWNERSHIP_UNKNOWN`]) instead of guessing it empty.
+//!   ([`ROLLBACK_OWNERSHIP_UNKNOWN`]) instead of guessing it empty. The daemon adopts every keeper
+//!   PTY at startup and forgets its record, so the table only names keeper sessions the daemon could
+//!   not adopt; those still live in a keeper that this build left running.
 //! * **the target** - a rollback is only *possible* when this machine still has an immutable staged
 //!   generation for that version. Nothing is downloaded, rebuilt or invented here; an absent
 //!   generation is [`ROLLBACK_TARGET_UNAVAILABLE`].
@@ -26,33 +24,20 @@
 //! restarted, so a running daemon keeps serving every session it already owns and the rollback takes
 //! effect at the next daemon start. That is also why a refusal writes no file at all: the decision is
 //! complete before the first byte is written.
-//!
-//! macOS delegates the decision to `daemon::keeper_launchd::rollback_gate`, the reviewed
-//! implementation of the same two rules, so the shipping target has one gate rather than two. The
-//! local implementation below is what the other targets use; it is written to the same rules and is
-//! unit-tested on every target.
 
 use std::path::{Path, PathBuf};
 
-/// Refused: keeper-owned sessions are live and the target build cannot service them. The message
+/// Refused: keeper-owned sessions are live and the target build may not service them. The message
 /// names the exact count, which is the number the operator has to see.
 pub const ROLLBACK_REFUSED_KEEPER_SESSIONS: &str = "KEEPER_ROLLBACK_REFUSED";
-/// Refused: the target is older than the manifest's oldest safe rollback version.
-pub const ROLLBACK_BELOW_FLOOR: &str = "KEEPER_ROLLBACK_BELOW_FLOOR";
 /// Refused: a live session reports an owner label this build does not recognize.
 pub const ROLLBACK_OWNERSHIP_UNKNOWN: &str = "KEEPER_OWNERSHIP_UNKNOWN";
-/// Refused: the shipped manifest carries no usable oldest safe rollback version.
-pub const ROLLBACK_FLOOR_UNVERIFIED: &str = "KEEPER_ROLLBACK_FLOOR_UNVERIFIED";
 /// Refused: this machine has no staged generation for the target version.
 pub const ROLLBACK_TARGET_UNAVAILABLE: &str = "KEEPER_ROLLBACK_TARGET_UNAVAILABLE";
 /// Refused: this runtime may not manage the user's launchd jobs (dev or isolated fixture).
 pub const ROLLBACK_UNSUPPORTED_RUNTIME: &str = "ROLLBACK_UNSUPPORTED_RUNTIME";
 /// The plist rewrite failed. The decision did not change any session.
 pub const ROLLBACK_IO_FAILED: &str = "ROLLBACK_IO_FAILED";
-
-/// Manifest environment override naming the shipped release manifest to read the floor from, so a QA
-/// harness can drive the real CLI against a fixture without touching the user's install.
-pub const MANIFEST_PATH_ENV: &str = "FERRYX_ROLLBACK_MANIFEST";
 
 /// Who owns the live sessions, as counted from their persisted records.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -87,18 +72,6 @@ impl OwnershipAnswer {
     }
 }
 
-/// What the shipped manifest says about the oldest version a rollback may reach.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FloorAnswer {
-    /// The manifest records a floor. Only a version at or above it may be installed.
-    Recorded(String),
-    /// The manifest carries no keeper block: this release predates the floor, so the ownership rule
-    /// is the only rule that applies.
-    NoFloorRecorded,
-    /// The manifest is missing, unreadable, or carries a floor that is not a version.
-    Unverified(String),
-}
-
 /// Why a rollback is refused. Every variant carries what the caller must report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RollbackRefusal {
@@ -106,15 +79,7 @@ pub enum RollbackRefusal {
         target_version: String,
         keeper_owned: usize,
     },
-    BelowFloor {
-        target_version: String,
-        oldest_safe_rollback: String,
-    },
     OwnershipUnknown {
-        target_version: String,
-        detail: String,
-    },
-    FloorUnverified {
         target_version: String,
         detail: String,
     },
@@ -135,9 +100,7 @@ impl RollbackRefusal {
     pub fn code(&self) -> &'static str {
         match self {
             Self::KeeperSessionsExist { .. } => ROLLBACK_REFUSED_KEEPER_SESSIONS,
-            Self::BelowFloor { .. } => ROLLBACK_BELOW_FLOOR,
             Self::OwnershipUnknown { .. } => ROLLBACK_OWNERSHIP_UNKNOWN,
-            Self::FloorUnverified { .. } => ROLLBACK_FLOOR_UNVERIFIED,
             Self::TargetUnavailable { .. } => ROLLBACK_TARGET_UNAVAILABLE,
             Self::UnsupportedRuntime { .. } => ROLLBACK_UNSUPPORTED_RUNTIME,
             Self::Io { .. } => ROLLBACK_IO_FAILED,
@@ -159,24 +122,13 @@ impl std::fmt::Display for RollbackRefusal {
             Self::KeeperSessionsExist { target_version, keeper_owned } => write!(
                 f,
                 "refusing to roll the daemon back to {target_version}: {keeper_owned} session(s) are \
-                 owned by the PTY keeper, and that build cannot discover or service them, so the \
+                 owned by the PTY keeper, and that build may not discover or service them, so the \
                  rollback is refused until those sessions end"
-            ),
-            Self::BelowFloor { target_version, oldest_safe_rollback } => write!(
-                f,
-                "refusing to roll the daemon back to {target_version}: the oldest safe rollback \
-                 version is {oldest_safe_rollback}"
             ),
             Self::OwnershipUnknown { target_version, detail } => write!(
                 f,
                 "refusing to roll the daemon back to {target_version}: the session ownership table \
                  is unreadable ({detail}), so keeper-owned sessions cannot be ruled out"
-            ),
-            Self::FloorUnverified { target_version, detail } => write!(
-                f,
-                "refusing to roll the daemon back to {target_version}: the shipped release manifest \
-                 does not state a usable oldest safe rollback version ({detail}), so the minimum \
-                 safe build is unknown"
             ),
             Self::TargetUnavailable { target_version, detail } => write!(
                 f,
@@ -201,51 +153,22 @@ fn looks_like_version(text: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Numeric comparison of `<major>.<minor>.<patch>`, with a lexical tiebreak on the suffix, matching
-/// the release pipeline's ordering so a version cannot be judged differently here than there.
-fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
-    fn split(text: &str) -> ([u64; 3], String) {
-        let mut parts = text.split(['-', '+']);
-        let core = parts.next().unwrap_or("");
-        let suffix: String = parts.map(|part| format!("-{part}")).collect();
-        let mut numbers = [0u64; 3];
-        for (index, part) in core.split('.').take(3).enumerate() {
-            numbers[index] = part.parse().unwrap_or(0);
-        }
-        (numbers, suffix)
-    }
-    let (left_numbers, left_suffix) = split(left);
-    let (right_numbers, right_suffix) = split(right);
-    for index in 0..3 {
-        if left_numbers[index] != right_numbers[index] {
-            return left_numbers[index].cmp(&right_numbers[index]);
-        }
-    }
-    left_suffix.cmp(&right_suffix)
-}
-
 /// The decision, and the facts it rests on, so a caller can report more than "ok".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollbackDecision {
     pub target_version: String,
-    /// Whether the target build can discover and service keeper-owned sessions.
-    pub supports_keeper: bool,
     pub keeper_owned: usize,
     pub direct_owned: usize,
 }
 
-/// The plan's rollback rule over already-resolved inputs.
+/// The rollback rule over already-resolved inputs.
 ///
-/// `supports_keeper` is not guessed from a version string: it is true exactly when the manifest
-/// records a floor the target is at or above, because the floor *is* the first build that understood
-/// keeper-owned sessions. A target below the floor is refused as too old; a target whose support the
-/// manifest cannot state (no floor recorded) is treated as unable to service keeper sessions, so live
-/// keeper sessions refuse it and a machine with none may proceed. Both readings are fail-closed: the
-/// only way to lose is to be wrong about a session that does not exist, never about one that does.
+/// Any keeper-owned session refuses: no build can be shown to service it, because the release floor
+/// that once named keeper-capable builds is no longer shipped. An unrecognized owner refuses for the
+/// same reason. Direct-owned sessions never refuse; every build serves them.
 pub fn decide_rollback(
     target_version: &str,
     ownership: &OwnershipAnswer,
-    floor: &FloorAnswer,
 ) -> Result<RollbackDecision, RollbackRefusal> {
     if !looks_like_version(target_version) {
         return Err(RollbackRefusal::TargetUnavailable {
@@ -253,31 +176,6 @@ pub fn decide_rollback(
             detail: "that is not a three-component app version".to_string(),
         });
     }
-
-    let (supports_keeper, oldest_safe_rollback) = match floor {
-        FloorAnswer::Unverified(detail) => {
-            return Err(RollbackRefusal::FloorUnverified {
-                target_version: target_version.to_string(),
-                detail: detail.clone(),
-            })
-        }
-        FloorAnswer::NoFloorRecorded => (false, None),
-        FloorAnswer::Recorded(floor) => {
-            if !looks_like_version(floor) {
-                return Err(RollbackRefusal::FloorUnverified {
-                    target_version: target_version.to_string(),
-                    detail: format!("oldestSafeRollbackVersion {floor:?} is not a version"),
-                });
-            }
-            if compare_versions(target_version, floor).is_lt() {
-                return Err(RollbackRefusal::BelowFloor {
-                    target_version: target_version.to_string(),
-                    oldest_safe_rollback: floor.clone(),
-                });
-            }
-            (true, Some(floor.as_str()))
-        }
-    };
 
     let live = match ownership {
         OwnershipAnswer::Unverified(detail) => {
@@ -289,138 +187,24 @@ pub fn decide_rollback(
         OwnershipAnswer::Known(live) => *live,
     };
 
-    // macOS runs the reviewed gate so the shipping target has exactly one implementation of these two
-    // rules. Every other target runs the same rules written out above.
-    #[cfg(target_os = "macos")]
-    {
-        use crate::daemon::keeper_launchd::{self, RollbackTarget, SessionOwnership};
-        let target = RollbackTarget {
-            version: target_version,
-            supports_keeper,
-        };
-        let ownership = SessionOwnership {
+    if live.keeper_owned > 0 {
+        return Err(RollbackRefusal::KeeperSessionsExist {
+            target_version: target_version.to_string(),
             keeper_owned: live.keeper_owned,
-            direct_owned: live.direct_owned,
-            unknown: live.unknown,
-        };
-        match keeper_launchd::rollback_gate(target, ownership, oldest_safe_rollback) {
-            Ok(()) => {}
-            Err(keeper_launchd::KeeperRollbackRefusal::KeeperSessionsExist {
-                keeper_owned,
-                ..
-            }) => {
-                return Err(RollbackRefusal::KeeperSessionsExist {
-                    target_version: target_version.to_string(),
-                    keeper_owned,
-                })
-            }
-            Err(keeper_launchd::KeeperRollbackRefusal::OwnershipUnknown { unknown, .. }) => {
-                return Err(RollbackRefusal::OwnershipUnknown {
-                    target_version: target_version.to_string(),
-                    detail: format!("{unknown} session(s) report an unrecognized owner"),
-                })
-            }
-            Err(keeper_launchd::KeeperRollbackRefusal::OlderThanSafeRollback {
-                oldest_safe_rollback,
-                ..
-            }) => {
-                return Err(RollbackRefusal::BelowFloor {
-                    target_version: target_version.to_string(),
-                    oldest_safe_rollback,
-                })
-            }
-            Err(keeper_launchd::KeeperRollbackRefusal::MalformedSafeRollback {
-                oldest_safe_rollback,
-                ..
-            }) => {
-                return Err(RollbackRefusal::FloorUnverified {
-                    target_version: target_version.to_string(),
-                    detail: format!(
-                        "oldestSafeRollbackVersion {oldest_safe_rollback:?} is not a version"
-                    ),
-                })
-            }
-        }
+        });
     }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        if !supports_keeper && live.keeper_owned > 0 {
-            return Err(RollbackRefusal::KeeperSessionsExist {
-                target_version: target_version.to_string(),
-                keeper_owned: live.keeper_owned,
-            });
-        }
-        if !supports_keeper && live.unknown > 0 {
-            return Err(RollbackRefusal::OwnershipUnknown {
-                target_version: target_version.to_string(),
-                detail: format!("{} session(s) report an unrecognized owner", live.unknown),
-            });
-        }
-        let _ = oldest_safe_rollback;
+    if live.unknown > 0 {
+        return Err(RollbackRefusal::OwnershipUnknown {
+            target_version: target_version.to_string(),
+            detail: format!("{} session(s) report an unrecognized owner", live.unknown),
+        });
     }
 
     Ok(RollbackDecision {
         target_version: target_version.to_string(),
-        supports_keeper,
         keeper_owned: live.keeper_owned,
         direct_owned: live.direct_owned,
     })
-}
-
-/// Reads the floor out of a shipped release manifest (`latest.json`'s `keeper` block).
-///
-/// Only the shipped document is consulted. A build whose manifest cannot be found refuses rather than
-/// falling back to a checked-in ledger that exists only in a source checkout: the floor a user's
-/// rollback is judged against must be the floor their build actually published.
-pub fn floor_from_manifest(manifest: &Path) -> FloorAnswer {
-    let bytes = match std::fs::read(manifest) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return FloorAnswer::Unverified(format!("cannot read {}: {error}", manifest.display()))
-        }
-    };
-    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => {
-            return FloorAnswer::Unverified(format!("{} is not JSON: {error}", manifest.display()))
-        }
-    };
-    let Some(keeper) = value.get("keeper") else {
-        // No keeper block at all: the manifest is from a release that shipped no keeper, so it states
-        // no floor and only the ownership rule applies.
-        return FloorAnswer::NoFloorRecorded;
-    };
-    match keeper
-        .get("oldestSafeRollbackVersion")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some(floor) => FloorAnswer::Recorded(floor.to_string()),
-        None => FloorAnswer::Unverified(format!(
-            "{} has a keeper block without an oldestSafeRollbackVersion string",
-            manifest.display()
-        )),
-    }
-}
-
-/// The manifest a running build publishes its floor in, as shipped beside the executable.
-///
-/// A release lays the updater manifest at `Contents/Resources/latest.json`; QA may name one through
-/// [`MANIFEST_PATH_ENV`]. `None` means this executable has no adjacent manifest, which the caller
-/// reports as [`FloorAnswer::Unverified`] rather than inventing a floor.
-pub fn shipped_manifest_path(executable: &Path) -> Option<PathBuf> {
-    if let Some(override_path) =
-        std::env::var_os(MANIFEST_PATH_ENV).filter(|value| !value.is_empty())
-    {
-        return Some(PathBuf::from(override_path));
-    }
-    let resources = executable.parent()?.parent()?.join("Resources");
-    [
-        resources.join("latest.json"),
-        resources.join("keeper").join("latest.json"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
 }
 
 /// The durable ownership table, read into the answer the decision needs.
@@ -643,7 +427,6 @@ pub fn rollback_runtime_supported() -> bool {
 pub fn run_rollback(
     version: &str,
     runtime_dir: Option<&Path>,
-    executable: &Path,
 ) -> Result<(RollbackDecision, bool), RollbackRefusal> {
     if !rollback_runtime_supported() {
         return Err(RollbackRefusal::UnsupportedRuntime {
@@ -652,15 +435,7 @@ pub fn run_rollback(
                     .to_string(),
         });
     }
-    let ownership = durable_ownership(runtime_dir);
-    let floor = match shipped_manifest_path(executable) {
-        Some(manifest) => floor_from_manifest(&manifest),
-        None => FloorAnswer::Unverified(format!(
-            "no release manifest beside {}",
-            executable.display()
-        )),
-    };
-    let decision = decide_rollback(version, &ownership, &floor)?;
+    let decision = decide_rollback(version, &durable_ownership(runtime_dir))?;
 
     let paths = real_paths()?;
     let plan = plan_rollback(version, &paths)?;
@@ -717,32 +492,31 @@ mod tests {
         })
     }
 
-    /// The plan's acceptance: a live keeper session refuses the rollback with its count in the
-    /// message, and the same rollback passes once that session is gone.
+    /// A live keeper session refuses the rollback with its count in the message, and the same
+    /// rollback passes once that session is gone.
     #[test]
     fn a_keeper_session_refuses_and_its_absence_allows() {
-        let refusal = decide_rollback(
-            "2026.1013.2",
-            &keeper_sessions(1),
-            &FloorAnswer::NoFloorRecorded,
-        )
-        .expect_err("one keeper session must refuse");
+        let refusal = decide_rollback("2026.1013.2", &keeper_sessions(1))
+            .expect_err("one keeper session must refuse");
         assert_eq!(refusal.code(), ROLLBACK_REFUSED_KEEPER_SESSIONS);
         assert_eq!(refusal.keeper_session_count(), Some(1));
         assert!(refusal.to_string().contains('1'), "{refusal}");
 
-        let decision = decide_rollback(
-            "2026.1013.2",
-            &keeper_sessions(0),
-            &FloorAnswer::NoFloorRecorded,
-        )
-        .expect("no keeper session means the rollback is allowed");
-        assert!(!decision.supports_keeper);
+        let decision = decide_rollback("2026.1013.2", &keeper_sessions(0))
+            .expect("no keeper session means the rollback is allowed");
         assert_eq!(decision.keeper_owned, 0);
     }
 
-    /// Direct-owned sessions never block: a pre-keeper build services them exactly as this one does,
-    /// and blocking on them would close the upgrade path for a user who never had a keeper session.
+    /// A keeper session the daemon could not adopt refuses every target, old or new: no shipped
+    /// manifest states which builds still service one.
+    #[test]
+    fn a_keeper_session_refuses_a_newer_target_too() {
+        let refusal = decide_rollback("2027.0101.1", &keeper_sessions(3))
+            .expect_err("no target is known to service a keeper session");
+        assert_eq!(refusal.keeper_session_count(), Some(3));
+    }
+
+    /// Direct-owned sessions never block: every build services them exactly as this one does.
     #[test]
     fn direct_owned_sessions_alone_never_refuse() {
         let only_direct = OwnershipAnswer::Known(LiveOwnership {
@@ -750,15 +524,14 @@ mod tests {
             direct_owned: 5,
             unknown: 0,
         });
-        let decision = decide_rollback("2026.1013.2", &only_direct, &FloorAnswer::NoFloorRecorded)
-            .expect("allowed");
+        let decision = decide_rollback("2026.1013.2", &only_direct).expect("allowed");
         assert_eq!(decision.direct_owned, 5);
     }
 
     /// Both ownership types at once: the refusal names the keeper count, not the total.
     #[test]
     fn mixed_ownership_names_the_keeper_count_not_the_total() {
-        let refusal = decide_rollback("2026.1013.2", &mixed(), &FloorAnswer::NoFloorRecorded)
+        let refusal = decide_rollback("2026.1013.2", &mixed())
             .expect_err("refused while a keeper session lives");
         assert_eq!(refusal.keeper_session_count(), Some(2));
         assert!(refusal.to_string().contains("2 session(s)"), "{refusal}");
@@ -773,108 +546,29 @@ mod tests {
             direct_owned: 0,
             unknown: 1,
         });
-        let refusal = decide_rollback("2026.1013.2", &unknown, &FloorAnswer::NoFloorRecorded)
-            .expect_err("unknown ownership must refuse");
+        let refusal =
+            decide_rollback("2026.1013.2", &unknown).expect_err("unknown ownership must refuse");
         assert_eq!(refusal.code(), ROLLBACK_OWNERSHIP_UNKNOWN);
     }
 
-    /// An unreadable table is not an empty one. This is the fail-closed case the plan calls out.
+    /// An unreadable table is not an empty one.
     #[test]
     fn an_unreadable_ownership_table_refuses() {
         let refusal = decide_rollback(
             "2026.1013.2",
             &OwnershipAnswer::Unverified("pty-ownership.json is not JSON".to_string()),
-            &FloorAnswer::NoFloorRecorded,
         )
         .expect_err("unverified ownership must refuse");
         assert_eq!(refusal.code(), ROLLBACK_OWNERSHIP_UNKNOWN);
         assert!(refusal.to_string().contains("not JSON"), "{refusal}");
     }
 
-    /// A manifest that states no floor is not a permissive manifest: the minimum safe build is
-    /// unknown, so nothing may be installed.
-    #[test]
-    fn an_unverified_floor_refuses_even_with_no_sessions() {
-        let refusal = decide_rollback(
-            "2026.1013.2",
-            &keeper_sessions(0),
-            &FloorAnswer::Unverified("no release manifest beside the executable".to_string()),
-        )
-        .expect_err("an unknown floor must refuse");
-        assert_eq!(refusal.code(), ROLLBACK_FLOOR_UNVERIFIED);
-    }
-
-    /// A recorded floor is a hard minimum, and it is what makes a target keeper-capable.
-    #[test]
-    fn the_floor_bounds_the_target_and_licenses_keeper_support() {
-        let floor = FloorAnswer::Recorded("2026.1116.1".to_string());
-        let below = decide_rollback("2026.1013.2", &keeper_sessions(0), &floor)
-            .expect_err("below the floor");
-        assert_eq!(below.code(), ROLLBACK_BELOW_FLOOR);
-
-        let at = decide_rollback("2026.1116.1", &keeper_sessions(3), &floor)
-            .expect("a keeper-capable target may be installed with keeper sessions live");
-        assert!(at.supports_keeper);
-
-        let above =
-            decide_rollback("2026.1117.0", &keeper_sessions(3), &floor).expect("above the floor");
-        assert!(above.supports_keeper);
-    }
-
-    /// A malformed floor is unreadable, not zero: an unparsable minimum must never admit any build.
-    #[test]
-    fn a_malformed_floor_refuses() {
-        let refusal = decide_rollback(
-            "2026.1116.1",
-            &keeper_sessions(0),
-            &FloorAnswer::Recorded("keeper".to_string()),
-        )
-        .expect_err("a non-version floor must refuse");
-        assert_eq!(refusal.code(), ROLLBACK_FLOOR_UNVERIFIED);
-    }
-
     #[test]
     fn a_target_that_is_not_a_version_is_refused() {
         for bad in ["", "latest", "2026.11", "-1.2.3"] {
-            let refusal = decide_rollback(bad, &keeper_sessions(0), &FloorAnswer::NoFloorRecorded)
-                .expect_err("not a version");
+            let refusal = decide_rollback(bad, &keeper_sessions(0)).expect_err("not a version");
             assert_eq!(refusal.code(), ROLLBACK_TARGET_UNAVAILABLE, "{bad}");
         }
-    }
-
-    #[test]
-    fn manifest_floor_is_read_from_the_keeper_block_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let manifest = dir.path().join("latest.json");
-        std::fs::write(
-            &manifest,
-            r#"{"version":"2026.1117.1","keeper":{"oldestSafeRollbackVersion":"2026.1116.1"}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            floor_from_manifest(&manifest),
-            FloorAnswer::Recorded("2026.1116.1".to_string())
-        );
-
-        std::fs::write(&manifest, r#"{"version":"2026.1116.1"}"#).unwrap();
-        assert_eq!(floor_from_manifest(&manifest), FloorAnswer::NoFloorRecorded);
-
-        std::fs::write(&manifest, r#"{"keeper":{}}"#).unwrap();
-        assert!(matches!(
-            floor_from_manifest(&manifest),
-            FloorAnswer::Unverified(_)
-        ));
-
-        std::fs::write(&manifest, "not json").unwrap();
-        assert!(matches!(
-            floor_from_manifest(&manifest),
-            FloorAnswer::Unverified(_)
-        ));
-
-        assert!(matches!(
-            floor_from_manifest(&dir.path().join("absent.json")),
-            FloorAnswer::Unverified(_)
-        ));
     }
 
     fn stage_generation(root: &Path, key: &str) -> PathBuf {
@@ -1080,9 +774,6 @@ mod tests {
         for bad in ["", "2026", "2026.11", "v2026.1.1", "2026.11.x"] {
             assert!(!looks_like_version(bad), "{bad}");
         }
-        assert!(compare_versions("2026.1116.1", "2026.1117.0").is_lt());
-        assert!(compare_versions("2026.1116.10", "2026.1116.9").is_gt());
-        assert!(compare_versions("2026.1116.1", "2026.1116.1").is_eq());
     }
 
     #[cfg(windows)]

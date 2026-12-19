@@ -547,7 +547,50 @@ Applies to the remote web client below 768px when signed in to an account
 Applies to `ui/src/components/supervisorPanel/` (desktop separate Supervisor rail tab, wide remote
 panel, and phone Supervisor home) and `ui/src/components/supervisor/VoiceCallSurface.tsx`.
 
-### Desktop Supervisor tab layout (v10)
+### Desktop Supervisor tab layout (v11, chat-first)
+
+Brief. The person here runs several coding agents across their own machines (This Mac, a Windows
+box, a Linux box) and opens Supervisor for one of four reasons, in this order: an agent is stuck
+on a question (the rail badge said so); they want to tell the supervisor to do something; they
+want to know what it did while they were away; they want to find an earlier conversation.
+- **Primary action**: answer or instruct in the chat composer (decision buttons are the same act
+  for a question the supervisor relays).
+- **Priorities**: 1. questions waiting on the person (decision cards in the conversation), 2. the
+  conversation itself, 3. what the supervisor did on its own (action lines with `Why` / `Undo`).
+- **Left out on purpose**: the session list and filter pills (Worktrees owns sessions; a waiting
+  session shows up as a card in the chat), a permanent right column, section headings over the
+  feed, a second global composer.
+- **Required content**: threads (title, age, `New chat`), supervisor status
+  (summary line, connection, holder machine), decision cards with every option, waiting sessions
+  without a card (`Open terminal`), live handling with `Stop`, action log lines with `Why` and
+  `Undo`, harness selector, memory, call, pause/resume, rules, work goals, pull requests,
+  transcript export, paused / read-only / standby banners, setup card, loading and error states.
+
+Layout: [threads 264px fixed | chat flex-1 (top bar 48px, feed scroll owner, content max 672px
+(GOAT `--chat-content-max-width` 42rem) centered, composer pinned)] + optional details sheet 360px on the right (closed by default);
+the feed column is the only scroll container besides the thread list.
+
+- Left: `Supervisor` with the status dot and summary line, `New chat`, then the thread list (most
+  recent first). Nothing else lives there.
+- Center top bar: thread title, `Call supervisor`, `Details` (opens the sheet with Work, Pull
+  requests, Rules, project memory and the transcript), `Memory`, `⋯` (Pause/Resume, host items).
+- Feed: turns, decision cards, live handling and action lines merged by time. A read-only view
+  shows every card with its controls disabled. The supervisor
+  speaks with its mark and name; the person's messages are right-aligned bubbles. Open questions
+  render in every thread because they are about the fleet, not the topic.
+- Composer (`SupervisorComposer`, after GOAT's V1ThreadComposer): one 14px-radius box as wide as
+  the feed column. Staged images sit as chips inside the box above the text (`Message Supervisor`).
+  Footer, left to right: `+` attach, access mode (`Supervised` / `Full access`, shield icon), a
+  flexible spacer, the model chip (`∞ <model>`) with its effort label (`Max`), dictation mic, and one
+  round primary button that morphs Live (voice conversation, empty draft) -> Send (text present) ->
+  sending. The model chip opens a popover: provider rail, search, model rows (name, context size,
+  `Img`, star) and a vertical effort slider; the choice is the next reply's `modelOverride` only. The
+  harness is not chosen here: new threads run on Settings > Agents > Supervisor. Below 560px of box
+  width the mode and effort controls go icon-only; below 420px the model label hides. Enter sends,
+  Shift+Enter breaks the line, an IME composition never sends. Sending with no thread open starts one.
+- The pre-chat layout below remains only for a host that passes no chat client.
+
+#### Legacy layout (v10, no chat client)
 - Separate left-rail Activity Bar tab (`Supervisor` | `Worktrees` | `Browser` | `Remote Desktop`).
   When `Supervisor` is active on desktop, the existing terminal workspace stays mounted (`hidden`)
   so PTYs and native surfaces never tear down; selecting any session focuses its terminal tab and

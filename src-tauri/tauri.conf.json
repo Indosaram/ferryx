@@ -49,7 +49,6 @@
     "createUpdaterArtifacts": true,
     "resources": {
       "../ui/dist": "ui/dist",
-      "resources/helpers": "helpers",
       "resources/browser-engine/payload": "browser-engine"
     },
     "targets": [

@@ -101,13 +101,20 @@ function outboxEntry(requestId: string, state: OutboxEntry["state"] = "queued"):
   return { requestId, threadId: "thread-1", prompt: "ship it", originMachineId: "mach-fake", createdAt: "2026-12-16T00:00:00Z", state };
 }
 const composer = () => screen.getByRole("textbox", { name: "Tell the supervisor anything" });
+const chatComposer = () => screen.getByRole("textbox", { name: "Message Supervisor" });
+
+/** The workspace is the chat; the holder's work list sits in its Details sheet. */
+async function openWorkspaceDetails() {
+  fireEvent.click(await screen.findByTestId("supervisor-details-toggle"));
+  return within(screen.getByTestId("supervisor-details")).findAllByTestId("work-row");
+}
 
 describe("SupervisorPanelHost on a standby paired to the holder", () => {
   it("renders the holder's work list and chat in the workspace, with the holder banner", async () => {
     setHub(standbyHub());
     renderHost("workspace");
-    expect(await screen.findAllByTestId("work-row")).toHaveLength(1);
-    expect(composer()).toBeEnabled();
+    expect(await openWorkspaceDetails()).toHaveLength(1);
+    expect(chatComposer()).toBeEnabled();
     expect(screen.queryByTestId("supervisor-standby")).toBeNull();
     expect(banner().dataset.state).toBe("live");
     expect(banner()).toHaveTextContent(HOLDER);
@@ -116,7 +123,7 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
   it("keeps Adopt in the workspace overflow menu, runs it, and offers no move", async () => {
     setHub(standbyHub());
     const { adoptArchived, actions } = renderHost("workspace");
-    await screen.findAllByTestId("work-row");
+    await openWorkspaceDetails();
     fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
     expect(screen.queryByRole("menuitem", { name: MOVE_LABEL })).toBeNull();
     expect(screen.queryByTestId(MOVE_TEST_ID)).toBeNull();
@@ -147,13 +154,21 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
   it.each(LAYOUTS)("shows the last view read-only with a retry when the holder is unreachable (%s)", async (layout) => {
     setHub(standbyHub({ holderView: { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "unreachable" } } }));
     const { refreshHub, load } = renderHost(layout);
-    await waitFor(() => expect(screen.getAllByTestId("session-row").length).toBeGreaterThan(0));
+    // The sidebar lists the holder's sessions; the workspace shows its questions in the chat feed.
+    const shown = layout === "sidebar" ? "session-row" : "decision-card";
+    await waitFor(() => expect(screen.getAllByTestId(shown).length).toBeGreaterThan(0));
     expect(banner().dataset.state).toBe("offline");
     expect(banner().dataset.code).toBe("SUPERVISOR_UNAVAILABLE");
     expect(within(banner()).getByTestId("supervisor-holder-text")).toHaveTextContent(
       `${HOLDER} is unreachable. Messages you send are queued here and delivered when it returns or when this machine takes over.`,
     );
-    expect(composer()).toBeDisabled();
+    if (layout === "sidebar") {
+      expect(composer()).toBeDisabled();
+    } else {
+      // Sends in open chats queue here; only a new chat waits for the holder.
+      expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
+      expect(screen.getByTestId("chat-new-thread-reason")).toHaveTextContent("unreachable");
+    }
     expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
     await act(async () => fireEvent.click(screen.getByTestId("supervisor-holder-retry")));
     expect(refreshHub).toHaveBeenCalledTimes(1);
@@ -287,27 +302,30 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     setHub(standbyHub());
     const setPaused = vi.fn(async () => ({ ok: false, stale: false, message: "unreachable", code: "SUPERVISOR_UNAVAILABLE" }) as const);
     const { refreshHub } = renderHost("workspace", {}, { setPaused });
-    await screen.findAllByTestId("work-row");
+    await openWorkspaceDetails();
     expect(banner().dataset.state).toBe("live");
+    expect(screen.getByTestId("chat-new-thread")).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
     await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));
     expect(setPaused).toHaveBeenCalledWith(true);
     expect(banner().dataset.state).toBe("offline");
     expect(refreshHub).toHaveBeenCalledTimes(1);
-    expect(composer()).toBeDisabled();
+    expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
+    expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
   });
 
   it("dates the header and the banner by the holder's last answer while it is unreachable", async () => {
     setHub(standbyHub());
     renderHost("workspace");
-    await screen.findAllByTestId("work-row");
+    await openWorkspaceDetails();
     cleanup();
     setHub(standbyHub({ holderView: { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } } }));
     const load = vi.fn(() => Promise.reject({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer" }));
     renderHost("workspace", { load });
     await waitFor(() => expect(load).toHaveBeenCalled());
-    await screen.findAllByTestId("work-row");
-    expect(screen.getByTestId("supervisor-connection")).toHaveTextContent("Updated 5 min ago");
+    await openWorkspaceDetails();
+    // The chat sidebar's header names the age on its status dot.
+    expect(screen.getByTestId("supervisor-connection")).toHaveAccessibleName("Updated 5 min ago");
     expect(banner()).toHaveTextContent(`Showing what it reported at ${localTimeLabel(NOW - 300_000)}`);
   });
 

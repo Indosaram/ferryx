@@ -29,11 +29,10 @@ import {
   finalizeMacosBundle,
   machoEntitlements,
   BUN_ENTITLEMENTS,
-  UPDATER_KEEPER_MEMBER,
-  verifyShippedKeeperDigest,
   verifyMacosFfmpegBundle,
   packageMacosCliBundle,
   importMacosPrebuilt,
+  requireMacosSigningIdentity,
   assertMacosArm64,
   assertMacosArch,
 } from "./lib/release-platforms.mjs";
@@ -342,6 +341,7 @@ test("buildHost: reuses existing host-scoped bundles when present", async () => 
       writeFileSync(dummyDmg, "MOCK_DMG_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64"), "MOCK_CLI_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"), "MOCK_CLI_BUNDLE_CONTENT");
+      writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-amd64.tar.gz"), "MOCK_INTEL_CLI_BUNDLE_CONTENT");
       writeRdClientArtifact(artifactsOutDir, "darwin");
       writeSshTargetCliArtifact(artifactsOutDir, "darwin");
       return {
@@ -446,6 +446,7 @@ test("buildHost: creates host-scoped bundles into platform subdirectory when sha
       writeFileSync(dummyDmg, "MOCK_DMG_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64"), "MOCK_CLI_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"), "MOCK_CLI_BUNDLE_CONTENT");
+      writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-amd64.tar.gz"), "MOCK_INTEL_CLI_BUNDLE_CONTENT");
       writeRdClientArtifact(artifactsOutDir, "darwin");
       writeSshTargetCliArtifact(artifactsOutDir, "darwin");
       return {
@@ -752,6 +753,7 @@ test("buildHost: executes builder fixture, stages artifacts, and writes valid re
       writeFileSync(dummyDmg, "MOCK_DMG_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64"), "MOCK_CLI_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"), "MOCK_CLI_BUNDLE_CONTENT");
+      writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-amd64.tar.gz"), "MOCK_INTEL_CLI_BUNDLE_CONTENT");
       writeRdClientArtifact(artifactsOutDir, "darwin");
       writeSshTargetCliArtifact(artifactsOutDir, "darwin");
 
@@ -776,7 +778,7 @@ test("buildHost: executes builder fixture, stages artifacts, and writes valid re
 
     assert.equal(receipt.host, "macbook");
     assert.equal(receipt.exitCode, 0);
-    assert.deepEqual(receipt.artifacts.map(({ kind }) => kind).sort(), ["cli-bundle-darwin-arm64", "cli-darwin-amd64", "cli-darwin-arm64", "dmg", "macos-updater", "rd-client-darwin-arm64"]);
+    assert.deepEqual(receipt.artifacts.map(({ kind }) => kind).sort(), ["cli-bundle-darwin-amd64", "cli-bundle-darwin-arm64", "cli-darwin-amd64", "cli-darwin-arm64", "dmg", "macos-updater", "rd-client-darwin-arm64"]);
 
     const receiptPath = join(runDir, "receipts", "build-receipt-macbook.json");
     assert.ok(existsSync(receiptPath));
@@ -1461,19 +1463,18 @@ fi
 function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted" } = {}) {
   const macosDir = join(tmp, "bundle", "macos");
   const appPath = join(macosDir, "Ferryx.app");
-  const helperDir = join(appPath, "Contents", "Resources", "helpers");
+  const payloadDir = join(appPath, "Contents", "Resources", "mhc", "aarch64-apple-darwin", "mhc");
   mkdirSync(join(appPath, "Contents", "MacOS"), { recursive: true });
-  mkdirSync(join(helperDir, "aarch64-apple-darwin"), { recursive: true });
-  mkdirSync(join(helperDir, "x86_64-apple-darwin"), { recursive: true });
+  mkdirSync(payloadDir, { recursive: true });
   writeFileSync(join(appPath, "Contents", "MacOS", "ferryx"), "macho:main");
-  writeFileSync(join(helperDir, "aarch64-apple-darwin", "ferryx-remote-helper"), "macho:helper-arm");
-  writeFileSync(join(helperDir, "x86_64-apple-darwin", "ferryx-remote-helper"), "macho:helper-x86");
+  writeFileSync(join(payloadDir, "mhc"), "macho:mhc");
+  writeFileSync(join(payloadDir, "README"), "text:readme");
 
   const dmgDir = join(tmp, "bundle", "dmg");
   mkdirSync(dmgDir, { recursive: true });
   const dmgPath = join(dmgDir, "Ferryx_2026.920.3_aarch64.dmg");
   // Simulates the Tauri bundler's DMG: a snapshot of the app taken before the
-  // coordinator's re-sign pass, so its helpers are unsigned.
+  // coordinator's re-sign pass, so its bundled binaries are unsigned.
   writeFileSync(dmgPath, JSON.stringify(snapshotTree(appPath)));
 
   const workspaceDir = join(tmp, "workspace");
@@ -1486,8 +1487,8 @@ function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted" } = {}) {
       return { status: 0, stdout: listFiles(args[0]).join("\n") + "\n", stderr: "" };
     }
     if (command === "file") {
-      // Real `file` reports a Mach-O only for the executables; the helper
-      // manifest.json next to them is JSON, so it is never signed.
+      // Real `file` reports a Mach-O only for the executables; the README next to
+      // them is text, so it is never signed.
       const target = args[args.length - 1];
       const isMachO = existsSync(target) && readFileSync(target, "utf8").startsWith("macho:");
       return { status: 0, stdout: `${isMachO ? "Mach-O 64-bit executable" : "JSON data"}\n`, stderr: "" };
@@ -1571,15 +1572,15 @@ function snapshotTree(root) {
   return snapshot;
 }
 
-test("finalizeMacosBundle: DMG is rebuilt from the signed+stapled app, so helpers inside it are signed", () => {
+test("finalizeMacosBundle: DMG is rebuilt from the signed+stapled app, so binaries inside it are signed", () => {
   const tmp = mkdtempSync(join(tmpdir(), "ferryx-dmg-order-"));
   try {
     const fixture = createMacFinalizeFixture(tmp);
     const staleDmg = JSON.parse(readFileSync(fixture.dmgPath, "utf8"));
     assert.equal(
-      staleDmg["Contents/Resources/helpers/aarch64-apple-darwin/ferryx-remote-helper"],
-      "macho:helper-arm",
-      "fixture precondition: bundler DMG starts with unsigned helpers",
+      staleDmg["Contents/Resources/mhc/aarch64-apple-darwin/mhc/mhc"],
+      "macho:mhc",
+      "fixture precondition: bundler DMG starts with unsigned binaries",
     );
 
     finalizeMacosBundle({
@@ -1593,15 +1594,10 @@ test("finalizeMacosBundle: DMG is rebuilt from the signed+stapled app, so helper
     });
 
     const shippedDmg = JSON.parse(readFileSync(fixture.dmgPath, "utf8"));
-    for (const arch of ["aarch64-apple-darwin", "x86_64-apple-darwin"]) {
-      const key = `Ferryx.app/Contents/Resources/helpers/${arch}/ferryx-remote-helper`;
-      assert.ok(key in shippedDmg, `DMG must contain the embedded helper for ${arch}`);
-      assert.match(
-        shippedDmg[key],
-        /\+signed$/,
-        `helper for ${arch} inside the DMG must come from the re-signed app`,
-      );
-    }
+    const key = "Ferryx.app/Contents/Resources/mhc/aarch64-apple-darwin/mhc/mhc";
+    assert.ok(key in shippedDmg, "DMG must contain the bundled mhc");
+    assert.match(shippedDmg[key], /\+signed$/, "the bundled mhc inside the DMG must come from the re-signed app");
+    assert.equal(shippedDmg["Ferryx.app/Contents/Resources/mhc/aarch64-apple-darwin/mhc/README"], "text:readme");
     assert.match(shippedDmg["Ferryx.app/Contents/MacOS/ferryx"], /\+signed$/);
     assert.ok("Applications" in shippedDmg, "DMG must keep the /Applications drop target");
   } finally {
@@ -1630,9 +1626,9 @@ test("finalizeMacosBundle: orders DMG creation after app staple and before DMG n
       return idx;
     };
 
-    const helperSign = indexOf(
-      (c) => c.startsWith("codesign --force") && c.includes("--timestamp") && c.includes("ferryx-remote-helper"),
-      "codesign of embedded helper with --timestamp",
+    const looseSign = indexOf(
+      (c) => c.startsWith("codesign --force") && c.includes("--timestamp") && c.endsWith("/mhc/mhc"),
+      "codesign of the bundled mhc with --timestamp",
     );
     const appStaple = indexOf((c) => c.startsWith("xcrun stapler staple") && c.endsWith(".app"), "stapler staple app");
     const dmgCreate = indexOf((c) => c.startsWith("hdiutil create"), "hdiutil create for DMG");
@@ -1642,7 +1638,7 @@ test("finalizeMacosBundle: orders DMG creation after app staple and before DMG n
     );
     const dmgStaple = indexOf((c) => c.startsWith("xcrun stapler staple") && c.includes(".dmg"), "stapler staple DMG");
 
-    assert.ok(helperSign < appStaple, "helpers must be re-signed before the app is stapled");
+    assert.ok(looseSign < appStaple, "bundled binaries must be re-signed before the app is stapled");
     assert.ok(appStaple < dmgCreate, "DMG must be created after the app is notarized and stapled");
     assert.ok(dmgCreate < dmgSubmit, "DMG must be recreated before it is submitted for notarization");
     assert.ok(dmgSubmit < dmgStaple, "DMG staple must follow its notarization");
@@ -1714,145 +1710,6 @@ test("finalizeMacosBundle: signs the nested daemon helper bundle before the oute
   }
 });
 
-test("finalizeMacosBundle: refreshes the helper manifest after helper signing and before sealing the app", () => {
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-manifest-seal-order-"));
-  try {
-    const fixture = createMacFinalizeFixture(tmp);
-    const helpersDir = join(fixture.appPath, "Contents", "Resources", "helpers");
-    const manifestPath = join(helpersDir, "manifest.json");
-    // Staged manifest describing the unsigned helper bytes, as build-remote-helpers stages it.
-    writeFileSync(
-      manifestPath,
-      JSON.stringify(
-        {
-          schemaVersion: 1,
-          helperVersion: "2026.1118.1",
-          artifacts: ["aarch64-apple-darwin", "x86_64-apple-darwin"].map((target) => {
-            const bytes = readFileSync(join(helpersDir, target, "ferryx-remote-helper"));
-            return {
-              target,
-              filename: "ferryx-remote-helper",
-              sha256: createHash("sha256").update(bytes).digest("hex"),
-              byteLength: bytes.length,
-            };
-          }),
-        },
-        null,
-        2,
-      ) + "\n",
-    );
-    // helper_assets::resolve_helper_asset hashes these exact bytes.
-    const manifestDescribesShippedHelpers = () => {
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-      return manifest.artifacts.every((artifact) => {
-        const bytes = readFileSync(join(helpersDir, artifact.target, artifact.filename));
-        return (
-          artifact.sha256 === createHash("sha256").update(bytes).digest("hex") &&
-          artifact.byteLength === bytes.length
-        );
-      });
-    };
-    assert.equal(manifestDescribesShippedHelpers(), true, "fixture precondition: manifest starts in sync");
-    const manifestBytes = () => readFileSync(manifestPath);
-    const manifestDigest = () => createHash("sha256").update(manifestBytes()).digest("hex");
-
-    // The refresh writes the manifest directly, so it is invisible to the exec
-    // fake. Bracket every spawn with the manifest's bytes and sync state: the
-    // refresh then shows up as the change between two spawns.
-    const boundaries = [];
-    const exec = (command, args, opts) => {
-      const before = { digest: manifestDigest(), inSync: manifestDescribesShippedHelpers() };
-      const result = fixture.exec(command, args, opts);
-      boundaries.push({ before, after: { digest: manifestDigest(), inSync: manifestDescribesShippedHelpers() } });
-      return result;
-    };
-
-    finalizeMacosBundle({
-      appPath: fixture.appPath,
-      dmgPath: fixture.dmgPath,
-      workspaceDir: fixture.workspaceDir,
-      signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
-      notaryProfile: "FerryxNotary",
-      approveNotarization: true,
-      exec,
-    });
-
-    const calls = fixture.calls;
-    assert.equal(calls.length, boundaries.length, "one boundary recorded per spawn");
-    const indexOf = (predicate, label) => {
-      const idx = calls.findIndex(predicate);
-      assert.notEqual(idx, -1, `expected command not issued: ${label}`);
-      return idx;
-    };
-    const helperSigns = calls
-      .map((call, index) => ({ call, index }))
-      .filter(({ call }) =>
-        call.startsWith("codesign --force") &&
-        call.includes("Contents/Resources/helpers/") &&
-        call.endsWith("ferryx-remote-helper"),
-      );
-    assert.equal(helperSigns.length, 2, "both embedded helpers are signed");
-    const lastHelperSign = helperSigns[helperSigns.length - 1].index;
-    assert.equal(
-      boundaries[lastHelperSign].after.inSync,
-      false,
-      "signing a helper invalidates the staged manifest",
-    );
-
-    const mainExecutableSign = indexOf(
-      (c) => c.startsWith("codesign --force") && c.endsWith(join("Contents", "MacOS", "ferryx")),
-      "codesign of the app's main executable",
-    );
-    const outerSeal = indexOf(
-      (c) => c.startsWith("codesign --force") && c.endsWith(fixture.appPath),
-      "codesign of the outer app bundle",
-    );
-    const deepVerify = indexOf(
-      (c) => c.startsWith("codesign --verify --deep --strict"),
-      "codesign --verify --deep --strict of the app",
-    );
-    const notaryZip = indexOf((c) => c.startsWith("ditto -c -k --keepParent"), "ditto zip for notarization");
-    const notarySubmit = indexOf((c) => c.startsWith("xcrun notarytool submit"), "notarytool submit for the app");
-
-    // The refresh lands between the last helper signature and the next spawn,
-    // so it precedes the main executables and the outer seal.
-    assert.equal(
-      boundaries[mainExecutableSign].before.inSync,
-      true,
-      "the manifest is re-derived from the signed helpers before the main executables are signed",
-    );
-    assert.notEqual(
-      boundaries[mainExecutableSign].before.digest,
-      boundaries[lastHelperSign].after.digest,
-      "the manifest was actually rewritten, not left at its staged contents",
-    );
-    assert.ok(mainExecutableSign < outerSeal, "the main executables are signed before the outer seal");
-    assert.ok(outerSeal < deepVerify, "the seal is deep-verified after it is written");
-    assert.ok(deepVerify < notaryZip, "nothing is zipped for Apple before the seal verifies");
-    assert.ok(deepVerify < notarySubmit, "nothing is submitted for notarization before the seal verifies");
-
-    // Nothing rewrites the manifest once the outer seal is in place: any later
-    // write would be exactly the 2026.11.18 "file modified" Invalid submission.
-    const sealedManifestDigest = boundaries[outerSeal].after.digest;
-    for (const [index, boundary] of boundaries.entries()) {
-      if (index < outerSeal) continue;
-      assert.equal(boundary.after.inSync, true, `spawn ${index} left the manifest inconsistent: ${calls[index]}`);
-      assert.equal(
-        boundary.after.digest,
-        sealedManifestDigest,
-        `spawn ${index} rewrote the manifest after the outer seal: ${calls[index]}`,
-      );
-      assert.equal(
-        boundary.before.digest,
-        sealedManifestDigest,
-        `spawn ${index} ran against a manifest that differs from the sealed one: ${calls[index]}`,
-      );
-    }
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
 test("finalizeMacosBundle: fails loudly when the sealed bundle does not deep-verify", () => {
   const tmp = mkdtempSync(join(tmpdir(), "ferryx-seal-verify-fail-"));
   try {
@@ -1865,7 +1722,7 @@ test("finalizeMacosBundle: fails loudly when the sealed bundle does not deep-ver
         return {
           status: 1,
           stdout: "",
-          stderr: `${args[args.length - 1]}: a sealed resource is missing or invalid\nIn subcomponent: /tmp/Ferryx.app/Contents/MacOS/ferryx\nfile modified: Contents/Resources/helpers/manifest.json\n`,
+          stderr: `${args[args.length - 1]}: a sealed resource is missing or invalid\nIn subcomponent: /tmp/Ferryx.app/Contents/MacOS/ferryx\nfile modified: Contents/Resources/mhc/aarch64-apple-darwin/mhc/README\n`,
         };
       }
       return fixture.exec(command, args, opts);
@@ -1882,7 +1739,7 @@ test("finalizeMacosBundle: fails loudly when the sealed bundle does not deep-ver
           approveNotarization: true,
           exec,
         }),
-      /Sealed app bundle does not verify.*file modified: Contents\/Resources\/helpers\/manifest\.json/s,
+      /Sealed app bundle does not verify.*file modified: Contents\/Resources\/mhc\/aarch64-apple-darwin\/mhc\/README/s,
     );
     assert.equal(
       fixture.calls.some((c) => c.startsWith("xcrun notarytool submit")),
@@ -2162,7 +2019,6 @@ test("machoEntitlements: only Contents/Resources/mhc/<triple>/bun/bun gets the b
     "/Contents/MacOS/ferryx",
     "/Contents/Resources/mhc/aarch64-apple-darwin/mhc/mhc",
     "/Contents/Resources/mhc/aarch64-apple-darwin/mhc/bun",
-    "/Contents/Resources/helpers/aarch64-apple-darwin/ferryx-remote-helper",
     "/Contents/Helpers/Ferryx Daemon.app/Contents/MacOS/ferryx",
   ]) {
     assert.equal(machoEntitlements(app, `${app}${other}`), null, other);
@@ -2264,243 +2120,41 @@ test("verifyMacosFfmpegBundle: fails closed on missing dylib, absolute install n
   }
 });
 
-/**
- * The keeper payload as the build installs it, before anything signs it.
- *
- * `keeper.json` records the digest of the bytes on disk at install time. Code signing then appends a
- * signature blob, so the recorded digest describes a file that no longer exists unless something
- * re-derives it -- which is the defect these cases pin.
- *
- * The payload carries the fixture's `macho:` marker because the keeper really is a Mach-O and the
- * fixture's `file` model classifies by that marker: it started reporting non-`macho:` files as
- * "JSON data" when the helper `manifest.json` had to stay out of the signing passes. Payload bytes
- * without the marker are invisible to the signing loop, so the keeper would never be signed and
- * these cases would pass or fail for a reason that has nothing to do with finalize's ordering.
- */
-function installKeeperPayload(appPath, payload = "macho:keeper-unsigned") {
-  const keeperDir = join(appPath, "Contents", "Resources", "keeper");
-  mkdirSync(keeperDir, { recursive: true });
-  const binary = join(keeperDir, "ferryx-ptykeeper");
-  writeFileSync(binary, payload);
-  chmodSync(binary, 0o755);
-  writeFileSync(
-    join(keeperDir, "keeper.json"),
-    `${JSON.stringify(
-      {
-        schema: "ferryx-keeper-bundle/v1",
-        version: "2026.1116.1",
-        crateVersion: "0.1.0",
-        binary: "ferryx-ptykeeper",
-        protocolMajor: 1,
-        protocolMinor: 0,
-        sha256: createHash("sha256").update(payload).digest("hex"),
-        bytes: Buffer.byteLength(payload),
-        architectures: ["aarch64"],
-      },
-      null,
-      2,
-    )}\n`,
-  );
-  return { keeperDir, binary, manifest: join(keeperDir, "keeper.json") };
+for (const [dir, file, message] of [
+  ["keeper", "ferryx-ptykeeper", /carries Contents\/Resources\/keeper: the PTY keeper is retired/],
+  ["helpers", "manifest.json", /carries Contents\/Resources\/helpers: the SSH remote helper is retired/],
+]) {
+  test(`finalizeMacosBundle: refuses a bundle that still carries the retired ${dir} payload`, () => {
+    const tmp = mkdtempSync(join(tmpdir(), `ferryx-${dir}-retired-`));
+    try {
+      const fixture = createMacFinalizeFixture(tmp);
+      const retiredDir = join(fixture.appPath, "Contents", "Resources", dir);
+      mkdirSync(retiredDir, { recursive: true });
+      writeFileSync(join(retiredDir, file), "retired-bytes");
+
+      assert.throws(
+        () =>
+          finalizeMacosBundle({
+            appPath: fixture.appPath,
+            dmgPath: null,
+            workspaceDir: fixture.workspaceDir,
+            signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
+            notaryProfile: "FerryxNotary",
+            approveNotarization: true,
+            exec: fixture.exec,
+          }),
+        message,
+      );
+      assert.equal(
+        fixture.calls.some((c) => c.startsWith("codesign --force")),
+        false,
+        "a retired payload is refused before anything is signed",
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 }
-
-test("finalizeMacosBundle: re-derives keeper.json from the bytes code signing produced", () => {
-  // The keeper is a loose Mach-O under Contents/Resources/keeper, so the signing loop rewrites it.
-  // A digest taken before that loop (the pre-fix order) leaves keeper.json describing bytes that
-  // never ship, and keeper_startup::payload_digest then refuses the generation -- which the boot
-  // path downgrades to a warning, so the app runs with no keeper at all.
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-keeper-digest-"));
-  try {
-    const fixture = createMacFinalizeFixture(tmp);
-    const payload = installKeeperPayload(fixture.appPath);
-    // The bytes as installed, so the precondition below compares against what this fixture wrote
-    // rather than restating its payload literal.
-    const unsignedBytes = readFileSync(payload.binary);
-
-    const sealed = finalizeMacosBundle({
-      appPath: fixture.appPath,
-      dmgPath: null,
-      workspaceDir: fixture.workspaceDir,
-      signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
-      notaryProfile: "FerryxNotary",
-      approveNotarization: true,
-      exec: fixture.exec,
-    });
-
-    const signedBytes = readFileSync(payload.binary);
-    assert.notEqual(
-      createHash("sha256").update(signedBytes).digest("hex"),
-      createHash("sha256").update(unsignedBytes).digest("hex"),
-      "fixture precondition: model codesign appended a signature blob to the keeper",
-    );
-    const recorded = JSON.parse(readFileSync(payload.manifest, "utf8"));
-    const actual = createHash("sha256").update(signedBytes).digest("hex");
-    assert.equal(recorded.sha256, actual, "keeper.json describes the signed bytes in the bundle");
-    assert.equal(recorded.bytes, signedBytes.length, "keeper.json byte count describes the signed bytes");
-    assert.equal(sealed.keeper.sha256, actual, "the returned digest is the sealed one, for the archive manifest");
-    // Everything else the manifest states must survive the refresh: it is the same generation.
-    assert.equal(recorded.version, "2026.1116.1");
-    assert.equal(recorded.protocolMajor, 1);
-    assert.equal(recorded.crateVersion, "0.1.0");
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("finalizeMacosBundle: no signature runs after the keeper digest is re-derived", () => {
-  // The invariant that makes the digest true: the last byte-affecting operation on the keeper
-  // precedes the last digest computation. Observed directly -- when the outer app is sealed, the
-  // manifest on disk must already describe the keeper's current bytes, and no later codesign may
-  // target the keeper again.
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-keeper-order-"));
-  try {
-    const fixture = createMacFinalizeFixture(tmp);
-    const payload = installKeeperPayload(fixture.appPath);
-    const digestAtSeal = [];
-    const keeperSigns = [];
-    const exec = (command, args, opts) => {
-      const target = args[args.length - 1];
-      if (command === "codesign" && args[0] === "--force" && target === fixture.appPath) {
-        const recorded = JSON.parse(readFileSync(payload.manifest, "utf8")).sha256;
-        const current = createHash("sha256").update(readFileSync(payload.binary)).digest("hex");
-        digestAtSeal.push({ recorded, current });
-      }
-      if (command === "codesign" && args[0] === "--force" && target === payload.binary) keeperSigns.push(target);
-      return fixture.exec(command, args, opts);
-    };
-
-    finalizeMacosBundle({
-      appPath: fixture.appPath,
-      dmgPath: null,
-      workspaceDir: fixture.workspaceDir,
-      signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
-      notaryProfile: "FerryxNotary",
-      approveNotarization: true,
-      exec,
-    });
-
-    assert.equal(keeperSigns.length, 1, "the keeper is signed exactly once, by the loose-Mach-O pass");
-    assert.equal(digestAtSeal.length, 1, "the outer app is sealed once");
-    assert.equal(
-      digestAtSeal[0].recorded,
-      digestAtSeal[0].current,
-      "keeper.json already describes the signed bytes when the outer bundle is sealed",
-    );
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("verifyShippedKeeperDigest: fails closed unless the archive's own keeper bytes match the sealed digest", () => {
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-updater-keeper-digest-"));
-  try {
-    const keeperDir = join(tmp, "stage", "Ferryx.app", "Contents", "Resources", "keeper");
-    mkdirSync(keeperDir, { recursive: true });
-    writeFileSync(join(keeperDir, "ferryx-ptykeeper"), "keeper-signed-bytes");
-    const archivePath = join(tmp, "Ferryx.app.tar.gz");
-    execFileSync("tar", ["--no-xattrs", "-czf", archivePath, "-C", join(tmp, "stage"), "Ferryx.app"], {
-      env: { ...process.env, COPYFILE_DISABLE: "1" },
-    });
-
-    const sealed = createHash("sha256").update("keeper-signed-bytes").digest("hex");
-    assert.deepEqual(verifyShippedKeeperDigest({ archivePath, expectedSha256: sealed }), {
-      memberPath: UPDATER_KEEPER_MEMBER,
-      sha256: sealed,
-    });
-
-    // The stale digest a pre-seal refresh would record: the archive carries different bytes.
-    assert.throws(
-      () => verifyShippedKeeperDigest({ archivePath, expectedSha256: "0".repeat(64) }),
-      /keeper was rewritten after its manifest was written/,
-    );
-    // A caller that has no sealed digest must not be able to pass.
-    assert.throws(() => verifyShippedKeeperDigest({ archivePath, expectedSha256: "" }), /no sealed keeper digest/);
-    // An archive without the keeper member is refused rather than treated as keeper-free.
-    assert.throws(
-      () => verifyShippedKeeperDigest({ archivePath, expectedSha256: sealed, memberPath: "Ferryx.app/Contents/Resources/keeper/absent" }),
-      /carries no Ferryx\.app\/Contents\/Resources\/keeper\/absent/,
-    );
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("finalizeMacosBundle: refuses a bundle carrying the keeper binary with no keeper.json", () => {
-  // The half-install that used to ship silently: a binary dropped into Contents/Resources/keeper
-  // without its manifest. `payload_digest` needs the manifest, the archive manifest needs the
-  // version, and the rollback floor needs the version too -- so the only step that looked at this
-  // bundle would have sealed it and passed. It must fail here instead.
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-keeper-half-"));
-  try {
-    const fixture = createMacFinalizeFixture(tmp);
-    const keeperDir = join(fixture.appPath, "Contents", "Resources", "keeper");
-    mkdirSync(keeperDir, { recursive: true });
-    writeFileSync(join(keeperDir, "ferryx-ptykeeper"), "keeper-bytes");
-
-    assert.throws(
-      () =>
-        finalizeMacosBundle({
-          appPath: fixture.appPath,
-          dmgPath: null,
-          workspaceDir: fixture.workspaceDir,
-          signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
-          notaryProfile: "FerryxNotary",
-          approveNotarization: true,
-          exec: fixture.exec,
-        }),
-      /carries .*ferryx-ptykeeper but no keeper\.json beside it/,
-    );
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("finalizeMacosBundle: requireKeeper refuses to seal a bundle with no keeper payload", () => {
-  // Both macOS release paths install a keeper and then seal. `requireKeeper` makes that a property
-  // of the seal rather than a property of the step before it, so a silently-skipped install cannot
-  // produce the keeper-less supervisor the whole payload exists to prevent.
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-keeper-required-"));
-  try {
-    const fixture = createMacFinalizeFixture(tmp);
-    assert.throws(
-      () =>
-        finalizeMacosBundle({
-          appPath: fixture.appPath,
-          dmgPath: null,
-          workspaceDir: fixture.workspaceDir,
-          signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
-          notaryProfile: "FerryxNotary",
-          approveNotarization: true,
-          requireKeeper: true,
-          exec: fixture.exec,
-        }),
-      /carries no Contents\/Resources\/keeper\/keeper\.json and requireKeeper was set/,
-    );
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("finalizeMacosBundle: a bundle with no keeper at all still seals when a keeper is not required", () => {
-  // The daemon-lifetime QA harness builds ad-hoc bundles without a keeper; `requireKeeper` must stay
-  // opt-in or that path breaks for a reason unrelated to what it tests.
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-keeper-optional-"));
-  try {
-    const fixture = createMacFinalizeFixture(tmp);
-    const outcome = finalizeMacosBundle({
-      appPath: fixture.appPath,
-      dmgPath: null,
-      workspaceDir: fixture.workspaceDir,
-      signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
-      notaryProfile: "FerryxNotary",
-      approveNotarization: true,
-      exec: fixture.exec,
-    });
-    assert.equal(outcome.keeper, null);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
 
 test("finalizeMacosBundle: refuses a signed release that skips notarization", () => {
   // A Developer ID build without a notarization ticket is rejected by Gatekeeper on end-user
@@ -2538,7 +2192,7 @@ test("finalizeMacosBundle: refuses a signed release that skips notarization", ()
   }
 });
 
-test("packageMacosCliBundle: signs bundled FFmpeg dylibs and ferryx-cli before archiving and fails closed when runtime is missing", () => {
+test("packageMacosCliBundle: signs bundled FFmpeg dylibs, ferryx-cli, and Ferryx Daemon.app before archiving and supports Intel amd64 without FFmpeg", () => {
   const tmp = mkdtempSync(join(tmpdir(), "ferryx-mac-cli-bundle-"));
   try {
     const cliPath = join(tmp, "ferryx-cli");
@@ -2552,9 +2206,11 @@ test("packageMacosCliBundle: signs bundled FFmpeg dylibs and ferryx-cli before a
     symlinkSync("libavcodec.63.dylib", join(runtimeDir, "libavcodec.dylib"));
 
     const calls = [];
+    let plistInsideStage = null;
     const mockExec = (command, args) => {
       calls.push({ command, args });
       if (command === "tar") {
+        plistInsideStage = readFileSync(join(stageDir, "Ferryx Daemon.app", "Contents", "Info.plist"), "utf8");
         writeFileSync(outArchivePath, "TAR_BYTES");
       }
       return { status: 0, stdout: "", stderr: "" };
@@ -2566,6 +2222,7 @@ test("packageMacosCliBundle: signs bundled FFmpeg dylibs and ferryx-cli before a
       outArchivePath,
       stageDir,
       signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
+      version: "2026.1216.1",
       exec: mockExec,
     });
 
@@ -2576,15 +2233,49 @@ test("packageMacosCliBundle: signs bundled FFmpeg dylibs and ferryx-cli before a
         assert.ok(c.args.includes("--timestamp"), "Developer ID signing must include secure timestamp");
         return c.args[c.args.length - 1];
       });
-    assert.equal(signedTargets.length, 3, "must sign both real dylibs plus ferryx-cli, skipping symlinks");
+    assert.equal(signedTargets.length, 4, "must sign both real dylibs, ferryx-cli, and Ferryx Daemon.app");
     assert.ok(signedTargets[0].endsWith("ffmpeg/libavcodec.63.dylib"));
     assert.ok(signedTargets[1].endsWith("ffmpeg/libavutil.61.dylib"));
     assert.ok(signedTargets[2].endsWith("/ferryx-cli"));
+    assert.ok(signedTargets[3].endsWith("/Ferryx Daemon.app"));
 
-    const verifyIdx = calls.findIndex((c) => c.command === "codesign" && c.args.includes("--verify"));
+    const verifyCalls = calls.filter((c) => c.command === "codesign" && c.args.includes("--verify"));
+    assert.equal(verifyCalls.length, 2, "must strictly verify both ferryx-cli and Ferryx Daemon.app");
+    assert.ok(verifyCalls[0].args.at(-1).endsWith("/ferryx-cli"));
+    assert.ok(verifyCalls[1].args.at(-1).endsWith("/Ferryx Daemon.app"));
+    const lastVerifyIdx = calls.findLastIndex((c) => c.command === "codesign" && c.args.includes("--verify"));
     const tarIdx = calls.findIndex((c) => c.command === "tar");
-    assert.ok(verifyIdx > 0 && tarIdx > verifyIdx, "codesign --verify must run before tar");
+    assert.ok(lastVerifyIdx > 0 && tarIdx > lastVerifyIdx, "codesign --verify must run before tar");
+    assert.deepEqual(calls[tarIdx].args.slice(-3), ["ferryx-cli", "ffmpeg", "Ferryx Daemon.app"]);
+    assert.match(plistInsideStage, /<key>CFBundleIdentifier<\/key>\s*<string>com\.ferryx\.app\.daemon<\/string>/);
+    assert.match(plistInsideStage, /<key>CFBundleShortVersionString<\/key>\s*<string>2026\.1216\.1<\/string>/);
     assert.equal(existsSync(stageDir), false, "temporary stage dir must be cleaned up");
+
+    // Intel darwin-amd64 builds without FFmpeg (`ffmpegRuntimeDir: null`) still ship signed Ferryx Daemon.app.
+    const intelCalls = [];
+    const intelArchive = join(tmp, "ferryx-cli-darwin-amd64.tar.gz");
+    packageMacosCliBundle({
+      cliPath,
+      ffmpegRuntimeDir: null,
+      outArchivePath: intelArchive,
+      stageDir,
+      signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
+      version: "2026.1216.1",
+      exec: (command, args) => {
+        intelCalls.push({ command, args });
+        if (command === "tar") writeFileSync(intelArchive, "INTEL_TAR");
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    });
+    const intelSigned = intelCalls
+      .filter((c) => c.command === "codesign" && c.args.includes("--sign"))
+      .map((c) => c.args.at(-1));
+    assert.equal(intelSigned.length, 2, "Intel bundle signs ferryx-cli and Ferryx Daemon.app only");
+    assert.ok(intelSigned[0].endsWith("/ferryx-cli"));
+    assert.ok(intelSigned[1].endsWith("/Ferryx Daemon.app"));
+    const intelTar = intelCalls.find((c) => c.command === "tar");
+    assert.deepEqual(intelTar.args.slice(-2), ["ferryx-cli", "Ferryx Daemon.app"]);
+    assert.ok(!intelTar.args.includes("ffmpeg"), "Intel bundle must not archive ffmpeg");
 
     const emptyRuntime = join(tmp, "empty-runtime");
     mkdirSync(emptyRuntime, { recursive: true });
@@ -2595,9 +2286,37 @@ test("packageMacosCliBundle: signs bundled FFmpeg dylibs and ferryx-cli before a
           ffmpegRuntimeDir: emptyRuntime,
           outArchivePath,
           stageDir,
+          signingIdentity: "-",
+          version: "2026.1216.1",
           exec: mockExec,
         }),
       /has no dylibs/,
+    );
+    assert.throws(
+      () =>
+        packageMacosCliBundle({
+          cliPath,
+          ffmpegRuntimeDir: null,
+          outArchivePath,
+          stageDir,
+          signingIdentity: null,
+          version: "2026.1216.1",
+          exec: mockExec,
+        }),
+      /requires signingIdentity/,
+    );
+    assert.throws(
+      () =>
+        packageMacosCliBundle({
+          cliPath,
+          ffmpegRuntimeDir: null,
+          outArchivePath,
+          stageDir,
+          signingIdentity: "-",
+          version: "",
+          exec: mockExec,
+        }),
+      /requires a non-empty version/,
     );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -2783,7 +2502,7 @@ test("importMacosPrebuilt: takes a build-host compile for this plan and refuses 
     // A real single-slice arm64 Mach-O: system binaries such as /usr/bin/true are arm64e.
     const main = join(tmp, "main.c");
     writeFileSync(main, "int main(void) { return 0; }\n");
-    for (const name of ["ferryx", "ferryx-cli", "ferryx-rd-client", "ferryx-ptykeeper"]) {
+    for (const name of ["ferryx", "ferryx-cli", "ferryx-rd-client"]) {
       execFileSync("cc", ["-arch", "arm64", main, "-o", join(prebuilt, "release", name)]);
       mkdirSync(join(prebuilt, "dsyms", `${name}.dSYM`), { recursive: true });
     }
@@ -2801,7 +2520,7 @@ test("importMacosPrebuilt: takes a build-host compile for this plan and refuses 
 
     writeReceipt(receipt);
     importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel });
-    for (const name of ["ferryx", "ferryx-cli", "ferryx-rd-client", "ferryx-ptykeeper"]) {
+    for (const name of ["ferryx", "ferryx-cli", "ferryx-rd-client"]) {
       assert.ok(existsSync(join(rel, name)), `${name} is staged where the macbook stage reads it`);
     }
     assert.ok(existsSync(join(intelRel, "ferryx-cli")), "the Intel ferryx-cli is staged where the macbook stage reads it");
@@ -2837,4 +2556,21 @@ test("importMacosPrebuilt: takes a build-host compile for this plan and refuses 
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("requireMacosSigningIdentity: a macOS release without a signing identity fails instead of signing ad-hoc", () => {
+  for (const hostConfig of [{ platform: "darwin" }, { platform: "darwin", signingIdentity: null }, { platform: "darwin", signingIdentity: "" }]) {
+    assert.throws(() => requireMacosSigningIdentity("macbook", hostConfig), /Host 'macbook' has no signingIdentity/);
+  }
+  const developerId = "Developer ID Application: Indo Yoon (5DUM8WPB4C)";
+  assert.equal(requireMacosSigningIdentity("macbook", { platform: "darwin", signingIdentity: developerId }), developerId);
+  // An explicit ad-hoc QA build still works.
+  assert.equal(requireMacosSigningIdentity("macbook", { platform: "darwin", signingIdentity: "-" }), "-");
+});
+
+test("buildHost: the real macOS dispatch takes its identity from requireMacosSigningIdentity, with no ad-hoc fallback", () => {
+  const source = readFileSync(new URL("./lib/release-platforms.mjs", import.meta.url), "utf8");
+  const dispatch = source.slice(source.indexOf("// Real build dispatch"));
+  assert.match(dispatch, /if \(hostName === "macbook"\) \{\s*const macSigningIdentity = requireMacosSigningIdentity\(hostName, hostConfig\);/);
+  assert.doesNotMatch(source, /signingIdentity \?\? "-"/);
 });

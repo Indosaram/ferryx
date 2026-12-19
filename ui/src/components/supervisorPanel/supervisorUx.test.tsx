@@ -7,7 +7,6 @@ import type { StandingRule } from '../../lib/supervisorPanel/contract';
 import { panelSnapshotFixture } from '../../lib/supervisorPanel/fixtures';
 import { buildPanelView, needsYouCount } from '../../lib/supervisorPanel/model';
 import { elapsedLabel, elapsedSince } from '../../lib/supervisorPanel/timeFormat';
-import { supervisorSummary } from './copy';
 import { SetupCard } from './SetupCard';
 import { StatusGlyph } from './StatusGlyph';
 import { SupervisorMark } from './StatusLine';
@@ -23,15 +22,11 @@ function rule(id: number, kind: StandingRule['kind'], params: StandingRule['para
 }
 
 describe('one "needs you" number', () => {
-  it('counts decision cards plus waiting sessions no card covers, and every summary says the same', () => {
+  it('counts decision cards plus waiting sessions no card covers', () => {
     const view = buildPanelView(panelSnapshotFixture, { nowMs: NOW });
     expect(needsYouCount(view)).toBe(view.decisions.length + view.waitingCount);
     const withoutCards = buildPanelView({ ...panelSnapshotFixture, decisions: [] }, { nowMs: NOW });
     expect(needsYouCount(withoutCards)).toBe(withoutCards.waitingCount);
-    expect(supervisorSummary(view, 5)).toBe(`${needsYouCount(view)} need you · watching 5 sessions`);
-    expect(supervisorSummary({ ...view, decisions: view.decisions.slice(0, 1), waitingCount: 0 }, 1)).toBe('1 needs you · watching 1 session');
-    expect(supervisorSummary({ ...view, paused: true }, 5)).toBe('Paused · watching 5 sessions');
-    expect(supervisorSummary(null, 0)).toBe('Loading supervisor…');
   });
 });
 

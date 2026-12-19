@@ -431,7 +431,7 @@ async fn ssh_reconnect_safety_setup_classifies_structured_transport_and_authenti
         ),
         (
             IpcErrorCode::CliExecutableNotFound,
-            serde_json::json!({"stage": "helper_missing"}),
+            serde_json::json!({}),
             RemoteFailureKind::Missing,
         ),
     ];

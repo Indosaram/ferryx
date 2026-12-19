@@ -39,6 +39,21 @@ under a host's name. `--host <id>` still works and means the same thing.
 
 `file` names its host inside the path instead: `ferryx-cli file cp <host>:<path> <path>`.
 
+## SSH into a paired host: `ferryx-cli ssh`
+
+Every machine-scope paired host runs a built-in SSH server (capability `ssh_v1`), reached over
+the paired end-to-end channel: no sshd, port 22, sudo or `authorized_keys` on the host.
+
+```
+ferryx-cli ssh <host> [-- <ssh args or remote command>]
+ferryx-cli ssh-config --install   # write ~/.ferryx/ssh_config and Include it from ~/.ssh/config
+ssh ferryx-<label> 'uname -a'     # then any OpenSSH client: ssh, scp, sftp, rsync, git, Remote-SSH
+```
+
+`ferryx-cli ssh-proxy --host <id>` is the `ProxyCommand` those aliases use. The SSH user must be
+`ferryx` or the host daemon's own account; any other user is refused. Exit codes: 3 for an
+unknown host, 4 for a refused or ambiguous one.
+
 ## Supervise agent panes: `ferryx-cli agents`
 
 Every command prints exactly one JSON value on stdout. Success is `{"ok":true,...}`; failure is

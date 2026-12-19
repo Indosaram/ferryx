@@ -31,6 +31,28 @@ const REASON_COPY: Record<string, string> = {
   absent: "The session is no longer running.",
 };
 
+/** Codes an SSH pane's route to the target's own daemon fails with (src-tauri/src/ssh/daemon_route.rs). */
+const SSH_ROUTE_COPY: Record<string, string> = {
+  SSH_DAEMON_NOT_INSTALLED: "Ferryx isn't installed on this machine yet. Retry to install it.",
+  SSH_DAEMON_UPGRADE_REQUIRED: "This machine runs an older Ferryx daemon. Restart Ferryx on it to finish the update.",
+  SSH_DAEMON_NOT_RUNNING: "Ferryx isn't running on this machine and couldn't be started. Start Ferryx on it, then retry.",
+};
+
+/**
+ * The pane reason for a failed spawn: plain copy for an SSH route code, the error's own message
+ * otherwise. An outdated daemon names both versions when the error carries them.
+ */
+export function spawnFailureReason(error: { code: string; message: string; details?: Record<string, unknown> }): string {
+  const copy = SSH_ROUTE_COPY[error.code];
+  if (!copy) return error.message;
+  const running = error.details?.runningVersion;
+  const installed = error.details?.installedVersion;
+  if (error.code === "SSH_DAEMON_UPGRADE_REQUIRED" && typeof running === "string" && typeof installed === "string") {
+    return `This machine runs Ferryx daemon ${running}, older than its installed ${installed}. Restart Ferryx on it to finish the update.`;
+  }
+  return copy;
+}
+
 function isCodeLike(reason: string): boolean {
   return !/\s/.test(reason);
 }

@@ -31,7 +31,7 @@ daemon-side parse of each session's screen.
   pool), never `export_session` on a worker the reader may need.
 - **Recovery ring** (`output_hub.rs`, `BoundedBuffer`). Each published chunk becomes one record in a
   per-session heap `RawLog` (`crates/ferryx-ptykeeper/src/rawlog.rs`), the same record format a
-  keeper-owned session shares over memory. The payload budget is 512 KiB
+  session adopted from the retired keeper shares over memory. The payload budget is 512 KiB
   (`DEFAULT_BUFFER_CAPACITY`); the oldest records are evicted past it, and a cursor older than the
   ring gets a `ReplayGap`. The ring serves incremental (`after_sequence`) replay and machine
   transport accounting.

@@ -5,7 +5,7 @@ use super::transport_windows::{ChildSpec, TransportChild, TransportOwner, Transp
 use crate::ipc::IpcError;
 use crate::scoped_contracts::{Epoch, TargetRef};
 use crate::ssh::direct;
-use crate::ssh::helper_setup::{self, HelperLocation};
+use crate::ssh::helper_setup::HelperLocation;
 use crate::ssh::runtime::RemoteEnvironment;
 #[cfg(unix)]
 use crate::ssh::transport_unix;
@@ -34,18 +34,11 @@ use tokio::sync::Mutex;
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
-const DAG_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Mirrors the helper's own blocking-wait ceiling.
-pub const MAX_DAG_WAIT_MS: u64 = 10_000;
 /// Interval at which an otherwise idle control connection sends a no-op request.
 ///
-/// The remote `bridge --stdio` exits after `BRIDGE_IDLE_TIMEOUT` without a request, which is
-/// what reaps bridges whose client vanished; this keeps a live but quiet session well inside it.
+/// The remote `bridge --stdio` exits after 180 s without a request, which is what reaps bridges
+/// whose client vanished; this keeps a live but quiet session well inside it.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
-const _: () = assert!(
-    KEEPALIVE_INTERVAL.as_secs() * 2
-        < crate::ssh::helper_runtime::process::BRIDGE_IDLE_TIMEOUT.as_secs()
-);
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 /// Remote process identifier on the SSH host.
@@ -262,46 +255,6 @@ pub struct StopResult {
     pub stopped: bool,
 }
 
-/// A checkpoint the helper refused to stream verbatim (oversized or unparsable).
-/// Reported explicitly so a damaged graph is never silently substituted for a
-/// truncated one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DagDroppedRun {
-    pub file: String,
-    pub error: String,
-    #[serde(default)]
-    pub bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-/// One bounded DAG stream frame.
-///
-/// `runs` are **raw journal checkpoints**, exactly as written on the remote
-/// machine. Callers must normalize them with `dag::journal::parse_run_checkpoint`
-/// before treating them as a `DagRunSnapshot`; the transport deliberately does
-/// not pre-decode, so schema evolution stays owned by the journal parser.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DagFrame {
-    pub subscription_id: String,
-    pub sequence: u64,
-    #[serde(default)]
-    pub runs: Vec<Value>,
-    #[serde(default)]
-    pub dropped: Vec<DagDroppedRun>,
-    #[serde(default)]
-    pub resync: bool,
-    /// More changes are already queued on the helper; call `next_frame` again
-    /// without waiting.
-    #[serde(default)]
-    pub more: bool,
-    /// The helper released this subscription; the stream is finished.
-    #[serde(default)]
-    pub closed: bool,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
     #[error("IO error: {0}")]
@@ -455,24 +408,20 @@ async fn open_dual_handshaked(
     Ok((control, handshake, reader, reader_handshake))
 }
 
-async fn open_dual_with_stale_mux_recovery<T, F, Fut, E, EFut, Inv>(
-    skipped_ensure_started: bool,
+async fn open_dual_with_stale_mux_recovery<T, F, Fut, Inv>(
+    used_live_mux: bool,
     mut open_pair: F,
-    mut ensure_started: E,
     mut invalidate_mux: Inv,
 ) -> Result<T, BridgeError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, BridgeError>>,
-    E: FnMut() -> EFut,
-    EFut: std::future::Future<Output = Result<(), BridgeError>>,
     Inv: FnMut(),
 {
     match open_pair().await {
         Ok(pair) => Ok(pair),
-        Err(err) if skipped_ensure_started && is_stale_mux_recoverable(&err) => {
+        Err(err) if used_live_mux && is_stale_mux_recoverable(&err) => {
             invalidate_mux();
-            ensure_started().await?;
             open_pair().await
         }
         Err(err) => Err(err),
@@ -1557,6 +1506,7 @@ impl BridgeConnection {
     }
 
     /// Registers a project path on the remote helper.
+    #[cfg(any(test, feature = "local-split-qa"))]
     pub async fn project_register(&mut self, id: &str, path: &str) -> Result<String, BridgeError> {
         let val = self
             .request(
@@ -1591,6 +1541,7 @@ impl BridgeConnection {
     }
 
     /// Spawns a PTY process on the remote helper.
+    #[cfg(any(test, feature = "local-split-qa"))]
     pub async fn pty_spawn(&mut self, params: &SpawnParams) -> Result<SpawnResult, BridgeError> {
         let params_val = serde_json::to_value(params)
             .map_err(|e| BridgeError::Protocol(format!("Invalid spawn params: {e}")))?;
@@ -2150,8 +2101,10 @@ impl SshBridgeClient {
         });
     }
 
-    /// Connects to the remote helper over SSH, starting the daemon if necessary,
-    /// establishing dual independent transport connections and validating identity.
+    /// Connects to an already running remote helper over SSH, establishing dual independent
+    /// transport connections and validating identity. Only a new
+    /// helper session (transport QA, tests) connects without a target; a restore names one.
+    #[cfg(any(test, feature = "local-split-qa"))]
     pub async fn connect(
         host: &SshHost,
         env: &RemoteEnvironment,
@@ -2168,26 +2121,15 @@ impl SshBridgeClient {
         location: &HelperLocation,
         target: Option<&TargetRef>,
     ) -> Result<Self, BridgeError> {
-        // Ensure remote helper daemon is started (idempotent, no silent build/trust modifications).
-        // A live host mux already reaches that daemon, so the extra round trip is skipped.
-        // If that live mux turns out to be stale (the remote helper daemon crashed or restarted
-        // with a rotated token while `bridge --mux` stayed alive), invalidate the mux, run
-        // `ensure_started`, and retry once so new tabs recover on the first attempt.
-        let skipped_ensure_started =
+        // Ferryx no longer installs or starts helpers: a helper that still owns a session is
+        // already running. If a live host mux turns out to be stale (the helper restarted with a
+        // rotated token while `bridge --mux` stayed alive), invalidate it and retry once.
+        let used_live_mux =
             super::mux_client::enabled() && super::mux_client::is_live(host, location);
-        if !skipped_ensure_started {
-            helper_setup::ensure_started(host, env, location).await?;
-        }
-
         let (mut control, handshake, mut reader, reader_handshake) =
             open_dual_with_stale_mux_recovery(
-                skipped_ensure_started,
+                used_live_mux,
                 || open_dual_handshaked(host, env, location),
-                || async {
-                    helper_setup::ensure_started(host, env, location)
-                        .await
-                        .map_err(BridgeError::from)
-                },
                 || super::mux_client::invalidate(host, location),
             )
             .await?;
@@ -2346,6 +2288,7 @@ impl SshBridgeClient {
         validate_target_handshake(&self.handshake, &self.host_id, Some(target))
     }
 
+    #[cfg(any(test, feature = "local-split-qa"))]
     pub async fn project_register(&self, id: &str, path: &str) -> Result<String, BridgeError> {
         let mut ctrl = self.control.lock().await;
         ctrl.project_register(id, path).await
@@ -2360,23 +2303,12 @@ impl SshBridgeClient {
         ctrl.worktree_create(project_id, slug).await
     }
 
+    /// New helper PTYs come only from the transport QA create (`local-split-qa`) and tests; a
+    /// product SSH pane opens on the target's daemon instead.
+    #[cfg(any(test, feature = "local-split-qa"))]
     pub async fn pty_spawn(&self, params: &SpawnParams) -> Result<SpawnResult, BridgeError> {
         let mut ctrl = self.control.lock().await;
         ctrl.pty_spawn(params).await
-    }
-
-    /// Spawns a PTY with a stable clientRequestId, validating retry contract.
-    pub async fn pty_spawn_retry(
-        &self,
-        params: &SpawnParams,
-        expected_client_request_id: &str,
-    ) -> Result<SpawnResult, BridgeError> {
-        if params.client_request_id.as_deref() != Some(expected_client_request_id) {
-            return Err(BridgeError::Protocol(format!(
-                "Spawn retry must preserve stable clientRequestId '{expected_client_request_id}'"
-            )));
-        }
-        self.pty_spawn(params).await
     }
 
     pub async fn pty_describe(&self, target: &TargetRef) -> Result<DescribeResult, BridgeError> {
@@ -2498,65 +2430,6 @@ impl SshBridgeClient {
             .capabilities
             .iter()
             .any(|c| c == "dagStreamingV1")
-    }
-
-    /// True when the helper owns journal change watching and can push
-    /// asynchronous frames (`dag.subscribe` / `dag.next` / `dag.unsubscribe`).
-    pub fn supports_dag_stream(&self) -> bool {
-        self.handshake
-            .capabilities
-            .iter()
-            .any(|c| c == "dagSubscribeV1")
-    }
-
-    /// Opens a DAG subscription on a caller-provided, already-spawned bridge
-    /// connection. The subscription owns that connection exclusively, so DAG
-    /// traffic never shares a socket with terminal input, output, or control
-    /// RPC, and dropping it cannot disturb any PTY.
-    pub async fn dag_subscribe_on(
-        &self,
-        connection: BridgeConnection,
-        project_id: &str,
-    ) -> Result<(DagSubscription, DagFrame), BridgeError> {
-        if !self.supports_dag_stream() {
-            return Err(BridgeError::Protocol(
-                "Helper missing required capability 'dagSubscribeV1'".into(),
-            ));
-        }
-        DagSubscription::open(connection, project_id).await
-    }
-
-    /// Opens a DAG subscription over its own dedicated SSH connection.
-    ///
-    /// Cancellation: drop the returned future at any point (while connecting,
-    /// while the helper builds the first inventory, or while parked in
-    /// `next_frame`). The owned SSH child is killed on drop, the helper observes
-    /// EOF, and it releases every subscription owned by that connection.
-    pub async fn dag_subscribe(
-        &self,
-        host: &SshHost,
-        env: &RemoteEnvironment,
-        location: &HelperLocation,
-        project_id: &str,
-    ) -> Result<(DagSubscription, DagFrame), BridgeError> {
-        if !self.supports_dag_stream() {
-            return Err(BridgeError::Protocol(
-                "Helper missing required capability 'dagSubscribeV1'".into(),
-            ));
-        }
-        let mut connection = BridgeConnection::spawn(host, env, location).await?;
-        let handshake = connection.handshake().await?;
-        if let Err(e) = validate_target_handshake(&handshake, &self.host_id, None) {
-            let _ = connection.close().await;
-            return Err(e);
-        }
-        if handshake.owner_id != self.owner_id || handshake.epoch != self.epoch {
-            let _ = connection.close().await;
-            return Err(BridgeError::Protocol(
-                "DAG connection handshake does not match control connection".into(),
-            ));
-        }
-        DagSubscription::open(connection, project_id).await
     }
 
     pub async fn dag_inventory(&self, project_id: &str) -> Result<Vec<Value>, BridgeError> {
@@ -2684,172 +2557,6 @@ impl SshBridgeClient {
 #[cfg(test)]
 #[path = "bridge_tests.rs"]
 mod tests;
-
-/// A live, helper-owned DAG stream bound to one project on one connection.
-///
-/// The desktop never sends its known-run set: dedup and change detection live
-/// in the helper, so each frame carries only what actually changed.
-pub struct DagSubscription {
-    connection: BridgeConnection,
-    subscription_id: String,
-    project_id: String,
-    closed: bool,
-    last_sequence: u64,
-}
-
-impl std::fmt::Debug for DagSubscription {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DagSubscription")
-            .field("subscription_id", &self.subscription_id)
-            .field("project_id", &self.project_id)
-            .field("closed", &self.closed)
-            .finish()
-    }
-}
-
-impl DagSubscription {
-    async fn open(
-        mut connection: BridgeConnection,
-        project_id: &str,
-    ) -> Result<(Self, DagFrame), BridgeError> {
-        let value = match connection
-            .request(
-                "dag.subscribe",
-                json!({ "projectId": project_id }),
-                DAG_SUBSCRIBE_TIMEOUT,
-            )
-            .await
-        {
-            Ok(value) => value,
-            Err(e) => {
-                let _ = connection.close().await;
-                return Err(e);
-            }
-        };
-        let frame: DagFrame = match serde_json::from_value(value) {
-            Ok(frame) => frame,
-            Err(e) => {
-                let _ = connection.close().await;
-                return Err(BridgeError::Protocol(format!(
-                    "Invalid dag.subscribe response: {e}"
-                )));
-            }
-        };
-        let subscription = Self {
-            connection,
-            subscription_id: frame.subscription_id.clone(),
-            project_id: project_id.to_string(),
-            closed: frame.closed,
-            last_sequence: frame.sequence,
-        };
-        Ok((subscription, frame))
-    }
-
-    pub fn id(&self) -> &str {
-        &self.subscription_id
-    }
-
-    pub fn project_id(&self) -> &str {
-        &self.project_id
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.closed
-    }
-
-    /// Waits for the next change frame. Returns an empty (non-closed) frame when
-    /// `wait` elapses with nothing to report.
-    pub async fn next_frame(&mut self, wait: Duration) -> Result<DagFrame, BridgeError> {
-        if self.closed {
-            return Err(BridgeError::ConnectionClosed);
-        }
-        let wait_ms = wait.as_millis().min(MAX_DAG_WAIT_MS as u128) as u64;
-        let value = self
-            .connection
-            .request(
-                "dag.next",
-                json!({ "subscriptionId": self.subscription_id, "waitMs": wait_ms }),
-                Duration::from_millis(wait_ms).saturating_add(DAG_SUBSCRIBE_TIMEOUT),
-            )
-            .await?;
-        let frame: DagFrame = serde_json::from_value(value)
-            .map_err(|e| BridgeError::Protocol(format!("Invalid dag.next response: {e}")))?;
-        self.validate_frame(&frame)?;
-        self.last_sequence = frame.sequence;
-        self.closed = frame.closed;
-        Ok(frame)
-    }
-
-    fn validate_frame(&self, frame: &DagFrame) -> Result<(), BridgeError> {
-        if frame.subscription_id != self.subscription_id {
-            return Err(BridgeError::Protocol(format!(
-                "DAG frame for foreign subscription: expected {}, got {}",
-                self.subscription_id, frame.subscription_id
-            )));
-        }
-        // Sequences are strictly contiguous per subscription. A repeat or a
-        // regression means a stale or replayed frame. A forward gap means
-        // frames were lost, which per design 4.5 must not be silently applied:
-        // only a frame that re-establishes the current inventory (`resync`) may
-        // legally skip ahead; anything else is rejected so the caller drops the
-        // subscription and re-subscribes for a fresh inventory.
-        if frame.sequence < self.last_sequence
-            || (frame.sequence == self.last_sequence && !frame.closed)
-        {
-            return Err(BridgeError::Protocol(format!(
-                "DAG frame sequence regressed on subscription {}: last {}, got {}",
-                self.subscription_id, self.last_sequence, frame.sequence
-            )));
-        }
-        if frame.sequence != self.last_sequence + 1
-            && !frame.resync
-            && !(frame.closed && frame.sequence == self.last_sequence)
-        {
-            return Err(BridgeError::Protocol(format!(
-                "DAG frame sequence gap on subscription {}: last {}, got {} without resync",
-                self.subscription_id, self.last_sequence, frame.sequence
-            )));
-        }
-        Ok(())
-    }
-
-    /// Test seam: applies one already-decoded frame through the exact ordering
-    /// rules used by `next_frame`.
-    #[cfg(test)]
-    pub(crate) fn accept_frame_for_test(
-        &mut self,
-        frame: DagFrame,
-    ) -> Result<DagFrame, BridgeError> {
-        self.validate_frame(&frame)?;
-        self.last_sequence = frame.sequence;
-        self.closed = frame.closed;
-        Ok(frame)
-    }
-
-    /// Highest frame sequence accepted on this subscription.
-    pub fn last_sequence(&self) -> u64 {
-        self.last_sequence
-    }
-
-    /// Explicitly releases the subscription and its connection.
-    pub async fn unsubscribe(mut self) -> Result<(), BridgeError> {
-        let result = if self.closed {
-            Ok(())
-        } else {
-            self.connection
-                .request(
-                    "dag.unsubscribe",
-                    json!({ "subscriptionId": self.subscription_id }),
-                    DAG_SUBSCRIBE_TIMEOUT,
-                )
-                .await
-                .map(|_| ())
-        };
-        self.closed = true;
-        let _ = self.connection.close().await;
-        result
-    }
-}
 
 #[cfg(test)]
 mod transfer_tests {
@@ -3463,10 +3170,9 @@ mod transfer_tests {
     }
 
     #[tokio::test]
-    async fn stale_mux_recovery_invalidates_ensures_started_and_retries_once() {
+    async fn stale_mux_recovery_invalidates_and_retries_once() {
         for err_kind in ["closed", "unauthorized"] {
             let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let ensures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
             let result = open_dual_with_stale_mux_recovery(
@@ -3487,30 +3193,21 @@ mod transfer_tests {
                     }
                 },
                 || {
-                    let ensures = Arc::clone(&ensures);
-                    async move {
-                        ensures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        Ok(())
-                    }
-                },
-                || {
                     invalidations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 },
             )
             .await
-            .expect("stale mux error must recover after invalidating and calling ensure_started");
+            .expect("stale mux error must recover after invalidating the mux");
 
             assert_eq!(result, "recovered");
             assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 2);
-            assert_eq!(ensures.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert_eq!(invalidations.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
     }
 
     #[tokio::test]
-    async fn stale_mux_recovery_skips_retry_when_ensure_started_already_ran() {
+    async fn stale_mux_recovery_skips_retry_without_a_live_mux() {
         let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ensures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let err = open_dual_with_stale_mux_recovery(
@@ -3523,29 +3220,20 @@ mod transfer_tests {
                 }
             },
             || {
-                let ensures = Arc::clone(&ensures);
-                async move {
-                    ensures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                }
-            },
-            || {
                 invalidations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
         )
         .await
-        .expect_err("must not retry when ensure_started already ran");
+        .expect_err("must not retry when no live mux was used");
 
         assert!(matches!(err, BridgeError::ConnectionClosed));
         assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(ensures.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(invalidations.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn stale_mux_recovery_skips_non_recoverable_errors() {
         let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ensures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let err = open_dual_with_stale_mux_recovery(
@@ -3558,13 +3246,6 @@ mod transfer_tests {
                 }
             },
             || {
-                let ensures = Arc::clone(&ensures);
-                async move {
-                    ensures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                }
-            },
-            || {
                 invalidations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
         )
@@ -3573,7 +3254,6 @@ mod transfer_tests {
 
         assert!(matches!(err, BridgeError::SshPlan(_)));
         assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(ensures.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(invalidations.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

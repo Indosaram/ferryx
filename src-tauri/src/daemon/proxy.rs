@@ -479,6 +479,7 @@ impl LegacyPeer {
             after_sequence,
             control_only: false,
             binary_output: false,
+            handles_vt_queries: false,
             history_as_segments: false,
         };
         let mut req_json = serde_json::to_string(&attach_req).map_err(|e| e.to_string())?;
@@ -756,6 +757,7 @@ impl LegacyPeer {
             after_sequence,
             control_only: false,
             binary_output: false,
+            handles_vt_queries: false,
             history_as_segments: false,
         };
         let mut req_json = serde_json::to_string(&attach_req).map_err(|e| e.to_string())?;
@@ -868,6 +870,7 @@ impl LegacyPeer {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    handles_vt_queries: false,
                     history_as_segments: false,
                 };
                 let mut wire = serde_json::to_vec(&request).map_err(|e| e.to_string())?;

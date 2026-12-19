@@ -24,7 +24,9 @@ use crate::daemon::protocol::{
     CLOSE_WORKSPACE_SESSIONS_FAILED, DAEMON_PROTOCOL_VERSION,
 };
 use crate::remote::auth::DevicePermission;
-use crate::remote::server::{start_remote_server, RemoteServerHandle};
+use crate::remote::server::{
+    start_loopback_only_remote_server, start_remote_server, RemoteServerHandle,
+};
 use crate::remote::state::{
     RemoteGatewayConfig, RemoteGatewayState, RemoteNetworkMode, REMOTE_GATEWAY_PORT,
 };
@@ -3049,8 +3051,6 @@ pub struct DaemonServer {
     /// Public endpoint files this daemon published or serves, removed on a clean exit while it
     /// is still the owner (shutdown_gracefully).
     published_endpoints: Mutex<Vec<EndpointArtifact>>,
-    #[cfg(test)]
-    helper_home: Option<String>,
     remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
     #[cfg(test)]
     _catalog_fixture: Option<tempfile::TempDir>,
@@ -5429,6 +5429,26 @@ pub(crate) fn handover_delivery_verdict(offered: usize, accepted: usize) -> Resu
     ))
 }
 
+/// Rewrite `~/.ferryx/ssh_config` from the saved paired hosts so OpenSSH clients reach every
+/// machine-scope host by alias. A failed read or write leaves the previous file in place. Unit
+/// tests run daemons under the developer's real HOME, so they never write it.
+async fn refresh_ssh_config(paired_hosts: crate::paired_host::service::PairedHostService) {
+    if cfg!(test) {
+        return;
+    }
+    let (Ok(hosts), Some(home)) = (paired_hosts.list().await, dirs::home_dir()) else {
+        return;
+    };
+    let written = crate::ipc::run_blocking(move || {
+        crate::paired_host::ssh_config::sync(&home, &hosts, None)
+            .map_err(crate::ipc::IpcError::internal)
+    })
+    .await;
+    if let Err(error) = written {
+        tracing::warn!("ssh_config refresh failed: {error}");
+    }
+}
+
 /// Publish the saved paired hosts' origins to the gateway's CORS allowlist. A failed read
 /// leaves the previous list in place.
 async fn refresh_cors_saved_host_origins(
@@ -6112,6 +6132,7 @@ impl DaemonServer {
                 .clone()
                 .map(|p| p.join("ssh_hosts.json"))
                 .unwrap_or_else(daemon_ssh_store_path),
+            paired_hosts: Mutex::new(None),
             session_metadata: Arc::new(RwLock::new(SessionMetaTable::default())),
             provider_session_claims: Arc::new(Mutex::new(HashMap::new())),
             desktop_geometries: Arc::new(Mutex::new(HashMap::new())),
@@ -6401,14 +6422,18 @@ impl DaemonServer {
             let cors_lister = paired_hosts.clone();
             let cors_state = Arc::downgrade(&remote_state);
             let inventory_sink_tx = remote_event_tx.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(refresh_ssh_config(cors_lister.clone()));
+            }
             paired_hosts.set_event_sink(Arc::new(move |event| {
-                if let (Ok(runtime), Some(cors_state)) =
-                    (tokio::runtime::Handle::try_current(), cors_state.upgrade())
-                {
-                    runtime.spawn(refresh_cors_saved_host_origins(
-                        cors_lister.clone(),
-                        cors_state,
-                    ));
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(refresh_ssh_config(cors_lister.clone()));
+                    if let Some(cors_state) = cors_state.upgrade() {
+                        runtime.spawn(refresh_cors_saved_host_origins(
+                            cors_lister.clone(),
+                            cors_state,
+                        ));
+                    }
                 }
                 let payload = serde_json::to_value(&event).unwrap_or(serde_json::Value::Null);
                 let _ = inventory_sink_tx.send(DaemonRemoteEvent {
@@ -6461,6 +6486,7 @@ impl DaemonServer {
         }
 
         remote_state.set_paired_hosts(paired_hosts.clone());
+        *session_service.paired_hosts.lock() = Some(paired_hosts.clone());
         Self {
             paired_hosts,
             paired_fleet: std::sync::OnceLock::new(),
@@ -6486,10 +6512,6 @@ impl DaemonServer {
             #[cfg(not(unix))]
             transport_token: generate_transport_token(),
             published_endpoints: Mutex::new(Vec::new()),
-            #[cfg(test)]
-            helper_home: isolated_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
             #[cfg(test)]
             _catalog_fixture: catalog_fixture,
             #[cfg(test)]
@@ -6521,6 +6543,7 @@ impl DaemonServer {
         service: crate::paired_host::service::PairedHostService,
     ) {
         self.remote_state.set_paired_hosts(service.clone());
+        *self.session_service.paired_hosts.lock() = Some(service.clone());
         self.paired_hosts = service;
     }
 
@@ -6533,14 +6556,7 @@ impl DaemonServer {
         startup: Option<TerminalStartup>,
     ) -> Result<String, SpawnError> {
         self.session_service
-            .handle_spawn(
-                client_request_id,
-                workspace_id,
-                options,
-                startup,
-                #[cfg(test)]
-                self.helper_home.clone(),
-            )
+            .handle_spawn(client_request_id, workspace_id, options, startup)
             .await
     }
 
@@ -6742,6 +6758,7 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
+        capabilities.push(crate::daemon::protocol::PANE_CHAT_FORWARD_CAPABILITY.into());
         // Team-machine requests this daemon serves (the arms in `team_machine`, and the
         // inbox/triage/scheduled-send/host-resources agent-control ops).
         for capability in [
@@ -9595,10 +9612,12 @@ impl DaemonServer {
                     vanished_keeper_principals = report.vanished_principals.clone();
                     keeper_attached = Some(report.attached.iter().cloned().collect());
                     tracing::info!(
-                        generation = ?report.generation,
-                        installed = report.installed,
                         keeper_live = report.keeper_live,
                         sessions = report.sessions.len(),
+                        adopted = report.adopted.len(),
+                        kept = report.kept.len(),
+                        retired = report.retired,
+                        exit_pending = report.exit_pending,
                         vanished = report.vanished.len(),
                         "keeper startup pass finished"
                     )
@@ -9910,7 +9929,12 @@ impl DaemonServer {
             }
         });
 
-        if self.remote_state.config.read().mode != RemoteNetworkMode::Off {
+        if self.remote_state.config.read().mode != RemoteNetworkMode::Off
+            || self
+                .remote_state
+                .auth_manager
+                .holds_live_ssh_login_grant_device()
+        {
             match effective_gateway_port() {
                 Ok(port) => {
                     if let Some(error) = self.restore_remote_gateway_once(port).await {
@@ -10193,6 +10217,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::SubscribeDag { .. })
                             | Ok(DaemonRequest::PairedExecAttach { .. })
                             | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
+                            | Ok(DaemonRequest::PairedSshAttach { .. })
                             | Ok(DaemonRequest::SubscribeMail)
                             | Ok(DaemonRequest::SubscribeGrid { .. })
                             | Ok(DaemonRequest::SubscribeMailPassive)
@@ -10476,6 +10501,33 @@ impl DaemonServer {
                             }
                         },
                     }
+                }
+                Ok(DaemonRequest::ReferenceChatFile { session_id, op }) => {
+                    let descriptor = self.terminal_service.paired().descriptor(&session_id);
+                    DaemonResponse::ReferenceChatFileOk {
+                        reply: crate::remote::reference_chat::paired_forward::forward_file(
+                            self.paired_hosts(),
+                            descriptor,
+                            &session_id,
+                            &op,
+                        )
+                        .await,
+                    }
+                }
+                Ok(DaemonRequest::StructuredChatForward { route, request }) => {
+                    let descriptor = match &route {
+                        crate::daemon::protocol::StructuredChatRoute::Pane { backend_session_id } => {
+                            self.terminal_service.paired().descriptor(backend_session_id)
+                        }
+                        crate::daemon::protocol::StructuredChatRoute::Host { .. } => None,
+                    };
+                    crate::remote::structured_chat_forward::forward(
+                        self.paired_hosts(),
+                        descriptor,
+                        &route,
+                        &request,
+                    )
+                    .await
                 }
                 Ok(DaemonRequest::AgentGuardRulesGet { request }) => team_machine::agent_guard_rules_get(request).await,
                 Ok(DaemonRequest::AgentGuardRulesSet { request }) => team_machine::agent_guard_rules_set(request).await,
@@ -10900,10 +10952,12 @@ impl DaemonServer {
                         if startup.is_some() {
                             daemon_error("Local split does not accept agent startup")
                         } else {
-                            match self.session_service.create_split(&client_request_id,
+                            // Box::pin keeps the spawn futures out of the request-loop frame: inline they are
+                            // moved through its stack, which overflowed a 2 MiB Windows debug test thread.
+                            match Box::pin(self.session_service.create_split(&client_request_id,
                                 &workspace_id,
                                 super::session_service::SpawnOptions { worktree, cwd, cols, rows, shell },
-                                envelope, self.epoch).await {
+                                envelope, self.epoch)).await {
                                 Ok(crate::daemon::protocol::SplitOperationResult::Created {
                                     session_id, daemon_epoch, session, ..
                                 }) => DaemonResponse::SpawnOk { session_id, epoch: daemon_epoch, session: *session },
@@ -10913,17 +10967,14 @@ impl DaemonServer {
                             }
                         }
                     } else {
-                    let res = self.session_service
-                        .handle_spawn_requested(
-                            &client_request_id,
-                            &workspace_id,
-                            super::session_service::SpawnOptions { worktree, cwd, cols, rows, shell },
-                            startup,
-                            requested_session_id,
-                            #[cfg(test)]
-                            self.helper_home.clone(),
-                        )
-                        .await;
+                    let res = Box::pin(self.session_service.handle_spawn_requested(
+                        &client_request_id,
+                        &workspace_id,
+                        super::session_service::SpawnOptions { worktree, cwd, cols, rows, shell },
+                        startup,
+                        requested_session_id,
+                    ))
+                    .await;
                     match res {
                         Ok(session_id) => match self.handle_describe_session(&session_id) {
                             DaemonResponse::DescribeSessionOk { session, .. } => {
@@ -11123,6 +11174,9 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::Resize { session_id, cols, rows }) if self.serves_paired_here(&session_id) => {
+                    // Recorded like every other desktop resize: it is the size a replacement proxy
+                    // re-asserts and the baseline a departing phone restores this pane to.
+                    self.record_desktop_geometry(&session_id, cols, rows);
                     match self.terminal_service.resize_operation(&session_id, 0, cols, rows) {
                         Ok(pending) => match pending.await {
                             Ok(()) => DaemonResponse::ResizeOk,
@@ -11139,13 +11193,13 @@ impl DaemonServer {
                     let observed = data.clone();
                     // The owner's digit on a tracked prompt is learned once it went through.
                     let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
-                    #[cfg(feature = "local-split-qa")]
+                    #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                     let tok = super::qa_producers::record_daemon_mutation_ingress(&session_id, "write", &data);
                     if self.session_router.is_local_session(&session_id) {
                         self.take_desktop_size(&session_id, &data).await;
                         match self.write_session_input(&session_id, data).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
                                 crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 if let Some(answer) = typed {
@@ -11162,7 +11216,7 @@ impl DaemonServer {
                     } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
                         match peer.write_input(&session_id, &data).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
                                 crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 if let Some(answer) = typed {
@@ -11237,7 +11291,7 @@ impl DaemonServer {
                     rows,
                 }) => {
                     self.record_desktop_geometry(&session_id, cols, rows);
-                    #[cfg(feature = "local-split-qa")]
+                    #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                     let tok = super::qa_producers::record_daemon_mutation_ingress(&session_id, "resize", format!("{cols}x{rows}").as_bytes());
                     if self.session_router.is_local_session(&session_id) && !self.desktop_drives_size(&session_id) {
                         // A paired remote typed last and owns the size; the desktop size is kept
@@ -11246,7 +11300,7 @@ impl DaemonServer {
                     } else if self.session_router.is_local_session(&session_id) {
                         match self.resize_session(&session_id, cols, rows).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "resize", &tok);
                                 DaemonResponse::ResizeOk
                             }
@@ -11255,7 +11309,7 @@ impl DaemonServer {
                     } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
                         match peer.resize(&session_id, cols, rows).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "resize", &tok);
                                 DaemonResponse::ResizeOk
                             }
@@ -11282,12 +11336,12 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::Close { session_id }) => {
                     self.stream_attachments.clear_session(&session_id);
-                    #[cfg(feature = "local-split-qa")]
+                    #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                     let tok = super::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");
                     if self.session_router.is_local_session(&session_id) {
                         match self.handle_close(&session_id).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
                                 DaemonResponse::CloseOk
                             }
@@ -11297,7 +11351,7 @@ impl DaemonServer {
                     } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
                         match peer.close(&session_id).await {
                             Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
+                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
                                 self.agent_states.remove(&session_id);
                                 DaemonResponse::CloseOk
@@ -11306,7 +11360,7 @@ impl DaemonServer {
                         }
                     } else {
                         // Idempotent close: closing an already closed or non-existent session is a success.
-                        #[cfg(feature = "local-split-qa")]
+                        #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                         super::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
                         DaemonResponse::CloseOk
                     }
@@ -11404,6 +11458,7 @@ impl DaemonServer {
                     after_sequence,
                     control_only,
                     binary_output,
+                    handles_vt_queries,
                     history_as_segments,
                 }) => {
                     // Correct a retained identity the pane's process contradicts before the
@@ -11426,9 +11481,13 @@ impl DaemonServer {
                         let exit_status = self.terminal_service.output_hub().exit_status(&session_id);
                         match self
                             .terminal_service
-                            .attach_remote_with_sequence_ranges(&session_id, if is_remote { None } else { after_sequence })
+                            .attach_remote_with_sequence_ranges_for_owner(
+                                &session_id,
+                                if is_remote { None } else { after_sequence },
+                                handles_vt_queries && !control_only,
+                            )
                         {
-                            Ok((mut attachment, history_ranges, remote_generation)) => {
+                            Ok((mut attachment, history_ranges, remote_generation, query_ownership)) => {
                                 // A remote session always replays its whole retained history, so a
                                 // caller that asked for a delta is told it got a full replay. A caller
                                 // that asked for the full history got exactly that: it is marked
@@ -11501,10 +11560,12 @@ impl DaemonServer {
                                     history_segments,
                                     remote_generation,
                                     binary_output,
+                                    vt_query_ownership: query_ownership.ownership,
                                 };
                                 // Counted before the answer is written, so a client that has its attach
                                 // answer already sees this stream in `DescribeSession`.
                                 let _attachment_guard = self.stream_attachments.track(self, &session_id, control_only);
+                                let _query_owner_guard = query_ownership._guard;
                                 let mut resp_json = serde_json::to_string(&resp).unwrap();
                                 resp_json.push('\n');
                                 let _ = write_half.write_all(resp_json.as_bytes()).await;
@@ -11633,8 +11694,12 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::PairedTerminalReattach { descriptor }) => {
+                    // A replacement proxy re-asserts the size this desktop last gave the pane.
+                    let geometry = crate::remote::machine_protocol::proxy_backend_id(&descriptor.host_id, &descriptor.target)
+                        .ok()
+                        .and_then(|id| self.desktop_geometry(&id));
                     let result = self.terminal_service.paired().get_or_rearm(
-                        descriptor, self.terminal_service.output_hub().clone(), self.paired_hosts.clone(),
+                        descriptor, self.terminal_service.output_hub().clone(), self.paired_hosts.clone(), geometry,
                     );
                     match result {
                         Ok((session_id, generation)) => DaemonResponse::PairedTerminalReattachOk { session_id, generation },
@@ -11888,8 +11953,10 @@ impl DaemonServer {
                     remote_host,
                     remote_port,
                 }) => {
-                    match crate::paired_host::client::MachineClient::new()
-                        .attach_tcp_forward(&self.paired_hosts, host_id, generation, &remote_host, remote_port)
+                    // Boxed, like every byte-pump arm here: inline, these futures sit in the request
+                    // loop's frame and overflow a 2 MiB debug test thread on Windows.
+                    match Box::pin(crate::paired_host::client::MachineClient::new()
+                        .attach_tcp_forward(&self.paired_hosts, host_id, generation, &remote_host, remote_port))
                         .await
                     {
                         Ok(forward) => {
@@ -11904,8 +11971,32 @@ impl DaemonServer {
                             let mut uds_stream = tokio::io::join(reader.into_inner(), write_half);
                             let mut ws_stream =
                                 crate::remote::attach_crypto::WebSocketByteStream::new(forward.socket);
-                            let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream).await;
+                            let _ = Box::pin(tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream)).await;
                             drop(forward.lease);
+                            return;
+                        }
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
+                Ok(DaemonRequest::PairedSshAttach { host_id, generation }) => {
+                    match Box::pin(crate::paired_host::client::MachineClient::new()
+                        .attach_ssh(&self.paired_hosts, host_id, generation))
+                        .await
+                    {
+                        Ok(ssh) => {
+                            let mut resp_json =
+                                serde_json::to_string(&DaemonResponse::PairedSshAttachOk).unwrap();
+                            resp_json.push('\n');
+                            if write_half.write_all(resp_json.as_bytes()).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            let mut uds_stream = tokio::io::join(reader.into_inner(), write_half);
+                            let mut ws_stream =
+                                crate::remote::attach_crypto::WebSocketByteStream::new(ssh.socket);
+                            let _ = Box::pin(tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream)).await;
+                            drop(ssh.lease);
                             return;
                         }
                         Err(error) => DaemonResponse::PairedHostOperationError { error },
@@ -11914,6 +12005,15 @@ impl DaemonServer {
                 Ok(DaemonRequest::PairedHostRead { request }) => match self.paired_hosts.read(request).await {
                     Ok(host) => DaemonResponse::PairedHostReadOk { host },
                     Err(error) => DaemonResponse::PairedHostError { error },
+                },
+                Ok(DaemonRequest::PairedHostSshRoute { host }) => {
+                    match Box::pin(crate::ssh::daemon_route::route(&self.paired_hosts, &host)).await {
+                        Ok(host) => DaemonResponse::PairedHostReadOk { host },
+                        Err(error) => DaemonResponse::WorktreeError { error },
+                    }
+                }
+                Ok(DaemonRequest::SshInstallProgress { host_id }) => DaemonResponse::SshInstallProgressOk {
+                    phase: crate::ssh::daemon_route::install_progress(&host_id).map(str::to_string),
                 },
                 Ok(DaemonRequest::PairedHostList) => match self.paired_hosts.list().await {
                     Ok(hosts) => DaemonResponse::PairedHostListOk { hosts },
@@ -12344,7 +12444,7 @@ impl DaemonServer {
                     details: None,
                 },
                 Ok(DaemonRequest::RemoteIssueSshGrant { attach_public_key }) => {
-                    self.issue_ssh_login_grant(attach_public_key).await
+                    Box::pin(self.issue_ssh_login_grant(attach_public_key)).await
                 }
                 Ok(request @ (DaemonRequest::RemoteCreatePairingCode { .. }
                     | DaemonRequest::RemoteCreateMachinePairingCode)) => {
@@ -14440,12 +14540,39 @@ impl DaemonServer {
     /// carries the error when another listener holds the port, the one failure a later attempt
     /// can outlive: a handover predecessor releases the port at commit, but one slow to exit
     /// can still hold it when this daemon boots. Any other failure is logged and final.
+    ///
+    /// With the saved mode `Off`, a live device an SSH login grant created (see
+    /// [`Self::issue_ssh_login_grant`]) restores the loopback-only listener instead, so its
+    /// SSH-linked panes reattach after a restart or handover without a new grant. Nothing is
+    /// persisted.
+    ///
+    /// The check and the start run under `remote_configure_lock` with the saved mode read inside
+    /// it, so a configure (e.g. `Off`) racing a boot retry is never followed by a stale start.
     async fn restore_remote_gateway_once(&self, port: u16) -> Option<String> {
-        let config = self.remote_state.config.read().clone();
-        if config.mode == RemoteNetworkMode::Off || self.remote_server_handle.lock().is_some() {
+        let configure = self.remote_configure_lock.lock().await;
+        let mut config = self.remote_state.config.read().clone();
+        if self.remote_server_handle.lock().is_some() {
             return None;
         }
-        let error = self.configure_gateway_on_port(config, port).await.err()?;
+        let error = if config.mode == RemoteNetworkMode::Off {
+            if !self
+                .remote_state
+                .auth_manager
+                .holds_live_ssh_login_grant_device()
+            {
+                return None;
+            }
+            self.ensure_grant_gateway_locked(port).await.err()?.1
+        } else {
+            config.port = port;
+            refresh_cors_saved_host_origins(
+                self.paired_hosts.clone(),
+                Arc::clone(&self.remote_state),
+            )
+            .await;
+            self.configure_gateway_locked(config).await.err()?
+        };
+        drop(configure);
         if gateway_port_held(port).await {
             return Some(error);
         }
@@ -14501,23 +14628,37 @@ impl DaemonServer {
     }
 
     /// `RemoteIssueSshGrant` on the owner socket. The caller reaches the gateway through an SSH
-    /// forward to its loopback port, so the grant is refused while the gateway is not listening
-    /// rather than turning relay mode on the way machine pairing codes do.
+    /// forward to its loopback port. While remote access is `Off` and nothing is listening, the
+    /// gateway's loopback listener (127.0.0.1 only, the listener every mode binds) is started for
+    /// the grant; the saved mode stays `Off`, so it is not restarted with the next daemon, and a
+    /// later `configure_gateway` replaces or stops it. A LocalNetwork, Tailscale or Relay
+    /// gateway that is down is refused with `REMOTE_GATEWAY_OFF` rather than restarted here.
     async fn issue_ssh_login_grant(&self, attach_public_key: String) -> DaemonResponse {
-        let gateway_port = self
-            .remote_state
-            .bound_address
-            .read()
-            .as_deref()
-            .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
-            .map(|address| address.port());
-        let Some(gateway_port) = gateway_port.filter(|_| *self.remote_state.is_running.read())
-        else {
-            return DaemonResponse::Error {
-                message: "The remote gateway is not listening on this machine".into(),
-                code: Some("REMOTE_GATEWAY_OFF".into()),
+        match effective_gateway_port() {
+            Ok(port) => self.issue_ssh_login_grant_on(attach_public_key, port).await,
+            Err(message) => DaemonResponse::Error {
+                message,
+                code: Some("SSH_GRANT_FAILED".into()),
                 details: None,
-            };
+            },
+        }
+    }
+
+    /// [`Self::issue_ssh_login_grant`] with the port an `Off` gateway's loopback listener binds.
+    async fn issue_ssh_login_grant_on(
+        &self,
+        attach_public_key: String,
+        loopback_port: u16,
+    ) -> DaemonResponse {
+        let gateway_port = match self.ensure_grant_gateway(loopback_port).await {
+            Ok(port) => port,
+            Err((code, message)) => {
+                return DaemonResponse::Error {
+                    message,
+                    code: Some(code.into()),
+                    details: None,
+                }
+            }
         };
         let auth_manager = Arc::clone(&self.remote_state.auth_manager);
         let issued = crate::ipc::run_blocking(move || {
@@ -14544,11 +14685,60 @@ impl DaemonServer {
         }
     }
 
+    /// The listening gateway's port, starting the loopback-only listener when the saved mode is
+    /// `Off` (see [`Self::issue_ssh_login_grant`]).
+    async fn ensure_grant_gateway(
+        &self,
+        loopback_port: u16,
+    ) -> Result<u16, (&'static str, String)> {
+        let _configure = self.remote_configure_lock.lock().await;
+        self.ensure_grant_gateway_locked(loopback_port).await
+    }
+
+    /// [`Self::ensure_grant_gateway`] for a caller already holding `remote_configure_lock`.
+    async fn ensure_grant_gateway_locked(
+        &self,
+        loopback_port: u16,
+    ) -> Result<u16, (&'static str, String)> {
+        let listening_port = || {
+            self.remote_state
+                .bound_address
+                .read()
+                .as_deref()
+                .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+                .map(|address| address.port())
+                .filter(|_| *self.remote_state.is_running.read())
+        };
+        if let Some(port) = listening_port() {
+            return Ok(port);
+        }
+        if self.remote_state.config.read().mode != RemoteNetworkMode::Off {
+            return Err((
+                "REMOTE_GATEWAY_OFF",
+                "The remote gateway is not listening on this machine".into(),
+            ));
+        }
+        let (handle, address) =
+            start_loopback_only_remote_server(Arc::clone(&self.remote_state), loopback_port)
+                .await
+                .map_err(|message| ("SSH_GRANT_FAILED", message))?;
+        if let Some(stale) = self.remote_server_handle.lock().replace(handle) {
+            stale.stop();
+        }
+        tracing::info!(%address, "started the loopback-only gateway for an SSH grant");
+        Ok(address.port())
+    }
+
     pub(crate) async fn configure_gateway(
         &self,
         config: RemoteGatewayConfig,
     ) -> Result<(), String> {
         let _configure = self.remote_configure_lock.lock().await;
+        self.configure_gateway_locked(config).await
+    }
+
+    /// [`Self::configure_gateway`] for a caller already holding `remote_configure_lock`.
+    async fn configure_gateway_locked(&self, config: RemoteGatewayConfig) -> Result<(), String> {
         let prev_config = self.remote_state.config.read().clone();
         let bound_address = self.remote_state.bound_address.read().clone();
         let bound_address = bound_address
@@ -14602,6 +14792,16 @@ impl DaemonServer {
             return Ok(());
         }
 
+        // An `Off` gateway that is running is the loopback-only grant listener, which holds the
+        // loopback port the new mode binds: release it first.
+        if prev_config.mode == RemoteNetworkMode::Off {
+            let grant_handle = self.remote_server_handle.lock().take();
+            if let Some(handle) = grant_handle {
+                handle.stop();
+                *self.remote_state.is_running.write() = false;
+                *self.remote_state.bound_address.write() = None;
+            }
+        }
         let prev_running = *self.remote_state.is_running.read();
         let prev_address = self.remote_state.bound_address.read().clone();
         *self.remote_state.config.write() = config.clone();
@@ -16776,37 +16976,57 @@ async fn bridge_paired_exec_stream<R, W>(
     let (mut ws_tx, mut ws_rx) = stream.socket.split();
     let _lease = stream.lease;
 
-    let inbound = tokio::spawn(async move {
+    // Resolves to true when the CLI side ended (EOF, a read error, a close frame or a bad
+    // frame). That always closes the socket, so the remote job and this lease end now rather
+    // than at the next output.
+    let mut inbound = tokio::spawn(async move {
         let mut header = [0u8; 5];
-        loop {
+        let cli_ended = loop {
             if uds_read.read_exact(&mut header).await.is_err() {
-                break;
+                break true;
             }
             let kind = header[0];
             let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
             if kind == 0x00 || len > crate::remote::attach_crypto::MAX_ATTACH_FRAME {
-                let _ = ws_tx.send(WsMessage::Close(None)).await;
-                break;
+                break true;
             }
             let mut payload = vec![0u8; len];
             if uds_read.read_exact(&mut payload).await.is_err() {
-                break;
+                break true;
             }
             let msg = match kind {
                 0x01 => WsMessage::Binary(payload.into()),
                 0x02 => match String::from_utf8(payload) {
                     Ok(text) => WsMessage::Text(text.into()),
-                    Err(_) => break,
+                    Err(_) => break true,
                 },
-                _ => break,
+                _ => break true,
             };
             if ws_tx.send(msg).await.is_err() {
-                break;
+                break false;
             }
-        }
+        };
+        let _ = ws_tx.send(WsMessage::Close(None)).await;
+        cli_ended
     });
 
-    while let Some(msg) = ws_rx.next().await {
+    let mut inbound_done = false;
+    loop {
+        let msg = tokio::select! {
+            msg = ws_rx.next() => msg,
+            cli_ended = &mut inbound, if !inbound_done => {
+                // With the CLI gone nobody reads further output. A failed upstream send only
+                // means the socket is closing: keep reading so its exit frame still arrives.
+                if matches!(cli_ended, Ok(true)) {
+                    return;
+                }
+                inbound_done = true;
+                continue;
+            }
+        };
+        let Some(msg) = msg else {
+            break;
+        };
         let (kind, payload): (u8, Vec<u8>) = match msg {
             Ok(WsMessage::Binary(bytes)) => (0x01, bytes.to_vec()),
             Ok(WsMessage::Text(text)) => (0x02, text.as_bytes().to_vec()),
@@ -17153,6 +17373,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    handles_vt_queries: false,
                     history_as_segments: false,
                 },
             ] {
@@ -19294,45 +19515,29 @@ mod tests {
     #[tokio::test]
     async fn test_server_attach_with_after_sequence_and_snapshot() {
         let server = Arc::new(DaemonServer::new());
-        let repo = init_test_git_repo();
-        server
-            .handle_register_workspace("default", repo.path().to_str().unwrap())
-            .unwrap();
-
-        let session_id = server
-            .handle_spawn(
-                "req-seq-1",
-                "default",
-                crate::daemon::session_service::SpawnOptions {
-                    worktree: None,
-                    cwd: None,
-                    cols: 80,
-                    rows: 24,
-                    shell: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        server
-            .terminal_service()
-            .output_hub()
-            .publish(&session_id, b"chunk1".to_vec());
-        server
-            .terminal_service()
-            .output_hub()
-            .publish(&session_id, b"chunk2".to_vec());
+        // A hub-only session: a spawned shell would publish its own prompt at an unknown
+        // sequence and race the two chunks below.
+        let session_id = "attach-after-sequence".to_string();
+        let hub = server.terminal_service().output_hub();
+        let _output = hub.register_session(&session_id);
+        let first = hub
+            .publish(&session_id, b"chunk1".to_vec())
+            .expect("publish chunk1")
+            .sequence;
+        let second = hub
+            .publish(&session_id, b"chunk2".to_vec())
+            .expect("publish chunk2")
+            .sequence;
 
         let attachment = server
             .terminal_service()
-            .attach_with_sequence(&session_id, Some(1))
+            .attach_with_sequence(&session_id, Some(first))
             .expect("attach with sequence");
 
         assert_eq!(attachment.snapshot.session_id, session_id);
         assert_eq!(attachment.snapshot.history, b"chunk2");
-        assert_eq!(attachment.snapshot.history_start_sequence, Some(2));
-        assert_eq!(attachment.snapshot.history_end_sequence, Some(2));
+        assert_eq!(attachment.snapshot.history_start_sequence, Some(second));
+        assert_eq!(attachment.snapshot.history_end_sequence, Some(second));
     }
     #[tokio::test]
     async fn test_server_reset_agent_state_request() {
@@ -19525,6 +19730,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    handles_vt_queries: false,
                     history_as_segments: false,
                 },
             ] {
@@ -20687,6 +20893,7 @@ mod tests {
             after_sequence: None,
             control_only: false,
             binary_output: false,
+            handles_vt_queries: false,
             history_as_segments: false,
         };
         let mut attach_json = serde_json::to_string(&attach).unwrap();
@@ -20764,6 +20971,7 @@ mod tests {
                 after_sequence: None,
                 control_only: false,
                 binary_output: false,
+                handles_vt_queries: false,
                 history_as_segments: false,
             })
             .unwrap();
@@ -20865,6 +21073,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: binary,
+                    handles_vt_queries: false,
                     history_as_segments: false,
                 },
             ] {
@@ -20983,6 +21192,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    handles_vt_queries: false,
                     history_as_segments: once,
                 },
             ] {
@@ -21178,6 +21388,7 @@ mod tests {
                 after_sequence: None,
                 control_only: false,
                 binary_output: false,
+                handles_vt_queries: false,
                 history_as_segments: false,
             },
         ] {
@@ -23120,6 +23331,364 @@ mod identity_admission_tests {
         server
             .terminal_service()
             .close_session(&session_id)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ssh_grant_gateway_tests {
+    use super::*;
+    use crate::remote::server::{DirectGatewayGateStatus, DIRECT_GATE_TEST_MUTEX};
+    use crate::remote::state::InterfaceResolver;
+
+    fn off_server(dir: &Path) -> DaemonServer {
+        DaemonServer::new_with_paths(
+            Some(dir.join("remote-config.json")),
+            Some(dir.join("remote-auth.json")),
+        )
+    }
+
+    fn mode_config(mode: RemoteNetworkMode, port: u16) -> RemoteGatewayConfig {
+        RemoteGatewayConfig {
+            mode,
+            port,
+            allow_control: true,
+            relay_url: None,
+        }
+    }
+
+    fn bound(server: &DaemonServer) -> Option<std::net::SocketAddr> {
+        server
+            .remote_state
+            .bound_address
+            .read()
+            .as_deref()
+            .map(|address| address.parse().expect("bound address parses"))
+    }
+
+    /// Starts the grant listener on an OS-assigned port and checks it is loopback-only.
+    async fn start_grant_gateway(server: &DaemonServer) -> std::net::SocketAddr {
+        let port = server
+            .ensure_grant_gateway(0)
+            .await
+            .expect("an Off gateway starts its loopback listener for a grant");
+        let address = bound(server).expect("the grant listener records its address");
+        assert_eq!(address.port(), port);
+        assert_eq!(
+            address.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "the grant listener binds 127.0.0.1 only"
+        );
+        assert!(*server.remote_state.is_running.read());
+        address
+    }
+
+    #[tokio::test]
+    async fn grant_on_an_off_gateway_starts_only_the_loopback_listener() {
+        let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        let config_path = dir.path().join("remote-config.json");
+        let saved_config = std::fs::read(&config_path).ok();
+        assert_eq!(
+            server.remote_state.config.read().mode,
+            RemoteNetworkMode::Off
+        );
+
+        let address = start_grant_gateway(&server).await;
+
+        assert_eq!(
+            server.remote_state.config.read().mode,
+            RemoteNetworkMode::Off,
+            "the saved mode stays Off"
+        );
+        assert_eq!(
+            std::fs::read(&config_path).ok(),
+            saved_config,
+            "the grant listener persists nothing"
+        );
+        assert!(matches!(
+            server
+                .remote_server_handle
+                .lock()
+                .as_ref()
+                .map(|handle| &handle.gate_status),
+            Some(DirectGatewayGateStatus::LoopbackOnly)
+        ));
+        assert!(
+            server.remote_state.published_origins.read().is_empty(),
+            "a loopback-only gateway advertises no direct origin"
+        );
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("the grant listener accepts on loopback");
+        if let Ok(lan) = crate::remote::state::SystemInterfaceResolver.local_network_address() {
+            assert!(
+                tokio::net::TcpStream::connect((lan, address.port()))
+                    .await
+                    .is_err(),
+                "the grant listener must not accept on the non-loopback address {lan}"
+            );
+        }
+        assert_eq!(
+            server.ensure_grant_gateway(0).await,
+            Ok(address.port()),
+            "a second grant reuses the running listener"
+        );
+
+        server
+            .configure_gateway(mode_config(RemoteNetworkMode::Off, 0))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn grant_refuses_a_configured_mode_whose_gateway_is_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        for mode in [
+            RemoteNetworkMode::LocalNetwork,
+            RemoteNetworkMode::Tailscale,
+            RemoteNetworkMode::Relay,
+        ] {
+            server.remote_state.config.write().mode = mode;
+            let refused = server.ensure_grant_gateway(0).await;
+            assert!(
+                matches!(refused, Err(("REMOTE_GATEWAY_OFF", _))),
+                "{mode:?}: {refused:?}"
+            );
+            assert!(!*server.remote_state.is_running.read());
+            assert!(server.remote_server_handle.lock().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn configuring_local_network_replaces_the_grant_listener_on_its_port() {
+        let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        let grant = start_grant_gateway(&server).await;
+
+        server
+            .configure_gateway(mode_config(RemoteNetworkMode::LocalNetwork, grant.port()))
+            .await
+            .expect("LocalNetwork binds the port the grant listener released");
+
+        assert_eq!(
+            server.remote_state.config.read().mode,
+            RemoteNetworkMode::LocalNetwork
+        );
+        assert!(*server.remote_state.is_running.read());
+        assert_eq!(bound(&server), Some(grant));
+        let persisted = std::fs::read_to_string(dir.path().join("remote-config.json"))
+            .expect("the configured mode is persisted");
+        assert!(persisted.contains("localNetwork"), "{persisted}");
+        tokio::net::TcpStream::connect(grant)
+            .await
+            .expect("the LocalNetwork gateway serves loopback");
+
+        server
+            .configure_gateway(mode_config(RemoteNetworkMode::Off, 0))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn configuring_off_stops_the_grant_listener() {
+        let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        let grant = start_grant_gateway(&server).await;
+
+        server
+            .configure_gateway(mode_config(RemoteNetworkMode::Off, 0))
+            .await
+            .unwrap();
+
+        assert!(!*server.remote_state.is_running.read());
+        assert_eq!(bound(&server), None);
+        assert!(server.remote_server_handle.lock().is_none());
+        assert!(
+            tokio::net::TcpStream::connect(grant).await.is_err(),
+            "the grant listener's socket is closed"
+        );
+        assert_eq!(
+            server.remote_state.config.read().mode,
+            RemoteNetworkMode::Off
+        );
+    }
+
+    /// Pairs an attach-bound machine device the way an SSH login grant exchange does.
+    fn link_ssh_device(server: &DaemonServer) {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let auth = &server.remote_state.auth_manager;
+        let token = auth
+            .issue_ssh_login_grant(&STANDARD.encode([7u8; 32]))
+            .unwrap();
+        let (_, device) = auth
+            .exchange_pairing_code_from(&token, "Ferryx Desktop", None, None, None)
+            .unwrap();
+        assert!(device.ssh_login_grant);
+    }
+
+    /// A reopened daemon whose only Machine device with an attach key never came from an SSH
+    /// grant must not open the loopback listener.
+    async fn assert_reopened_off_daemon_restores_nothing(dir: &Path) {
+        let server = off_server(dir);
+        assert!(!server
+            .remote_state
+            .auth_manager
+            .holds_live_ssh_login_grant_device());
+        assert_eq!(server.restore_remote_gateway_once(0).await, None);
+        assert_eq!(bound(&server), None);
+        assert!(server.remote_server_handle.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_pin_paired_machine_device_does_not_restore_the_grant_listener() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let server = off_server(dir.path());
+            let auth = &server.remote_state.auth_manager;
+            let code = auth
+                .create_scoped_pairing_code(
+                    DevicePermission::Control,
+                    crate::remote::auth::DeviceAccessScope::Machine,
+                )
+                .unwrap();
+            let key = STANDARD.encode([9u8; 32]);
+            let (_, device) = auth
+                .exchange_pairing_code_from(&code, "Phone", None, Some(&key), None)
+                .unwrap();
+            assert!(device.attach_public_key.is_some() && !device.ssh_login_grant);
+        }
+        assert_reopened_off_daemon_restores_nothing(dir.path()).await;
+    }
+
+    #[tokio::test]
+    async fn an_account_grant_device_does_not_restore_the_grant_listener() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let server = off_server(dir.path());
+            let auth = &server.remote_state.auth_manager;
+            let token = "account-grant-capability-token-for-the-restore-test";
+            auth.register_account_machine_capability(
+                token,
+                DevicePermission::Control,
+                crate::remote::auth::DeviceAccessScope::Machine,
+                Some(STANDARD.encode([5u8; 32])),
+                Some("account-machine".into()),
+            )
+            .unwrap();
+            let (_, device) = auth
+                .exchange_pairing_code_from(token, "Laptop", None, None, None)
+                .unwrap();
+            assert!(device.attach_public_key.is_some() && !device.ssh_login_grant);
+        }
+        assert_reopened_off_daemon_restores_nothing(dir.path()).await;
+    }
+
+    #[test]
+    fn a_device_stored_without_the_ssh_grant_field_loads_as_not_ssh() {
+        let device = crate::remote::auth::DeviceInfo {
+            id: "d".into(),
+            name: "n".into(),
+            permission: DevicePermission::Control,
+            access_scope: crate::remote::auth::DeviceAccessScope::Machine,
+            created_at: 1,
+            last_seen_at: 1,
+            revoked: false,
+            installation_id: None,
+            attach_public_key: None,
+            account_machine_id: None,
+            ssh_login_grant: false,
+        };
+        let stored = serde_json::to_value(&device).unwrap();
+        assert!(
+            stored.get("sshLoginGrant").is_none(),
+            "a false flag is not written, so older builds see the record they always did"
+        );
+        let loaded: crate::remote::auth::DeviceInfo = serde_json::from_value(stored).unwrap();
+        assert!(!loaded.ssh_login_grant);
+    }
+
+    #[tokio::test]
+    async fn configuring_off_during_a_boot_restore_leaves_no_listener() {
+        let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(off_server(dir.path()));
+        server.remote_state.config.write().mode = RemoteNetworkMode::LocalNetwork;
+        // Hold the configure lock as a racing configure does, let the restore start, then turn
+        // the mode Off before releasing the lock.
+        let configure = server.remote_configure_lock.lock().await;
+        let restoring = Arc::clone(&server);
+        let restore = tokio::spawn(async move { restoring.restore_remote_gateway_once(0).await });
+        tokio::task::yield_now().await;
+        server.remote_state.config.write().mode = RemoteNetworkMode::Off;
+        drop(configure);
+        assert_eq!(restore.await.unwrap(), None);
+        assert!(!*server.remote_state.is_running.read());
+        assert!(server.remote_server_handle.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn boot_with_off_and_a_linked_ssh_device_restores_only_the_loopback_listener() {
+        let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        link_ssh_device(&off_server(dir.path()));
+        // A restarted or handed-over daemon reloads the device from the same auth store.
+        let server = off_server(dir.path());
+        assert_eq!(server.restore_remote_gateway_once(0).await, None);
+        let address = bound(&server).expect("the grant listener is restored");
+        assert_eq!(
+            address.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            server.remote_state.config.read().mode,
+            RemoteNetworkMode::Off
+        );
+        assert!(!dir.path().join("remote-config.json").exists());
+        // A second restore pass keeps the running listener.
+        assert_eq!(server.restore_remote_gateway_once(0).await, None);
+        assert_eq!(bound(&server), Some(address));
+        tokio::net::TcpStream::connect(address).await.unwrap();
+        server
+            .configure_gateway(mode_config(RemoteNetworkMode::Off, 0))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn boot_with_off_and_no_linked_device_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        assert_eq!(server.restore_remote_gateway_once(0).await, None);
+        assert!(!*server.remote_state.is_running.read());
+        assert!(server.remote_server_handle.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn boot_with_local_network_restores_the_saved_mode() {
+        let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        off_server(dir.path())
+            .configure_gateway(mode_config(RemoteNetworkMode::LocalNetwork, 0))
+            .await
+            .unwrap();
+        let server = off_server(dir.path());
+        assert_eq!(
+            server.remote_state.config.read().mode,
+            RemoteNetworkMode::LocalNetwork
+        );
+        assert_eq!(server.restore_remote_gateway_once(0).await, None);
+        assert!(*server.remote_state.is_running.read());
+        assert!(server.remote_server_handle.lock().is_some());
+        server
+            .configure_gateway(mode_config(RemoteNetworkMode::Off, 0))
             .await
             .unwrap();
     }

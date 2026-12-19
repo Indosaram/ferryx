@@ -127,6 +127,9 @@ pub enum Operation {
     /// Capability probe for generic TCP port forwarding (`tcp_forward_v1`). The stream itself
     /// is opened by [`MachineClient::attach_tcp_forward`].
     TcpForward,
+    /// Capability probe for the built-in SSH server (`ssh_v1`). The stream itself is opened by
+    /// [`MachineClient::attach_ssh`].
+    Ssh,
     /// Agent control on the paired host. Send/Answer/Stop are mutations and are not retried.
     /// `fence` marks a supervisor's input: it rides the send/answer/stop body and the host
     /// refuses it when stale (`STALE_SUPERVISOR_FENCE`). A person's control carries none.
@@ -589,6 +592,19 @@ struct Route {
     /// the relay's plaintext proxy or a direct origin.
     e2e_only: bool,
 }
+impl Route {
+    /// The HTTP budget of one attempt, and the whole budget of a direct attempt plus its relay
+    /// retry. Read-only machine operations ride the relay tunnel, whose round trips can
+    /// legitimately exceed 10s under tunnel churn; the mutation budget is larger because remote
+    /// git/filesystem calls on enterprise repos can take tens of seconds. `wait` overrides it:
+    /// its caller timeout is clamped to five minutes.
+    fn budget(&self) -> Duration {
+        Duration::from_secs(
+            self.budget_secs
+                .unwrap_or(if self.body.is_some() { 60 } else { 45 }),
+        )
+    }
+}
 impl Operation {
     pub fn is_mutation(&self) -> bool {
         if let Self::AgentControl { op, .. } = self {
@@ -818,6 +834,9 @@ impl Operation {
                     m::Startup::AgentContinue { .. } => {
                         crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY
                     }
+                    // An older host would refuse the unknown key; ask it only of a host that
+                    // reads it, and never drop the user's shell silently.
+                    _ if request.shell.is_some() => m::SHELL_PREFERENCE_CAPABILITY,
                     _ => "terminalCreateV1",
                 });
             }
@@ -884,6 +903,10 @@ impl Operation {
             Self::TcpForward => {
                 path = "capabilities";
                 r.capability = Some(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
+            }
+            Self::Ssh => {
+                path = "capabilities";
+                r.capability = Some(crate::remote::ssh_server::SSH_CAPABILITY);
             }
             Self::SupervisorFence { .. } => {
                 path = "supervisor/fence";
@@ -1553,6 +1576,12 @@ pub struct PairedTcpForward {
     pub lease: CredentialLease,
 }
 
+/// A live authenticated byte stream to the host's built-in SSH server (`ssh_v1`).
+pub struct PairedSshStream {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
 /// A live authenticated DAG stream. Holding the lease keeps the stream bound to the
 /// generation that authorized it: a forget or re-pair cancels it.
 pub struct PairedDagStream {
@@ -2155,6 +2184,43 @@ impl MachineClient {
         Ok(PairedTcpForward { socket, lease })
     }
 
+    /// Opens a byte stream to the host's built-in SSH server. The capability probe runs through
+    /// the same executor as every machine operation, so a host that is not machine/control or
+    /// whose identity does not match the inventory is refused before a socket exists.
+    pub async fn attach_ssh(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+    ) -> Result<PairedSshStream> {
+        self.execute_with_capability(
+            service,
+            OperationRequest {
+                host_id: host_id.clone(),
+                generation,
+                operation: Operation::Ssh,
+            },
+            Some(crate::remote::ssh_server::SSH_CAPABILITY),
+        )
+        .await?;
+
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "tunnel", "ssh"].map(str::to_owned),
+                &[],
+                crate::remote::ssh_server::SSH_TARGET,
+                crate::remote::attach_crypto::MAX_ATTACH_FRAME,
+            )
+            .await?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedSshStream { socket, lease })
+    }
+
     /// Opens an authenticated DAG stream on the paired host.
     ///
     /// Identity is bound before any frame is read: the capability probe runs through
@@ -2555,6 +2621,9 @@ impl MachineClient {
                 .http_relay(host, base.url, lease, route, directory)
                 .await;
         }
+        // The relay retry spends only what the direct attempt left of the route's budget, so
+        // both attempts together stay inside the budget the caller's outer deadline counts.
+        let deadline = tokio::time::Instant::now() + route.budget();
         let first = self.http_at(base.url, lease, route, directory).await;
         match (first, base.direct_epoch) {
             (Err(error), Some(epoch)) if super::direct_client::is_transport_failure(&error) => {
@@ -2564,7 +2633,12 @@ impl MachineClient {
                 }
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                self.http_relay(host, relay, lease, route, directory).await
+                tokio::time::timeout_at(
+                    deadline,
+                    self.http_relay(host, relay, lease, route, directory),
+                )
+                .await
+                .map_err(|_| ClientError::local("TIMEOUT"))?
             }
             (result, _) => result,
         }
@@ -2625,9 +2699,7 @@ impl MachineClient {
         } else {
             route.response_limit
         };
-        let budget = route
-            .budget_secs
-            .unwrap_or(if route.body.is_some() { 60 } else { 45 });
+        let budget = route.budget();
         let relay_origin = crate::remote::relay_client::live_relay_url(&host.relay_origin);
         let target = super::secure_http::SecureTarget {
             http: &self.http,
@@ -2646,7 +2718,7 @@ impl MachineClient {
         let response = tokio::select! { biased;
             _ = cancellation.changed() => return Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result = tokio::time::timeout(
-                Duration::from_secs(budget),
+                budget,
                 super::secure_http::shared_request(
                     &target,
                     route.method.as_str(),
@@ -2732,17 +2804,11 @@ impl MachineClient {
                 .body(body.clone());
         }
         let mut cancellation = lease.cancellation();
-        // Read-only machine operations ride the relay tunnel, whose round trips can
-        // legitimately exceed 10s under tunnel churn; mutation budget is larger because
-        // remote git/filesystem calls on enterprise repos can take tens of seconds.
-        // `wait` overrides this: its caller timeout is clamped to five minutes.
-        let budget = route
-            .budget_secs
-            .unwrap_or(if route.body.is_some() { 60 } else { 45 });
-        request = request.timeout(Duration::from_secs(budget));
+        let budget = route.budget();
+        request = request.timeout(budget);
         tokio::select! { biased;
             _=cancellation.changed()=>Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
-            result=tokio::time::timeout(Duration::from_secs(budget),async {
+            result=tokio::time::timeout(budget,async {
                 let mut response=request.send().await.map_err(|e| ClientError::transport_unavailable(format!("request send failed: {e}")))?;
                 let status=response.status();
                 if status.is_redirection() { return Err(ClientError::local("PAIRED_HOST_REDIRECT_REJECTED")); }
@@ -2762,7 +2828,7 @@ impl MachineClient {
                     .get(crate::remote::server::ROTATED_TOKEN_HEADER)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                let bytes=tokio::time::timeout(Duration::from_secs(budget),async {
+                let bytes=tokio::time::timeout(budget,async {
                     let mut bytes=Vec::new();
                     while let Some(chunk)=response.chunk().await.map_err(|e| ClientError::transport_unavailable(format!("response body read failed: {e}")))? {
                         if bytes.len()+chunk.len()>limit { return Err(ClientError::local("PAYLOAD_TOO_LARGE")); } bytes.extend_from_slice(&chunk);
@@ -3481,6 +3547,7 @@ fn map_result(
         Operation::SocketForward => OperationResult::Capabilities(decode(bytes)?),
         Operation::Exec => OperationResult::Capabilities(decode(bytes)?),
         Operation::TcpForward => OperationResult::Capabilities(decode(bytes)?),
+        Operation::Ssh => OperationResult::Capabilities(decode(bytes)?),
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::SupervisorFence { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::Resources => OperationResult::Resources(decode(bytes)?),
@@ -3665,6 +3732,41 @@ pub async fn host_secure_request(
     body: Option<&[u8]>,
     limit: usize,
 ) -> Result<super::secure_http::HttpResponse> {
+    host_secure_request_with(
+        service,
+        host_id,
+        method,
+        path,
+        body,
+        limit,
+        RequestOptions {
+            retry: method == "GET",
+            timeout: VAULT_SYNC_REQUEST_TIMEOUT,
+        },
+    )
+    .await
+}
+
+/// How one [`host_secure_request_with`] exchange is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestOptions {
+    /// Whether a request that may have reached the host is replayed on a fresh channel. A
+    /// long-poll must not be: a replay would park a second poll behind the first.
+    pub retry: bool,
+    /// The whole exchange's budget, past which it answers `TIMEOUT`.
+    pub timeout: Duration,
+}
+
+/// [`host_secure_request`] with an explicit retry rule and budget.
+pub async fn host_secure_request_with(
+    service: &PairedHostService,
+    host_id: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    limit: usize,
+    options: RequestOptions,
+) -> Result<super::secure_http::HttpResponse> {
     let host = service
         .list()
         .await?
@@ -3707,8 +3809,8 @@ pub async fn host_secure_request(
     tokio::select! { biased;
         _ = cancellation.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
         result = tokio::time::timeout(
-            VAULT_SYNC_REQUEST_TIMEOUT,
-            super::secure_http::shared_request(&target, method, path, &headers, body, limit, method == "GET"),
+            options.timeout,
+            super::secure_http::shared_request(&target, method, path, &headers, body, limit, options.retry),
         ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
     }
 }

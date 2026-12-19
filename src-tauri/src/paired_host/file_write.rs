@@ -2,11 +2,13 @@
 //!
 //! Each chunk is at most 32 KiB raw so the base64 JSON body stays under the relay's
 //! 64 KiB forwarded-body cap. A retried chunk overwrites the same offset. The chunk
-//! that finishes the declared length renames a staging file over the destination.
+//! that finishes the declared length renames a staging file over the destination and
+//! leaves a receipt in the daemon's runtime directory, never in the user's directory, so a
+//! retried final chunk whose staging file is gone can be answered.
 use crate::remote::machine_protocol as m;
 use base64::Engine as _;
 use std::io::{Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub const PAIRED_FILE_WRITE_CAPABILITY: &str = "pairedFileWriteV1";
@@ -64,6 +66,9 @@ fn staging_name(upload_id: &str, suffix: &str) -> String {
 }
 
 /// True for a staging name this module writes (`.<uuid>.ferryx-partial` or `.<uuid>.ferryx-ok`).
+///
+/// Receipts are no longer written beside the destination, but one an older build left there is
+/// still recognised so it stays hidden and is swept.
 pub(super) fn is_staging_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix('.') else {
         return false;
@@ -72,6 +77,29 @@ pub(super) fn is_staging_name(name: &str) -> bool {
         rest.strip_suffix(&format!(".ferryx-{suffix}"))
             .is_some_and(m::is_hyphenated_uuid)
     })
+}
+
+/// Where publish receipts live: the daemon's own runtime directory, outside every user path.
+#[cfg(not(test))]
+fn receipt_dir() -> PathBuf {
+    crate::daemon::server::get_runtime_dir().join("file-write-receipts")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test thread's own receipt directory, so parallel tests never share upload ids.
+    static TEST_RECEIPT_DIR: PathBuf =
+        std::env::temp_dir().join(format!("ferryx-write-receipts-{}", uuid::Uuid::new_v4()));
+}
+
+#[cfg(test)]
+fn receipt_dir() -> PathBuf {
+    TEST_RECEIPT_DIR.with(Clone::clone)
+}
+
+/// True for a receipt name this module writes (`<uuid>.ok`).
+fn is_receipt_name(name: &str) -> bool {
+    name.strip_suffix(".ok").is_some_and(m::is_hyphenated_uuid)
 }
 
 /// Writes one chunk. Call only on a blocking worker.
@@ -112,11 +140,12 @@ pub fn serve_host_write(
     }
     refuse_existing_destination(&resolved)?;
     let partial = parent.join(staging_name(&request.upload_id, "partial"));
-    let receipt = parent.join(staging_name(&request.upload_id, "ok"));
+    let receipts = receipt_dir();
+    let receipt = receipts.join(format!("{}.ok", request.upload_id));
     // A completing chunk with a non-zero offset is a later page. If its staging file is
     // already gone, the publish either finished (receipt) or was lost.
     if completing(request, &bytes) && request.offset > 0 && !partial.exists() {
-        if receipt_matches(&receipt, request.total_bytes)
+        if receipt_matches(&receipt, request.total_bytes, &resolved)
             && dest_len(&resolved)? == Some(request.total_bytes)
         {
             return Ok(done(&resolved, request.offset));
@@ -135,8 +164,11 @@ pub fn serve_host_write(
     if written != request.total_bytes {
         return Err(HostWriteError::InvalidRequest);
     }
+    keep_destination_mode(&resolved, &partial)?;
     replace_file(&partial, &resolved)?;
-    std::fs::write(&receipt, request.total_bytes.to_string()).map_err(io_error)?;
+    std::fs::create_dir_all(&receipts).map_err(io_error)?;
+    remove_stale(&receipts, is_receipt_name);
+    std::fs::write(&receipt, receipt_body(request.total_bytes, &resolved)).map_err(io_error)?;
     Ok(done(&resolved, request.offset))
 }
 
@@ -161,11 +193,15 @@ fn dest_len(path: &Path) -> Result<Option<u64>, HostWriteError> {
     }
 }
 
-fn receipt_matches(path: &Path, total: u64) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        == Some(total)
+/// A receipt names the length and the destination it published, so it answers only a retry of
+/// that very upload.
+fn receipt_body(total: u64, destination: &Path) -> String {
+    format!("{total}\n{}", destination.to_string_lossy())
+}
+
+fn receipt_matches(path: &Path, total: u64, destination: &Path) -> bool {
+    let expected = receipt_body(total, destination);
+    std::fs::read_to_string(path).ok().as_deref() == Some(expected.as_str())
 }
 
 fn refuse_existing_destination(path: &Path) -> Result<(), HostWriteError> {
@@ -186,9 +222,8 @@ fn write_at(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), HostWriteError
         }
     }
     let mut file = open_partial(path)?;
-    if offset == 0 {
-        file.set_len(0).map_err(io_error)?;
-    }
+    // Never truncated: a fresh staging file starts empty, and a re-sent chunk 0 that arrives
+    // after later chunks must only overwrite its own bytes, not cut theirs off.
     file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
     file.write_all(bytes).map_err(io_error)?;
     file.sync_all().map_err(io_error)?;
@@ -211,8 +246,34 @@ fn replace_file(from: &Path, to: &Path) -> Result<(), HostWriteError> {
     std::fs::rename(from, to).map_err(io_error)
 }
 
+/// Gives the staging file the permission bits of the file it replaces, so publishing over an
+/// executable or a private file keeps it executable or private. Owner, ACLs and setuid bits
+/// are not carried over.
+#[cfg(unix)]
+fn keep_destination_mode(destination: &Path, partial: &Path) -> Result<(), HostWriteError> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::symlink_metadata(destination) {
+        Ok(meta) if meta.is_file() => {
+            let mode = meta.permissions().mode() & 0o777;
+            std::fs::set_permissions(partial, std::fs::Permissions::from_mode(mode))
+                .map_err(io_error)
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_destination_mode(_destination: &Path, _partial: &Path) -> Result<(), HostWriteError> {
+    Ok(())
+}
+
 fn sweep_stale(parent: &Path) {
-    let Ok(entries) = std::fs::read_dir(parent) else {
+    remove_stale(parent, is_staging_name);
+}
+
+/// Removes the regular files in `dir` that `owned` claims and that are older than a day.
+fn remove_stale(dir: &Path, owned: fn(&str) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let Some(cutoff) = SystemTime::now().checked_sub(STALE_STAGING) else {
@@ -222,7 +283,7 @@ fn sweep_stale(parent: &Path) {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if !name.ends_with(".ferryx-partial") && !name.ends_with(".ferryx-ok") {
+        if !owned(&name) {
             continue;
         }
         let path = entry.path();
@@ -353,6 +414,74 @@ mod tests {
             HostWriteError::NotRegularFile
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const UPLOAD_ID: &str = "8f5c1c2a-0d3e-4b6a-9c7d-1e2f3a4b5c6d";
+
+    fn write(dir: &Path, path: &Path, offset: u64, total: u64, bytes: &[u8]) -> bool {
+        let spec = path.to_str().unwrap();
+        serve_host_write(&request(spec, offset, total, bytes), Some(dir))
+            .unwrap()
+            .complete
+    }
+
+    #[test]
+    fn sweeping_stale_staging_leaves_a_user_file_with_the_same_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("notes.ferryx-partial");
+        let ours = dir.path().join(staging_name(UPLOAD_ID, "partial"));
+        let long_ago = SystemTime::now() - STALE_STAGING - Duration::from_secs(60);
+        for path in [&user, &ours] {
+            std::fs::write(path, b"x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        sweep_stale(dir.path());
+        assert!(user.exists(), "a user's file is never swept");
+        assert!(!ours.exists(), "a day-old staging file is swept");
+    }
+
+    #[test]
+    fn a_resent_first_chunk_does_not_cut_off_later_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.txt");
+        assert!(!write(dir.path(), &path, 0, 6, b"abc"));
+        assert!(!write(dir.path(), &path, 3, 6, b"de"));
+        // The first chunk's retry lands after the second chunk was written.
+        assert!(!write(dir.path(), &path, 0, 6, b"abc"));
+        assert!(write(dir.path(), &path, 5, 6, b"f"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn a_publish_leaves_no_receipt_beside_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        assert!(write(dir.path(), &path, 0, 2, b"hi"));
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["note.txt".to_owned()]);
+        assert!(receipt_dir().join(format!("{UPLOAD_ID}.ok")).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sh");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(write(dir.path(), &path, 0, 3, b"new"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
     }
 
     #[cfg(unix)]

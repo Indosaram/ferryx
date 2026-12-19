@@ -11,14 +11,11 @@ src-tauri/src/remote/reference_chat/fixtures/** text eol=lf
 # Signed engine manifest fixtures (current and previous release): the signatures cover these exact
 # bytes, so never convert them.
 src-tauri/src/browser/fixtures/engine-release*/** -text
-# The bundled remote-helper manifest is keyed by the SHA-256 of every file in
-# computeHelperSourceClosure (scripts/build-remote-helpers.mjs). A CRLF checkout on
-# Windows hashes differently from the LF checkout the artifacts were built from, so
-# src-tauri/build.rs rejects the staged manifest as stale ('stale bundled helper
-# assets detected') and every Windows build dies before compiling anything. Pin the
-# closure to LF on all platforms.
-remote-helper/Cargo.toml text eol=lf
-remote-helper/Cargo.lock text eol=lf
+# The bundled remote-helper manifest was keyed by the SHA-256 of every file in
+# computeHelperSourceClosure (scripts/build-remote-helpers.mjs): a CRLF checkout on Windows
+# hashed differently from the LF checkout the artifacts were built from, so src-tauri/build.rs
+# rejected the staged manifest as stale. The helper is retired; the rest of its LF-pinned
+# closure still ships byte-for-byte or feeds include_str!/test comparisons.
 src-tauri/src/dag/journal.rs text eol=lf
 src-tauri/src/dag/paths.rs text eol=lf
 src-tauri/src/fd_limit.rs text eol=lf

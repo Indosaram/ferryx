@@ -74,6 +74,8 @@ export interface UseRemoteBrowserDriverResult {
   back: (guards?: RemoteBrowserMutationGuards) => Promise<unknown>;
   forward: (guards?: RemoteBrowserMutationGuards) => Promise<unknown>;
   reload: (guards?: RemoteBrowserMutationGuards) => Promise<unknown>;
+  /** Brings the page forward on the computer (claiming the lease first when not driving). */
+  show: () => Promise<unknown>;
   click: (
     selectorOrParams: string | RemoteBrowserClickParams,
     options?: RemoteBrowserClickParams
@@ -321,6 +323,8 @@ export function useRemoteBrowserDriver({
         "sub-default";
 
       const claimed = await client.claimDriver(browserId, effectiveSubId);
+      // Visible to a command sent right after this claim, before the next render refreshes it.
+      guardsRef.current = { ...guardsRef.current, leaseEpoch: claimed.leaseEpoch, driverState: "driving" };
       setLeaseEpoch(claimed.leaseEpoch);
       setExpiresAt(Date.now() + 15000);
       setDriverState("driving");
@@ -451,6 +455,11 @@ export function useRemoteBrowserDriver({
     },
     []
   );
+
+  const show = useCallback(async () => {
+    if (guardsRef.current.driverState !== "driving" || !guardsRef.current.leaseEpoch) await claim();
+    return dispatchCommand("show");
+  }, [claim, dispatchCommand]);
 
   const navigate = useCallback(
     (url: string, guards?: RemoteBrowserMutationGuards) =>
@@ -643,6 +652,7 @@ export function useRemoteBrowserDriver({
     back,
     forward,
     reload,
+    show,
     click,
     fill,
     keypress,

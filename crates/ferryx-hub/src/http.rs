@@ -1,12 +1,14 @@
 //! Dashboard HTTP API on the tracker port. Routes match the omo-gateway dashboard
 //! the cloudflared tunnel already calls.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocketUpgrade};
-use axum::extract::{Path as UrlPath, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -14,6 +16,9 @@ use sqlx::SqlitePool;
 use crate::dashboard_api as api;
 use crate::readiness::classify_disk_pressure;
 use crate::storage::now_rfc3339;
+use crate::webhooks::{
+    IncomingWebhookHeaders, WebhookError, WebhookKey, WebhookTargetKind, MAX_WEBHOOK_BODY_BYTES,
+};
 
 #[derive(Clone)]
 pub struct HttpState {
@@ -22,11 +27,43 @@ pub struct HttpState {
     /// once lane 7 hands the daemon's per-machine store to each generation).
     pub memory: crate::sync::MemoryStore,
     pub web_root: PathBuf,
+    pub webhook_key: Arc<WebhookKey>,
+}
+
+impl HttpState {
+    pub fn new(pool: SqlitePool, memory: crate::sync::MemoryStore, web_root: PathBuf) -> Self {
+        Self {
+            pool,
+            memory,
+            web_root,
+            webhook_key: Arc::new(crate::webhooks::load_default_key()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WebhookIngressState {
+    pool: SqlitePool,
+    webhook_key: Arc<WebhookKey>,
 }
 
 pub fn router(pool: SqlitePool, memory: crate::sync::MemoryStore, web_root: PathBuf) -> Router {
+    router_with_webhook_key(
+        pool,
+        memory,
+        web_root,
+        Arc::new(crate::webhooks::load_default_key()),
+    )
+}
+
+pub fn router_with_webhook_key(
+    pool: SqlitePool,
+    memory: crate::sync::MemoryStore,
+    web_root: PathBuf,
+    webhook_key: Arc<WebhookKey>,
+) -> Router {
     api::mark_started();
-    Router::new()
+    let protected = Router::new()
         .route("/api/health", get(api::health))
         .route("/api/ready", get(ready))
         .route("/api/readiness", get(ready))
@@ -40,6 +77,11 @@ pub fn router(pool: SqlitePool, memory: crate::sync::MemoryStore, web_root: Path
         .route("/api/sessions/{id}/chat", post(api::post_chat))
         .route("/api/sessions/{id}/stop", post(api::stop_session))
         .route("/api/sessions/{id}/ws", get(api::session_ws))
+        .route("/api/cron/presets", get(api::list_cron_presets))
+        .route(
+            "/api/cron/presets/{preset_id}/install",
+            post(api::install_cron_preset),
+        )
         .route(
             "/api/cron/jobs",
             get(api::list_cron_jobs).post(api::create_cron_job),
@@ -73,6 +115,15 @@ pub fn router(pool: SqlitePool, memory: crate::sync::MemoryStore, web_root: Path
                 .put(api::update_bot)
                 .delete(api::delete_bot),
         )
+        .route(
+            "/api/webhooks",
+            get(api::list_webhooks).post(api::create_webhook),
+        )
+        .route("/api/webhooks/{hook_id}", delete(api::delete_webhook))
+        .route(
+            "/api/webhooks/{hook_id}/deliveries",
+            get(api::list_webhook_deliveries),
+        )
         .route("/api/memory", get(api::memory))
         .route("/api/usage", get(usage))
         .route("/api/usage/supervisor", get(supervisor_usage))
@@ -98,10 +149,21 @@ pub fn router(pool: SqlitePool, memory: crate::sync::MemoryStore, web_root: Path
         .fallback(static_or_missing)
         .layer(axum::middleware::from_fn(api::validate_host_and_origin))
         .with_state(HttpState {
-            pool,
+            pool: pool.clone(),
             memory,
             web_root,
-        })
+            webhook_key: Arc::clone(&webhook_key),
+        });
+
+    // External HMAC-signed webhook ingress: mounted on a disjoint path and merged AFTER
+    // `validate_host_and_origin` so public webhook senders (e.g. GitHub via tunnel) are
+    // authenticated by HMAC-SHA256 + replay/timestamp checks instead of loopback Host checks.
+    let webhook_ingress = Router::new()
+        .route("/webhooks/{hook_id}", post(ingest_webhook))
+        .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES))
+        .with_state(WebhookIngressState { pool, webhook_key });
+
+    protected.merge(webhook_ingress)
 }
 
 pub fn web_root() -> PathBuf {
@@ -218,6 +280,283 @@ async fn trigger_cron(State(state): State<HttpState>, UrlPath(id): UrlPath<Strin
     .await;
     crate::schedule::poke_scheduler();
     Json(json!({"id": id, "next_run_at": now})).into_response()
+}
+
+/// External HMAC-SHA256 webhook ingress (`POST /webhooks/{hook_id}`).
+///
+/// Mounted on a disjoint router merged after `validate_host_and_origin` with a 256 KiB
+/// body limit. Verifies provider-specific HMAC signatures, timestamp skew, and 7-day
+/// replay protection before dispatching to either a strictly tainted lane event or a
+/// cron job subject to the same paused/publishing gates as `trigger_cron`.
+async fn ingest_webhook(
+    State(state): State<WebhookIngressState>,
+    UrlPath(hook_id): UrlPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let hook = match crate::webhooks::get_webhook(&state.pool, &hook_id).await {
+        Ok(Some(hook)) if hook.enabled => hook,
+        Ok(Some(_)) | Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "webhook not found"})),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    let incoming = IncomingWebhookHeaders::from_header_map(hook.provider, &headers);
+    let verified = match crate::webhooks::verify_and_record_delivery(
+        &state.pool,
+        &state.webhook_key,
+        &hook_id,
+        &incoming,
+        &body,
+    )
+    .await
+    {
+        Ok(verified) => verified,
+        Err(WebhookError::NotFound(_)) | Err(WebhookError::Disabled(_)) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "webhook not found"})),
+            )
+                .into_response();
+        }
+        Err(WebhookError::PayloadTooLarge { size, max }) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({
+                    "error": format!(
+                        "webhook payload too large: {size} bytes exceeds limit of {max} bytes"
+                    )
+                })),
+            )
+                .into_response();
+        }
+        Err(
+            error @ (WebhookError::MissingHeader(_)
+            | WebhookError::InvalidSignature
+            | WebhookError::InvalidTimestamp(_)
+            | WebhookError::StaleTimestamp { .. }),
+        ) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+        Err(error @ WebhookError::Replay { .. }) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+        Err(error @ WebhookError::InvalidInput(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    match verified.webhook.target_kind {
+        WebhookTargetKind::Lane => {
+            let lead: Option<String> =
+                match sqlx::query_scalar("SELECT lead_session_key FROM lanes WHERE key = ?")
+                    .bind(&verified.webhook.target_id)
+                    .fetch_optional(&state.pool)
+                    .await
+                {
+                    Ok(lead) => lead,
+                    Err(error) => {
+                        let _ = crate::webhooks::update_delivery_status(
+                            &state.pool,
+                            &verified.delivery_id,
+                            "dispatch_failed",
+                        )
+                        .await;
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": error.to_string()})),
+                        )
+                            .into_response();
+                    }
+                };
+            let Some(lead) = lead.filter(|value| !value.trim().is_empty()) else {
+                let _ = crate::webhooks::update_delivery_status(
+                    &state.pool,
+                    &verified.delivery_id,
+                    "target_not_found",
+                )
+                .await;
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": "target lane not found"})),
+                )
+                    .into_response();
+            };
+            match crate::lanes::dispatch::enqueue_tainted_webhook(
+                &state.pool,
+                &verified.webhook.target_id,
+                &lead,
+                &verified.webhook.id,
+                verified.webhook.provider.as_str(),
+                &verified.delivery_id,
+                &body,
+            )
+            .await
+            {
+                Ok(event_id) => (
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "ok": true,
+                        "delivery_id": verified.delivery_id,
+                        "hook_id": verified.webhook.id,
+                        "target_kind": "lane",
+                        "target_id": verified.webhook.target_id,
+                        "lane_event_id": event_id,
+                        "tainted": true,
+                        "status": "accepted",
+                    })),
+                )
+                    .into_response(),
+                Err(error) => {
+                    let _ = crate::webhooks::update_delivery_status(
+                        &state.pool,
+                        &verified.delivery_id,
+                        "dispatch_failed",
+                    )
+                    .await;
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": error.to_string()})),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        WebhookTargetKind::Cron => {
+            let stored: Option<(String, i64)> = match sqlx::query_as(
+                "SELECT payload_json, enabled FROM scheduled_jobs WHERE id = ?",
+            )
+            .bind(&verified.webhook.target_id)
+            .fetch_optional(&state.pool)
+            .await
+            {
+                Ok(stored) => stored,
+                Err(error) => {
+                    let _ = crate::webhooks::update_delivery_status(
+                        &state.pool,
+                        &verified.delivery_id,
+                        "dispatch_failed",
+                    )
+                    .await;
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": error.to_string()})),
+                    )
+                        .into_response();
+                }
+            };
+            let Some((payload_json, enabled)) = stored else {
+                let _ = crate::webhooks::update_delivery_status(
+                    &state.pool,
+                    &verified.delivery_id,
+                    "target_not_found",
+                )
+                .await;
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": "cron job not found"})),
+                )
+                    .into_response();
+            };
+            let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+            if crate::schedule::publishing(&verified.webhook.target_id, &payload) {
+                let _ = crate::webhooks::update_delivery_status(
+                    &state.pool,
+                    &verified.delivery_id,
+                    "blocked_publishing",
+                )
+                .await;
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "publishing rerun requires owner approval through remediation"
+                    })),
+                )
+                    .into_response();
+            }
+            if enabled != 1 {
+                let _ = crate::webhooks::update_delivery_status(
+                    &state.pool,
+                    &verified.delivery_id,
+                    "blocked_paused",
+                )
+                .await;
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "cron job is paused; resume it first or run it once with force on the cron socket"
+                    })),
+                )
+                    .into_response();
+            }
+            let now = now_rfc3339();
+            if let Err(error) = sqlx::query(
+                "UPDATE scheduled_jobs SET next_run_at = ?, updated_at = ? WHERE id = ? AND enabled = 1",
+            )
+            .bind(&now)
+            .bind(&now)
+            .bind(&verified.webhook.target_id)
+            .execute(&state.pool)
+            .await
+            {
+                let _ = crate::webhooks::update_delivery_status(
+                    &state.pool,
+                    &verified.delivery_id,
+                    "dispatch_failed",
+                )
+                .await;
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": error.to_string()})),
+                )
+                    .into_response();
+            }
+            crate::schedule::poke_scheduler();
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "ok": true,
+                    "delivery_id": verified.delivery_id,
+                    "hook_id": verified.webhook.id,
+                    "target_kind": "cron",
+                    "target_id": verified.webhook.target_id,
+                    "next_run_at": now,
+                    "status": "accepted",
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn resolve_approval(
@@ -646,5 +985,410 @@ mod tests {
             (0, "2099-01-01T00:00:00Z"),
             "paused job untouched"
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_ingress_and_management_routes_enforce_host_hmac_replay_and_size_limits() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals, last_activity_at)
+             VALUES('hook-lane', 'Hook Lane', 'lead-session', '/tmp', 'sess-hook', 'working', '[]', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Must build cleanly without Axum 0.8 Router::merge panic.
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+        );
+
+        // Management API rejects non-loopback Host header with 403 on GET, POST, and DELETE.
+        let bad_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/webhooks")
+                    .header("host", "hooks.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+        let bad_host_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/webhooks")
+                    .header("host", "hooks.example.com")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "forged",
+                            "provider": "github",
+                            "target_kind": "lane",
+                            "target_id": "hook-lane"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_host_post.status(), StatusCode::FORBIDDEN);
+
+        let bad_host_delete = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/webhooks/any-id")
+                    .header("host", "hooks.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_host_delete.status(), StatusCode::FORBIDDEN);
+
+        // Create GitHub webhook via loopback management API.
+        let created_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("http://127.0.0.1/api/webhooks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "github-pr",
+                            "provider": "github",
+                            "target_kind": "lane",
+                            "target_id": "hook-lane"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::CREATED);
+        let created_bytes = axum::body::to_bytes(created_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let created_json: Value = serde_json::from_slice(&created_bytes).unwrap();
+        let hook_id = created_json["webhook"]["id"].as_str().unwrap().to_string();
+        let secret = created_json["secret"].as_str().unwrap().to_string();
+        assert!(!secret.is_empty());
+
+        // Listing webhooks never leaks the signing secret.
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("http://127.0.0.1/api/webhooks")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let list_text = String::from_utf8(list_bytes.to_vec()).unwrap();
+        assert!(list_text.contains(&hook_id));
+        assert!(!list_text.contains(&secret));
+
+        // Valid signed POST /webhooks/{id} with public Host succeeds, dispatches tainted lane
+        // event, and logs `accepted` in webhook_deliveries.
+        let payload = br#"{"action":"opened","number":42}"#;
+        let sig = crate::webhooks::sign_github_payload(&secret, payload);
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{hook_id}"))
+                    .header("host", "hooks.example.com")
+                    .header("content-type", "application/json")
+                    .header("x-hub-signature-256", &sig)
+                    .header("x-github-delivery", "deliv-001")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
+
+        let events = crate::lanes::dispatch::take_undelivered(&pool)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].lane_key.as_deref(), Some("hook-lane"));
+        assert_eq!(events[0].lead_session_key, "lead-session");
+        assert_eq!(events[0].kind, crate::lanes::dispatch::WEBHOOK_TAINTED_KIND);
+        assert!(crate::lanes::dispatch::is_tainted_event(
+            &events[0].kind,
+            &events[0].body
+        ));
+        assert!(events[0]
+            .body
+            .contains(crate::lanes::dispatch::WEBHOOK_TAINT_MARKER));
+        assert!(events[0].body.contains("deliv-001"));
+        assert!(events[0].body.contains("\"action\":\"opened\""));
+
+        let deliveries_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "http://127.0.0.1/api/webhooks/{hook_id}/deliveries"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deliveries_resp.status(), StatusCode::OK);
+        let deliveries_bytes = axum::body::to_bytes(deliveries_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let deliveries_json: Value = serde_json::from_slice(&deliveries_bytes).unwrap();
+        assert_eq!(
+            deliveries_json["items"][0]["delivery_id"],
+            json!("deliv-001")
+        );
+        assert_eq!(deliveries_json["items"][0]["status"], json!("accepted"));
+
+        // Tampered body -> 401 Unauthorized.
+        let tampered_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{hook_id}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-hub-signature-256", &sig)
+                    .header("x-github-delivery", "deliv-tampered")
+                    .body(Body::from(br#"{"action":"tampered"}"#.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tampered_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Replayed delivery id -> 409 Conflict.
+        let replay_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{hook_id}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-hub-signature-256", &sig)
+                    .header("x-github-delivery", "deliv-001")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_resp.status(), StatusCode::CONFLICT);
+
+        // Body above 256 KiB -> 413 Payload Too Large.
+        let oversized = vec![b'x'; MAX_WEBHOOK_BODY_BYTES + 1];
+        let oversized_sig = crate::webhooks::sign_github_payload(&secret, &oversized);
+        let too_large_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{hook_id}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-hub-signature-256", &oversized_sig)
+                    .header("x-github-delivery", "deliv-big")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(too_large_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Unknown hook id -> 404 Not Found.
+        let missing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhooks/does-not-exist")
+                    .header("host", "hooks.example.com")
+                    .header("x-hub-signature-256", &sig)
+                    .header("x-github-delivery", "deliv-missing")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn webhook_ingress_cron_respects_paused_publishing_and_stale_timestamp_gates() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at)
+             VALUES
+               ('paused-job', '0 0 * * *', '{\"command\":\"true\"}', 0, '2099-01-01T00:00:00Z'),
+               ('omon-playstore-daily-publish', '0 0 * * *', '{}', 1, '2099-01-01T00:00:00Z'),
+               ('live-job', '0 0 * * *', '{\"command\":\"true\"}', 1, '2099-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+        );
+        let now_ts = chrono::Utc::now().timestamp();
+
+        let create_cron_hook = |target_id: &str| {
+            let app = app.clone();
+            let target_id = target_id.to_string();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("http://127.0.0.1/api/webhooks")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "name": format!("cron-{target_id}"),
+                                    "provider": "generic",
+                                    "target_kind": "cron",
+                                    "target_id": target_id
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::CREATED);
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                (
+                    body["webhook"]["id"].as_str().unwrap().to_string(),
+                    body["secret"].as_str().unwrap().to_string(),
+                )
+            }
+        };
+
+        let (paused_hook, paused_secret) = create_cron_hook("paused-job").await;
+        let (pub_hook, pub_secret) = create_cron_hook("omon-playstore-daily-publish").await;
+        let (live_hook, live_secret) = create_cron_hook("live-job").await;
+
+        let payload = br#"{"trigger":"manual"}"#;
+
+        // Stale timestamp (>300s skew) -> 401 Unauthorized.
+        let stale_ts = now_ts - 600;
+        let stale_sig = crate::webhooks::sign_generic_payload(&live_secret, stale_ts, payload);
+        let stale_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{live_hook}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-ferryx-signature-256", &stale_sig)
+                    .header("x-ferryx-timestamp", stale_ts.to_string())
+                    .header("x-ferryx-delivery", "cron-stale")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Paused cron job -> 409 Conflict, delivery marked blocked_paused.
+        let paused_sig = crate::webhooks::sign_generic_payload(&paused_secret, now_ts, payload);
+        let paused_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{paused_hook}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-ferryx-signature-256", &paused_sig)
+                    .header("x-ferryx-timestamp", now_ts.to_string())
+                    .header("x-ferryx-delivery", "cron-paused")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paused_resp.status(), StatusCode::CONFLICT);
+
+        // Publishing cron job -> 409 Conflict, delivery marked blocked_publishing.
+        let pub_sig = crate::webhooks::sign_generic_payload(&pub_secret, now_ts, payload);
+        let pub_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{pub_hook}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-ferryx-signature-256", &pub_sig)
+                    .header("x-ferryx-timestamp", now_ts.to_string())
+                    .header("x-ferryx-delivery", "cron-pub")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_resp.status(), StatusCode::CONFLICT);
+
+        // Enabled non-publishing cron job -> 202 Accepted, next_run_at nudged to now.
+        let live_sig = crate::webhooks::sign_generic_payload(&live_secret, now_ts, payload);
+        let live_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/webhooks/{live_hook}"))
+                    .header("host", "hooks.example.com")
+                    .header("x-ferryx-signature-256", &live_sig)
+                    .header("x-ferryx-timestamp", now_ts.to_string())
+                    .header("x-ferryx-delivery", "cron-live")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_resp.status(), StatusCode::ACCEPTED);
+
+        let next_run: String =
+            sqlx::query_scalar("SELECT next_run_at FROM scheduled_jobs WHERE id = 'live-job'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(next_run.as_str() < "2099");
     }
 }

@@ -214,6 +214,85 @@ test("Linux x86_64 bundle archive installs ferryx-cli together with its ffmpeg r
   expect(readFileSync(join(box.installDir, "ffmpeg", "libpipewire-0.3.so.0"), "utf8")).toBe("mock-pipewire-so");
 });
 
+test("bundle archive installs ferryx-cli, Ferryx Daemon.app, and ffmpeg, and bare fallback removes stale bundle", async () => {
+  const isDarwin = process.platform === "darwin";
+  const os = isDarwin ? "Darwin" : "Linux";
+  const arch = isDarwin ? (process.arch === "arm64" ? "arm64" : "x86_64") : "x86_64";
+  const platformArtifact = isDarwin
+    ? `ferryx-cli-darwin-${arch === "arm64" ? "arm64" : "amd64"}`
+    : ARTIFACT;
+  const binary = isDarwin ? readFileSync("/usr/bin/true") : fakeLinuxAmd64Binary();
+  const stage = mkdtempSync(join(tmpdir(), "ferryx-install-daemon-bundle-stage-"));
+  sandboxes.push(stage);
+  mkdirSync(join(stage, "ffmpeg"));
+  mkdirSync(join(stage, "Ferryx Daemon.app", "Contents", "MacOS"), { recursive: true });
+  writeFileSync(join(stage, "ferryx-cli"), binary);
+  chmodSync(join(stage, "ferryx-cli"), 0o755);
+  writeFileSync(join(stage, "ffmpeg", "libavcodec.63.dylib"), "mock-mac-dylib");
+  writeFileSync(join(stage, "Ferryx Daemon.app", "Contents", "MacOS", "ferryx"), binary);
+  chmodSync(join(stage, "Ferryx Daemon.app", "Contents", "MacOS", "ferryx"), 0o755);
+  writeFileSync(join(stage, "Ferryx Daemon.app", "Contents", "Info.plist"), "<plist>com.ferryx.app.daemon</plist>");
+  const tarPath = join(stage, `${platformArtifact}.tar.gz`);
+  execFileSync("tar", ["-C", stage, "-czf", tarPath, "ferryx-cli", "ffmpeg", "Ferryx Daemon.app"]);
+  const bundleBytes = readFileSync(tarPath);
+
+  const box = sandbox({
+    os,
+    arch,
+    sums: `${sha256(bundleBytes)}  ${platformArtifact}.tar.gz\n`,
+  });
+  writeFileSync(join(box.root, "fixtures", `${platformArtifact}.tar.gz`), bundleBytes);
+
+  const result = await runInstaller(box);
+  expect(result.stderr).toBe("");
+  expect(result.code).toBe(0);
+  expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(true);
+  expect(readFileSync(join(box.installDir, "ffmpeg", "libavcodec.63.dylib"), "utf8")).toBe("mock-mac-dylib");
+  expect(
+    readFileSync(join(box.installDir, "Ferryx Daemon.app", "Contents", "Info.plist"), "utf8"),
+  ).toContain("com.ferryx.app.daemon");
+  expect(existsSync(join(box.installDir, "Ferryx Daemon.app", "Contents", "MacOS", "ferryx"))).toBe(true);
+
+  // Re-running with a legacy bare binary (no Ferryx Daemon.app) removes the stale bundle so a
+  // newer CLI cannot accidentally stage an older Ferryx Daemon.app.
+  const bareBox = sandbox({
+    os,
+    arch,
+    artifact: platformArtifact,
+    binary,
+    sums: `${sha256(binary)}  ${platformArtifact}\n`,
+  });
+  // Point bareBox at the same installDir that already holds Ferryx Daemon.app.
+  const bareResult = await runInstaller({ ...bareBox, installDir: box.installDir });
+  expect(bareResult.code).toBe(0);
+  expect(existsSync(join(box.installDir, "Ferryx Daemon.app"))).toBe(false);
+});
+
+test("macOS bundle archive with an incomplete Ferryx Daemon.app is skipped", async () => {
+  const binary = machoHeader(0x0c);
+  const stage = mkdtempSync(join(tmpdir(), "ferryx-install-mac-broken-bundle-"));
+  sandboxes.push(stage);
+  mkdirSync(join(stage, "Ferryx Daemon.app", "Contents", "MacOS"), { recursive: true });
+  writeFileSync(join(stage, "ferryx-cli"), binary);
+  chmodSync(join(stage, "ferryx-cli"), 0o755);
+  // Missing Contents/Info.plist and Contents/MacOS/ferryx.
+  const tarPath = join(stage, "ferryx-cli-darwin-arm64.tar.gz");
+  execFileSync("tar", ["-C", stage, "-czf", tarPath, "ferryx-cli", "Ferryx Daemon.app"]);
+  const bundleBytes = readFileSync(tarPath);
+
+  const box = sandbox({
+    os: "Darwin",
+    arch: "arm64",
+    sums: `${sha256(bundleBytes)}  ferryx-cli-darwin-arm64.tar.gz\n`,
+  });
+  writeFileSync(join(box.root, "fixtures", "ferryx-cli-darwin-arm64.tar.gz"), bundleBytes);
+
+  const result = await runInstaller(box);
+  expect(result.code).not.toBe(0);
+  expect(result.stdout).toContain("incomplete Ferryx Daemon.app");
+  expect(existsSync(join(box.installDir, "Ferryx Daemon.app"))).toBe(false);
+});
+
 
 test("pinned installer gets the binary and sums through the same relay version query", async () => {
   const binary = fakeLinuxAmd64Binary();

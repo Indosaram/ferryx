@@ -834,6 +834,10 @@ pub struct RemoteGatewayState {
     pub event_tx: broadcast::Sender<String>,
     pub is_running: RwLock<bool>,
     pub bound_address: RwLock<Option<String>>,
+    /// Bumped by every primary listener start; a stopped listener clears `is_running`,
+    /// `bound_address` and `published_origins` only while it is still the latest, so a
+    /// listener that drains after its replacement started cannot report the gateway stopped.
+    pub(crate) primary_listener_epoch: std::sync::atomic::AtomicU64,
     /// Origins of this machine's saved paired hosts. A browser page served by one of them may
     /// call this gateway's `/api/v1/*` routes cross-origin, so the CORS allowlist admits them.
     pub cors_saved_host_origins: RwLock<Vec<String>>,
@@ -1276,6 +1280,7 @@ impl RemoteGatewayState {
             event_tx,
             is_running: RwLock::new(false),
             bound_address: RwLock::new(None),
+            primary_listener_epoch: std::sync::atomic::AtomicU64::new(0),
             cors_saved_host_origins: RwLock::new(Vec::new()),
             published_origins: RwLock::new(Vec::new()),
             config_path,
@@ -2679,7 +2684,7 @@ where
         })
 }
 
-fn remote_data_dir() -> Option<PathBuf> {
+pub(crate) fn remote_data_dir() -> Option<PathBuf> {
     resolve_remote_data_dir(|variable| std::env::var_os(variable))
 }
 

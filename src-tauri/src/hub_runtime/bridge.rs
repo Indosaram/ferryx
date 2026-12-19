@@ -751,6 +751,7 @@ impl TaskLauncher for DaemonBridge {
                         inherit_from_session_id: None,
                         cwd_relative: None,
                         startup: m::Startup::Shell,
+                        shell: None,
                     },
                 },
             )
@@ -793,8 +794,6 @@ impl TaskLauncher for DaemonBridge {
                         &hub_spawn_request_id(),
                         &workspace,
                         options.with_pane_env(pane),
-                        None,
-                        #[cfg(test)]
                         None,
                     )
                     .await

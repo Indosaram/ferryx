@@ -6,9 +6,9 @@ pub mod browser_command;
 pub mod client;
 // Frozen, version-stable control channel ("control-v1"), separate from the data protocol.
 pub mod control;
-// Abnormal-exit supervision: the restart decision, its crash log, and the keeper gate that keeps
-// supervised restart off unless a live PTY keeper is registered (Phase 2; the keeper itself is
-// Phase 3 and is reachable only through `crash_supervisor::KeeperPresence`).
+// Abnormal-exit supervision: the restart decision, its crash log, and the gate that keeps
+// supervised restart off unless a PTY keeper an older release left running is still registered
+// (`crash_supervisor::KeeperPresence`).
 pub mod crash_supervisor;
 pub mod dag_service;
 pub(crate) mod gateway_restore;
@@ -23,12 +23,18 @@ pub mod handover_socket;
 pub mod handover_transaction;
 #[cfg(unix)]
 pub mod handover_wire;
+// Moves every PTY a running keeper still owns into this daemon over the keeper's SCM_RIGHTS handoff,
+// then stops the keeper's job once it owns nothing. The keeper is no longer installed; this is how
+// its sessions survive it. Remove keeper_adopt, keeper_client, keeper_launchd, keeper_session,
+// keeper_startup and the keeper-only parts of crates/ferryx-ptykeeper in the release after
+// `remove-ssh-remote-helper`. Its `rawlog` module stays: `terminal::output_hub` uses it as the
+// ring record format, so move it into `src-tauri` before deleting the crate.
+#[cfg(unix)]
+pub mod keeper_adopt;
 pub mod keeper_client;
-// Independent macOS LaunchAgent for the PTY keeper: its own label, its own log files, and its own
-// generation directory under `~/.ferryx/keeper/<version>/` so replacing the app bundle never
-// replaces the process that owns the masters. `launchctl` service ownership does not exist off
-// macOS, and the keeper itself is introduced on macOS first, so the module stays behind the gate
-// instead of pretending to manage a service it cannot.
+// The PTY keeper's macOS LaunchAgent: label and plist resolution, the job rendering the real-keeper
+// acceptance harness still uses, and the job stop (plist delete, `launchctl bootout`, wait for the
+// pid to exit, delete the generations) that follows a complete adoption.
 #[cfg(target_os = "macos")]
 pub mod keeper_launchd;
 // Production keeper integration: durable per-session ownership, the enable/disable and rollback
@@ -47,6 +53,7 @@ pub(crate) mod logging;
 pub mod mail_service;
 pub mod manifest;
 pub(crate) mod owner_admission;
+pub(crate) mod paired_ssh_panes;
 pub mod parent_notice;
 pub(crate) mod perf_counters;
 pub mod protocol;
@@ -60,10 +67,9 @@ pub mod qa_build_salt;
 pub mod resource_usage;
 // Heavy/quiet workload windows: the daemon semaphore behind `ferryx-cli run --window`.
 pub mod workload_window;
-// The production daemon rollback: the plan's rule that a build without keeper support cannot become
-// the running daemon while any keeper-owned session lives, refusing with the typed count, plus the
-// plist-only switch that a successful rollback performs. `service rollback` reaches this, and nothing
-// here signals, stops or restarts a running daemon.
+// The production daemon rollback: refused while any keeper-owned session lives (a session the daemon
+// could not adopt), with the typed count, plus the plist-only switch that a successful rollback
+// performs. `service rollback` reaches this, and nothing here signals, stops or restarts a daemon.
 pub mod rollback;
 // Immutable generation-keyed copies of the daemon runtime outside the GUI install; the OS job of
 // each generation runs its own copy, so replacing or moving the app never changes a live daemon.

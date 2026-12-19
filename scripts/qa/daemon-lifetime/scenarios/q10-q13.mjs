@@ -11,7 +11,7 @@ import {
   echoCommand, interrupt, setAsideHeadCatalog, requireOwner, SHELL_READY_TIMEOUT_MS, DAEMON_READY_TIMEOUT_MS,
   enterKey, liveDataConn,
 } from './common.mjs';
-import { startSshd, sshRestoreSession, recordSshHelper } from '../lib/sshd.mjs';
+import { startSshd, sshRestoreSession } from '../lib/sshd.mjs';
 import { typeVerified, renderEcho, renderConptyInput } from '../lib/typeverified.mjs';
 import { legacyLogFiles } from '../lib/jobs.mjs';
 import { ownsForeground } from '../lib/gui.mjs';
@@ -853,7 +853,6 @@ export async function Q11(ctx, result) {
   const spawned = await conn.call(D.spawnSsh({ clientRequestId: `qa-q11-${nonce('R')}`, workspaceId: ctx.sshd.workspaceId, hostStorePath: ctx.sshd.hostStorePath }), 60_000);
   assertion(result, 'SSH session spawned against the private sshd', spawned.type === 'spawnOk', spawned);
   if (spawned.type !== 'spawnOk') return;
-  await recordSshHelper(ctx);
   const sid = spawned.sessionId;
   const incarnation = spawned.session?.incarnation ?? null;
   const input = hjoin(ctx.sshd.repoRoot, 'ssh-input.log');

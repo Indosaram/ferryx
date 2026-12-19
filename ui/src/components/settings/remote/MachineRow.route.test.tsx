@@ -144,7 +144,7 @@ describe("ssh machine row primary action", () => {
     const { onSetUp } = renderSshRow({
       host: tailnet,
       test: { reachable: true },
-      target: { host: tailnet, reachable: true, helper: "missing", checkedAt: 1 },
+      target: { host: tailnet, reachable: true, helper: "unknown", checkedAt: 1 },
     });
     const setUp = screen.getByRole("button", { name: "Set up on Dev Server" });
     setUp.click();

@@ -321,123 +321,55 @@ fn macos_helper_source_reports_a_missing_helper_bundle() {
     ));
 }
 
-fn write_helper_assets(dir: &Path) {
-    write_exe(&dir.join("manifest.json"), b"{\"helperVersion\":\"1\"}");
-    write_exe(
-        &dir.join("x86_64-unknown-linux-gnu/ferryx-remote-helper"),
-        b"linux helper",
-    );
-    write_exe(
-        &dir.join("x86_64-pc-windows-msvc/ferryx-remote-helper.exe"),
-        b"windows helper",
+#[test]
+fn a_macos_executable_outside_an_app_bundle_stages_as_a_single_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let cli = temp.path().join(".ferryx/bin/ferryx-cli");
+    write_exe(&cli, b"cli");
+
+    assert_eq!(source_for_target(&cli, true).unwrap(), file_source(&cli));
+    // A `MacOS` dir that is not inside an `.app` is still a bare install.
+    let loose = temp.path().join("Contents/MacOS/ferryx-cli");
+    write_exe(&loose, b"cli");
+    assert_eq!(
+        source_for_target(&loose, true).unwrap(),
+        file_source(&loose)
     );
 }
 
 #[test]
-fn helper_assets_are_found_next_to_every_install_and_staged_layout() {
+fn a_macos_executable_inside_an_app_bundle_stages_its_helper_bundle() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let layouts = [
-        // Windows install: `<install dir>/helpers`.
-        ("win/ferryx.exe", "win/helpers"),
-        // Windows staged generation: `<key>/helpers` beside `ferryx-daemon.exe`.
-        ("win-gen/ferryx-daemon.exe", "win-gen/helpers"),
-        // macOS app bundle.
-        (
-            "Ferryx.app/Contents/MacOS/ferryx",
-            "Ferryx.app/Contents/Resources/helpers",
-        ),
-        // Linux deb or mounted AppImage.
-        ("usr/bin/ferryx", "usr/lib/Ferryx/helpers"),
-        // macOS staged generation: assets sit beside the sealed bundle.
-        ("gen/Ferryx Daemon.app/Contents/MacOS/ferryx", "gen/helpers"),
-    ];
-    for (exe, assets) in layouts {
-        write_exe(&root.join(exe), b"exe");
-        write_helper_assets(&root.join(assets));
-        let found = helper_assets_dir_near(&root.join(exe))
-            .unwrap_or_else(|| panic!("no assets for {exe}"));
-        assert_eq!(
-            fs::canonicalize(found).unwrap(),
-            fs::canonicalize(root.join(assets)).unwrap(),
-            "{exe}"
-        );
-    }
-    write_exe(&root.join("bare/ferryx"), b"exe");
-    assert_eq!(helper_assets_dir_near(&root.join("bare/ferryx")), None);
+    let cli = temp.path().join("Ferryx.app/Contents/MacOS/ferryx-cli");
+    write_exe(&cli, b"cli");
+    let helper = temp
+        .path()
+        .join("Ferryx.app/Contents/Helpers")
+        .join(HELPER_BUNDLE_NAME);
+    let helper_exe = helper.join("Contents/MacOS").join(HELPER_EXECUTABLE);
+    write_exe(&helper_exe, b"helper exe");
+
+    assert_eq!(
+        source_for_target(&cli, true).unwrap(),
+        StageSource::Bundle {
+            bundle: helper,
+            executable: helper_exe,
+        }
+    );
+    // Off macOS the same layout is just a file.
+    assert_eq!(source_for_target(&cli, false).unwrap(), file_source(&cli));
 }
 
 #[test]
-fn helper_assets_are_copied_into_a_generation_and_never_overwritten() {
+fn a_macos_app_bundle_without_its_helper_is_still_an_error() {
     let temp = tempfile::tempdir().unwrap();
-    let assets = temp.path().join("app/helpers");
-    write_helper_assets(&assets);
-    // A generation staged before helper assets existed (the backfill case).
-    let generation = fake_generation(&temp.path().join("runtime"), "1.0.0-00000001", 1);
+    let gui = temp.path().join("Ferryx.app/Contents/MacOS/ferryx");
+    write_exe(&gui, b"gui");
 
-    ensure_helper_assets(&generation, &assets).unwrap();
-
-    let staged = generation.join(HELPER_ASSETS_DIR);
-    assert_eq!(
-        fs::read(staged.join("x86_64-unknown-linux-gnu/ferryx-remote-helper")).unwrap(),
-        b"linux helper"
-    );
-    assert_eq!(
-        fs::read(staged.join("x86_64-pc-windows-msvc/ferryx-remote-helper.exe")).unwrap(),
-        b"windows helper"
-    );
-    // No temp dir is left behind next to the copy.
-    let mut names = dir_names(&generation);
-    names.retain(|name| name.contains(TMP_MARKER));
-    assert!(names.is_empty(), "leftover temp dirs: {names:?}");
-    // The staged daemon resolves its own copy, and a later app's assets never replace it.
-    assert_eq!(
-        helper_assets_dir_near(&generation.join(DAEMON_FILE_NAME)),
-        Some(staged.clone())
-    );
-    write_exe(
-        &assets.join("x86_64-unknown-linux-gnu/ferryx-remote-helper"),
-        b"other build",
-    );
-    ensure_helper_assets(&generation, &assets).unwrap();
-    assert_eq!(
-        fs::read(staged.join("x86_64-unknown-linux-gnu/ferryx-remote-helper")).unwrap(),
-        b"linux helper"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn staged_helper_binaries_stay_executable() {
-    use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir().unwrap();
-    let assets = temp.path().join("app/helpers");
-    write_helper_assets(&assets);
-    let binary = "x86_64-unknown-linux-gnu/ferryx-remote-helper";
-    fs::set_permissions(assets.join(binary), fs::Permissions::from_mode(0o755)).unwrap();
-    let generation = fake_generation(&temp.path().join("runtime"), "1.0.0-00000001", 1);
-
-    ensure_helper_assets(&generation, &assets).unwrap();
-
-    let mode = fs::metadata(generation.join(HELPER_ASSETS_DIR).join(binary))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o755);
-}
-
-#[test]
-fn a_missing_assets_source_leaves_no_partial_copy() {
-    let temp = tempfile::tempdir().unwrap();
-    let generation = fake_generation(&temp.path().join("runtime"), "1.0.0-00000001", 1);
-
-    let error = ensure_helper_assets(&generation, &temp.path().join("absent")).unwrap_err();
-
-    assert!(matches!(error, RuntimeStageError::Io { .. }));
-    assert_eq!(
-        dir_names(&generation),
-        vec![STAGED_AT_FILE.to_string(), DAEMON_FILE_NAME.to_string()]
-    );
+    assert!(matches!(
+        source_for_target(&gui, true).unwrap_err(),
+        RuntimeStageError::HelperMissing { .. }
+    ));
 }
 
 #[test]
@@ -550,7 +482,7 @@ mod macos_signature {
         let staged = stage_from(&root, &bundle_source(&helper), "1.0.0").unwrap();
 
         let staged_bundle = root.join(&staged.key).join(HELPER_BUNDLE_NAME);
-        verify_signature(&staged_bundle).unwrap();
+        verify_signature(&staged_bundle, &helper).unwrap();
         assert_eq!(
             fs::read(&staged.executable).unwrap(),
             fs::read(helper.join("Contents/MacOS").join(HELPER_EXECUTABLE)).unwrap()
@@ -573,7 +505,7 @@ mod macos_signature {
         flip_signed_byte(&staged.executable);
 
         assert!(matches!(
-            verify_signature(&staged_bundle),
+            verify_signature(&staged_bundle, &helper),
             Err(RuntimeStageError::SignatureInvalid { ref path, .. }) if *path == staged_bundle
         ));
     }
@@ -591,6 +523,199 @@ mod macos_signature {
         // No generation dir and no leftover temp dir: there is no fallback to anything unsigned.
         assert!(dir_names(&root).is_empty());
     }
+
+    /// An ad-hoc (dev) app shipping an ad-hoc helper at `<App>.app/Contents/Helpers`: real
+    /// `codesign -dvv` reports no team for either, so the team check admits it.
+    #[test]
+    fn an_ad_hoc_app_stages_its_ad_hoc_helper() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("Ferryx.app");
+        let helper = signed_helper(&app.join("Contents/Helpers"));
+        let gui = app.join("Contents/MacOS/ferryx");
+        fs::create_dir_all(gui.parent().unwrap()).unwrap();
+        fs::copy("/usr/bin/true", &gui).unwrap();
+        fs::copy(
+            helper.join("Contents/Info.plist"),
+            app.join("Contents/Info.plist"),
+        )
+        .unwrap();
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&app)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ad-hoc signing the test app failed");
+        let app_display = codesign_display(&app).unwrap().expect("signed app");
+        assert_eq!(team_identifier(&app_display), None);
+        let root = temp.path().join("runtime");
+
+        let staged = stage_from(&root, &macos_helper_source(&gui).unwrap(), "1.0.0").unwrap();
+
+        let staged_bundle = root.join(&staged.key).join(HELPER_BUNDLE_NAME);
+        let staged_display = codesign_display(&staged_bundle)
+            .unwrap()
+            .expect("signed copy");
+        assert_eq!(team_identifier(&staged_display), None);
+    }
+
+    /// An ad-hoc signed bare `ferryx-cli` with an adjacent ad-hoc signed `Ferryx Daemon.app`
+    /// stages the `.app` bundle (matching team None == None) and produces a launchd plist whose
+    /// `ProgramArguments[0]` points inside `Ferryx Daemon.app/Contents/MacOS/ferryx`.
+    #[test]
+    fn an_ad_hoc_bare_cli_stages_its_ad_hoc_adjacent_daemon_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let cli = bin_dir.join("ferryx-cli");
+        fs::copy("/usr/bin/true", &cli).unwrap();
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&cli)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ad-hoc signing the test CLI failed");
+        signed_helper(&bin_dir);
+        let root = temp.path().join("runtime");
+
+        let staged = stage_runtime(&root, &cli).unwrap();
+        assert!(
+            staged.executable.ends_with(
+                Path::new(HELPER_BUNDLE_NAME)
+                    .join("Contents/MacOS")
+                    .join(HELPER_EXECUTABLE)
+            ),
+            "expected staged bundle executable, got {}",
+            staged.executable.display()
+        );
+        assert_eq!(
+            macos_tcc_identity_for_staged_executable(&staged.executable),
+            MacosTccIdentity::Bundle {
+                bundle_id: MACOS_DAEMON_BUNDLE_ID
+            }
+        );
+
+        let plist = crate::daemon::launchd::generate_launchd_plist(
+            &format!("com.ferryx.daemon.{}", staged.key),
+            &staged.executable.to_string_lossy(),
+            temp.path(),
+            true,
+        );
+        let args = crate::daemon::launchd::plist_program_arguments(&plist).unwrap();
+        assert_eq!(args[0], staged.executable.to_string_lossy());
+        assert!(
+            args[0].ends_with("/Ferryx Daemon.app/Contents/MacOS/ferryx"),
+            "launchd ProgramArguments[0] must point into Ferryx Daemon.app: {args:?}"
+        );
+    }
+}
+
+#[test]
+fn team_identifier_reads_codesign_display_output() {
+    let developer_id = "Identifier=com.ferryx.app.daemon\nFormat=app bundle with Mach-O thin (arm64)\nAuthority=Developer ID Application: Indo Yoon (5DUM8WPB4C)\nTeamIdentifier=5DUM8WPB4C\n";
+    let ad_hoc = "Identifier=com.ferryx.app.daemon\nSignature=adhoc\nTeamIdentifier=not set\n";
+    assert_eq!(team_identifier(developer_id), Some("5DUM8WPB4C"));
+    assert_eq!(team_identifier(ad_hoc), None);
+    assert_eq!(team_identifier("Identifier=x\n"), None);
+    assert_eq!(team_identifier("TeamIdentifier=\n"), None);
+}
+
+/// A helper laid out exactly as the release ships it, found through [`macos_helper_source`].
+fn shipped_helper_source(root: &Path) -> (PathBuf, PathBuf) {
+    let app = root.join("Ferryx.app");
+    let gui = app.join("Contents/MacOS/ferryx");
+    write_exe(&gui, b"gui");
+    let helper = app.join("Contents/Helpers").join(HELPER_BUNDLE_NAME);
+    write_exe(
+        &helper.join("Contents/MacOS").join(HELPER_EXECUTABLE),
+        b"helper exe",
+    );
+    match macos_helper_source(&gui).unwrap() {
+        StageSource::Bundle { bundle, .. } => (app, bundle),
+        other => panic!("expected a bundle source, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_shipping_app_is_found_from_the_stagers_helper_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, helper) = shipped_helper_source(temp.path());
+
+    assert_eq!(shipping_app_bundle(&helper), Some(app.as_path()));
+    // Any other layout names no app, so its team reads as none.
+    let not_an_app = temp.path().join("Ferryx/Contents/Helpers");
+    let other_layouts = [
+        temp.path().join(HELPER_BUNDLE_NAME),
+        app.join("Contents/Resources").join(HELPER_BUNDLE_NAME),
+        not_an_app.join(HELPER_BUNDLE_NAME),
+    ];
+    for path in other_layouts {
+        assert_eq!(shipping_app_bundle(&path), None, "{}", path.display());
+    }
+}
+
+fn team_display(team: Option<&str>) -> String {
+    let team = team.unwrap_or("not set");
+    format!("Identifier=x\nTeamIdentifier={team}\n")
+}
+
+/// `codesign -dvv` stand-in: the staged copy and the shipping app answer with their team; every
+/// other path is unsigned, so a lookup at the wrong depth reads as no team.
+fn describe_with(
+    staged: PathBuf,
+    staged_team: Option<&'static str>,
+    app: PathBuf,
+    app_team: Option<&'static str>,
+) -> impl Fn(&Path) -> Result<Option<String>, RuntimeStageError> {
+    move |path: &Path| {
+        let team = if path == staged {
+            staged_team
+        } else if path == app {
+            app_team
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(team_display(team)))
+    }
+}
+
+#[test]
+fn the_team_check_reads_the_shipping_app_and_refuses_a_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, helper) = shipped_helper_source(temp.path());
+    let staged = temp.path().join("runtime/key").join(HELPER_BUNDLE_NAME);
+    let team = Some("5DUM8WPB4C");
+    let check = |staged_team, app_team| {
+        let describe = describe_with(staged.clone(), staged_team, app.clone(), app_team);
+        verify_same_team(&staged, &helper, describe)
+    };
+
+    // Passes only if the app's team is read from the shipping app itself.
+    check(team, team).unwrap();
+    check(None, None).unwrap();
+    for (staged_team, app_team) in [(team, None), (None, team), (team, Some("AAAAAAAAAA"))] {
+        assert!(matches!(
+            check(staged_team, app_team),
+            Err(RuntimeStageError::SignatureInvalid { ref path, .. }) if *path == staged
+        ));
+    }
+    // A staged copy codesign cannot describe is refused outright.
+    let error = verify_same_team(&staged, &helper, |_: &Path| Ok(None)).unwrap_err();
+    assert!(matches!(error, RuntimeStageError::SignatureInvalid { .. }));
+}
+
+#[test]
+fn only_the_apps_own_team_may_be_staged() {
+    assert_eq!(
+        check_same_team(Some("5DUM8WPB4C"), Some("5DUM8WPB4C")),
+        Ok(())
+    );
+    // Dev: an ad-hoc app stages an ad-hoc runtime.
+    assert_eq!(check_same_team(None, None), Ok(()));
+    let foreign = check_same_team(Some("5DUM8WPB4C"), Some("AAAAAAAAAA")).unwrap_err();
+    assert!(foreign.contains("AAAAAAAAAA") && foreign.contains("5DUM8WPB4C"));
+    // A Developer ID app never stages an ad-hoc daemon, whose TCC grants a later build loses.
+    assert!(check_same_team(Some("5DUM8WPB4C"), None).is_err());
+    assert!(check_same_team(None, Some("5DUM8WPB4C")).is_err());
 }
 
 fn write_bundled_mhc(mhc: &Path, marker: &[u8]) -> PathBuf {
@@ -707,14 +832,126 @@ fn ffmpeg_copy_set_selects_only_ffmpeg_libraries_per_platform() {
 fn ffmpeg_sources_follow_the_install_and_staged_layouts() {
     let mac = ffmpeg_source_candidates(Path::new("/A.app/Contents/MacOS/ferryx"), "macos");
     assert_eq!(mac[0], Path::new("/A.app/Contents/MacOS/../Frameworks"));
+    assert_eq!(
+        mac.last().map(PathBuf::as_path),
+        Some(Path::new("/A.app/Contents/MacOS/ffmpeg"))
+    );
+    let mac_cli =
+        ffmpeg_source_candidates(Path::new("/Users/demo/.ferryx/bin/ferryx-cli"), "macos");
+    assert!(
+        mac_cli.contains(&PathBuf::from("/Users/demo/.ferryx/bin/ffmpeg")),
+        "macOS bare CLI must search adjacent ffmpeg/ dir: {mac_cli:?}"
+    );
     let linux = ffmpeg_source_candidates(Path::new("/usr/bin/ferryx"), "linux");
     assert_eq!(linux[0], Path::new("/usr/bin/../lib/Ferryx/ffmpeg"));
+    assert_eq!(linux[1], Path::new("/usr/bin/ffmpeg"));
     // Forward slashes parse on every host, so this runs on Unix too.
     let windows = ffmpeg_source_candidates(Path::new("C:/Ferryx/ferryx.exe"), "windows");
     assert_eq!(windows, vec![PathBuf::from("C:/Ferryx")]);
     let windows_staged =
         ffmpeg_source_candidates(Path::new("C:/rt/k/ferryx-daemon.exe"), "windows");
     assert_eq!(windows_staged, vec![PathBuf::from("C:/rt/k")]);
+}
+
+#[cfg(feature = "remote-desktop")]
+#[test]
+fn macos_bare_cli_stages_adjacent_ffmpeg_and_tolerates_missing_ffmpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    let install_bin = dir.path().join("bin");
+    let install_ffmpeg = install_bin.join(FFMPEG_DIR);
+    fs::create_dir_all(&install_ffmpeg).unwrap();
+    let cli = install_bin.join("ferryx-cli");
+    write_exe(&cli, b"macos bare cli release binary");
+    for name in [
+        "libavcodec.63.dylib",
+        "libavutil.61.dylib",
+        "libother.dylib",
+    ] {
+        fs::write(install_ffmpeg.join(name), name).unwrap();
+    }
+
+    let root = dir.path().join("daemon-runtime");
+    let staged = stage_from(
+        &root,
+        &StageSource::File {
+            executable: cli.clone(),
+            file_name: DAEMON_FILE_NAME.to_string(),
+        },
+        "2026.1217.0",
+    )
+    .unwrap();
+    let generation = root.join(&staged.key);
+    stage_ffmpeg_for_os(&generation, &[cli], &staged.key, "macos");
+    assert_eq!(
+        dir_names(&generation.join(FFMPEG_DIR)),
+        vec!["libavcodec.63.dylib", "libavutil.61.dylib"]
+    );
+
+    // Re-staging from the staged bare-CLI binary itself also finds its `<generation>/ffmpeg/`.
+    let second_root = dir.path().join("daemon-runtime-2");
+    let restaged = stage_from(
+        &second_root,
+        &StageSource::File {
+            executable: staged.executable.clone(),
+            file_name: DAEMON_FILE_NAME.to_string(),
+        },
+        "2026.1217.0",
+    )
+    .unwrap();
+    let second_generation = second_root.join(&restaged.key);
+    stage_ffmpeg_for_os(
+        &second_generation,
+        &[staged.executable],
+        &restaged.key,
+        "macos",
+    );
+    assert_eq!(
+        dir_names(&second_generation.join(FFMPEG_DIR)),
+        vec!["libavcodec.63.dylib", "libavutil.61.dylib"]
+    );
+
+    // A bare macOS CLI without an adjacent `ffmpeg/` dir still stages cleanly with no `ffmpeg/` dir.
+    let bare_no_ffmpeg_dir = dir.path().join("bare-no-ffmpeg");
+    let bare_cli = bare_no_ffmpeg_dir.join("ferryx-cli");
+    write_exe(&bare_cli, b"macos headless cli without ffmpeg");
+    let third_root = dir.path().join("daemon-runtime-3");
+    let bare_staged = stage_from(
+        &third_root,
+        &StageSource::File {
+            executable: bare_cli.clone(),
+            file_name: DAEMON_FILE_NAME.to_string(),
+        },
+        "2026.1217.0",
+    )
+    .unwrap();
+    let third_generation = third_root.join(&bare_staged.key);
+    stage_ffmpeg_for_os(&third_generation, &[bare_cli], &bare_staged.key, "macos");
+    assert!(!third_generation.join(FFMPEG_DIR).exists());
+}
+
+#[cfg(all(unix, feature = "remote-desktop"))]
+#[test]
+fn macos_symlinked_cli_stages_canonical_adjacent_ffmpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    let libexec = dir.path().join("libexec");
+    let libexec_ffmpeg = libexec.join(FFMPEG_DIR);
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&libexec_ffmpeg).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+
+    let real_cli = libexec.join("ferryx-cli");
+    write_exe(&real_cli, b"homebrew libexec ferryx-cli");
+    fs::write(libexec_ffmpeg.join("libavcodec.63.dylib"), b"dylib").unwrap();
+    let symlink_cli = bin.join("ferryx-cli");
+    std::os::unix::fs::symlink(&real_cli, &symlink_cli).unwrap();
+
+    let generation = dir.path().join("gen");
+    fs::create_dir_all(&generation).unwrap();
+    stage_ffmpeg_for_os(&generation, &[symlink_cli], "k", "macos");
+    assert_eq!(
+        dir_names(&generation.join(FFMPEG_DIR)),
+        vec!["libavcodec.63.dylib"]
+    );
 }
 
 #[cfg(feature = "remote-desktop")]
@@ -746,98 +983,6 @@ fn ffmpeg_libraries_land_in_the_generation_layout() {
     fs::write(&dll, "dll").unwrap();
     ensure_ffmpeg(&windows_generation, &[dll], "windows").unwrap();
     assert!(windows_generation.join("avcodec-62.dll").is_file());
-}
-
-fn write_keeper_payload(dir: &Path, bytes: &[u8]) {
-    let keeper = dir.join("ferryx-ptykeeper");
-    write_exe(&keeper, bytes);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&keeper, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    fs::write(dir.join("keeper.json"), b"{}").unwrap();
-}
-
-#[test]
-fn keeper_payload_is_found_next_to_the_app_the_helper_and_a_generation() {
-    let temp = tempfile::tempdir().unwrap();
-    let app = temp.path().join("Ferryx.app/Contents");
-    write_keeper_payload(&app.join("Resources/keeper"), b"keeper");
-    write_exe(&app.join("MacOS/ferryx"), b"gui");
-    write_exe(
-        &app.join("Helpers/Ferryx Daemon.app/Contents/MacOS/ferryx"),
-        b"helper",
-    );
-    // The GUI executable and the packaged daemon helper both resolve the app's payload.
-    assert_eq!(
-        keeper_payload_near(&app.join("MacOS/ferryx")).map(|dir| fs::canonicalize(dir).unwrap()),
-        Some(fs::canonicalize(app.join("Resources/keeper")).unwrap())
-    );
-    let helper = app.join("Helpers/Ferryx Daemon.app/Contents/MacOS/ferryx");
-    assert_eq!(
-        keeper_payload_near(&helper).map(|dir| fs::canonicalize(dir).unwrap()),
-        Some(fs::canonicalize(app.join("Resources/keeper")).unwrap())
-    );
-    // A staged generation's helper resolves the generation's own copy.
-    let generation = temp.path().join("runtime/1.0.0-00000001");
-    write_keeper_payload(&generation.join(KEEPER_PAYLOAD_DIR), b"staged");
-    let staged = generation.join("Ferryx Daemon.app/Contents/MacOS/ferryx");
-    write_exe(&staged, b"staged helper");
-    assert_eq!(
-        keeper_payload_near(&staged).map(|dir| fs::canonicalize(dir).unwrap()),
-        Some(fs::canonicalize(generation.join(KEEPER_PAYLOAD_DIR)).unwrap())
-    );
-    // A binary with no payload anywhere near it has none.
-    assert_eq!(keeper_payload_near(&temp.path().join("bare/ferryx")), None);
-}
-
-#[test]
-fn keeper_payload_is_copied_into_a_generation_and_never_overwritten() {
-    let temp = tempfile::tempdir().unwrap();
-    let payload = temp.path().join("app/keeper");
-    write_keeper_payload(&payload, b"keeper v1");
-    // A generation staged before the keeper was copied (the 2026.1124.1 layout).
-    let generation = fake_generation(&temp.path().join("runtime"), "1.0.0-00000001", 1);
-
-    ensure_keeper_payload(&generation, &payload).unwrap();
-
-    let staged = generation.join(KEEPER_PAYLOAD_DIR);
-    assert_eq!(
-        fs::read(staged.join("ferryx-ptykeeper")).unwrap(),
-        b"keeper v1"
-    );
-    assert!(staged.join("keeper.json").is_file());
-    let mut names = dir_names(&generation);
-    names.retain(|name| name.contains(TMP_MARKER));
-    assert!(names.is_empty(), "leftover temp dirs: {names:?}");
-    // A later app's payload never replaces the generation's copy.
-    write_keeper_payload(&payload, b"keeper v2");
-    ensure_keeper_payload(&generation, &payload).unwrap();
-    assert_eq!(
-        fs::read(staged.join("ferryx-ptykeeper")).unwrap(),
-        b"keeper v1"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn staged_keeper_stays_executable() {
-    use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir().unwrap();
-    let payload = temp.path().join("app/keeper");
-    write_keeper_payload(&payload, b"keeper");
-    let generation = fake_generation(&temp.path().join("runtime"), "1.0.0-00000001", 1);
-    ensure_keeper_payload(&generation, &payload).unwrap();
-    let mode = fs::metadata(generation.join(KEEPER_PAYLOAD_DIR).join("ferryx-ptykeeper"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_ne!(
-        mode & 0o111,
-        0,
-        "staged keeper lost its execute bits: {mode:o}"
-    );
 }
 
 #[test]
@@ -942,4 +1087,335 @@ fn gc_keeps_legacy_windows_ferryx_exe_generation_used_by_process_or_task() {
     assert_eq!(removed, vec!["1.0.0-00000003".to_string()]);
     assert!(running.is_dir() && registered.is_dir());
     assert!(!unused.exists());
+}
+
+#[test]
+fn a_macos_cli_with_adjacent_daemon_bundle_stages_the_bundle_and_launchd_plist_points_into_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join(".local/bin");
+    let cli = bin_dir.join("ferryx-cli");
+    write_exe(&cli, b"bare cli binary");
+    let bundle = bin_dir.join(HELPER_BUNDLE_NAME);
+    let bundle_exe = bundle.join("Contents/MacOS").join(HELPER_EXECUTABLE);
+    write_exe(&bundle_exe, b"daemon bundle exe");
+    fs::write(bundle.join("Contents/Info.plist"), b"plist").unwrap();
+
+    // macOS picks the adjacent Ferryx Daemon.app bundle; non-macOS stays single-file.
+    let source = source_for_target(&cli, true).unwrap();
+    assert_eq!(
+        source,
+        StageSource::Bundle {
+            bundle: bundle.clone(),
+            executable: bundle_exe.clone(),
+        }
+    );
+    assert!(source.is_bundle());
+    assert_eq!(source_for_target(&cli, false).unwrap(), file_source(&cli));
+
+    // Off macOS there is no codesign binary to check, so test full bundle staging + plist + ffmpeg
+    // sidecar placement here (on macOS, `macos_signature::an_ad_hoc_bare_cli_stages_its_ad_hoc_adjacent_daemon_bundle`
+    // covers the real codesign path).
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let ffmpeg_dir = bin_dir.join("ffmpeg");
+    fs::create_dir_all(&ffmpeg_dir).unwrap();
+    fs::write(ffmpeg_dir.join("libavcodec.63.dylib"), b"dylib").unwrap();
+
+    let root = temp.path().join("runtime");
+    let staged = stage_from_with_signer(&root, &source, "2026.1216.1", Some(&cli)).unwrap();
+    let expected_suffix = Path::new(HELPER_BUNDLE_NAME)
+        .join("Contents/MacOS")
+        .join(HELPER_EXECUTABLE);
+    assert!(staged.executable.ends_with(&expected_suffix));
+    assert_eq!(fs::read(&staged.executable).unwrap(), b"daemon bundle exe");
+    assert_eq!(
+        macos_tcc_identity_for_staged_executable(&staged.executable),
+        MacosTccIdentity::Bundle {
+            bundle_id: MACOS_DAEMON_BUNDLE_ID
+        }
+    );
+
+    // Stage the sibling ffmpeg/ beside the generation dir so `@executable_path/../../../ffmpeg`
+    // inside Ferryx Daemon.app/Contents/MacOS/ferryx resolves it.
+    #[cfg(feature = "remote-desktop")]
+    {
+        let generation_dir = root.join(&staged.key);
+        stage_ffmpeg_for_os(
+            &generation_dir,
+            std::slice::from_ref(&cli),
+            &staged.key,
+            "macos",
+        );
+        assert_eq!(
+            fs::read(generation_dir.join("ffmpeg/libavcodec.63.dylib")).unwrap(),
+            b"dylib"
+        );
+    }
+
+    // Launchd plist ProgramArguments[0] must point into the staged Ferryx Daemon.app bundle.
+    let plist = crate::daemon::launchd::generate_launchd_plist(
+        &format!("com.ferryx.daemon.{}", staged.key),
+        &staged.executable.to_string_lossy(),
+        temp.path(),
+        true,
+    );
+    let args = crate::daemon::launchd::plist_program_arguments(&plist).unwrap();
+    assert_eq!(args[0], staged.executable.to_string_lossy());
+    // Compare path components, not a literal with forward slashes: this runs off macOS too, where
+    // the staged path uses the platform separator.
+    assert!(
+        Path::new(&args[0]).ends_with(&expected_suffix),
+        "plist must point into Ferryx Daemon.app: {args:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_macos_symlinked_cli_resolves_its_adjacent_daemon_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join(".local/bin");
+    let cli = install_dir.join("ferryx-cli");
+    write_exe(&cli, b"cli");
+    let bundle = install_dir.join(HELPER_BUNDLE_NAME);
+    let bundle_exe = bundle.join("Contents/MacOS").join(HELPER_EXECUTABLE);
+    write_exe(&bundle_exe, b"daemon");
+    fs::write(bundle.join("Contents/Info.plist"), b"plist").unwrap();
+
+    let alias_dir = temp.path().join("usr/local/bin");
+    fs::create_dir_all(&alias_dir).unwrap();
+    let alias = alias_dir.join("ferryx-cli");
+    std::os::unix::fs::symlink(&cli, &alias).unwrap();
+
+    let source = source_for_target(&alias, true).unwrap();
+    let canonical_bundle = fs::canonicalize(&bundle).unwrap();
+    let canonical_exe = canonical_bundle
+        .join("Contents/MacOS")
+        .join(HELPER_EXECUTABLE);
+    assert_eq!(
+        source,
+        StageSource::Bundle {
+            bundle: canonical_bundle,
+            executable: canonical_exe,
+        }
+    );
+}
+
+#[test]
+fn an_incomplete_adjacent_daemon_bundle_beside_a_macos_cli_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join("bin");
+    let cli = bin_dir.join("ferryx-cli");
+    write_exe(&cli, b"cli");
+    let bundle = bin_dir.join(HELPER_BUNDLE_NAME);
+    // Missing Info.plist
+    write_exe(
+        &bundle.join("Contents/MacOS").join(HELPER_EXECUTABLE),
+        b"exe",
+    );
+    assert!(matches!(
+        source_for_target(&cli, true).unwrap_err(),
+        RuntimeStageError::HelperMissing { ref path } if *path == bundle
+    ));
+
+    // Missing executable, Info.plist present
+    fs::remove_file(bundle.join("Contents/MacOS").join(HELPER_EXECUTABLE)).unwrap();
+    fs::write(bundle.join("Contents/Info.plist"), b"plist").unwrap();
+    assert!(matches!(
+        source_for_target(&cli, true).unwrap_err(),
+        RuntimeStageError::HelperMissing { ref path } if *path == bundle
+    ));
+}
+
+#[test]
+fn bare_staged_executable_is_classified_as_path_based_tcc_identity() {
+    let bare = Path::new(
+        "/Users/u/Library/Application Support/Ferryx/daemon-runtime/2026.1216.1-deadbeef/ferryx",
+    );
+    let bare_id = macos_tcc_identity_for_staged_executable(bare);
+    assert_eq!(
+        bare_id,
+        MacosTccIdentity::PathBased {
+            executable: bare.to_path_buf(),
+        }
+    );
+    assert_eq!(bare_id.report_label(), "path-based");
+    assert!(bare_id.warning().is_some());
+
+    let bundled = Path::new(
+        "/Users/u/Library/Application Support/Ferryx/daemon-runtime/2026.1216.1-deadbeef/Ferryx Daemon.app/Contents/MacOS/ferryx",
+    );
+    let bundled_id = macos_tcc_identity_for_staged_executable(bundled);
+    assert_eq!(
+        bundled_id,
+        MacosTccIdentity::Bundle {
+            bundle_id: MACOS_DAEMON_BUNDLE_ID,
+        }
+    );
+    assert_eq!(
+        bundled_id.report_label(),
+        format!("bundle:{MACOS_DAEMON_BUNDLE_ID}")
+    );
+    assert_eq!(bundled_id.warning(), None);
+}
+
+#[test]
+fn single_tcc_classifier_handles_source_prediction_and_generation_lookup() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Adjacent Ferryx Daemon.app -> Bundle prediction through the single classifier.
+    let bundled_bin = temp.path().join("bundled-bin");
+    let bundled_cli = bundled_bin.join("ferryx-cli");
+    write_exe(&bundled_cli, b"cli");
+    let adjacent_bundle = bundled_bin.join(HELPER_BUNDLE_NAME);
+    write_exe(
+        &adjacent_bundle
+            .join("Contents/MacOS")
+            .join(HELPER_EXECUTABLE),
+        b"daemon",
+    );
+    fs::write(adjacent_bundle.join("Contents/Info.plist"), b"plist").unwrap();
+    assert_eq!(
+        macos_tcc_identity_for_source_executable(&bundled_cli).unwrap(),
+        MacosTccIdentity::Bundle {
+            bundle_id: MACOS_DAEMON_BUNDLE_ID,
+        }
+    );
+
+    // Bare CLI without adjacent bundle -> PathBased prediction through the same classifier.
+    let bare_bin = temp.path().join("bare-bin");
+    let bare_cli = bare_bin.join("ferryx-cli");
+    write_exe(&bare_cli, b"cli");
+    assert_eq!(
+        macos_tcc_identity_for_source_executable(&bare_cli).unwrap(),
+        MacosTccIdentity::PathBased {
+            executable: bare_cli.clone(),
+        }
+    );
+
+    // Generation lookup resolves bundled vs bare staged executables and rejects traversal keys.
+    let root = temp.path().join("daemon-runtime");
+    let bare_gen_exe = root.join("2026.1201.1-11111111").join(DAEMON_FILE_NAME);
+    write_exe(&bare_gen_exe, b"bare staged");
+    let bundle_gen_exe = root
+        .join("2026.1216.1-22222222")
+        .join(HELPER_BUNDLE_NAME)
+        .join("Contents/MacOS")
+        .join(HELPER_EXECUTABLE);
+    write_exe(&bundle_gen_exe, b"bundle staged");
+
+    let resolved_bare = staged_executable_for_generation(&root, "2026.1201.1-11111111").unwrap();
+    assert_eq!(resolved_bare, bare_gen_exe);
+    assert_eq!(
+        macos_tcc_identity_for_staged_executable(&resolved_bare),
+        MacosTccIdentity::PathBased {
+            executable: bare_gen_exe,
+        }
+    );
+    let resolved_bundle = staged_executable_for_generation(&root, "2026.1216.1-22222222").unwrap();
+    assert_eq!(resolved_bundle, bundle_gen_exe);
+    assert_eq!(
+        macos_tcc_identity_for_staged_executable(&resolved_bundle),
+        MacosTccIdentity::Bundle {
+            bundle_id: MACOS_DAEMON_BUNDLE_ID,
+        }
+    );
+    assert_eq!(staged_executable_for_generation(&root, "../escape"), None);
+    assert_eq!(staged_executable_for_generation(&root, "a/b"), None);
+    assert_eq!(staged_executable_for_generation(&root, ""), None);
+}
+
+#[test]
+fn the_team_check_reads_the_shipping_cli_for_adjacent_daemon_bundle_and_refuses_a_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join("bin");
+    let cli = bin_dir.join("ferryx-cli");
+    write_exe(&cli, b"cli");
+    let bundle = bin_dir.join(HELPER_BUNDLE_NAME);
+    write_exe(
+        &bundle.join("Contents/MacOS").join(HELPER_EXECUTABLE),
+        b"exe",
+    );
+    fs::write(bundle.join("Contents/Info.plist"), b"plist").unwrap();
+    let staged = temp
+        .path()
+        .join("runtime/2026.1216.1-deadbeef")
+        .join(HELPER_BUNDLE_NAME);
+
+    // shipping_signer resolves the sibling CLI both with and without an explicit invoking_exe.
+    assert_eq!(
+        shipping_signer(&bundle, Some(&cli)).as_deref(),
+        Some(cli.as_path())
+    );
+    assert_eq!(
+        shipping_signer(&bundle, None).as_deref(),
+        Some(cli.as_path())
+    );
+
+    let describe = |cli_out: Option<&str>, staged_out: Option<&str>| {
+        let cli = cli.clone();
+        let staged = staged.clone();
+        let cli_out = cli_out.map(str::to_string);
+        let staged_out = staged_out.map(str::to_string);
+        move |path: &Path| {
+            if path == cli {
+                Ok(cli_out.clone())
+            } else if path == staged {
+                Ok(staged_out.clone())
+            } else {
+                panic!("unexpected codesign -dvv path: {}", path.display());
+            }
+        }
+    };
+
+    // Matching Developer ID team between ferryx-cli and Ferryx Daemon.app passes.
+    verify_same_team_with_signer(
+        &staged,
+        &bundle,
+        Some(&cli),
+        describe(
+            Some("TeamIdentifier=5DUM8WPB4C\n"),
+            Some("TeamIdentifier=5DUM8WPB4C\n"),
+        ),
+    )
+    .unwrap();
+
+    // Matching ad-hoc (TeamIdentifier=not set) passes.
+    verify_same_team_with_signer(
+        &staged,
+        &bundle,
+        Some(&cli),
+        describe(
+            Some("TeamIdentifier=not set\n"),
+            Some("TeamIdentifier=not set\n"),
+        ),
+    )
+    .unwrap();
+
+    // Foreign team, Developer-ID CLI with ad-hoc bundle, and ad-hoc CLI with Developer-ID bundle
+    // are all refused.
+    for (cli_out, staged_out) in [
+        (
+            Some("TeamIdentifier=5DUM8WPB4C\n"),
+            Some("TeamIdentifier=OTHERTEAM1\n"),
+        ),
+        (
+            Some("TeamIdentifier=5DUM8WPB4C\n"),
+            Some("TeamIdentifier=not set\n"),
+        ),
+        (
+            Some("TeamIdentifier=not set\n"),
+            Some("TeamIdentifier=5DUM8WPB4C\n"),
+        ),
+    ] {
+        assert!(matches!(
+            verify_same_team_with_signer(
+                &staged,
+                &bundle,
+                Some(&cli),
+                describe(cli_out, staged_out)
+            ),
+            Err(RuntimeStageError::SignatureInvalid { .. })
+        ));
+    }
 }

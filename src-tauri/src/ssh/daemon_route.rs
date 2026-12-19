@@ -1,0 +1,521 @@
+//! Routes a new SSH session to the target's own Ferryx daemon (todo 4 of
+//! `remove-ssh-remote-helper`).
+//!
+//! The decision is the [`crate::ssh::daemon_probe`] result. `Daemon` continues: the desktop
+//! pairs with that daemon over an SSH forward and opens the session there as a paired session.
+//! `NotInstalled` and `Incompatible` install the desktop's own `ferryx-cli` release with no
+//! account (`ipc::ssh::install_ferryx_daemon`), start its service, probe again and continue.
+//! `service install` never stops a running daemon, so after upgrading the CLI over an older
+//! daemon the probe reads the new CLI while that daemon keeps serving; `remote ssh-grant` then
+//! reports the two versions and the link fails as `SSH_DAEMON_UPGRADE_REQUIRED` with
+//! `{runningVersion, installedVersion}`, leaving the old daemon and its sessions running.
+//! Nothing here installs or starts the remote helper. Persisted descriptors that already name a
+//! helper location are restored through the helper bridge elsewhere and never reach this module.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::ipc::error::{IpcError, IpcErrorCode};
+use crate::paired_host::inventory::HostView;
+use crate::paired_host::service::{PairedHostService, ServiceError};
+use crate::paired_host::ssh_forward::SshDaemonIdentity;
+use crate::ssh::daemon_probe::DaemonProbe;
+use crate::ssh::runtime::RemoteExecutor;
+use crate::ssh::SshHost;
+
+/// The target has no `ferryx-cli` this desktop can drive (todo 5 installs one).
+#[cfg(any(feature = "desktop", test))]
+pub(crate) const SSH_DAEMON_NOT_INSTALLED: &str = "SSH_DAEMON_NOT_INSTALLED";
+/// The target's `ferryx-cli` predates the identity fields and must be upgraded (todo 5).
+pub(crate) const SSH_DAEMON_UPGRADE_REQUIRED: &str = "SSH_DAEMON_UPGRADE_REQUIRED";
+
+#[cfg(any(feature = "desktop", test))]
+pub(crate) fn not_installed_error(host_id: &str) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Custom(SSH_DAEMON_NOT_INSTALLED.into()),
+        format!("Ferryx is not installed on SSH host '{host_id}'"),
+    )
+    .with_details(serde_json::json!({ "hostId": host_id }))
+}
+
+#[cfg(any(feature = "desktop", test))]
+pub(crate) fn upgrade_required_error(host_id: &str, version: Option<&str>) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Custom(SSH_DAEMON_UPGRADE_REQUIRED.into()),
+        format!("Ferryx on SSH host '{host_id}' must be upgraded"),
+    )
+    .with_details(serde_json::json!({ "hostId": host_id, "version": version }))
+}
+
+/// Whether a link failure means the target daemon is not running, as opposed to a trust or
+/// transport failure: `ferryx-cli remote ssh-grant` exits `SSH_GRANT_EXIT_NO_DAEMON` when
+/// nothing listens on the daemon socket, and the link reports that as its error code.
+pub(crate) fn is_daemon_absent(error: &IpcError) -> bool {
+    error.code
+        == IpcErrorCode::Custom(crate::paired_host::ssh_forward::SSH_DAEMON_NOT_RUNNING.into())
+}
+
+/// `Ok` when the probe found an attach-capable daemon; the typed todo 5 refusals otherwise.
+#[cfg(any(feature = "desktop", test))]
+pub(crate) fn require_daemon(host_id: &str, probe: DaemonProbe) -> Result<(), IpcError> {
+    match probe {
+        DaemonProbe::Daemon { .. } => Ok(()),
+        DaemonProbe::NotInstalled => Err(not_installed_error(host_id)),
+        DaemonProbe::Incompatible { version } => {
+            Err(upgrade_required_error(host_id, version.as_deref()))
+        }
+    }
+}
+
+/// Resolves the probe into a linked daemon. A target without an attach-capable `ferryx-cli`
+/// (`NotInstalled`, or `Incompatible` from an older CLI) gets one `install` and a second probe;
+/// a target still without one after that is `SSH_NODE_INSTALL_FAILED` at stage `verify`. The
+/// daemon is started once when the first link attempt finds none. `probe`, `install`, `link`
+/// and `start_daemon` are seams; production passes the SSH probe, `install_ferryx_daemon`,
+/// `link_unpaired_ssh_host` and `ferryx-cli service install`.
+pub(crate) async fn route_with<T, P, PF, I, IF, L, LF, S, SF>(
+    host_id: &str,
+    mut probe: P,
+    install: I,
+    mut link: L,
+    start_daemon: S,
+) -> Result<T, IpcError>
+where
+    P: FnMut() -> PF,
+    PF: Future<Output = Result<DaemonProbe, IpcError>>,
+    I: FnOnce() -> IF,
+    IF: Future<Output = Result<(), IpcError>>,
+    L: FnMut(SshDaemonIdentity) -> LF,
+    LF: Future<Output = Result<T, IpcError>>,
+    S: FnOnce() -> SF,
+    SF: Future<Output = Result<(), IpcError>>,
+{
+    let mut found = probe().await?;
+    if !matches!(found, DaemonProbe::Daemon { .. }) {
+        install().await?;
+        found = probe().await?;
+    }
+    let identity = match found {
+        DaemonProbe::NotInstalled => return Err(install_unverified(host_id, None)),
+        DaemonProbe::Incompatible { version } => {
+            return Err(install_unverified(host_id, version.as_deref()))
+        }
+        DaemonProbe::Daemon {
+            machine_id,
+            attach_public_key,
+            gateway_port,
+            ..
+        } => SshDaemonIdentity {
+            machine_id,
+            attach_public_key,
+            gateway_port,
+        },
+    };
+    match link(identity.clone()).await {
+        Err(error) if is_daemon_absent(&error) => {
+            start_daemon().await?;
+            link(identity).await
+        }
+        result => result,
+    }
+}
+
+/// The install ran but the target still has no attach-capable `ferryx-cli` on the probe path.
+fn install_unverified(host_id: &str, version: Option<&str>) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Custom(crate::ipc::ssh::SSH_NODE_INSTALL_FAILED.into()),
+        format!("Installing Ferryx on SSH host '{host_id}' did not produce a usable ferryx-cli"),
+    )
+    .with_details(serde_json::json!({
+        "stage": "verify",
+        "exitCode": null,
+        "stderrTail": "",
+        "hostId": host_id,
+        "version": version,
+    }))
+}
+
+/// Install phase (`installing`, `starting`) per SSH host id while an install runs in this
+/// process; read by the desktop's "Installing Ferryx" pane state.
+static INSTALL_PROGRESS: LazyLock<Mutex<HashMap<String, &'static str>>> =
+    LazyLock::new(Default::default);
+/// One install at a time per host: panes opened together wait for the first install.
+static INSTALL_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// The running install phase for `host_id`, if any.
+pub(crate) fn install_progress(host_id: &str) -> Option<&'static str> {
+    INSTALL_PROGRESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(host_id)
+        .copied()
+}
+
+struct ProgressEntry<'a>(&'a str);
+
+impl ProgressEntry<'_> {
+    fn set(&self, phase: &'static str) {
+        INSTALL_PROGRESS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(self.0.to_string(), phase);
+    }
+}
+
+impl Drop for ProgressEntry<'_> {
+    fn drop(&mut self) {
+        INSTALL_PROGRESS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(self.0);
+    }
+}
+
+/// Installs Ferryx on `host` unless a concurrent route already did while this one waited.
+async fn install(host: &SshHost) -> Result<(), IpcError> {
+    let lock = INSTALL_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(host.id.clone())
+        .or_default()
+        .clone();
+    let _held = lock.lock().await;
+    if matches!(
+        crate::ssh::daemon_probe::probe(host).await,
+        Ok(DaemonProbe::Daemon { .. })
+    ) {
+        return Ok(());
+    }
+    let entry = ProgressEntry(&host.id);
+    crate::ipc::ssh::install_ferryx_daemon(host, |phase| entry.set(phase)).await
+}
+
+/// Probes `host`, installs Ferryx there when it has none, and pairs with its daemon over an SSH
+/// forward. The returned row is the paired host the session is opened on.
+pub(crate) async fn route(
+    service: &PairedHostService,
+    host: &SshHost,
+) -> Result<HostView, IpcError> {
+    let view = route_with(
+        &host.id,
+        || crate::ssh::daemon_probe::probe(host),
+        || install(host),
+        |identity| async move {
+            crate::paired_host::ssh_forward::link_unpaired_ssh_host(service, host, &identity)
+                .await
+                .map_err(|error| {
+                    if link_error_disproves_probe(&error.code) {
+                        crate::ssh::daemon_probe::forget(&host.id);
+                    }
+                    service_error(error)
+                })
+        },
+        || start_daemon(host),
+    )
+    .await?;
+    drain_helpers_once(host);
+    Ok(view)
+}
+
+/// How long after a pass that kept a helper (occupied, unanswered or still retiring) a later
+/// route to the same host may look again.
+const DRAIN_RECHECK_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Where a host's helper drain stands in this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainState {
+    Running,
+    /// The last pass kept nothing, so nothing is left to drain.
+    Done,
+    /// The last pass kept a helper; a route from this instant on drains again.
+    RecheckAt(Instant),
+}
+
+static DRAINS: LazyLock<Mutex<HashMap<String, DrainState>>> = LazyLock::new(Default::default);
+
+/// Claims a drain pass for `host_id` unless one is running, the last one kept nothing, or the
+/// last one kept a helper less than [`DRAIN_RECHECK_AFTER`] ago.
+fn claim_drain(drains: &mut HashMap<String, DrainState>, host_id: &str, now: Instant) -> bool {
+    match drains.get(host_id) {
+        Some(DrainState::Running | DrainState::Done) => false,
+        Some(DrainState::RecheckAt(at)) if *at > now => false,
+        _ => {
+            drains.insert(host_id.to_string(), DrainState::Running);
+            true
+        }
+    }
+}
+
+/// Records how a pass ended (`None`: it failed; else whether it kept a helper). A failed pass is
+/// retried on the next route, one that kept a helper after [`DRAIN_RECHECK_AFTER`].
+fn settle_drain(
+    drains: &mut HashMap<String, DrainState>,
+    host_id: &str,
+    kept: Option<bool>,
+    now: Instant,
+) {
+    match kept {
+        None => {
+            drains.remove(host_id);
+        }
+        Some(false) => {
+            drains.insert(host_id.to_string(), DrainState::Done);
+        }
+        Some(true) => {
+            drains.insert(
+                host_id.to_string(),
+                DrainState::RecheckAt(now + DRAIN_RECHECK_AFTER),
+            );
+        }
+    }
+}
+
+/// Once the host is reached through its daemon, retires its old remote helpers that own no
+/// session (todo 8), off the session's path. Every route (a new SSH pane, a DAG watch) may start
+/// a pass, as [`claim_drain`] allows: helpers a pass kept are looked at again on a route at least
+/// [`DRAIN_RECHECK_AFTER`] later, and a failed pass on the next route. A host whose panes are only
+/// restored through the helper bridge never routes, so it is drained on its first new SSH pane
+/// or DAG watch, not before.
+fn drain_helpers_once(host: &SshHost) {
+    let mut drains = DRAINS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !claim_drain(&mut drains, &host.id, Instant::now()) {
+        return;
+    }
+    drop(drains);
+    let host = host.clone();
+    tokio::spawn(async move {
+        let result = crate::ssh::helper_setup::drain_idle_helpers(&host).await;
+        settle_drain(
+            &mut DRAINS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &host.id,
+            result.as_ref().ok().map(|outcome| !outcome.kept.is_empty()),
+            Instant::now(),
+        );
+        match result {
+            Ok(outcome) => tracing::info!(
+                host_id = %host.id,
+                stopped = ?outcome.stopped,
+                removed_roots = ?outcome.removed_roots,
+                removed_versions = ?outcome.removed_versions,
+                kept = ?outcome.kept,
+                "Drained idle remote helpers"
+            ),
+            Err(error) => {
+                tracing::warn!(host_id = %host.id, code = %error.code, "Draining idle remote helpers failed")
+            }
+        }
+    });
+}
+
+/// Whether a link failure proves the cached probe identity wrong: the grant named another machine
+/// (`SSH_IDENTITY_MISMATCH`) or the forwarded attach reached one (`PAIRED_HOST_WRONG_MACHINE`).
+/// The next route must probe again instead of reusing that identity for the cache TTL.
+fn link_error_disproves_probe(code: &str) -> bool {
+    matches!(code, "SSH_IDENTITY_MISMATCH" | "PAIRED_HOST_WRONG_MACHINE")
+}
+
+fn service_error(error: ServiceError) -> IpcError {
+    let ipc = IpcError::new(IpcErrorCode::from_code_str(&error.code), error.message);
+    match error.details {
+        Some(details) => ipc.with_details(*details),
+        None => ipc,
+    }
+}
+
+/// What a new SSH pane asks the target daemon for. Paths are the target's own: `repo_path` is
+/// registered as a project there and `cwd_relative` is resolved under it by the target daemon.
+pub(crate) struct DaemonSessionRequest {
+    pub client_request_id: String,
+    pub repo_path: String,
+    pub cwd_relative: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub startup: crate::remote::machine_protocol::Startup,
+    /// The SSH machine's shell setting resolved for its platform; only a shell pane carries it.
+    pub shell: Option<String>,
+}
+
+/// Registers the project on the target daemon and creates the session there. Both request ids
+/// derive from the client request id, so a retried spawn replays the host journal instead of
+/// opening a second PTY.
+pub(crate) async fn create_session(
+    service: &PairedHostService,
+    view: &HostView,
+    request: DaemonSessionRequest,
+) -> Result<crate::remote::machine_protocol::Session, IpcError> {
+    use crate::paired_host::client::{MachineClient, Operation, OperationRequest, OperationResult};
+    use crate::remote::machine_protocol as m;
+    let client = MachineClient::new();
+    let execute = |operation| {
+        client.execute(
+            service,
+            OperationRequest {
+                host_id: view.host_id.clone(),
+                generation: view.generation,
+                operation,
+            },
+        )
+    };
+    let client_error = |error: crate::paired_host::client::ClientError| {
+        crate::ipc::terminal::map_client_error(&error, Some(&view.host_id), Some(view.generation))
+    };
+    let unexpected = || IpcError::internal("Paired host returned an unexpected response");
+    let registered = execute(Operation::RegisterProject {
+        request: m::RegisterRequest {
+            request_id: derived_request_id(&request.client_request_id, "register"),
+            repo_path: request.repo_path,
+        },
+    })
+    .await
+    .map_err(client_error)?;
+    let OperationResult::RegisterProject(project) = registered.result else {
+        return Err(unexpected());
+    };
+    let created = execute(Operation::CreateSession {
+        request: m::CreateSessionRequest {
+            request_id: derived_request_id(&request.client_request_id, "create"),
+            workspace_id: project.remote_workspace_id,
+            worktree: None,
+            worktree_path: None,
+            cols: request.cols,
+            rows: request.rows,
+            inherit_from_session_id: None,
+            cwd_relative: request.cwd_relative,
+            startup: request.startup,
+            shell: request.shell,
+        },
+    })
+    .await
+    .map_err(client_error)?;
+    match created.result {
+        OperationResult::CreateSession(session) => Ok(session),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Stops a session on the target daemon. A session that is already gone counts as stopped (see
+/// [`close_answer_means_gone`]); any other answer is returned, because the PTY may still be running
+/// there. When this desktop's row for the host was forgotten, no stored credential can reach that
+/// PTY again, so the close counts as done; when the host was re-paired, the close is retried once
+/// under the row's current generation.
+pub(crate) async fn close_session(
+    service: &PairedHostService,
+    host_id: &str,
+    generation: crate::scoped_contracts::Epoch,
+    target: &crate::remote::machine_protocol::RemoteTerminalTarget,
+) -> Result<(), crate::paired_host::client::ClientError> {
+    let error = match close_once(service, host_id, generation, target).await {
+        Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => error,
+        other => return other,
+    };
+    let current = service
+        .list()
+        .await
+        .map_err(crate::paired_host::client::ClientError::from)?
+        .into_iter()
+        .find(|host| host.host_id == host_id)
+        .map(|host| host.generation);
+    match current {
+        None => Ok(()),
+        Some(current) if current != generation => {
+            close_once(service, host_id, current, target).await
+        }
+        Some(_) => Err(error),
+    }
+}
+
+async fn close_once(
+    service: &PairedHostService,
+    host_id: &str,
+    generation: crate::scoped_contracts::Epoch,
+    target: &crate::remote::machine_protocol::RemoteTerminalTarget,
+) -> Result<(), crate::paired_host::client::ClientError> {
+    use crate::paired_host::client::{MachineClient, Operation, OperationRequest};
+    let result = MachineClient::new()
+        .execute(
+            service,
+            OperationRequest {
+                host_id: host_id.to_string(),
+                generation,
+                operation: Operation::CloseSession {
+                    session_id: target.session_id.clone(),
+                    request: crate::remote::machine_protocol::CloseSessionRequest {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        daemon_epoch: target.daemon_epoch,
+                    },
+                },
+            },
+        )
+        .await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if close_answer_means_gone(&error.code) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a failed close proves nothing runs behind the pane any more: the target no longer has
+/// the session (`SESSION_NOT_FOUND`), restarted under a new epoch (`STALE_EPOCH`), or holds only
+/// an exited record whose process is gone (`SESSION_EXPIRED`).
+pub(crate) fn close_answer_means_gone(code: &str) -> bool {
+    matches!(
+        code,
+        "SESSION_NOT_FOUND" | "STALE_EPOCH" | "SESSION_EXPIRED"
+    )
+}
+
+/// A UUID the host journal accepts, stable for one client request and purpose.
+pub(crate) fn derived_request_id(client_request_id: &str, purpose: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("ssh-daemon-{purpose}\0{client_request_id}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+/// Starts the target's daemon through its own `ferryx-cli service install`, which supervises it
+/// where the platform can and otherwise starts it detached. It never stops a running daemon.
+pub(crate) async fn start_daemon(host: &SshHost) -> Result<(), IpcError> {
+    let executor = crate::ssh::runtime::detect(host).await?.executor;
+    let plan = crate::ssh::direct::ssh_plan(host, service_install_command(executor), false)?;
+    crate::ssh::direct::bounded_output(&plan, service_install_budget(executor, host)).await?;
+    Ok(())
+}
+
+pub(crate) fn service_install_command(executor: RemoteExecutor) -> String {
+    use crate::ssh::daemon_probe::ferryx_cli_locator;
+    let script = match executor {
+        RemoteExecutor::Sh => format!(
+            "{} exec \"$c\" service install --json </dev/null",
+            ferryx_cli_locator(executor, "echo 'ferryx-cli not found' >&2; exit 127")
+        ),
+        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => format!(
+            "{} & $c service install --json; exit $LASTEXITCODE",
+            ferryx_cli_locator(executor, "throw 'ferryx-cli not found'")
+        ),
+    };
+    executor.command(&script)
+}
+
+/// `service install` waits up to the daemon's 30 s readiness timeout, on top of the SSH connect
+/// and shell start budget the probe uses.
+fn service_install_budget(executor: RemoteExecutor, host: &SshHost) -> Duration {
+    let base = match executor {
+        RemoteExecutor::Sh => 45,
+        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => 60,
+    };
+    Duration::from_secs(base + if host.jump_host.is_some() { 10 } else { 0 })
+}
+
+#[cfg(test)]
+#[path = "daemon_route_tests.rs"]
+mod tests;

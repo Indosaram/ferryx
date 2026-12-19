@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SCENARIO_IDS, newSummary, selectScenarios, assertion, settle, block, applyQ00Gate, computeExitCode, validateSummary } from './lib/summary.mjs';
 import { readFileSync } from 'node:fs';
-import { RUNNERS, assertRunnersComplete, parseArgs, artifactPaths, windowsArtifactCopyCommand, helperAssetsCopyCommand, windowsFirewallQuietCommand, windowsFirewallRemoveCommand, selfTestExitCode, SELF_TEST_PATCH, teardownRun, runWithTeardown, prepareSelfTestWorktree, teardownExtras, releaseOwnerFile, releaseContinuity, prepareBaselineDist, recoverAfterScenarioException } from './run.mjs';
+import { RUNNERS, assertRunnersComplete, parseArgs, artifactPaths, windowsArtifactCopyCommand, windowsFirewallQuietCommand, windowsFirewallRemoveCommand, selfTestExitCode, SELF_TEST_PATCH, teardownRun, runWithTeardown, prepareSelfTestWorktree, teardownExtras, releaseOwnerFile, releaseContinuity, prepareBaselineDist, recoverAfterScenarioException } from './run.mjs';
 import { hostFor } from './lib/hosts.mjs';
 import { confirmOwner, ownerStartMatches, ownerIdentity, parseStarting, awaitPendingStart, retireOwner, freshOwner, invalidateOwnerState, setAsideHeadCatalog, workspaceCatalogFile, recoverOwnerAfterException, STARTING_WINDOW_MS, seedLocalSession, seedShell, counterCommand, SHELL_READY_TIMEOUT_MS, COUNTER_TIMEOUT_MS, SEED_TEXT_TAIL } from './scenarios/common.mjs';
 import { outputMatches, createOutputRoute } from './lib/agent.mjs';
@@ -253,12 +253,6 @@ test('artifact paths per platform layout', () => {
     command: 'powershell.exe',
     args: ['-NoProfile', '-Command', "$ErrorActionPreference='Stop'; Copy-Item -LiteralPath 'C:\\t\\debug\\ferryx.exe','C:\\t\\debug\\ferryx-cli.exe' -Destination 'C:\\run\\artifacts\\A'; Get-ChildItem -LiteralPath 'C:\\t\\debug' -File -Filter '*.dll' | Copy-Item -Destination 'C:\\run\\artifacts\\A'"],
   });
-  // The install layout's <exe dir>/helpers (bundle.resources resources/helpers -> helpers).
-  assert.deepEqual(helperAssetsCopyCommand('windows', 'C:\\wt', 'C:\\run\\artifacts\\A'), {
-    command: 'powershell.exe',
-    args: ['-NoProfile', '-Command', "$ErrorActionPreference='Stop'; Copy-Item -LiteralPath 'C:\\wt\\src-tauri\\resources\\helpers' -Destination 'C:\\run\\artifacts\\A\\helpers' -Recurse"],
-  });
-  assert.deepEqual(helperAssetsCopyCommand('linux', '/wt', '/run/artifacts/A'), { command: 'cp', args: ['-R', '/wt/src-tauri/resources/helpers', '/run/artifacts/A/helpers'] });
 });
 
 test('Windows QA executables get one inbound block rule each under the run group, removed by that group (run 20261210t054608z Q11)', () => {
@@ -1007,8 +1001,6 @@ function q11World({ replayOnRelaunch = false, resendOnReconnect = false, release
       case 'outputOf': return w.echo;
       case 'close': return true;
       case 'exec': return { status: 0, stdout: w.log, stderr: '' };
-      // build-log branch: Q11 records this run's SSH remote-helper pids for teardown.
-      case 'recordSshHelper': return [];
       case 'remove': return true;
       default: throw new Error(`unexpected agent call ${method}`);
     }

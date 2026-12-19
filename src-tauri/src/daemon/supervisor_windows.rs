@@ -45,11 +45,13 @@ pub const SUPERVISOR_ARG: &str = "--daemon-supervisor";
 /// manages the user's real runtime directory.
 pub const ENV_ARG: &str = "--env";
 /// The only variables the task may forward; anything else on the command line is refused.
-pub const FORWARDED_ENV: [&str; 4] = [
+/// `FERRYX_HUB` keeps a QA run's `off` so its daemon never opens the user's hub.
+pub const FORWARDED_ENV: [&str; 5] = [
     "FERRYX_DATA_DIR",
     "FERRYX_RUNTIME_DIR",
     "FERRYX_SESSION_DIR",
     SUPERVISOR_NAME_ENV,
+    "FERRYX_HUB",
 ];
 
 /// QA barrier channel of a `local-split-qa` build (todo 12), forwarded beside [`FORWARDED_ENV`]
@@ -106,14 +108,6 @@ fn task_xml_path(env: Env<'_>, name: &str) -> Result<PathBuf> {
     Ok(supervisor_dir(env)?.join(format!("{}.xml", name.replace('\\', "-"))))
 }
 
-fn task_user(env: Env<'_>) -> Result<String> {
-    let user = non_empty(env, "USERNAME").ok_or("USERNAME is not set")?;
-    let user = user.to_string_lossy();
-    Ok(match non_empty(env, "USERDOMAIN") {
-        Some(domain) => format!("{}\\{user}", domain.to_string_lossy()),
-        None => user.into_owned(),
-    })
-}
 fn forwarded_env(env: Env<'_>) -> Vec<(String, String)> {
     let qa = if non_empty(env, SUPERVISOR_NAME_ENV).is_some() {
         &QA_FORWARDED_ENV[..]
@@ -355,6 +349,10 @@ pub trait TaskScheduler {
     /// The task's `MSFT_ScheduledTask` State enum name (`Ready`, `Running`, `Queued`, `Disabled`, ...),
     /// which is the same on every display language; `Err` when it cannot be read.
     fn task_state(&mut self, name: &str) -> Result<String>;
+    /// The `<domain>\<name>` account a task of this user runs as. Read from the process token, never
+    /// from `USERDOMAIN`: an OpenSSH logon sets that to the workgroup (`WORKGROUP\sook`), which
+    /// names no account, so `/Create` fails with 0x80070534.
+    fn account(&mut self) -> Result<String>;
 }
 
 /// Registers one task definition from `content` (`/Create /XML /F`), never `/Run`.
@@ -375,12 +373,12 @@ fn import_definition(
 }
 
 /// The definition of `staged`'s generation task: its own staged executable, never the GUI's.
-fn generation_definition(env: Env<'_>, staged: &StagedRuntime) -> Result<String> {
-    Ok(render_task_xml(
-        &task_user(env)?,
+fn generation_definition(env: Env<'_>, account: &str, staged: &StagedRuntime) -> String {
+    render_task_xml(
+        account,
         &staged.executable.to_string_lossy(),
         &task_arguments(&forwarded_env(env)),
-    ))
+    )
 }
 
 /// Ensures the task of `staged`'s generation and starts it only for an Absent owner.
@@ -404,7 +402,7 @@ pub fn ensure_with(
     let name = generation_task_name(env, &staged.key);
     if !scheduler.run(&["/Query", "/TN", &name])? {
         let xml_path = task_xml_path(env, &name)?;
-        let definition = generation_definition(env, staged)?;
+        let definition = generation_definition(env, &scheduler.account()?, staged);
         let definition = if login_autostart {
             definition
         } else {
@@ -432,7 +430,7 @@ pub fn register_for_login_with(
 ) -> Result<bool> {
     let newest = generation_task_name(env, &staged.key);
     let newest_path = task_xml_path(env, &newest)?;
-    let content = generation_definition(env, staged)?;
+    let content = generation_definition(env, &scheduler.account()?, staged);
     let mut changed = false;
     let unchanged = read_task_xml(&newest_path).as_deref() == Some(content.as_str());
     if !unchanged || !scheduler.run(&["/Query", "/TN", &newest])? {
@@ -993,6 +991,86 @@ mod platform {
             }
             Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
         }
+
+        fn account(&mut self) -> Result<String> {
+            process_account()
+        }
+    }
+
+    /// `<domain>\<name>` of this process's token user (`TokenUser` -> `LookupAccountSidW`). For a
+    /// local account the domain is the computer name, which is what Task Scheduler resolves.
+    pub(super) fn process_account() -> Result<String> {
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, LookupAccountSidW, TokenUser, SID_NAME_USE, TOKEN_QUERY,
+            TOKEN_USER,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut token: Handle = std::ptr::null_mut();
+        // SAFETY: GetCurrentProcess returns a pseudo-handle; OpenProcessToken writes one handle to a
+        // valid out pointer, which is closed below on every path.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(format!(
+                "OpenProcessToken failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut needed = 0u32;
+        // SAFETY: a null buffer of length 0 only asks for the required size.
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+        // u64 storage keeps the TOKEN_USER (pointer-aligned) header aligned.
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+        // SAFETY: `buffer` is writable for the length passed.
+        let read = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * 8) as u32,
+                &mut needed,
+            )
+        };
+        let read_error = std::io::Error::last_os_error();
+        // SAFETY: `token` was opened above and is closed exactly once.
+        unsafe { CloseHandle(token) };
+        if read == 0 {
+            return Err(format!(
+                "GetTokenInformation(TokenUser) failed: {read_error}"
+            ));
+        }
+        // SAFETY: on success the buffer starts with a TOKEN_USER whose SID points into the buffer,
+        // which outlives the lookup below.
+        let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let mut name = [0u16; 256];
+        let mut domain = [0u16; 256];
+        let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+        let mut kind: SID_NAME_USE = 0;
+        // SAFETY: both buffers are writable for the lengths passed; a null system name means the
+        // local machine.
+        let found = unsafe {
+            LookupAccountSidW(
+                std::ptr::null(),
+                sid,
+                name.as_mut_ptr(),
+                &mut name_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut kind,
+            )
+        };
+        if found == 0 {
+            return Err(format!(
+                "LookupAccountSidW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let name = String::from_utf16_lossy(&name[..name_len as usize]);
+        let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
+        Ok(if domain.is_empty() {
+            name
+        } else {
+            format!("{domain}\\{name}")
+        })
     }
 
     /// Stages this executable as an immutable runtime generation; tasks only ever run that copy.
@@ -1591,6 +1669,53 @@ mod tests {
                 .clone()
                 .ok_or_else(|| format!("Get-ScheduledTask failed for task {name}"))
         }
+
+        fn account(&mut self) -> Result<String> {
+            Ok(FAKE_ACCOUNT.to_string())
+        }
+    }
+
+    /// The token account the fake scheduler reports; deliberately not what USERDOMAIN says.
+    const FAKE_ACCOUNT: &str = "DESKTOP-1LAPJMP\\sook";
+
+    /// An OpenSSH logon sets USERDOMAIN to the workgroup; the task must still name the token's
+    /// account, or `/Create` fails with 0x80070534 (no mapping between account names and SIDs).
+    #[test]
+    fn the_task_principal_is_the_token_account_not_userdomain() {
+        let f = Fixture::new();
+        let staged = f.staged("v2-00000002");
+        let env = env_of(&[
+            ("LOCALAPPDATA", f.local.to_str().unwrap()),
+            ("USERNAME", "sook"),
+            ("USERDOMAIN", "WORKGROUP"),
+        ]);
+        let mut scheduler = FakeScheduler::default();
+        assert_eq!(
+            ensure_with(&env, &staged, &mut scheduler, true, true),
+            Ok(true)
+        );
+        let xml = &scheduler.registered["Ferryx\\Daemon-v2-00000002"];
+        assert!(!xml.contains("WORKGROUP"), "{xml}");
+        assert_eq!(
+            xml.matches(&format!("<UserId>{}</UserId>", xml_escape(FAKE_ACCOUNT)))
+                .count(),
+            2,
+            "logon trigger and principal: {xml}"
+        );
+    }
+
+    /// maho-win: the token account is the one `whoami` prints, whatever USERDOMAIN says.
+    #[cfg(windows)]
+    #[test]
+    fn process_account_matches_whoami() {
+        let output = std::process::Command::new("whoami").output().unwrap();
+        let whoami = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .to_lowercase();
+        assert_eq!(
+            super::platform::process_account().unwrap().to_lowercase(),
+            whoami
+        );
     }
 
     struct Fixture {
@@ -1661,7 +1786,7 @@ mod tests {
         }
 
         fn definition(&self, staged: &StagedRuntime) -> String {
-            generation_definition(&self.env(), staged).unwrap()
+            generation_definition(&self.env(), FAKE_ACCOUNT, staged)
         }
     }
 
@@ -1683,9 +1808,9 @@ mod tests {
             ("FERRYX_QA_RUN_ID", "run-1"),
         ];
         let user: Vec<(&str, &str)> = base.into_iter().chain(barrier).collect();
-        assert!(!generation_definition(&env_of(&user), &staged)
-            .unwrap()
-            .contains("FERRYX_QA_"));
+        assert!(
+            !generation_definition(&env_of(&user), FAKE_ACCOUNT, &staged).contains("FERRYX_QA_")
+        );
 
         let qa: Vec<(&str, &str)> = base
             .into_iter()
@@ -1693,7 +1818,7 @@ mod tests {
             .chain(barrier)
             .collect();
         let forwarded = forwarded_env(&env_of(&qa));
-        let xml = generation_definition(&env_of(&qa), &staged).unwrap();
+        let xml = generation_definition(&env_of(&qa), FAKE_ACCOUNT, &staged);
         assert!(
             xml.contains(&xml_escape(&task_arguments(&forwarded))),
             "{xml}"
@@ -2556,12 +2681,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let qa = format!("FerryxQaT6-{}", std::process::id());
-        let user = std::env::var("USERNAME").unwrap();
-        let domain = std::env::var("USERDOMAIN").unwrap_or_default();
         let env = env_of(&[
             ("LOCALAPPDATA", dir.path().to_str().unwrap()),
-            ("USERNAME", user.as_str()),
-            ("USERDOMAIN", domain.as_str()),
             (SUPERVISOR_NAME_ENV, qa.as_str()),
         ]);
         let name = generation_task_name(&env, "qa-old");
@@ -2574,7 +2695,7 @@ mod tests {
              $c.GetStream().Write($b, 0, $b.Length); $c.Close(); Start-Sleep -Seconds 300"
         );
         let xml = render_task_xml(
-            &task_user(&env).unwrap(),
+            &super::platform::process_account().unwrap(),
             "powershell.exe",
             &format!("-NoProfile -WindowStyle Hidden -Command \"{script}\""),
         );

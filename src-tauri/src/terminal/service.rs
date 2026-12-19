@@ -613,6 +613,7 @@ impl TerminalService {
         // the mirror keeps `program_status: None` for the session's whole life and every report the
         // child sends is discarded.
         self.output_hub.enable_program_status(session_id);
+        self.output_hub.enable_daemon_query_replies(session_id);
         let output_hub = Arc::clone(&self.output_hub);
         let lifecycle = Arc::clone(&self.lifecycle);
         let reply_service = self.clone();
@@ -1223,8 +1224,9 @@ impl TerminalService {
         self.lifecycle.lock().mark_running(session_id.clone());
         drop(self.output_hub.register_session(&session_id));
         self.output_hub.record_initial_size(&session_id, cols, rows);
-        // A local PTY: this daemon is the one terminal that answers its OSC 7501 query.
+        // A local PTY: this daemon owns OSC 7501 and unattached VT query replies.
         self.output_hub.enable_program_status(&session_id);
+        self.output_hub.enable_daemon_query_replies(&session_id);
 
         let (lifecycle_tx, lifecycle_rx) = watch::channel(());
         // Spawn output pump task from PTY reader to OutputHub
@@ -1277,6 +1279,7 @@ impl TerminalService {
     ) {
         // The imported mirror was seeded muted; from here on it answers like a fresh session.
         self.output_hub.enable_program_status(&session_id);
+        self.output_hub.enable_daemon_query_replies(&session_id);
         let output_hub = Arc::clone(&self.output_hub);
         let reply_service = self.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
@@ -1352,6 +1355,24 @@ impl TerminalService {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Result<(SessionAttachment, Vec<HistoryRange>), PtyError> {
+        let (attachment, ranges, _ownership) =
+            self.attach_with_sequence_ranges_for_owner(session_id, after_sequence, false)?;
+        Ok((attachment, ranges))
+    }
+
+    pub(crate) fn attach_with_sequence_ranges_for_owner(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+        claim_native_owner: bool,
+    ) -> Result<
+        (
+            SessionAttachment,
+            Vec<HistoryRange>,
+            super::output_hub::AttachedQueryOwnership,
+        ),
+        PtyError,
+    > {
         if !self.list_sessions().contains(&session_id.to_string())
             && !self.output_hub.has_session(session_id)
         {
@@ -1359,7 +1380,7 @@ impl TerminalService {
         }
 
         self.output_hub
-            .subscribe_with_screen_mirror(session_id, after_sequence)
+            .subscribe_with_screen_mirror_for_owner(session_id, after_sequence, claim_native_owner)
             .ok_or_else(|| PtyError::SessionNotFound(session_id.to_string()))
     }
 
@@ -1393,16 +1414,42 @@ impl TerminalService {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Result<(SessionAttachment, Vec<HistoryRange>, Option<u64>), PtyError> {
+        let (attachment, ranges, generation, _ownership) =
+            self.attach_remote_with_sequence_ranges_for_owner(session_id, after_sequence, false)?;
+        Ok((attachment, ranges, generation))
+    }
+
+    pub(crate) fn attach_remote_with_sequence_ranges_for_owner(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+        claim_native_owner: bool,
+    ) -> Result<
+        (
+            SessionAttachment,
+            Vec<HistoryRange>,
+            Option<u64>,
+            super::output_hub::AttachedQueryOwnership,
+        ),
+        PtyError,
+    > {
         if self.remote.contains(session_id) {
-            let (attachment, ranges, generation) = self
+            let (attachment, ranges, generation, ownership) = self
                 .remote
-                .attach_snapshot_with_generation_ranges(session_id, after_sequence)
+                .attach_snapshot_with_generation_ranges_for_owner(
+                    session_id,
+                    after_sequence,
+                    claim_native_owner,
+                )
                 .map_err(|_| PtyError::SessionNotFound(session_id.to_string()))?;
-            Ok((attachment, ranges, Some(generation)))
+            Ok((attachment, ranges, Some(generation), ownership))
         } else {
-            let (attachment, ranges) =
-                self.attach_with_sequence_ranges(session_id, after_sequence)?;
-            Ok((attachment, ranges, None))
+            let (attachment, ranges, ownership) = self.attach_with_sequence_ranges_for_owner(
+                session_id,
+                after_sequence,
+                claim_native_owner,
+            )?;
+            Ok((attachment, ranges, None, ownership))
         }
     }
 
@@ -3124,9 +3171,6 @@ mod preparation_tests {
                     {
                         accumulated.drain(..query_start + 4);
                         dsr_answers += 1;
-                        service
-                            .write_input(&id, b"\x1b[1;1R")
-                            .expect("reply to ConPTY DSR");
                         if !command_sent {
                             command_sent = true;
                             service
@@ -3174,5 +3218,185 @@ mod preparation_tests {
         ));
         assert!(!service.output_hub.has_session(&id));
         assert!(service.attach(&id).is_err());
+    }
+
+    #[tokio::test]
+    async fn unattached_session_dsr_query_writes_exactly_one_cpr_and_hands_off_to_native() {
+        struct RecordingWriter {
+            tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        }
+        impl std::io::Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = self.tx.send(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let service = TerminalService::default();
+        let root = tempfile::tempdir().unwrap();
+        let mut command = portable_pty::CommandBuilder::new(if cfg!(windows) {
+            std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into())
+        } else {
+            "/bin/sh".into()
+        });
+        if cfg!(windows) {
+            command.args(["/D", "/Q", "/K", "echo DSR_READY"]);
+        } else {
+            command.args(["-c", "printf 'DSR_READY\\r\\n'; exec tail -f /dev/null"]);
+        }
+        let context = super::super::pty::ResolvedSpawnContext {
+            root: root.path().to_owned(),
+            cwd: root.path().to_owned(),
+            managed_workspace_id: None,
+        };
+        let (id, _output_pump) = service
+            .spawn_resolved_with_id(uuid::Uuid::new_v4().to_string(), command, 80, 24, context)
+            .expect("spawn quiet session");
+
+        // Wait until the child produces output without any native surface attached. On Windows
+        // ConPTY this also proves the daemon answered ConPTY's startup ESC[6n] automatically.
+        let (mut seen, mut observed_rx) = service
+            .output_hub()
+            .observe_for_test(&id)
+            .expect("observe spawned session");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !seen.windows(b"DSR_READY".len()).any(|w| w == b"DSR_READY") {
+                let chunk = observed_rx
+                    .recv()
+                    .await
+                    .expect("session output remains open");
+                seen.extend_from_slice(&chunk.bytes);
+            }
+        })
+        .await
+        .expect("child reached ready state without native surface");
+        drop(observed_rx);
+
+        let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel();
+        service
+            .get_session(&id)
+            .expect("session exists")
+            .set_writer_for_test(Box::new(RecordingWriter { tx: write_tx }));
+
+        // Non-native (e.g. web/grid) attach leaves daemon in charge of VT queries.
+        let (_web_attach, _ranges, web_ownership) = service
+            .attach_with_sequence_ranges_for_owner(&id, None, false)
+            .expect("non-native attach");
+        assert_eq!(
+            web_ownership.ownership,
+            crate::daemon::protocol::VtQueryOwnership::Host
+        );
+
+        let (_chunk, replies) = service
+            .output_hub()
+            .publish_with_replies(&id, b"\x1b[6n".to_vec(), None)
+            .expect("publish unattached DSR");
+        assert_eq!(replies.len(), 1, "expected exactly one CPR: {replies:?}");
+        assert!(
+            replies[0].starts_with(b"\x1b[") && replies[0].ends_with(b"R"),
+            "unexpected CPR payload: {:?}",
+            replies[0]
+        );
+        let expected_cpr = replies[0].clone();
+        spawn_program_status_replies(&service, &id, replies);
+        let written = tokio::time::timeout(std::time::Duration::from_secs(5), write_rx.recv())
+            .await
+            .expect("CPR written to PTY within timeout")
+            .expect("writer channel open");
+        assert_eq!(written, expected_cpr);
+
+        // Native surface attach claims live VT query ownership so daemon stops replying.
+        let (native_attach, _ranges, native_ownership) = service
+            .attach_with_sequence_ranges_for_owner(&id, None, true)
+            .expect("native attach");
+        assert_eq!(
+            native_ownership.ownership,
+            crate::daemon::protocol::VtQueryOwnership::ClientLiveOnly
+        );
+        assert!(
+            native_attach
+                .snapshot
+                .history
+                .windows(4)
+                .any(|w| w == b"\x1b[6n"),
+            "startup DSR remains in history for native client replay"
+        );
+        let (_chunk, native_replies) = service
+            .output_hub()
+            .publish_with_replies(&id, b"\x1b[6n".to_vec(), None)
+            .expect("publish live DSR while native attached");
+        assert!(
+            native_replies.is_empty(),
+            "daemon must not duplicate VT query replies while native surface owns session: {native_replies:?}"
+        );
+
+        // Detaching the native surface returns VT query ownership to the daemon.
+        drop(native_ownership);
+        let (_chunk, post_detach_replies) = service
+            .output_hub()
+            .publish_with_replies(&id, b"\x1b[6n".to_vec(), None)
+            .expect("publish DSR after native detach");
+        assert_eq!(
+            post_detach_replies.len(),
+            1,
+            "expected exactly one post-detach CPR: {post_detach_replies:?}"
+        );
+        assert!(
+            post_detach_replies[0].starts_with(b"\x1b[") && post_detach_replies[0].ends_with(b"R"),
+            "unexpected post-detach CPR payload: {:?}",
+            post_detach_replies[0]
+        );
+        let expected_post_cpr = post_detach_replies[0].clone();
+        spawn_program_status_replies(&service, &id, post_detach_replies);
+        let written_after_detach =
+            tokio::time::timeout(std::time::Duration::from_secs(5), write_rx.recv())
+                .await
+                .expect("post-detach CPR written to PTY within timeout")
+                .expect("writer channel open");
+        assert_eq!(written_after_detach, expected_post_cpr);
+
+        // No extra CPR writes occurred across the entire lifecycle.
+        assert!(
+            write_rx.try_recv().is_err(),
+            "unexpected duplicate CPR write on PTY"
+        );
+
+        let _ = service.close_session(&id).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unattached_real_pty_child_receives_cpr_without_native_surface() {
+        let service = TerminalService::default();
+        let root = tempfile::tempdir().unwrap();
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "stty raw -echo 2>/dev/null; printf '\\033[6n'; dd bs=1 count=6 2>/dev/null | od -An -tx1; exit 0",
+        ]);
+        let context = super::super::pty::ResolvedSpawnContext {
+            root: root.path().to_owned(),
+            cwd: root.path().to_owned(),
+            managed_workspace_id: None,
+        };
+        let (id, mut output_pump) = service
+            .spawn_resolved_with_id(uuid::Uuid::new_v4().to_string(), command, 80, 24, context)
+            .expect("spawn DSR child");
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), output_pump.changed())
+            .await
+            .expect("child received CPR and exited without any native surface attached");
+
+        let (snapshot, _stream) = service
+            .attach(&id)
+            .expect("first attach sees completed child output");
+        let text = String::from_utf8_lossy(&snapshot);
+        assert!(
+            text.contains("1b") && text.contains("5b") && text.contains("52"),
+            "child did not receive ESC[...R CPR reply: {text:?}"
+        );
     }
 }

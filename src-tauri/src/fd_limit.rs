@@ -1,6 +1,4 @@
-//! Soft `RLIMIT_NOFILE` raise shared by the desktop/daemon binary and the standalone
-//! `ferryx-remote-helper` (which includes this file by path, so it must stay dependency-free
-//! apart from `libc`).
+//! Soft `RLIMIT_NOFILE` raise for the desktop/daemon binary.
 
 /// Ceiling for the raised soft `RLIMIT_NOFILE`. macOS reports the hard limit as
 /// `RLIM_INFINITY`, and requesting infinity back is rejected, so the raise clamps to this

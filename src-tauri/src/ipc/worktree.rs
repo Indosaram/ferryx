@@ -8,6 +8,7 @@ use crate::worktree::changes::{
     git_commit_with_receipt, git_push_with_receipt, CommitOptions, GitChangeError, GitWriteLedger,
     PushOptions,
 };
+use crate::worktree::hydrate::ExternalWorktreeConfigInspection;
 use crate::worktree::{
     BranchDeletionPreview, DirtyState, ExternalWorktree, WorkspaceRegistry, Worktree,
     WorktreeIdentity,
@@ -273,6 +274,45 @@ pub async fn cmd_worktree_settings_set(
     run_blocking(move || worktree_settings_set(&registry, &request)).await
 }
 
+/// Inspects `repo_path` for `.worktreeinclude` and external worktree configuration files
+/// (`t3.json`, `conductor.json`, `.cursor/worktrees.json`), returning detected config files,
+/// effective copy globs, override state, and unexecuted `setup_commands` for UI/CLI preview.
+///
+/// Setup commands are NEVER executed.
+pub fn detect_external_worktree_configs(
+    repo_path: &str,
+) -> Result<ExternalWorktreeConfigInspection, IpcError> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::from(
+            crate::worktree::WorktreeError::InvalidRepoRoot {
+                path: std::path::PathBuf::from(repo_path),
+            },
+        ));
+    }
+    let path = std::path::Path::new(trimmed);
+    let canonical = std::fs::canonicalize(path).map_err(|_| {
+        IpcError::from(crate::worktree::WorktreeError::InvalidRepoRoot {
+            path: path.to_path_buf(),
+        })
+    })?;
+    if !canonical.is_dir() {
+        return Err(IpcError::from(
+            crate::worktree::WorktreeError::InvalidRepoRoot { path: canonical },
+        ));
+    }
+    crate::worktree::hydrate::inspect_external_worktree_configs(&canonical)
+        .map_err(|error| IpcError::from(crate::worktree::WorktreeError::from(error)))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_detect_external_worktree_configs(
+    repo_path: String,
+) -> Result<ExternalWorktreeConfigInspection, IpcError> {
+    run_blocking(move || detect_external_worktree_configs(&repo_path)).await
+}
+
 #[cfg(feature = "desktop")]
 /// Lists the registered local repository's worktrees that Git knows about but that live outside
 /// the project folder (for example Orca's). The UI asks before importing any of them; remote and
@@ -529,10 +569,14 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The opaque checkout id a receipt is fenced to: workspace and slug, so no filesystem path is
-/// ever stored in a receipt.
-fn write_target_id(workspace_id: &str, identity: &WorktreeIdentity) -> String {
-    format!("{workspace_id}/{}/{}", identity.ws_id, identity.slug)
+/// The opaque checkout id a receipt is fenced to: workspace and slug (`<ws>/<ws>/<slug>`, the
+/// worktree's `ws_id` being the workspace id), or `<ws>/<ws>` for the workspace's root
+/// checkout, so no filesystem path is ever stored in a receipt.
+fn write_target_id(workspace_id: &str, slug: Option<&str>) -> String {
+    match slug {
+        Some(slug) => format!("{workspace_id}/{workspace_id}/{slug}"),
+        None => format!("{workspace_id}/{workspace_id}"),
+    }
 }
 
 /// The opt-in attribution trailers of `session_id`: its opaque token, and no model label (the
@@ -589,17 +633,41 @@ pub(crate) fn remote_worktree_path(
         .map_err(IpcError::from)
 }
 
+/// The checkout a remote git write addresses: the managed worktree `slug`, or with no slug the
+/// workspace's own root checkout. Either way the target is resolved from the registry and kept
+/// inside the workspace's root jail; a caller never names a path.
+fn remote_checkout_path(
+    registry: &WorkspaceRegistry,
+    workspace_id: &str,
+    slug: Option<&str>,
+) -> Result<std::path::PathBuf, IpcError> {
+    if let Some(slug) = slug {
+        return remote_worktree_path(registry, workspace_id, slug);
+    }
+    let manager = registry.manager(workspace_id).map_err(IpcError::from)?;
+    if !manager.is_git_backed() {
+        return Err(IpcError::from(
+            crate::worktree::WorktreeError::NotAGitRepository {
+                path: manager.repo_root().to_path_buf(),
+            },
+        ));
+    }
+    manager
+        .canonical_allowed_path(manager.repo_root())
+        .map_err(IpcError::from)
+}
+
 /// Remote commit with a durable receipt (mounted by todo 39). Never takes a path.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn commit_for_remote(
     registry: WorkspaceRegistry,
     store: Arc<CompanionStateStore>,
     workspace_id: String,
-    slug: String,
+    slug: Option<String>,
     request: RemoteCommitRequest,
 ) -> Result<GitWriteReceipt, IpcError> {
     run_blocking(move || {
-        let path = remote_worktree_path(&registry, &workspace_id, &slug)?;
+        let path = remote_checkout_path(&registry, &workspace_id, slug.as_deref())?;
         let now = now_ms();
         let attribution = request
             .attribute_session_id
@@ -616,13 +684,7 @@ pub(crate) async fn commit_for_remote(
         };
         let ledger = GitWriteLedger {
             store: &store,
-            repo_id: write_target_id(
-                &workspace_id,
-                &WorktreeIdentity {
-                    ws_id: workspace_id.clone(),
-                    slug: slug.clone(),
-                },
-            ),
+            repo_id: write_target_id(&workspace_id, slug.as_deref()),
             now_ms: now,
         };
         with_write_budget(|| git_commit_with_receipt(&path, &options, &ledger))
@@ -637,11 +699,11 @@ pub(crate) async fn push_for_remote(
     registry: WorkspaceRegistry,
     store: Arc<CompanionStateStore>,
     workspace_id: String,
-    slug: String,
+    slug: Option<String>,
     request: RemotePushRequest,
 ) -> Result<GitWriteReceipt, IpcError> {
     run_blocking(move || {
-        let path = remote_worktree_path(&registry, &workspace_id, &slug)?;
+        let path = remote_checkout_path(&registry, &workspace_id, slug.as_deref())?;
         let options = PushOptions {
             request_id: Some(request.request_id),
             expected_head: Some(request.expected_head),
@@ -650,13 +712,7 @@ pub(crate) async fn push_for_remote(
         };
         let ledger = GitWriteLedger {
             store: &store,
-            repo_id: write_target_id(
-                &workspace_id,
-                &WorktreeIdentity {
-                    ws_id: workspace_id.clone(),
-                    slug: slug.clone(),
-                },
-            ),
+            repo_id: write_target_id(&workspace_id, slug.as_deref()),
             now_ms: now_ms(),
         };
         with_write_budget(|| git_push_with_receipt(&path, &options, &ledger))
@@ -808,11 +864,8 @@ mod git_change_error_tests {
 
     #[test]
     fn write_target_ids_name_the_workspace_and_slug_only() {
-        let identity = WorktreeIdentity {
-            ws_id: "ws".into(),
-            slug: "feat".into(),
-        };
-        assert_eq!(write_target_id("ws", &identity), "ws/ws/feat");
+        assert_eq!(write_target_id("ws", Some("feat")), "ws/ws/feat");
+        assert_eq!(write_target_id("ws", None), "ws/ws");
     }
 }
 
@@ -898,7 +951,7 @@ mod remote_git_write_tests {
                 fx.registry.clone(),
                 Arc::clone(&fx.store),
                 "ws1".into(),
-                "feat".into(),
+                Some("feat".into()),
                 request,
             )
         };
@@ -958,7 +1011,7 @@ mod remote_git_write_tests {
                 fx.registry.clone(),
                 Arc::clone(&fx.store),
                 "ws1".into(),
-                "feat".into(),
+                Some("feat".into()),
                 request,
             )
         };
@@ -982,7 +1035,7 @@ mod remote_git_write_tests {
             fx.registry.clone(),
             Arc::clone(&fx.store),
             "ws1".into(),
-            "nope".into(),
+            Some("nope".into()),
             RemotePushRequest {
                 request_id: "remote-push-2".into(),
                 ..push()
@@ -990,6 +1043,68 @@ mod remote_git_write_tests {
         )
         .await;
         assert!(missing.is_err(), "{missing:?}");
+    }
+
+    #[tokio::test]
+    async fn a_write_without_a_slug_commits_and_pushes_the_workspace_root_checkout() {
+        // Given a workspace whose own checkout has a change, when the phone commits and pushes
+        // with no slug, then the root checkout's branch moves and reaches the remote, fenced to
+        // `ws1/ws1`; the managed worktree is untouched.
+        let fx = fixture();
+        let root = fx.registry.repo_root("ws1").unwrap();
+        let base = head(&root);
+        let worktree_head = head(&fx.worktree);
+        std::fs::write(root.join("a.txt"), "base\nroot\n").unwrap();
+        let committed = commit_for_remote(
+            fx.registry.clone(),
+            Arc::clone(&fx.store),
+            "ws1".into(),
+            None,
+            RemoteCommitRequest {
+                request_id: "root-commit-1".into(),
+                expected_head: base.clone(),
+                expected_branch: "main".into(),
+                message: "from the phone on main".into(),
+                attribute_session_id: None,
+                stage_all: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(committed.repo_id, "ws1/ws1");
+        let root_head = head(&root);
+        assert_ne!(root_head, base);
+        assert_eq!(
+            committed.resulting_head.as_deref(),
+            Some(root_head.as_str())
+        );
+        assert_eq!(head(&fx.worktree), worktree_head);
+        // Staging everything in the root never sweeps the managed worktrees nested under it.
+        let tracked = run_git(&root, &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap();
+        assert_eq!(tracked.trim(), "a.txt");
+
+        let pushed = push_for_remote(
+            fx.registry.clone(),
+            Arc::clone(&fx.store),
+            "ws1".into(),
+            None,
+            RemotePushRequest {
+                request_id: "root-push-1".into(),
+                expected_head: root_head.clone(),
+                expected_branch: "main".into(),
+                remote: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pushed.repo_id, "ws1/ws1");
+        let bare = fx.dir.path().join("remote.git");
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            root_head
+        );
     }
 }
 
@@ -1336,5 +1451,64 @@ mod deletion_repair_tests {
         let (cached, _) = scans.begin("repair", false);
         assert!(cached.rows.is_empty(), "reopen must not return deleted row");
         stop_deletion_daemon(stop, daemon).await;
+    }
+}
+
+#[cfg(test)]
+mod external_worktree_config_ipc_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn detect_external_worktree_configs_returns_effective_globs_and_unexecuted_setup() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let marker = root.join("ipc-setup-must-not-run.marker");
+        let setup_cmd = format!("touch {}", marker.display());
+        std::fs::create_dir_all(root.join(".cursor")).unwrap();
+        std::fs::write(
+            root.join(".cursor/worktrees.json"),
+            serde_json::to_string(&serde_json::json!({
+                "copy": [".env.local"],
+                "setup-worktree": [setup_cmd]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let report = detect_external_worktree_configs(root.to_str().unwrap()).unwrap();
+        assert!(
+            !marker.exists(),
+            "IPC inspection must never execute setup commands"
+        );
+        assert!(!report.worktree_include_present);
+        assert!(!report.overridden_by_worktree_include);
+        assert_eq!(report.configs.len(), 1);
+        assert_eq!(report.configs[0].config_path, ".cursor/worktrees.json");
+        assert_eq!(report.effective_copy_globs, vec![".env.local".to_string()]);
+        assert_eq!(
+            report.setup_commands,
+            vec![format!("touch {}", marker.display())]
+        );
+
+        // Adding .worktreeinclude overrides effective_copy_globs while preserving detected configs
+        // and unexecuted setup_commands for preview.
+        std::fs::write(root.join(".worktreeinclude"), ".env.override\n").unwrap();
+        let overridden = detect_external_worktree_configs(root.to_str().unwrap()).unwrap();
+        assert!(overridden.worktree_include_present);
+        assert!(overridden.overridden_by_worktree_include);
+        assert_eq!(
+            overridden.effective_copy_globs,
+            vec![".env.override".to_string()]
+        );
+        assert_eq!(
+            overridden.setup_commands,
+            vec![format!("touch {}", marker.display())]
+        );
+        assert!(!marker.exists());
+
+        // Invalid or empty path returns InvalidRepoRoot.
+        let err = detect_external_worktree_configs("   ").unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::InvalidRepoRoot);
     }
 }

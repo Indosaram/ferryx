@@ -112,3 +112,69 @@ async fn test_punch_and_quic_pinned_echo_bridge() {
     .await
     .expect("test timeout");
 }
+
+/// The direct path dying under a bridged stream reaches the local TCP client as a reset, never
+/// as the clean end of a (possibly empty) answer.
+#[tokio::test]
+async fn a_lost_connection_resets_the_bridged_tcp_stream() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let host_cert = generate_ephemeral_cert().expect("host cert");
+        let client_cert = generate_ephemeral_cert().expect("client cert");
+        let host_endpoint = create_quic_endpoint(
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("bind host"),
+            &host_cert,
+            &client_cert.cert_der,
+            true,
+        )
+        .expect("host endpoint");
+        let client_endpoint = create_quic_endpoint(
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client"),
+            &client_cert,
+            &host_cert.cert_der,
+            false,
+        )
+        .expect("client endpoint");
+        let host_addr = host_endpoint.local_addr().expect("host addr");
+        let (host_conn, client_conn) = tokio::join!(
+            async {
+                host_endpoint
+                    .accept()
+                    .await
+                    .expect("host endpoint open")
+                    .await
+                    .expect("host handshake")
+            },
+            async {
+                client_endpoint
+                    .connect(host_addr, "ferryx-direct")
+                    .expect("connect call")
+                    .await
+                    .expect("client handshake")
+            },
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind bridge");
+        let local = listener.local_addr().expect("bridge addr");
+        let _bridge = bridge_tcp_listener_to_quic(listener, client_conn.clone());
+        let mut tcp = TcpStream::connect(local).await.expect("connect bridge");
+        tcp.write_all(b"request").await.expect("write request");
+        let (_host_send, mut host_recv) = host_conn.accept_bi().await.expect("host stream");
+        let mut request = [0u8; 7];
+        host_recv
+            .read_exact(&mut request)
+            .await
+            .expect("request reaches the host");
+
+        // The path dies with the answer still owed, as when the liveness watch gives up on it.
+        client_conn.close(quinn::VarInt::from_u32(0x4c56), b"liveness lost");
+
+        let mut buf = [0u8; 16];
+        let read = tcp.read(&mut buf).await;
+        assert!(
+            matches!(&read, Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset),
+            "the local client must see a reset, got {read:?}"
+        );
+    })
+    .await
+    .expect("bridge reset within the bound");
+}

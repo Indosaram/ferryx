@@ -106,9 +106,10 @@ export type GitWritePhase =
   | { readonly kind: "held"; readonly state: CanonicalDeliveryState }
   | { readonly kind: "done"; readonly outcome: GitWriteOutcome };
 
-/** The opaque checkout id receipts are fenced to (`write_repo_id` in Rust). Never a path. */
-export function writeRepoId(workspaceId: string, slug: string): string {
-  return `${workspaceId}/${workspaceId}/${slug}`;
+/** The opaque checkout id receipts are fenced to (`write_repo_id` in Rust). Never a path. The
+ * repository root checkout has no slug and is `<ws>/<ws>` (hosts advertising `gitRootCheckout`). */
+export function writeRepoId(workspaceId: string, slug: string | null): string {
+  return slug === null ? `${workspaceId}/${workspaceId}` : `${workspaceId}/${workspaceId}/${slug}`;
 }
 
 function isFullObjectId(value: string): boolean {

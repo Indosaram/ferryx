@@ -35,6 +35,7 @@ import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdenti
 import { getCachedSshHosts } from "../lib/sshHosts";
 import { listedProjects } from "../lib/effectiveProjects";
 import { startSshRecovery } from "../lib/sshRecovery";
+import { spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
@@ -2377,7 +2378,7 @@ function useWorkspaceStoreCore({
           // the failure is ambiguous the batch may already have created PTYs; spawning again
           // per session would duplicate them. Only a definite failure falls through.
           if (isAmbiguousRendererTransportError(batchError)) {
-            const reason = toIpcError(batchError).message;
+            const reason = spawnFailureReason(toIpcError(batchError));
             for (const sessionId of targets) {
               spawningSessionIdsRef.current.delete(sessionId);
               dispatchToOwner({ type: "SESSION_BACKEND_UNAVAILABLE", sessionId, backendSessionId: null, reason }, workspaceId);
@@ -2461,7 +2462,7 @@ function useWorkspaceStoreCore({
                 type: "SESSION_BACKEND_UNAVAILABLE",
                 sessionId,
                 backendSessionId: null,
-                reason: toIpcError(spawnError).message,
+                reason: spawnFailureReason(toIpcError(spawnError)),
               });
               throw spawnError;
             }
@@ -2919,7 +2920,7 @@ function useWorkspaceStoreCore({
           sessionId: localSessionId,
           backendSessionId: null,
           spawnFailed: true,
-          reason: toIpcError(error).message,
+          reason: spawnFailureReason(toIpcError(error)),
         }, owningWorkspaceId);
         throw error;
       }

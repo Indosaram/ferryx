@@ -1,23 +1,19 @@
 #!/usr/bin/env bun
-// Cross-platform CPU / memory / wakeup gate for the daemon, remote helper and GUI.
+// Cross-platform CPU / memory / wakeup gate for the daemon and GUI.
 //
-//   bun scripts/perf/perf-gate.mjs <idle|busy|helper|gui> [flags]
+//   bun scripts/perf/perf-gate.mjs <idle|busy|gui> [flags]
 //
 // Scenarios (every process runs inside one private temp root; nothing outside it is touched):
 //   idle    N daemon sessions, no output, D minutes.
 //   busy    N daemon sessions; every second each session's child prints B bytes.
-//   helper  `ferryx-remote-helper daemon --root <tmp>/helper` started locally; P PTYs and S DAG
-//           subscriptions (each held on its own connection, long-polling `dag.next` as the GUI
-//           bridge does) over its socket. With --bytes-per-tick > 0 each PTY prints B bytes/s.
 //   gui     the isolated daemon with N sessions, a `session_state.json` seeded with one native
 //           shell tab per session (the shape scripts/qa/daemon-lifetime/scenarios/q14.mjs seeds and
 //           ui/src/lib/sessionPersistence.ts restores), then the GUI binary launched on that profile
 //           (modeled on scripts/qa/pane-chat-native-launch.mjs). Busy when --bytes-per-tick > 0.
 //
-// Flags: --sessions N (20), --minutes D (10), --bytes-per-tick B (busy 12288, else 0), --ptys P
-//   (= --sessions), --dag-subs S (0), --dag-dirs K (1: S subscriptions spread round-robin over K
-//   project runs dirs), --gui-serve-dist <dir>, --daemon-bin, --helper-bin, --gui-bin (default:
-//   siblings of --daemon-bin, else $CARGO_TARGET_DIR/debug or src-tauri/target/debug), --out <dir>
+// Flags: --sessions N (20), --minutes D (10), --bytes-per-tick B (busy 12288, else 0),
+//   --gui-serve-dist <dir>, --daemon-bin (default: $CARGO_TARGET_DIR/debug or
+//   src-tauri/target/debug), --gui-bin (default: --daemon-bin), --out <dir>
 //   (required), --compare <baseline.json>, --max-regress <pct> (5), --gates is|none (is with
 //   --compare, else none), --settle-s (10: startup settle before the child baseline and first
 //   sample), --sample-ms (1000).
@@ -47,16 +43,14 @@
 //              (a helper started once, e.g. Xvfb) are childSpawnsLongLived, a metric of its own.
 //              On Linux a role whose cutime+cstime grew while no fork was seen is unverified.
 //   workload   at the end of the window every session is still live (describeLiveSessions, reader
-//              open, shell alive), the helper still lists every
-//              PTY and the GUI session_state.json still holds every pane; anything less is exit 4.
+//              open, shell alive) and the GUI session_state.json still holds every pane; anything less is exit 4.
 //   output     busy/gui with --bytes-per-tick: bytes of the `output` frames the daemon streams to
-//              one subscriber connection per session (an attach owns its connection), or of the chunks per-PTY `pty.read` long-polls
-//              return from the helper - never write acks. Fewer than 90% of the requested bytes is
+//              one subscriber connection per session (an attach owns its connection) - never write acks. Fewer than 90% of the requested bytes is
 //              unverified (exit 4). Windows panes are PowerShell, so the workload is
 //              `[Console]::Out.Write('x' * B)` there and `head -c B /dev/zero | tr` elsewhere.
 //              Outside the gui scenario the reader answers a pane's cursor position query
 //              (ESC[6n) as a terminal would: a Windows ConPTY pane prints nothing until it is
-//              answered. A run that keeps no reader (idle, helper without --bytes-per-tick)
+//              answered. A run that keeps no reader (idle)
 //              settles each pane once before sampling instead (settlePanes): it answers the
 //              query and waits for the prompt, then detaches. output.cursorReports counts the
 //              answers either way.
@@ -114,7 +108,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -138,8 +131,6 @@ import {
   sleep,
   spawnSession,
   writeOutputCommand,
-  outputCommand,
-  CURSOR_POSITION_QUERY,
   CURSOR_POSITION_REPORT,
   cursorQueryScanner,
   settlePanes,
@@ -179,7 +170,6 @@ const EXE = process.platform === 'win32' ? '.exe' : '';
 const SIGNAL_EXIT = Object.freeze({ SIGHUP: 129, SIGINT: 130, SIGTERM: 143 });
 const PS_ENV = { LC_ALL: 'C', LANG: 'C' };
 const WORKSPACE_ID = 'perf-gate-workspace';
-const HELPER_PROJECT_ID = 'perf-gate';
 
 // ---------------------------------------------------------------------------------------------
 // arguments (pure)
@@ -206,11 +196,7 @@ export function parseGateArgs(argv, env = process.env) {
     minutes: 10,
     bytesPerTick: null,
     gridViewers: 0,
-    ptys: null,
-    dagSubs: 0,
-    dagDirs: 1,
     daemonBin: null,
-    helperBin: null,
     guiBin: null,
     out: null,
     compare: null,
@@ -249,11 +235,7 @@ export function parseGateArgs(argv, env = process.env) {
       case '--minutes': options.minutes = number(take(++i, flag), flag); break;
       case '--bytes-per-tick': options.bytesPerTick = number(take(++i, flag), flag, { integer: true }); break;
       case '--grid-viewers': options.gridViewers = number(take(++i, flag), flag, { integer: true }); break;
-      case '--ptys': options.ptys = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
-      case '--dag-subs': options.dagSubs = number(take(++i, flag), flag, { integer: true }); break;
-      case '--dag-dirs': options.dagDirs = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--daemon-bin': options.daemonBin = take(++i, flag); break;
-      case '--helper-bin': options.helperBin = take(++i, flag); break;
       case '--gui-bin': options.guiBin = take(++i, flag); break;
       case '--out': options.out = take(++i, flag); break;
       case '--compare': options.compare = take(++i, flag); break;
@@ -304,13 +286,9 @@ export function parseGateArgs(argv, env = process.env) {
   if (options.scenario === 'idle' && options.bytesPerTick > 0) {
     throw new GuardError('idle produces no output; use busy for --bytes-per-tick');
   }
-  if (options.ptys === null) options.ptys = options.sessions;
   options.daemonBin = options.daemonBin ? path.resolve(options.daemonBin) : defaultBin('ferryx', { env });
-  options.helperBin = path.resolve(options.helperBin ?? defaultBin('ferryx-remote-helper', { daemonBin: options.daemonBin }));
   options.guiBin = path.resolve(options.guiBin ?? options.daemonBin);
-  const needed = options.scenario === 'helper'
-    ? ['helperBin']
-    : ['daemonBin', ...(options.scenario === 'gui' ? ['guiBin'] : [])];
+  const needed = ['daemonBin', ...(options.scenario === 'gui' ? ['guiBin'] : [])];
   for (const key of needed) {
     if (!existsSync(options[key])) throw new GuardError(`${key} not found: ${options[key]}`);
   }
@@ -447,7 +425,7 @@ export class Sampler {
   }
 
   async start() {
-    // Children that exist now (session shells, helper PTYs) are the baseline, never forks.
+    // Children that exist now (session shells) are the baseline, never forks.
     this.watch = startChildWatch([...this.roles.values()].map((state) => state.pid), { platform: this.platform });
     await this.watch.ready;
     if (this.platform === 'linux') {
@@ -603,93 +581,6 @@ export class Sampler {
       }
     }
   }
-}
-
-// ---------------------------------------------------------------------------------------------
-// remote helper wire: 4-byte big-endian length + JSON (src-tauri/src/ferryx_scope/ssh/helper.rs)
-// ---------------------------------------------------------------------------------------------
-
-function connectFramed(address, timeoutMs = 15_000) {
-  return new Promise((resolve, reject) => {
-    const tcp = /^(.+):(\d+)$/.exec(address);
-    const socket = tcp && !address.startsWith('/')
-      ? net.connect({ host: tcp[1], port: Number(tcp[2]) })
-      : net.connect({ path: address });
-    let buffer = Buffer.alloc(0);
-    const pending = [];
-    const failAll = (error) => { while (pending.length) pending.shift().reject(error); };
-    const timer = setTimeout(() => { socket.destroy(); reject(new Error(`timed out connecting to ${address}`)); }, timeoutMs);
-    socket.on('data', (chunk) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      while (buffer.length >= 4) {
-        const length = buffer.readUInt32BE(0);
-        if (buffer.length < 4 + length) break;
-        const body = buffer.subarray(4, 4 + length).toString('utf8');
-        buffer = buffer.subarray(4 + length);
-        const waiter = pending.shift();
-        if (!waiter) continue;
-        clearTimeout(waiter.watchdog);
-        try { waiter.resolve(JSON.parse(body)); } catch (error) { waiter.reject(error); }
-      }
-    });
-    socket.on('error', (error) => { clearTimeout(timer); reject(error); failAll(error); });
-    socket.on('close', () => failAll(new Error(`helper connection ${address} closed`)));
-    socket.once('connect', () => {
-      clearTimeout(timer);
-      resolve({
-        call: (request, callTimeoutMs = 30_000) => new Promise((resolveCall, rejectCall) => {
-          if (socket.destroyed) { rejectCall(new Error(`helper connection ${address} is closed`)); return; }
-          const watchdog = setTimeout(() => {
-            const index = pending.findIndex((entry) => entry.watchdog === watchdog);
-            if (index !== -1) pending.splice(index, 1);
-            rejectCall(new Error(`no reply to ${request.op} within ${callTimeoutMs} ms`));
-          }, callTimeoutMs);
-          pending.push({ resolve: resolveCall, reject: rejectCall, watchdog });
-          const body = Buffer.from(JSON.stringify(request), 'utf8');
-          const header = Buffer.alloc(4);
-          header.writeUInt32BE(body.length, 0);
-          socket.write(Buffer.concat([header, body]));
-        }),
-        close: () => socket.destroy(),
-      });
-    });
-  });
-}
-
-async function helperCall(connection, token, op, params = {}, timeoutMs) {
-  const reply = await connection.call({ protocol: 1, token, op, params }, timeoutMs);
-  if (!reply || reply.ok !== true) {
-    throw new UnverifiedError('HELPER_REQUEST_FAILED', `${op}: ${JSON.stringify(reply?.error ?? reply)}`);
-  }
-  return reply.data;
-}
-
-/**
- * The helper half of settlePanes: reads one PTY from its start until it has printed anything besides
- * cursor position queries, answering each query. For runs that keep no reader on their PTYs.
- */
-async function settleHelperPty(connection, token, target, timeoutMs = 30_000) {
-  const scan = cursorQueryScanner();
-  const report = Buffer.from(CURSOR_POSITION_REPORT, 'utf8').toString('base64');
-  const deadline = Date.now() + timeoutMs;
-  let cursor = '0';
-  let bytes = 0;
-  let queries = 0;
-  while (bytes <= queries * CURSOR_POSITION_QUERY.length) {
-    if (Date.now() >= deadline) {
-      throw new UnverifiedError('PANE_SILENT', `pty ${target} printed ${bytes} B (${queries} cursor queries) and nothing else within ${timeoutMs} ms`);
-    }
-    const page = await helperCall(connection, token, 'pty.read', { target, cursor, waitMs: 1000 }, 15_000);
-    for (const chunk of page?.chunks ?? []) {
-      const chunkBytes = Buffer.from(chunk.data ?? '', 'base64');
-      bytes += chunkBytes.length;
-      const found = scan(chunkBytes);
-      queries += found;
-      for (let query = 0; query < found; query += 1) await helperCall(connection, token, 'pty.write', { target, data: report });
-    }
-    cursor = String(page?.cursor ?? cursor);
-  }
-  return queries;
 }
 
 /**
@@ -896,17 +787,6 @@ export function liveSessionCount(described, ids, isAlive = () => true) {
     && (session.localChildPid === null || session.localChildPid === undefined || isAlive(session.localChildPid))).length;
 }
 
-/**
- * PTYs of `targets` that the helper's `pty.list` still reports as running. A target is a TargetRef
- * object (`{hostId, ownerId, ...}`), so it is matched by value: a fresh reply never holds the same
- * object the spawn reply did.
- */
-export function helperPtysHeld(listed, targets) {
-  const key = (target) => JSON.stringify(Object.entries(target ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
-  const wanted = new Set(targets.map(key));
-  return (Array.isArray(listed) ? listed : []).filter((pty) => wanted.has(key(pty?.target)) && pty.exited !== true).length;
-}
-
 /** Backend ids of `ids` that a GUI session_state.json still holds as panes. */
 export function guiPanesHeld(text, ids) {
   return typeof text === 'string' ? ids.filter((id) => text.includes(id)).length : 0;
@@ -914,7 +794,7 @@ export function guiPanesHeld(text, ids) {
 
 /**
  * What the workload lost between setup and the end of the window, as readable strings (empty = all
- * there). `expected` and `got` share keys: liveSessions, helperPtys, guiPanes; a key
+ * there). `expected` and `got` share keys: liveSessions, guiPanes; a key
  * missing from `expected` is not part of this scenario.
  */
 export function workloadShortfall(expected, got) {
@@ -956,8 +836,6 @@ async function main(argv = process.argv.slice(2)) {
         // Every PTY is opened by the daemon, so a run is always the keeper-off workload; a baseline
         // measured with the keeper running (`on`) is refused as incomparable.
         keeper: 'off',
-        ptys: options.scenario === 'helper' ? options.ptys : undefined,
-        dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
       },
     });
     if (mismatches.length > 0) {
@@ -1010,8 +888,6 @@ async function main(argv = process.argv.slice(2)) {
       bytesPerTick: options.bytesPerTick,
       gridViewers: options.gridViewers,
       keeper: 'off',
-      ptys: options.scenario === 'helper' ? options.ptys : undefined,
-      dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
       sampleMs: options.sampleMs,
       binSourceDir: options.binSourceDir,
       bins: {},
@@ -1074,7 +950,7 @@ async function main(argv = process.argv.slice(2)) {
         windowsTree = descendantsOf(await windowsProcessTable(), roots);
         for (const pid of roots) await runCommand(['taskkill', '/PID', String(pid), '/T', '/F'], { timeoutMs: 15_000 });
       }
-      const order = ['gui', 'helper', 'daemon'];
+      const order = ['gui', 'daemon'];
       const entries = [...spawned].sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
       for (const entry of entries) {
         if (entry.exited) continue;
@@ -1102,7 +978,7 @@ async function main(argv = process.argv.slice(2)) {
         }
         result.notes.push(`teardown: swept ${windowsTree.length} descendant process(es) of the spawned roots`);
       }
-      // Direct children the samplers saw (session shells, helper PTYs) and anything whose command
+      // Direct children the samplers saw (session shells) and anything whose command
       // line names this run's unique root. Both are ours: the root path is random and private.
       if (platform !== 'win32') {
         const known = new Map();
@@ -1186,278 +1062,184 @@ async function main(argv = process.argv.slice(2)) {
   let sessionIds = [];
   const sessionIncarnations = new Map();
   let data = null;
-  let helper = null;
   let guiSessionFile = null;
   // Windows has no signal-0 probe for a ConPTY child; there the reader state is the liveness proof.
   const sessionPidProbe = platform === 'win32' ? () => true : pidAlive;
   // Output the workload really produced, counted where a GUI would see it: bytes of every
-  // `output` frame a daemon subscriber receives, or of every chunk the helper's `pty.read`
-  // returns. Write acknowledgements prove only that a command was typed.
+  // `output` frame a daemon subscriber receives. Write acknowledgements prove only that a command was typed.
   const observed = { bytes: 0, gaps: 0, readerErrors: 0, cursorReports: 0 };
   // The GUI is the terminal in the gui scenario and answers its panes itself.
   const answersCursor = options.scenario !== 'gui';
   const cursorReport = Buffer.from(CURSOR_POSITION_REPORT, 'utf8').toString('base64');
   try {
     // ---- processes -------------------------------------------------------------------------
-    if (options.scenario === 'helper') {
-      result.params.bins.helper = await binInfo(options.helperBin);
-      const helperRoot = path.join(layout.root, 'helper');
-      const entry = spawnRole('helper', options.helperBin, ['daemon', '--root', helperRoot, '--host-id', 'perf-gate'], { captureStdout: true });
-      const deadline = Date.now() + 30_000;
-      const endpointFile = path.join(helperRoot, 'endpoint.json');
-      while (Date.now() < deadline && !(entry.tail.includes('"ready"') && existsSync(endpointFile))) {
-        if (entry.exited) throw new ProcessGoneError(`helper exited before ready (${entry.exitCode})`);
-        await sleep(100);
+    result.params.bins.daemon = await binInfo(options.daemonBin);
+    const daemonEntry = spawnRole('daemon', options.daemonBin, daemonArgv(), { captureStdout: true });
+    const connected = await connectDaemon({
+      layout,
+      pid: daemonEntry.child.pid,
+      readStdout: () => daemonEntry.tail,
+      isGone: () => daemonEntry.exited,
+      platform,
+    });
+    connections.push(connected.control, connected.data);
+    data = connected.data;
+    await registerWorkspace(data, WORKSPACE_ID, layout.project);
+    for (let index = 0; index < options.sessions; index += 1) {
+      sessionIds.push(await spawnSession(data, {
+        clientRequestId: `${runId}-spawn-${index}`, workspaceId: WORKSPACE_ID, cwd: layout.project, label: `${index + 1}/${options.sessions}`,
+        incarnations: sessionIncarnations,
+      }));
+    }
+    if (options.guiPrefillLines > 0) {
+      // Each shell prints a numbered history first, so every pane holds real scrollback.
+      const command = `seq -f 'perf-gate prefill line %06g ${'x'.repeat(40)}' 1 ${options.guiPrefillLines}\r`;
+      for (const sessionId of sessionIds) {
+        await data.call({ type: 'write', sessionId, data: Buffer.from(command).toString('base64') });
       }
-      if (!existsSync(endpointFile)) throw new UnverifiedError('HELPER_NOT_READY', 'no ready event / endpoint.json within 30 s');
-      const endpoint = JSON.parse(readFileSync(endpointFile, 'utf8'));
-      if (endpoint.pid !== entry.child.pid) {
-        throw new UnverifiedError('HELPER_NOT_ISOLATED', `endpoint pid ${endpoint.pid} is not the helper we started (${entry.child.pid})`);
+      result.params.guiPrefillLines = options.guiPrefillLines;
+    }
+    const live = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
+    result.params.liveSessions = live;
+    if (live !== options.sessions) {
+      throw new UnverifiedError('SESSIONS_NOT_LIVE', `${live}/${options.sessions} spawned sessions are live`);
+    }
+    roles.set('daemon', { pid: daemonEntry.child.pid, name: path.basename(options.daemonBin, EXE), entry: daemonEntry });
+    if (options.gridViewers > 0) {
+      if (sessionIds.length !== 1 || options.scenario !== 'busy') {
+        throw new GuardError('--grid-viewers requires busy --sessions 1');
       }
-      const control = await connectFramed(endpoint.address);
-      connections.push(control);
-      await helperCall(control, endpoint.token, 'handshake');
-      // --dag-dirs projects, each with a DAG runs dir (dag/paths.rs: <project>/.omo/senpi-task/dag/runs).
-      const dagProjects = [];
-      for (let index = 0; index < options.dagDirs; index += 1) {
-        const id = index === 0 ? HELPER_PROJECT_ID : `${HELPER_PROJECT_ID}-${index + 1}`;
-        const projectPath = index === 0 ? layout.project : path.join(layout.root, `project-${index + 1}`);
-        const runs = path.join(projectPath, '.omo', 'senpi-task', 'dag', 'runs');
-        mkdirSync(runs, { recursive: true });
-        writeFileSync(path.join(runs, 'perf-run-1.json'), JSON.stringify({ id: 'perf-run-1', status: 'done' }));
-        await helperCall(control, endpoint.token, 'project.register', { id, path: projectPath });
-        dagProjects.push(id);
+      const configured = await data.call({ type: 'remoteConfigure', config: { mode: 'localNetwork', port: 0, allowControl: true } });
+      if (configured.type !== 'remoteConfigureOk') {
+        throw new GuardError(`grid gateway configuration failed: ${JSON.stringify(configured)}`);
       }
-      const targets = [];
-      for (let index = 0; index < options.ptys; index += 1) {
-        const spawnedPty = await helperCall(control, endpoint.token, 'pty.spawn', {
-          projectId: HELPER_PROJECT_ID, cols: 120, rows: 40, clientRequestId: `${runId}-pty-${index}`,
-        });
-        targets.push(spawnedPty.target);
+      const status = await data.call({ type: 'remoteGetStatus' });
+      if (!status.status?.isRunning || !status.status.boundAddress?.startsWith('127.0.0.1:')) {
+        throw new GuardError('grid gateway did not bind loopback');
       }
-      for (let index = 0; index < options.dagSubs; index += 1) {
-        const connection = await connectFramed(endpoint.address);
-        connections.push(connection);
-        const frame = await helperCall(connection, endpoint.token, 'dag.subscribe', { projectId: dagProjects[index % dagProjects.length] });
-        const subscriptionId = frame?.subscriptionId;
-        if (!subscriptionId) throw new UnverifiedError('HELPER_DAG_FAILED', `dag.subscribe frame ${JSON.stringify(frame)}`);
-        // The bridge's long-poll: one dag.next in flight per subscription for the whole run.
-        (async () => {
-          while (!stopping) {
-            try { await helperCall(connection, endpoint.token, 'dag.next', { subscriptionId, waitMs: 10_000 }, 20_000); } catch { return; }
-          }
-        })();
-      }
-      if (options.bytesPerTick > 0) {
-        // One long-polling reader per PTY on its own connection, as the GUI bridge reads.
-        for (const target of targets) {
-          const reader = await connectFramed(endpoint.address);
-          connections.push(reader);
-          const cursorQueries = cursorQueryScanner();
-          (async () => {
-            let cursor = '0';
-            while (!stopping) {
-              let page;
-              try {
-                page = await helperCall(reader, endpoint.token, 'pty.read', { target, cursor, waitMs: 1000 }, 15_000);
-              } catch {
-                if (!stopping) observed.readerErrors += 1;
-                return;
-              }
-              for (const chunk of page?.chunks ?? []) {
-                const bytes = Buffer.from(chunk.data ?? '', 'base64');
-                observed.bytes += bytes.length;
-                for (let query = cursorQueries(bytes); answersCursor && query > 0; query -= 1) {
-                  try {
-                    await helperCall(control, endpoint.token, 'pty.write', { target, data: cursorReport });
-                    observed.cursorReports += 1;
-                  } catch {
-                    if (!stopping) observed.readerErrors += 1;
-                  }
-                }
-              }
-              if (page?.gap) observed.gaps += 1;
-              cursor = String(page?.cursor ?? cursor);
-            }
-          })();
-        }
-      } else if (answersCursor) {
-        for (const target of targets) observed.cursorReports += await settleHelperPty(control, endpoint.token, target);
-      }
-      helper = { control, token: endpoint.token, targets };
-      result.params.helperPtys = targets.length;
-      result.params.helperDagSubs = options.dagSubs;
-      result.params.helperDagDirs = options.dagDirs;
-      roles.set('helper', { pid: entry.child.pid, name: path.basename(options.helperBin, EXE), entry });
-    } else {
-      result.params.bins.daemon = await binInfo(options.daemonBin);
-      const daemonEntry = spawnRole('daemon', options.daemonBin, daemonArgv(), { captureStdout: true });
-      const connected = await connectDaemon({
-        layout,
-        pid: daemonEntry.child.pid,
-        readStdout: () => daemonEntry.tail,
-        isGone: () => daemonEntry.exited,
-        platform,
+      const base = `http://${status.status.boundAddress}`;
+      const selected = await data.call({ type: 'remoteSetActiveSelection', selection: { workspaceId: WORKSPACE_ID, sessionId: sessionIds[0] } });
+      if (selected.type !== 'remoteSetActiveSelectionOk') throw new GuardError('grid session selection failed');
+      const code = await data.call({ type: 'remoteCreatePairingCode', permission: 'view' });
+      const pairedResponse = await fetch(`${base}/api/v1/pair/exchange`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: code.code, deviceName: 'L24 perf phone', installationId: runId }),
       });
-      connections.push(connected.control, connected.data);
-      data = connected.data;
-      await registerWorkspace(data, WORKSPACE_ID, layout.project);
-      for (let index = 0; index < options.sessions; index += 1) {
-        sessionIds.push(await spawnSession(data, {
-          clientRequestId: `${runId}-spawn-${index}`, workspaceId: WORKSPACE_ID, cwd: layout.project, label: `${index + 1}/${options.sessions}`,
-          incarnations: sessionIncarnations,
-        }));
-      }
-      if (options.guiPrefillLines > 0) {
-        // Each shell prints a numbered history first, so every pane holds real scrollback.
-        const command = `seq -f 'perf-gate prefill line %06g ${'x'.repeat(40)}' 1 ${options.guiPrefillLines}\r`;
-        for (const sessionId of sessionIds) {
-          await data.call({ type: 'write', sessionId, data: Buffer.from(command).toString('base64') });
-        }
-        result.params.guiPrefillLines = options.guiPrefillLines;
-      }
-      const live = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
-      result.params.liveSessions = live;
-      if (live !== options.sessions) {
-        throw new UnverifiedError('SESSIONS_NOT_LIVE', `${live}/${options.sessions} spawned sessions are live`);
-      }
-      roles.set('daemon', { pid: daemonEntry.child.pid, name: path.basename(options.daemonBin, EXE), entry: daemonEntry });
-      if (options.gridViewers > 0) {
-        if (sessionIds.length !== 1 || options.scenario !== 'busy') {
-          throw new GuardError('--grid-viewers requires busy --sessions 1');
-        }
-        const configured = await data.call({ type: 'remoteConfigure', config: { mode: 'localNetwork', port: 0, allowControl: true } });
-        if (configured.type !== 'remoteConfigureOk') {
-          throw new GuardError(`grid gateway configuration failed: ${JSON.stringify(configured)}`);
-        }
-        const status = await data.call({ type: 'remoteGetStatus' });
-        if (!status.status?.isRunning || !status.status.boundAddress?.startsWith('127.0.0.1:')) {
-          throw new GuardError('grid gateway did not bind loopback');
-        }
-        const base = `http://${status.status.boundAddress}`;
-        const selected = await data.call({ type: 'remoteSetActiveSelection', selection: { workspaceId: WORKSPACE_ID, sessionId: sessionIds[0] } });
-        if (selected.type !== 'remoteSetActiveSelectionOk') throw new GuardError('grid session selection failed');
-        const code = await data.call({ type: 'remoteCreatePairingCode', permission: 'view' });
-        const pairedResponse = await fetch(`${base}/api/v1/pair/exchange`, {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ code: code.code, deviceName: 'L24 perf phone', installationId: runId }),
+      if (!pairedResponse.ok) throw new GuardError(`grid pairing failed: ${pairedResponse.status}`);
+      const paired = await pairedResponse.json();
+      const frames = Array(options.gridViewers).fill(0);
+      result.params.gridFrames = frames;
+      for (let viewer = 0; viewer < options.gridViewers; viewer += 1) {
+        const target = `/api/v1/terminal/${encodeURIComponent(sessionIds[0])}`;
+        const ticketResponse = await fetch(`${base}/api/v1/socket-ticket`, {
+          method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${paired.token}` },
+          body: JSON.stringify({ target }),
         });
-        if (!pairedResponse.ok) throw new GuardError(`grid pairing failed: ${pairedResponse.status}`);
-        const paired = await pairedResponse.json();
-        const frames = Array(options.gridViewers).fill(0);
-        result.params.gridFrames = frames;
-        for (let viewer = 0; viewer < options.gridViewers; viewer += 1) {
-          const target = `/api/v1/terminal/${encodeURIComponent(sessionIds[0])}`;
-          const ticketResponse = await fetch(`${base}/api/v1/socket-ticket`, {
-            method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${paired.token}` },
-            body: JSON.stringify({ target }),
-          });
-          if (!ticketResponse.ok) throw new GuardError(`grid ticket failed: ${ticketResponse.status}`);
-          const ticket = await ticketResponse.json();
-          const socket = new WebSocket(`${base.replace(/^http/, 'ws')}${target}?render=grid&ticket=${encodeURIComponent(ticket.ticket)}`);
-          connections.push(socket);
-          await new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(new GuardError('grid viewer did not receive initial frame')), 10_000);
-            socket.addEventListener('error', () => { clearTimeout(timer); reject(new GuardError('grid socket failed')); }, { once: true });
-            socket.addEventListener('message', (event) => {
-              const frame = JSON.parse(event.data);
-              if (frame.type === 'grid' || frame.type === 'gridDiff') {
-                frames[viewer] += 1;
-                clearTimeout(timer);
-                resolve();
-              }
-            });
-          });
-        }
-      }
-      if (options.bytesPerTick > 0) {
-        // An attach turns its connection into that one session's output stream (server.rs
-        // pump_session_stream), so each session gets its own subscriber, as each GUI pane does.
-        for (const sessionId of sessionIds) {
-          const cursorQueries = cursorQueryScanner();
-          const answerQueries = (bytes) => {
-            for (let query = cursorQueries(bytes); answersCursor && query > 0; query -= 1) {
-              data.call({ type: 'write', sessionId, data: cursorReport }).then(
-                (reply) => { if (reply?.type === 'writeOk') observed.cursorReports += 1; else observed.readerErrors += 1; },
-                () => { if (!stopping) observed.readerErrors += 1; },
-              );
+        if (!ticketResponse.ok) throw new GuardError(`grid ticket failed: ${ticketResponse.status}`);
+        const ticket = await ticketResponse.json();
+        const socket = new WebSocket(`${base.replace(/^http/, 'ws')}${target}?render=grid&ticket=${encodeURIComponent(ticket.ticket)}`);
+        connections.push(socket);
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new GuardError('grid viewer did not receive initial frame')), 10_000);
+          socket.addEventListener('error', () => { clearTimeout(timer); reject(new GuardError('grid socket failed')); }, { once: true });
+          socket.addEventListener('message', (event) => {
+            const frame = JSON.parse(event.data);
+            if (frame.type === 'grid' || frame.type === 'gridDiff') {
+              frames[viewer] += 1;
+              clearTimeout(timer);
+              resolve();
             }
-          };
-          const subscriber = await connectJsonLines(daemonEndpoint(layout, 'data', platform), 15_000, 30_000, (frame) => {
-            if (frame.sessionId !== undefined && frame.sessionId !== sessionId) return;
-            if (frame.type === 'output') {
-              const bytes = frame.payload ?? Buffer.from(frame.data ?? '', 'base64');
-              observed.bytes += frame.byteLength ?? bytes.length;
-              answerQueries(bytes);
-            } else if (frame.type === 'replayGap' || frame.type === 'gap') observed.gaps += 1;
           });
-          connections.push(subscriber);
-          await handshakeWith(subscriber, daemonEntry.child.pid);
-          // As the GUI does: ask for binary frames; a daemon without binaryStreamV1 answers JSON.
-          const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0, binaryOutput: true });
-          if (attached?.type !== 'attachOk') {
-            throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
-          }
-          // A query the pane sent before this attach is in the replayed history.
-          answerQueries(Buffer.from(attached.history ?? '', 'base64'));
-        }
-      } else if (answersCursor) {
-        observed.cursorReports += await settlePanes({
-          endpoint: daemonEndpoint(layout, 'data', platform), pid: daemonEntry.child.pid, data, sessionIds,
         });
       }
-
-      if (options.scenario === 'gui') {
-        result.params.bins.gui = await binInfo(options.guiBin);
-        const seed = `PERFGATESEED${Date.now().toString(36)}`;
-        const sessionFile = path.join(layout.sessions, 'session_state.json');
-        guiSessionFile = sessionFile;
-        // The GUI registers the project by its canonical path (macOS /tmp is /private/tmp); a seeded
-        // worktree path that differs makes it detach every restored pane as another worktree's.
-        writeFileSync(sessionFile, JSON.stringify(guiSessionState({
-          workspaceId: WORKSPACE_ID, repoRoot: realpathSync(layout.project), backendIds: sessionIds, daemonEpoch: connected.handshake.epoch, seed, now: Date.now(),
-          incarnations: sessionIncarnations,
-          split: options.guiCycleTabs,
-        })));
-        if (options.guiServeDist) {
-          try {
-            frontend = serveDist(options.guiServeDist);
-          } catch (error) {
-            throw new UnverifiedError('GUI_FRONTEND_UNAVAILABLE', `cannot serve ${options.guiServeDist} on 127.0.0.1:5173: ${error?.message ?? error}`);
+    }
+    if (options.bytesPerTick > 0) {
+      // An attach turns its connection into that one session's output stream (server.rs
+      // pump_session_stream), so each session gets its own subscriber, as each GUI pane does.
+      for (const sessionId of sessionIds) {
+        const cursorQueries = cursorQueryScanner();
+        const answerQueries = (bytes) => {
+          for (let query = cursorQueries(bytes); answersCursor && query > 0; query -= 1) {
+            data.call({ type: 'write', sessionId, data: cursorReport }).then(
+              (reply) => { if (reply?.type === 'writeOk') observed.cursorReports += 1; else observed.readerErrors += 1; },
+              () => { if (!stopping) observed.readerErrors += 1; },
+            );
           }
-          result.params.guiServeDist = options.guiServeDist;
+        };
+        const subscriber = await connectJsonLines(daemonEndpoint(layout, 'data', platform), 15_000, 30_000, (frame) => {
+          if (frame.sessionId !== undefined && frame.sessionId !== sessionId) return;
+          if (frame.type === 'output') {
+            const bytes = frame.payload ?? Buffer.from(frame.data ?? '', 'base64');
+            observed.bytes += frame.byteLength ?? bytes.length;
+            answerQueries(bytes);
+          } else if (frame.type === 'replayGap' || frame.type === 'gap') observed.gaps += 1;
+        });
+        connections.push(subscriber);
+        await handshakeWith(subscriber, daemonEntry.child.pid);
+        // As the GUI does: ask for binary frames; a daemon without binaryStreamV1 answers JSON.
+        const attached = await subscriber.call({ type: 'attach', sessionId, afterSequence: 0, binaryOutput: true });
+        if (attached?.type !== 'attachOk') {
+          throw new UnverifiedError('OUTPUT_SUBSCRIBE_FAILED', `attach ${sessionId}: ${JSON.stringify(attached).slice(0, 300)}`);
         }
-        const guiEntry = spawnRole('gui', options.guiBin, []);
-        const deadline = Date.now() + options.guiRestoreTimeoutS * 1000;
-        let restored = false;
-        while (Date.now() < deadline && !restored) {
-          if (guiEntry.exited) throw new ProcessGoneError(`gui exited during restore (${guiEntry.exitCode})`);
-          let text = null;
-          try { text = readFileSync(sessionFile, 'utf8'); } catch { /* mid-rename */ }
-          restored = guiRestoreProven(text, sessionIds, seed);
-          if (!restored) await sleep(500);
-        }
-        if (!restored) {
-          throw new UnverifiedError('GUI_PANES_UNVERIFIED', `the GUI did not re-save session_state.json with all ${sessionIds.length} seeded panes within ${options.guiRestoreTimeoutS} s`);
-        }
-        result.params.guiPanesRestored = sessionIds.length;
-        if (qaBarrierDir) {
-          // --gui-shown-output-lines: each pane that ends up hidden prints that many lines while it is
-          // the shown tab, so its row caches and textures are populated before it is hidden.
-          const onShown = options.guiShownOutputLines > 0
-            ? (index) => printWhileShown({
-              endpoint: daemonEndpoint(layout, 'data', platform), pid: daemonEntry.child.pid, data,
-              sessionId: sessionIds[index], lines: options.guiShownOutputLines,
-            })
-            : null;
-          result.params.guiShownThenHidden = await cycleGuiTabs({ dir: qaBarrierDir, runId, sessionIds, guiEntry, onShown });
-          result.params.guiShownOutputLines = options.guiShownOutputLines;
-          // Past HIDDEN_PANE_RELEASE_DELAY (60 s), so hidden panes have released before sampling.
-          await sleep(options.guiHiddenSettleS * 1000);
-          result.params.guiHiddenSettleS = options.guiHiddenSettleS;
-        }
-        roles.set('gui', { pid: guiEntry.child.pid, name: path.basename(options.guiBin, EXE), entry: guiEntry });
+        // A query the pane sent before this attach is in the replayed history.
+        answerQueries(Buffer.from(attached.history ?? '', 'base64'));
       }
+    } else if (answersCursor) {
+      observed.cursorReports += await settlePanes({
+        endpoint: daemonEndpoint(layout, 'data', platform), pid: daemonEntry.child.pid, data, sessionIds,
+      });
+    }
+
+    if (options.scenario === 'gui') {
+      result.params.bins.gui = await binInfo(options.guiBin);
+      const seed = `PERFGATESEED${Date.now().toString(36)}`;
+      const sessionFile = path.join(layout.sessions, 'session_state.json');
+      guiSessionFile = sessionFile;
+      // The GUI registers the project by its canonical path (macOS /tmp is /private/tmp); a seeded
+      // worktree path that differs makes it detach every restored pane as another worktree's.
+      writeFileSync(sessionFile, JSON.stringify(guiSessionState({
+        workspaceId: WORKSPACE_ID, repoRoot: realpathSync(layout.project), backendIds: sessionIds, daemonEpoch: connected.handshake.epoch, seed, now: Date.now(),
+        incarnations: sessionIncarnations,
+        split: options.guiCycleTabs,
+      })));
+      if (options.guiServeDist) {
+        try {
+          frontend = serveDist(options.guiServeDist);
+        } catch (error) {
+          throw new UnverifiedError('GUI_FRONTEND_UNAVAILABLE', `cannot serve ${options.guiServeDist} on 127.0.0.1:5173: ${error?.message ?? error}`);
+        }
+        result.params.guiServeDist = options.guiServeDist;
+      }
+      const guiEntry = spawnRole('gui', options.guiBin, []);
+      const deadline = Date.now() + options.guiRestoreTimeoutS * 1000;
+      let restored = false;
+      while (Date.now() < deadline && !restored) {
+        if (guiEntry.exited) throw new ProcessGoneError(`gui exited during restore (${guiEntry.exitCode})`);
+        let text = null;
+        try { text = readFileSync(sessionFile, 'utf8'); } catch { /* mid-rename */ }
+        restored = guiRestoreProven(text, sessionIds, seed);
+        if (!restored) await sleep(500);
+      }
+      if (!restored) {
+        throw new UnverifiedError('GUI_PANES_UNVERIFIED', `the GUI did not re-save session_state.json with all ${sessionIds.length} seeded panes within ${options.guiRestoreTimeoutS} s`);
+      }
+      result.params.guiPanesRestored = sessionIds.length;
+      if (qaBarrierDir) {
+        // --gui-shown-output-lines: each pane that ends up hidden prints that many lines while it is
+        // the shown tab, so its row caches and textures are populated before it is hidden.
+        const onShown = options.guiShownOutputLines > 0
+          ? (index) => printWhileShown({
+            endpoint: daemonEndpoint(layout, 'data', platform), pid: daemonEntry.child.pid, data,
+            sessionId: sessionIds[index], lines: options.guiShownOutputLines,
+          })
+          : null;
+        result.params.guiShownThenHidden = await cycleGuiTabs({ dir: qaBarrierDir, runId, sessionIds, guiEntry, onShown });
+        result.params.guiShownOutputLines = options.guiShownOutputLines;
+        // Past HIDDEN_PANE_RELEASE_DELAY (60 s), so hidden panes have released before sampling.
+        await sleep(options.guiHiddenSettleS * 1000);
+        result.params.guiHiddenSettleS = options.guiHiddenSettleS;
+      }
+      roles.set('gui', { pid: guiEntry.child.pid, name: path.basename(options.guiBin, EXE), entry: guiEntry });
     }
 
     // ---- settle ------------------------------------------------------------------------------
@@ -1494,26 +1276,14 @@ async function main(argv = process.argv.slice(2)) {
       }
       await sampler.sampleAll();
       if (tick === ticks) windowEnd = { ...observed };
-      if (options.scenario !== 'helper') {
-        const key = tunnelSidecarKey(sidecar);
-        if (key !== sidecarKey) sidecarWrites += 1;
-        sidecarKey = key;
-      }
+      const key = tunnelSidecarKey(sidecar);
+      if (key !== sidecarKey) sidecarWrites += 1;
+      sidecarKey = key;
       // Output is produced between samples, so the last sample closes the measured window.
       if (tick < ticks && options.bytesPerTick > 0) {
-        if (helper) {
-          const encoded = Buffer.from(`${outputCommand(options.bytesPerTick, platform)}\r`, 'utf8').toString('base64');
-          for (const target of helper.targets) {
-            try {
-              await helperCall(helper.control, helper.token, 'pty.write', { target, data: encoded });
-              writesOk += 1;
-            } catch { writeFailures += 1; }
-          }
-        } else {
-          for (const sessionId of sessionIds) {
-            if (await writeOutputCommand(data, sessionId, options.bytesPerTick)) writesOk += 1;
-            else writeFailures += 1;
-          }
+        for (const sessionId of sessionIds) {
+          if (await writeOutputCommand(data, sessionId, options.bytesPerTick)) writesOk += 1;
+          else writeFailures += 1;
         }
       }
     }
@@ -1542,19 +1312,13 @@ async function main(argv = process.argv.slice(2)) {
     // make the run cheaper than the workload it reports, so anything short is unverified.
     const expected = {};
     const atEnd = {};
-    if (helper) {
-      expected.helperPtys = helper.targets.length;
-      const listed = await helperCall(helper.control, helper.token, 'pty.list');
-      atEnd.helperPtys = helperPtysHeld(listed, helper.targets);
-    } else {
-      expected.liveSessions = options.sessions;
-      atEnd.liveSessions = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
-      if (guiSessionFile) {
-        expected.guiPanes = sessionIds.length;
-        let text = null;
-        try { text = readFileSync(guiSessionFile, 'utf8'); } catch { /* unreadable is a shortfall */ }
-        atEnd.guiPanes = guiPanesHeld(text, sessionIds);
-      }
+    expected.liveSessions = options.sessions;
+    atEnd.liveSessions = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
+    if (guiSessionFile) {
+      expected.guiPanes = sessionIds.length;
+      let text = null;
+      try { text = readFileSync(guiSessionFile, 'utf8'); } catch { /* unreadable is a shortfall */ }
+      atEnd.guiPanes = guiPanesHeld(text, sessionIds);
     }
     result.params.workloadAtEnd = atEnd;
     if (options.gridViewers > 0 && !result.params.gridFrames.every((count) => count >= ticks)) {
@@ -1565,7 +1329,7 @@ async function main(argv = process.argv.slice(2)) {
       throw new UnverifiedError('WORKLOAD_SHRANK', `at the end of the window: ${shortfall.join(', ')}`);
     }
     await sampler.stop();
-    result.tunnelSidecarWrites = options.scenario === 'helper' ? null : sidecarWrites;
+    result.tunnelSidecarWrites = sidecarWrites;
     if (writeFailures > 0) result.errors.push(`${writeFailures} workload writes failed`);
     const requestedBytes = writesOk * options.bytesPerTick;
     result.outBytes = options.bytesPerTick > 0 ? windowEnd.bytes - windowStart.bytes : 0;
@@ -1641,7 +1405,7 @@ async function main(argv = process.argv.slice(2)) {
   // ---- verdict -------------------------------------------------------------------------------
   const problems = validateResult(result).filter((problem) => / is null$| missing$|not an integer|no processes/.test(problem));
   const comparison = baseline ? compareResults(result, baseline, options.maxRegress) : null;
-  const gates = options.gates === 'is' ? evaluateIsGates(result, baseline, result.platform) : null;
+  const gates = options.gates === 'is' ? evaluateIsGates(result, baseline) : null;
   let { exitCode, verdict } = decideVerdict({ problems, comparison, gates });
   if (problems.length > 0) result.errors.push(...problems.map((problem) => `required metric unavailable: ${problem}`));
   result.comparison = comparison;

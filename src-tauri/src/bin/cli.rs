@@ -8,7 +8,7 @@ use ferryx_lib::cli::{
     run_session_cli, AccountCliError, LaunchMode, SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
-const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]|nat [--json]>|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail <list|search <query>|read <email-id>|send --account <id> --to <addr> --subject <text> --body <text>|queue|cancel <id>|import-maho [--from <dir>]>|api <list|describe <command>>|ask \"<question>\" [--option <text>] [--no-wait] [--json]|ask --secret <name> [--reason <text>] [--raw]|why <sha> [--repo <path>] [--json]|run --window <heavy|quiet> [--timeout <secs>] -- <cmd...>|rd-host|--daemon>";
+const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]|nat [--json]>|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|ssh [<user>@]<host> [-- <ssh args...>]|ssh-proxy --host <id>|ssh-config [--install] [--json]|theme <show|set|clear|guide>|mail <list|search <query>|read <email-id>|send --account <id> --to <addr> --subject <text> --body <text>|queue|cancel <id>|import-maho [--from <dir>]>|api <list|describe <command>>|ask \"<question>\" [--option <text>] [--no-wait] [--json]|ask --secret <name> [--reason <text>] [--raw]|why <sha> [--repo <path>] [--json]|run --window <heavy|quiet> [--timeout <secs>] -- <cmd...>|rd-host|--daemon>";
 
 fn main() -> std::process::ExitCode {
     // The daemon, the hub runtime and every relay command run from this binary; install the
@@ -65,12 +65,9 @@ fn main() -> std::process::ExitCode {
     {
         std::process::exit(ferryx_lib::cli::why::run_commit_owner_cli(&args));
     }
-    // `cloud` dispatches by name rather than through `group`: `CLI_GROUPS` is pinned to the api
-    // catalog in `cli/api_catalog.rs` by `every_cli_group_is_described`, and that file is outside
-    // this task's audit path list. Name-matching keeps the verbs reachable without a group that
-    // `api list` cannot describe; the catalog entry is recorded as a follow-up in the evidence.
-    // It runs before the host prefix: `cloud` is not a group, so `cloud exec <name> -- ...` would
-    // otherwise read as `<host=cloud> exec` and fail with "no paired host named cloud".
+    // `cloud` dispatches by name, before the host prefix: `cloud exec <name> -- ...` must not be
+    // read as `<host=cloud> exec`. It is still a catalogued group, so `api describe cloud` and
+    // the refusal of `ferryx <host> cloud` both know it.
     if args.get(1).map(String::as_str) == Some("cloud") {
         match ferryx_lib::cloud_host::cli::parse_cloud_cli(&args) {
             Ok(command) => std::process::exit(ferryx_lib::cloud_host::cli::run_cloud_cli(command)),
@@ -182,6 +179,15 @@ fn main() -> std::process::ExitCode {
     if group == Some("exec") {
         std::process::exit(ferryx_lib::cli::exec::run_exec_cli(&args));
     }
+    if group == Some("ssh-proxy") {
+        std::process::exit(ferryx_lib::cli::ssh::run_ssh_proxy_cli(&args));
+    }
+    if group == Some("ssh") {
+        std::process::exit(ferryx_lib::cli::ssh::run_ssh_cli(&args));
+    }
+    if group == Some("ssh-config") {
+        std::process::exit(ferryx_lib::cli::ssh::run_ssh_config_cli(&args));
+    }
     if group == Some("tunnel") {
         std::process::exit(ferryx_lib::cli::tunnel::run_tunnel_cli(&args));
     }
@@ -198,8 +204,9 @@ fn main() -> std::process::ExitCode {
         match ferryx_lib::cli::run_capabilities_cli(&host) {
             Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(refusal) => {
+                let exit_code = ferryx_lib::cli::host_ref::refusal_exit_code(refusal.code);
                 ferryx_lib::cli::print_browser_cli_error(refusal.code, refusal.message);
-                std::process::exit(ferryx_lib::cli::host_ref::EXIT_REFUSED);
+                std::process::exit(exit_code);
             }
         }
     }
@@ -297,11 +304,18 @@ fn main() -> std::process::ExitCode {
                 .filter(|arg| arg.as_str() != "--json")
                 .cloned(),
         );
-        match parse_join_cli(rest).and_then(|command| run_join_cli(command, json)) {
-            Ok(()) => return std::process::ExitCode::SUCCESS,
+        let command = match parse_join_cli(rest) {
+            Ok(command) => command,
             Err(error) => {
                 eprintln!("{error}");
-                std::process::exit(1);
+                std::process::exit(ferryx_lib::cli::UP_EXIT_USAGE);
+            }
+        };
+        match run_join_cli(command, json) {
+            Ok(()) => return std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", error.message);
+                std::process::exit(error.exit_code);
             }
         }
     }

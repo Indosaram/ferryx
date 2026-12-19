@@ -465,7 +465,7 @@ describe("in-place restart startup", () => {
     expect(getInPlaceRestartStartup(createSession({ agentType: null }))).toBeNull();
   });
 
-  it("offers the same resume on an SSH pane, whose remote helper builds the argv", () => {
+  it("offers the same resume on an SSH pane, whose remote daemon builds the argv", () => {
     const live = createSession({
       workspaceId: "ssh:host-1",
       lifecycle: "running",

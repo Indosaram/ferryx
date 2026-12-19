@@ -961,9 +961,43 @@ pub struct SessionHub {
     /// Headless parser fed with every published chunk. `None` only when the parser could not be
     /// created, in which case full attaches fall back to retained replay.
     pub(crate) screen: Option<parking_lot::Mutex<super::screen_mirror::ScreenMirror>>,
+    /// True when this daemon owns the PTY (local, keeper, adopted, or SSH bridge) and therefore
+    /// answers VT queries through `screen` whenever `native_query_owners == 0`.
+    pub(crate) daemon_query_replies_enabled: bool,
+    /// True on a paired proxy session whose remote PTY-owning host advertised that it already
+    /// owns VT query replies.
+    pub(crate) remote_host_answers_vt_queries: bool,
+    /// Active native terminal attachments that currently own live VT query replies for this session.
+    pub(crate) native_query_owners: usize,
+}
+
+/// Releases one native surface's live VT query reply ownership on drop, returning reply duty to
+/// the daemon's screen mirror when no native surface remains attached.
+pub(crate) struct NativeQueryOwnerGuard {
+    session_hub: Arc<RwLock<SessionHub>>,
+}
+
+impl Drop for NativeQueryOwnerGuard {
+    fn drop(&mut self) {
+        let mut hub = self.session_hub.write();
+        hub.native_query_owners = hub.native_query_owners.saturating_sub(1);
+        hub.sync_vt_query_reply_capture();
+    }
+}
+
+/// VT query ownership negotiated atomically with an attach snapshot.
+pub(crate) struct AttachedQueryOwnership {
+    pub(crate) ownership: crate::daemon::protocol::VtQueryOwnership,
+    pub(crate) _guard: Option<NativeQueryOwnerGuard>,
 }
 
 impl SessionHub {
+    fn sync_vt_query_reply_capture(&self) {
+        let capture = self.daemon_query_replies_enabled && self.native_query_owners == 0;
+        if let Some(screen) = self.screen.as_ref() {
+            screen.lock().set_vt_query_reply_capture(capture);
+        }
+    }
     pub fn export_state(&self) -> SessionHubSnapshot {
         SessionHubSnapshot {
             capacity: self.buffer.capacity,
@@ -1687,6 +1721,40 @@ impl TerminalOutputHub {
         enabled
     }
 
+    /// Makes this daemon's screen mirror answer general VT queries (DSR/CPR, DA, DECRQM, etc.)
+    /// whenever no native terminal surface owns the session. Only for sessions whose PTY this
+    /// daemon writes directly (local, keeper, adopted, SSH bridge), never a paired proxy.
+    pub fn enable_daemon_query_replies(&self, session_id: &str) -> bool {
+        let Some(session_hub) = self.sessions.read().get(session_id).cloned() else {
+            return false;
+        };
+        let mut hub = session_hub.write();
+        if hub.screen.is_none() {
+            return false;
+        }
+        hub.daemon_query_replies_enabled = true;
+        hub.sync_vt_query_reply_capture();
+        true
+    }
+
+    /// True when this daemon owns VT query replies for `session_id` (via its screen mirror when
+    /// unattached or via an attached local native surface).
+    pub fn daemon_query_replies_enabled(&self, session_id: &str) -> bool {
+        let Some(session_hub) = self.sessions.read().get(session_id).cloned() else {
+            return false;
+        };
+        let enabled = session_hub.read().daemon_query_replies_enabled;
+        enabled
+    }
+
+    /// Records whether a paired session's remote PTY-owning host already answers VT queries.
+    pub fn set_remote_host_answers_vt_queries(&self, session_id: &str, answered: bool) {
+        let Some(session_hub) = self.sessions.read().get(session_id).cloned() else {
+            return;
+        };
+        session_hub.write().remote_host_answers_vt_queries = answered;
+    }
+
     /// The session was seen: drops its `done`/`error` program status and publishes the summary
     /// afterwards. `None` when the session did not opt in, else that summary.
     pub fn acknowledge_program_outcome(
@@ -1820,6 +1888,9 @@ impl TerminalOutputHub {
             published_bytes: 0,
             log_offset: None,
             screen: super::screen_mirror::ScreenMirror::new(80, 24).map(parking_lot::Mutex::new),
+            daemon_query_replies_enabled: false,
+            remote_host_answers_vt_queries: false,
+            native_query_owners: 0,
         };
         let hub = Arc::new(RwLock::new(hub));
         {
@@ -2202,7 +2273,7 @@ impl TerminalOutputHub {
     /// sequence resumes remain byte-exact ([`super::remote::clean_replay`]).
     ///
     /// This is the replay the remote gateway's live terminal socket and its VT-mirror readers are
-    /// served, so it is the same boundary as [`Self::subscribe_with_screen_mirror`] and uses the
+    /// served, so it is the same boundary as [`Self::subscribe_with_screen_mirror_for_owner`] and uses the
     /// same helper. Cleaning happens on the bytes handed out, not in the buffer: retention keeps
     /// the byte-exact record that callers addressing history by sequence account for.
     pub fn subscribe_with_sequence(
@@ -2230,6 +2301,17 @@ impl TerminalOutputHub {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Option<(SessionAttachment, Vec<HistoryRange>)> {
+        let (attachment, ranges, _ownership) =
+            self.subscribe_with_sequence_ranges_for_owner(session_id, after_sequence, false)?;
+        Some((attachment, ranges))
+    }
+
+    pub(crate) fn subscribe_with_sequence_ranges_for_owner(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+        claim_native_owner: bool,
+    ) -> Option<(SessionAttachment, Vec<HistoryRange>, AttachedQueryOwnership)> {
         let session_hub = {
             let sessions = self.sessions.read();
             sessions.get(session_id).cloned()
@@ -2259,6 +2341,31 @@ impl TerminalOutputHub {
             gap,
             history_incomplete: hub.history_incomplete(),
         };
+        let query_ownership = if hub.remote_host_answers_vt_queries {
+            AttachedQueryOwnership {
+                ownership: crate::daemon::protocol::VtQueryOwnership::Host,
+                _guard: None,
+            }
+        } else if claim_native_owner && hub.daemon_query_replies_enabled {
+            hub.native_query_owners += 1;
+            hub.sync_vt_query_reply_capture();
+            AttachedQueryOwnership {
+                ownership: crate::daemon::protocol::VtQueryOwnership::ClientLiveOnly,
+                _guard: Some(NativeQueryOwnerGuard {
+                    session_hub: Arc::clone(&session_hub),
+                }),
+            }
+        } else if hub.daemon_query_replies_enabled {
+            AttachedQueryOwnership {
+                ownership: crate::daemon::protocol::VtQueryOwnership::Host,
+                _guard: None,
+            }
+        } else {
+            AttachedQueryOwnership {
+                ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+                _guard: None,
+            }
+        };
         let ended = hub.ended;
         drop(hub);
         // The pane in view is the last eviction candidate, so subscribing is a focus event.
@@ -2273,6 +2380,7 @@ impl TerminalOutputHub {
                 receiver: rx,
             },
             history_segments,
+            query_ownership,
         ))
     }
 
@@ -2285,14 +2393,19 @@ impl TerminalOutputHub {
     /// Cleaning happens here, on the bytes handed out, and
     /// not in the buffer: retention keeps the byte-exact record that callers addressing
     /// history by sequence account for, and eviction is untouched.
-    pub(crate) fn subscribe_with_screen_mirror(
+    pub(crate) fn subscribe_with_screen_mirror_for_owner(
         &self,
         session_id: &str,
         after_sequence: Option<u64>,
-    ) -> Option<(SessionAttachment, Vec<HistoryRange>)> {
+        claim_native_owner: bool,
+    ) -> Option<(SessionAttachment, Vec<HistoryRange>, AttachedQueryOwnership)> {
         let session_hub = self.sessions.read().get(session_id).cloned()?;
-        let (mut attachment, mut ranges) =
-            self.subscribe_with_sequence_ranges(session_id, after_sequence)?;
+        let (mut attachment, mut ranges, query_ownership) = self
+            .subscribe_with_sequence_ranges_for_owner(
+                session_id,
+                after_sequence,
+                claim_native_owner,
+            )?;
         let hub = session_hub.read();
         let retained_lost_bytes = hub
             .buffer
@@ -2312,7 +2425,7 @@ impl TerminalOutputHub {
         }
         drop(hub);
         let ranges = super::remote::clean_replay(&mut attachment, ranges, after_sequence);
-        Some((attachment, ranges))
+        Some((attachment, ranges, query_ownership))
     }
 
     /// The per-session recovery ring's byte capacity.
@@ -2519,6 +2632,9 @@ impl TerminalOutputHub {
             published_bytes: 0,
             log_offset: None,
             screen: screen.map(parking_lot::Mutex::new),
+            daemon_query_replies_enabled: false,
+            remote_host_answers_vt_queries: false,
+            native_query_owners: 0,
         };
 
         let hub = Arc::new(RwLock::new(hub));
@@ -2604,7 +2720,7 @@ mod tests {
         }
         let status = hub.exit_status("late").expect("retained status");
         let _attachment = hub
-            .subscribe_with_screen_mirror("late", None)
+            .subscribe_with_screen_mirror_for_owner("late", None, false)
             .expect("late attach");
         assert!(!hub.has_session("late"));
         assert_eq!(*status.read(), Some(37));
@@ -2625,8 +2741,8 @@ mod tests {
             .expect("publish the printed response");
 
         // When: the GUI attaches. For a local session this is the replay the daemon delivers.
-        let (attachment, ranges) = hub
-            .subscribe_with_screen_mirror("local-query", None)
+        let (attachment, ranges, _ownership) = hub
+            .subscribe_with_screen_mirror_for_owner("local-query", None, false)
             .expect("local attach");
 
         // Cursor queries must reach the emulator; replay-only colour interrogation must not.
@@ -2743,8 +2859,8 @@ mod tests {
             .collect();
         assert_eq!(segments, vec![0x82, 0xac]);
 
-        let (attachment, ranges) = hub
-            .subscribe_with_screen_mirror("split-utf8", Some(first))
+        let (attachment, ranges, _ownership) = hub
+            .subscribe_with_screen_mirror_for_owner("split-utf8", Some(first), false)
             .expect("resume screen replay");
         assert_eq!(attachment.snapshot.history, vec![0x82, 0xac]);
         let joined: Vec<u8> = ranges

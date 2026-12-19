@@ -7,13 +7,15 @@ use tauri::State;
 
 use crate::daemon::protocol::{
     DaemonRequest, DaemonResponse, DesktopReferenceChatIdentity, DesktopReferenceChatReply,
-    DesktopReferenceChatRequest,
+    DesktopReferenceChatRequest, ReferenceChatFileOp,
 };
 use crate::daemon::DaemonClient;
 use crate::ipc::{IpcError, IpcErrorCode};
 use crate::remote::reference_chat::files as reference_files;
 
-fn daemon_failure(response: DaemonResponse) -> IpcError {
+pub use crate::daemon::protocol::DesktopChatFileReply;
+
+pub(crate) fn daemon_failure(response: DaemonResponse) -> IpcError {
     match response {
         DaemonResponse::Error {
             message,
@@ -72,26 +74,94 @@ pub async fn cmd_desktop_reference_chat(
     })
 }
 
-/// One file the desktop chat lens stages on the pane's own host.
+/// A refusal in the file routes' own `{ error: { code, message, retryable, details } }` shape.
 ///
-/// The type mirrors the reply the HTTP `POST /api/v1/reference-chat/{sessionId}/files` route
-/// answers, so the GUI maps both transports through one path: a receipt, its display name and
-/// the editable `@path ` mention the submitted text carries. Bytes never reach the browser as
-/// a path the agent could not open — they are written into the pane's own working directory.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DesktopChatFileReply {
-    pub status: u16,
-    pub body: serde_json::Value,
-}
-
-fn file_failure(status: u16, code: &str, message: impl Into<String>) -> DesktopChatFileReply {
+/// `details` is carried when the refusal has them (a daemon's structured error, a forwarded
+/// owner's cause), so a local refusal and a forwarded one reach the GUI in one wire shape.
+fn file_failure(
+    status: u16,
+    code: &str,
+    message: impl Into<String>,
+    details: Option<serde_json::Value>,
+) -> DesktopChatFileReply {
     let message: String = message.into();
+    let mut error = serde_json::json!({ "code": code, "message": message, "retryable": false });
+    if let Some(details) = details {
+        error["details"] = details;
+    }
     DesktopChatFileReply {
         status,
-        body: serde_json::json!({
-            "error": { "code": code, "message": message, "retryable": false }
-        }),
+        body: serde_json::json!({ "error": error }),
+    }
+}
+
+/// A daemon answer that is not the one a file command asked for, with its code and details.
+fn daemon_file_refusal(response: DaemonResponse) -> DesktopChatFileReply {
+    match response {
+        DaemonResponse::Error {
+            message,
+            code,
+            details,
+        } => file_failure(
+            409,
+            code.as_deref().unwrap_or("UNSUPPORTED"),
+            message,
+            details,
+        ),
+        other => file_failure(
+            500,
+            "INTERNAL_ERROR",
+            format!("unexpected daemon response: {other:?}"),
+            None,
+        ),
+    }
+}
+
+/// The daemon was not reached, or its answer was lost.
+///
+/// A forwarded file that may already have been delivered is an unknown outcome and is never sent
+/// again: the owner may hold the staged bytes. Anything else is an outage of this computer's
+/// daemon.
+fn daemon_transport_refusal(error: IpcError) -> DesktopChatFileReply {
+    // This computer's daemon predates the forward and was never sent it: a named refusal the
+    // pane words from `details.cause`, not an outage.
+    if error.code == IpcErrorCode::DaemonUpgradeRequired {
+        return file_failure(409, "UNSUPPORTED", error.message, error.details);
+    }
+    let ambiguous = crate::daemon::client::delivery_outcome_unknown(&error);
+    let message = format!("the daemon that owns this pane did not answer: {error}");
+    match ambiguous {
+        true => file_failure(409, "OPERATION_OUTCOME_UNKNOWN", message, error.details),
+        false => file_failure(503, "HOST_UNAVAILABLE", message, error.details),
+    }
+}
+
+/// Asks the daemon to forward one file operation for a pane it proxies for a paired host.
+///
+/// Only a `daemon-session:` pane asks, so a local pane never depends on a daemon that knows this
+/// request. `None` means the daemon holds no proxy for the pane and the local path answers it.
+/// Any other answer, a refusal included, is final: a proxy pane never falls back to staging on
+/// this computer.
+async fn forwarded_file(
+    daemon: &Arc<DaemonClient>,
+    session_id: &str,
+    op: ReferenceChatFileOp,
+) -> Option<DesktopChatFileReply> {
+    if !crate::terminal::paired_runtime::Runtime::owns(session_id) {
+        return None;
+    }
+    let request = DaemonRequest::ReferenceChatFile {
+        session_id: session_id.to_string(),
+        op,
+    };
+    forwarded_reply(daemon.send_pane_chat_forward(request).await)
+}
+
+fn forwarded_reply(response: Result<DaemonResponse, IpcError>) -> Option<DesktopChatFileReply> {
+    match response {
+        Ok(DaemonResponse::ReferenceChatFileOk { reply }) => reply,
+        Ok(other) => Some(daemon_file_refusal(other)),
+        Err(error) => Some(daemon_transport_refusal(error)),
     }
 }
 
@@ -118,10 +188,11 @@ fn file_refusal(code: crate::scoped_contracts::ScopeErrorCode) -> (u16, &'static
 /// The directory a described pane stages into, or the refusal that pane earns.
 ///
 /// Pure so the paired-host rule is testable without a live daemon: it is the one decision here
-/// that can put bytes on the wrong computer. A pane the local daemon merely proxies for a paired
-/// host is refused, because its `cwd` names a directory that exists on THAT machine — writing
-/// here would stage the bytes on the wrong computer under a mention the pane's agent could never
-/// open. Those files belong to the paired host's own file routes.
+/// that can put bytes on the wrong computer. A proxy pane's file is forwarded to the host that
+/// owns its session before this runs (`forwarded_file`), so this refusal is the safety net for a
+/// pane the daemon could not forward: its `cwd` names a directory that exists on THAT machine,
+/// and writing here would stage the bytes on the wrong computer under a mention the pane's agent
+/// could never open.
 fn pane_directory(
     session: &crate::daemon::protocol::DaemonSessionDetails,
 ) -> Result<std::path::PathBuf, DesktopChatFileReply> {
@@ -135,6 +206,7 @@ fn pane_directory(
             422,
             "UNSUPPORTED",
             "this pane lives on a paired host; its files are staged by that host's daemon",
+            None,
         ));
     }
     session
@@ -147,6 +219,7 @@ fn pane_directory(
                 409,
                 "UNSUPPORTED",
                 "this pane has no working directory a staged file could be opened from",
+                None,
             )
         })
 }
@@ -168,29 +241,18 @@ async fn pane_worktree(
             session_id: session_id.to_string(),
         })
         .await
-        .map_err(|error| {
-            file_failure(
-                503,
-                "HOST_UNAVAILABLE",
-                format!("the daemon that owns this pane did not answer: {error}"),
-            )
-        })?;
+        .map_err(daemon_transport_refusal)?;
     match described {
         DaemonResponse::DescribeSessionOk { session, .. } => pane_directory(&session),
-        DaemonResponse::Error { message, code, .. } => Err(file_failure(
-            409,
-            code.as_deref().unwrap_or("UNSUPPORTED"),
-            message,
-        )),
-        other => Err(file_failure(
-            500,
-            "INTERNAL_ERROR",
-            format!("unexpected daemon describe response: {other:?}"),
-        )),
+        other => Err(daemon_file_refusal(other)),
     }
 }
 
 /// Stage one file for a pane from the desktop lens.
+///
+/// A pane this computer's daemon proxies for a paired host is staged by THAT host: the daemon
+/// forwards the payload to the owner's own file route and the owner's receipt comes back as is.
+/// Every other pane is staged here.
 ///
 /// `params` is the frozen `ReferenceFileStagePayload` (`{name, mediaType, sizeBytes,
 /// contentBase64}`), parsed here so the wire shape stays the one the route and the web client
@@ -211,7 +273,7 @@ pub async fn cmd_desktop_reference_chat_file_stage(
 ) -> Result<DesktopChatFileReply, IpcError> {
     let payload = match serde_json::from_value::<
         crate::remote::reference_chat::types::ReferenceFileStagePayload,
-    >(params)
+    >(params.clone())
     {
         Ok(payload) => payload,
         Err(error) => {
@@ -219,9 +281,14 @@ pub async fn cmd_desktop_reference_chat_file_stage(
                 400,
                 "INVALID_REQUEST",
                 format!("the stage params are not readable: {error}"),
+                None,
             ))
         }
     };
+    let forward = ReferenceChatFileOp::Stage { params };
+    if let Some(reply) = forwarded_file(&daemon, &session_id, forward).await {
+        return Ok(reply);
+    }
     let worktree = match pane_worktree(&daemon, &session_id).await {
         Ok(worktree) => worktree,
         Err(reply) => return Ok(reply),
@@ -252,12 +319,14 @@ pub async fn cmd_desktop_reference_chat_file_stage(
                 status,
                 wire,
                 format!("the file could not be staged on this host: {code:?}"),
+                None,
             ))
         }
         Err(error) => Ok(file_failure(
             500,
             "INTERNAL_ERROR",
             format!("the staging thread did not finish: {error}"),
+            None,
         )),
     }
 }
@@ -362,6 +431,12 @@ pub async fn cmd_desktop_reference_chat_file_remove(
     if let Some(refusal) = attachment_id_refusal(&attachment_id) {
         return Ok(refusal);
     }
+    let forward = ReferenceChatFileOp::Remove {
+        attachment_id: attachment_id.clone(),
+    };
+    if let Some(reply) = forwarded_file(&daemon, &session_id, forward).await {
+        return Ok(reply);
+    }
     let worktree = match pane_worktree(&daemon, &session_id).await {
         Ok(worktree) => worktree,
         Err(reply) => return Ok(reply),
@@ -380,11 +455,13 @@ pub async fn cmd_desktop_reference_chat_file_remove(
             500,
             "INTERNAL_ERROR",
             "the staged file could not be removed from this host",
+            None,
         )),
         Err(error) => Ok(file_failure(
             500,
             "INTERNAL_ERROR",
             format!("the removal thread did not finish: {error}"),
+            None,
         )),
     }
 }
@@ -401,6 +478,7 @@ fn attachment_id_refusal(attachment_id: &str) -> Option<DesktopChatFileReply> {
             400,
             "INVALID_REQUEST",
             "a removal names no attachment id",
+            None,
         ));
     }
     let canonical = uuid::Uuid::parse_str(trimmed)
@@ -411,6 +489,7 @@ fn attachment_id_refusal(attachment_id: &str) -> Option<DesktopChatFileReply> {
             400,
             "INVALID_REQUEST",
             "an attachment id is a UUID",
+            None,
         ));
     }
     None
@@ -652,5 +731,74 @@ mod tests {
             let reply = attachment_id_refusal(&refused).expect("must be refused");
             assert_eq!(reply.status, 400, "{refused:?}");
         }
+    }
+
+    #[test]
+    fn a_refusal_carries_its_details_only_when_it_has_them() {
+        let bare = file_failure(422, "UNSUPPORTED", "no", None);
+        assert_eq!(wire_code(&bare), "UNSUPPORTED");
+        let details = bare.body["error"].get("details");
+        assert!(details.is_none(), "{:?}", bare.body);
+        let detailed = file_failure(
+            422,
+            "UNSUPPORTED",
+            "no",
+            Some(serde_json::json!({ "hostId": "host-1" })),
+        );
+        assert_eq!(detailed.body["error"]["details"]["hostId"], "host-1");
+        assert_eq!(detailed.body["error"]["retryable"], false);
+    }
+
+    /// A proxy pane's file is answered by the daemon's forward, never by staging here: the only
+    /// answer that hands the pane back to the local path is the daemon saying it holds no proxy.
+    #[test]
+    fn a_forwarded_file_answer_is_final_unless_the_daemon_holds_no_proxy() {
+        assert!(forwarded_reply(Ok(DaemonResponse::ReferenceChatFileOk { reply: None })).is_none());
+
+        let owner = DesktopChatFileReply {
+            status: 204,
+            body: serde_json::Value::Null,
+        };
+        let passed = forwarded_reply(Ok(DaemonResponse::ReferenceChatFileOk {
+            reply: Some(owner.clone()),
+        }));
+        assert_eq!(passed, Some(owner));
+
+        // A daemon that refuses the forward refuses it; the pane is not staged here.
+        let refused = forwarded_reply(Ok(DaemonResponse::Error {
+            message: "refused".into(),
+            code: None,
+            details: None,
+        }))
+        .expect("a refusal is final");
+        assert_eq!(refused.status, 409);
+        assert_eq!(wire_code(&refused), "UNSUPPORTED");
+
+        // A daemon older than the forward is never sent it: the refusal names that cause.
+        let older = forwarded_reply(Err(crate::daemon::client::local_daemon_too_old_for_chat()))
+            .expect("an older daemon is final");
+        assert_eq!(older.status, 409);
+        assert_eq!(wire_code(&older), "UNSUPPORTED");
+        assert_eq!(
+            older.body["error"]["details"]["cause"],
+            crate::daemon::client::LOCAL_DAEMON_TOO_OLD_CAUSE
+        );
+
+        // A forward whose reply was lost may have staged the file on the owner: never resent.
+        let lost = IpcError::new(IpcErrorCode::IoError, "connection reset")
+            .with_details(serde_json::json!({ "type": "ambiguousDelivery" }));
+        let unknown = forwarded_reply(Err(lost)).expect("a lost reply is final");
+        assert_eq!(unknown.status, 409);
+        assert_eq!(wire_code(&unknown), "OPERATION_OUTCOME_UNKNOWN");
+        let details = &unknown.body["error"]["details"];
+        assert_eq!(details["type"], "ambiguousDelivery");
+
+        let down = forwarded_reply(Err(IpcError::new(
+            IpcErrorCode::HostUnavailable,
+            "no daemon",
+        )))
+        .expect("an outage is final");
+        assert_eq!(down.status, 503);
+        assert_eq!(wire_code(&down), "HOST_UNAVAILABLE");
     }
 }

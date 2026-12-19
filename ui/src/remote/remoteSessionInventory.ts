@@ -61,9 +61,12 @@ export type RemoteSessionInventory = {
   rejectedRowCount?: number;
 };
 
+/** "idle" clears what an earlier observation learned: the turn ended or the agent exited. */
+export type SessionActivityObservationState = SessionActivityState | "idle";
+
 export type SessionActivityObservation = {
   sessionId: string;
-  state: SessionActivityState;
+  state: SessionActivityObservationState;
   source: SessionActivitySource;
   machineId?: string | null;
   daemonEpoch?: string | null;
@@ -355,7 +358,8 @@ export function mergeSessionInventory(
 
   const entries: RemoteSessionInventoryEntry[] = incoming.entries.map((entry) => {
     const before = learned.get(identityKey(entry));
-    if (!before?.activityState || !epochMatches(before.daemonEpoch, entry.daemonEpoch)) return entry;
+    // An exited terminal runs no agent: what was learned about its turn ends with it.
+    if (!entry.running || !before?.activityState || !epochMatches(before.daemonEpoch, entry.daemonEpoch)) return entry;
     return {
       ...entry,
       activityState: before.activityState,
@@ -515,9 +519,9 @@ export function workspaceLabelsFromCatalog(projects: unknown): Map<string, strin
 }
 
 /**
- * Extracts activity observations from published desktop context tabs. Only tabs with
- * both a session id and an explicit state count; the desktop publishes just its focused
- * workspace, so absence here means "not published", never "not working".
+ * Extracts activity observations from published desktop context tabs. A tab needs a session id;
+ * one without a state reports its session idle. The desktop publishes just its focused
+ * workspace, so a session missing from the tabs means "not published", never "not working".
  */
 export function observationsFromContextTabs(
   tabs: unknown,
@@ -529,8 +533,10 @@ export function observationsFromContextTabs(
     const tab = record(raw);
     if (!tab) continue;
     const sessionId = text(tab.sessionId ?? tab.session_id);
-    const state = activityState(tab.activityState ?? tab.activity_state ?? tab.state);
-    if (!sessionId || !state) continue;
+    // A published tab speaks for its session: one without a state is idle now, which clears a
+    // "working" learned earlier. Tabs the desktop did not publish say nothing.
+    const state = activityState(tab.activityState ?? tab.activity_state ?? tab.state) ?? "idle";
+    if (!sessionId) continue;
     observations.push({
       sessionId,
       state,
@@ -578,6 +584,15 @@ export function applySessionActivity(
       break;
     }
     if (!matched) return entry;
+    if (matched.state === "idle") {
+      if (!entry.activityState) return entry;
+      changed = true;
+      const {
+        activityState: _state, activitySource: _source, activityObservedAt: _at,
+        activityOutcome: _outcome, activityKind: _kind, ...idle
+      } = entry;
+      return { ...idle, activityState: null };
+    }
     const agentType = matched.agentType ?? entry.agentType;
     const outcome = matched.state === "done" ? matched.outcome ?? undefined : undefined;
     const kind = matched.state === "waiting" ? matched.kind ?? undefined : undefined;
@@ -628,7 +643,7 @@ export type MachineAgentStateFrame = {
   machineId: string | null;
   sessionId: string;
   daemonEpoch: string | null;
-  state: SessionActivityState;
+  state: SessionActivityObservationState;
   agent: string | null;
   /** Present only when the frame carried them (absent on older daemons). */
   stateSource?: "protocol";
@@ -664,7 +679,9 @@ export function parseMachineAgentStateFrame(raw: unknown): MachineAgentStateFram
   const marked = stateSource !== null || outcome !== null || kind !== null;
   const state =
     activityState(frame.state) ??
-    (marked && frame.state === "blocked" ? "waiting" : marked && frame.state === "idle" && outcome ? "done" : null);
+    (marked && frame.state === "blocked" ? "waiting" : marked && frame.state === "idle" && outcome ? "done" : null) ??
+    // A bare idle, or the agent/session exiting, ends the turn: it clears a learned "working".
+    (frame.state === "idle" || frame.state === "exited" || frame.state === "exit" ? "idle" : null);
   if (!sessionId || !state) return null;
   return {
     machineId: text(target?.machineId ?? target?.machine_id),

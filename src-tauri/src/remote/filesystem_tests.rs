@@ -660,17 +660,19 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "repoDiscoveryV1",
             "resourceUsageV1",
             "worktreeCommitStageAllV1",
+            "gitRootCheckout",
             "terminalCreateV1",
             "terminalStreamV1",
             "externalWorktreeSpawnV1",
             "terminalContinueV1",
+            "terminalShellPreferenceV1",
             "referenceHistoryDeltaV1",
             "referencePayloadV1",
             "referenceComposerControlV1",
             "dagStreamingV1",
-            "socket_forward_v1",
             "execV1",
             "tcp_forward_v1",
+            "ssh_v1",
             "agentControlV1",
             "agentControlRemoteV1",
             "agentControlEpochCursorV1",
@@ -682,7 +684,17 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "panelSessionEventsV1",
             "machineEventsHeartbeatV1",
             "browserRemoteV1",
+            "structuredChatV1",
         ];
+        // Socket forwarding is advertised only where it is implemented (unix sockets).
+        #[cfg(unix)]
+        {
+            let exec_index = expected_capabilities
+                .iter()
+                .position(|capability| *capability == "execV1")
+                .expect("execV1 is advertised");
+            expected_capabilities.insert(exec_index, "socket_forward_v1");
+        }
         #[cfg(feature = "remote-desktop")]
         if request_state.remote_desktop.is_capable().await {
             expected_capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);

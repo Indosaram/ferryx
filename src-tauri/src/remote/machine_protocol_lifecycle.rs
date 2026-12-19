@@ -231,6 +231,16 @@ pub struct CreateSessionRequest {
     #[serde(deserialize_with = "nullable_text")]
     pub cwd_relative: Option<String>,
     pub startup: Startup,
+    /// Program a `shell` pane starts instead of the host's default shell: the SSH machine's
+    /// shell setting, already resolved for the host's platform by the desktop. Sent only to a
+    /// host advertising [`super::SHELL_PREFERENCE_CAPABILITY`]; omitted when unset so an older
+    /// host still decodes the request.
+    #[serde(
+        default,
+        deserialize_with = "nullable_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shell: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

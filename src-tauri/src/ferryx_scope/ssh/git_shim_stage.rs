@@ -24,11 +24,9 @@
 //!    `--git-common-dir`) that has uncommitted or untracked changes. Linked worktrees and clean
 //!    checkouts always pass. `-C`, `--git-dir` and `--work-tree` are honored when locating it.
 //!
-//! The POSIX `sh` shim runs on macOS and Linux; `git.cmd` and `git.ps1` serve Windows. This module
-//! is compiled into the standalone remote helper as well, so it depends on `std` only.
+//! The POSIX `sh` shim runs on macOS and Linux; `git.cmd` and `git.ps1` serve Windows.
 
-// The desktop daemon and the remote helper wire these in a later integration step; until then
-// their binaries do not call them.
+// Parts of this module are reached only from tests until a later integration step wires them.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::path::Path;

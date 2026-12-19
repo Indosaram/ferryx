@@ -24,6 +24,7 @@ pub mod route_view;
 pub mod secure_http;
 pub mod service;
 pub mod socket_forward;
+pub mod ssh_config;
 pub mod ssh_forward;
 pub mod upload;
 

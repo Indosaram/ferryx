@@ -73,6 +73,7 @@ pub fn create_native_terminal(
         program_status_sink: parking_lot::Mutex::new(None),
         program_status_muted: AtomicBool::new(false),
         program_status_reply_capture: AtomicBool::new(false),
+        vt_query_reply_capture: AtomicBool::new(false),
         program_status_replies: parking_lot::Mutex::new(Vec::new()),
         clipboard_write_denied_count: AtomicU64::new(0),
     });

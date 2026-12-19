@@ -745,6 +745,178 @@ pub async fn list_cron_jobs(State(state): State<HttpState>) -> ApiResult<Json<Va
     Ok(Json(json!({"items": items, "jobs": items})))
 }
 
+/// `GET /api/cron/presets`: returns the built-in versioned coding-agent cron preset catalog.
+pub async fn list_cron_presets() -> Json<Value> {
+    let presets = crate::cron_presets::list_presets();
+    Json(json!({
+        "version": crate::cron_presets::CATALOG_VERSION,
+        "items": presets,
+        "presets": presets,
+    }))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InstallCronPresetInput {
+    #[serde(default)]
+    pub schedule: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub session_key: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default = "default_true")]
+    pub dedupe: bool,
+}
+
+impl Default for InstallCronPresetInput {
+    fn default() -> Self {
+        Self {
+            schedule: None,
+            prompt: None,
+            session_key: None,
+            model: None,
+            timezone: None,
+            enabled: None,
+            dedupe: true,
+        }
+    }
+}
+
+/// `POST /api/cron/presets/{preset_id}/install`: installs a built-in cron preset into
+/// `scheduled_jobs`, computing `next_run_at` via [`first_run_at`] and supporting idempotent
+/// deduplication when `dedupe: true`.
+pub async fn install_cron_preset(
+    State(state): State<HttpState>,
+    UrlPath(preset_id): UrlPath<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    let preset = crate::cron_presets::find_preset(&preset_id)
+        .ok_or_else(|| ApiError::not_found("cron preset"))?;
+    let input: InstallCronPresetInput = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        InstallCronPresetInput::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| ApiError::bad_request(format!("invalid JSON body: {error}")))?
+    };
+    let expression = crate::cron_presets::resolve_expression(
+        preset,
+        input.schedule.as_deref(),
+        chrono::Utc::now(),
+    )
+    .map_err(ApiError::bad_request)?;
+    let prompt = match input.prompt {
+        Some(custom) => {
+            let trimmed = custom.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request("prompt must not be empty"));
+            }
+            trimmed.to_owned()
+        }
+        None => preset.prompt_template.to_owned(),
+    };
+
+    let mut payload_obj = serde_json::Map::new();
+    payload_obj.insert("prompt".to_owned(), Value::String(prompt));
+    payload_obj.insert("preset_id".to_owned(), Value::String(preset.id.to_owned()));
+    payload_obj.insert(
+        "preset_version".to_owned(),
+        Value::Number(crate::cron_presets::CATALOG_VERSION.into()),
+    );
+    payload_obj.insert(
+        "preset_name".to_owned(),
+        Value::String(preset.name.to_owned()),
+    );
+    payload_obj.insert(
+        "preset_category".to_owned(),
+        Value::String(preset.category.to_owned()),
+    );
+    payload_obj.insert("one_shot".to_owned(), Value::Bool(preset.one_shot));
+    if let Some(model) = input
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload_obj.insert("model".to_owned(), Value::String(model.to_owned()));
+    }
+    if let Some(tz) = input
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload_obj.insert("timezone".to_owned(), Value::String(tz.to_owned()));
+    }
+    let payload = Value::Object(payload_obj);
+    check_model_override(&payload)?;
+
+    let payload_json = payload.to_string();
+    let (_, delivery) = crate::schedule::map_payload(&payload_json)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let next = first_run_at(&expression, &payload)?;
+    let enabled = input.enabled != Some(false);
+    let next_run_at = if enabled { Some(next) } else { None };
+    let session_key = input
+        .session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned);
+    let id = if input.dedupe {
+        crate::cron_presets::dedupe_job_id(preset.id, session_key.as_deref())
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
+    let now = now_rfc3339();
+    let inserted = sqlx::query(
+        "INSERT INTO scheduled_jobs(id, session_key, expression, payload_json, enabled, next_run_at, delivery_json, created_at, updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(&id)
+    .bind(&session_key)
+    .bind(&expression)
+    .bind(&payload_json)
+    .bind(i64::from(enabled))
+    .bind(&next_run_at)
+    .bind(&delivery)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await?;
+
+    let created = inserted.rows_affected() > 0;
+    if created {
+        crate::schedule::poke_scheduler();
+    }
+    let row = fetch_job(&state.pool, &id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("cron job"))?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(json!({
+            "created": created,
+            "deduped": !created,
+            "preset_id": preset.id,
+            "job": job_view(row),
+        })),
+    )
+        .into_response())
+}
+
 pub async fn get_cron_job(
     State(state): State<HttpState>,
     UrlPath(id): UrlPath<String>,
@@ -1599,6 +1771,128 @@ pub fn web_root_from(
         .unwrap_or_else(|| std::path::PathBuf::from(".ferryx/hub/web"))
 }
 
+// ---------------------------------------------------------------------------------------
+// Inbound Webhooks (management CRUD — mounted inside validate_host_and_origin)
+// ---------------------------------------------------------------------------------------
+
+fn default_webhook_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateWebhookPayload {
+    pub name: String,
+    pub provider: String,
+    pub target_kind: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default = "default_webhook_enabled")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WebhookDeliveriesQuery {
+    pub limit: Option<i64>,
+}
+
+fn map_webhook_api_error(error: crate::webhooks::WebhookError) -> ApiError {
+    use crate::webhooks::WebhookError;
+    match error {
+        WebhookError::InvalidInput(msg) => ApiError::bad_request(msg),
+        WebhookError::NotFound(_) => ApiError::not_found("webhook"),
+        other => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+/// Lists all registered inbound webhooks. Never returns signing secrets.
+pub async fn list_webhooks(State(state): State<HttpState>) -> ApiResult<Json<Value>> {
+    let items = crate::webhooks::list_webhooks(&state.pool)
+        .await
+        .map_err(map_webhook_api_error)?;
+    let total = items.len();
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "webhooks": items,
+    })))
+}
+
+/// Registers a new inbound webhook and returns its signing secret once upon initial creation.
+pub async fn create_webhook(
+    State(state): State<HttpState>,
+    Json(payload): Json<CreateWebhookPayload>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let provider = crate::webhooks::WebhookProvider::parse(&payload.provider)
+        .map_err(map_webhook_api_error)?;
+    let target_kind = crate::webhooks::WebhookTargetKind::parse(&payload.target_kind)
+        .map_err(map_webhook_api_error)?;
+    let created = crate::webhooks::create_webhook(
+        &state.pool,
+        &state.webhook_key,
+        crate::webhooks::CreateWebhookInput {
+            name: payload.name,
+            provider,
+            target_kind,
+            target_id: payload.target_id,
+            secret: payload.secret,
+            enabled: payload.enabled,
+        },
+    )
+    .await
+    .map_err(map_webhook_api_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "webhook": created.webhook,
+            "secret": created.secret,
+        })),
+    ))
+}
+
+/// Deletes a registered inbound webhook and cascades its delivery history.
+pub async fn delete_webhook(
+    State(state): State<HttpState>,
+    UrlPath(hook_id): UrlPath<String>,
+) -> ApiResult<Json<Value>> {
+    let deleted = crate::webhooks::delete_webhook(&state.pool, &hook_id)
+        .await
+        .map_err(map_webhook_api_error)?;
+    if !deleted {
+        return Err(ApiError::not_found("webhook"));
+    }
+    Ok(Json(json!({
+        "status": "deleted",
+        "id": hook_id,
+    })))
+}
+
+/// Lists recorded deliveries for `hook_id` (newest first). Never returns signing secrets.
+pub async fn list_webhook_deliveries(
+    State(state): State<HttpState>,
+    UrlPath(hook_id): UrlPath<String>,
+    Query(query): Query<WebhookDeliveriesQuery>,
+) -> ApiResult<Json<Value>> {
+    if crate::webhooks::get_webhook(&state.pool, &hook_id)
+        .await
+        .map_err(map_webhook_api_error)?
+        .is_none()
+    {
+        return Err(ApiError::not_found("webhook"));
+    }
+    let limit = query.limit.unwrap_or(50);
+    let items = crate::webhooks::list_deliveries(&state.pool, &hook_id, limit)
+        .await
+        .map_err(map_webhook_api_error)?;
+    let total = items.len();
+    Ok(Json(json!({
+        "hook_id": hook_id,
+        "items": items,
+        "total": total,
+        "deliveries": items,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2109,5 +2403,100 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), notified)
             .await
             .expect("notify_messages_changed wakes registered session websocket waiter");
+    }
+
+    #[tokio::test]
+    async fn cron_presets_list_and_install_dedupe_and_error_paths() {
+        let (app, _pool) = app().await;
+
+        let (status, catalog) = call(&app, "GET", "/api/cron/presets", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(catalog["version"], crate::cron_presets::CATALOG_VERSION);
+        let presets = catalog["presets"].as_array().expect("presets array");
+        assert!(presets.len() >= 10);
+        assert_eq!(catalog["items"], catalog["presets"]);
+
+        // Install with default dedupe=true creates the job and computes next_run_at.
+        let (status, first) = call(
+            &app,
+            "POST",
+            "/api/cron/presets/pr-triage/install",
+            Some(json!({"session_key": "repo-main", "dedupe": true})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(first["created"], true);
+        assert_eq!(first["deduped"], false);
+        assert_eq!(first["preset_id"], "pr-triage");
+        assert_eq!(first["job"]["id"], "preset:pr-triage:repo-main");
+        assert_eq!(first["job"]["session_key"], "repo-main");
+        assert_eq!(first["job"]["enabled"], true);
+        assert!(first["job"]["next_run_at"].as_str().is_some());
+
+        // Second install with dedupe=true is idempotent and returns the existing job.
+        let (status, second) = call(
+            &app,
+            "POST",
+            "/api/cron/presets/pr-triage/install",
+            Some(json!({"session_key": "repo-main", "dedupe": true})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second["created"], false);
+        assert_eq!(second["deduped"], true);
+        assert_eq!(second["job"]["id"], first["job"]["id"]);
+
+        // Install with dedupe=false creates a distinct job.
+        let (status, third) = call(
+            &app,
+            "POST",
+            "/api/cron/presets/pr-triage/install",
+            Some(json!({"session_key": "repo-main", "dedupe": false})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(third["created"], true);
+        assert_ne!(third["job"]["id"], first["job"]["id"]);
+
+        // Empty body install works for one-shot preset too.
+        let (status, oneshot) = call(
+            &app,
+            "POST",
+            "/api/cron/presets/oneshot-repo-audit/install",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(oneshot["job"]["id"], "preset:oneshot-repo-audit");
+        assert!(oneshot["job"]["expression"]
+            .as_str()
+            .expect("expression")
+            .starts_with("once:"));
+
+        // Unknown preset -> 404.
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/cron/presets/does-not-exist/install",
+            Some(json!({})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Invalid schedule -> 400.
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/cron/presets/pr-triage/install",
+            Some(json!({"schedule": "not a valid cron"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

@@ -7,9 +7,11 @@
 // keeper-owned sessions. Deriving it this way also keeps a published manifest reproducible after
 // the ledger records the release, which `verifyReleaseRun`'s byte comparison depends on.
 //
-// The refusal itself lives where the sessions are: `src-tauri/src/daemon/keeper_launchd.rs`
-// (`rollback_gate`) fails closed while any keeper-owned session exists and names the count. This
-// module only publishes the floor that refusal compares against.
+// The daemon no longer reads this floor: since the keeper was retired, `daemon/rollback.rs`
+// (`decide_rollback`) refuses while any keeper-owned session exists and allows any staged target
+// otherwise. The floor is still published so a build that predates that change sees the same value.
+// Remove this module, its ledger and the `keeper` key of latest.json in the release after
+// `remove-ssh-remote-helper`, together with `daemon::keeper_adopt`.
 import { readFileSync } from "node:fs";
 
 export const KEEPER_RETAINED_GENERATIONS = 3;

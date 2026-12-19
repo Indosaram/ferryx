@@ -38,6 +38,20 @@ describe("unified attention projection", () => {
     expect(items[0]).toMatchObject({ key: "mac:relay", workspaceId: "parked", sessionId: "pane", tabId: "tab" });
   });
 
+  it("lists an SSH project's pane once, under the SSH host's name, beside the daemon's own row", () => {
+    const waiting = panelSnapshotFixture.sessions[0]!;
+    const snapshot = { ...emptyPanelSnapshot(), sessions: [
+      { ...waiting, sessionRef: "local:ssh-pane", hostId: "local", hostLabel: "This computer" },
+    ] };
+    const items = selectUnifiedInboxItems({ snapshot, nowMs: 100, workspaces: [{
+      workspaceId: "ssh:build:project", hostId: "local", hostLabel: "build", locationLabel: "project (build)",
+      sessions: [{ sessionId: "pane", sessionRef: "local:ssh-pane", backendSessionId: "ssh-pane", tabId: "tab" }],
+      activityBySessionId: { pane: { state: "waiting", title: "project", isAgent: true } },
+    }] });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ key: "local:ssh-pane", hostLabel: "build", locationLabel: "project (build)", tabId: "tab" });
+  });
+
   it("keeps an unreachable paired host's demand out of the Inbox and badge until it is fresh again", () => {
     const waiting = { ...panelSnapshotFixture.sessions[0]!, hostId: "studio", sessionRef: "studio:relay" };
     const decision = { ...panelSnapshotFixture.decisions[0]!, sessionRef: "studio:relay" };

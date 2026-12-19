@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use super::machine_requests::{Peer, ProxyHeaders};
 use super::mailer::Mailer;
 use super::origin::DeploymentMode;
 use super::store::{
@@ -62,9 +63,13 @@ pub struct AccountState {
     pub mailer: Arc<dyn Mailer>,
     pub login_requests_per_hour: u32,
     pub max_body_bytes: usize,
+    /// Forwarding header the per-address limits trust, if the deployment opted in.
+    pub proxy_headers: ProxyHeaders,
     http_client: reqwest::Client,
     login_attempts: Mutex<HashMap<String, Vec<Instant>>>,
     onboarding_rates: Mutex<HashMap<String, Vec<Instant>>>,
+    /// Open enrollment challenges keyed by their nonce, so one machine may hold several and an
+    /// attempt with a wrong nonce cannot reach, overwrite or consume another caller's challenge.
     challenges: Mutex<HashMap<String, EnrollChallenge>>,
     signing_key: Mutex<Option<Arc<SigningKey>>>,
     liveness_probe: Mutex<Option<MachineLivenessProbe>>,
@@ -73,9 +78,31 @@ pub struct AccountState {
 
 #[derive(Debug, Clone)]
 struct EnrollChallenge {
-    nonce: String,
+    machine_id: String,
     expires_at: u64,
 }
+
+/// Unauthenticated enrollment challenges one address may open per onboarding rate window.
+const ENROLL_CHALLENGE_PER_IP_PER_WINDOW: usize = 30;
+
+/// Open challenges one machine id may hold. Past it a new one is refused rather than evicting
+/// an older one, so load aimed at a machine id cannot push out the challenge that machine is
+/// about to answer.
+const ENROLL_CHALLENGES_PER_MACHINE: usize = 8;
+
+/// Headless sign-in requests (each sends an approval email) one address may start per
+/// onboarding rate window. The recipient is limited separately, like `login_request`.
+const DEVICE_REQUEST_PER_IP_PER_WINDOW: usize = 10;
+
+/// How long the account waits for the relay to answer a grant delivery. It must outlast the
+/// relay's own wait for the daemon's acknowledgement (`GRANT_DELIVERY_TIMEOUT`, 10 s, in
+/// `remote/relay_server.rs`): giving up first would roll back a grant the daemon has already
+/// installed and answer `GRANT_DELIVERY_FAILED` for a pairing that worked.
+const GRANT_DELIVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const _: () = assert!(
+    GRANT_DELIVERY_REQUEST_TIMEOUT.as_secs()
+        > crate::remote::relay_server::GRANT_DELIVERY_TIMEOUT.as_secs()
+);
 
 fn parse_signing_key(bytes: &[u8]) -> Result<SigningKey, String> {
     let record: AccountSigningKeyRecord = serde_json::from_slice(bytes)
@@ -140,6 +167,7 @@ impl AccountState {
             mailer,
             login_requests_per_hour: DEFAULT_LOGIN_REQUESTS_PER_HOUR,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            proxy_headers: ProxyHeaders::Untrusted,
             http_client,
             login_attempts: Mutex::new(HashMap::new()),
             onboarding_rates: Mutex::new(HashMap::new()),
@@ -227,6 +255,11 @@ impl AccountState {
         self
     }
 
+    pub fn with_proxy_headers(mut self, proxy_headers: ProxyHeaders) -> Self {
+        self.proxy_headers = proxy_headers;
+        self
+    }
+
     fn allow_login_request(&self, email: &str) -> bool {
         if self.login_requests_per_hour == 0 {
             return false;
@@ -288,13 +321,22 @@ impl AccountState {
         true
     }
 
-    fn open_challenge(&self, machine_id: &str) -> AccountEnrollChallenge {
+    /// Opens a challenge for `machine_id`, or `None` when that machine already holds
+    /// `ENROLL_CHALLENGES_PER_MACHINE` open ones.
+    fn open_challenge(&self, machine_id: &str) -> Option<AccountEnrollChallenge> {
         let nonce = random_token();
         let timestamp = now_secs();
         let expires_at = timestamp + 120;
         let mut challenges = self.challenges.lock();
         challenges.retain(|_, challenge| challenge.expires_at > timestamp);
-        if !challenges.contains_key(machine_id) && challenges.len() >= RATE_TABLE_MAX_ENTRIES {
+        let open_for_machine = challenges
+            .values()
+            .filter(|challenge| challenge.machine_id == machine_id)
+            .count();
+        if open_for_machine >= ENROLL_CHALLENGES_PER_MACHINE {
+            return None;
+        }
+        if challenges.len() >= RATE_TABLE_MAX_ENTRIES {
             if let Some(oldest_key) = challenges
                 .iter()
                 .min_by_key(|(_, challenge)| challenge.expires_at)
@@ -304,26 +346,33 @@ impl AccountState {
             }
         }
         challenges.insert(
-            machine_id.to_string(),
+            nonce.clone(),
             EnrollChallenge {
-                nonce: nonce.clone(),
+                machine_id: machine_id.to_string(),
                 expires_at,
             },
         );
-        AccountEnrollChallenge {
+        Some(AccountEnrollChallenge {
             nonce,
             timestamp,
             audience: self.origin.clone(),
             expires_at,
-        }
+        })
     }
 
+    /// Consumes the challenge only when `nonce` names one opened for `machine_id`; any other
+    /// attempt leaves every open challenge in place.
     fn take_challenge(&self, machine_id: &str, nonce: &str, now: u64) -> bool {
         let mut challenges = self.challenges.lock();
-        let Some(challenge) = challenges.remove(machine_id) else {
+        if !challenges
+            .get(nonce)
+            .is_some_and(|challenge| challenge.machine_id == machine_id)
+        {
             return false;
-        };
-        challenge.nonce == nonce && challenge.expires_at > now
+        }
+        challenges
+            .remove(nonce)
+            .is_some_and(|challenge| challenge.expires_at > now)
     }
 
     pub(crate) fn load(&self) -> Result<AccountStore, String> {
@@ -599,6 +648,11 @@ pub struct MachineViewResponse {
     pub enrolled_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
+    /// Whether the listing caller owns this machine. A team admin's list also carries its
+    /// teammates' machines, which it may manage but never pair with (grants are owner-only), so
+    /// a client that pairs from the list skips rows marked `false`. Set only by the list route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owned_by_caller: Option<bool>,
 }
 
 impl MachineViewResponse {
@@ -616,6 +670,7 @@ impl MachineViewResponse {
             last_seen_at: record.last_seen_at,
             enrolled_at: record.enrolled_at,
             device_key: record.device_key.clone(),
+            owned_by_caller: None,
         }
     }
 }
@@ -818,6 +873,8 @@ pub struct DeviceApproveQuery {
 
 pub async fn device_request(
     State(state): State<Arc<AccountState>>,
+    headers: HeaderMap,
+    peer: Peer,
     body: Bytes,
 ) -> Result<Json<DeviceAuthResponse>, ApiError> {
     let request: DeviceAuthRequestBody = parse_json(body).await?;
@@ -827,6 +884,22 @@ pub async fn device_request(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
             "valid email is required",
+        ));
+    }
+    // Every request mails an approval link, so it is throttled like `login_request`: per
+    // address it asks from, and per recipient, with the recipient budget kept apart from
+    // the magic-link one.
+    let ip = super::machine_requests::requester_ip(&headers, peer, state.proxy_headers);
+    if !state.allow_onboarding_rate(
+        &format!("device-request:{ip}"),
+        DEVICE_REQUEST_PER_IP_PER_WINDOW,
+        super::machine_requests::RATE_WINDOW,
+    ) || !state.allow_login_request(&format!("device:{email}"))
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "DEVICE_RATE_LIMITED",
+            "too many sign-in requests; wait a few minutes and try again",
         ));
     }
     let device_code = random_token();
@@ -849,33 +922,39 @@ pub async fn device_request(
     let email_token_hash = token_hash(&email_token);
     let email_approve_url =
         format!("{origin}/api/account/v1/device/approve?code={user_code}&token={email_token}");
-    state
-        .mailer
-        .send_approval_link(&email, &email_approve_url)
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "MAIL_FAILED",
-                e.to_string(),
-            )
-        })?;
-
-    let expires_at = now_secs() + 900;
-    state.mutate(|store| {
-        store.device_auths.retain(|_, d| d.expires_at > now_secs());
-        store.device_auths.insert(
-            token_hash(&device_code),
-            crate::account::store::DeviceAuthRecord {
-                device_code_hash: token_hash(&device_code),
-                user_code: user_code.clone(),
-                email: email.clone(),
-                email_token_hash,
-                enrollment_code: None,
-                expires_at,
-            },
-        );
-        Ok(())
-    })?;
+    let device_code_hash = token_hash(&device_code);
+    let record_user_code = user_code.clone();
+    let blocking_state = Arc::clone(&state);
+    // Mail delivery and the store write are both blocking.
+    run_account_blocking(move || {
+        blocking_state
+            .mailer
+            .send_approval_link(&email, &email_approve_url)
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "MAIL_FAILED",
+                    e.to_string(),
+                )
+            })?;
+        let expires_at = now_secs() + 900;
+        blocking_state.mutate(|store| {
+            store.device_auths.retain(|_, d| d.expires_at > now_secs());
+            store.device_auths.insert(
+                device_code_hash.clone(),
+                crate::account::store::DeviceAuthRecord {
+                    device_code_hash,
+                    user_code: record_user_code,
+                    email,
+                    email_token_hash,
+                    enrollment_code: None,
+                    expires_at,
+                },
+            );
+            Ok(())
+        })
+    })
+    .await?;
 
     Ok(Json(DeviceAuthResponse {
         device_code,
@@ -893,23 +972,33 @@ pub async fn device_poll(
     let request: DevicePollRequestBody = parse_json(body).await?;
     let now = now_secs();
     let code_hash = token_hash(&request.device_code);
+    run_account_blocking(move || device_poll_blocking(&state, &code_hash, now))
+        .await
+        .map(Json)
+}
+
+fn device_poll_blocking(
+    state: &AccountState,
+    code_hash: &str,
+    now: u64,
+) -> Result<DevicePollResponse, ApiError> {
     // A pending device is polled every few seconds for minutes, so the common answer is served
     // from a read and takes no write lock; only expiry and approval change the store.
     let pending = state.read(|store| {
         Ok(store
             .device_auths
-            .get(&code_hash)
+            .get(code_hash)
             .is_some_and(|record| record.expires_at > now && record.enrollment_code.is_none()))
     })?;
     if pending {
-        return Ok(Json(DevicePollResponse {
+        return Ok(DevicePollResponse {
             status: "authorization_pending".into(),
             enrollment_code: None,
             session_token: None,
-        }));
+        });
     }
     state.mutate(|store| {
-        let record = store.device_auths.get(&code_hash).ok_or_else(|| {
+        let record = store.device_auths.get(code_hash).ok_or_else(|| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "DEVICE_CODE_INVALID",
@@ -917,7 +1006,7 @@ pub async fn device_poll(
             )
         })?;
         if record.expires_at <= now {
-            store.device_auths.remove(&code_hash);
+            store.device_auths.remove(code_hash);
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "DEVICE_CODE_EXPIRED",
@@ -927,7 +1016,7 @@ pub async fn device_poll(
         if let Some(ref enrollment_code) = record.enrollment_code {
             let code = enrollment_code.clone();
             let email = record.email.clone();
-            store.device_auths.remove(&code_hash);
+            store.device_auths.remove(code_hash);
             let session_token = store
                 .user_by_email(&email)
                 .map(|user| user.user_id.clone())
@@ -942,36 +1031,34 @@ pub async fn device_poll(
                     );
                     bearer_token
                 });
-            Ok(Json(DevicePollResponse {
+            Ok(DevicePollResponse {
                 status: "approved".into(),
                 enrollment_code: Some(code),
                 session_token,
-            }))
+            })
         } else {
-            Ok(Json(DevicePollResponse {
+            Ok(DevicePollResponse {
                 status: "authorization_pending".into(),
                 enrollment_code: None,
                 session_token: None,
-            }))
+            })
         }
     })
 }
 
-/// Handler for the emailed approval link. A browser navigation gets a branded page that never
-/// signs the browser in (this link only stamps the enrollment code the polling CLI collects); an
-/// API client keeps the structured `{ code, message }` body it parses.
-pub async fn device_approve_page(
-    State(state): State<Arc<AccountState>>,
-    headers: HeaderMap,
-    axum::extract::Query(query): axum::extract::Query<DeviceApproveQuery>,
-) -> Response {
-    let wants_html = headers
+/// Whether the request is a browser navigation, which gets a branded page instead of the
+/// structured `{ code, message }` body an API client parses.
+fn wants_html(headers: &HeaderMap) -> bool {
+    headers
         .get(axum::http::header::ACCEPT)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("text/html"));
-    match device_approve_get(State(state), query).await {
+        .is_some_and(|value| value.contains("text/html"))
+}
+
+fn approval_response(html: bool, result: Result<String, ApiError>) -> Response {
+    match result {
         Ok(page) => axum::response::Html(page).into_response(),
-        Err(error) if wants_html => (
+        Err(error) if html => (
             error.status,
             axum::response::Html(approval_error_page(&error)),
         )
@@ -980,12 +1067,40 @@ pub async fn device_approve_page(
     }
 }
 
-pub async fn device_approve_get(
+/// `GET` handler for the emailed approval link. It only shows the code the computer displays and a
+/// button that `POST`s the approval: mail scanners and link previews open links on their own, so
+/// a plain `GET` must never approve. Nothing here signs the browser in.
+pub async fn device_approve_page(
     State(state): State<Arc<AccountState>>,
-    query: DeviceApproveQuery,
-) -> Result<String, ApiError> {
-    let now = now_secs();
-    let code_clean = query.code.trim().to_uppercase();
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<DeviceApproveQuery>,
+) -> Response {
+    approval_response(
+        wants_html(&headers),
+        device_approve_get(State(state), query).await,
+    )
+}
+
+/// `POST` handler behind the confirmation page's button. The emailed token in the form is the
+/// per-request secret, so a cross-site form cannot approve a request it was never mailed.
+pub async fn device_approve_submit(
+    State(state): State<Arc<AccountState>>,
+    headers: HeaderMap,
+    form: Result<axum::extract::Form<DeviceApproveQuery>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    let result = match form {
+        Ok(axum::extract::Form(query)) => device_approve_post(State(state), query).await,
+        Err(rejection) => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            rejection.to_string(),
+        )),
+    };
+    approval_response(wants_html(&headers), result)
+}
+
+/// The user code and the hash of the emailed token an approval link carries.
+fn approval_link_parts(query: &DeviceApproveQuery) -> Result<(String, String), ApiError> {
     let token_clean = query.token.trim();
     if token_clean.is_empty() {
         return Err(ApiError::unauthorized(
@@ -993,64 +1108,117 @@ pub async fn device_approve_get(
             "email verification token is required",
         ));
     }
-    let token_hash_expected = token_hash(token_clean);
-    state.mutate(|store| {
-        let mut found: Option<(String, String, String)> = None;
-        for (key, record) in store.device_auths.iter() {
-            if record.user_code == code_clean && record.expires_at > now {
-                if record.email_token_hash != token_hash_expected {
-                    return Err(ApiError::unauthorized(
-                        "EMAIL_TOKEN_INVALID",
-                        "invalid email token",
-                    ));
-                }
-                let email = record.email.clone();
-                let user_id = store
-                    .users
-                    .values()
-                    .find(|u| u.email == email)
-                    .map(|u| u.user_id.clone())
-                    .unwrap_or_else(|| {
-                        let uid = format!("usr_{}", &random_token()[..16]);
-                        store.users.insert(
-                            uid.clone(),
-                            crate::account::store::UserRecord {
-                                user_id: uid.clone(),
-                                email,
-                                created_at: now,
-                            },
-                        );
-                        uid
-                    });
-                found = Some((key.clone(), user_id, state.origin.clone()));
-                break;
-            }
-        }
-        let (found_key, user_id, account_origin) = found.ok_or_else(|| {
+    Ok((query.code.trim().to_uppercase(), token_hash(token_clean)))
+}
+
+/// The live device authorization an approval link names, proven by its emailed token: its store
+/// key, the email it was requested for, and whether it is already approved.
+fn emailed_device_auth(
+    store: &AccountStore,
+    user_code: &str,
+    email_token_hash: &str,
+    now: u64,
+) -> Result<(String, String, bool), ApiError> {
+    let (key, record) = store
+        .device_auths
+        .iter()
+        .find(|(_, record)| record.user_code == user_code && record.expires_at > now)
+        .ok_or_else(|| {
             ApiError::unauthorized("EMAIL_TOKEN_INVALID", "email token is invalid or expired")
         })?;
+    if record.email_token_hash != email_token_hash {
+        return Err(ApiError::unauthorized(
+            "EMAIL_TOKEN_INVALID",
+            "invalid email token",
+        ));
+    }
+    Ok((
+        key.clone(),
+        record.email.clone(),
+        record.enrollment_code.is_some(),
+    ))
+}
 
-        let enrollment_code = random_token();
-        store.enrollment_codes.insert(
-            token_hash(&enrollment_code),
-            crate::account::store::EnrollmentCodeRecord {
-                user_id,
-                account_origin,
-                expires_at: now + 600,
-                ..Default::default()
-            },
-        );
+/// Checks the emailed link without changing anything and renders the confirmation page (or the
+/// success page when the request is already approved).
+pub async fn device_approve_get(
+    State(state): State<Arc<AccountState>>,
+    query: DeviceApproveQuery,
+) -> Result<String, ApiError> {
+    let (user_code, email_token_hash) = approval_link_parts(&query)?;
+    let lookup_code = user_code.clone();
+    let approved = run_account_blocking(move || {
+        let now = now_secs();
+        state.read(|store| {
+            emailed_device_auth(store, &lookup_code, &email_token_hash, now)
+                .map(|(_, _, approved)| approved)
+        })
+    })
+    .await?;
+    if approved {
+        return Ok(approval_success_page());
+    }
+    // Both values are proven by now: the code matched a stored user code and the token matched
+    // its stored hash, so neither carries markup into the page.
+    Ok(approval_confirm_page(&user_code, query.token.trim()))
+}
 
-        if let Some(record) = store.device_auths.get_mut(&found_key) {
-            record.enrollment_code = Some(enrollment_code);
-        }
-        Ok(())
-    })?;
+/// Approves the device authorization the emailed link names: creates the account on first use
+/// and stamps the enrollment code the polling CLI collects. Approving twice changes nothing.
+pub async fn device_approve_post(
+    State(state): State<Arc<AccountState>>,
+    query: DeviceApproveQuery,
+) -> Result<String, ApiError> {
+    let (user_code, email_token_hash) = approval_link_parts(&query)?;
+    run_account_blocking(move || {
+        let now = now_secs();
+        state.mutate(|store| {
+            let (found_key, email, approved) =
+                emailed_device_auth(store, &user_code, &email_token_hash, now)?;
+            if approved {
+                return Ok(());
+            }
+            let user_id = store
+                .users
+                .values()
+                .find(|u| u.email == email)
+                .map(|u| u.user_id.clone())
+                .unwrap_or_else(|| {
+                    let uid = format!("usr_{}", &random_token()[..16]);
+                    store.users.insert(
+                        uid.clone(),
+                        crate::account::store::UserRecord {
+                            user_id: uid.clone(),
+                            email,
+                            created_at: now,
+                        },
+                    );
+                    uid
+                });
+
+            let enrollment_code = random_token();
+            store.enrollment_codes.insert(
+                token_hash(&enrollment_code),
+                crate::account::store::EnrollmentCodeRecord {
+                    user_id,
+                    account_origin: state.origin.clone(),
+                    expires_at: now + 600,
+                    ..Default::default()
+                },
+            );
+
+            if let Some(record) = store.device_auths.get_mut(&found_key) {
+                record.enrollment_code = Some(enrollment_code);
+            }
+            Ok(())
+        })
+    })
+    .await?;
 
     Ok(approval_success_page())
 }
 
-/// Shared shell for the two pages a browser can land on from the emailed link. Self-contained and
+/// Shared shell for the pages a browser can land on from the emailed link. Self-contained and
 /// mobile-first: this is opened from a phone mail client, with no session and no app shell around
 /// it. Cardless full-viewport dot-matrix stage matching `/approve`, dark- and light-mode aware.
 fn approval_document(title: &str, tone: &str, badge: &str, body: &str) -> String {
@@ -1096,6 +1264,10 @@ h1{{margin:0;font-size:21px;font-weight:600;line-height:1.35;letter-spacing:-.02
 p{{margin:.5rem 0 0;font-size:14px;line-height:1.65;color:var(--fg-2);text-wrap:balance}}
 .hint{{margin-top:1.125rem;font-size:12.5px;line-height:1.7;color:var(--fg-3)}}
 kbd{{font-family:ui-monospace,'SF Mono',Menlo,Monaco,Consolas,monospace;font-size:12px;font-weight:600;color:var(--fg);background:rgba(var(--fg-rgb),.08);border:1px solid var(--line);border-radius:6px;padding:1px 6px}}
+.code{{display:inline-block;margin-top:.75rem;font-family:ui-monospace,'SF Mono',Menlo,Monaco,Consolas,monospace;font-size:22px;font-weight:600;letter-spacing:.14em;color:var(--fg);background:rgba(var(--fg-rgb),.06);border:1px solid var(--line);border-radius:10px;padding:.4rem .9rem}}
+form{{margin:1.25rem 0 0}}
+button{{appearance:none;-webkit-appearance:none;border:0;border-radius:10px;padding:.7rem 1.4rem;font:inherit;font-size:14px;font-weight:600;background:var(--acc);color:var(--on-acc);cursor:pointer}}
+button:focus-visible{{outline:2px solid var(--acc);outline-offset:3px}}
 @keyframes stage-in{{from{{opacity:0;transform:translateY(6px)}}to{{opacity:1;transform:none}}}}
 @keyframes stage-wave{{0%{{opacity:0;transform:scale(.16)}}12%{{opacity:.92}}65%{{opacity:.28}}100%{{opacity:0;transform:scale(1.38)}}}}
 @media (prefers-reduced-motion:no-preference){{
@@ -1157,9 +1329,23 @@ fn approval_success_page() -> String {
     approval_document("Computer approved", "success", check, body)
 }
 
+/// Confirmation page for the emailed approval link. Approving takes the button's `POST`, so a
+/// scanner that only opens the link approves nothing. `user_code` and `token` must already be
+/// verified against the stored request: they are written into the page unescaped.
+fn approval_confirm_page(user_code: &str, token: &str) -> String {
+    let key = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>"#;
+    let body = format!(
+        r#"<p>A computer asked to join your Ferryx account with this code:</p>
+<p><span class="code">{user_code}</span></p>
+<form method="post" action="approve"><input type="hidden" name="code" value="{user_code}"/><input type="hidden" name="token" value="{token}"/><button type="submit">Approve this computer</button></form>
+<p class="hint">Approve only if your terminal shows the same code. If you did not start this, close this tab.</p>"#
+    );
+    approval_document("Approve this computer?", "success", key, &body)
+}
+
 fn approval_error_page(error: &ApiError) -> String {
     let (heading, body) = match error.code {
-        "EMAIL_TOKEN_REQUIRED" => (
+        "EMAIL_TOKEN_REQUIRED" | "BAD_REQUEST" => (
             "This link is incomplete",
             "Open the approval link straight from the email — the code and token have to come together.",
         ),
@@ -1201,31 +1387,37 @@ pub async fn login_request(
     let login_handle = random_token();
     let login_handle_hash = token_hash(&login_handle);
     let url = format!("{}/login?code={}", state.origin.trim_end_matches('/'), code);
-    let delivered = state.mailer.send_magic_link(&email, &url);
-    if let Err(error) = delivered {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "MAIL_FAILED",
-            error.to_string(),
-        ));
-    }
-
-    let expires_at = now_secs() + LOGIN_CODE_TTL.as_secs();
-    state.mutate(|store| {
-        store
-            .login_codes
-            .retain(|_, code| code.expires_at > now_secs());
-        store.login_codes.insert(
-            token_hash(&code),
-            LoginCodeRecord {
-                email: email.clone(),
-                expires_at,
-                consumed_at: None,
-                login_handle_hash: Some(login_handle_hash),
-            },
-        );
-        Ok(())
-    })?;
+    let blocking_state = Arc::clone(&state);
+    // Mail delivery and the store write are both blocking.
+    run_account_blocking(move || {
+        blocking_state
+            .mailer
+            .send_magic_link(&email, &url)
+            .map_err(|error| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "MAIL_FAILED",
+                    error.to_string(),
+                )
+            })?;
+        let expires_at = now_secs() + LOGIN_CODE_TTL.as_secs();
+        blocking_state.mutate(|store| {
+            store
+                .login_codes
+                .retain(|_, code| code.expires_at > now_secs());
+            store.login_codes.insert(
+                token_hash(&code),
+                LoginCodeRecord {
+                    email,
+                    expires_at,
+                    consumed_at: None,
+                    login_handle_hash: Some(login_handle_hash),
+                },
+            );
+            Ok(())
+        })
+    })
+    .await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(LoginRequestResponse { login_handle }),
@@ -1250,11 +1442,49 @@ pub async fn login_poll(
     let now = now_secs();
     let handle_hash = token_hash(request.login_handle.trim());
 
-    let maybe_session = state.mutate(|store| {
+    let maybe_session =
+        run_account_blocking(move || login_poll_blocking(&state, &handle_hash, now)).await?;
+
+    if let Some((token, user)) = maybe_session {
+        Ok(Json(LoginPollResponse {
+            status: "approved".into(),
+            token: Some(token),
+            account_id: Some(user.user_id),
+            email: Some(user.email),
+        }))
+    } else {
+        Ok(Json(LoginPollResponse {
+            status: "pending".into(),
+            token: None,
+            account_id: None,
+            email: None,
+        }))
+    }
+}
+
+/// The blocking half of [`login_poll`]. A pending handle is polled every few seconds until the
+/// browser consumes the code, so that common answer comes from a read and takes no write lock;
+/// only expiry and the consumed code change the store.
+fn login_poll_blocking(
+    state: &AccountState,
+    handle_hash: &str,
+    now: u64,
+) -> Result<Option<(String, UserRecord)>, ApiError> {
+    let pending = state.read(|store| {
+        Ok(store.login_codes.values().any(|r| {
+            r.login_handle_hash.as_deref() == Some(handle_hash)
+                && r.expires_at > now
+                && r.consumed_at.is_none()
+        }))
+    })?;
+    if pending {
+        return Ok(None);
+    }
+    state.mutate(|store| {
         let found = store
             .login_codes
             .iter()
-            .find(|(_, r)| r.login_handle_hash.as_deref() == Some(&handle_hash))
+            .find(|(_, r)| r.login_handle_hash.as_deref() == Some(handle_hash))
             .map(|(k, r)| (k.clone(), r.email.clone(), r.expires_at, r.consumed_at));
         let (key, email, expires_at, consumed_at) = found.ok_or_else(|| {
             ApiError::unauthorized("LOGIN_HANDLE_INVALID", "login handle is invalid")
@@ -1291,23 +1521,7 @@ pub async fn login_poll(
             },
         );
         Ok(Some((bearer_token, user)))
-    })?;
-
-    if let Some((token, user)) = maybe_session {
-        Ok(Json(LoginPollResponse {
-            status: "approved".into(),
-            token: Some(token),
-            account_id: Some(user.user_id),
-            email: Some(user.email),
-        }))
-    } else {
-        Ok(Json(LoginPollResponse {
-            status: "pending".into(),
-            token: None,
-            account_id: None,
-            email: None,
-        }))
-    }
+    })
 }
 
 pub async fn login_consume(
@@ -1316,54 +1530,57 @@ pub async fn login_consume(
 ) -> Result<Json<LoginConsumeResponse>, ApiError> {
     let request: LoginConsumeBody = parse_json(body).await?;
     let now = now_secs();
-    let (bearer_token, user) = state.mutate(|store| {
-        let key = token_hash(&request.code);
-        let (email, expires_at, consumed_at) = match store.login_codes.get(&key) {
-            Some(r) => (r.email.clone(), r.expires_at, r.consumed_at),
-            None => {
+    let (bearer_token, user) = run_account_blocking(move || {
+        state.mutate(|store| {
+            let key = token_hash(&request.code);
+            let (email, expires_at, consumed_at) = match store.login_codes.get(&key) {
+                Some(r) => (r.email.clone(), r.expires_at, r.consumed_at),
+                None => {
+                    return Err(ApiError::unauthorized(
+                        "LOGIN_CODE_USED",
+                        "login code is unknown or already used",
+                    ));
+                }
+            };
+            if consumed_at.is_some() {
                 return Err(ApiError::unauthorized(
                     "LOGIN_CODE_USED",
                     "login code is unknown or already used",
                 ));
             }
-        };
-        if consumed_at.is_some() {
-            return Err(ApiError::unauthorized(
-                "LOGIN_CODE_USED",
-                "login code is unknown or already used",
-            ));
-        }
-        if expires_at <= now {
-            store.login_codes.remove(&key);
-            return Err(ApiError::unauthorized(
-                "LOGIN_CODE_EXPIRED",
-                "login code has expired",
-            ));
-        }
+            if expires_at <= now {
+                store.login_codes.remove(&key);
+                return Err(ApiError::unauthorized(
+                    "LOGIN_CODE_EXPIRED",
+                    "login code has expired",
+                ));
+            }
 
-        if let Some(record) = store.login_codes.get_mut(&key) {
-            record.consumed_at = Some(now);
-        }
+            if let Some(record) = store.login_codes.get_mut(&key) {
+                record.consumed_at = Some(now);
+            }
 
-        let user = store
-            .user_by_email(&email)
-            .cloned()
-            .unwrap_or_else(|| UserRecord {
-                user_id: uuid::Uuid::new_v4().to_string(),
-                email: email.clone(),
-                created_at: now,
-            });
-        store.users.insert(user.user_id.clone(), user.clone());
-        let bearer_token = random_token();
-        store.sessions.insert(
-            token_hash(&bearer_token),
-            SessionRecord {
-                user_id: user.user_id.clone(),
-                expires_at: now + SESSION_TTL.as_secs(),
-            },
-        );
-        Ok((bearer_token, user))
-    })?;
+            let user = store
+                .user_by_email(&email)
+                .cloned()
+                .unwrap_or_else(|| UserRecord {
+                    user_id: uuid::Uuid::new_v4().to_string(),
+                    email: email.clone(),
+                    created_at: now,
+                });
+            store.users.insert(user.user_id.clone(), user.clone());
+            let bearer_token = random_token();
+            store.sessions.insert(
+                token_hash(&bearer_token),
+                SessionRecord {
+                    user_id: user.user_id.clone(),
+                    expires_at: now + SESSION_TTL.as_secs(),
+                },
+            );
+            Ok((bearer_token, user))
+        })
+    })
+    .await?;
 
     Ok(Json(LoginConsumeResponse {
         token: bearer_token,
@@ -1379,10 +1596,13 @@ pub async fn logout(
     let token = bearer(&headers)
         .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "missing bearer token"))?;
     let key = token_hash(&token);
-    state.mutate(|store| {
-        store.sessions.remove(&key);
-        Ok(())
-    })?;
+    run_account_blocking(move || {
+        state.mutate(|store| {
+            store.sessions.remove(&key);
+            Ok(())
+        })
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1390,21 +1610,25 @@ pub async fn create_enrollment_code(
     State(state): State<Arc<AccountState>>,
     headers: HeaderMap,
 ) -> Result<Json<EnrollmentCodeResponse>, ApiError> {
-    let user = require_user(&state, &headers)?;
     let code = random_token();
     let expires_at = now_secs() + ENROLLMENT_CODE_TTL.as_secs();
-    state.mutate(|store| {
-        store.enrollment_codes.insert(
-            token_hash(&code),
-            EnrollmentCodeRecord {
-                user_id: user.user_id.clone(),
-                account_origin: state.origin.clone(),
-                expires_at,
-                ..Default::default()
-            },
-        );
-        Ok(())
-    })?;
+    let code_hash = token_hash(&code);
+    run_account_blocking(move || {
+        let user = require_user(&state, &headers)?;
+        state.mutate(|store| {
+            store.enrollment_codes.insert(
+                code_hash,
+                EnrollmentCodeRecord {
+                    user_id: user.user_id,
+                    account_origin: state.origin.clone(),
+                    expires_at,
+                    ..Default::default()
+                },
+            );
+            Ok(())
+        })
+    })
+    .await?;
     Ok(Json(EnrollmentCodeResponse { code, expires_at }))
 }
 
@@ -1627,21 +1851,16 @@ pub async fn list_machines(
                 .machines
                 .values()
                 .filter(|machine| owners.contains(&machine.owner_user_id))
-                .map(|machine| state.machine_view(machine, now))
+                .map(|machine| {
+                    let mut view = state.machine_view(machine, now);
+                    view.owned_by_caller = Some(machine.owner_user_id == user.user_id);
+                    view
+                })
                 .collect())
         })
     })
     .await
     .map(Json)
-}
-
-impl From<&MachineRecord> for MachineViewResponse {
-    fn from(record: &MachineRecord) -> Self {
-        let now = now_secs();
-        let online = record.last_seen_at > 0
-            && record.last_seen_at.abs_diff(now) <= MACHINE_ONLINE_FRESHNESS_WINDOW_SECS;
-        Self::from_record(record, online)
-    }
 }
 
 #[derive(Deserialize)]
@@ -1899,6 +2118,8 @@ pub(crate) fn owner_stopped_at(state: &AccountState, user_id: &str) -> Option<u6
 
 pub async fn enroll_challenge(
     State(state): State<Arc<AccountState>>,
+    headers: HeaderMap,
+    peer: Peer,
     body: Bytes,
 ) -> Result<Json<AccountEnrollChallenge>, ApiError> {
     let request: EnrollChallengeBody = parse_json(body).await?;
@@ -1909,7 +2130,28 @@ pub async fn enroll_challenge(
             "machineId is required",
         ));
     }
-    Ok(Json(state.open_challenge(request.machine_id.trim())))
+    // The route is unauthenticated and each call holds memory until the challenge expires, so
+    // one address cannot fill the table and evict other machines' challenges.
+    let ip = super::machine_requests::requester_ip(&headers, peer, state.proxy_headers);
+    if !state.allow_onboarding_rate(
+        &format!("enroll-challenge:{ip}"),
+        ENROLL_CHALLENGE_PER_IP_PER_WINDOW,
+        super::machine_requests::RATE_WINDOW,
+    ) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "too many enrollment challenges from this address",
+        ));
+    }
+    let Some(challenge) = state.open_challenge(request.machine_id.trim()) else {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "too many open enrollment challenges for this machine",
+        ));
+    };
+    Ok(Json(challenge))
 }
 
 pub async fn enroll(
@@ -2376,7 +2618,7 @@ pub async fn issue_grant(
     let delivery_response = match state
         .http_client
         .post(&relay_url)
-        .timeout(Duration::from_secs(5))
+        .timeout(GRANT_DELIVERY_REQUEST_TIMEOUT)
         .json(&submission)
         .send()
         .await
@@ -2517,7 +2759,10 @@ pub fn router(state: Arc<AccountState>) -> Router {
         .route("/api/account/v1/login/consume", post(login_consume))
         .route("/api/account/v1/device/request", post(device_request))
         .route("/api/account/v1/device/poll", post(device_poll))
-        .route("/api/account/v1/device/approve", get(device_approve_page))
+        .route(
+            "/api/account/v1/device/approve",
+            get(device_approve_page).post(device_approve_submit),
+        )
         .route("/api/account/v1/logout", post(logout))
         .route(
             "/api/account/v1/account/delete",
@@ -2613,6 +2858,50 @@ async fn standby_write_guard(
     next.run(request).await
 }
 
+/// The account router as the standalone `ferryx-account` binary serves it. The desktop app
+/// (`tauri://localhost`) and the remote web client call the account API cross-origin, so it
+/// answers preflights and carries the same CORS headers the relay adds when it embeds
+/// [`router`] (`relay_router_with_account`). The relay applies its own layer instead of this one.
+pub fn standalone_router(state: Arc<AccountState>) -> Router {
+    router(state).layer(axum::middleware::from_fn(account_cors_middleware))
+}
+
+fn apply_account_cors_headers(headers: &mut HeaderMap) {
+    use axum::http::{header, HeaderValue};
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "Authorization, Content-Type, X-Device-Name, X-Requested-With, Accept, X-Ferryx-Client-Build",
+        ),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("86400"),
+    );
+}
+
+async fn account_cors_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.method() == axum::http::Method::OPTIONS {
+        let mut response = StatusCode::OK.into_response();
+        apply_account_cors_headers(response.headers_mut());
+        return response;
+    }
+    let mut response = next.run(request).await;
+    apply_account_cors_headers(response.headers_mut());
+    response
+}
+
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: Arc<AccountState>,
@@ -2623,9 +2912,12 @@ pub async fn serve(
     let sweeper = state.deployment_mode.is_billing_enabled().then(|| {
         crate::account::billing::notices::spawn_billing_notice_sweeper(Arc::clone(&state))
     });
-    let served = axum::serve(listener, router(state))
-        .await
-        .map_err(|error| format!("account server failed: {error}"));
+    let served = axum::serve(
+        listener,
+        standalone_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .map_err(|error| format!("account server failed: {error}"));
     if let Some(sweeper) = sweeper {
         sweeper.abort();
     }
@@ -2635,6 +2927,11 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn peer_at(ip: &str) -> Peer {
+        let addr = std::net::SocketAddr::new(ip.parse().unwrap(), 443);
+        Some(axum::Extension(axum::extract::ConnectInfo(addr)))
+    }
 
     fn read_magic_link(mail_dir: &std::path::Path) -> String {
         let entries: Vec<_> = std::fs::read_dir(mail_dir)
@@ -2676,10 +2973,15 @@ mod tests {
             "email": "headless@test.local"
         }))
         .unwrap();
-        let resp = device_request(State(state.clone()), Bytes::from(req_body))
-            .await
-            .unwrap()
-            .0;
+        let resp = device_request(
+            State(state.clone()),
+            HeaderMap::new(),
+            None,
+            Bytes::from(req_body),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(resp.interval, 2);
         assert!(!resp.user_code.is_empty());
         assert_eq!(resp.verification_uri, "https://relay.test/approve");
@@ -2734,11 +3036,38 @@ mod tests {
             State(state.clone()),
             DeviceApproveQuery {
                 code: resp.user_code.clone(),
-                token: valid_token,
+                token: valid_token.clone(),
             },
         )
         .await;
-        let page = approve_res.expect("the emailed token approves the machine");
+        let confirm = approve_res.expect("the emailed token opens the confirmation page");
+        assert!(
+            confirm.contains(&resp.user_code),
+            "the confirmation page shows the code the computer displays"
+        );
+        assert!(
+            confirm.contains("method=\"post\""),
+            "approval is a POST behind the page's button"
+        );
+        let after_get = device_poll(State(state.clone()), Bytes::from(poll_body.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            after_get.status, "authorization_pending",
+            "opening the emailed link (a GET, as a mail scanner does) must not approve"
+        );
+        assert!(after_get.enrollment_code.is_none());
+
+        let page = device_approve_post(
+            State(state.clone()),
+            DeviceApproveQuery {
+                code: resp.user_code.clone(),
+                token: valid_token.clone(),
+            },
+        )
+        .await
+        .expect("the POST with the emailed token approves the machine");
         assert!(
             page.contains("Computer approved"),
             "the browser sees a branded confirmation, not raw JSON"
@@ -2845,6 +3174,54 @@ mod tests {
         assert_eq!(parsed["code"], "EMAIL_TOKEN_REQUIRED");
     }
 
+    /// The confirmation page's button posts a urlencoded form; the handler approves from it and
+    /// a browser gets the success page.
+    #[tokio::test]
+    async fn device_approve_submit_approves_from_the_posted_form() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mail_dir = tmp.path().join("mail");
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            mail_dir.clone(),
+        ));
+        let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
+        let req_body = serde_json::to_vec(&serde_json::json!({
+            "email": "form@test.local"
+        }))
+        .unwrap();
+        let resp = device_request(
+            State(state.clone()),
+            HeaderMap::new(),
+            None,
+            Bytes::from(req_body),
+        )
+        .await
+        .unwrap()
+        .0;
+        let token = extract_token(&read_magic_link(&mail_dir));
+        let mut browser = HeaderMap::new();
+        browser.insert(axum::http::header::ACCEPT, "text/html".parse().unwrap());
+
+        let response = device_approve_submit(
+            State(state.clone()),
+            browser,
+            Ok(axum::extract::Form(DeviceApproveQuery {
+                code: resp.user_code.to_lowercase(),
+                token,
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let poll_body = serde_json::to_vec(&serde_json::json!({
+            "deviceCode": resp.device_code
+        }))
+        .unwrap();
+        let approved = device_poll(State(state.clone()), Bytes::from(poll_body))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(approved.status, "approved");
+    }
+
     #[tokio::test]
     async fn login_poll_returns_pending_until_the_browser_consumes_the_code() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2942,13 +3319,83 @@ mod tests {
 
         for email in ["", "not-an-email"] {
             let req_body = serde_json::to_vec(&serde_json::json!({ "email": email })).unwrap();
-            let error = device_request(State(state.clone()), Bytes::from(req_body))
-                .await
-                .expect_err("invalid email must be rejected");
+            let error = device_request(
+                State(state.clone()),
+                HeaderMap::new(),
+                None,
+                Bytes::from(req_body),
+            )
+            .await
+            .expect_err("invalid email must be rejected");
             assert_eq!(error.status, StatusCode::BAD_REQUEST);
             assert_eq!(error.code, "BAD_REQUEST");
             assert_eq!(error.message, "valid email is required");
         }
+    }
+
+    /// Every device request mails an approval link, so one address and one recipient are each
+    /// throttled; a refused request sends no mail.
+    #[tokio::test]
+    async fn device_request_is_rate_limited_per_address_and_per_recipient() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mail_dir = tmp.path().join("mail");
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            mail_dir.clone(),
+        ));
+        let state = Arc::new(
+            AccountState::new(tmp.path(), "https://relay.test", mailer)
+                .with_limits(2, DEFAULT_MAX_BODY_BYTES),
+        );
+        let from = peer_at;
+        let body = |email: &str| {
+            Bytes::from(serde_json::to_vec(&serde_json::json!({ "email": email })).unwrap())
+        };
+        let mails = || std::fs::read_dir(&mail_dir).unwrap().count();
+
+        // Per recipient: the login budget (2 per hour here) also caps one address's device mail.
+        for ip in ["198.51.100.1", "198.51.100.2"] {
+            let _ = device_request(
+                State(state.clone()),
+                HeaderMap::new(),
+                from(ip),
+                body("victim@test.local"),
+            )
+            .await
+            .expect("within the recipient budget");
+        }
+        let refused = device_request(
+            State(state.clone()),
+            HeaderMap::new(),
+            from("198.51.100.3"),
+            body("victim@test.local"),
+        )
+        .await
+        .expect_err("a third mail to one recipient within the hour is refused");
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.code, "DEVICE_RATE_LIMITED");
+        assert_eq!(mails(), 2, "a refused request sends no mail");
+
+        // Per address: one address cannot fan out across many recipients.
+        for index in 0..DEVICE_REQUEST_PER_IP_PER_WINDOW {
+            let _ = device_request(
+                State(state.clone()),
+                HeaderMap::new(),
+                from("203.0.113.9"),
+                body(&format!("user{index}@test.local")),
+            )
+            .await
+            .expect("within the address budget");
+        }
+        let refused = device_request(
+            State(state.clone()),
+            HeaderMap::new(),
+            from("203.0.113.9"),
+            body("one-more@test.local"),
+        )
+        .await
+        .expect_err("one address past its budget is refused");
+        assert_eq!(refused.code, "DEVICE_RATE_LIMITED");
+        assert_eq!(mails(), 2 + DEVICE_REQUEST_PER_IP_PER_WINDOW);
     }
 
     #[tokio::test]
@@ -3676,13 +4123,6 @@ mod tests {
             "a machine seen within the freshness window must report online: true"
         );
 
-        // From<&MachineRecord> fallback also reports true for fresh machine
-        let from_view = MachineViewResponse::from(&fresh_machine);
-        assert!(
-            from_view.online,
-            "From conversion must also report online: true for fresh machine"
-        );
-
         // 2. Stale machine (last_seen_at = now - 600s, beyond 300s window) -> online: false
         let mut stale_machine = fresh_machine.clone();
         stale_machine.last_seen_at = now.saturating_sub(MACHINE_ONLINE_FRESHNESS_WINDOW_SECS + 300);
@@ -3851,7 +4291,9 @@ mod tests {
         identity: &crate::remote::auth::MachineIdentity,
         code: &str,
     ) -> AccountEnrollRequest {
-        let challenge = state.open_challenge(&identity.machine_id);
+        let challenge = state
+            .open_challenge(&identity.machine_id)
+            .expect("the machine holds no other open challenge");
         let now = now_secs();
         let code_hash = crate::remote::auth::enrollment_code_hash(code);
         let signature = crate::remote::auth::sign_account_enrollment(
@@ -4361,6 +4803,16 @@ mod tests {
             vec!["rec-admin", "rec-member"],
             "an admin sees every slot of the team pool"
         );
+        // Grants stay owner-only, so a client pairing from this list must tell its own rows from
+        // the teammates' it only manages.
+        for view in &listed.0 {
+            assert_eq!(
+                view.owned_by_caller,
+                Some(view.machine_record_id == "rec-admin"),
+                "{}",
+                view.machine_record_id
+            );
+        }
 
         let listed = list_machines(State(state.clone()), bearer_headers(&member_token))
             .await
@@ -5683,16 +6135,210 @@ mod tests {
             let mut challenges = state.challenges.lock();
             for i in 0..RATE_TABLE_MAX_ENTRIES {
                 challenges.insert(
-                    format!("mach-{i}"),
+                    format!("n-{i}"),
                     EnrollChallenge {
-                        nonce: format!("n-{i}"),
+                        machine_id: format!("mach-{i}"),
                         expires_at: now_ts + 60,
                     },
                 );
             }
         }
-        let _ = state.open_challenge("mach-overflow");
+        let overflow = state.open_challenge("mach-overflow").unwrap();
         assert_eq!(state.challenges.lock().len(), RATE_TABLE_MAX_ENTRIES);
-        assert!(state.challenges.lock().contains_key("mach-overflow"));
+        assert!(state.challenges.lock().contains_key(&overflow.nonce));
+    }
+
+    /// Challenges are keyed by nonce: an attempt with a wrong nonce, or with the right nonce for
+    /// another machine, consumes nothing, so a stranger who knows a machine id cannot burn the
+    /// challenge the machine is about to answer. The right pair consumes it exactly once.
+    #[test]
+    fn a_wrong_nonce_attempt_does_not_consume_the_real_challenge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let state = AccountState::new(tmp.path().join("account"), "https://account.test", mailer);
+        let now = now_secs();
+        let real = state.open_challenge("mach-1").unwrap();
+        // A second challenge for the same machine leaves the first one open.
+        let attacker = state.open_challenge("mach-1").unwrap();
+
+        assert!(!state.take_challenge("mach-1", "not-the-nonce", now));
+        assert!(!state.take_challenge("mach-2", &real.nonce, now));
+        assert!(state.take_challenge("mach-1", &real.nonce, now));
+        assert!(
+            !state.take_challenge("mach-1", &real.nonce, now),
+            "a challenge answers once"
+        );
+        assert!(state.take_challenge("mach-1", &attacker.nonce, now));
+    }
+
+    /// The unauthenticated challenge route is throttled per connecting address, and a rotating
+    /// `cf-connecting-ip` does not walk around it unless the deployment trusts that header.
+    #[tokio::test]
+    async fn enroll_challenge_is_rate_limited_per_address() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let state = Arc::new(AccountState::new(
+            tmp.path().join("account"),
+            "https://account.test",
+            mailer,
+        ));
+        let spoofed = |index: usize| {
+            let mut headers = HeaderMap::new();
+            let ip = format!("198.51.100.{index}");
+            headers.insert("cf-connecting-ip", ip.parse().unwrap());
+            headers
+        };
+        let peer = || peer_at("192.0.2.1");
+        let body = |index: usize| Bytes::from(format!(r#"{{"machineId":"mach-{index}"}}"#));
+        for index in 0..ENROLL_CHALLENGE_PER_IP_PER_WINDOW {
+            let _ = enroll_challenge(State(state.clone()), spoofed(index), peer(), body(index))
+                .await
+                .expect("within the address budget");
+        }
+        let past = ENROLL_CHALLENGE_PER_IP_PER_WINDOW;
+        let refused = enroll_challenge(State(state.clone()), spoofed(past), peer(), body(past))
+            .await
+            .expect_err("one address past its budget is refused, whatever header it sends");
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.code, "RATE_LIMITED");
+        assert_eq!(
+            state.challenges.lock().len(),
+            ENROLL_CHALLENGE_PER_IP_PER_WINDOW,
+            "a refused call opens no challenge"
+        );
+    }
+
+    /// Behind a proxy the deployment trusts, the header names the client instead of the proxy.
+    #[tokio::test]
+    async fn enroll_challenge_keys_on_the_trusted_proxy_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let state = Arc::new(
+            AccountState::new(tmp.path().join("account"), "https://account.test", mailer)
+                .with_proxy_headers(ProxyHeaders::Cloudflare),
+        );
+        let proxy = || peer_at("127.0.0.1");
+        let from = |ip: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("cf-connecting-ip", ip.parse().unwrap());
+            headers
+        };
+        let body = |index: usize| Bytes::from(format!(r#"{{"machineId":"mach-{index}"}}"#));
+        for index in 0..ENROLL_CHALLENGE_PER_IP_PER_WINDOW {
+            let _ = enroll_challenge(
+                State(state.clone()),
+                from("198.51.100.7"),
+                proxy(),
+                body(index),
+            )
+            .await
+            .expect("within the client's budget");
+        }
+        let past = ENROLL_CHALLENGE_PER_IP_PER_WINDOW;
+        let refused = enroll_challenge(
+            State(state.clone()),
+            from("198.51.100.7"),
+            proxy(),
+            body(past),
+        )
+        .await
+        .expect_err("that client is past its budget");
+        assert_eq!(refused.code, "RATE_LIMITED");
+        let _ = enroll_challenge(
+            State(state.clone()),
+            from("198.51.100.8"),
+            proxy(),
+            body(past),
+        )
+        .await
+        .expect("another client behind the same proxy keeps its own budget");
+    }
+
+    /// Load aimed at one machine id cannot push out the challenge that machine is answering.
+    #[test]
+    fn open_challenges_are_capped_per_machine_without_evicting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let state = AccountState::new(tmp.path().join("account"), "https://account.test", mailer);
+        let real = state.open_challenge("mach-1").unwrap();
+        for _ in 1..ENROLL_CHALLENGES_PER_MACHINE {
+            state.open_challenge("mach-1").unwrap();
+        }
+        assert!(state.open_challenge("mach-1").is_none());
+        assert!(state.open_challenge("mach-2").is_some());
+        assert!(state.take_challenge("mach-1", &real.nonce, now_secs()));
+    }
+
+    /// The standalone `ferryx-account` answers preflights and tags responses with the CORS
+    /// headers the desktop app needs, as the relay does when it embeds the account router.
+    #[tokio::test]
+    async fn standalone_router_answers_cors_preflight_and_tags_responses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let state = Arc::new(AccountState::new(
+            tmp.path().join("account"),
+            "https://account.test",
+            mailer,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, standalone_router(state)).await;
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let preflight = client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{base}/api/account/v1/login/request"),
+            )
+            .header("Origin", "tauri://localhost")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "content-type")
+            .send()
+            .await
+            .expect("preflight");
+        assert_eq!(preflight.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("*")
+        );
+        assert!(preflight
+            .headers()
+            .get("access-control-allow-headers")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("Authorization")));
+
+        let health = client
+            .get(format!("{base}/api/account/v1/health"))
+            .header("Origin", "tauri://localhost")
+            .send()
+            .await
+            .expect("health");
+        assert_eq!(health.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            health
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("*")
+        );
+        server.abort();
     }
 }

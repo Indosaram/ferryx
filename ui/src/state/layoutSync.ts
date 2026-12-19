@@ -430,7 +430,7 @@ function forEachSharedLeaf(node: SharedPane, visit: (leaf: SharedLeaf) => void):
 
 /**
  * The resolver a document is applied with. A leaf resolves to the local pane showing its backend;
- * failing that, to the local pane already holding the conversation it names (a remote helper
+ * failing that, to the local pane already holding the conversation it names (a remote daemon
  * restart re-spawns conversations under new backend ids, so the leaf's id may be dead); failing
  * that, `mint` creates a pane for it.
  *

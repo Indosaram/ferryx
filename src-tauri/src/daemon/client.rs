@@ -751,6 +751,72 @@ mod paired_host_compatibility_tests {
         }
     }
 
+    /// A daemon older than the pane-chat forwards cannot decode them: it receives no frame, and
+    /// the caller gets a refusal named by its cause instead of `Malformed request`.
+    #[tokio::test]
+    async fn a_pane_chat_forward_is_never_sent_to_a_daemon_that_predates_it() {
+        let root = tempfile::tempdir().expect("socket directory");
+        let socket = root.path().join("pane-chat.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind peer");
+        let peer = async {
+            let (stream, _) = listener.accept().await.expect("connect");
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("handshake");
+            assert!(matches!(
+                serde_json::from_str::<DaemonRequest>(&line).expect("handshake request"),
+                DaemonRequest::Handshake { .. }
+            ));
+            writer.write_all(format!("{{\"type\":\"handshakeOk\",\"version\":{DAEMON_PROTOCOL_VERSION},\"pid\":1,\"epoch\":1}}\n").as_bytes()).await.expect("handshake reply");
+            line.clear();
+            reader.read_line(&mut line).await.expect("capability query");
+            assert!(matches!(
+                serde_json::from_str::<DaemonRequest>(&line).expect("query"),
+                DaemonRequest::GetCapabilities
+            ));
+            let response = DaemonResponse::CapabilitiesOk {
+                capabilities: vec!["agentPromptV1".to_string()],
+            };
+            let mut bytes = serde_json::to_vec(&response).expect("serialize capabilities");
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.expect("capability reply");
+            line.clear();
+            let count = reader
+                .read_line(&mut line)
+                .await
+                .expect("next request or EOF");
+            assert_eq!(count, 0, "an older daemon must never receive the forward");
+        };
+        let client = DaemonClient::new_with_socket(socket);
+        let action = client.send_pane_chat_forward(DaemonRequest::StructuredChatForward {
+            route: crate::daemon::protocol::StructuredChatRoute::Host {
+                host_id: "host-1".into(),
+            },
+            request: serde_json::from_value(serde_json::json!({
+                "op": "turn",
+                "sessionId": "sc-1",
+                "body": { "text": "hi" },
+            }))
+            .expect("a structured-chat request"),
+        });
+        let (_, result) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
+                .await
+                .expect("bounded event-driven exchange");
+        let error = result.expect_err("an older daemon is refused before the forward");
+        assert_eq!(error.code, IpcErrorCode::DaemonUpgradeRequired);
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details.get("cause"))
+                .and_then(serde_json::Value::as_str),
+            Some(LOCAL_DAEMON_TOO_OLD_CAUSE)
+        );
+        assert!(!client.upgrade_requested.load(Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn old_daemon_unknown_capability_never_receives_upgrade_or_secret() {
         let root = tempfile::tempdir().unwrap();
@@ -948,6 +1014,10 @@ fn record_daemon_busy(channel: &crate::ipc::qa_barrier::QaBarrierChannel, error:
 /// endpoint (as opposed to one that exists but did not answer).
 pub const EXISTING_ONLY_NO_DAEMON_MESSAGE: &str = "No daemon is running on this machine";
 
+/// Code of the paired-host error an existing-only client returns when no daemon owns the
+/// endpoint.
+pub const DAEMON_NOT_RUNNING: &str = "DAEMON_NOT_RUNNING";
+
 /// Message of the HostUnavailable error an existing-only client returns when a daemon endpoint
 /// exists but cannot be reached (untrusted socket, or access refused).
 const EXISTING_ONLY_UNREACHABLE_MESSAGE: &str =
@@ -1057,7 +1127,113 @@ pub async fn endpoint_owner_pid_at(socket_path: &Path) -> Option<u32> {
 
 #[cfg(not(unix))]
 pub async fn endpoint_owner_pid() -> Option<u32> {
-    None
+    endpoint_owner_pid_at(&crate::daemon::server::get_socket_path()).await
+}
+
+/// [`endpoint_owner_pid`] against an explicit `daemon.port` path on Windows/non-Unix, using the
+/// sibling `daemon.token` file for loopback handshake authentication.
+#[cfg(not(unix))]
+pub async fn endpoint_owner_pid_at(port_path: &Path) -> Option<u32> {
+    let port_path = port_path.to_path_buf();
+    let (port, token) = crate::ipc::run_blocking(move || {
+        let endpoint = (|| {
+            let port: u16 = fs::read_to_string(&port_path).ok()?.trim().parse().ok()?;
+            let token = read_transport_token_for(&port_path)?;
+            Some((port, token))
+        })();
+        Ok(endpoint)
+    })
+    .await
+    .ok()??;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let stream = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut json = serde_json::to_string(&DaemonRequest::Handshake {
+        version: DAEMON_PROTOCOL_VERSION,
+        token: Some(token),
+    })
+    .ok()?;
+    json.push('\n');
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        write_half.write_all(json.as_bytes()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let _ = tokio::time::timeout(Duration::from_secs(2), write_half.flush()).await;
+
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .ok()?
+        .ok()?;
+    if read == 0 {
+        return None;
+    }
+    match serde_json::from_str::<DaemonResponse>(&line) {
+        Ok(DaemonResponse::HandshakeOk { pid, .. }) => Some(pid),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+mod endpoint_owner_probe_windows_tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn a_live_windows_daemon_reports_its_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let port_path = dir.path().join("daemon.port");
+        fs::write(&port_path, port.to_string()).unwrap();
+        fs::write(dir.path().join("daemon.token"), "probe-tok").unwrap();
+
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            match serde_json::from_str::<DaemonRequest>(&line).unwrap() {
+                DaemonRequest::Handshake { token, .. } => {
+                    assert_eq!(token.as_deref(), Some("probe-tok"));
+                }
+                other => panic!("expected Handshake, got {other:?}"),
+            }
+            let mut reply = serde_json::to_string(&DaemonResponse::HandshakeOk {
+                version: DAEMON_PROTOCOL_VERSION,
+                pid: 4242,
+                epoch: 7,
+                binary_path: None,
+                binary_mtime_ms: None,
+                daemon_version: None,
+                capabilities: Vec::new(),
+                admission_time_unix_ms: None,
+            })
+            .unwrap();
+            reply.push('\n');
+            write.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        assert_eq!(endpoint_owner_pid_at(&port_path).await, Some(4242));
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_absent_windows_endpoint_owns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            endpoint_owner_pid_at(&dir.path().join("daemon.port")).await,
+            None
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1629,7 +1805,10 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedHostOperation { .. } => "pairedHostOperation",
         DaemonRequest::PairedExecAttach { .. } => "pairedExecAttach",
         DaemonRequest::PairedTcpForwardAttach { .. } => "pairedTcpForwardAttach",
+        DaemonRequest::PairedSshAttach { .. } => "pairedSshAttach",
         DaemonRequest::PairedHostRead { .. } => "pairedHostRead",
+        DaemonRequest::PairedHostSshRoute { .. } => "pairedHostSshRoute",
+        DaemonRequest::SshInstallProgress { .. } => "sshInstallProgress",
         DaemonRequest::PairedHostPair { .. } => "pairedHostPair",
         DaemonRequest::PairedHostMigrateLegacy { .. } => "pairedHostMigrateLegacy",
         DaemonRequest::PairedHostRedeemGrant { .. } => "pairedHostRedeemGrant",
@@ -1697,6 +1876,8 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::ReferenceChatIdentity => "referenceChatIdentity",
         DaemonRequest::AgentMemoryBlock { .. } => "agentMemoryBlock",
         DaemonRequest::ReferenceChat { .. } => "referenceChat",
+        DaemonRequest::ReferenceChatFile { .. } => "referenceChatFile",
+        DaemonRequest::StructuredChatForward { .. } => "structuredChatForward",
         DaemonRequest::Browser { .. } => "browser",
         DaemonRequest::HostCapabilities { .. } => "hostCapabilities",
         DaemonRequest::AgentGuardRulesGet { .. } => "agentGuardRulesGet",
@@ -1961,6 +2142,33 @@ fn ambiguous_delivery_error(req: &DaemonRequest, cause: &IpcError) -> IpcError {
     }))
 }
 
+/// Whether a failed daemon request may still have been applied: the daemon itself answered
+/// `OPERATION_OUTCOME_UNKNOWN`, or the connection failed after the request was written
+/// ([`ambiguous_delivery_error`]). A caller that forwards a mutation reports such a failure as an
+/// unknown outcome and never resends it.
+pub(crate) fn delivery_outcome_unknown(error: &IpcError) -> bool {
+    let delivery = error
+        .details
+        .as_ref()
+        .and_then(|details| details.get("type"))
+        .and_then(serde_json::Value::as_str);
+    error.code == IpcErrorCode::OperationOutcomeUnknown || delivery == Some("ambiguousDelivery")
+}
+
+/// The `details.cause` of a pane-chat refusal from this computer's own daemon when it predates
+/// the pane-chat forwards (`paneChatForwardV1`).
+pub(crate) const LOCAL_DAEMON_TOO_OLD_CAUSE: &str = "localDaemonTooOld";
+
+/// This computer's daemon predates the pane-chat forwards. Named by `details.cause`, so the chat
+/// pane words it once and offers no Retry: the same daemon answers the same way until it updates.
+pub(crate) fn local_daemon_too_old_for_chat() -> IpcError {
+    IpcError::new(
+        IpcErrorCode::DaemonUpgradeRequired,
+        "The running Ferryx daemon predates chat on paired panes; it works after the daemon restarts",
+    )
+    .with_details(json!({ "cause": LOCAL_DAEMON_TOO_OLD_CAUSE }))
+}
+
 fn daemon_socket_trust_error(message: String) -> IpcError {
     IpcError::new(
         IpcErrorCode::IoError,
@@ -2154,6 +2362,26 @@ const REMOTE_DESKTOP_SET_TIMEOUT: std::time::Duration = std::time::Duration::fro
 const VAULT_OWNER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
 /// Outlasts the reference input queue's 45 s submit deadline so the daemon reports the outcome.
 const REFERENCE_CHAT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// `ssh::daemon_route::route`: two probes, a Ferryx install (installer 180 s, then `service
+/// install` up to 70 s), and the SSH pairing handshake. Outlasts them so the daemon answers.
+const SSH_DAEMON_ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(420);
+/// A forwarded chat file runs two paired exchanges, the owner's capability document and then the
+/// file itself, each bounded by `VAULT_SYNC_REQUEST_TIMEOUT`. The client outlasts both, so the
+/// daemon's answer always arrives first: the owner's own reply, or `OPERATION_OUTCOME_UNKNOWN`
+/// when a dispatched upload's exchange ran out of time or lost its pairing generation mid-flight.
+const REFERENCE_CHAT_FILE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
+    crate::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT.as_secs() * 2 + 15,
+);
+/// A forwarded Structured Chat op runs at most two paired exchanges (`openForPane` reads the
+/// owner's capability document, then opens), each bounded by `VAULT_SYNC_REQUEST_TIMEOUT`, so the
+/// daemon reports a slow open or turn that landed rather than this client calling it unknown.
+const STRUCTURED_CHAT_FORWARD_REQUEST_TIMEOUT: std::time::Duration =
+    REFERENCE_CHAT_FILE_REQUEST_TIMEOUT;
+/// A forwarded `events` long-poll is bounded by the daemon's own forward timeout; the client
+/// waits 5 s more so the daemon's answer, an empty page included, always arrives first.
+const STRUCTURED_CHAT_EVENTS_REQUEST_TIMEOUT: std::time::Duration =
+    crate::remote::structured_chat_forward::EVENTS_FORWARD_TIMEOUT
+        .saturating_add(std::time::Duration::from_secs(5));
 /// A layout long-poll parks for 25 s in the daemon; the reply must outlast that park.
 const LAYOUT_LONG_POLL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 
@@ -2209,6 +2437,11 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         DaemonRequest::RemoteDesktopHostSet { .. }
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
         DaemonRequest::ReferenceChat { .. } => REFERENCE_CHAT_REQUEST_TIMEOUT,
+        DaemonRequest::ReferenceChatFile { .. } => REFERENCE_CHAT_FILE_REQUEST_TIMEOUT,
+        DaemonRequest::StructuredChatForward { request, .. } if request.op == "events" => {
+            STRUCTURED_CHAT_EVENTS_REQUEST_TIMEOUT
+        }
+        DaemonRequest::StructuredChatForward { .. } => STRUCTURED_CHAT_FORWARD_REQUEST_TIMEOUT,
         // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an
         // IMAP round trip with an OAuth refresh, a full-folder sync or an AI call.
         DaemonRequest::Mail { .. } | DaemonRequest::MailImportLegacy { .. } => MAIL_REQUEST_TIMEOUT,
@@ -2225,6 +2458,12 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
             host_id: Some(_), ..
         } => DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT,
         DaemonRequest::HostCapabilities { .. } => DaemonClient::PAIRED_QUERY_OUTER_TIMEOUT,
+        // Routing an SSH host, alone or inside a new SSH pane's spawn, may install Ferryx there
+        // first: see `SSH_DAEMON_ROUTE_TIMEOUT`.
+        DaemonRequest::PairedHostSshRoute { .. } => SSH_DAEMON_ROUTE_TIMEOUT,
+        DaemonRequest::Spawn { workspace_id, .. } if workspace_id.starts_with("ssh:") => {
+            SSH_DAEMON_ROUTE_TIMEOUT
+        }
         _ => DEFAULT_REQUEST_TIMEOUT,
     }
 }
@@ -2406,6 +2645,7 @@ pub struct DaemonAttachment {
     pub pty_cols: Option<u16>,
     pub pty_rows: Option<u16>,
     pub remote_generation: Option<u64>,
+    pub vt_query_ownership: crate::daemon::protocol::VtQueryOwnership,
     pub messages: mpsc::Receiver<DaemonStreamMessage<'static>>,
     pub stream_task: tokio::task::JoinHandle<()>,
 }
@@ -3593,6 +3833,7 @@ impl DaemonClient {
                 after_sequence,
                 control_only,
                 binary_output: true,
+                handles_vt_queries: false,
                 history_as_segments: true,
             },
             None,
@@ -3630,6 +3871,7 @@ impl DaemonClient {
                 mut history_segments,
                 remote_generation,
                 binary_output,
+                vt_query_ownership,
             } => {
                 restore_segmented_history(&mut history, &mut history_segments);
                 if resp_session_id != session_id {
@@ -3665,6 +3907,7 @@ impl DaemonClient {
                     pty_cols,
                     pty_rows,
                     remote_generation,
+                    vt_query_ownership,
                     messages: rx,
                     stream_task: task,
                 })
@@ -3827,18 +4070,41 @@ impl DaemonClient {
         .map_err(|_| ServiceError::new("TIMEOUT", "operation timed out"))?
     }
 
+    /// Why a paired-host request reached no daemon. An existing-only client (`remote ssh-grant`)
+    /// answers [`DAEMON_NOT_RUNNING`] when no daemon owns the endpoint, so `ssh-grant` can exit
+    /// with the code the SSH router starts the target's daemon on; every other failure keeps
+    /// `PAIRED_HOST_UNAVAILABLE`.
+    async fn paired_host_unreachable(&self) -> crate::paired_host::service::ServiceError {
+        use crate::paired_host::service::ServiceError;
+        if self.existing_only.is_none() {
+            return ServiceError::unavailable();
+        }
+        if self.existing_only_absence().await.message == EXISTING_ONLY_NO_DAEMON_MESSAGE {
+            ServiceError::new(DAEMON_NOT_RUNNING, EXISTING_ONLY_NO_DAEMON_MESSAGE)
+                .with_retryable(true)
+        } else {
+            ServiceError::unavailable()
+        }
+    }
+
     async fn paired_host_connection(
         &self,
     ) -> crate::paired_host::service::Result<ActiveConnection> {
         use crate::paired_host::service::ServiceError;
         let socket_path = self.socket_path.clone();
-        crate::ipc::run_blocking(move || Self::validate_existing_socket_path(&socket_path))
-            .await
-            .map_err(|_| ServiceError::unavailable())?;
+        let reachable =
+            crate::ipc::run_blocking(move || Self::validate_existing_socket_path(&socket_path))
+                .await
+                .is_ok();
+        let stream = if reachable {
+            Self::connect_socket(&self.socket_path).await.ok()
+        } else {
+            None
+        };
+        let Some(stream) = stream else {
+            return Err(self.paired_host_unreachable().await);
+        };
         let credential = read_transport_token_for(&self.socket_path);
-        let stream = Self::connect_socket(&self.socket_path)
-            .await
-            .map_err(|_| ServiceError::unavailable())?;
         let (reader, writer) = stream.into_split();
         let mut connection = ActiveConnection {
             reader: BufReader::new(reader),
@@ -4115,6 +4381,7 @@ impl DaemonClient {
             | Operation::SocketForward
             | Operation::Exec
             | Operation::TcpForward
+            | Operation::Ssh
             | Operation::FileRead { .. }
             | Operation::FileWrite { .. }
             | Operation::FileList { .. }
@@ -4185,8 +4452,9 @@ impl DaemonClient {
                 // to a revoked state; otherwise a later same-generation cached
                 // event or list resurrects paired UI state without reauthentication.
                 // The daemon revokes only when its own Capabilities re-check confirms
-                // the rejection (`MachineClient::confirm_and_revoke`).
-                if error.code == "UNAUTHORIZED" {
+                // the rejection (`MachineClient::confirm_and_revoke`). An expired token is the
+                // same auth failure: the probe loop already revokes on it.
+                if error.code == "UNAUTHORIZED" || error.code == "TOKEN_EXPIRED" {
                     let _ = self
                         .paired_host_request(DaemonRequest::PairedHostRevoke {
                             host_id,
@@ -4240,6 +4508,35 @@ impl DaemonClient {
         {
             DaemonResponse::PairedHostReadOk { host } => Ok(host),
             _ => Err(crate::paired_host::service::ServiceError::unavailable()),
+        }
+    }
+    /// The paired row for the Ferryx daemon an SSH host runs, pairing it over SSH when needed.
+    pub async fn paired_host_ssh_route(
+        &self,
+        host: crate::ssh::SshHost,
+    ) -> Result<crate::paired_host::inventory::HostView, IpcError> {
+        match self
+            .send_request(DaemonRequest::PairedHostSshRoute { host })
+            .await?
+        {
+            DaemonResponse::PairedHostReadOk { host } => Ok(host),
+            DaemonResponse::WorktreeError { error } => Err(error),
+            _ => Err(IpcError::internal(
+                "Daemon does not support SSH daemon routing",
+            )),
+        }
+    }
+    /// The phase of a Ferryx install the daemon is running on SSH host `host_id`, if any.
+    pub async fn ssh_install_progress(&self, host_id: String) -> Result<Option<String>, IpcError> {
+        match self
+            .send_request(DaemonRequest::SshInstallProgress { host_id })
+            .await?
+        {
+            DaemonResponse::SshInstallProgressOk { phase } => Ok(phase),
+            DaemonResponse::WorktreeError { error } => Err(error),
+            _ => Err(IpcError::internal(
+                "Daemon does not report SSH install progress",
+            )),
         }
     }
     pub async fn paired_host_pair(
@@ -6671,7 +6968,19 @@ impl DaemonClient {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Result<DaemonAttachment, IpcError> {
-        self.attach_stream(session_id, after_sequence, false).await
+        self.attach_stream_with_options(session_id, after_sequence, false, false)
+            .await
+    }
+
+    /// Attaches a native terminal emulator surface that takes over live VT query replies
+    /// (DSR/CPR, DA, DECRQM, etc.) from the daemon's screen mirror for this session.
+    pub async fn attach_native(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+    ) -> Result<DaemonAttachment, IpcError> {
+        self.attach_stream_with_options(session_id, after_sequence, false, true)
+            .await
     }
 
     /// Attaches like [`Self::attach`]; with `control_only` the stream carries every non-output
@@ -6682,6 +6991,17 @@ impl DaemonClient {
         session_id: &str,
         after_sequence: Option<u64>,
         control_only: bool,
+    ) -> Result<DaemonAttachment, IpcError> {
+        self.attach_stream_with_options(session_id, after_sequence, control_only, false)
+            .await
+    }
+
+    async fn attach_stream_with_options(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+        control_only: bool,
+        handles_vt_queries: bool,
     ) -> Result<DaemonAttachment, IpcError> {
         // The same bounded handshake every request connection uses: a silent owner is reported
         // within the handshake wait, a retiring one is retried, and a mismatched one enters the
@@ -6701,6 +7021,7 @@ impl DaemonClient {
             after_sequence,
             control_only,
             binary_output: true,
+            handles_vt_queries,
             history_as_segments: true,
         };
         let mut attach_json = serde_json::to_string(&attach_req).map_err(|e| {
@@ -6751,6 +7072,7 @@ impl DaemonClient {
                 mut history_segments,
                 remote_generation,
                 binary_output,
+                vt_query_ownership,
             } => {
                 restore_segmented_history(&mut history, &mut history_segments);
                 let segments = history_segments
@@ -6780,6 +7102,7 @@ impl DaemonClient {
                     pty_cols,
                     pty_rows,
                     remote_generation,
+                    vt_query_ownership,
                     messages: rx,
                     stream_task: task,
                 })
@@ -7616,6 +7939,25 @@ impl DaemonClient {
             DaemonResponse::AgentPromptResolveAmbiguousOk => Ok(()),
             other => Err(agent_prompt_failure(other)),
         }
+    }
+
+    /// Sends a pane-chat forward (`ReferenceChatFile` or `StructuredChatForward`) exactly as
+    /// [`Self::send_request_one_shot`] does, but only to a daemon that advertises
+    /// `paneChatForwardV1`.
+    ///
+    /// A daemon older than this GUI cannot decode either request and would answer with a raw
+    /// `Malformed request: unknown variant`. It receives no frame; the caller gets
+    /// [`local_daemon_too_old_for_chat`] instead. The daemon is never restarted for this: it
+    /// owns every PTY, and it serves the forward once it is updated in its own time.
+    pub async fn send_pane_chat_forward(
+        &self,
+        request: DaemonRequest,
+    ) -> Result<DaemonResponse, IpcError> {
+        let capability = crate::daemon::protocol::PANE_CHAT_FORWARD_CAPABILITY;
+        if !self.supports_capability(capability).await? {
+            return Err(local_daemon_too_old_for_chat());
+        }
+        self.send_request_one_shot(request).await
     }
 
     pub async fn ping(&self) -> Result<(), IpcError> {
@@ -8772,8 +9114,11 @@ mod tests {
         };
         let paired = tunnel_capability_exchange(Arc::clone(&server), true, requests.clone()).await;
         assert_eq!(error_code(&paired).as_deref(), Some("SSH_GRANT_LOCAL_ONLY"));
-        // The owner socket reaches the grant itself; with no gateway listening there is nothing
-        // to forward to, so it is refused before any capability is written.
+        // The owner socket reaches the grant itself. An `Off` gateway would start its loopback
+        // listener for the grant, so a configured mode whose gateway is down is used: there is
+        // nothing to forward to, and it is refused before any capability is written.
+        server.remote_state().config.write().mode =
+            crate::remote::state::RemoteNetworkMode::LocalNetwork;
         let local = tunnel_capability_exchange(Arc::clone(&server), false, requests).await;
         assert_eq!(error_code(&local).as_deref(), Some("REMOTE_GATEWAY_OFF"));
         assert!(!server
@@ -9057,6 +9402,25 @@ mod tests {
         let unreachable = client.existing_only_absence().await;
         assert_eq!(unreachable.code, IpcErrorCode::HostUnavailable);
         assert_eq!(unreachable.message, EXISTING_ONLY_UNREACHABLE_MESSAGE);
+    }
+
+    /// `remote ssh-grant` on a target whose daemon is down must get the code it exits with
+    /// `SSH_GRANT_EXIT_NO_DAEMON` on; any other unreachable socket must not.
+    #[tokio::test]
+    async fn ssh_grant_names_an_absent_daemon_so_the_router_starts_it() {
+        let directory = tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let error = DaemonClient::existing_only_at(socket.clone(), Duration::ZERO)
+            .remote_issue_ssh_grant("key".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, DAEMON_NOT_RUNNING);
+
+        let error = DaemonClient::new_with_socket(socket)
+            .remote_issue_ssh_grant("key".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "PAIRED_HOST_UNAVAILABLE");
     }
 
     #[tokio::test]
@@ -9453,6 +9817,7 @@ mod tests {
                     inherit_from_session_id: None,
                     cwd_relative: None,
                     startup: crate::remote::machine_protocol::Startup::Shell,
+                    shell: None,
                 },
             },
         };
@@ -9658,6 +10023,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages: rx,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -10867,6 +11233,38 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_structured_chat_op_is_never_blindly_resent_and_outlasts_the_daemon() {
+        let forward = |op: &str| DaemonRequest::StructuredChatForward {
+            route: crate::daemon::protocol::StructuredChatRoute::Host {
+                host_id: "host-1".into(),
+            },
+            request: serde_json::from_value(serde_json::json!({
+                "op": op,
+                "sessionId": "sc-1",
+                "body": { "after": 0 },
+            }))
+            .expect("a structured-chat request"),
+        };
+        let events = forward("events");
+        // A long-poll that lost its reply is asked again by the lane, never replayed here, and a
+        // mutation may already have run on the owner.
+        for request in [forward("events"), forward("turn"), forward("history")] {
+            assert!(!request_is_retry_safe(&request));
+            assert_eq!(request_type_name(&request), "structuredChatForward");
+        }
+        let daemon_side = crate::remote::structured_chat_forward::EVENTS_FORWARD_TIMEOUT;
+        assert!(daemon_side > crate::structured_chat::store::EVENTS_LONG_POLL_TIMEOUT);
+        assert_eq!(
+            request_timeout(&events),
+            daemon_side + std::time::Duration::from_secs(5)
+        );
+        assert!(
+            request_timeout(&forward("turn"))
+                > crate::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT * 2
+        );
+    }
+
+    #[test]
     fn worktree_mutations_are_never_blindly_resent() {
         let worktree = crate::worktree::WorktreeIdentity {
             ws_id: "ws".into(),
@@ -11311,6 +11709,7 @@ mod tests {
                     history_segments: Vec::new(),
                     remote_generation: None,
                     binary_output: acknowledge,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 })
                 .unwrap();
                 wire.push(b'\n');
@@ -11412,6 +11811,7 @@ mod tests {
                 history_segments: segments(),
                 remote_generation: None,
                 binary_output: false,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             })
             .unwrap();
             wire.push(b'\n');
