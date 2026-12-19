@@ -5,7 +5,7 @@ import { RemoteApp } from "./RemoteApp";
 import { isDefaultRelayOrigin, RELAY_CODE_UNKNOWN, RELAY_PAIRING_INCOMPLETE, servesAccountApi } from "./PairingPage";
 import { DEFAULT_RELAY_ORIGIN } from "../lib/pairedHostInventory";
 import { remoteHostKey, remoteHostStore } from "../state/remoteHostStore";
-import { clearStoredAccountSessionToken, setStoredAccountOrigin } from "./accountSession";
+import { clearStoredAccountSessionToken, storeAccountOrigin } from "./accountSession";
 
 /** The gateway's structured pair-exchange refusal (src-tauri/src/remote/server.rs pairing_failure). */
 function refusal(status: number, code: string, remainingAttempts: number): Response {
@@ -68,7 +68,7 @@ describe("RemoteApp pairing entry", () => {
   it("the mobile app pairs through the relay the person configured, not the product default", async () => {
     // Given the mobile app pointed at a self-hosted relay
     vi.stubEnv("VITE_FERRYX_MOBILE", "1");
-    setStoredAccountOrigin("https://relay.example.com");
+    storeAccountOrigin("https://relay.example.com");
     window.history.replaceState(null, "", "/pair");
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       if (String(input).includes("/api/v1/pair/exchange")) return Response.json({ token: "tok", machineId: "m-2" });
