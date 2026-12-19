@@ -167,9 +167,10 @@ describe("MachineApprovalCard", () => {
     expect(clock.mock.calls.length).toBe(readsBeforeUnmount);
   });
 
-  it("machineApprovalErrorMessage falls back to the structured message for unknown codes", () => {
-    expect(machineApprovalErrorMessage({ code: "SOMETHING_NEW", message: "Readable" })).toBe("Readable");
-    expect(machineApprovalErrorMessage({ code: "SOMETHING_NEW" })).toBe("SOMETHING_NEW");
-    expect(machineApprovalErrorMessage(new Error("boom"))).toBe("boom");
+  it("machineApprovalErrorMessage never leaks raw server strings or bare codes for unknown codes", () => {
+    const generic = "The request could not be completed. Check the code and try again.";
+    expect(machineApprovalErrorMessage({ code: "SOMETHING_NEW", message: "Readable" })).toBe(generic);
+    expect(machineApprovalErrorMessage({ code: "SOMETHING_NEW" })).toBe(generic);
+    expect(machineApprovalErrorMessage(new Error("boom"))).toBe(generic);
   });
 });

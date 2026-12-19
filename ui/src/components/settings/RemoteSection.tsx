@@ -287,15 +287,22 @@ export function RemoteSection({
     }
     endAccountSession();
   };
-  // Stop-only setting: absent means on, and only an explicit off stops pairing.
-  const autoPair = useSyncExternalStore(
-    (onChange) => {
-      const onStorage = (event: StorageEvent) => { if (event.key === AUTO_PAIR_KEY) onChange(); };
-      window.addEventListener("storage", onStorage);
-      return () => window.removeEventListener("storage", onStorage);
-    },
-    () => window.localStorage.getItem(AUTO_PAIR_KEY) !== "off",
-  );
+  // Stop-only setting: absent means on, and only an explicit off stops pairing. The storage
+  // event does not fire in the tab that wrote it, so the setting lives in React state seeded
+  // from storage once; other tabs still converge through the storage listener.
+  const [autoPair, setAutoPairState] = useState(() => window.localStorage.getItem(AUTO_PAIR_KEY) !== "off");
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === AUTO_PAIR_KEY) setAutoPairState(window.localStorage.getItem(AUTO_PAIR_KEY) !== "off");
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+  const setAutoPair = (enabled: boolean) => {
+    if (enabled) window.localStorage.removeItem(AUTO_PAIR_KEY);
+    else window.localStorage.setItem(AUTO_PAIR_KEY, "off");
+    setAutoPairState(enabled);
+  };
   useEffect(() => {
     if (!accountToken || !autoPair) return;
     void adoptAccountSession(accountOrigin, accountToken);
@@ -1017,6 +1024,8 @@ export function RemoteSection({
         accountOriginError={accountOriginError}
         onAccountOriginDraftChange={setAccountOriginDraft}
         onUseAccountOrigin={handleUseAccountOrigin}
+        autoPairMachines={autoPair}
+        onAutoPairMachinesChange={setAutoPair}
         nativeStatus={state.nativeStatus}
         migrationStatus={state.migrationStatus}
       />

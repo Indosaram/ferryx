@@ -247,7 +247,7 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
             </div>
           </div>
 
-          {notice && !error ? (
+          {notice ? (
             <div role="status" data-testid="account-login-notice" className="rounded-lg bg-muted p-3.5 text-sm leading-relaxed text-foreground">
               {notice}
             </div>

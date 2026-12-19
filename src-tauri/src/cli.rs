@@ -2765,7 +2765,11 @@ pub fn run_pair_cli(command: PairCliCommand) -> Result<PairCliOutcome, String> {
                 Ok(PairCliOutcome::Done)
             }
             Err(error) => Err(format!(
-                "Failed to approve pairing: {error}; if the PIN expired, ask the other device for a new one and run `ferryx-cli pair approve <pin>` again"
+                "Failed to approve pairing: {error}; PINs are issued from the desktop's \
+                 Settings > Remote access > \"Pair a device\" card (on a desktop with remote access \
+                 enabled); if this machine itself needs pairing, use the account enrollment flow: \
+                 issue a code from Settings > Remote > Add machine and run \
+                 `ferryx-cli account enroll --code <code>` on this machine"
             )),
         },
     }

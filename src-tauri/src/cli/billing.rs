@@ -406,7 +406,9 @@ fn explained_error(
         | "ENROLL_CODE_MACHINE_MISMATCH" => {
             text.push_str(
                 "\n  Install keys are single-use and short-lived; create a new one in the Ferryx app \
-                 (Settings > Remote > Add machine) or run `ferryx-cli up` without a key to request approval.",
+                 (Settings > Remote > Add machine) or run `ferryx-cli up` without a key to request approval. \
+                 For a non-interactive flow, enroll with `ferryx-cli account enroll --code-file <path>` \
+                 using a code from Settings > Remote > Add machine.",
             );
         }
         _ => {

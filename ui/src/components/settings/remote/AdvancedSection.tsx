@@ -12,6 +12,9 @@ export interface AdvancedSectionProps {
   accountOriginError: string | null;
   onAccountOriginDraftChange: (value: string) => void;
   onUseAccountOrigin: () => void;
+  /** Stop-only auto-pair preference; absent from storage means on. The toggle renders only when the caller threads the setting through. */
+  autoPairMachines?: boolean;
+  onAutoPairMachinesChange?: (enabled: boolean) => void;
   nativeStatus?: string;
   migrationStatus?: string;
 }
@@ -30,6 +33,26 @@ export function AdvancedSection(props: AdvancedSectionProps) {
               <Button type="button" variant="outline" size="sm" disabled={props.accountOriginDraft.trim() === props.accountOrigin} onClick={props.onUseAccountOrigin}>Use account server</Button>
             </div>
             {props.accountOriginError ? <p role="alert" className="text-[12px] text-destructive">{props.accountOriginError}</p> : null}
+          </div>
+        ) : null}
+        {props.autoPairMachines !== undefined ? (
+          <div className="space-y-2 rounded-lg border border-border bg-card p-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <Label htmlFor="auto-pair-machines" className="text-[13px] font-medium">Pair account machines automatically</Label>
+                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                  When you sign in, this computer and every machine on your account pair with each other on their own. Turn this off to pair machines only from their drawers.
+                </p>
+              </div>
+              <input
+                id="auto-pair-machines"
+                type="checkbox"
+                role="switch"
+                checked={props.autoPairMachines}
+                onChange={e => props.onAutoPairMachinesChange?.(e.target.checked)}
+                className="size-4 shrink-0 accent-[rgb(var(--accent-rgb))]"
+              />
+            </div>
           </div>
         ) : null}
         <div className="space-y-2">

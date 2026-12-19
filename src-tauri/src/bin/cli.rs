@@ -272,7 +272,7 @@ fn main() -> std::process::ExitCode {
                 eprintln!(
                     "ACCOUNT_LOGIN_REQUIRED: PIN issuance was retired. Sign in to the Ferryx account on the \
                      desktop, issue an enrollment code, and run `ferryx-cli account enroll --code <code>` \
-                     on this machine."
+                     on this machine. The enrollment code expires 10 minutes after issue."
                 );
                 std::process::exit(2);
             }

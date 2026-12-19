@@ -111,6 +111,8 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, 
   const [loading, setLoading] = useState(false);
   const [paired, setPaired] = useState(false);
   const busy = loading || paired;
+  // The desktop issues exactly 6 digits; only a complete code may leave this page.
+  const codeComplete = /^\d{6}$/.test(code);
   const onContinueRef = useRef(onContinue);
   onContinueRef.current = onContinue;
 
@@ -122,7 +124,7 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, 
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!code.trim()) return;
+    if (!codeComplete) return;
 
     setLoading(true);
     setError(null);
@@ -202,7 +204,7 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, 
               id="pairing-code"
               type="text"
               value={code}
-              onChange={(e) => setCode(e.target.value)}
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
               placeholder="6-digit code"
               maxLength={6}
               inputMode="numeric"
@@ -215,7 +217,7 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, 
 
           <button
             type="submit"
-            disabled={busy || !code.trim()}
+            disabled={busy || !codeComplete}
             className="flex h-11 w-full items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
           >
             <CrossfadeSlot swapKey={paired ? "paired" : loading ? "connecting" : "connect"}>

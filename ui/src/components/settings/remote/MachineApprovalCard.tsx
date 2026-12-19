@@ -20,16 +20,16 @@ const APPROVAL_ERROR_MESSAGES: Record<string, string> = {
   RATE_LIMITED: "Too many attempts. Wait a minute and try again.",
 };
 
-/** Maps a structured account error to an approval message by its code; never by message text. */
+/** Maps a structured account error to an approval message by its code; never by message text.
+ *  Unknown codes get a generic sentence: raw server strings and bare codes never reach the screen. */
 export function machineApprovalErrorMessage(err: unknown): string {
   if (err && typeof err === "object" && "code" in err && typeof (err as { code: unknown }).code === "string") {
-    const typed = err as { code: string; message?: unknown };
+    const typed = err as { code: string };
     const known = APPROVAL_ERROR_MESSAGES[typed.code];
     if (known) return known;
-    if (typeof typed.message === "string" && typed.message.trim()) return typed.message;
-    return typed.code;
+    return "The request could not be completed. Check the code and try again.";
   }
-  return err instanceof Error && err.message ? err.message : "The request could not be completed.";
+  return "The request could not be completed. Check the code and try again.";
 }
 
 /** Error codes after which neither decision can succeed, so both buttons stay disabled. */
