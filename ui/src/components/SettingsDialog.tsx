@@ -418,6 +418,7 @@ function NavButton({
       onClick={onClick}
       disabled={disabled}
       aria-current={active ? "page" : undefined}
+      aria-label={label}
       title={disabled ? `${label} is not available yet` : undefined}
       className={`no-drag flex min-h-[46px] w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors ${
         active
