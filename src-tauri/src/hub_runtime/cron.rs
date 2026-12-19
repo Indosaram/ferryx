@@ -195,8 +195,7 @@ pub(super) fn definition_refusal_now() -> Option<&'static str> {
 }
 
 fn single_machine_account() -> bool {
-    lease_handle()
-        .is_some_and(|handle| handle.state().snapshot().account_machine_count == Some(1))
+    lease_handle().is_some_and(|handle| handle.state().snapshot().account_machine_count == Some(1))
 }
 
 /// Only one machine writes job definitions, so no two copies fork: a refusal only where another
@@ -311,17 +310,17 @@ fn with_hold<T>(f: impl FnOnce(&mut HoldClock) -> T) -> T {
 /// Re-arms the claim hold (and wakes the scheduler) after this machine may have missed a
 /// re-pin: a lost relay session or a sleep longer than one propagation window.
 fn rearm_claim_hold(why: &str) {
-    tracing::info!(why, "cron claim hold re-armed until the holder's definitions are current");
+    tracing::info!(
+        why,
+        "cron claim hold re-armed until the holder's definitions are current"
+    );
     with_hold(|hold| hold.rearm(std::time::Instant::now()));
     ferryx_hub::schedule::poke_scheduler();
 }
 
 /// Whether the wall clock ran ahead of the monotonic one by more than one propagation window
 /// between two passes: the machine slept (or its clock jumped) long enough to miss a re-pin.
-pub(super) fn slept_past_propagation(
-    mono: std::time::Duration,
-    wall: std::time::Duration,
-) -> bool {
+pub(super) fn slept_past_propagation(mono: std::time::Duration, wall: std::time::Duration) -> bool {
     wall.saturating_sub(mono) > ferryx_hub::cron_pin::DEFINITION_PROPAGATION
 }
 
