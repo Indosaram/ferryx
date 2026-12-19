@@ -686,9 +686,9 @@ pub async fn status_report_with(
         warnings.push(format!("cron claims no job yet: {hold}"));
     }
     let definitions_stale = crate::cron_pin::definitions_stale();
-    if let Some(stale) = definitions_stale {
+    if let Some(stale) = &definitions_stale {
         warnings.push(format!(
-            "cron runs this machine's jobs, but their definitions may be stale: still {stale}"
+            "cron runs this machine's jobs on definitions that may be stale: {stale}"
         ));
     }
     let watchers: Vec<(String, String, String)> = sqlx::query_as(

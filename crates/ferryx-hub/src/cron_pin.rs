@@ -104,17 +104,21 @@ pub fn claim_hold() -> Option<&'static str> {
     *CLAIM_HOLD.read().unwrap_or_else(|e| e.into_inner())
 }
 
-static DEFINITIONS_STALE: RwLock<Option<&'static str>> = RwLock::new(None);
+static DEFINITIONS_STALE: RwLock<Option<String>> = RwLock::new(None);
 
-/// Records why this machine runs its jobs on definitions that may be stale: its hold timed
-/// out before a fresh holder checkpoint arrived (`None`: they are current).
-pub fn set_definitions_stale(stale: Option<&'static str>) {
+/// Records why this machine runs its jobs on definitions that may be stale, and which double
+/// run that leaves possible: its hold timed out before a fresh holder checkpoint arrived
+/// (`None`: they are current).
+pub fn set_definitions_stale(stale: Option<String>) {
     *DEFINITIONS_STALE.write().unwrap_or_else(|e| e.into_inner()) = stale;
 }
 
 /// Why this machine's job definitions may be stale, for `hub status`.
-pub fn definitions_stale() -> Option<&'static str> {
-    *DEFINITIONS_STALE.read().unwrap_or_else(|e| e.into_inner())
+pub fn definitions_stale() -> Option<String> {
+    DEFINITIONS_STALE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// `hub_meta` key holding the last relay session's lease answer (`capable` or `unsupported`).

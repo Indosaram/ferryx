@@ -190,12 +190,26 @@ pub(super) fn definition_refusal_now() -> Option<&'static str> {
         machine: pinning.machine.as_deref(),
         role: role.as_ref(),
         without_lease: relay_without_lease(),
-        single_machine: single_machine_account(),
+        single_machine: single_machine_account(role.as_ref()),
     })
 }
 
-fn single_machine_account() -> bool {
-    lease_handle().is_some_and(|handle| handle.state().snapshot().account_machine_count == Some(1))
+fn single_machine_account(role: Option<&crate::daemon::supervisor_lease_role::Role>) -> bool {
+    let counted = lease_handle().map(|handle| handle.state().snapshot().account_machine_count);
+    single_machine(counted, role)
+}
+
+/// Whether the relay last counted one machine in this account: the lease client's stored
+/// count, or with no client yet (a boot that cannot reach the relay) a provisional role, which
+/// that boot only takes for the last holder of a one-machine account.
+pub(super) fn single_machine(
+    counted: Option<Option<u32>>,
+    role: Option<&crate::daemon::supervisor_lease_role::Role>,
+) -> bool {
+    match counted {
+        Some(count) => count == Some(1),
+        None => matches!(role, Some(crate::daemon::supervisor_lease_role::Role::Provisional)),
+    }
 }
 
 /// Only one machine writes job definitions, so no two copies fork: a refusal only where another
@@ -252,14 +266,17 @@ pub(super) fn fresh_checkpoint(
     })
 }
 
-/// The claim hold of this daemon: armed at start, and again after a lost relay session or a
-/// sleep longer than one propagation window; lifted by a fresh holder checkpoint, and at most
-/// [`ferryx_hub::cron_pin::DEFINITION_PROPAGATION`] after it was armed (then the machine runs
-/// its own jobs on definitions that may be stale, and says so).
+/// The claim hold of this daemon. The holder's definitions are current here for one
+/// propagation window after the holder created the newest checkpoint merged here
+/// (`current_at`). A hold starts when they are not current: at start, after a lost relay
+/// session or a sleep longer than one window (`armed_at`), and when the last current
+/// checkpoint ages past one window (pulls failing). It lasts at most
+/// [`ferryx_hub::cron_pin::DEFINITION_PROPAGATION`]; then the machine runs its own jobs on
+/// definitions that may be stale, and `hub status` says how stale.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct HoldClock {
     armed_at: std::time::Instant,
-    merged_fresh: bool,
+    current_at: Option<std::time::Instant>,
 }
 
 /// What the scheduler does on a pass.
@@ -268,20 +285,43 @@ pub(super) enum ClaimState {
     Claim,
     /// Claims nothing for at most the remaining time.
     Hold(&'static str, std::time::Duration),
-    /// The hold timed out: claims, with this reason for definitions that may be stale.
-    Stale(&'static str),
+    /// The hold timed out: claims on definitions that may be stale, current that long ago
+    /// (`None`: never since the daemon started or woke).
+    Stale(&'static str, Option<std::time::Duration>),
+}
+
+impl ClaimState {
+    /// The `hub status` text of a stale state: why, and which double run it leaves possible.
+    pub(super) fn stale_text(&self) -> Option<String> {
+        let Self::Stale(reason, current) = self else {
+            return None;
+        };
+        Some(match current {
+            Some(age) => format!(
+                "{reason}; the newest holder checkpoint merged here is {} min old, so a job \
+                 re-pinned away from this machine within that time may also run on its new machine",
+                age.as_secs() / 60
+            ),
+            None => format!(
+                "{reason}; no current holder checkpoint was merged since this daemon started or \
+                 woke, so a job re-pinned away from this machine meanwhile may also run on its \
+                 new machine"
+            ),
+        })
+    }
 }
 
 impl HoldClock {
     pub(super) fn armed(now: std::time::Instant) -> Self {
         Self {
             armed_at: now,
-            merged_fresh: false,
+            current_at: None,
         }
     }
 
-    pub(super) fn mark_merged_fresh(&mut self) {
-        self.merged_fresh = true;
+    /// The holder's definitions were current here at `at` (when it created the checkpoint).
+    pub(super) fn mark_current(&mut self, at: std::time::Instant) {
+        self.current_at = Some(self.current_at.map_or(at, |current| current.max(at)));
     }
 
     pub(super) fn rearm(&mut self, now: std::time::Instant) {
@@ -289,13 +329,21 @@ impl HoldClock {
     }
 
     pub(super) fn state(&self, facts: &LeaseFacts<'_>, now: std::time::Instant) -> ClaimState {
-        let Some(reason) = claim_hold_for(facts, self.merged_fresh) else {
+        let window = ferryx_hub::cron_pin::DEFINITION_PROPAGATION;
+        let Some(reason) = claim_hold_for(facts, false) else {
             return ClaimState::Claim;
         };
-        let held = now.saturating_duration_since(self.armed_at);
-        match ferryx_hub::cron_pin::DEFINITION_PROPAGATION.checked_sub(held) {
+        let start = match self.current_at {
+            Some(at) if now < at + window => return ClaimState::Claim,
+            Some(at) => (at + window).max(self.armed_at),
+            None => self.armed_at,
+        };
+        match window.checked_sub(now.saturating_duration_since(start)) {
             Some(left) if !left.is_zero() => ClaimState::Hold(reason, left),
-            _ => ClaimState::Stale(reason),
+            _ => ClaimState::Stale(
+                reason,
+                self.current_at.map(|at| now.saturating_duration_since(at)),
+            ),
         }
     }
 }
@@ -410,19 +458,19 @@ pub(super) async fn merge_pulled_definitions() {
     }
 }
 
-/// Lifts the claim hold when the merged checkpoint (created at `created`) is fresh.
+/// Records that the holder's definitions were current here when it created the merged
+/// checkpoint (at `created`), lifting the claim hold while that is within one window.
 fn lift_hold_if_fresh(created: Option<std::time::SystemTime>) {
-    if !fresh_checkpoint(created, std::time::SystemTime::now()) {
+    let Some(created) = created.filter(|_| fresh_checkpoint(created, std::time::SystemTime::now()))
+    else {
         return;
-    }
-    let lifted = with_hold(|hold| {
-        let was = hold.merged_fresh;
-        hold.mark_merged_fresh();
-        !was
-    });
-    if lifted {
-        ferryx_hub::schedule::poke_scheduler();
-    }
+    };
+    let age = std::time::SystemTime::now()
+        .duration_since(created)
+        .unwrap_or_default();
+    let now = std::time::Instant::now();
+    with_hold(|hold| hold.mark_current(now.checked_sub(age).unwrap_or(now)));
+    ferryx_hub::schedule::poke_scheduler();
 }
 
 /// The control.sock answer to `cron_model`: the daemon writes the model override, so its lease
@@ -501,18 +549,17 @@ async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
             machine: pinning.machine.as_deref(),
             role: role.as_ref(),
             without_lease: relay_lease == RELAY_LEASE_UNSUPPORTED,
-            single_machine: single_machine_account(),
+            single_machine: single_machine_account(role.as_ref()),
         };
         let unsettled =
             settle_unpinned_for(&pool, &pinning, role.as_ref(), facts.without_lease).await;
         let state = with_hold(|hold| hold.state(&facts, now.0));
-        let (hold, stale) = match state {
-            ClaimState::Claim => (None, None),
-            ClaimState::Hold(reason, _) => (Some(reason), None),
-            ClaimState::Stale(reason) => (None, Some(reason)),
+        let hold = match state {
+            ClaimState::Hold(reason, _) => Some(reason),
+            ClaimState::Claim | ClaimState::Stale(..) => None,
         };
         ferryx_hub::cron_pin::set_claim_hold(hold);
-        ferryx_hub::cron_pin::set_definitions_stale(stale);
+        ferryx_hub::cron_pin::set_definitions_stale(state.stale_text());
         let wait = if let ClaimState::Hold(_, left) = state {
             // A fresh merge, the relay's answer and a role change each wake the loop sooner.
             left.min(UNSETTLED_RECHECK)

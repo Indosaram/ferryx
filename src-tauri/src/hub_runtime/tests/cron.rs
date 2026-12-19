@@ -390,17 +390,16 @@ fn the_claim_hold_is_narrow_and_bounded() {
         hold.state(&waiting, t0),
         ClaimState::Hold(HOLD_FOR_CHECKPOINT, window)
     );
-    assert_eq!(
-        hold.state(&waiting, t0 + window),
-        ClaimState::Stale(HOLD_FOR_CHECKPOINT)
-    );
+    let stale = hold.state(&waiting, t0 + window);
+    assert_eq!(stale, ClaimState::Stale(HOLD_FOR_CHECKPOINT, None));
+    assert!(stale.stale_text().unwrap().contains("may also run on its new machine"));
     // A re-arm (lost session, sleep) holds again, bounded again; a fresh merge lifts it.
     hold.rearm(t0 + window);
     assert!(matches!(
         hold.state(&waiting, t0 + window),
         ClaimState::Hold(..)
     ));
-    hold.mark_merged_fresh();
+    hold.mark_current(t0 + window);
     assert_eq!(hold.state(&waiting, t0 + window), ClaimState::Claim);
     assert_eq!(
         HoldClock::armed(t0).state(&facts(None, Some(&standby)), t0),
@@ -525,4 +524,51 @@ async fn only_a_confirmed_holder_writes_a_cron_model_edit() {
     set_lease_gate(None);
     ferryx_hub::cron_pin::install(Pinning::default());
     ferryx_hub::storage::close_fully(&pool).await;
+}
+
+/// One fresh merge, then every pull fails (the holder's link is down): the definitions stop
+/// being current one window after that checkpoint, the bounded hold comes back, and past it
+/// the machine runs its jobs with `hub status` naming how old its definitions are.
+#[test]
+fn definitions_age_out_when_pulls_fail_after_one_fresh_merge() {
+    let window = ferryx_hub::cron_pin::DEFINITION_PROPAGATION;
+    let standby = standby_under(Some("mach-h"));
+    let waiting = facts(Some("mach-a"), Some(&standby));
+    let t0 = std::time::Instant::now();
+    let mut hold = HoldClock::armed(t0);
+    hold.mark_current(t0);
+    assert_eq!(hold.state(&waiting, t0 + window / 2), ClaimState::Claim);
+    assert_eq!(
+        hold.state(&waiting, t0 + window),
+        ClaimState::Hold(HOLD_FOR_CHECKPOINT, window),
+        "no pull since: the hold is back"
+    );
+    let stale = hold.state(&waiting, t0 + window * 2);
+    assert_eq!(
+        stale,
+        ClaimState::Stale(HOLD_FOR_CHECKPOINT, Some(window * 2))
+    );
+    let text = stale.stale_text().unwrap();
+    assert!(text.contains(&format!("{} min old", (window * 2).as_secs() / 60)), "{text}");
+    // A later fresh merge makes them current again.
+    hold.mark_current(t0 + window * 2);
+    assert_eq!(hold.state(&waiting, t0 + window * 2), ClaimState::Claim);
+}
+
+/// With no lease client yet (the relay unreachable at boot) the one-machine count comes from
+/// the provisional role, which such a boot only takes for the last holder of a one-machine
+/// account; with a client, from its stored count.
+#[test]
+fn a_provisional_boot_without_a_relay_client_counts_one_machine() {
+    let standby = standby_under(None);
+    assert!(single_machine(None, Some(&Role::Provisional)));
+    assert!(!single_machine(None, Some(&standby)));
+    assert!(single_machine(Some(Some(1)), Some(&Role::Provisional)));
+    assert!(!single_machine(Some(Some(2)), Some(&Role::Provisional)));
+    assert!(!single_machine(Some(None), Some(&Role::Provisional)));
+    let provisional = LeaseFacts {
+        single_machine: single_machine(None, Some(&Role::Provisional)),
+        ..facts(Some("mach-a"), Some(&Role::Provisional))
+    };
+    assert_eq!(definition_refusal_for(&provisional), None);
 }
