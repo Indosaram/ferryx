@@ -118,12 +118,12 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
             <Cloud className="size-3.5 text-muted-foreground" />
             Cloud providers
           </h2>
-          <p className="text-[12px] text-muted-foreground">
+          <p className="text-[12.5px] text-muted-foreground">
             Configure once. Cloud tasks pick a ready provider automatically and remove disposable boxes when done.
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <p className="text-[11px] text-muted-foreground">
+          <p className="text-[11.5px] text-muted-foreground">
             {readyCount} of {providers.length} ready
           </p>
           <Button
@@ -139,7 +139,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
       </header>
 
       {error ? (
-        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12px] text-destructive">
+        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12.5px] text-destructive">
           <AlertCircle className="size-4 shrink-0" />
           <span>{error}</span>
         </div>
@@ -178,9 +178,9 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
                     <span className="rounded border border-border/70 bg-muted/40 px-1.5 text-[10px] text-muted-foreground">
                       {provider.transport}
                     </span>
-                    <span className="text-[11px] text-muted-foreground">{provider.freeQuota}</span>
+                    <span className="text-[11.5px] text-muted-foreground">{provider.freeQuota}</span>
                   </div>
-                  <p className="text-[11px] text-muted-foreground">{provider.note}</p>
+                  <p className="text-[11.5px] text-muted-foreground">{provider.note}</p>
                 </div>
 
                 {hasKeys ? (
@@ -203,7 +203,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
               {isEditing ? (
                 <div className="space-y-2 border-t border-border/60 pt-2">
                   {provider.secretKeys.map((keyName) => (
-                    <label key={keyName} className="block space-y-1 text-[11px] text-muted-foreground">
+                    <label key={keyName} className="block space-y-1 text-[11.5px] text-muted-foreground">
                       <span className="font-mono">{keyName}</span>
                       <Input
                         type={PLAIN_TEXT_KEYS.has(keyName) ? "text" : "password"}
@@ -217,7 +217,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
                         onChange={(e) =>
                           setDrafts((prev) => ({ ...prev, [keyName]: e.target.value }))
                         }
-                        className="h-8 text-[12px]"
+                        className="h-8 text-[12.5px]"
                         autoComplete="off"
                       />
                     </label>

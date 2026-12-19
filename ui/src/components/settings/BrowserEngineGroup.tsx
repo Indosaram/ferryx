@@ -249,7 +249,7 @@ export function BrowserEngineGroup() {
           <div className="flex items-center gap-2">
             <Badge
               variant={installed ? "secondary" : "outline"}
-              className="max-w-[200px] gap-1 text-[11px] font-medium"
+              className="max-w-[200px] gap-1 text-[11.5px] font-medium"
               data-testid="browser-engine-state"
               data-state={stateKey}
               title={stateLabel}
@@ -292,12 +292,12 @@ export function BrowserEngineGroup() {
         </SettingRow>
 
         {inactive ? (
-          <p className="border-b border-border/40 py-2 text-[11px] text-muted-foreground" data-testid="browser-engine-inactive">
+          <p className="border-b border-border/40 py-2 text-[11.5px] text-muted-foreground" data-testid="browser-engine-inactive">
             {inactive}
           </p>
         ) : null}
 
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-b border-border/40 py-3 text-[11px]">
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-b border-border/40 py-3 text-[11.5px]">
           <dt className="text-muted-foreground">Download size</dt>
           <dd className="text-foreground" data-testid="browser-engine-download-size">{sizes.download}</dd>
           <dt className="text-muted-foreground">Disk use</dt>
@@ -332,7 +332,7 @@ export function BrowserEngineGroup() {
               />
             </div>
             {percent !== null ? (
-              <p className="text-[11px] text-muted-foreground" data-testid="browser-engine-percent">{percent}%</p>
+              <p className="text-[11.5px] text-muted-foreground" data-testid="browser-engine-percent">{percent}%</p>
             ) : null}
           </div>
         ) : null}
@@ -342,7 +342,7 @@ export function BrowserEngineGroup() {
             className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2"
             data-testid="browser-engine-remove-confirm"
           >
-            <p className="min-w-0 text-[12px] text-foreground">
+            <p className="min-w-0 text-[12.5px] text-foreground">
               Remove engine? Open Chromium tabs keep running until closed.
             </p>
             <div className="flex items-center gap-2">
@@ -376,8 +376,8 @@ export function BrowserEngineGroup() {
             <div className="flex min-w-0 items-start gap-2">
               <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />
               <div className="min-w-0">
-                <p className="text-[12px] text-foreground" data-testid="browser-engine-error-message">{failure.message}</p>
-                <p className="truncate text-[11px] text-muted-foreground" title={failure.code} data-testid="browser-engine-error-code">
+                <p className="text-[12.5px] text-foreground" data-testid="browser-engine-error-message">{failure.message}</p>
+                <p className="truncate text-[11.5px] text-muted-foreground" title={failure.code} data-testid="browser-engine-error-code">
                   {failure.code}
                 </p>
               </div>

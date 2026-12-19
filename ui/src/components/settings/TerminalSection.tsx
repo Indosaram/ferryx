@@ -5,7 +5,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Switch } from "../ui/switch";
-import { SettingsHeading } from "./primitives";
+import { SettingsField, SettingsGroup, SettingsHeading } from "./primitives";
 import type { TerminalSectionProps } from "./types";
 import { isMacShortcutPlatform } from "../../lib/shortcuts";
 import { loadFileLinkEditor, parseFileLinkEditor, saveFileLinkEditor } from "../../lib/fileLinkSettings";
@@ -178,33 +178,40 @@ export function TerminalSection({
       <h2 id="settings-terminal-heading" className="sr-only">
         Terminal
       </h2>
-      <div className="mb-5 flex items-start justify-between gap-5 border-y border-border py-3">
-        <div className="min-w-0">
-          <div className="text-[13px] font-semibold">Effective preferences</div>
-          <div className="mt-1 text-[11px] text-muted-foreground">{source}</div>
+      <SettingsGroup
+        title="Effective preferences"
+        action={
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={onUseImported}
+            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11.5px] text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <RotateCcw className="size-3" />
+            Use imported
+          </Button>
+        }
+      >
+        <div className="px-4 py-3">
+          <div className="text-[12.5px] text-muted-foreground">{source}</div>
           {sourcePath ? (
-            <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground/65">
+            <div className="mt-0.5 truncate font-mono text-[11.5px] text-muted-foreground/65">
               {sourcePath}
             </div>
           ) : null}
         </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={onUseImported}
-          className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
-        >
-          <RotateCcw className="size-3" />
-          Use imported
-        </Button>
-      </div>
+      </SettingsGroup>
 
-      <div className="space-y-5">
-        <div>
-          <Label htmlFor="terminal-file-editor" className="mb-1.5 block text-[11px] font-medium">
-            File link editor
-          </Label>
+      <SettingsGroup title="Terminal">
+        <SettingField
+          label="File link editor"
+          htmlFor="terminal-file-editor"
+          description={
+            (isMacShortcutPlatform() ? "Cmd" : "Ctrl") +
+            "+click a local file path to open it. Choose an editor to jump to its line and column."
+          }
+        >
           <select
             id="terminal-file-editor"
             value={fileEditor}
@@ -213,24 +220,19 @@ export function TerminalSection({
               saveFileLinkEditor(editor);
               setFileEditor(editor);
             }}
-            className="h-8 w-full rounded-md border border-input bg-background px-3 text-[11px] focus:outline-none focus:ring-1 focus:ring-ring"
+            className="h-8 w-full rounded-md border border-input bg-background px-3 text-[12.5px] focus:outline-none focus:ring-1 focus:ring-ring"
           >
             <option value="system">System default</option>
             <option value="vscode">Visual Studio Code</option>
             <option value="cursor">Cursor</option>
             <option value="zed">Zed</option>
           </select>
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            {isMacShortcutPlatform() ? "Cmd" : "Ctrl"}+click a local file path to open it. Choose an editor to jump to its line and column.
-          </p>
-        </div>
-        <div>
-          <Label
-            htmlFor="terminal-font-family"
-            className="mb-1.5 block text-[11px] font-medium"
-          >
-            Font family
-          </Label>
+        </SettingField>
+        <SettingField
+          label="Font family"
+          htmlFor="terminal-font-family"
+          description="Leave the local override reset to follow Ghostty."
+        >
           <Input
             id="terminal-font-family"
             value={familyDraft}
@@ -241,19 +243,10 @@ export function TerminalSection({
                 commitFamily();
               }
             }}
-            className="h-8 text-[11px]"
+            className="h-8 text-[12.5px]"
           />
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            Leave the local override reset to follow Ghostty.
-          </p>
-        </div>
-        <div>
-          <Label
-            htmlFor="terminal-font-size"
-            className="mb-1.5 block text-[11px] font-medium"
-          >
-            Font size
-          </Label>
+        </SettingField>
+        <SettingField label="Font size" htmlFor="terminal-font-size">
           <Input
             id="terminal-font-size"
             type="number"
@@ -265,16 +258,14 @@ export function TerminalSection({
             onKeyDown={(event) => {
               if (event.key === "Enter") commitFontSize();
             }}
-            className="h-8 text-[11px]"
+            className="h-8 text-[12.5px]"
           />
-        </div>
-        <div>
-          <Label
-            htmlFor="terminal-scrollback"
-            className="mb-1.5 block text-[11px] font-medium"
-          >
-            Scrollback lines
-          </Label>
+        </SettingField>
+        <SettingField
+          label="Scrollback lines"
+          htmlFor="terminal-scrollback"
+          description="Maximum scrollback lines retained in memory (1,000 – 100,000)."
+        >
           <Input
             id="terminal-scrollback"
             type="number"
@@ -287,21 +278,18 @@ export function TerminalSection({
             onKeyDown={(event) => {
               if (event.key === "Enter") commitScrollback();
             }}
-            className="h-8 text-[11px]"
+            className="h-8 text-[12.5px]"
           />
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            Maximum scrollback lines retained in memory (1,000 – 100,000).
-          </p>
-        </div>
-        <div className="flex items-center justify-between gap-4 border-y border-border py-3 text-[11px]">
+        </SettingField>
+        <div className="flex items-center justify-between gap-4 border-b border-border/50 px-4 py-3 last:rounded-b-[9px] last:border-b-0">
           <div>
             <Label
               htmlFor="terminal-scrollback-compression"
-              className="font-medium text-foreground cursor-pointer"
+              className="text-[12.5px] font-medium text-foreground cursor-pointer"
             >
               Compress idle scrollback
             </Label>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">
+            <div className="mt-0.5 text-[11.5px] text-muted-foreground">
               Compresses older scrollback in memory while a terminal is idle. History stays fully searchable.
             </div>
           </div>
@@ -311,18 +299,16 @@ export function TerminalSection({
             onCheckedChange={onScrollbackCompression}
           />
         </div>
-        <div>
-          <Label
-            htmlFor="terminal-default-shell"
-            className="mb-1.5 block text-[11px] font-medium"
-          >
-            Default shell
-          </Label>
+        <SettingField
+          label="Default shell"
+          htmlFor="terminal-default-shell"
+          description="Choose the default shell spawned in new tabs and panes."
+        >
           <select
             id="terminal-default-shell"
             value={selectedShell}
             onChange={handleShellChange}
-            className="h-8 w-full rounded-md border border-input bg-transparent px-3 py-1 text-[11px] shadow-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+            className="h-8 w-full rounded-md border border-input bg-transparent px-3 py-1 text-[12.5px] shadow-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
           >
             <option value="" className="bg-popover text-popover-foreground">Platform default</option>
             {shellPresets.map((preset) => (
@@ -344,33 +330,32 @@ export function TerminalSection({
                 onKeyDown={(event) => {
                   if (event.key === "Enter") commitCustom();
                 }}
-                className="h-8 text-[11px]"
+                className="h-8 text-[12.5px]"
               />
             </div>
           ) : null}
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            Choose the default shell spawned in new tabs and panes.
-          </p>
-        </div>
-        {isMacShortcutPlatform() && <div className="flex items-center justify-between gap-4 border-y border-border py-3 text-[11px]">
-          <div>
-            <Label
-              htmlFor="terminal-macos-option-as-alt"
-              className="font-medium text-foreground cursor-pointer"
-            >
-              macOS Option as Alt
-            </Label>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">
-              Maps the Option key to terminal Meta/Alt behavior.
+        </SettingField>
+        {isMacShortcutPlatform() && (
+          <div className="flex items-center justify-between gap-4 px-4 py-3 last:rounded-b-[9px]">
+            <div>
+              <Label
+                htmlFor="terminal-macos-option-as-alt"
+                className="text-[12.5px] font-medium text-foreground cursor-pointer"
+              >
+                macOS Option as Alt
+              </Label>
+              <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+                Maps the Option key to terminal Meta/Alt behavior.
+              </div>
             </div>
+            <Switch
+              id="terminal-macos-option-as-alt"
+              checked={macosOptionAsAlt}
+              onCheckedChange={onOptionAsAlt}
+            />
           </div>
-          <Switch
-            id="terminal-macos-option-as-alt"
-            checked={macosOptionAsAlt}
-            onCheckedChange={onOptionAsAlt}
-          />
-        </div>}
-      </div>
+        )}
+      </SettingsGroup>
     </section>
   );
 }

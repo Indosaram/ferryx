@@ -279,19 +279,19 @@ export function MachineApprovalCard({
 
       <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 border-y border-border/60 bg-muted/20 px-4 py-3 text-xs">
         <div className="min-w-0">
-          <dt className="text-[11px] font-medium text-muted-foreground">OS</dt>
+          <dt className="text-[11.5px] font-medium text-muted-foreground">OS</dt>
           <dd data-testid="approval-platform" className="mt-0.5 break-words text-foreground">{request.platform || "unknown"}</dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-[11px] font-medium text-muted-foreground">App version</dt>
+          <dt className="text-[11.5px] font-medium text-muted-foreground">App version</dt>
           <dd data-testid="approval-version" className="mt-0.5 break-words text-foreground tabular-nums">{request.appVersion || "unknown"}</dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-[11px] font-medium text-muted-foreground">IP address</dt>
+          <dt className="text-[11.5px] font-medium text-muted-foreground">IP address</dt>
           <dd data-testid="approval-ip" className="mt-0.5 break-all font-mono text-foreground">{request.requesterIp || "unknown"}</dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-[11px] font-medium text-muted-foreground">Expires</dt>
+          <dt className="text-[11.5px] font-medium text-muted-foreground">Expires</dt>
           <dd
             data-testid="approval-expiry"
             data-expired={expired ? "true" : "false"}

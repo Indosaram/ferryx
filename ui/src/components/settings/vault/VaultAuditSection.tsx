@@ -60,7 +60,7 @@ export function VaultAuditSection() {
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-2">
-        <p className="text-[11px] text-muted-foreground" data-testid="vault-audit-count">
+        <p className="text-[11.5px] text-muted-foreground" data-testid="vault-audit-count">
           {entries.length === 0 ? "No audit events yet." : `${entries.length} recorded events, newest first.`}
         </p>
         <MicroButton
@@ -79,7 +79,7 @@ export function VaultAuditSection() {
         <p
           role="status"
           data-testid="vault-audit-verified"
-          className="flex items-center gap-1.5 rounded-md bg-status-success-container p-2 text-[11px] text-status-success-on"
+          className="flex items-center gap-1.5 rounded-md bg-status-success-container p-2 text-[11.5px] text-status-success-on"
         >
           <ShieldCheck className="size-3.5" aria-hidden />
           Chain intact across {state.verification.entries} events.
@@ -90,7 +90,7 @@ export function VaultAuditSection() {
         <div
           role="alert"
           data-testid="vault-audit-unverified"
-          className="rounded-md bg-status-warning-container p-2 text-[11px] text-status-warning-on"
+          className="rounded-md bg-status-warning-container p-2 text-[11.5px] text-status-warning-on"
         >
           <p className="font-medium">The audit chain could not be verified ({state.code}).</p>
           <p className="mt-0.5 break-words">{state.message}</p>
@@ -107,7 +107,7 @@ export function VaultAuditSection() {
       {entries.length > 0 ? (
         <ol data-testid="vault-audit-list" className="divide-y divide-border/40 border-t border-border">
           {entries.map((entry) => (
-            <li key={entry.seq} data-testid="vault-audit-row" className="flex items-baseline gap-2 py-1.5 text-[11px]">
+            <li key={entry.seq} data-testid="vault-audit-row" className="flex items-baseline gap-2 py-1.5 text-[11.5px]">
               <span className="w-8 shrink-0 tabular-nums text-muted-foreground">#{entry.seq}</span>
               <span className="min-w-0 flex-1 truncate font-mono">{entry.event}</span>
               <span className="min-w-0 max-w-[45%] truncate text-muted-foreground">

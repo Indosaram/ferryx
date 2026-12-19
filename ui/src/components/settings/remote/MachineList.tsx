@@ -73,9 +73,9 @@ export function MachineList({
       <header className="flex flex-col gap-1 border-b border-border pb-2 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h2 id="remote-my-machines" className="text-[13px] font-semibold text-foreground">My machines</h2>
-          <p className="text-[12px] text-muted-foreground">Connect to another machine.</p>
+          <p className="text-[12.5px] text-muted-foreground">Connect to another machine.</p>
         </div>
-        <p className="text-[11px] text-muted-foreground">{total} {total === 1 ? "machine" : "machines"}</p>
+        <p className="text-[11.5px] text-muted-foreground">{total} {total === 1 ? "machine" : "machines"}</p>
       </header>
       <div className="flex flex-wrap items-center gap-2">
         <Input
@@ -83,7 +83,7 @@ export function MachineList({
           placeholder="Search machines…"
           value={searchQuery}
           onChange={e => onSearchChange(e.target.value)}
-          className="h-8 min-w-0 flex-1 text-[12px] sm:max-w-64"
+          className="h-8 min-w-0 flex-1 text-[12.5px] sm:max-w-64"
         />
         <Button type="button" size="sm" aria-label="Add Machine" onClick={onAddMachine}>
           <Plus className="mr-1 size-3.5" />
@@ -94,7 +94,7 @@ export function MachineList({
         </Button>
       </div>
       {actionError ? (
-        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12px] text-destructive">
+        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12.5px] text-destructive">
           <AlertCircle className="size-4 shrink-0" />
           <span>{actionError}</span>
         </div>
@@ -103,7 +103,7 @@ export function MachineList({
         <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border p-8 text-center">
           <Server className="mb-2 size-8 text-muted-foreground/50" />
           <p className="text-[13px] font-medium text-foreground">{total === 0 ? "No remote machines configured" : "No matching machines found"}</p>
-          <p className="mt-1 text-[12px] text-muted-foreground">
+          <p className="mt-1 text-[12.5px] text-muted-foreground">
             {total === 0
               ? signedIn
                 ? "The other machine pairs itself as soon as it signs in to your account. You can also use Add Machine to connect one over SSH."
@@ -147,7 +147,7 @@ export function StaleMachineGroup({ count, defaultOpen = false, children }: { co
         type="button"
         aria-expanded={open}
         aria-controls="remote-stale-machines"
-        className="flex items-center gap-1 text-[12px] font-medium text-muted-foreground hover:text-foreground"
+        className="flex items-center gap-1 text-[12.5px] font-medium text-muted-foreground hover:text-foreground"
         onClick={() => setOpen(value => !value)}
       >
         {open ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}

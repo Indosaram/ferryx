@@ -67,7 +67,7 @@ function QuotaBar({ label, quota, pct, testId }: { label: string; quota: QuotaSn
   const fill = text === "—" || pct === null || pct === undefined ? 0 : Math.min(100, Math.max(0, pct));
   return (
     <div className="min-w-[120px] flex-1">
-      <div className="flex items-baseline justify-between gap-2 text-[11px]">
+      <div className="flex items-baseline justify-between gap-2 text-[11.5px]">
         <span className="text-muted-foreground">{label}</span>
         <span data-testid={testId} className="font-medium tabular-nums text-foreground">{text}</span>
       </div>
@@ -221,7 +221,7 @@ export function AgentAccountsSection({
                             Auto-routing paused
                           </span>
                         ) : null}
-                        <span className="ml-auto flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <span className="ml-auto flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
                           Enabled
                           <Switch
                             aria-label={`Enable ${profile.label}`}
@@ -278,7 +278,7 @@ export function AgentAccountsSection({
                       <div className="mt-2 flex items-center justify-end gap-2">
                         {confirmDelete === profile.id ? (
                           <>
-                            <span className="text-[11px] text-muted-foreground">
+                            <span className="text-[11.5px] text-muted-foreground">
                               Removes the profile; its sign-in folder stays on disk.
                             </span>
                             <Button type="button" variant="ghost" size="sm" onClick={() => setConfirmDelete(null)}>
@@ -358,7 +358,7 @@ export function AgentAccountsSection({
             />
           </FieldLabel>
           {draftProvider === "claude" ? (
-            <label className="flex items-center gap-1.5 pb-1.5 text-[11px] text-foreground">
+            <label className="flex items-center gap-1.5 pb-1.5 text-[11.5px] text-foreground">
               <Switch
                 aria-label={PROBE_OPT_IN_LABEL}
                 checked={draftProbeOptIn}
@@ -371,7 +371,7 @@ export function AgentAccountsSection({
             Add account
           </Button>
           {draftId !== "" && !draftIdValid ? (
-            <p role="status" className="w-full text-[11px] text-destructive">
+            <p role="status" className="w-full text-[11.5px] text-destructive">
               Use 1-64 letters, digits, - or _, starting with a letter or digit.
             </p>
           ) : null}
@@ -399,7 +399,7 @@ export function AgentAccountsSection({
             <div key={provider} data-testid={`fallback-chain-${provider}`} className="mb-4">
               <SubsectionHeading>{PROVIDER_LABEL[provider]}</SubsectionHeading>
               {chain.length === 0 ? (
-                <p data-testid={`fallback-chain-empty-${provider}`} className="mt-1 text-[11px] text-muted-foreground">
+                <p data-testid={`fallback-chain-empty-${provider}`} className="mt-1 text-[11.5px] text-muted-foreground">
                   Empty: automatic account switching is off. The hub keeps the account a lane started with, and model pins stay unchanged.
                 </p>
               ) : (

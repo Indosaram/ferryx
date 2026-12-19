@@ -37,11 +37,14 @@ export function SettingsGroup({
   title,
   action,
   description,
+  bare,
   children,
 }: {
   title: string;
   action?: ReactNode;
   description?: string;
+  /** Renders children without the card chrome for surfaces that style their own shell. */
+  bare?: boolean;
   children: ReactNode;
 }) {
   return (
@@ -55,9 +58,13 @@ export function SettingsGroup({
         </div>
         {action ? <div className="flex shrink-0 items-center gap-2">{action}</div> : null}
       </div>
-      <div className="settings-card rounded-[10px] border border-border/70 bg-panel">
-        {children}
-      </div>
+      {bare ? (
+        children
+      ) : (
+        <div className="settings-card rounded-[10px] border border-border bg-panel">
+          {children}
+        </div>
+      )}
     </div>
   );
 }
@@ -87,13 +94,38 @@ export function SettingRow({
   );
 }
 
+/** One labeled field inside a settings card: a 12px label, the control, then helper text. */
+export function SettingField({
+  label,
+  htmlFor,
+  description,
+  children,
+}: {
+  label: ReactNode;
+  htmlFor?: string;
+  description?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className="border-b border-border/50 px-4 py-3.5 first:rounded-t-[9px] last:rounded-b-[9px] last:border-b-0">
+      <label htmlFor={htmlFor} className="mb-1.5 block text-[12.5px] font-medium text-foreground">
+        {label}
+      </label>
+      {children}
+      {description ? (
+        <p className="mt-1.5 text-[11.5px] leading-[16px] text-muted-foreground">{description}</p>
+      ) : null}
+    </div>
+  );
+}
+
 export const FieldSelectTrigger = forwardRef<
   ElementRef<typeof SelectTrigger>,
   ComponentPropsWithoutRef<typeof SelectTrigger>
 >(({ className, ...props }, ref) => (
   <SelectTrigger
     ref={ref}
-    className={cn("h-8 w-[200px] text-[12px]", className)}
+    className={cn("h-8 w-[200px] text-[12.5px]", className)}
     {...props}
   />
 ));
@@ -104,7 +136,7 @@ export const MicroButton = forwardRef<HTMLButtonElement, ButtonProps>(
     <Button
       ref={ref}
       size={size}
-      className={cn("h-7 px-2.5 text-[12px]", className)}
+      className={cn("h-7 px-2.5 text-[12.5px]", className)}
       {...props}
     />
   ),

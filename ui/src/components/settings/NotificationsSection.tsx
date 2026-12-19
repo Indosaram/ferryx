@@ -157,7 +157,7 @@ export function PhoneAlertsSettings({ request }: { request: PushRequest }) {
       </SettingRow>
       {notice ? (
         <Alert role="alert" variant={state === "denied" || state === "error" ? "destructive" : "default"} className="my-2" data-testid="phone-alerts-notice">
-          <AlertDescription className="text-[11px] leading-normal">{notice}</AlertDescription>
+          <AlertDescription className="text-[11.5px] leading-normal">{notice}</AlertDescription>
         </Alert>
       ) : null}
       <SettingRow label="Needs input" description="Alert when an agent is waiting for an answer.">
@@ -172,7 +172,7 @@ export function PhoneAlertsSettings({ request }: { request: PushRequest }) {
           aria-label="Phone alert when an agent finishes"
           value={settings.phoneFinishedMode}
           onChange={(event) => changePreferences({ phoneFinishedMode: event.target.value as PhoneFinishedMode })}
-          className="h-8 rounded-md border border-input bg-background px-2 text-[12px] text-foreground"
+          className="h-8 rounded-md border border-input bg-background px-2 text-[12.5px] text-foreground"
         >
           {(Object.keys(FINISHED_MODE_LABEL) as PhoneFinishedMode[]).map((mode) => (
             <option key={mode} value={mode}>{FINISHED_MODE_LABEL[mode]}</option>
@@ -186,14 +186,14 @@ export function PhoneAlertsSettings({ request }: { request: PushRequest }) {
           data-testid="phone-alerts-test"
           onClick={() => { void handleTest(); }}
           disabled={!enabled || busy}
-          className="h-7 shrink-0 px-2.5 text-[11px] font-medium"
+          className="h-7 shrink-0 px-2.5 text-[11.5px] font-medium"
         >
           Send test to this phone
         </Button>
       </SettingRow>
       {testResult ? (
         <Alert role="status" variant={testResult.tone === "error" ? "destructive" : "default"} className="mt-2">
-          <AlertDescription className="text-[11px] leading-normal">{testResult.message}</AlertDescription>
+          <AlertDescription className="text-[11.5px] leading-normal">{testResult.message}</AlertDescription>
         </Alert>
       ) : null}
     </SettingsGroup>
@@ -339,14 +339,14 @@ export function NotificationsSection() {
       <Card className="mb-6 rounded-lg border border-border bg-card p-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <span className="text-[12px] font-medium text-muted-foreground">
+            <span className="text-[12.5px] font-medium text-muted-foreground">
               OS Permission Status:
             </span>
             <Badge
               data-testid="notification-permission-status"
               data-permission-state={auth}
               variant="outline"
-              className={`gap-1 px-2 py-0.5 text-[11px] font-medium ${permissionBadgeClass}`}
+              className={`gap-1 px-2 py-0.5 text-[11.5px] font-medium ${permissionBadgeClass}`}
             >
               {isAuthorized ? <CheckCircle2 className="size-3" /> : null}
               {isDenied ? <AlertTriangle className="size-3" /> : null}
@@ -359,7 +359,7 @@ export function NotificationsSection() {
               variant="link"
               size="sm"
               onClick={handleRequestPermission}
-              className="h-auto p-0 text-[11px] text-primary hover:underline"
+              className="h-auto p-0 text-[11.5px] text-primary hover:underline"
             >
               Request Permission
             </Button>
@@ -370,7 +370,7 @@ export function NotificationsSection() {
               variant="link"
               size="sm"
               onClick={handleOpenSettings}
-              className="flex h-auto items-center gap-1 p-0 text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+              className="flex h-auto items-center gap-1 p-0 text-[11.5px] text-muted-foreground hover:text-foreground hover:underline"
             >
               Open System Settings
               <ExternalLink className="size-3" />
@@ -383,10 +383,10 @@ export function NotificationsSection() {
         permissionStatus.platform === "macos" &&
         permissionStatus.badgesEnabled !== undefined &&
         permissionStatus.badgesEnabled !== null ? (
-          <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-border/50 pt-2 text-[11px]">
+          <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-border/50 pt-2 text-[11.5px]">
             <Badge
               variant="outline"
-              className={`px-2 py-0.5 text-[11px] font-medium ${
+              className={`px-2 py-0.5 text-[11.5px] font-medium ${
                 permissionStatus.badgesEnabled
                   ? "border-status-success-border bg-status-success-container text-status-success-on"
                   : "border-status-warning-border bg-status-warning-container text-status-warning-on"
@@ -404,7 +404,7 @@ export function NotificationsSection() {
 
         {requestNotice ? (
           <Alert role="alert" className="mt-3">
-            <AlertDescription className="text-[11px] leading-normal">
+            <AlertDescription className="text-[11.5px] leading-normal">
               {requestNotice}
             </AlertDescription>
           </Alert>
@@ -419,7 +419,7 @@ export function NotificationsSection() {
             variant="outline"
             size="sm"
             onClick={resetSettings}
-            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11.5px] text-muted-foreground hover:bg-accent hover:text-foreground"
             title="Reset to defaults"
           >
             <RotateCcw className="size-3" />
@@ -498,7 +498,7 @@ export function NotificationsSection() {
             >
               <SelectTrigger
                 aria-label="Notification Sound"
-                className="h-8 w-[180px] text-[11px]"
+                className="h-8 w-[180px] text-[11.5px]"
               >
                 <SelectValue placeholder="Notification sound" />
               </SelectTrigger>
@@ -510,7 +510,7 @@ export function NotificationsSection() {
             </Select>
             {settings.customSoundId === "custom" ? (
               <div className="flex items-center gap-2">
-                <span className="max-w-[200px] truncate text-[11px] text-muted-foreground">
+                <span className="max-w-[200px] truncate text-[11.5px] text-muted-foreground">
                   {settings.customSoundPath
                     ? settings.customSoundPath.split(/[/\\]/).pop()
                     : "No file chosen"}
@@ -522,7 +522,7 @@ export function NotificationsSection() {
                   aria-label="Browse custom audio file"
                   onClick={handlePickAudio}
                   disabled={!settings.enabled}
-                  className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                  className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11.5px] text-muted-foreground hover:bg-accent hover:text-foreground"
                 >
                   Browse...
                 </Button>
@@ -532,14 +532,14 @@ export function NotificationsSection() {
                   size="sm"
                   onClick={handlePreviewSound}
                   disabled={!settings.enabled || !settings.customSoundPath}
-                  className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                  className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11.5px] text-muted-foreground hover:bg-accent hover:text-foreground"
                 >
                   Preview
                 </Button>
               </div>
             ) : null}
             {settings.customSoundId === "custom" && !settings.customSoundPath ? (
-              <span role="alert" className="text-[11px] text-status-warning">
+              <span role="alert" className="text-[11.5px] text-status-warning">
                 Choose an audio file to enable the custom sound.
               </span>
             ) : null}
@@ -565,7 +565,7 @@ export function NotificationsSection() {
               }}
               className="w-32"
             />
-            <span className="w-8 text-[11px] text-muted-foreground">
+            <span className="w-8 text-[11.5px] text-muted-foreground">
               {Math.round(settings.customSoundVolume * 100)}%
             </span>
           </div>
@@ -580,7 +580,7 @@ export function NotificationsSection() {
             onClick={handleTestNotification}
             disabled={!settings.enabled || isTesting}
             size="sm"
-            className="no-drag h-7 shrink-0 gap-1.5 px-2.5 text-[11px] font-medium shadow-sm transition-colors"
+            className="no-drag h-7 shrink-0 gap-1.5 px-2.5 text-[11.5px] font-medium shadow-sm transition-colors"
           >
             {isTesting ? "Sending..." : "Send Test Notification"}
           </Button>
@@ -592,7 +592,7 @@ export function NotificationsSection() {
             variant={testResult.tone === "error" ? "destructive" : "default"}
             className="mt-2"
           >
-            <AlertDescription className="text-[11px] leading-normal">
+            <AlertDescription className="text-[11.5px] leading-normal">
               {testResult.message}
             </AlertDescription>
           </Alert>

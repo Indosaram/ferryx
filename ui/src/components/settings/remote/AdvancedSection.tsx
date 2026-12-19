@@ -24,12 +24,12 @@ export function AdvancedSection(props: AdvancedSectionProps) {
         {props.showAccountServer ? (
           <div className="space-y-2 rounded-lg border border-border bg-card p-4">
             <Label htmlFor="account-server-url">Account server URL</Label>
-            <p className="text-[11px] text-muted-foreground">Sign in and enroll machines through this account authority. This does not change the relay tunnel on this machine.</p>
+            <p className="text-[11.5px] text-muted-foreground">Sign in and enroll machines through this account authority. This does not change the relay tunnel on this machine.</p>
             <div className="flex flex-wrap items-center gap-2">
-              <Input id="account-server-url" type="url" value={props.accountOriginDraft} onChange={e => props.onAccountOriginDraftChange(e.target.value)} className="h-8 w-full max-w-80 text-[12px]" />
+              <Input id="account-server-url" type="url" value={props.accountOriginDraft} onChange={e => props.onAccountOriginDraftChange(e.target.value)} className="h-8 w-full max-w-80 text-[12.5px]" />
               <Button type="button" variant="outline" size="sm" disabled={props.accountOriginDraft.trim() === props.accountOrigin} onClick={props.onUseAccountOrigin}>Use account server</Button>
             </div>
-            {props.accountOriginError ? <p role="alert" className="text-[11px] text-destructive">{props.accountOriginError}</p> : null}
+            {props.accountOriginError ? <p role="alert" className="text-[11.5px] text-destructive">{props.accountOriginError}</p> : null}
           </div>
         ) : null}
         <div className="space-y-2">

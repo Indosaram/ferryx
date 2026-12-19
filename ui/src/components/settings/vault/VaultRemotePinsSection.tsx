@@ -154,19 +154,19 @@ export function VaultRemotePinsSection() {
 
   return (
     <div className="space-y-4" data-testid="vault-remote-pins-section">
-      <p className="flex items-center gap-2 text-[11px] text-muted-foreground">
+      <p className="flex items-center gap-2 text-[11.5px] text-muted-foreground">
         <ShieldCheck className="size-3.5" aria-hidden />
         A remote machine may only run programs pinned here, and only against the listed items.
       </p>
 
       {pins.length === 0 ? (
-        <p className="text-[11px] text-muted-foreground">No pins yet.</p>
+        <p className="text-[11.5px] text-muted-foreground">No pins yet.</p>
       ) : (
         <ul className="space-y-2">
           {pins.map((pin) => (
             <li key={pin.name} className="rounded-md border p-3">
               <div className="flex items-start justify-between gap-3">
-                <pre className="overflow-x-auto whitespace-pre-wrap text-[11px]">{describePin(pin)}</pre>
+                <pre className="overflow-x-auto whitespace-pre-wrap text-[11.5px]">{describePin(pin)}</pre>
                 <MicroButton variant="outline" disabled={busy} onClick={() => void remove(pin.name)}>
                   Remove
                 </MicroButton>
@@ -198,19 +198,19 @@ export function VaultRemotePinsSection() {
             />
             <MicroButton variant="outline" onClick={() => void hashPath()}>Hash</MicroButton>
           </div>
-          {digest ? <p className="text-[11px] text-muted-foreground">sha256: {digest}</p> : null}
+          {digest ? <p className="text-[11.5px] text-muted-foreground">sha256: {digest}</p> : null}
         </div>
         <div className="space-y-1 sm:col-span-2">
           <FieldLabel htmlFor="pin-argv">Arguments (one per line; use {"{param}"} for params)</FieldLabel>
-          <textarea id="pin-argv" className="min-h-20 w-full rounded-md border bg-transparent p-2 text-[11px]" value={draft.argv} onChange={(event) => setDraft({ ...draft, argv: event.target.value })} />
+          <textarea id="pin-argv" className="min-h-20 w-full rounded-md border bg-transparent p-2 text-[11.5px]" value={draft.argv} onChange={(event) => setDraft({ ...draft, argv: event.target.value })} />
         </div>
         <div className="space-y-1 sm:col-span-2">
           <FieldLabel htmlFor="pin-params">Params (one per line: name or name:^[regex]$)</FieldLabel>
-          <textarea id="pin-params" className="min-h-16 w-full rounded-md border bg-transparent p-2 text-[11px]" value={draft.params} onChange={(event) => setDraft({ ...draft, params: event.target.value })} />
+          <textarea id="pin-params" className="min-h-16 w-full rounded-md border bg-transparent p-2 text-[11.5px]" value={draft.params} onChange={(event) => setDraft({ ...draft, params: event.target.value })} />
         </div>
         <div className="space-y-1">
           <FieldLabel htmlFor="pin-items">Item ids</FieldLabel>
-          <textarea id="pin-items" className="min-h-16 w-full rounded-md border bg-transparent p-2 text-[11px]" value={draft.items} onChange={(event) => setDraft({ ...draft, items: event.target.value })} />
+          <textarea id="pin-items" className="min-h-16 w-full rounded-md border bg-transparent p-2 text-[11.5px]" value={draft.items} onChange={(event) => setDraft({ ...draft, items: event.target.value })} />
         </div>
         <div className="space-y-1">
           <FieldLabel htmlFor="pin-machine">Machine id (blank for any)</FieldLabel>
@@ -220,8 +220,8 @@ export function VaultRemotePinsSection() {
 
       {review ? (
         <div className="space-y-2 rounded-md border border-status-warning-border p-3">
-          <p className="text-[11px] font-medium">The vault machine will ask you to confirm exactly this:</p>
-          <pre className="overflow-x-auto whitespace-pre-wrap text-[11px]">{describePin(review)}</pre>
+          <p className="text-[11.5px] font-medium">The vault machine will ask you to confirm exactly this:</p>
+          <pre className="overflow-x-auto whitespace-pre-wrap text-[11.5px]">{describePin(review)}</pre>
           <div className="flex gap-2">
             <MicroButton disabled={busy} onClick={() => void approve()}>Approve and confirm</MicroButton>
             <MicroButton variant="outline" disabled={busy} onClick={() => setReview(null)}>Cancel</MicroButton>

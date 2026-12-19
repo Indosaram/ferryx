@@ -7,7 +7,7 @@ export function ThisMachineSection() {
     <section aria-labelledby="remote-this-machine" className="space-y-3">
       <header className="border-b border-border pb-2">
         <h2 id="remote-this-machine" className="text-[13px] font-semibold text-foreground">This machine</h2>
-        <p className="text-[12px] text-muted-foreground">Let other devices reach terminals on this machine.</p>
+        <p className="text-[12.5px] text-muted-foreground">Let other devices reach terminals on this machine.</p>
       </header>
       <details open className="rounded-lg border border-border p-4">
         <summary className="cursor-pointer text-[13px] font-medium">Access to This Machine</summary>
