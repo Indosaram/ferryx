@@ -1099,11 +1099,7 @@ mod tests {
         assert_eq!(row(dir.path()), renewed);
     }
 
-    fn span(
-        dir: &std::path::Path,
-        now: u64,
-        report: Option<&str>,
-    ) -> SupervisorLeaseNoHolder {
+    fn span(dir: &std::path::Path, now: u64, report: Option<&str>) -> SupervisorLeaseNoHolder {
         lease_transaction(dir, |tx| {
             let row = current(tx, USER)?;
             no_holder_span(tx, USER, row.as_ref(), now, report)
@@ -1130,7 +1126,10 @@ mod tests {
         let free = span(dir.path(), T0 + 40, None);
         assert_eq!(free.free_for_secs, Some(30));
         assert_eq!(free.reported_by, None, "the grant ended the earlier span");
-        assert_eq!(span(dir.path(), T0 + 300, Some(B)).reported_by, Some(B.into()));
+        assert_eq!(
+            span(dir.path(), T0 + 300, Some(B)).reported_by,
+            Some(B.into())
+        );
         assert_eq!(
             span(dir.path(), T0 + 400, Some(A)).reported_by,
             Some(B.into()),

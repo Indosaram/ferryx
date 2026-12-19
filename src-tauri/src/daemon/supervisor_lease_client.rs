@@ -485,9 +485,7 @@ impl SupervisorLeaseState {
                 *self.inner.span_reporter.lock() = span.reported_by.clone();
                 if let Some(age) = span.free_for_secs {
                     let now = (self.inner.clock)().mono;
-                    let since = now
-                        .checked_sub(Duration::from_secs(age))
-                        .unwrap_or(now);
+                    let since = now.checked_sub(Duration::from_secs(age)).unwrap_or(now);
                     *self.inner.no_holder_since.lock() = Some(since);
                 }
             }
@@ -528,7 +526,9 @@ impl SupervisorLeaseState {
             *self.inner.no_holder_since.lock() = None;
             if role.runs_hub() || free == Some(false) {
                 // A machine holds the lease (or this one runs the hub): the span is over.
-                self.inner.no_holder_delivered.store(false, Ordering::SeqCst);
+                self.inner
+                    .no_holder_delivered
+                    .store(false, Ordering::SeqCst);
                 *self.inner.span_reporter.lock() = None;
             }
             false
@@ -3251,7 +3251,12 @@ mod tests {
     /// relay's record of the span's reporter decides over the order.
     #[test]
     fn the_reporter_order_puts_the_free_rows_last_holder_last() {
-        let (state, _) = state_at(Some("acct"), None);
+        let latched = PersistedLease {
+            last_role: LastRole::Standby,
+            lease_capable: true,
+            ..Default::default()
+        };
+        let (state, _) = state_at(Some("acct"), Some(latched));
         assert_eq!(state.reporter_rank(), 0);
         let mut free = free_ack("mach-0");
         free.lease_capable_machines = Some(vec!["mach-0".into(), "mach-b".into()]);
@@ -4735,7 +4740,10 @@ mod tests {
             !c_alerts.has_changed().expect("lease client alive"),
             "mach-c never alerted"
         );
-        assert!(c.state().view_settled(), "mach-c knows it never reports this span");
+        assert!(
+            c.state().view_settled(),
+            "mach-c knows it never reports this span"
+        );
         b_task.abort();
         c_task.abort();
     }
@@ -4810,10 +4818,13 @@ mod tests {
         .await;
         let mut settled = again.state().subscribe_view_settled();
         let mut again_alerts = again.state().subscribe_no_holder_alert();
-        tokio::time::timeout(Duration::from_secs(60), again_alerts.wait_for(|alert| *alert))
-            .await
-            .expect("alert resumed in bounded (paused) time")
-            .expect("lease client alive");
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            again_alerts.wait_for(|alert| *alert),
+        )
+        .await
+        .expect("alert resumed in bounded (paused) time")
+        .expect("lease client alive");
         assert!(Instant::now() < restarted + NO_HOLDER_ALERT_AFTER);
         assert!(*settled.borrow_and_update());
         again_task.abort();

@@ -405,8 +405,7 @@ mod tests {
             Ok("x".to_owned())
         );
         assert_eq!(
-            super::with_fallback(entries, async { super::var_os("PATH") })
-                .await,
+            super::with_fallback(entries, async { super::var_os("PATH") }).await,
             std::env::var_os("PATH"),
             "the daemon's own value wins"
         );

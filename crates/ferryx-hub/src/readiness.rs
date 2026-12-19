@@ -684,7 +684,9 @@ pub enum LineDelivery {
 /// Posts the newest uncancelled self-check line again when it is still queued, under its own
 /// holder gate like [`self_check`]: the daemon retries a standby's line this way, since a
 /// standby never runs the holder's flush of queued replies. Reports where the line stands.
-pub async fn deliver_self_check_line(pool: &sqlx::SqlitePool) -> crate::error::Result<LineDelivery> {
+pub async fn deliver_self_check_line(
+    pool: &sqlx::SqlitePool,
+) -> crate::error::Result<LineDelivery> {
     let newest: Option<(i64, String, String, bool)> = sqlx::query_as(
         "SELECT id, session_key, text, delivered_at IS NOT NULL FROM chat_outbox
           WHERE cancelled_at IS NULL

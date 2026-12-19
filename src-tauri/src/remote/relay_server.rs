@@ -18918,8 +18918,11 @@ mod tests {
             "the first reporter stays"
         );
 
-        let again =
-            state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0 + 400);
+        let again = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_req(None, false),
+            LEASE_T0 + 400,
+        );
         assert_eq!(again.outcome, SupervisorLeaseOutcome::Granted);
         let again_fence = again.fence.expect("fence");
         state.answer_supervisor_lease(

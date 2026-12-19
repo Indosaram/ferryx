@@ -1003,7 +1003,9 @@ async fn retry_self_check_line() -> ferryx_hub::readiness::LineDelivery {
         return LineDelivery::Missing;
     };
     match delivery
-        .run(ferryx_hub::readiness::deliver_self_check_line(&launch.hub.pool))
+        .run(ferryx_hub::readiness::deliver_self_check_line(
+            &launch.hub.pool,
+        ))
         .await
     {
         Ok(state) => state,
@@ -1090,8 +1092,9 @@ fn home_with_fallback(
 }
 
 /// The Slack delivery keys of the newest checkpoint stored here, read once per checkpoint.
-static DELIVERY_ENV: std::sync::Mutex<Option<(String, std::collections::BTreeMap<String, String>)>> =
-    std::sync::Mutex::new(None);
+static DELIVERY_ENV: std::sync::Mutex<
+    Option<(String, std::collections::BTreeMap<String, String>)>,
+> = std::sync::Mutex::new(None);
 
 /// [`ferryx_hub::hub_env::archive_delivery_env`] of the newest checkpoint this machine stores
 /// (its own export or one pulled from the holder); empty without one. Values are never logged.
@@ -1111,7 +1114,8 @@ async fn checkpoint_delivery_env() -> std::collections::BTreeMap<String, String>
     let read = crate::ipc::run_blocking(move || {
         let internal = |error: String| crate::ipc::error::IpcError::internal(error);
         let bytes = std::fs::read(&path).map_err(|error| internal(error.to_string()))?;
-        ferryx_hub::hub_env::archive_delivery_env(&bytes).map_err(|error| internal(error.to_string()))
+        ferryx_hub::hub_env::archive_delivery_env(&bytes)
+            .map_err(|error| internal(error.to_string()))
     })
     .await;
     match read {
@@ -1366,10 +1370,13 @@ mod no_holder_status_tests {
         });
         let start = tokio::time::Instant::now();
         alert.send_replace(true);
-        tokio::time::timeout(std::time::Duration::from_secs(600), delivered.wait_for(|n| *n == 1))
-            .await
-            .expect("delivered in bounded (paused) time")
-            .expect("retry alive");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            delivered.wait_for(|n| *n == 1),
+        )
+        .await
+        .expect("delivered in bounded (paused) time")
+        .expect("retry alive");
         let gaps: Vec<_> = attempts
             .lock()
             .unwrap()
@@ -1388,10 +1395,13 @@ mod no_holder_status_tests {
         // The span ends and a new one starts: one attempt at once, delivered.
         alert.send_replace(false);
         alert.send_replace(true);
-        tokio::time::timeout(std::time::Duration::from_secs(600), delivered.wait_for(|n| *n == 2))
-            .await
-            .expect("delivered again in bounded (paused) time")
-            .expect("retry alive");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            delivered.wait_for(|n| *n == 2),
+        )
+        .await
+        .expect("delivered again in bounded (paused) time")
+        .expect("retry alive");
         assert_eq!(attempts.lock().unwrap().len(), 4);
         drop(alert);
         retry.await.expect("the retry ends with the alert watch");
