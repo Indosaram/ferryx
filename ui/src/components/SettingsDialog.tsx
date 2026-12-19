@@ -237,6 +237,7 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
                     icon={<item.icon />}
                     iconClass={item.iconClass}
                     label={item.label}
+                    sub={item.sub}
                     onClick={() => setSection(item.id)}
                   />
                 ))}
@@ -340,6 +341,8 @@ interface NavItem {
   label: string;
   icon: ComponentType<{ className?: string }>;
   iconClass: string;
+  /** One-line hint under the label, mirroring the section's purpose. */
+  sub: string;
   keywords: string;
 }
 
@@ -352,43 +355,43 @@ const NAV_GROUPS: NavGroup[] = [
   {
     heading: "Workspace",
     items: [
-      { id: "general", label: "General", icon: Settings2, iconClass: "bg-[#5856d6]", keywords: "general startup tab sidebar behavior update cli" },
-      { id: "appearance", label: "Appearance", icon: Palette, iconClass: "bg-[#a2845e]", keywords: "appearance theme color dark light t3code" },
-      { id: "terminal", label: "Terminal", icon: TerminalSquare, iconClass: "bg-[#34c759]", keywords: "terminal font shell scrollback ghostty" },
-      { id: "shortcuts", label: "Keyboard Shortcuts", icon: Keyboard, iconClass: "bg-[#8e8e93]", keywords: "keyboard shortcuts hotkey keybinding chord" },
+      { id: "general", label: "General", icon: Settings2, iconClass: "bg-status-idle", sub: "Startup, tabs, updates", keywords: "general startup tab sidebar behavior update cli" },
+      { id: "appearance", label: "Appearance", icon: Palette, iconClass: "bg-accent", sub: "Theme and colors", keywords: "appearance theme color dark light t3code" },
+      { id: "terminal", label: "Terminal", icon: TerminalSquare, iconClass: "bg-status-success", sub: "Font, shell, scrollback", keywords: "terminal font shell scrollback ghostty" },
+      { id: "shortcuts", label: "Keyboard Shortcuts", icon: Keyboard, iconClass: "bg-muted-foreground", sub: "Modifier chords", keywords: "keyboard shortcuts hotkey keybinding chord" },
     ],
   },
   {
     heading: "Agents",
     items: [
-      { id: "chat", label: "Chat", icon: MessageSquare, iconClass: "bg-[#0a84ff]", keywords: "chat display tool calls math screen reader" },
-      { id: "agents", label: "Agents", icon: Bot, iconClass: "bg-[#af52de]", keywords: "agents cli codex claude default supervisor" },
-      { id: "voice", label: "Voice", icon: Mic, iconClass: "bg-[#ff9f0a]", keywords: "voice dictation speech api key realtime" },
+      { id: "chat", label: "Chat", icon: MessageSquare, iconClass: "bg-status-working", sub: "Tool calls, math", keywords: "chat display tool calls math screen reader" },
+      { id: "agents", label: "Agents", icon: Bot, iconClass: "bg-primary", sub: "Defaults and installs", keywords: "agents cli codex claude default supervisor" },
+      { id: "voice", label: "Voice", icon: Mic, iconClass: "bg-status-warning", sub: "Dictation provider", keywords: "voice dictation speech api key realtime" },
     ],
   },
   {
     heading: "Connections",
     items: [
-      { id: "remote", label: "Remote", icon: Radio, iconClass: "bg-[#30b0c7]", keywords: "remote machine ssh pairing discovered tailscale" },
-      { id: "browser", label: "Browser", icon: Globe, iconClass: "bg-[#5e5ce6]", keywords: "browser engine default extensions passwords sync site" },
-      { id: "notifications", label: "Notifications", icon: Bell, iconClass: "bg-[#ff453a]", keywords: "notifications sound volume bell alert" },
+      { id: "remote", label: "Remote", icon: Radio, iconClass: "bg-status-working", sub: "Machines and pairing", keywords: "remote machine ssh pairing discovered tailscale" },
+      { id: "browser", label: "Browser", icon: Globe, iconClass: "bg-accent", sub: "Engine and extensions", keywords: "browser engine default extensions passwords sync site" },
+      { id: "notifications", label: "Notifications", icon: Bell, iconClass: "bg-destructive", sub: "Sounds and alerts", keywords: "notifications sound volume bell alert" },
     ],
   },
   {
     heading: "Account",
     items: [
-      { id: "plan", label: "Plan", icon: CreditCard, iconClass: "bg-[#30d158]", keywords: "plan usage billing subscription account" },
-      { id: "vault", label: "Vault", icon: KeyRound, iconClass: "bg-[#ffd60a]", keywords: "vault secrets keys devices audit mcp" },
-      { id: "permissions", label: "Permissions", icon: Shield, iconClass: "bg-[#66d4cf]", keywords: "permissions screen recording accessibility microphone" },
+      { id: "plan", label: "Plan", icon: CreditCard, iconClass: "bg-status-success", sub: "Usage and billing", keywords: "plan usage billing subscription account" },
+      { id: "vault", label: "Vault", icon: KeyRound, iconClass: "bg-status-warning", sub: "Secrets and keys", keywords: "vault secrets keys devices audit mcp" },
+      { id: "permissions", label: "Permissions", icon: Shield, iconClass: "bg-status-idle", sub: "OS access", keywords: "permissions screen recording accessibility microphone" },
     ],
   },
 ];
 
 function NavCategoryHeading({ children }: { children: ReactNode }) {
   return (
-    <div className="mb-1 mt-5 px-2.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/60 first:mt-0">
+    <h3 className="mb-1 mt-5 px-2.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground first:mt-0">
       {children}
-    </div>
+    </h3>
   );
 }
 
@@ -398,6 +401,7 @@ function NavButton({
   icon,
   iconClass,
   label,
+  sub,
   onClick,
 }: {
   active: boolean;
@@ -405,6 +409,7 @@ function NavButton({
   icon: ReactNode;
   iconClass?: string;
   label: string;
+  sub: string;
   onClick: () => void;
 }) {
   return (
@@ -414,18 +419,31 @@ function NavButton({
       disabled={disabled}
       aria-current={active ? "page" : undefined}
       title={disabled ? `${label} is not available yet` : undefined}
-      className={`no-drag flex h-[38px] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] transition-colors ${
+      className={`no-drag flex min-h-[46px] w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors ${
         active
-          ? "bg-accent font-medium text-foreground"
+          ? "bg-accent"
           : disabled
-            ? "cursor-not-allowed text-muted-foreground/45"
-            : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+            ? "cursor-not-allowed"
+            : "hover:bg-accent/60"
       }`}
     >
-      <span className={`flex size-[22px] shrink-0 items-center justify-center rounded-[6px] text-white ${disabled ? "opacity-40 saturate-0" : ""} ${iconClass ?? ""} [&>svg]:size-[13px]`}>
+      <span className={`flex size-[24px] shrink-0 items-center justify-center rounded-[6px] text-white ${disabled ? "opacity-40 saturate-0" : ""} ${iconClass ?? ""} [&>svg]:size-[14px]`}>
         {icon}
       </span>
-      {label}
+      <span className="min-w-0">
+        <span className={`block truncate text-[13px] leading-[16px] ${
+          active
+            ? "font-medium text-foreground"
+            : disabled
+              ? "text-muted-foreground/60"
+              : "text-foreground"
+        }`}>
+          {label}
+        </span>
+        <span className={`block truncate text-[11px] leading-[14px] ${disabled ? "text-muted-foreground/40" : "text-muted-foreground/70"}`}>
+          {sub}
+        </span>
+      </span>
     </button>
   );
 }
