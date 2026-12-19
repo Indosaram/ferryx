@@ -392,7 +392,10 @@ fn the_claim_hold_is_narrow_and_bounded() {
     );
     let stale = hold.state(&waiting, t0 + window);
     assert_eq!(stale, ClaimState::Stale(HOLD_FOR_CHECKPOINT, None));
-    assert!(stale.stale_text().unwrap().contains("may also run on its new machine"));
+    assert!(stale
+        .stale_text()
+        .unwrap()
+        .contains("may also run on its new machine"));
     // A re-arm (lost session, sleep) holds again, bounded again; a fresh merge lifts it.
     hold.rearm(t0 + window);
     assert!(matches!(
@@ -549,7 +552,10 @@ fn definitions_age_out_when_pulls_fail_after_one_fresh_merge() {
         ClaimState::Stale(HOLD_FOR_CHECKPOINT, Some(window * 2))
     );
     let text = stale.stale_text().unwrap();
-    assert!(text.contains(&format!("{} min old", (window * 2).as_secs() / 60)), "{text}");
+    assert!(
+        text.contains(&format!("{} min old", (window * 2).as_secs() / 60)),
+        "{text}"
+    );
     // A later fresh merge makes them current again.
     hold.mark_current(t0 + window * 2);
     assert_eq!(hold.state(&waiting, t0 + window * 2), ClaimState::Claim);

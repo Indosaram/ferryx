@@ -208,7 +208,10 @@ pub(super) fn single_machine(
 ) -> bool {
     match counted {
         Some(count) => count == Some(1),
-        None => matches!(role, Some(crate::daemon::supervisor_lease_role::Role::Provisional)),
+        None => matches!(
+            role,
+            Some(crate::daemon::supervisor_lease_role::Role::Provisional)
+        ),
     }
 }
 
