@@ -326,11 +326,12 @@ describe("pending approvals in the section", () => {
     // The resolved request leaves the list before the next event arrives.
     await vi.waitFor(() => expect(view.queryByTestId("maho-agent-task-approval")).toBeNull());
 
-    act(() =>
-      host.approvalsHandler?.([
-        { id: "a2", kind: "pairController", controller: controllerId, label: "qa-agent", expiresInMs: 60_000 },
-      ]),
-    );
+    host.overview = overview([
+      { id: "a2", kind: "pairController", controller: controllerId, label: "qa-agent", expiresInMs: 60_000 },
+    ]);
+    await act(async () => {
+      host.approvalsHandler?.([]);
+    });
     const second = await view.findByText(/Allow "qa-agent" to control the browser/);
     const row = second.closest("[data-testid='maho-agent-task-approval']");
     expect(row).not.toBeNull();
