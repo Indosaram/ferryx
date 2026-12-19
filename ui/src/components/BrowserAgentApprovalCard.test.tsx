@@ -161,10 +161,16 @@ describe("BrowserAgentApprovalCard", () => {
     backend([]);
     render(<BrowserAgentApprovalCard />);
     await vi.waitFor(() => expect(agent.listener).not.toBeNull());
-    act(() => agent.listener?.([pairing, grant]));
+    backend([pairing, grant]);
+    await act(async () => {
+      agent.listener?.([]);
+    });
     expect(await screen.findByText(/Allow "qa-a"/)).toBeInTheDocument();
     expect(screen.getByText("1 more waiting")).toBeInTheDocument();
-    act(() => agent.listener?.([]));
+    backend([]);
+    await act(async () => {
+      agent.listener?.([grant]);
+    });
     await vi.waitFor(() => expect(screen.queryByTestId("browser-agent-approval")).toBeNull());
   });
 

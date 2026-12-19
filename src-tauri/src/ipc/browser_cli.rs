@@ -4427,14 +4427,15 @@ fn presence_retry_pause() -> std::time::Duration {
 /// todo 76). An app that does not know presence (older build) or is not running is retried the
 /// same way; the delay keeps that idle.
 pub async fn hold_agent_presence(auth: ControllerAuth) {
-    hold_agent_presence_at(&browser_cli_socket_path(), auth).await
+    hold_agent_presence_at(browser_cli_socket_path(), auth).await
 }
 
-/// [`hold_agent_presence`] against the endpoint at `socket_path`.
-async fn hold_agent_presence_at(socket_path: &Path, auth: ControllerAuth) {
+/// [`hold_agent_presence`] against the endpoint at `socket_path`. The path travels by value
+/// so the hold can outlive the frame that spawned it.
+async fn hold_agent_presence_at(socket_path: PathBuf, auth: ControllerAuth) {
     let mut retry = PresenceRetry::new();
     loop {
-        let held = match connect_browser_endpoint_at(socket_path).await {
+        let held = match connect_browser_endpoint_at(&socket_path).await {
             Ok((stream, token)) => open_agent_presence(stream, &token, auth.clone()).await,
             Err(error) => Err(error.to_string()),
         };
@@ -8900,22 +8901,16 @@ mod tests {
             id: id.to_string(),
             secret: SECRET.into(),
         };
-        let live = || async {
-            crate::browser::agent::service::controller_summary(&auth)
-                .await
-                .expect("own summary")[0]
-                .live
-        };
-        // Waits (bounded) until the live flag becomes `want`; polls the flag itself so no
-        // fixed sleep stands in for the event, and the deadline fails the test when the
-        // holder never re-registers.
-        async fn until_live(
-            live: &(dyn Fn() -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = bool> + Send>,
-            > + Send
-                  + Sync),
-            want: bool,
-        ) {
+        // Waits (bounded) until the controller's live flag becomes `want`; polls the flag
+        // itself so no fixed sleep stands in for the event, and the deadline fails the test
+        // when the holder never re-registers.
+        async fn until_live(auth: &ControllerAuth, want: bool) {
+            let live = || async {
+                crate::browser::agent::service::controller_summary(auth)
+                    .await
+                    .expect("own summary")[0]
+                    .live
+            };
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 while live().await != want {
                     tokio::task::yield_now().await;
@@ -8924,50 +8919,33 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("the live flag never became {want}"));
         }
-        let live_flag = {
-            let auth = auth.clone();
-            move || {
-                let auth = auth.clone();
-                Box::pin(async move {
-                    crate::browser::agent::service::controller_summary(&auth)
-                        .await
-                        .expect("own summary")[0]
-                        .live
-                })
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
-            }
-        };
 
         // The holder runs as the adapter would run it, against an app that answers.
-        let holder = tokio::spawn(hold_agent_presence_at(&endpoint, auth.clone()));
-        until_live(&live_flag, true).await;
+        let holder = tokio::spawn(hold_agent_presence_at(endpoint.clone(), auth.clone()));
+        until_live(&auth, true).await;
 
         // The app takes its endpoint down (a restart, a crashed accept loop): the held
-        // connection closes, and the same holder registers with the endpoint that replaces
-        // it. The test cannot take the server's listener back, so the holder's server goes
-        // away differently: its task is replaced by one pointed at a path that only later
-        // gets a server.
+        // connection closes and the app departs the controller. The adapter process is still
+        // alive, so presence must come back: a holder whose registrations fail because
+        // nothing listens yet keeps trying and registers with the server that starts later.
         holder.abort();
         let _ = holder.await;
-        until_live(&live_flag, false).await;
+        until_live(&auth, false).await;
 
         let late_dir = tempfile::tempdir().expect("late tempdir");
         let late_endpoint = late_dir.path().join("browser.sock");
-        let late = tokio::spawn(hold_agent_presence_at(&late_endpoint, auth.clone()));
+        let late = tokio::spawn(hold_agent_presence_at(late_endpoint.clone(), auth.clone()));
         // Nothing listens yet: the first registrations fail, and the holder must not die of
         // it. It has not marked the controller live either (no server, no attend).
         tokio::task::yield_now().await;
-        assert!(
-            !live().await,
-            "a holder that never reached a server marks nothing live"
-        );
+        until_live(&auth, false).await;
         start_browser_cli_server_for_test(
             app.handle().clone(),
             Arc::new(BrowserManager::new()),
             &late_endpoint,
         )
         .expect("start the late server");
-        until_live(&live_flag, true).await;
+        until_live(&auth, true).await;
         late.abort();
         let _ = late.await;
     }
