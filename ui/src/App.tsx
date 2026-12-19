@@ -620,11 +620,9 @@ function findBackendSessionId(
 }
 
 function hostIdForProject(project: RegisteredProject | undefined): string {
-  return project?.target?.kind === "pairedDaemon"
-    ? project.target.hostId
-    : project?.target?.kind === "ssh"
-      ? `ssh:${project.target.hostId}`
-      : LOCAL_HOST_ID;
+  // An SSH project's panes are PTYs of this computer's daemon, which reports them under its own
+  // host id; keying them by the SSH host would list one session twice in the inbox.
+  return project?.target?.kind === "pairedDaemon" ? project.target.hostId : LOCAL_HOST_ID;
 }
 
 /**
