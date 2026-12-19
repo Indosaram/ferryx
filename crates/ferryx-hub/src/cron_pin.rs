@@ -165,7 +165,11 @@ pub async fn settle_opened(
         let mut conn = pool.acquire().await?;
         let pinned = adopt_unpinned(&mut conn, machine).await?;
         if pinned > 0 {
-            tracing::info!(pinned, machine, "unpinned cron jobs were pinned to this machine");
+            tracing::info!(
+                pinned,
+                machine,
+                "unpinned cron jobs were pinned to this machine"
+            );
         }
     }
     Ok(())
@@ -306,10 +310,20 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         job(&pool, "legacy", None, "2026-01-01T00:00:00Z").await;
         job(&pool, "theirs", Some("m-b"), "2026-01-01T00:00:00Z").await;
-        settle_opened(&pool, false, None, Some("m-a")).await.unwrap();
-        settle_opened(&pool, false, None, Some("m-a")).await.unwrap();
-        assert_eq!(row(&pool, "legacy").await.unwrap().1.as_deref(), Some("m-a"));
-        assert_eq!(row(&pool, "theirs").await.unwrap().1.as_deref(), Some("m-b"));
+        settle_opened(&pool, false, None, Some("m-a"))
+            .await
+            .unwrap();
+        settle_opened(&pool, false, None, Some("m-a"))
+            .await
+            .unwrap();
+        assert_eq!(
+            row(&pool, "legacy").await.unwrap().1.as_deref(),
+            Some("m-a")
+        );
+        assert_eq!(
+            row(&pool, "theirs").await.unwrap().1.as_deref(),
+            Some("m-b")
+        );
 
         let unenrolled = crate::storage::memory().await.unwrap();
         job(&unenrolled, "legacy", None, "2026-01-01T00:00:00Z").await;
@@ -324,8 +338,10 @@ mod tests {
     /// this machine on the holder is kept.
     #[tokio::test]
     async fn an_import_keeps_this_machines_jobs_and_runs() {
-        let dir = tempfile::tempdir().unwrap();
-        let (previous, previous_path) = file_db(dir.path(), "previous.sqlite").await;
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-cron-pin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (previous, previous_path) = file_db(&dir, "previous.sqlite").await;
         job(&previous, "mine", Some("m-a"), "2026-01-02T10:00:00Z").await;
         job(&previous, "mine-legacy", None, "2026-01-02T10:00:00Z").await;
         job(&previous, "holders", Some("m-b"), "2026-01-01T00:00:00Z").await;
@@ -335,9 +351,15 @@ mod tests {
             .unwrap();
         crate::storage::close_fully(&previous).await;
 
-        let (imported, _) = file_db(dir.path(), "imported.sqlite").await;
+        let (imported, _) = file_db(&dir, "imported.sqlite").await;
         job(&imported, "mine", Some("m-a"), "2026-01-02T09:00:00Z").await;
-        job(&imported, "mine-legacy", Some("m-a"), "2026-01-02T09:00:00Z").await;
+        job(
+            &imported,
+            "mine-legacy",
+            Some("m-a"),
+            "2026-01-02T09:00:00Z",
+        )
+        .await;
         job(&imported, "holders", Some("m-b"), "2026-01-02T11:00:00Z").await;
         job(&imported, "holders-legacy", None, "2026-01-02T11:00:00Z").await;
         job(&imported, "new-for-me", Some("m-a"), "2026-01-03T00:00:00Z").await;
@@ -377,6 +399,11 @@ mod tests {
                 .fetch_one(&imported)
                 .await
                 .unwrap();
-        assert_eq!(attached, 0, "no pooled connection keeps the previous database attached");
+        assert_eq!(
+            attached, 0,
+            "no pooled connection keeps the previous database attached"
+        );
+        crate::storage::close_fully(&imported).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

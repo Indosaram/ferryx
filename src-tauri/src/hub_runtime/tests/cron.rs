@@ -35,7 +35,8 @@ async fn run_statuses(path: &std::path::Path, id: &str) -> Vec<String> {
     let (path, id) = (path.to_owned(), id.to_owned());
     tokio::task::spawn_blocking(move || {
         let conn = rusqlite::Connection::open(path).unwrap();
-        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT).unwrap();
+        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT)
+            .unwrap();
         let mut statement = conn
             .prepare("SELECT status FROM cron_runs WHERE job_id = ?1 ORDER BY started_at")
             .unwrap();
@@ -103,7 +104,9 @@ async fn an_owner_stopped_hub_runs_no_cron() {
     ferryx_hub::control::mark_stopped(&pool).await.unwrap();
     let here = Pinning::of(Some("mach-a"));
 
-    assert!(run_pass(&pool, &here, &CronLanes::default()).await.is_none());
+    assert!(run_pass(&pool, &here, &CronLanes::default())
+        .await
+        .is_none());
     assert!(run_statuses(&path, "mine").await.is_empty());
 
     ferryx_hub::control::clear_stopped(&pool).await.unwrap();

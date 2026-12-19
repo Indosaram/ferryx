@@ -1070,8 +1070,7 @@ pub async fn open_with_staged_swap(
     }
     let pool = crate::storage::connect(db_path).await?;
     let machine = crate::cron_pin::current().machine;
-    crate::cron_pin::settle_opened(&pool, swapped, replaced.as_deref(), machine.as_deref())
-        .await?;
+    crate::cron_pin::settle_opened(&pool, swapped, replaced.as_deref(), machine.as_deref()).await?;
     Ok(pool)
 }
 

@@ -1976,13 +1976,15 @@ pub async fn claim_due_as(
     .await?;
     let mut due_rows: Vec<(DateTime<Utc>, String, String, String, String)> = rows
         .into_iter()
-        .filter_map(|(id, observed, expression, payload)| match parse_instant(&observed) {
-            Some(at) => (at <= now).then_some((at, id, observed, expression, payload)),
-            None => {
-                warn_unparseable_next_run_at_once(&id, &observed);
-                None
-            }
-        })
+        .filter_map(
+            |(id, observed, expression, payload)| match parse_instant(&observed) {
+                Some(at) => (at <= now).then_some((at, id, observed, expression, payload)),
+                None => {
+                    warn_unparseable_next_run_at_once(&id, &observed);
+                    None
+                }
+            },
+        )
         .collect();
     due_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut claimed = Vec::new();
@@ -6278,11 +6280,15 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert!(theirs.is_some(), "the other machine's occurrence is left alone");
-        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cron_runs WHERE job_id = 'theirs'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        assert!(
+            theirs.is_some(),
+            "the other machine's occurrence is left alone"
+        );
+        let runs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM cron_runs WHERE job_id = 'theirs'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(runs, 0);
         assert!(
             next_wait_as(&pool, now, &here).await.unwrap() > Duration::ZERO,
@@ -6294,7 +6300,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            claimed.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
+            claimed
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>(),
             ["theirs"],
             "each occurrence is claimed once, by its own machine"
         );
