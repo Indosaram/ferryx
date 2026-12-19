@@ -3187,7 +3187,7 @@ pub const UP_EXIT_PLAN_LIMIT: i32 = 6;
 const UP_USAGE: &str = "usage: ferryx-cli up [--key-stdin | --key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]\n  The install key is read from stdin (--key-stdin) or FERRYX_INSTALL_KEY (--key-env, or implicitly when set); it is never accepted as an argument.\n  Without a key, an approval request is created and its URL and code are printed to stderr.";
 
 const SERVICE_USAGE: &str =
-    "usage: ferryx-cli service <install|status|uninstall|rollback <version>> [--json]";
+    "usage: ferryx-cli service <install|status|restart|uninstall|rollback <version>> [--json]";
 
 /// The `ferryx-cli --version` output line.
 pub fn cli_version_line() -> String {
@@ -4056,6 +4056,7 @@ pub fn up_cli_main(args: &[String]) -> i32 {
 pub enum ServiceCliAction {
     Install,
     Status,
+    Restart,
     Uninstall,
     Rollback { version: String },
 }
@@ -4097,6 +4098,7 @@ where
     let (action, flag_start) = match args.get(2).map(String::as_str) {
         Some("install") => (ServiceCliAction::Install, 3),
         Some("status") => (ServiceCliAction::Status, 3),
+        Some("restart") => (ServiceCliAction::Restart, 3),
         Some("uninstall") => (ServiceCliAction::Uninstall, 3),
         Some("rollback") => {
             let version = rollback_target_version(args.get(3).map(String::as_str))?;
@@ -4499,9 +4501,12 @@ pub fn install_service(runtime: &tokio::runtime::Runtime) -> ServiceReport {
 
 /// `service status`: read-only.
 pub fn service_status(runtime: &tokio::runtime::Runtime) -> ServiceReport {
+    service_status_with_pid(runtime, answering_daemon_pid(runtime))
+}
+
+fn service_status_with_pid(runtime: &tokio::runtime::Runtime, pid: Option<u32>) -> ServiceReport {
     let supported = crate::daemon::supervisor::supported();
     let unit = supported && crate::daemon::supervisor::installed();
-    let pid = answering_daemon_pid(runtime);
     let (tcc_identity, tcc_warning) = if unit || pid.is_some() {
         macos_service_tcc_report(runtime, pid)
     } else {
@@ -4613,6 +4618,121 @@ fn rollback_service(version: &str) -> Result<ServiceReport, UpCliError> {
     }
 }
 
+pub const SERVICE_RESTART_UNSUPPORTED: &str = "SERVICE_RESTART_UNSUPPORTED";
+pub const SERVICE_RESTART_REFUSED: &str = "SERVICE_RESTART_REFUSED";
+pub const SERVICE_RESTART_ABORTED: &str = "SERVICE_RESTART_ABORTED";
+pub const SERVICE_RESTART_TIMEOUT: &str = "SERVICE_RESTART_TIMEOUT";
+
+fn map_control_restart_outcome(
+    outcome: crate::daemon::client::ControlUpgradeOutcome,
+    previous_pid: u32,
+) -> Result<(String, u64), UpCliError> {
+    use crate::daemon::client::ControlUpgradeOutcome;
+    match outcome {
+        ControlUpgradeOutcome::Accepted {
+            generation_key,
+            requested_at_unix_ms,
+        } => Ok((generation_key, requested_at_unix_ms)),
+        ControlUpgradeOutcome::LegacyDaemonLeftAlone => Err(UpCliError::other(
+            SERVICE_RESTART_UNSUPPORTED,
+            format!(
+                "running daemon (pid {previous_pid}) does not expose control-v1 handover; left untouched so live sessions survive"
+            ),
+        )),
+        ControlUpgradeOutcome::Unsupported => Err(UpCliError::other(
+            SERVICE_RESTART_UNSUPPORTED,
+            format!(
+                "running daemon (pid {previous_pid}) does not advertise RequestUpgrade + handover-v1; left untouched so live sessions survive"
+            ),
+        )),
+        ControlUpgradeOutcome::Refused(code) => Err(UpCliError::other(
+            SERVICE_RESTART_REFUSED,
+            format!(
+                "daemon handover restart refused ({code}); running daemon (pid {previous_pid}) left untouched"
+            ),
+        )),
+    }
+}
+
+/// `service restart`: restarts the daemon via rolling `SCM_RIGHTS` handover when a daemon is
+/// answering (preserving live local PTY sessions), or starts it cleanly via `install_service` when
+/// absent. Never kills a running daemon if handover is unsupported, refused, or aborted.
+pub fn restart_service(runtime: &tokio::runtime::Runtime) -> Result<ServiceReport, UpCliError> {
+    let Some(previous_pid) = answering_daemon_pid(runtime) else {
+        let mut report = install_service(runtime);
+        if report.installed {
+            report.reason.get_or_insert_with(|| {
+                "no running daemon answered; started a fresh daemon cleanly".to_string()
+            });
+            return Ok(report);
+        }
+        return Err(UpCliError::other(
+            "SERVICE_START_FAILED",
+            report
+                .reason
+                .unwrap_or_else(|| "could not start the Ferryx daemon".to_string()),
+        ));
+    };
+
+    #[cfg(not(unix))]
+    {
+        return Err(UpCliError::other(
+            SERVICE_RESTART_UNSUPPORTED,
+            format!(
+                "rolling handover restart is only supported on Unix; running daemon (pid {previous_pid}) left untouched so live sessions survive"
+            ),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use crate::daemon::client::{
+            await_handover_takeover, request_upgrade_via_control, stage_own_runtime,
+            HandoverResult, HANDOVER_RESULT_WINDOW,
+        };
+        let runtime_dir = crate::daemon::server::get_runtime_dir();
+        let outcome = runtime
+            .block_on(request_upgrade_via_control(&runtime_dir, stage_own_runtime))
+            .map_err(|error| {
+                UpCliError::other(
+                    "SERVICE_RESTART_FAILED",
+                    format!(
+                        "handover restart request failed ({error}); running daemon (pid {previous_pid}) left untouched"
+                    ),
+                )
+            })?;
+        let (generation_key, requested_at_unix_ms) =
+            map_control_restart_outcome(outcome, previous_pid)?;
+        match runtime.block_on(await_handover_takeover(
+            &runtime_dir,
+            &generation_key,
+            previous_pid,
+            requested_at_unix_ms,
+            HANDOVER_RESULT_WINDOW,
+        )) {
+            Ok(new_pid) => {
+                let mut report = service_status_with_pid(runtime, Some(new_pid));
+                report.reason = Some(format!(
+                    "rolling handover completed (pid {previous_pid} -> {new_pid}, generation {generation_key})"
+                ));
+                Ok(report)
+            }
+            Err(HandoverResult::Aborted(code)) => Err(UpCliError::other(
+                SERVICE_RESTART_ABORTED,
+                format!(
+                    "daemon handover aborted ({code}); previous daemon (pid {previous_pid}) kept serving"
+                ),
+            )),
+            Err(HandoverResult::Unknown | HandoverResult::TookOver) => Err(UpCliError::other(
+                SERVICE_RESTART_TIMEOUT,
+                format!(
+                    "timed out waiting for handover successor (previous pid {previous_pid}, generation {generation_key})"
+                ),
+            )),
+        }
+    }
+}
+
 pub fn run_service_cli(command: &ServiceCliCommand) -> Result<ServiceReport, UpCliError> {
     if let ServiceCliAction::Rollback { version } = &command.action {
         return rollback_service(version);
@@ -4622,6 +4742,7 @@ pub fn run_service_cli(command: &ServiceCliCommand) -> Result<ServiceReport, UpC
     match &command.action {
         ServiceCliAction::Install => Ok(install_service(&runtime)),
         ServiceCliAction::Status => Ok(service_status(&runtime)),
+        ServiceCliAction::Restart => restart_service(&runtime),
         ServiceCliAction::Uninstall => uninstall_service(&runtime),
         ServiceCliAction::Rollback { .. } => unreachable!("rollback returns before the runtime"),
     }
@@ -7715,6 +7836,20 @@ mod tests {
             ServiceCliAction::Status
         );
         assert_eq!(
+            parse_service_cli(["ferryx-cli", "service", "restart", "--json"]).expect("restart"),
+            ServiceCliCommand {
+                action: ServiceCliAction::Restart,
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_service_cli(["ferryx-cli", "service", "restart"]).expect("restart"),
+            ServiceCliCommand {
+                action: ServiceCliAction::Restart,
+                json: false
+            }
+        );
+        assert_eq!(
             parse_service_cli(["ferryx-cli", "service", "uninstall"])
                 .expect("uninstall")
                 .action,
@@ -7737,7 +7872,8 @@ mod tests {
         );
         for args in [
             vec!["ferryx-cli", "service"],
-            vec!["ferryx-cli", "service", "restart"],
+            vec!["ferryx-cli", "service", "reload"],
+            vec!["ferryx-cli", "service", "restart", "--force"],
             vec!["ferryx-cli", "service", "status", "--force"],
             vec!["ferryx-cli", "service", "rollback"],
             vec!["ferryx-cli", "service", "rollback", "--json"],
@@ -7755,6 +7891,41 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn service_restart_maps_handover_outcomes_without_killing_live_daemon() {
+        use crate::daemon::client::ControlUpgradeOutcome;
+
+        assert_eq!(
+            map_control_restart_outcome(
+                ControlUpgradeOutcome::Accepted {
+                    generation_key: "2026.1219.1-abc".to_string(),
+                    requested_at_unix_ms: 12345,
+                },
+                4242,
+            )
+            .expect("accepted"),
+            ("2026.1219.1-abc".to_string(), 12345)
+        );
+        let legacy =
+            map_control_restart_outcome(ControlUpgradeOutcome::LegacyDaemonLeftAlone, 4242)
+                .unwrap_err();
+        assert_eq!(legacy.code, SERVICE_RESTART_UNSUPPORTED);
+        assert!(legacy.message.contains("live sessions survive"));
+
+        let unsupported =
+            map_control_restart_outcome(ControlUpgradeOutcome::Unsupported, 4242).unwrap_err();
+        assert_eq!(unsupported.code, SERVICE_RESTART_UNSUPPORTED);
+        assert!(unsupported.message.contains("handover-v1"));
+
+        let refused = map_control_restart_outcome(
+            ControlUpgradeOutcome::Refused("HANDOVER_BUSY".to_string()),
+            4242,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, SERVICE_RESTART_REFUSED);
+        assert!(refused.message.contains("HANDOVER_BUSY"));
     }
 
     #[test]
