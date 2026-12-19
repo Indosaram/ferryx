@@ -367,9 +367,11 @@ struct Inner {
     published: Option<String>,
     reported: Option<String>,
     staged: Option<String>,
-    pending_import: Option<String>,
+    pending_import: Option<(String, ImportKind)>,
     hub_stopped: bool,
     refusal: Option<LeaseRefusal>,
+    /// The checkpoint and fence of the released (not lapsed) free lease the last query found.
+    released: Option<(String, u64)>,
 }
 
 /// Promotion inputs shared by the lease client, the hub runtime and status.
@@ -461,6 +463,12 @@ impl CheckpointState {
         use crate::daemon::supervisor_lease_role::Reservation;
         let mut inner = self.inner.lock();
         let local = inner.local.as_ref().map(|local| local.id.clone());
+        inner.released = match (ack.outcome, &ack.released, &ack.checkpoint_id, ack.fence) {
+            (SupervisorLeaseOutcome::Released, Some(_), Some(checkpoint), Some(fence)) => {
+                Some((checkpoint.clone(), fence))
+            }
+            _ => None,
+        };
         let refusal = match (ack.outcome, Reservation::from_wire(ack)) {
             (SupervisorLeaseOutcome::Refused, _) => refusal_of(ack),
             (
@@ -501,25 +509,67 @@ impl CheckpointState {
         !inner.hub_stopped && inner.refusal.is_none()
     }
 
-    /// The relay granted an acquire recording `checkpoint`. A takeover (`was_holder` false)
-    /// whose recorded checkpoint is this machine's newest, but not what its database already
-    /// reflects, leaves that checkpoint to import before the hub runs
+    /// The checkpoint a free lease records that this machine lacks, when holding it is all that
+    /// keeps this machine from promoting: the owner has not stopped the hub here and the last
+    /// refusal is the checkpoint rule's. The lease client pulls it from a machine that has it
+    /// (the released holder first) instead of leaving the lease without a holder.
+    pub fn recorded_to_sync(&self) -> Option<String> {
+        let inner = self.inner.lock();
+        if inner.hub_stopped {
+            return None;
+        }
+        inner
+            .refusal
+            .as_ref()
+            .filter(|refusal| refusal.code == LEASE_CHECKPOINT_MISMATCH)
+            .and_then(|refusal| refusal.expected_checkpoint.clone())
+    }
+
+    /// The relay granted an acquire at `fence` recording `checkpoint`. A takeover (`was_holder`
+    /// false) whose recorded checkpoint is this machine's newest, but not what its database
+    /// already reflects, leaves that checkpoint to import before the hub runs
     /// ([`Self::take_pending_import`]).
-    pub fn note_granted(&self, checkpoint: Option<&str>, was_holder: bool) {
+    ///
+    /// The import is a hand-off when the last query found the lease released in the granted
+    /// fence's epoch recording that checkpoint: a plain release the relay still records at the
+    /// holder's fence is a clean `hub stop`, which publishes its final checkpoint after the hub
+    /// generation ended ([`publish_then_release`]); a stale-fence release never matches a row
+    /// whose fence moved on. Anything else (a lapsed holder's last report, a row from an older
+    /// relay epoch, a takeover no query preceded) may be older than what the holder ran: a
+    /// restore.
+    pub fn note_granted(&self, checkpoint: Option<&str>, was_holder: bool, fence: Option<u64>) {
         let mut inner = self.inner.lock();
         inner.refusal = None;
+        let released = inner.released.take();
         let Some(checkpoint) = checkpoint else { return };
         let have = inner
             .local
             .as_ref()
             .is_some_and(|local| local.id == checkpoint && local.pulled);
         if !was_holder && have && inner.staged.as_deref() != Some(checkpoint) {
-            inner.pending_import = Some(checkpoint.to_owned());
+            let handoff = matches!(
+                (released, fence),
+                (Some((released, released_fence)), Some(fence))
+                    if released == checkpoint
+                        && crate::account::supervisor_lease::fence_epoch(released_fence)
+                            == crate::account::supervisor_lease::fence_epoch(fence)
+            );
+            let kind = if handoff {
+                ImportKind::Handoff
+            } else {
+                ImportKind::Restore
+            };
+            tracing::info!(
+                checkpoint,
+                ?kind,
+                "supervisor promotion imports the recorded checkpoint"
+            );
+            inner.pending_import = Some((checkpoint.to_owned(), kind));
         }
     }
 
-    /// The checkpoint a promotion must import first, once.
-    pub fn take_pending_import(&self) -> Option<String> {
+    /// The checkpoint a promotion must import first, once, and how.
+    pub fn take_pending_import(&self) -> Option<(String, ImportKind)> {
         self.inner.lock().pending_import.take()
     }
 
@@ -723,7 +773,7 @@ async fn acquire_or_discard(
 /// recorded one); otherwise only an explicit `force` takes over. A free lease recording a
 /// checkpoint this machine does not have (a retried move after a release-to whose target
 /// failed, or a lapsed holder's last report) is first pulled from the machine the row names
-/// ([`pull_recorded`]); only when that fails is `force` required. A free lease a move released
+/// ([`pull_recorded_from`]); only when that fails is `force` required. A free lease a move released
 /// (the relay reports its reservation target, kept after the reservation lapsed) records that
 /// holder's final checkpoint, taken after it stood its generation down, so it is imported as a
 /// hand-off: a move retried after a failed hand-back is not refused as a restore.
@@ -801,8 +851,15 @@ pub async fn move_here(
             let mut local = state.local();
             if let Some(recorded) = ack.checkpoint_id.as_deref() {
                 if local.as_ref().is_none_or(|local| local.id != recorded) {
-                    if let Some(pulled) =
-                        pull_recorded(peer, store, &holder, &me, recorded, now).await
+                    if let Some(pulled) = pull_recorded_from(
+                        peer,
+                        store,
+                        std::slice::from_ref(&holder),
+                        &me,
+                        recorded,
+                        now,
+                    )
+                    .await
                     {
                         state.set_local(Some(pulled.clone()));
                         local = Some(pulled);
@@ -920,38 +977,50 @@ async fn take_released(
     acquire_or_discard(lease, importer, state, imported, false).await
 }
 
-/// The checkpoint `recorded` on a free lease, pulled from `holder` (the machine the row names)
-/// and stored as pulled. `None`, logged, when no other machine is named, it cannot be reached,
-/// it serves another checkpoint, or the archive does not verify: the caller then needs `force`.
-async fn pull_recorded(
+/// The checkpoint `recorded` on a free lease, pulled from the first of `sources` (machine ids,
+/// the machine the row names first) that serves exactly it, and stored as pulled; this machine
+/// and empty ids are skipped. Every archive is checked against its id when stored, so no
+/// source can substitute another state. `None`, logged, when no source serves it: a move then
+/// needs `force`, and auto-promotion stays blocked (the no-holder alert reports it).
+pub async fn pull_recorded_from(
     peer: &dyn MovePeer,
     store: &CheckpointStore,
-    holder: &str,
+    sources: &[String],
     me: &str,
     recorded: &str,
     now: u64,
 ) -> Option<StoredCheckpoint> {
-    if holder.is_empty() || holder == me {
-        return None;
-    }
-    let (served, bytes) = match peer.fetch(holder).await {
-        Ok(fetched) => fetched,
-        Err(error) => {
-            tracing::info!(code = %error.code, "the recorded supervisor checkpoint could not be pulled from {holder}");
-            return None;
+    let mut tried = false;
+    for source in sources
+        .iter()
+        .filter(|source| !source.is_empty() && source.as_str() != me)
+    {
+        tried = true;
+        let (served, bytes) = match peer.fetch(source).await {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                tracing::info!(code = %error.code, "the recorded supervisor checkpoint could not be pulled from {source}");
+                continue;
+            }
+        };
+        if served != recorded {
+            tracing::info!("{source} serves a newer or other checkpoint than the lease records");
+            continue;
         }
-    };
-    if served != recorded {
-        tracing::info!("{holder} serves a newer or other checkpoint than the lease records");
-        return None;
-    }
-    match save_blocking(store, recorded, bytes, now).await {
-        Ok(saved) => Some(saved),
-        Err(error) => {
-            tracing::warn!(code = %error.code, "the pulled supervisor checkpoint was not stored");
-            None
+        match save_blocking(store, recorded, bytes, now).await {
+            Ok(saved) => {
+                tracing::info!(checkpoint = %recorded, "pulled the recorded supervisor checkpoint from {source}");
+                return Some(saved);
+            }
+            Err(error) => {
+                tracing::warn!(code = %error.code, "the supervisor checkpoint pulled from {source} was not stored");
+            }
         }
     }
+    if tried {
+        tracing::warn!(checkpoint = %recorded, "no machine served the checkpoint the supervisor lease records");
+    }
+    None
 }
 
 /// What a holder's clean `hub stop` did with the supervisor lease.

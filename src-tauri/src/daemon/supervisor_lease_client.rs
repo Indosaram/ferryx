@@ -69,6 +69,34 @@ const IDLE_CHECK: Duration = Duration::from_secs(20);
 const MAX_SENDS_PER_EVENT: usize = 4;
 /// Margin past the previous holder's lease deadline before a new holder opens Slack.
 pub const TAKEOVER_MARGIN: Duration = Duration::from_secs(5);
+/// How long this machine may see the account without a lease holder before it alerts the
+/// owner (`hub status` problem and the hub's start self-check line). Counted from the first
+/// relay answer that shows the lease free (released, or lapsed past its TTL plus grace), so a
+/// crashed holder alerts at the latest TTL + grace + this after its last renew, and a released
+/// lease once no standby took it within this. Promotion takes a standby one acquire cadence
+/// plus a checkpoint pull, far less.
+pub const NO_HOLDER_ALERT_AFTER: Duration =
+    Duration::from_secs(crate::account::supervisor_lease::TTL_SECS);
+/// After a failed pull of the checkpoint a free lease records, how long the same checkpoint is
+/// not asked for again: each attempt may move whole archives from every source.
+const RECORDED_SYNC_RETRY: Duration =
+    Duration::from_secs(3 * crate::account::supervisor_lease::RENEW_SECS);
+
+/// Fetches the checkpoint a free lease records from a machine that has it, so a standby
+/// missing it can still promote: [`crate::supervisor_move::PeerCheckpointSync`] in production.
+#[async_trait::async_trait]
+pub trait RecordedCheckpointSync: Send + Sync + 'static {
+    /// Stores `recorded` here as a pulled checkpoint, taken from `holder` (the lease row's
+    /// last holder) or else one of `peers` (lease-capable account machines) that serves
+    /// exactly it, never from `me`. `None` when no source has it.
+    async fn sync(
+        &self,
+        recorded: &str,
+        holder: Option<String>,
+        peers: Vec<String>,
+        me: &str,
+    ) -> Option<crate::supervisor_checkpoint::StoredCheckpoint>;
+}
 
 /// The relay side as the client sees it: [`RelayClient`] in production, a fake in tests.
 #[async_trait::async_trait]
@@ -206,9 +234,17 @@ struct StateInner {
     /// The running client's command queue (weak, so the state never keeps the client alive);
     /// `None` for a state without a client.
     commands: Option<mpsc::WeakSender<LeaseCommand>>,
-    /// Since when (monotonic, lease clock) this daemon has been on standby without a known
-    /// holder; `None` while it knows one or runs the hub.
+    /// Since when (monotonic, lease clock) this daemon has seen the account without a lease
+    /// holder: the newest relay answer shows the lease free, or (no answer yet) it is on standby
+    /// without a known holder. `None` while a holder is known or this daemon runs the hub.
     no_holder_since: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// What the newest relay answer said: `Some(true)` the lease is free, `Some(false)` a
+    /// machine holds it (or a move reserved it); `None` before an answer or while this daemon
+    /// runs the hub.
+    relay_free: parking_lot::Mutex<Option<bool>>,
+    /// True once the account has been without a holder for longer than
+    /// [`NO_HOLDER_ALERT_AFTER`]; watched so the owner alert is raised and cleared on the change.
+    no_holder_alert: watch::Sender<bool>,
     /// From the newest relay ack that carried them: the account machines the relay saw speak
     /// the lease protocol, and the account's enrolled machine count.
     lease_peers: parking_lot::Mutex<Option<LeasePeers>>,
@@ -264,6 +300,8 @@ impl SupervisorLeaseState {
                 takeover: parking_lot::Mutex::new(None),
                 commands,
                 no_holder_since: parking_lot::Mutex::new(no_holder_since),
+                relay_free: parking_lot::Mutex::new(None),
+                no_holder_alert: watch::channel(false).0,
                 lease_peers: parking_lot::Mutex::new(None),
             }),
         }
@@ -329,16 +367,109 @@ impl SupervisorLeaseState {
         }
     }
 
-    /// How long this standby has known no holder; `None` while it knows one or runs the hub.
+    /// How long this daemon has seen the account without a lease holder; `None` while a holder
+    /// is known or this daemon runs the hub.
     pub fn no_holder_for(&self) -> Option<Duration> {
         let since = (*self.inner.no_holder_since.lock())?;
         Some((self.inner.clock)().mono.saturating_duration_since(since))
+    }
+
+    /// Whether the account has been without a holder past [`NO_HOLDER_ALERT_AFTER`], as of the
+    /// last [`Self::refresh_no_holder`].
+    pub fn no_holder_alert(&self) -> bool {
+        *self.inner.no_holder_alert.borrow()
+    }
+
+    /// Changes of [`Self::no_holder_alert`].
+    pub fn subscribe_no_holder_alert(&self) -> watch::Receiver<bool> {
+        self.inner.no_holder_alert.subscribe()
+    }
+
+    /// Keeps the newest relay answer's view of the lease (free, or held/reserved); an answer
+    /// that says neither (unavailable, a renew refusal) changes nothing.
+    fn note_relay_view(&self, ack: &SupervisorLeaseAck) {
+        let free = match ack.outcome {
+            SupervisorLeaseOutcome::Released => {
+                !matches!(Reservation::from_wire(ack), Reservation::Live { .. })
+            }
+            SupervisorLeaseOutcome::Granted | SupervisorLeaseOutcome::Renewed => false,
+            SupervisorLeaseOutcome::Refused => match ack.reason_code.as_deref() {
+                // The relay refuses a free lease's checkpoint, never a held one's.
+                Some(crate::daemon::supervisor_lease_role::LEASE_CHECKPOINT_MISMATCH) => true,
+                Some("LEASE_HELD" | "LEASE_RESERVED") => false,
+                _ => return,
+            },
+            SupervisorLeaseOutcome::Unavailable => return,
+        };
+        *self.inner.relay_free.lock() = Some(free);
+        self.refresh_no_holder();
+    }
+
+    /// Re-reads the role and the relay's view at the current time: starts or ends the no-holder
+    /// span and raises or clears [`Self::no_holder_alert`], notifying its watchers on a change.
+    pub fn refresh_no_holder(&self) {
+        let role = self.role();
+        self.update_no_holder(&role);
+    }
+
+    fn update_no_holder(&self, role: &Role) {
+        let free = {
+            let mut relay_free = self.inner.relay_free.lock();
+            if role.runs_hub() {
+                *relay_free = None;
+            }
+            *relay_free
+        };
+        let none = !role.runs_hub() && free.unwrap_or_else(|| holder_unknown(role));
+        // The clock is read only while a no-holder span is open or opening: every driver wake
+        // calls this, and a holder's wake budget is what keeps its renew cadence, so a holder
+        // must not pay for a span it does not have.
+        let alert = if none {
+            let now = (self.inner.clock)().mono;
+            let since = *self.inner.no_holder_since.lock().get_or_insert(now);
+            now.saturating_duration_since(since) > NO_HOLDER_ALERT_AFTER
+        } else {
+            *self.inner.no_holder_since.lock() = None;
+            false
+        };
+        self.inner.no_holder_alert.send_if_modified(|current| {
+            let changed = *current != alert;
+            if changed {
+                if alert {
+                    tracing::warn!(
+                        "no machine has held the supervisor lease for over {}s",
+                        NO_HOLDER_ALERT_AFTER.as_secs()
+                    );
+                } else {
+                    tracing::info!("a supervisor lease holder is known again");
+                }
+                *current = alert;
+            }
+            changed
+        });
+    }
+
+    /// When the no-holder alert is due (lease clock, monotonic), `None` when it is raised
+    /// already or a holder is known.
+    fn no_holder_alert_due(&self) -> Option<std::time::Instant> {
+        if self.no_holder_alert() {
+            return None;
+        }
+        let since = (*self.inner.no_holder_since.lock())?;
+        Some(since + NO_HOLDER_ALERT_AFTER + Duration::from_secs(1))
     }
 
     /// The newest relay answer naming the account machines that speak the lease protocol;
     /// `None` before one arrived or from a relay that predates the field.
     pub fn lease_peers(&self) -> Option<LeasePeers> {
         self.inner.lease_peers.lock().clone()
+    }
+
+    /// Keeps what a relay answer tells about the account: the lease-capable machines and
+    /// whether the lease is free ([`Self::note_relay_view`]).
+    fn note_ack(&self, ack: &SupervisorLeaseAck) {
+        self.note_lease_peers(ack);
+        self.note_relay_view(ack);
     }
 
     /// Keeps the lease-capable machines of `ack`; an ack without them changes nothing.
@@ -440,14 +571,7 @@ impl SupervisorLeaseState {
             let actions = machine.handle(event, now);
             (actions, machine.role().clone())
         };
-        {
-            let mut since = self.inner.no_holder_since.lock();
-            if !holder_unknown(&role) {
-                *since = None;
-            } else if since.is_none() {
-                *since = Some(now.mono);
-            }
-        }
+        self.update_no_holder(&role);
         if let Some((fence, deadline)) = granted {
             if role == (Role::Holder { fence }) {
                 let mut grant = self.inner.grant.lock();
@@ -659,6 +783,9 @@ pub struct LeaseClientConfig {
     /// The live grant of the client this one replaces (a rebind to a replaced relay); the new
     /// client starts as Holder on it instead of standing the running hub down.
     pub resumed: Option<LiveGrant>,
+    /// Pulls the checkpoint a free lease records when this standby lacks it; `None` leaves
+    /// such a lease to machines that hold it already.
+    pub recorded_sync: Option<Arc<dyn RecordedCheckpointSync>>,
 }
 
 /// A held grant: its fence and its wall-clock stand-down deadline.
@@ -680,6 +807,7 @@ impl LeaseClientConfig {
             handed_over: None,
             checkpoints: crate::supervisor_checkpoint::shared(),
             resumed: None,
+            recorded_sync: Some(Arc::new(crate::supervisor_move::PeerCheckpointSync)),
         }
     }
 }
@@ -765,6 +893,8 @@ where
         clock: config.clock,
         checkpoints: config.checkpoints,
         hand_back: parking_lot::Mutex::new(None),
+        recorded_sync: config.recorded_sync,
+        sync_retry: parking_lot::Mutex::new(None),
     };
     let task = tokio::spawn(driver.run(initial, command_rx, capability));
     (SupervisorLeaseHandle { state, commands }, task)
@@ -779,6 +909,9 @@ struct Driver<T: ?Sized, H: ?Sized> {
     checkpoints: Arc<crate::supervisor_checkpoint::CheckpointState>,
     /// A hand-back the relay has not confirmed yet, retried on each tick.
     hand_back: parking_lot::Mutex<Option<PendingHandBack>>,
+    recorded_sync: Option<Arc<dyn RecordedCheckpointSync>>,
+    /// The recorded checkpoint the last pull failed to find, and when it may be asked again.
+    sync_retry: parking_lot::Mutex<Option<(String, tokio::time::Instant)>>,
 }
 
 /// A failed move's hand-back whose relay answer never arrived: retried at the lease cadence
@@ -832,6 +965,8 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         let tick = tokio::time::sleep(TICK);
         tokio::pin!(tick);
         loop {
+            // The no-holder span grows with time alone: its alert is raised (or cleared) here.
+            self.state.refresh_no_holder();
             // Every event can move the machine's next deadline, so the sleep is set again.
             tick.as_mut().reset(self.next_tick());
             tokio::select! {
@@ -876,7 +1011,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                             });
                             let ack = self.transport.call(query).await.ok();
                             if let Some(ack) = &ack {
-                                self.state.note_lease_peers(ack);
+                                self.state.note_ack(ack);
                             }
                             let _ = reply.send(ack);
                             continue;
@@ -898,12 +1033,17 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         }
     }
 
-    /// When the next tick is due: the machine's own next deadline ([`RoleMachine::next_tick_at`]),
-    /// bounded by [`TICK`], [`WALL_CHECK`] or [`IDLE_CHECK`] for the current role.
+    /// When the next tick is due: the machine's own next deadline ([`RoleMachine::next_tick_at`])
+    /// or the no-holder alert's, bounded by [`TICK`], [`WALL_CHECK`] or [`IDLE_CHECK`] for the
+    /// current role.
     fn next_tick(&self) -> tokio::time::Instant {
         let (due, role) = {
             let machine = self.state.inner.machine.lock();
             (machine.next_tick_at(), machine.role().clone())
+        };
+        let due = match (due, self.state.no_holder_alert_due()) {
+            (Some(due), Some(alert)) => Some(due.min(alert)),
+            (due, alert) => due.or(alert),
         };
         let cap = match role {
             Role::Unleased { .. } => TICK,
@@ -1013,7 +1153,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         });
                     match self.transport.call(query).await {
                         Ok(ack) => {
-                            self.state.note_lease_peers(&ack);
+                            self.state.note_ack(&ack);
                             self.checkpoints
                                 .note_query(&ack, &self.state.inner.machine_id);
                             let ack = LeaseAck::from_wire(&ack);
@@ -1085,7 +1225,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             let was_holder = matches!(self.state.role(), Role::Holder { fence } if fence > 0);
             match self.transport.call(request).await {
                 Ok(ack) => {
-                    self.state.note_lease_peers(&ack);
+                    self.state.note_ack(&ack);
                     if !renew {
                         self.state.note_acquire_ack(&ack);
                     }
@@ -1097,12 +1237,17 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         }
                     } else if let Some(refusal) = crate::supervisor_checkpoint::refusal_of(&ack) {
                         self.checkpoints.note_refusal(Some(refusal));
+                        // The next acquire at the cadence presents the pulled checkpoint.
+                        self.sync_recorded(&ack).await;
                     } else if matches!(
                         ack.outcome,
                         SupervisorLeaseOutcome::Granted | SupervisorLeaseOutcome::Renewed
                     ) {
-                        self.checkpoints
-                            .note_granted(ack.checkpoint_id.as_deref(), was_holder);
+                        self.checkpoints.note_granted(
+                            ack.checkpoint_id.as_deref(),
+                            was_holder,
+                            ack.fence,
+                        );
                     }
                     let ack = LeaseAck::from_wire(&ack);
                     let event = if renew {
@@ -1340,7 +1485,8 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
     /// while standby): the relay's view of the lease goes into the checkpoint state, which
     /// allows the acquire only when the lease is free and records no checkpoint or this
     /// machine's newest one, or names this machine as its holder (the relay's own-row rule),
-    /// and the owner has not stopped the hub here. No answer: no acquire.
+    /// and the owner has not stopped the hub here. A free lease recording a checkpoint this
+    /// machine lacks has it pulled first ([`Self::sync_recorded`]). No answer: no acquire.
     ///
     /// An answer naming a live holder, or a move target another machine's reservation is held
     /// for, also goes into the role machine, so this standby (and its `hub status`) names the
@@ -1355,9 +1501,12 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         });
         match self.transport.call(query).await {
             Ok(ack) => {
-                self.state.note_lease_peers(&ack);
+                self.state.note_ack(&ack);
                 let me = &self.state.inner.machine_id;
                 self.checkpoints.note_query(&ack, me);
+                if self.sync_recorded(&ack).await {
+                    self.checkpoints.note_query(&ack, me);
+                }
                 let ack = LeaseAck::from_wire(&ack);
                 let names_holder = match &ack {
                     LeaseAck::Refused {
@@ -1380,6 +1529,65 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             Err(error) => {
                 tracing::debug!("supervisor lease query failed: {error}");
                 (false, Vec::new())
+            }
+        }
+    }
+
+    /// A free lease (`ack`) records a checkpoint this standby lacks and nothing else keeps it
+    /// from promoting ([`CheckpointState::recorded_to_sync`]): pulls exactly that checkpoint
+    /// from the row's last holder or another lease-capable account machine and makes it this
+    /// machine's newest. True when it did; the relay's checkpoint rule then grants the acquire
+    /// like any match, so fencing and the single writer are unchanged. A failed pull of the
+    /// same checkpoint is not repeated within [`RECORDED_SYNC_RETRY`]. Never forced and never
+    /// an older checkpoint: a lease nobody can match stays free and the no-holder alert says so.
+    ///
+    /// [`CheckpointState::recorded_to_sync`]: crate::supervisor_checkpoint::CheckpointState::recorded_to_sync
+    async fn sync_recorded(&self, ack: &SupervisorLeaseAck) -> bool {
+        let Some(sync) = self.recorded_sync.as_ref() else {
+            return false;
+        };
+        let free = match ack.outcome {
+            SupervisorLeaseOutcome::Released => true,
+            SupervisorLeaseOutcome::Refused => {
+                ack.reason_code.as_deref()
+                    == Some(crate::daemon::supervisor_lease_role::LEASE_CHECKPOINT_MISMATCH)
+            }
+            _ => false,
+        };
+        if !free {
+            return false;
+        }
+        let Some(recorded) = self.checkpoints.recorded_to_sync() else {
+            return false;
+        };
+        let now = tokio::time::Instant::now();
+        if self
+            .sync_retry
+            .lock()
+            .as_ref()
+            .is_some_and(|(failed, until)| *failed == recorded && now < *until)
+        {
+            return false;
+        }
+        let me = self.state.inner.machine_id.clone();
+        let peers = self
+            .state
+            .lease_peers()
+            .map(|peers| peers.capable)
+            .unwrap_or_default();
+        tracing::info!(checkpoint = %recorded, "the free supervisor lease records a checkpoint this standby lacks; pulling it");
+        match sync
+            .sync(&recorded, ack.holder_machine_id.clone(), peers, &me)
+            .await
+        {
+            Some(stored) if stored.id == recorded => {
+                *self.sync_retry.lock() = None;
+                self.checkpoints.set_local(Some(stored));
+                true
+            }
+            _ => {
+                *self.sync_retry.lock() = Some((recorded, now + RECORDED_SYNC_RETRY));
+                false
             }
         }
     }
@@ -1608,6 +1816,7 @@ mod tests {
             handed_over: None,
             checkpoints: Arc::default(),
             resumed: None,
+            recorded_sync: None,
         }
     }
 
@@ -3331,6 +3540,17 @@ mod tests {
             end
         }
 
+        /// `machine`'s clean `hub stop` at the relay: a plain release recording `checkpoint`,
+        /// its final one.
+        fn release(&self, machine: &str, fence: u64, checkpoint: &str) {
+            let now = self.now();
+            let released = lease::lease_transaction(self.dir.path(), |tx| {
+                lease::release(tx, STORE_USER, machine, fence, now, Some(checkpoint))
+            })
+            .unwrap();
+            assert!(released);
+        }
+
         /// The primary is down; the read-only standby answers.
         fn fail_over(&self) {
             *self.read_only.lock() = true;
@@ -3770,6 +3990,187 @@ mod tests {
         assert!(taken > fence);
         assert_eq!(relay.row().holder_machine_id, "mach-b");
         b_task.abort();
+    }
+
+    /// A [`RecordedCheckpointSync`] that can serve `serves` only (the released holder's final
+    /// checkpoint) and records what it was asked for and from which holder.
+    struct FakeSync {
+        serves: crate::supervisor_checkpoint::StoredCheckpoint,
+        asked: Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RecordedCheckpointSync for FakeSync {
+        async fn sync(
+            &self,
+            recorded: &str,
+            holder: Option<String>,
+            _peers: Vec<String>,
+            me: &str,
+        ) -> Option<crate::supervisor_checkpoint::StoredCheckpoint> {
+            assert_ne!(holder.as_deref(), Some(me), "never pulled from itself");
+            self.asked.lock().push((recorded.to_owned(), holder));
+            (self.serves.id == recorded).then(|| self.serves.clone())
+        }
+    }
+
+    /// `machine` as an account standby whose relay already latched the lease (every account
+    /// machine after its first lease session), `local` its newest checkpoint, `sync` its pull of
+    /// a free lease's recorded checkpoint and `hub_stopped` the owner's stop on it.
+    async fn store_standby(
+        relay: &Arc<StoreRelay>,
+        machine: &'static str,
+        local: crate::supervisor_checkpoint::StoredCheckpoint,
+        sync: Arc<FakeSync>,
+        hub_stopped: bool,
+    ) -> (
+        SupervisorLeaseHandle,
+        tokio::task::JoinHandle<()>,
+        Arc<StoreLink>,
+        Arc<crate::supervisor_checkpoint::CheckpointState>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let lease_file = dir.path().join(LEASE_FILE);
+        write_persisted(
+            &lease_file,
+            &PersistedLease {
+                last_role: LastRole::Standby,
+                last_fence: 1,
+                account_machine_count: Some(3),
+                holder_machine_id: None,
+                lease_capable: true,
+            },
+        )
+        .unwrap();
+        let (clock, _) = test_clock();
+        let mut cfg = config(clock, Some("acct"), Some(lease_file));
+        cfg.machine_id = machine.into();
+        cfg.checkpoints.set_local(Some(local));
+        cfg.checkpoints.set_hub_stopped(hub_stopped);
+        cfg.recorded_sync = Some(sync);
+        let checkpoints = Arc::clone(&cfg.checkpoints);
+        let link = relay.link(machine);
+        let (handle, task) =
+            spawn_supervisor_lease_client(cfg, Arc::clone(&link), Arc::new(FakeHub::default()))
+                .await;
+        (handle, task, link, checkpoints, dir)
+    }
+
+    /// The 2026-12-18 outage: the holder's clean stop released the lease recording its final
+    /// checkpoint, which no standby had (they pull the holder's newest only every few minutes),
+    /// so every standby was refused by the checkpoint rule and none took the lease. A standby
+    /// now pulls exactly the recorded checkpoint from the released holder and takes the lease
+    /// through the relay's own rule: unforced, at a higher fence, presenting that checkpoint,
+    /// and the final checkpoint is imported as a hand-off (it was taken after the hub stopped).
+    #[tokio::test(start_paused = true)]
+    async fn a_released_lease_is_taken_by_a_standby_that_pulls_the_recorded_checkpoint() {
+        let relay = StoreRelay::new();
+        let older = checkpoint('o', true);
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-b", Some(older.id.as_str()));
+        relay.release("mach-b", fence, &last.id);
+        let sync = Arc::new(FakeSync {
+            serves: last.clone(),
+            asked: Mutex::new(Vec::new()),
+        });
+        let (a, a_task, a_link, a_checkpoints, _dir) =
+            store_standby(&relay, "mach-a", older, Arc::clone(&sync), false).await;
+
+        let taken = held_fence(&wait_role(&a, |r| held_fence(r).is_some()).await).unwrap();
+
+        assert!(taken > fence, "a new fence fences the released holder out");
+        let row = relay.row();
+        assert_eq!(
+            (row.holder_machine_id.as_str(), row.released),
+            ("mach-a", false)
+        );
+        assert_eq!(row.checkpoint_id.as_deref(), Some(last.id.as_str()));
+        let acquired = a_link.acquires().pop().expect("A acquired");
+        assert_eq!(
+            (acquired.checkpoint_id.as_deref(), acquired.force),
+            (Some(last.id.as_str()), false),
+            "the recorded checkpoint, never forced"
+        );
+        assert_eq!(
+            *sync.asked.lock(),
+            vec![(last.id.clone(), Some("mach-b".to_owned()))],
+            "pulled once, from the released holder"
+        );
+        assert_eq!(
+            a_checkpoints.take_pending_import(),
+            Some((
+                last.id.clone(),
+                crate::supervisor_checkpoint::ImportKind::Handoff
+            ))
+        );
+        assert_eq!(a.state().no_holder_for(), None);
+        assert!(!a.state().no_holder_alert());
+        a_task.abort();
+    }
+
+    /// A machine whose owner stopped the hub never takes the lease, not even a released one
+    /// recording exactly its own checkpoint, and pulls nothing for it. Once the account has been
+    /// without a holder past [`NO_HOLDER_ALERT_AFTER`] it raises the no-holder alert (watched by
+    /// the owner self-check and read by `hub status`), and clears it once a machine holds the
+    /// lease again.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_stopped_standby_never_promotes_and_alerts_while_no_machine_holds_the_lease() {
+        let relay = StoreRelay::new();
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-b", Some(last.id.as_str()));
+        relay.release("mach-b", fence, &last.id);
+        let released_at = relay.now();
+        let sync = Arc::new(FakeSync {
+            serves: last.clone(),
+            asked: Mutex::new(Vec::new()),
+        });
+        let (a, a_task, a_link, a_checkpoints, _dir) =
+            store_standby(&relay, "mach-a", last.clone(), Arc::clone(&sync), true).await;
+        let mut alerts = a.state().subscribe_no_holder_alert();
+
+        tokio::time::timeout(Duration::from_secs(600), alerts.wait_for(|alert| *alert))
+            .await
+            .expect("alert raised in bounded (paused) time")
+            .expect("lease client alive");
+
+        assert!(relay.now() > released_at + NO_HOLDER_ALERT_AFTER.as_secs());
+        assert!(a
+            .state()
+            .no_holder_for()
+            .is_some_and(|none| none > NO_HOLDER_ALERT_AFTER));
+        assert!(
+            a_link.acquires().is_empty(),
+            "an owner-stopped hub never promotes"
+        );
+        assert!(a_link.queries() >= 2, "it still follows the lease");
+        assert!(
+            sync.asked.lock().is_empty(),
+            "nothing pulled for a promotion"
+        );
+        assert_eq!(
+            a_checkpoints
+                .block_reason()
+                .map(|block| block.code().to_owned())
+                .as_deref(),
+            Some("HUB_STOPPED")
+        );
+        let row = relay.row();
+        assert_eq!(
+            (row.holder_machine_id.as_str(), row.released),
+            ("mach-b", true)
+        );
+
+        // Another machine takes the lease: the alert clears on the next relay answer.
+        relay.seed("mach-c", Some(last.id.as_str()));
+        tokio::time::timeout(Duration::from_secs(600), alerts.wait_for(|alert| !*alert))
+            .await
+            .expect("alert cleared in bounded (paused) time")
+            .expect("lease client alive");
+        assert_eq!(a.state().no_holder_for(), None);
+        assert!(names_holder(&a.state().role(), "mach-c"));
+        assert!(a_link.acquires().is_empty());
+        a_task.abort();
     }
 
     /// Plan todo 12: A released the lease to B for a move, and B's import failed. B hands the

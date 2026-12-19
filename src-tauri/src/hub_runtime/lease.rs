@@ -386,8 +386,9 @@ pub(super) fn lease_status_with(
             lease.holder_machine_id = holder_machine_id;
             lease.holder_label = holder_label;
             lease.fence = fence.unwrap_or(0);
-            let ttl = std::time::Duration::from_secs(crate::account::supervisor_lease::TTL_SECS);
-            lease.no_holder_past_ttl = gate.no_holder_for().is_some_and(|unknown| unknown > ttl);
+            lease.no_holder_past_ttl = gate.no_holder_for().is_some_and(|none| {
+                none > crate::daemon::supervisor_lease_client::NO_HOLDER_ALERT_AFTER
+            });
         }
         Role::Unleased { .. } => lease.role = LeaseRole::Unleased,
     }
@@ -838,6 +839,7 @@ pub(super) async fn spawn_lease_client(
     let roles = handle.subscribe();
     let handle_roles = handle.subscribe();
     let gate_roles = handle.subscribe();
+    let no_holder = handle.state().subscribe_no_holder_alert();
     let gate: Arc<dyn LeaseGate> = Arc::new(handle);
     // The hub crate's holder predicate (chat sends, goal settles) follows this client; a
     // rebound client replaces the previous client's gate.
@@ -846,20 +848,38 @@ pub(super) async fn spawn_lease_client(
     BOOT_TASKS.track(&pairing);
     let archiving = tokio::spawn(archive_on_first_standby(roles, own_machine_id));
     BOOT_TASKS.track(&archiving);
-    let checks = tokio::spawn(self_check_on_lease_change(gate_roles));
+    let checks = tokio::spawn(self_check_on_lease_change(gate_roles, no_holder));
     BOOT_TASKS.track(&checks);
     (gate, task)
 }
 
 /// Runs the hub's start self-check again whenever the lease this machine sees changes (holder,
-/// standby under a named holder, unavailable), so the owner hears about a standby once and a
-/// promotion retracts a standby line nobody posted yet. A change before the hub is published
-/// ([`HUB_PUBLISHED`]) is kept and checked as soon as it is.
+/// standby under a named holder, unavailable, the account without a holder past
+/// [`NO_HOLDER_ALERT_AFTER`]), so the owner hears about a standby once, hears when no machine
+/// took the lease, and a promotion retracts a standby line nobody posted yet. A change before
+/// the hub is published ([`HUB_PUBLISHED`]) is kept and checked as soon as it is.
+///
+/// [`NO_HOLDER_ALERT_AFTER`]: crate::daemon::supervisor_lease_client::NO_HOLDER_ALERT_AFTER
 async fn self_check_on_lease_change(
-    roles: tokio::sync::watch::Receiver<crate::daemon::supervisor_lease_role::Role>,
+    mut roles: tokio::sync::watch::Receiver<crate::daemon::supervisor_lease_role::Role>,
+    mut no_holder: tokio::sync::watch::Receiver<bool>,
 ) {
-    ferryx_hub::lifecycle::rerun_on_change(
-        roles,
+    // One change signal from both watches; it closes (ending the rerun) with either.
+    let (changed_tx, changed) = tokio::sync::watch::channel(());
+    let forward = async move {
+        loop {
+            let open = tokio::select! {
+                changed = roles.changed() => changed.is_ok(),
+                changed = no_holder.changed() => changed.is_ok(),
+            };
+            if !open {
+                return;
+            }
+            changed_tx.send_replace(());
+        }
+    };
+    let rerun = ferryx_hub::lifecycle::rerun_on_change(
+        changed,
         HUB_PUBLISHED.subscribe(),
         || {
             let lease = lease_status(lease_gate().as_deref());
@@ -875,8 +895,8 @@ async fn self_check_on_lease_change(
                 launch.effects.self_check(&launch).await;
             }
         },
-    )
-    .await;
+    );
+    tokio::join!(forward, rerun);
 }
 
 /// Whether the hub and its launch inputs are published ([`publish_hub`]); false again once a

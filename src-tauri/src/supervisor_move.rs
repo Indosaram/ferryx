@@ -190,20 +190,29 @@ impl cp::MovePeer for PairedMovePeer<'_> {
     }
 
     async fn fetch(&self, holder: &str) -> Result<(String, Vec<u8>), MoveError> {
-        let limit = usize::try_from(ferryx_hub::checkpoint::CHECKPOINT_MAX_COMPRESSED_BYTES)
-            .unwrap_or(usize::MAX);
         let response = self
-            .request(holder, "GET", "/api/v1/supervisor/checkpoint", None, limit)
+            .request(holder, "GET", CHECKPOINT_PATH, None, checkpoint_limit())
             .await?;
-        if response.status != 200 {
-            return Err(peer_refusal(response.status, &response.body));
-        }
-        let id = response
-            .header(cp::CHECKPOINT_ID_HEADER)
-            .map(str::to_owned)
-            .unwrap_or_default();
-        Ok((id, response.body))
+        served_checkpoint(response)
     }
+}
+
+const CHECKPOINT_PATH: &str = "/api/v1/supervisor/checkpoint";
+
+fn checkpoint_limit() -> usize {
+    usize::try_from(ferryx_hub::checkpoint::CHECKPOINT_MAX_COMPRESSED_BYTES).unwrap_or(usize::MAX)
+}
+
+/// `(id, archive)` of a `GET /api/v1/supervisor/checkpoint` answer.
+fn served_checkpoint(response: HttpResponse) -> Result<(String, Vec<u8>), MoveError> {
+    if response.status != 200 {
+        return Err(peer_refusal(response.status, &response.body));
+    }
+    let id = response
+        .header(cp::CHECKPOINT_ID_HEADER)
+        .map(str::to_owned)
+        .unwrap_or_default();
+    Ok((id, response.body))
 }
 
 /// Todo 7's staged import into this machine's hub directory. `replace_local` is the owner's
@@ -506,7 +515,7 @@ pub async fn move_supervisor_here(
 /// local supervisor with another identity (only an owner's `--replace-local` move does).
 pub async fn import_pending(hub_dir: &std::path::Path) {
     let state = cp::shared();
-    let Some(id) = state.take_pending_import() else {
+    let Some((id, kind)) = state.take_pending_import() else {
         return;
     };
     let Some(dir) = cp::checkpoint_dir() else {
@@ -535,22 +544,24 @@ pub async fn import_pending(hub_dir: &std::path::Path) {
         paired,
     );
     if let Err(error) =
-        import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id).await
+        import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id, kind).await
     {
         tracing::warn!(code = %error.code, "promotion did not import the synced checkpoint: {}", error.message);
     }
 }
 
-/// Stages stored checkpoint `id` through `importer`; on success the hub reflects it.
+/// Stages stored checkpoint `id` through `importer` as `kind` (a hand-off for a clean stop's
+/// final checkpoint, see [`cp::CheckpointState::note_granted`]); on success the hub reflects it.
 async fn import_checkpoint(
     state: &cp::CheckpointState,
     store: &cp::CheckpointStore,
     importer: &dyn cp::MoveImport,
     id: &str,
+    kind: ImportKind,
 ) -> Result<(), MoveError> {
-    cp::MoveImport::import(importer, &store.path_of(id), ImportKind::Restore).await?;
+    cp::MoveImport::import(importer, &store.path_of(id), kind).await?;
     state.set_own(id);
-    tracing::info!(checkpoint = %id, "promotion imported the synced checkpoint");
+    tracing::info!(checkpoint = %id, ?kind, "promotion imported the synced checkpoint");
     Ok(())
 }
 
@@ -615,6 +626,118 @@ async fn pull_from_holder_now() -> bool {
     };
     learn_holder_identity(&store, &stored).await;
     true
+}
+
+/// Auto-promotion's pull of the checkpoint a free lease records
+/// ([`crate::daemon::supervisor_lease_client::RecordedCheckpointSync`]): over the paired
+/// encrypted channel, from the lease row's last holder (paired to on demand, as a standby pairs
+/// to its holder) and then from the other sources this machine is already paired to, so no
+/// standby pairs to every account machine. One pull at a time ([`one_pull_at_a_time`]).
+pub(crate) struct PeerCheckpointSync;
+
+#[async_trait]
+impl crate::daemon::supervisor_lease_client::RecordedCheckpointSync for PeerCheckpointSync {
+    async fn sync(
+        &self,
+        recorded: &str,
+        holder: Option<String>,
+        peers: Vec<String>,
+        me: &str,
+    ) -> Option<cp::StoredCheckpoint> {
+        one_pull_at_a_time(sync_recorded_now(recorded, holder, peers, me)).await
+    }
+}
+
+async fn sync_recorded_now(
+    recorded: &str,
+    holder: Option<String>,
+    peers: Vec<String>,
+    me: &str,
+) -> Option<cp::StoredCheckpoint> {
+    let hosts = installed_hosts()?;
+    let store = cp::CheckpointStore::new(cp::checkpoint_dir()?);
+    let now = crate::hub_runtime::unix_now();
+    if let Some(stored) = restore_newest(&store, recorded, now).await {
+        return Some(stored);
+    }
+    let paired: Vec<String> = hosts
+        .list()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|host| host.machine_id)
+        .collect();
+    let sources: Vec<String> = holder
+        .iter()
+        .cloned()
+        .chain(
+            peers
+                .into_iter()
+                .filter(|peer| paired.contains(peer) && Some(peer) != holder.as_ref()),
+        )
+        .collect();
+    let paired_hosts = holder_link::ServicePairedHosts(hosts.clone());
+    let peer = RecordedSources {
+        holder,
+        link_peer: PairedMovePeer {
+            link: &holder_link::LINK,
+            hosts: &paired_hosts,
+            account: &holder_link::AccountService,
+            channel: &hosts,
+        },
+        channel: &hosts,
+    };
+    cp::pull_recorded_from(&peer, &store, &sources, me, recorded, now).await
+}
+
+/// Where a recorded checkpoint is pulled from: the lease row's last holder through the holder
+/// link (paired to on demand, and followed, as a standby follows its holder), any other machine
+/// only over its existing pairing, so the link keeps following the holder.
+struct RecordedSources<'a> {
+    holder: Option<String>,
+    link_peer: PairedMovePeer<'a>,
+    channel: &'a dyn SecureChannel,
+}
+
+#[async_trait]
+impl cp::MovePeer for RecordedSources<'_> {
+    async fn release_to(&self, _holder: &str, _target: &str) -> Result<Option<String>, MoveError> {
+        Err(MoveError::new(
+            500,
+            "INTERNAL_ERROR",
+            "a checkpoint pull releases nothing",
+        ))
+    }
+
+    async fn fetch(&self, source: &str) -> Result<(String, Vec<u8>), MoveError> {
+        if self.holder.as_deref() == Some(source) {
+            return self.link_peer.fetch(source).await;
+        }
+        let response = self
+            .channel
+            .request(source, "GET", CHECKPOINT_PATH, None, checkpoint_limit())
+            .await
+            .map_err(peer_error)?;
+        served_checkpoint(response)
+    }
+}
+
+/// Checkpoint `id` when it is stored here already (an earlier pull), saved again so it is
+/// this machine's newest; `None` when it is not stored.
+async fn restore_newest(
+    store: &cp::CheckpointStore,
+    id: &str,
+    now: u64,
+) -> Option<cp::StoredCheckpoint> {
+    let (store, id) = (store.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let found = store.find(&id)?;
+        let bytes = std::fs::read(store.path_of(&id)).ok()?;
+        store.save(&id, &bytes, now, found.pulled).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The checkpoint a held lease (`ack`) records, stored here: found, or fetched from the holder
@@ -899,7 +1022,7 @@ mod tests {
         let (state, importer) = (CheckpointState::default(), importer(hub_dir.clone()));
 
         assert_eq!(
-            import_checkpoint(&state, &store, &importer, &id).await,
+            import_checkpoint(&state, &store, &importer, &id, ImportKind::Restore).await,
             Ok(())
         );
 
@@ -928,7 +1051,7 @@ mod tests {
             .await;
         let (state, importer) = (CheckpointState::default(), importer(hub_dir.clone()));
 
-        let error = import_checkpoint(&state, &store, &importer, &id)
+        let error = import_checkpoint(&state, &store, &importer, &id, ImportKind::Restore)
             .await
             .unwrap_err();
 
@@ -961,9 +1084,15 @@ mod tests {
             HubMoveImport::for_promotion(hub_dir.clone(), "mach-b".to_owned(), Vec::new());
         assert!(!importer.replace_local);
 
-        let error = import_checkpoint(&CheckpointState::default(), &store, &importer, &id)
-            .await
-            .unwrap_err();
+        let error = import_checkpoint(
+            &CheckpointState::default(),
+            &store,
+            &importer,
+            &id,
+            ImportKind::Restore,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(
             error.code,
