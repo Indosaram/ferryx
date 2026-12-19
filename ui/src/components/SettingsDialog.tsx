@@ -193,7 +193,7 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
             ref={backButtonRef}
             type="button"
             onClick={onClose}
-            className="no-drag mb-5 flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="no-drag mb-5 flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             <ArrowLeft className="size-3.5" />
             Back to app
