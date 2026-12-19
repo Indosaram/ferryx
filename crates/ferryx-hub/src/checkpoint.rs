@@ -592,6 +592,11 @@ async fn rewrite_copy(
         .execute(&mut *conn)
         .await?;
     }
+    // An unpinned job leaves pinned to the exporting machine: its database is the authoritative
+    // one, where unpinned rows run (see `crate::cron_pin`).
+    if let Some(machine) = own.strip_prefix(MACHINE_HOST_PREFIX) {
+        crate::cron_pin::adopt_unpinned(&mut conn, machine).await?;
+    }
     let supervisor_id = if table_exists(&mut conn, "supervisor_identity").await? {
         sqlx::query_scalar::<_, String>(
             "SELECT supervisor_id FROM supervisor_identity ORDER BY created_at LIMIT 1",

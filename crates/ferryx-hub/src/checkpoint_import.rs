@@ -853,7 +853,15 @@ async fn import_staged(
     } = options;
 
     let tmp = target_hub_dir.join(INCOMING_TMP);
-    let staged = stage_database(&unpacked.hub_db, &tmp, own_machine_id, paired, now_ts).await;
+    let staged = stage_database(
+        &unpacked.hub_db,
+        &tmp,
+        own_machine_id,
+        &unpacked.manifest.source_machine_id,
+        paired,
+        now_ts,
+    )
+    .await;
     let mapping = match staged {
         Ok(mapping) => mapping,
         Err(error) => {
@@ -999,11 +1007,14 @@ fn undo_moves(moved: &[(PathBuf, PathBuf)]) {
     }
 }
 
-/// Copies the unpacked database to `tmp` and maps its host ids there.
+/// Copies the unpacked database to `tmp` and maps its host ids there. A job the exporter left
+/// unpinned (a build from before pinning) is pinned to the machine that exported it, the one
+/// that ran it.
 async fn stage_database(
     unpacked_db: &Path,
     tmp: &Path,
     own_machine_id: &str,
+    source_machine_id: &str,
     paired: &[PairedHostMapping],
     now_ts: i64,
 ) -> Result<HostMapping, ImportError> {
@@ -1019,8 +1030,16 @@ async fn stage_database(
     .map_err(io::Error::other)??;
     let pool = open_staged(tmp).await?;
     let mapped = map_host_ids(&pool, own_machine_id, paired, now_ts).await;
+    let pinned = match source_machine_id.trim() {
+        "" => Ok(0),
+        source => match pool.acquire().await {
+            Ok(mut conn) => crate::cron_pin::adopt_unpinned(&mut conn, source).await,
+            Err(error) => Err(error),
+        },
+    };
     // The promotion seals this staged file next; no connection may keep it open.
     crate::storage::close_fully(&pool).await;
+    pinned?;
     Ok(mapped?)
 }
 
@@ -1029,17 +1048,32 @@ async fn stage_database(
 /// pool exists, so no connection of this process holds the old file. Only the daemon's
 /// [`crate::hub::Hub::open`] calls this; a process opening beside the daemon (`ferryx-cli mcp`)
 /// uses [`crate::storage::connect`] and leaves the staged file for the daemon.
+///
+/// After a swap this machine's own jobs and their runs are put back from the replaced database
+/// ([`crate::cron_pin::carry_local_jobs`]), so the import never replays or rewinds them.
 pub async fn open_with_staged_swap(
     db_path: &Path,
     now_ts: i64,
 ) -> crate::error::Result<SqlitePool> {
+    let mut replaced = None;
     if let Some(dir) = db_path.parent() {
         let dir = dir.to_owned();
-        tokio::task::spawn_blocking(move || apply_staged_swap(&dir, now_ts))
+        replaced = tokio::task::spawn_blocking(move || apply_staged_swap(&dir, now_ts))
             .await
             .map_err(|error| crate::error::HubError::message(format!("staged swap: {error}")))??;
     }
-    crate::storage::connect(db_path).await
+    let pool = crate::storage::connect(db_path).await?;
+    if let (Some(previous), Some(machine)) = (replaced, crate::cron_pin::current().machine) {
+        match crate::cron_pin::carry_local_jobs(&pool, &previous, &machine).await {
+            Ok(carried) => {
+                tracing::info!(carried, previous = %previous.display(), "this machine's cron jobs were kept across the staged swap")
+            }
+            Err(error) => {
+                tracing::warn!(%error, previous = %previous.display(), "this machine's cron jobs were not carried across the staged swap")
+            }
+        }
+    }
+    Ok(pool)
 }
 
 #[cfg(test)]
