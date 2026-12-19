@@ -9103,9 +9103,12 @@ mod thumbnail_tests {
     }
 }
 
+/// A post-approval reshow grace for screenshots lives in `browser::snapshot_source` (the shared
+/// layer above the engines), so this entry point only picks the source; see
+/// `BrowserSnapshotSource::wait_post_approval_reshow` (todo 75).
 pub async fn screenshot_browser_session<R: tauri::Runtime>(
     app: &AppHandle<R>,
-    manager: &BrowserManager,
+    manager: &std::sync::Arc<BrowserManager>,
     browser_id: &str,
     out_path: &str,
 ) -> Result<String, IpcError> {
@@ -9125,7 +9128,14 @@ pub async fn screenshot_browser_session<R: tauri::Runtime>(
         .await;
     }
     let state = manager.get_state(browser_id)?;
-    crate::browser::screenshot::take_browser_screenshot(app, &state.webview_label, out_path).await
+    crate::browser::screenshot::take_browser_screenshot_with_reshow(
+        app,
+        &state.webview_label,
+        out_path,
+        manager.clone(),
+        browser_id,
+    )
+    .await
 }
 
 /// For a target under the agent screenshot root: creates its folder owner-only and refuses it

@@ -275,6 +275,15 @@ type WatchedLoad = (Instant, String, u64);
 
 type SharedSessions = RwLock<HashMap<String, ManagedBrowserSession>>;
 
+/// Woken whenever a tab's webview visibility changes (`set_visible`, the frontend's record of
+/// showing or hiding a webview pane). Shared across manager clones so a waiter needs no manager
+/// reference; the reader re-checks the tab's own `visible` after each wake.
+pub fn browser_visibility_changed() -> &'static tokio::sync::Notify {
+    static CHANGED: std::sync::LazyLock<tokio::sync::Notify> =
+        std::sync::LazyLock::new(tokio::sync::Notify::new);
+    &CHANGED
+}
+
 /// Ends a load that never committed: `loading` off, error code `timeout`. Only the load of
 /// `generation` is touched, so a superseded load expires as a no-op without any cancellation
 /// bookkeeping.
@@ -1267,7 +1276,19 @@ impl BrowserManager {
             .get_mut(browser_id)
             .ok_or_else(|| BrowserError::NotFound(browser_id.to_string()))?;
         s.visible = visible;
+        drop(guard);
+        browser_visibility_changed().notify_waiters();
         Ok(())
+    }
+
+    /// Whether the tab's webview is currently hidden (the frontend's last `set_visible` for it).
+    /// A tab with no recorded state is treated as shown, so the visibility wait never parks on a
+    /// tab the frontend has not touched.
+    pub fn is_hidden(&self, browser_id: &str) -> bool {
+        self.sessions
+            .read()
+            .get(browser_id)
+            .is_some_and(|session| !session.visible)
     }
 
     pub fn set_zoom(&self, browser_id: &str, zoom: f64) -> Result<f64, BrowserError> {

@@ -165,12 +165,27 @@ pub trait BrowserSnapshotSource: Send + Sync {
         options: SnapshotOptions,
     ) -> Pin<Box<dyn Future<Output = Result<BrowserSnapshot, IpcError>> + Send + 'a>>;
 
+    /// Waits, within the post-approval grace, for a hidden tab to come back on screen before the
+    /// capture is issued. The approval card is a viewport occluder, so the frontend hides every
+    /// browser pane while it is up; the requester hears the answer before the closing card shows
+    /// the pane again, so a capture right after Approve can otherwise be refused `tab_hidden` on
+    /// a tab the user just saw (todo 75; todo 69 waited only inside the CEF backend). Each source
+    /// overrides this with its own tab identity and visibility signal; the default does nothing
+    /// (a source that does not name its tab cannot tell a card-hidden tab from a shown one).
+    /// Never a fixed sleep and never parked past the grace.
+    fn wait_post_approval_reshow<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {})
+    }
+
     fn take_snapshot<'a>(
         &'a self,
         webview_label: &'a str,
         options: SnapshotOptions,
     ) -> Pin<Box<dyn Future<Output = Result<BrowserSnapshot, IpcError>> + Send + 'a>> {
-        self.capture_snapshot(webview_label, options)
+        Box::pin(async move {
+            self.wait_post_approval_reshow().await;
+            self.capture_snapshot(webview_label, options).await
+        })
     }
 
     fn take_snapshot_coordinated<'a>(
@@ -361,6 +376,17 @@ pub struct TauriBrowserSnapshotSource<R: tauri::Runtime> {
     _app: AppHandle<R>,
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     timeout: Duration,
+    /// The tab's manager record and identity, for the post-approval reshow grace: a webview tab
+    /// the approval card hid waits on the manager's visibility signal (todo 75). `None` on paths
+    /// that cannot name the tab (the wait is then a no-op and a hidden tab is refused as before).
+    reshow: Option<ReshowTab>,
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Clone)]
+struct ReshowTab {
+    manager: Arc<crate::browser::BrowserManager>,
+    browser_id: String,
 }
 
 #[cfg(feature = "desktop")]
@@ -372,19 +398,72 @@ impl<R: tauri::Runtime> TauriBrowserSnapshotSource<R> {
     pub fn with_timeout(app: AppHandle<R>, timeout: Duration) -> Self {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
-            Self { app, timeout }
+            Self {
+                app,
+                timeout,
+                reshow: None,
+            }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let _ = timeout;
-            Self { _app: app }
+            Self {
+                _app: app,
+                reshow: None,
+            }
         }
+    }
+
+    /// Names the tab for the post-approval reshow grace, so a hidden webview tab waits on the
+    /// manager's visibility signal before its capture is issued (todo 75).
+    pub fn with_reshow_tab(
+        mut self,
+        manager: Arc<crate::browser::BrowserManager>,
+        browser_id: &str,
+    ) -> Self {
+        self.reshow = Some(ReshowTab {
+            manager,
+            browser_id: browser_id.to_string(),
+        });
+        self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    fn wait_for_reshow(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let Some(tab) = &self.reshow else {
+                return;
+            };
+            let Some(left) =
+                crate::browser::agent::service::approval_reshow_left(std::time::Instant::now())
+            else {
+                return;
+            };
+            let deadline = tokio::time::Instant::now() + left;
+            let signal = crate::browser::manager::browser_visibility_changed();
+            loop {
+                // Subscribe before reading, so a show between the read and the wait is not lost.
+                let changed = signal.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !tab.manager.is_hidden(&tab.browser_id) {
+                    return;
+                }
+                if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                    return;
+                }
+            }
+        })
     }
 }
 
 #[cfg(feature = "desktop")]
 #[cfg(target_os = "macos")]
 impl<R: tauri::Runtime> BrowserSnapshotSource for TauriBrowserSnapshotSource<R> {
+    fn wait_post_approval_reshow<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.wait_for_reshow()
+    }
+
     fn capture_snapshot<'a>(
         &'a self,
         webview_label: &'a str,
@@ -417,6 +496,10 @@ impl<R: tauri::Runtime> BrowserSnapshotSource for TauriBrowserSnapshotSource<R> 
 #[cfg(feature = "desktop")]
 #[cfg(target_os = "windows")]
 impl<R: tauri::Runtime> BrowserSnapshotSource for TauriBrowserSnapshotSource<R> {
+    fn wait_post_approval_reshow<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.wait_for_reshow()
+    }
+
     fn capture_snapshot<'a>(
         &'a self,
         webview_label: &'a str,
@@ -455,6 +538,10 @@ impl<R: tauri::Runtime> BrowserSnapshotSource for TauriBrowserSnapshotSource<R> 
 #[cfg(feature = "desktop")]
 #[cfg(target_os = "linux")]
 impl<R: tauri::Runtime> BrowserSnapshotSource for TauriBrowserSnapshotSource<R> {
+    fn wait_post_approval_reshow<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.wait_for_reshow()
+    }
+
     fn capture_snapshot<'a>(
         &'a self,
         webview_label: &'a str,
