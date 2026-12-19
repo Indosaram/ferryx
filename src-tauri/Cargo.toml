@@ -483,6 +483,13 @@ opt-level = 3
 [profile.dev.package.ferryx-rd-app]
 opt-level = 3
 
+# Strip DWARF debug info from third-party dependency crates in dev/test builds.
+# Dependency crates rarely need debugger symbols, and stripping them cuts Linux/macOS
+# debug binary sizes and link times dramatically while keeping `ferryx` itself at
+# `line-tables-only` below for file:line backtraces. `test` inherits this from `dev`.
+[profile.dev.package."*"]
+debug = 0
+
 # A COFF archive addresses its members with 32-bit offsets, so MSVC link.exe cannot read a
 # library past 4 GiB: it ignores it (LNK4003) and every `ferryx_lib` symbol the `ferryx` bin
 # and the integration tests use is unresolved (LNK1120). With full debug info the Windows

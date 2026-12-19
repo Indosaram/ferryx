@@ -80,7 +80,7 @@ log "installing native dependencies"
 # xz/unzip). libwebkit2gtk-4.1-dev pulls in the gtk3 headers, exactly as it does in CI.
 APT_PKGS=(
   build-essential pkg-config curl wget file git rsync unzip xz-utils jq patchelf cmake
-  clang libclang-dev
+  clang libclang-dev mold
   libwebkit2gtk-4.1-dev libxdo-dev libssl-dev
   libayatana-appindicator3-dev librsvg2-dev
   libasound2-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev
@@ -152,6 +152,28 @@ fi
 # The installers only edit shell rc files, which a non-interactive SSH session never
 # sources; put the toolchains on this script's PATH explicitly.
 export PATH="$HOME/.cargo/bin:$PATH"
+
+# 2b. Fast Linux linking (clang + mold) and sccache-friendly cargo defaults.
+CARGO_CFG="${CARGO_HOME:-$HOME/.cargo}/config.toml"
+mkdir -p "$(dirname "$CARGO_CFG")"
+if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+  if [ ! -f "$CARGO_CFG" ] || ! grep -q 'fuse-ld=mold' "$CARGO_CFG"; then
+    log "configuring fast linker (clang + mold) in $CARGO_CFG"
+    cat >> "$CARGO_CFG" <<EOF
+
+[target.$RUST_TARGET]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+[profile.dev]
+debug = "line-tables-only"
+codegen-units = 256
+
+[profile.dev.package."*"]
+debug = false
+EOF
+  fi
+fi
 
 # 3. Bun (all JS/TS work goes through bun).
 if ! command -v bun >/dev/null 2>&1; then
