@@ -4903,8 +4903,9 @@ mod tests {
         let fence = relay.seed("mach-b", Some(last.id.as_str()));
         relay.release("mach-b", fence, &last.id);
         let earlier = relay.span_since().expect("a free span");
-        let fence = relay.seed("mach-b", Some(last.id.as_str()));
-        relay.release("mach-b", fence, &last.id);
+        // Another machine's grant is a new fence, in the same relay second.
+        let fence = relay.seed("mach-c", Some(last.id.as_str()));
+        relay.release("mach-c", fence, &last.id);
         let later = relay.span_since().expect("a free span");
         assert_eq!(later.1, earlier.1, "the same relay second");
         assert_ne!(later, earlier);
@@ -4919,13 +4920,10 @@ mod tests {
         .await;
         a.state().note_no_holder_delivered(Some(earlier));
         let mut alerts = a.state().subscribe_no_holder_alert();
-        tokio::time::timeout(
-            NO_HOLDER_ALERT_AFTER * 2,
-            alerts.wait_for(|alert| *alert),
-        )
-        .await
-        .expect("alert raised in bounded (paused) time")
-        .expect("lease client alive");
+        tokio::time::timeout(NO_HOLDER_ALERT_AFTER * 2, alerts.wait_for(|alert| *alert))
+            .await
+            .expect("alert raised in bounded (paused) time")
+            .expect("lease client alive");
         assert!(
             Instant::now() >= started + NO_HOLDER_ALERT_AFTER,
             "no instant alert from a record of another span"

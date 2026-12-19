@@ -1436,7 +1436,11 @@ mod tests {
         );
         {
             let posts = transport.0.lock().unwrap();
-            assert_eq!(posts.len(), 2, "the span once, the session drop once: {posts:?}");
+            assert_eq!(
+                posts.len(),
+                2,
+                "the span once, the session drop once: {posts:?}"
+            );
         }
 
         // Undelivered and the session drops: the line stays queued for the retry.
@@ -1456,8 +1460,9 @@ mod tests {
             .filter(|(_, cancelled)| !cancelled)
             .collect();
         assert!(
-            live.iter().any(|(text, _)| text.contains("맡은 머신이 없어요")
-                || text.contains("no machine holds")),
+            live.iter()
+                .any(|(text, _)| text.contains("맡은 머신이 없어요")
+                    || text.contains("no machine holds")),
             "{live:?}"
         );
     }
