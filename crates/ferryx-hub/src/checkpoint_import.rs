@@ -1238,20 +1238,38 @@ mod tests {
         let paired = [paired("https://relay.example/host/machine-c", "machine-c")];
         // The exporter had no paired-host entry for this machine's own URL: it is local here.
         assert_eq!(
-            local_host_id("unmapped:https://relay.example/host/machine-a", "machine-a", &paired),
+            local_host_id(
+                "unmapped:https://relay.example/host/machine-a",
+                "machine-a",
+                &paired
+            ),
             Some(LOCAL_HOST_ID.to_owned())
         );
         assert_eq!(
-            local_host_id("unmapped:https://relay.example/host/machine%2Dc", "machine-a", &paired),
+            local_host_id(
+                "unmapped:https://relay.example/host/machine%2Dc",
+                "machine-a",
+                &paired
+            ),
             Some("https://relay.example/host/machine-c".to_owned())
         );
         // A machine not paired here, or a key that names no machine, stays unmapped.
         assert_eq!(
-            local_host_id("unmapped:https://relay.example/host/machine-d", "machine-a", &paired),
+            local_host_id(
+                "unmapped:https://relay.example/host/machine-d",
+                "machine-a",
+                &paired
+            ),
             None
         );
-        assert_eq!(local_host_id("unmapped:stranger", "machine-a", &paired), None);
-        assert_eq!(local_host_id("unmapped:https://relay.example/host/", "machine-a", &paired), None);
+        assert_eq!(
+            local_host_id("unmapped:stranger", "machine-a", &paired),
+            None
+        );
+        assert_eq!(
+            local_host_id("unmapped:https://relay.example/host/", "machine-a", &paired),
+            None
+        );
     }
 
     /// The hub of machine-a. Host ids are as machine-a sees them: `local`, or its paired host
