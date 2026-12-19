@@ -1,0 +1,122 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const WRAP = join(dirname(fileURLToPath(import.meta.url)), "sccache-wrap");
+
+function makeSandbox(t) {
+  const root = mkdtempSync(join(tmpdir(), "fx-sccache-wrap-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const localDir = join(root, "cache");
+  const binDir = join(root, "bin");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(localDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  const fakeCompiler = join(binDir, "fake-rustc");
+  writeFileSync(fakeCompiler, "#!/bin/sh\necho \"FAKE_RUSTC:$*\"\n", { mode: 0o755 });
+
+  return { root, stateDir, localDir, binDir, fakeCompiler };
+}
+
+test("falls back to local disk cache when S3 endpoint is unreachable", t => {
+  const { root, stateDir, localDir, fakeCompiler } = makeSandbox(t);
+  const s3Env = join(root, "s3.env");
+  writeFileSync(
+    s3Env,
+    [
+      "SCCACHE_BUCKET=sccache",
+      "SCCACHE_ENDPOINT=http://127.0.0.1:1",
+      "SCCACHE_REGION=garage",
+      "AWS_ACCESS_KEY_ID=test",
+      "AWS_SECRET_ACCESS_KEY=test",
+    ].join("\n") + "\n",
+  );
+
+  // Stub sccache that prints the effective cache mode env and succeeds on --start-server.
+  const stub = join(root, "stub-sccache");
+  writeFileSync(
+    stub,
+    [
+      "#!/bin/sh",
+      'if [ "$1" = "--start-server" ]; then exit 0; fi',
+      'echo "MODE_DIR=${SCCACHE_DIR:-NONE} MODE_BUCKET=${SCCACHE_BUCKET:-NONE} IDLE=${SCCACHE_IDLE_TIMEOUT:-NONE}"',
+      'case "$1" in --*) exit 0 ;; esac',
+      'exec "$@"',
+    ].join("\n") + "\n",
+    { mode: 0o755 },
+  );
+
+  // Pre-create the local UDS marker? No, let start-server run and check env via --show-stats first.
+  const statsRes = spawnSync("sh", [WRAP, "--show-stats"], {
+    env: {
+      ...process.env,
+      FERRYX_SCCACHE_BIN: stub,
+      FERRYX_SCCACHE_S3_ENV: s3Env,
+      FERRYX_SCCACHE_STATE_DIR: stateDir,
+      FERRYX_SCCACHE_LOCAL_DIR: localDir,
+      FERRYX_SCCACHE_PROBE_TTL: "60",
+    },
+    encoding: "utf8",
+  });
+  assert.equal(statsRes.status, 0, statsRes.stderr);
+  assert.match(statsRes.stdout, new RegExp(`MODE_DIR=${localDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(statsRes.stdout, /MODE_BUCKET=NONE/);
+  assert.match(statsRes.stdout, /IDLE=0/);
+
+  // Compiler invocation also succeeds even when stub doesn't create a real UDS socket.
+  const compileRes = spawnSync("sh", [WRAP, fakeCompiler, "-vV"], {
+    env: {
+      ...process.env,
+      FERRYX_SCCACHE_BIN: stub,
+      FERRYX_SCCACHE_S3_ENV: s3Env,
+      FERRYX_SCCACHE_STATE_DIR: stateDir,
+      FERRYX_SCCACHE_LOCAL_DIR: localDir,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(compileRes.status, 0, compileRes.stderr);
+  assert.match(compileRes.stdout, /FAKE_RUSTC:-vV/);
+});
+
+test("fails open to direct compiler execution when sccache --start-server fails", t => {
+  const { root, stateDir, localDir, fakeCompiler } = makeSandbox(t);
+  const broken = join(root, "broken-sccache");
+  writeFileSync(broken, "#!/bin/sh\necho 'server failed' >&2\nexit 2\n", { mode: 0o755 });
+
+  const res = spawnSync("sh", [WRAP, fakeCompiler, "--crate-name", "demo"], {
+    env: {
+      ...process.env,
+      FERRYX_SCCACHE_MODE: "local",
+      FERRYX_SCCACHE_BIN: broken,
+      FERRYX_SCCACHE_STATE_DIR: stateDir,
+      FERRYX_SCCACHE_LOCAL_DIR: localDir,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), "FAKE_RUSTC:--crate-name demo");
+});
+
+test("FERRYX_SCCACHE_DISABLE=1 bypasses sccache unconditionally", t => {
+  const { root, fakeCompiler } = makeSandbox(t);
+  const broken = join(root, "broken-sccache");
+  writeFileSync(broken, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+  chmodSync(broken, 0o755);
+
+  const res = spawnSync("sh", [WRAP, fakeCompiler, "-vV"], {
+    env: {
+      ...process.env,
+      FERRYX_SCCACHE_DISABLE: "1",
+      FERRYX_SCCACHE_BIN: broken,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), "FAKE_RUSTC:-vV");
+});

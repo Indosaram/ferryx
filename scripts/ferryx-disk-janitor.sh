@@ -17,6 +17,9 @@ set -uo pipefail
 CANONICAL="${FERRYX_CANONICAL_ROOT:-$HOME/code/ferryx}"
 WORKTREE_ROOT="${FERRYX_WORKTREE_ROOT:-$HOME/code/ferryx-wt}"
 TARGETS=("${FERRYX_TARGET_DIR:-$WORKTREE_ROOT/.target}" "$CANONICAL/src-tauri/target")
+for slot_t in "$WORKTREE_ROOT"/.target-slot-*; do
+  [ -d "$slot_t" ] && TARGETS+=("$slot_t")
+done
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/ferryx-janitor.log"
 DRY_RUN="${DRY_RUN:-0}"
 INCREMENTAL_MIN=$((24 * 60))
@@ -82,6 +85,14 @@ for t in "${TARGETS[@]}"; do
       recent "$d" -mmin "-$INCREMENTAL_MIN" && continue
       remove "$d" incremental
     done
+  fi
+
+  # a2) stale compiled deps/test binaries older than BUILD_MIN (3 days)
+  if [ -d "$t/debug/deps" ]; then
+    while read -r f; do
+      [ -n "$f" ] || continue
+      remove "$f" deps
+    done < <(find "$t/debug/deps" -mindepth 1 -maxdepth 1 -type f -mmin "+$BUILD_MIN" -print 2>/dev/null)
   fi
 
   # b) build units, newest 2 per crate kept. Two cargo layouts exist: the classic

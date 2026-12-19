@@ -23,6 +23,7 @@ if [ -d "$fx_prune_target" ] && command -v flock >/dev/null 2>&1 && command -v p
           -name "[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]" \
           -mmin +"$2" -exec rm -rf {} + 2>/dev/null
         find "$1/incremental" -mindepth 1 -maxdepth 1 -type d -mmin +"$2" -exec rm -rf {} + 2>/dev/null
+        find "$1/deps" -mindepth 1 -maxdepth 1 -type f -mmin +"$2" -exec rm -f {} + 2>/dev/null
         true' fx-prune "${fx_prune_lock%/.cargo-lock}" "$(( ${FERRYX_TARGET_KEEP_HOURS:-48} * 60 ))" \
         || echo "build-remote: ${fx_prune_lock%/.cargo-lock} is in use; not pruned" >&2
     done

@@ -1,17 +1,174 @@
 #!/bin/sh
-# Ferryx sccache wrapper (cargo rustc-wrapper). Loads the shared S3 cache settings,
-# isolates them from any older ~/.config/sccache/config, and sets SCCACHE_BASEDIRS to this
-# checkout's root, CARGO_HOME and $HOME so worktrees and hosts share cache keys.
-set -a
-. "$HOME/.config/sccache/s3.env"
-set +a
-export SCCACHE_CONF="$HOME/.config/sccache/s3.toml"
-unset SCCACHE_REDIS SCCACHE_REDIS_ENDPOINT SCCACHE_DIR SCCACHE_GHA_ENABLED AWS_PROFILE
-d=$PWD root=
+# Ferryx sccache wrapper (cargo rustc-wrapper).
+#
+# Modes (FERRYX_SCCACHE_MODE: auto | s3 | local, default auto):
+#   - auto: probes SCCACHE_ENDPOINT (from ~/.config/sccache/s3.env) once per TTL
+#           (default 60s). Uses S3 when reachable; otherwise falls back automatically
+#           to a local disk cache ($HOME/.cache/sccache, 30G) on its own UDS socket so
+#           a dead S3 server never hangs `rustc -vV` or breaks builds.
+#   - local: always uses local disk cache without probing S3.
+#   - s3: always uses S3 (still fails open to direct compiler exec if server startup fails).
+#
+# Fail-open guarantees:
+#   - FERRYX_SCCACHE_DISABLE=1 bypasses sccache completely.
+#   - Missing sccache binary or server startup failure falls back to `exec "$@"` for
+#     compiler invocations (management flags like --show-stats still report the error).
+
+if [ "${FERRYX_SCCACHE_DISABLE:-0}" = "1" ]; then
+  exec "$@"
+fi
+
+is_mgmt=0
+case "${1:-}" in
+  --*|-V|-h) is_mgmt=1 ;;
+esac
+
+# Locate sccache binary.
+SCCACHE_BIN="${FERRYX_SCCACHE_BIN:-}"
+if [ -z "$SCCACHE_BIN" ]; then
+  if [ -x "$HOME/.local/share/sccache/0.21.0/sccache" ]; then
+    SCCACHE_BIN="$HOME/.local/share/sccache/0.21.0/sccache"
+  else
+    SCCACHE_BIN=$(command -v sccache 2>/dev/null || true)
+  fi
+fi
+if [ -z "$SCCACHE_BIN" ] || [ ! -x "$SCCACHE_BIN" ]; then
+  if [ "$is_mgmt" = 1 ]; then
+    echo "sccache-wrap: sccache binary not found" >&2
+    exit 1
+  fi
+  exec "$@"
+fi
+
+# Isolate from stale external sccache env vars.
+unset SCCACHE_REDIS SCCACHE_REDIS_ENDPOINT SCCACHE_GHA_ENABLED AWS_PROFILE
+
+s3_env="${FERRYX_SCCACHE_S3_ENV:-$HOME/.config/sccache/s3.env}"
+s3_toml="${FERRYX_SCCACHE_S3_TOML:-$HOME/.config/sccache/s3.toml}"
+if [ -r "$s3_env" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$s3_env"
+  set +a
+fi
+
+# Keep the local sccache daemon alive across builds unless explicitly overridden.
+export SCCACHE_IDLE_TIMEOUT="${SCCACHE_IDLE_TIMEOUT:-0}"
+
+mode="${FERRYX_SCCACHE_MODE:-auto}"
+uid=$(id -u)
+tmp_base="${FERRYX_SCCACHE_STATE_DIR:-${TMPDIR:-/tmp}}"
+tmp_base="${tmp_base%/}"
+probe_file="$tmp_base/fx-sccache-s3-probe-$uid"
+probe_ttl="${FERRYX_SCCACHE_PROBE_TTL:-60}"
+
+now_epoch() {
+  date +%s
+}
+
+probe_s3_reachable() {
+  [ -n "${SCCACHE_ENDPOINT:-}" ] || return 1
+  [ -n "${SCCACHE_BUCKET:-}" ] || return 1
+  now=$(now_epoch)
+  if [ -r "$probe_file" ]; then
+    read -r cached_ts cached_ep cached_state <"$probe_file" 2>/dev/null || true
+    case "${cached_ts:-}" in
+      ''|*[!0-9]*) ;;
+      *)
+        age=$((now - cached_ts))
+        if [ "$age" -ge 0 ] && [ "$age" -lt "$probe_ttl" ] && [ "${cached_ep:-}" = "$SCCACHE_ENDPOINT" ]; then
+          [ "${cached_state:-}" = "ok" ]
+          return $?
+        fi
+        ;;
+    esac
+  fi
+
+  state="down"
+  if command -v curl >/dev/null 2>&1; then
+    code=$(curl --connect-timeout 1 --max-time 2 -s -o /dev/null -w '%{http_code}' "$SCCACHE_ENDPOINT" 2>/dev/null || true)
+    case "$code" in
+      [1-5][0-9][0-9]) state="ok" ;;
+      *) state="down" ;;
+    esac
+  fi
+  printf '%s %s %s\n' "$now" "$SCCACHE_ENDPOINT" "$state" >"${probe_file}.$$" 2>/dev/null \
+    && mv -f "${probe_file}.$$" "$probe_file" 2>/dev/null || rm -f "${probe_file}.$$" 2>/dev/null
+  [ "$state" = "ok" ]
+}
+
+use_s3=0
+case "$mode" in
+  s3)
+    [ -n "${SCCACHE_ENDPOINT:-}" ] && [ -n "${SCCACHE_BUCKET:-}" ] && use_s3=1
+    ;;
+  local)
+    use_s3=0
+    ;;
+  *)
+    if probe_s3_reachable; then
+      use_s3=1
+    fi
+    ;;
+esac
+
+if [ "$use_s3" = 1 ]; then
+  export SCCACHE_CONF="$s3_toml"
+  unset SCCACHE_DIR SCCACHE_CACHE_SIZE
+  export SCCACHE_SERVER_UDS="${FERRYX_SCCACHE_UDS:-$tmp_base/fx-sccache-$uid-s3.sock}"
+else
+  unset SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX \
+        SCCACHE_S3_USE_SSL SCCACHE_S3_NO_CREDENTIALS AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+  export SCCACHE_DIR="${FERRYX_SCCACHE_LOCAL_DIR:-$HOME/.cache/sccache}"
+  export SCCACHE_CACHE_SIZE="${FERRYX_SCCACHE_CACHE_SIZE:-30G}"
+  export SCCACHE_CONF=/dev/null
+  export SCCACHE_SERVER_UDS="${FERRYX_SCCACHE_UDS:-$tmp_base/fx-sccache-$uid-local.sock}"
+fi
+
+# Set SCCACHE_BASEDIRS to checkout root, CARGO_HOME, and $HOME so worktrees/slots share keys.
+d=$(pwd -P 2>/dev/null || printf '%s' "$PWD") root=
 while [ -n "$d" ] && [ "$d" != / ]; do
   if [ -e "$d/.git" ]; then root=$d; break; fi
   d=${d%/*}
 done
 ch=${CARGO_HOME:-$HOME/.cargo}
 export SCCACHE_BASEDIRS="${root:+$root:}$ch:$HOME"
-exec "$HOME/.local/share/sccache/0.21.0/sccache" "$@"
+export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS="${SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS:-CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH}"
+
+if [ "$is_mgmt" = 1 ]; then
+  exec "$SCCACHE_BIN" "$@"
+fi
+
+# Fail-open startup guard: if the UDS socket isn't up yet, start the server with a bounded
+# timeout. If startup fails or hangs, cache the failure for 60s and exec the compiler directly.
+down_stamp="$tmp_base/fx-sccache-down-$uid"
+if [ -r "$down_stamp" ]; then
+  read -r down_ts <"$down_stamp" 2>/dev/null || true
+  now=$(now_epoch)
+  case "${down_ts:-}" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ $((now - down_ts)) -lt "$probe_ttl" ]; then
+        exec "$@"
+      fi
+      ;;
+  esac
+fi
+
+if [ ! -S "$SCCACHE_SERVER_UDS" ]; then
+  start_ok=0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 5 "$SCCACHE_BIN" --start-server >/dev/null 2>&1 && start_ok=1
+  else
+    "$SCCACHE_BIN" --start-server >/dev/null 2>&1 && start_ok=1
+  fi
+  if [ "$start_ok" != 1 ]; then
+    # Stale socket file or wedged server; clean socket once and fail open.
+    rm -f "$SCCACHE_SERVER_UDS" 2>/dev/null || true
+    printf '%s\n' "$(now_epoch)" >"${down_stamp}.$$" 2>/dev/null \
+      && mv -f "${down_stamp}.$$" "$down_stamp" 2>/dev/null || rm -f "${down_stamp}.$$" 2>/dev/null
+    exec "$@"
+  fi
+fi
+
+exec "$SCCACHE_BIN" "$@"

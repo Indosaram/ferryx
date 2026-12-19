@@ -1175,3 +1175,25 @@ test("build-remote forwards --os to the picker and nothing otherwise", async t =
   assert.equal(empty.code, 2, `an explicit empty --os is a usage error: ${empty.err}`);
   assert.equal(existsSync(argsFile), false, "a usage error never runs the picker");
 });
+
+test("build-remote exports FERRYX_BUILD_SLOT and per-slot CARGO_TARGET_DIR", async t => {
+  const sb = remoteSandbox(t, "ok");
+  const fakeHome = join(sb.root, "home");
+  mkdirSync(join(fakeHome, "code", "ferryx-wt"), { recursive: true });
+  const sshOut = join(sb.root, "ssh-run.out");
+  // Replace stub ssh with one that executes the stdin bash script locally and captures stdout.
+  writeFileSync(
+    join(sb.root, "bin", "ssh"),
+    `#!/usr/bin/env bash\nHOME=${JSON.stringify(fakeHome)} bash -s > ${JSON.stringify(sshOut)} 2>&1\ncat ${JSON.stringify(sshOut)}\n`,
+    { mode: 0o755 },
+  );
+  const r = await sb.invoke(
+    { HOME: fakeHome, CARGO_TARGET_DIR: "", FERRYX_SHARED_TARGET: "" },
+    [],
+    ["s", "--", "sh", "-c", 'printf "slot=%s claim=%s target=%s\\n" "$FERRYX_BUILD_SLOT" "$FERRYX_BUILD_CLAIM" "$CARGO_TARGET_DIR"'],
+  );
+  assert.equal(r.code, 0, r.err);
+  const out = readFileSync(sshOut, "utf8");
+  assert.match(out, /slot=1 claim=stubhost target=.*\/code\/ferryx-wt\/\.target-slot-1/);
+});
+

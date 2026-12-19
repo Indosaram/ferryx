@@ -140,9 +140,29 @@ fx_claim_owned_by "$claim" "$owner" || {
   exit 5
 }
 
+case "$claim" in
+  *@*) build_slot=${claim##*@} ;;
+  *)   build_slot=1 ;;
+esac
+
+slot_env=$(printf 'export FERRYX_BUILD_HOST=%s FERRYX_BUILD_CLAIM=%s FERRYX_BUILD_SLOT=%s\n' \
+  "$(fx_shquote "$host")" "$(fx_shquote "$claim")" "$(fx_shquote "$build_slot")")
+slot_env="$slot_env
+if [ -z \"\${CARGO_TARGET_DIR:-}\" ] && [ \"\${FERRYX_SLOT_TARGET:-1}\" != \"0\" ]; then
+  if [ -d \"\$HOME/code/ferryx-wt\" ]; then
+    export CARGO_TARGET_DIR=\"\$HOME/code/ferryx-wt/.target-slot-\$FERRYX_BUILD_SLOT\"
+  elif [ -d \"\$HOME/code/project/ferryx-wt\" ]; then
+    export CARGO_TARGET_DIR=\"\$HOME/code/project/ferryx-wt/.target-slot-\$FERRYX_BUILD_SLOT\"
+  fi
+fi
+if [ -n \"\${CARGO_TARGET_DIR:-}\" ] && [ -z \"\${FERRYX_SHARED_TARGET:-}\" ]; then
+  export FERRYX_SHARED_TARGET=\"\$CARGO_TARGET_DIR\"
+fi"
+
 quoted=$(fx_quote_argv "$@")
-echo "build-remote: $host ($transport) <- $quoted" >&2
-quoted="$prune_target
+echo "build-remote: $host ($transport, slot $build_slot) <- $quoted" >&2
+quoted="$slot_env
+$prune_target
 $quoted"
 # What every shell transport runs on the host: the command under this claim's heartbeat.
 run=$(fx_remote_run_script "$claim" "$quoted")

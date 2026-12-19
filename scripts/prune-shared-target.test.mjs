@@ -28,6 +28,13 @@ function target(t) {
     oldIncremental: dir("incremental/ferryx_lib-1abc", true),
     freshIncremental: dir("incremental/ferryx_lib-2def", false),
   };
+  const depsDir = join(profile, "deps");
+  mkdirSync(depsDir, { recursive: true });
+  paths.oldDep = join(depsDir, "ferryx_lib-0123456789abcdef");
+  paths.freshDep = join(depsDir, "ferryx_lib-fedcba9876543210");
+  writeFileSync(paths.oldDep, "old");
+  utimesSync(paths.oldDep, OLD, OLD);
+  writeFileSync(paths.freshDep, "fresh");
   writeFileSync(join(profile, ".cargo-lock"), "");
   const bin = join(root, "bin");
   mkdirSync(bin);
@@ -47,8 +54,10 @@ test("prunes old hash directories and incremental sessions, nothing else", { ski
   assert.equal(r.status, 0, r.stderr);
   assert.equal(existsSync(paths.oldHash), false);
   assert.equal(existsSync(paths.oldIncremental), false);
+  assert.equal(existsSync(paths.oldDep), false);
   assert.equal(existsSync(paths.freshHash), true);
   assert.equal(existsSync(paths.freshIncremental), true);
+  assert.equal(existsSync(paths.freshDep), true);
   assert.equal(existsSync(paths.legacyOut), true, "an older layout's build-script output is never matched");
 });
 
