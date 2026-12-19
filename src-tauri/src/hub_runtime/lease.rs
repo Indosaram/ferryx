@@ -1434,17 +1434,23 @@ mod no_holder_status_tests {
                 },
             )
         });
-        tokio::time::timeout(std::time::Duration::from_secs(60), delivered.wait_for(|n| *n == 1))
-            .await
-            .expect("the older line settles")
-            .expect("retry alive");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            delivered.wait_for(|n| *n == 1),
+        )
+        .await
+        .expect("the older line settles")
+        .expect("retry alive");
 
         let start = tokio::time::Instant::now();
         line.send_replace(Some(7));
-        tokio::time::timeout(std::time::Duration::from_secs(600), delivered.wait_for(|n| *n == 2))
-            .await
-            .expect("delivered in bounded (paused) time")
-            .expect("retry alive");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            delivered.wait_for(|n| *n == 2),
+        )
+        .await
+        .expect("delivered in bounded (paused) time")
+        .expect("retry alive");
         let tries: Vec<_> = attempts
             .lock()
             .unwrap()
@@ -1463,10 +1469,13 @@ mod no_holder_status_tests {
         );
 
         line.send_replace(Some(9));
-        tokio::time::timeout(std::time::Duration::from_secs(600), delivered.wait_for(|n| *n == 3))
-            .await
-            .expect("delivered again in bounded (paused) time")
-            .expect("retry alive");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            delivered.wait_for(|n| *n == 3),
+        )
+        .await
+        .expect("delivered again in bounded (paused) time")
+        .expect("retry alive");
         assert_eq!(attempts.lock().unwrap().len(), 5);
         drop(client);
         retry.await.expect("the retry ends with the lease client");
@@ -1509,7 +1518,12 @@ mod no_holder_status_tests {
         let secrets = home_dir.join(".ferryx/hub/secrets/slack-bot-token");
         let none = |_: &str| None::<String>;
         let no_file = |_: &std::path::Path| None::<String>;
-        assert!(!slack_delivery_set_locally(none, no_file, Some(home_dir), false));
+        assert!(!slack_delivery_set_locally(
+            none,
+            no_file,
+            Some(home_dir),
+            false
+        ));
         assert!(
             slack_delivery_set_locally(
                 none,
@@ -1531,7 +1545,12 @@ mod no_holder_status_tests {
             Some(home_dir),
             false
         ));
-        assert!(slack_delivery_set_locally(none, no_file, Some(home_dir), true));
+        assert!(slack_delivery_set_locally(
+            none,
+            no_file,
+            Some(home_dir),
+            true
+        ));
 
         let empty = SessionKey::new("slack", None::<String>, "", None::<String>, "");
         let home = home_with_fallback(empty.clone(), &checkpoint);
