@@ -68,6 +68,40 @@ describe("BrowserAgentApprovalCard", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
+  it("shows a request the change event never delivered", async () => {
+    // F3 r3b todo 76: the mounted card read an empty overview, the grant request was added
+    // afterwards and its change event never reached the listener (a webview (re)load raced
+    // the emit). The card must not stay blind until the next event it happens to hear: any
+    // later wake-up re-reads the authoritative overview, so a request the event stream
+    // missed still renders. The backend here models the missed emit exactly: the listener
+    // fires, but the overview already holds the request the missed event carried.
+    backend([]);
+    render(<BrowserAgentApprovalCard />);
+    await vi.waitFor(() => expect(agent.onBrowserAgentApprovals).toHaveBeenCalled());
+    expect(screen.queryByTestId("browser-agent-approval")).toBeNull();
+
+    backend([grant]);
+    await act(async () => {
+      agent.listener?.([]);
+    });
+    expect(await screen.findByText("Let qa-a use http://127.0.0.1:18761?")).toBeInTheDocument();
+  });
+
+  it("drops a card whose request the backend no longer holds", async () => {
+    // The same re-read keeps the list honest the other way: a card whose request expired or
+    // was answered elsewhere disappears on the next wake-up even when its removal event was
+    // the one that got lost.
+    backend([grant]);
+    render(<BrowserAgentApprovalCard />);
+    expect(await screen.findByText("Let qa-a use http://127.0.0.1:18761?")).toBeInTheDocument();
+
+    backend([]);
+    await act(async () => {
+      agent.listener?.([grant]);
+    });
+    await vi.waitFor(() => expect(screen.queryByTestId("browser-agent-approval")).toBeNull());
+  });
+
   it("allows a pairing once", async () => {
     backend([pairing]);
     render(<BrowserAgentApprovalCard />);

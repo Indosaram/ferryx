@@ -189,7 +189,11 @@ impl SocketTransport {
         Ok(auth)
     }
 
-    /// Holds presence for `auth`'s controller, replacing one held for another controller.
+    /// Holds presence for `auth`'s controller, replacing one held for another controller. The
+    /// holder retries registration until the process ends, so a transport whose holder is gone
+    /// is only possible before its first request or after an abort; either way the next
+    /// request re-arms it, and one transient failure at startup cannot leave the adapter
+    /// unannounced for its whole lifetime (F3 r3b, todo 76).
     fn attend(&self, auth: &ControllerAuth) {
         let mut presence = self
             .presence
