@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -11,6 +11,7 @@ import {
   Mic,
   Palette,
   Radio,
+  Search,
   Settings2,
   Shield,
   TerminalSquare,
@@ -87,10 +88,8 @@ function sanitizeSectionId(candidate: unknown): SectionId {
   return "general";
 }
 
-function resolveInitialSection(candidate: unknown, signedIn: boolean): SectionId {
-  const section = sanitizeSectionId(candidate);
-  if (section === "plan" && !signedIn) return "general";
-  return section;
+function resolveInitialSection(candidate: unknown): SectionId {
+  return sanitizeSectionId(candidate);
 }
 
 interface PlanAuth {
@@ -109,10 +108,27 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
   const [planUnavailable, setPlanUnavailable] = useState(false);
   const planAvailable = planAuth.token !== null && !planUnavailable;
   const [section, setSection] = useState<SectionId>(() =>
-    resolveInitialSection(initialSection, planAuth.token !== null),
+    resolveInitialSection(initialSection),
   );
   const isMac = isMacShortcutPlatform();
   const advancedFeatures = useAdvancedFeatures();
+  const [navQuery, setNavQuery] = useState("");
+  const isNavItemDisabled = useCallback(
+    (id: SectionId) =>
+      ((id === "browser" || id === "notifications") && !advancedFeatures) || (id === "plan" && !planAvailable),
+    [advancedFeatures, planAvailable],
+  );
+  const filteredNavGroups = useMemo(() => {
+    const query = navQuery.trim().toLowerCase();
+    if (!query) return NAV_GROUPS;
+    return NAV_GROUPS.map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (item) =>
+          item.label.toLowerCase().includes(query) || item.keywords.includes(query),
+      ),
+    })).filter((group) => group.items.length > 0);
+  }, [navQuery]);
   const { overrides: shortcutOverrides, setOverride: setShortcutOverride, resetOverrides: resetShortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset, setPreset: setShortcutPreset } = useShortcutPreset(isMac);
   const backButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -193,30 +209,44 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
             ref={backButtonRef}
             type="button"
             onClick={onClose}
-            className="no-drag mb-5 flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="no-drag mb-4 flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             <ArrowLeft className="size-3.5" />
             Back to app
           </button>
-          <nav aria-label="Settings sections" className="space-y-px">
-            <NavButton active={section === "general"} icon={<Settings2 />} label="General" onClick={() => setSection("general")} />
-            <NavButton active={section === "appearance"} icon={<Palette />} label="Appearance" onClick={() => setSection("appearance")} />
-            <NavButton active={section === "terminal"} icon={<TerminalSquare />} label="Terminal" onClick={() => setSection("terminal")} />
-            <NavButton active={section === "shortcuts"} icon={<Keyboard />} label="Keyboard Shortcuts" onClick={() => setSection("shortcuts")} />
-            <NavButton active={section === "chat"} icon={<MessageSquare />} label="Chat" onClick={() => setSection("chat")} />
-            <NavButton active={section === "agents"} icon={<Bot />} label="Agents" onClick={() => setSection("agents")} />
-            <NavButton active={section === "vault"} icon={<KeyRound />} label="Vault" onClick={() => setSection("vault")} />
-            {advancedFeatures ? (
-              <>
-                <NavButton active={section === "browser"} icon={<Globe />} label="Browser" onClick={() => setSection("browser")} />
-                <NavButton active={section === "notifications"} icon={<Bell />} label="Notifications" onClick={() => setSection("notifications")} />
-              </>
-            ) : null}
-            <NavButton active={section === "permissions"} icon={<Shield />} label="Permissions" onClick={() => setSection("permissions")} />
-            <NavButton active={section === "voice"} icon={<Mic />} label="Voice" onClick={() => setSection("voice")} />
-            <NavButton active={section === "remote"} icon={<Radio />} label="Remote" onClick={() => setSection("remote")} />
-            {planAvailable ? (
-              <NavButton active={section === "plan"} icon={<CreditCard />} label="Plan" onClick={() => setSection("plan")} />
+          <div className="mb-3 flex h-8 items-center gap-2 rounded-md border border-input bg-card px-2.5 text-muted-foreground">
+            <Search className="size-3.5 shrink-0" />
+            <input
+              type="search"
+              value={navQuery}
+              onChange={(event) => setNavQuery(event.target.value)}
+              placeholder="Search"
+              aria-label="Search settings"
+              className="w-full bg-transparent text-[12.5px] text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
+            />
+          </div>
+          <nav aria-label="Settings sections" className="space-y-px overflow-y-auto">
+            {filteredNavGroups.map((group) => (
+              <div key={group.heading}>
+                <NavCategoryHeading>{group.heading}</NavCategoryHeading>
+                {group.items.map((item) => (
+                  <NavButton
+                    key={item.id}
+                    active={section === item.id}
+                    disabled={isNavItemDisabled(item.id)}
+                    icon={<item.icon />}
+                    iconClass={item.iconClass}
+                    label={item.label}
+                    sub={item.sub}
+                    onClick={() => setSection(item.id)}
+                  />
+                ))}
+              </div>
+            ))}
+            {filteredNavGroups.length === 0 ? (
+              <div className="py-8 text-center text-[12px] text-muted-foreground">
+                No settings matching &quot;{navQuery}&quot;.
+              </div>
             ) : null}
           </nav>
         </div>
@@ -306,28 +336,115 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
   );
 }
 
+interface NavItem {
+  id: SectionId;
+  label: string;
+  icon: ComponentType<{ className?: string }>;
+  iconClass: string;
+  /** One-line hint under the label, mirroring the section's purpose. */
+  sub: string;
+  keywords: string;
+}
+
+interface NavGroup {
+  heading: string;
+  items: NavItem[];
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    heading: "Workspace",
+    items: [
+      { id: "general", label: "General", icon: Settings2, iconClass: "bg-status-idle", sub: "Startup, tabs, updates", keywords: "general startup tab sidebar behavior update cli" },
+      { id: "appearance", label: "Appearance", icon: Palette, iconClass: "bg-accent", sub: "Theme and colors", keywords: "appearance theme color dark light t3code" },
+      { id: "terminal", label: "Terminal", icon: TerminalSquare, iconClass: "bg-status-success", sub: "Font, shell, scrollback", keywords: "terminal font shell scrollback ghostty" },
+      { id: "shortcuts", label: "Keyboard Shortcuts", icon: Keyboard, iconClass: "bg-muted-foreground", sub: "Modifier chords", keywords: "keyboard shortcuts hotkey keybinding chord" },
+    ],
+  },
+  {
+    heading: "Agents",
+    items: [
+      { id: "chat", label: "Chat", icon: MessageSquare, iconClass: "bg-status-working", sub: "Tool calls, math", keywords: "chat display tool calls math screen reader" },
+      { id: "agents", label: "Agents", icon: Bot, iconClass: "bg-primary", sub: "Defaults and installs", keywords: "agents cli codex claude default supervisor" },
+      { id: "voice", label: "Voice", icon: Mic, iconClass: "bg-status-warning", sub: "Dictation provider", keywords: "voice dictation speech api key realtime" },
+    ],
+  },
+  {
+    heading: "Connections",
+    items: [
+      { id: "remote", label: "Remote", icon: Radio, iconClass: "bg-status-working", sub: "Machines and pairing", keywords: "remote machine ssh pairing discovered tailscale" },
+      { id: "browser", label: "Browser", icon: Globe, iconClass: "bg-accent", sub: "Engine and extensions", keywords: "browser engine default extensions passwords sync site" },
+      { id: "notifications", label: "Notifications", icon: Bell, iconClass: "bg-destructive", sub: "Sounds and alerts", keywords: "notifications sound volume bell alert" },
+    ],
+  },
+  {
+    heading: "Account",
+    items: [
+      { id: "plan", label: "Plan", icon: CreditCard, iconClass: "bg-status-success", sub: "Usage and billing", keywords: "plan usage billing subscription account" },
+      { id: "vault", label: "Vault", icon: KeyRound, iconClass: "bg-status-warning", sub: "Secrets and keys", keywords: "vault secrets keys devices audit mcp" },
+      { id: "permissions", label: "Permissions", icon: Shield, iconClass: "bg-status-idle", sub: "OS access", keywords: "permissions screen recording accessibility microphone" },
+    ],
+  },
+];
+
+function NavCategoryHeading({ children }: { children: ReactNode }) {
+  return (
+    <h3 className="mb-1 mt-5 px-2.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground first:mt-0">
+      {children}
+    </h3>
+  );
+}
+
 function NavButton({
   active,
+  disabled,
   icon,
+  iconClass,
   label,
+  sub,
   onClick,
 }: {
   active: boolean;
-  icon: React.ReactNode;
+  disabled?: boolean;
+  icon: ReactNode;
+  iconClass?: string;
   label: string;
+  sub: string;
   onClick: () => void;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       aria-current={active ? "page" : undefined}
-      className={`no-drag flex h-[38px] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] transition-colors ${
-        active ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+      aria-label={label}
+      title={disabled ? `${label} is not available yet` : undefined}
+      className={`no-drag flex min-h-[46px] w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors ${
+        active
+          ? "bg-accent"
+          : disabled
+            ? "cursor-not-allowed"
+            : "hover:bg-accent/60"
       }`}
     >
-      <span className="[&>svg]:size-4">{icon}</span>
-      {label}
+      <span className={`flex size-[24px] shrink-0 items-center justify-center rounded-[6px] text-white ${disabled ? "opacity-40 saturate-0" : ""} ${iconClass ?? ""} [&>svg]:size-[14px]`}>
+        {icon}
+      </span>
+      <span className="min-w-0">
+        <span className={`block truncate text-[13px] leading-[16px] ${
+          active
+            ? "font-medium text-foreground"
+            : disabled
+              ? "text-muted-foreground/60"
+              : "text-foreground"
+        }`}>
+          {label}
+        </span>
+        <span className={`block truncate text-[12px] leading-[14px] ${disabled ? "text-muted-foreground/60" : "text-muted-foreground"}`}>
+          {sub}
+        </span>
+      </span>
     </button>
   );
 }
