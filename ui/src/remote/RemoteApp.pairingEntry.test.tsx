@@ -2,10 +2,10 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteApp } from "./RemoteApp";
-import { isDefaultRelayOrigin, RELAY_PAIRING_INCOMPLETE, servesAccountApi } from "./PairingPage";
+import { isDefaultRelayOrigin, RELAY_CODE_UNKNOWN, RELAY_PAIRING_INCOMPLETE, servesAccountApi } from "./PairingPage";
 import { DEFAULT_RELAY_ORIGIN } from "../lib/pairedHostInventory";
 import { remoteHostKey, remoteHostStore } from "../state/remoteHostStore";
-import { clearStoredAccountSessionToken } from "./accountSession";
+import { clearStoredAccountSessionToken, setStoredAccountOrigin } from "./accountSession";
 
 /** The gateway's structured pair-exchange refusal (src-tauri/src/remote/server.rs pairing_failure). */
 function refusal(status: number, code: string, remainingAttempts: number): Response {
@@ -35,6 +35,69 @@ describe("RemoteApp pairing entry", () => {
     localStorage.clear();
     window.history.replaceState(null, "", "/");
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("the mobile app's code from sign-in goes to the relay and pairs the computer that registered it", async () => {
+    // Given the native mobile app, whose page origin is not a Ferryx gateway
+    vi.stubEnv("VITE_FERRYX_MOBILE", "1");
+    window.history.replaceState(null, "", "/");
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).includes("/api/v1/pair/exchange")) {
+        return Response.json({ token: "relay-token", machineId: "m-7", displayName: "Desk" });
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await act(async () => { render(<RemoteApp />); });
+
+    // When the person chooses to pair with a code and submits it
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair with a code instead" })); });
+    await submitCode("482913");
+
+    // Then the relay looks the code up, and the host is stored as that relay's machine
+    const exchanges = fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/v1/pair/exchange"));
+    expect(exchanges.map(([url]) => String(url))).toEqual([`${DEFAULT_RELAY_ORIGIN}/api/v1/pair/exchange`]);
+    const key = remoteHostKey(DEFAULT_RELAY_ORIGIN, "m-7");
+    const state = remoteHostStore.getState();
+    expect(state.activeHostId).toBe(key);
+    expect(state.hosts[key]).toMatchObject({ machineId: "m-7", relayOrigin: DEFAULT_RELAY_ORIGIN, deviceToken: "relay-token" });
+    expect(localStorage.getItem(`ferryx_remote_token_local:${window.location.origin}`)).toBeNull();
+  });
+
+  it("the mobile app pairs through the relay the person configured, not the product default", async () => {
+    // Given the mobile app pointed at a self-hosted relay
+    vi.stubEnv("VITE_FERRYX_MOBILE", "1");
+    setStoredAccountOrigin("https://relay.example.com");
+    window.history.replaceState(null, "", "/pair");
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).includes("/api/v1/pair/exchange")) return Response.json({ token: "tok", machineId: "m-2" });
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await act(async () => { render(<RemoteApp />); });
+
+    // When a code is submitted
+    await submitCode("482913");
+
+    // Then it goes to that relay, and the host is stored under it
+    expect(fetchMock).toHaveBeenCalledWith("https://relay.example.com/api/v1/pair/exchange", expect.objectContaining({ method: "POST" }));
+    await waitFor(() => expect(remoteHostStore.getState().activeHostId).toBe(remoteHostKey("https://relay.example.com", "m-2")));
+  });
+
+  it("a code the relay has no computer for says to check Remote access on the computer", async () => {
+    // Given the mobile app, and a relay that holds no registration for the code (its bodyless 404)
+    vi.stubEnv("VITE_FERRYX_MOBILE", "1");
+    window.history.replaceState(null, "", "/pair");
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => new Response(null, { status: 404 })));
+    await act(async () => { render(<RemoteApp />); });
+
+    // When a code is submitted
+    await submitCode("482913");
+
+    // Then the refusal points at the computer's Remote access, and nothing is stored
+    expect(await screen.findByRole("alert")).toHaveTextContent(RELAY_CODE_UNKNOWN);
+    expect(Object.keys(remoteHostStore.getState().hosts)).toEqual([]);
   });
 
   it("a signed-out phone opening /pair reaches the pairing page, not account sign-in", async () => {

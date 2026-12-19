@@ -51,6 +51,9 @@ export class PairingCompletionError extends Error {
   }
 }
 
+export const RELAY_CODE_UNKNOWN =
+  "That code didn't work. Check that Remote access is on in Ferryx on your computer, then get a new code.";
+
 export const RELAY_PAIRING_INCOMPLETE =
   "That code paired, but the relay didn't say which computer it belongs to. Get a new code from Ferryx on your computer and try again.";
 
@@ -76,6 +79,9 @@ function pairingRefusalMessage(status: number, code: string | null, remaining: n
     return "Too many attempts. Wait a minute, then get a new code from Ferryx on your computer.";
   }
   if (code === "PIN_EXPIRED") return "This code expired. Get a new code from Ferryx on your computer.";
+  // Only the relay answers 404: no computer registered this code with it, which is also what a
+  // computer with Remote access off (a code that only works on its own network) looks like.
+  if (status === 404) return RELAY_CODE_UNKNOWN;
   if (code === "INVALID_PIN" && remaining !== null) {
     return `Wrong code. ${remaining} ${remaining === 1 ? "attempt" : "attempts"} left.`;
   }

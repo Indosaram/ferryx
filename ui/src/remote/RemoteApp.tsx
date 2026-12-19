@@ -309,6 +309,7 @@ import {
   clearCarPlayCredentials,
   clearNativeMachineAttachPin,
   deleteAccount,
+  getConfiguredAccountOrigin,
   writeCarPlayCredentials,
 } from "./accountSession";
 import { paneSupervision } from "../lib/supervisorModel";
@@ -1895,9 +1896,11 @@ export const RemoteApp: React.FC = () => {
     return <ApprovePage relayUrl={window.location.origin} />;
   }
   if (pairRoute) {
-    const origin = window.location.origin;
-    // The desktop marks a relay link; a relay reaches the machine only under /host/<machineId>.
-    const viaRelay = pageIsRelay;
+    /* The native companion's page (tauri://localhost, a local preview) is never a gateway: its
+       code goes to the relay, which finds the machine that registered it (relay_server.rs
+       claim_pairing). A relay page exchanges at its own origin, a direct gateway page too. */
+    const viaRelay = pageIsRelay || isMobileCompanion();
+    const origin = !pageIsRelay && isMobileCompanion() ? getConfiguredAccountOrigin() : window.location.origin;
     return (
       <PairingPage
         transportUrl={origin}
