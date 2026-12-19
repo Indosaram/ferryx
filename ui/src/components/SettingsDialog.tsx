@@ -440,7 +440,7 @@ function NavButton({
         }`}>
           {label}
         </span>
-        <span className={`block truncate text-[11px] leading-[14px] ${disabled ? "text-muted-foreground/40" : "text-muted-foreground/70"}`}>
+        <span className={`block truncate text-[12px] leading-[14px] ${disabled ? "text-muted-foreground/60" : "text-muted-foreground"}`}>
           {sub}
         </span>
       </span>
