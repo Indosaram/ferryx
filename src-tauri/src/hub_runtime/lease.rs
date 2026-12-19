@@ -1108,7 +1108,7 @@ mod no_holder_status_tests {
         let long = Some(crate::daemon::supervisor_lease_client::NO_HOLDER_ALERT_AFTER * 10);
         let status = |gate: Standby| {
             lease_status_with(
-                Some(&gate),
+                Some(&gate as &dyn LeaseGate),
                 crate::supervisor_checkpoint::PromotionStatus {
                     block_code: None,
                     block_reason: None,

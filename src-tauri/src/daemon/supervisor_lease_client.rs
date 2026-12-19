@@ -3103,7 +3103,10 @@ mod tests {
         *secs.lock() = 30 + 10 * NO_HOLDER_ALERT_AFTER.as_secs();
         state.refresh_no_holder();
         assert_eq!(state.no_holder_for(), None);
-        assert!(!state.no_holder_alert(), "an unreachable relay never alerts");
+        assert!(
+            !state.no_holder_alert(),
+            "an unreachable relay never alerts"
+        );
         state.note_ack(&free_ack("mach-b"));
         assert_eq!(state.no_holder_for(), None, "a late answer after the close");
 
@@ -3153,7 +3156,11 @@ mod tests {
             Some(NO_HOLDER_ALERT_AFTER + NO_HOLDER_REPORTER_FALLBACK)
         );
         state.inner.checkpoints.set_hub_stopped(true);
-        assert_eq!(state.alert_after(), None, "an owner-stopped hub never alerts");
+        assert_eq!(
+            state.alert_after(),
+            None,
+            "an owner-stopped hub never alerts"
+        );
     }
 
     #[test]
@@ -4158,7 +4165,10 @@ mod tests {
     }
 
     impl FakeSync {
-        fn new(serves: crate::supervisor_checkpoint::StoredCheckpoint, delay: Duration) -> Arc<Self> {
+        fn new(
+            serves: crate::supervisor_checkpoint::StoredCheckpoint,
+            delay: Duration,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 serves,
                 delay,
@@ -4343,9 +4353,14 @@ mod tests {
         relay.release("mach-b", fence, &last.id);
         let started = Instant::now();
         let sync = FakeSync::new(checkpoint('x', true), Duration::ZERO);
-        let (a, a_task, a_link, _, _dir) =
-            store_standby(&relay, "mach-a", checkpoint('o', true), Arc::clone(&sync), false)
-                .await;
+        let (a, a_task, a_link, _, _dir) = store_standby(
+            &relay,
+            "mach-a",
+            checkpoint('o', true),
+            Arc::clone(&sync),
+            false,
+        )
+        .await;
         let mut alerts = a.state().subscribe_no_holder_alert();
 
         tokio::time::timeout(Duration::from_secs(600), alerts.wait_for(|alert| *alert))
@@ -4436,7 +4451,10 @@ mod tests {
         let (a, a_task, a_link, _, _dir) =
             store_standby(&relay, "mach-a", checkpoint('o', true), sync, false).await;
         wait_role(&a, |r| names_holder(r, "mach-b")).await;
-        assert!(a.state().no_holder_for().is_some(), "the relay shows it free");
+        assert!(
+            a.state().no_holder_for().is_some(),
+            "the relay shows it free"
+        );
         assert_eq!(a.state().unavailable(), None);
         let mut alerts = a.state().subscribe_no_holder_alert();
 
@@ -4480,9 +4498,14 @@ mod tests {
             checkpoint('x', true),
             RECORDED_SYNC_RETRY + Duration::from_secs(30),
         );
-        let (_a, a_task, _, _, _dir) =
-            store_standby(&relay, "mach-a", checkpoint('o', true), Arc::clone(&sync), false)
-                .await;
+        let (_a, a_task, _, _, _dir) = store_standby(
+            &relay,
+            "mach-a",
+            checkpoint('o', true),
+            Arc::clone(&sync),
+            false,
+        )
+        .await;
         let mut pulls = sync.pulls.subscribe();
 
         let pulls = tokio::time::timeout(
