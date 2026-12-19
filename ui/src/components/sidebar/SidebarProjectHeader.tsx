@@ -1,15 +1,27 @@
-import { ChevronRight, Folder, MoreHorizontal, Plus } from "lucide-react";
+import { ChevronRight, MoreHorizontal, Plus } from "lucide-react";
 import type { MouseEvent } from "react";
 
 import { cn } from "../../lib/cn";
+import { monogramLetters, monogramToneFor, type MonogramTone } from "../../lib/gitRemoteOwner";
 import { IconButton } from "../ui/IconButton";
 import type { ProjectSlot } from "./sidebarSlots";
 import { SidebarStateSlot } from "./SidebarStateSlot";
 import type { SidebarDensity } from "./SidebarWorktreeRow";
 
+const MONOGRAM_TONE_CLASS: Record<MonogramTone, string> = {
+  accent: "bg-accent text-accent-foreground",
+  primary: "bg-primary text-primary-foreground",
+  "status-success": "bg-status-success text-status-success-foreground",
+  "status-warning": "bg-status-warning text-status-warning-foreground",
+  destructive: "bg-destructive text-destructive-foreground",
+  "status-idle": "bg-status-idle text-status-idle-foreground",
+};
+
 export type SidebarProjectHeaderProps = {
   readonly label: string;
   readonly title?: string;
+  /** Git remote owner (org or user) shown under the label; null for local-only projects. */
+  readonly owner?: string | null;
   readonly expanded: boolean;
   readonly active: boolean;
   readonly slot: ProjectSlot;
@@ -33,6 +45,7 @@ const stopPointer = (event: { stopPropagation: () => void }) => event.stopPropag
 export function SidebarProjectHeader({
   label,
   title,
+  owner = null,
   expanded,
   active,
   slot,
@@ -48,6 +61,8 @@ export function SidebarProjectHeader({
   slotAriaLabel,
 }: SidebarProjectHeaderProps) {
   const touch = density === "touch";
+  const monogram = monogramLetters(label);
+  const tone = MONOGRAM_TONE_CLASS[monogramToneFor(label)];
   const hoverAction = cn(touch ? "size-11" : "size-5", touch ? null : "opacity-0 transition-opacity focus-visible:opacity-100 group-hover/project:opacity-100");
   const slotElement = slot.kind === "none" ? null : (
     <SidebarStateSlot
@@ -98,8 +113,21 @@ export function SidebarProjectHeader({
           touch ? "min-h-11 text-sm" : "text-[12px]",
         )}
       >
-        <Folder data-slot="project-monogram" className={cn(touch ? "size-4" : "size-3.5", "shrink-0")} />
-        <span className="min-w-0 flex-1 truncate">{label}</span>
+        <span
+          data-slot="project-monogram"
+          aria-hidden="true"
+          className={cn(
+            "flex shrink-0 items-center justify-center rounded-[5px] font-semibold leading-none",
+            touch ? "size-5 text-[11px]" : "size-[18px] text-[10px]",
+            tone,
+          )}
+        >
+          {monogram}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className={cn("block truncate", owner ? "leading-[1.2]" : "leading-normal")}>{label}</span>
+          {owner ? <span className="block truncate text-[10px] leading-[1.2] text-worktree-sidebar-foreground/45">{owner}</span> : null}
+        </span>
         {onActivateSlot ? null : slotElement}
       </button>
       {onActivateSlot ? slotElement : null}

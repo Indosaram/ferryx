@@ -274,6 +274,7 @@ function TouchWorktreeSection({
           <div className="flex flex-col gap-4 px-4 pb-3 pt-1">
             {entries.map(({ group: project, rows }, groupIdx) => {
               const headerText = showMachineName ? `${project.label} · ${section.label}` : project.label;
+              const owner = project.owner ?? null;
               const isCollapsed = query.trim().length === 0 && collapsedSet.has(project.groupId);
               return (
                 <div key={project.groupId} className="flex flex-col gap-1.5">
@@ -290,7 +291,10 @@ function TouchWorktreeSection({
                       ) : (
                         <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
                       )}
-                      <span className="truncate">{headerText}</span>
+                      <span className="flex min-w-0 flex-col">
+                        <span className="truncate">{headerText}</span>
+                        {owner ? <span className="truncate text-[10px] font-normal normal-case tracking-normal text-chat-foreground-tertiary">{owner}</span> : null}
+                      </span>
                     </button>
                     {groupIdx === 0 && notSynced ? (
                       <span data-testid="remote-sidebar-not-synced" className="shrink-0 text-xs text-chat-foreground-tertiary">

@@ -2,6 +2,7 @@ import type { ActivitySummary } from "../../lib/activity";
 import { workspaceName } from "../../lib/branchFilter";
 import { projectRootWorktree } from "../../lib/projectIdentity";
 import { groupProjects, type ProjectGroup } from "../../lib/projectGrouping";
+import { gitRemoteOwner } from "../../lib/gitRemoteOwner";
 import type { LaneLifecycleState, LaneOwner, LaneOwnerOf, LanePullRequestView, SidebarLaneLifecycle, WorktreeOrder } from "../../lib/sidebarPersistence";
 import { worktreeLifecycleIdentity } from "../../lib/sidebarPersistence";
 import { groupMemberSections, groupSectionId, laneOwnerLookup } from "../../lib/accountProjectIdentity";
@@ -80,6 +81,8 @@ export type SidebarWorktreeNode = {
 export type SidebarProjectNode = {
   groupId: string;
   label: string;
+  /** Git remote owner (org or user) shown under the label; absent for local-only projects. */
+  owner?: string | null;
   hostLabel: string | null;
   members: { workspaceId: string; kind: SidebarMemberKind; machineId: string | null }[];
   primaryWorkspaceId: string;
@@ -238,6 +241,7 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
   return {
     groupId: group.groupId,
     label: projectDisplayLabel(project, hostLabel, groupHeaderShowsHost(group)),
+    owner: gitRemoteOwner(project.gitRemote),
     hostLabel,
     members: group.memberProjects.map((member) => ({
       workspaceId: member.workspaceId,
