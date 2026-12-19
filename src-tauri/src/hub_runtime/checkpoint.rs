@@ -53,7 +53,7 @@ pub fn operator_agent_control() -> Arc<dyn AgentControl> {
 /// then the merge of its job definitions into this machine's database
 /// ([`merge_pulled_definitions`]): a job the holder created, edited, re-pinned or deleted for
 /// this machine reaches it with each pull.
-async fn pull_and_merge_definitions() -> bool {
+pub(super) async fn pull_and_merge_definitions() -> bool {
     let pulled = crate::supervisor_move::pull_from_holder().await;
     if pulled {
         merge_pulled_definitions().await;

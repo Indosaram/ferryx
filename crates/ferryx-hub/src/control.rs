@@ -685,6 +685,12 @@ pub async fn status_report_with(
     if let Some(hold) = claim_hold {
         warnings.push(format!("cron claims no job yet: {hold}"));
     }
+    let definitions_stale = crate::cron_pin::definitions_stale();
+    if let Some(stale) = definitions_stale {
+        warnings.push(format!(
+            "cron runs this machine's jobs, but their definitions may be stale: still {stale}"
+        ));
+    }
     let watchers: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT source, status, updated_at FROM inbox_watcher_health ORDER BY source",
     )
@@ -707,6 +713,7 @@ pub async fn status_report_with(
             "enabled": enabled,
             "unsettled": unsettled.map(|(count, _)| count),
             "claim_hold": claim_hold,
+            "definitions_stale": definitions_stale,
         })
     };
     let notify = crate::sessions::watch::effective_notify_mode(pool)
@@ -1860,7 +1867,7 @@ mod tests {
         .await;
         assert_eq!(
             holder["cron"],
-            json!({"jobs": 0, "enabled": 0, "unsettled": null, "claim_hold": null}),
+            json!({"jobs": 0, "enabled": 0, "unsettled": null, "claim_hold": null, "definitions_stale": null}),
             "a holder still counts"
         );
     }

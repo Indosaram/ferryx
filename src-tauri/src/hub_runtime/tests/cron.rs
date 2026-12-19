@@ -290,44 +290,124 @@ async fn a_relay_without_lease_support_settles_unpinned_jobs_here() {
     ferryx_hub::storage::close_fully(&pool).await;
 }
 
-/// An enrolled machine claims none of its jobs until it knows none was re-pinned away while it
-/// was offline: a standby (or unleased machine) until it merged a fresh holder checkpoint, a
-/// provisional or unconfirmed holder until the relay grants it the lease or such a merge. The
-/// confirmed holder, a machine no relay arbitrates and an account-less machine claim at once.
+fn facts<'a>(machine: Option<&'a str>, role: Option<&'a Role>) -> LeaseFacts<'a> {
+    LeaseFacts {
+        machine,
+        role,
+        without_lease: false,
+        single_machine: false,
+    }
+}
+
+/// A machine without an account (or no arbitration) is never refused a definition write nor
+/// held, whatever the relay says; a standby, and an unconfirmed holder of a larger account,
+/// are refused; a provisional or unconfirmed holder alone in its account writes.
 #[test]
-fn an_enrolled_machine_claims_only_once_its_definitions_are_current() {
+fn only_a_machine_another_may_fork_is_refused_definition_writes() {
+    let standby = standby_under(Some("mach-h"));
+    for role in [
+        Some(&standby),
+        Some(&Role::Provisional),
+        Some(&Role::Holder { fence: 0 }),
+        None,
+    ] {
+        assert_eq!(definition_refusal_for(&facts(None, role)), None);
+        assert_eq!(claim_hold_for(&facts(None, role), false), None);
+    }
+    let here = Some("mach-a");
+    assert_eq!(definition_refusal_for(&facts(here, None)), None);
+    assert_eq!(
+        definition_refusal_for(&facts(here, Some(&Role::Holder { fence: 4 }))),
+        None
+    );
+    assert_eq!(
+        definition_refusal_for(&facts(here, Some(&standby))),
+        Some(ferryx_hub::cron_pin::STANDBY_DEFINITION_REFUSAL)
+    );
+    for role in [Role::Provisional, Role::Holder { fence: 0 }] {
+        assert_eq!(
+            definition_refusal_for(&facts(here, Some(&role))),
+            Some(ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL)
+        );
+        let alone = LeaseFacts {
+            single_machine: true,
+            ..facts(here, Some(&role))
+        };
+        assert_eq!(definition_refusal_for(&alone), None, "{role:?} alone");
+        let no_lease = LeaseFacts {
+            without_lease: true,
+            ..facts(here, Some(&role))
+        };
+        assert_eq!(definition_refusal_for(&no_lease), None);
+    }
+}
+
+/// The hold exists only where a re-pin away may have been missed: a standby (or unleased
+/// machine) and an unconfirmed holder wait; a provisional holder, the fenced holder, a machine
+/// whose relay never arbitrates and an account-less machine claim at once. A fresh merge lifts
+/// it, and it never outlasts one propagation window: then the machine runs its own jobs and
+/// reports its definitions as possibly stale.
+#[test]
+fn the_claim_hold_is_narrow_and_bounded() {
     let here = Some("mach-a");
     let standby = standby_under(Some("mach-h"));
     let unleased = Role::Unleased {
         reason: "LEASE_UNSUPPORTED".into(),
     };
-    for role in [&standby, &unleased] {
-        assert_eq!(
-            claim_hold_for(here, Some(role), false, false),
-            Some(HOLD_FOR_CHECKPOINT)
-        );
-        assert_eq!(claim_hold_for(here, Some(role), false, true), None);
-    }
-    for role in [Role::Provisional, Role::Holder { fence: 0 }] {
-        assert_eq!(
-            claim_hold_for(here, Some(&role), false, false),
-            Some(HOLD_FOR_RELAY)
-        );
-        assert_eq!(claim_hold_for(here, Some(&role), false, true), None);
-    }
     assert_eq!(
-        claim_hold_for(here, Some(&Role::Holder { fence: 0 }), true, false),
+        claim_hold_for(&facts(here, Some(&standby)), false),
+        Some(HOLD_FOR_CHECKPOINT)
+    );
+    assert_eq!(
+        claim_hold_for(&facts(here, Some(&unleased)), false),
+        Some(HOLD_FOR_CHECKPOINT)
+    );
+    assert_eq!(
+        claim_hold_for(&facts(here, Some(&Role::Holder { fence: 0 })), false),
+        Some(HOLD_FOR_RELAY)
+    );
+    assert_eq!(claim_hold_for(&facts(here, Some(&standby)), true), None);
+    assert_eq!(
+        claim_hold_for(&facts(here, Some(&Role::Provisional)), false),
         None
     );
     assert_eq!(
-        claim_hold_for(here, Some(&Role::Holder { fence: 3 }), false, false),
+        claim_hold_for(&facts(here, Some(&Role::Holder { fence: 2 })), false),
         None
     );
-    assert_eq!(claim_hold_for(here, None, false, false), None);
-    assert_eq!(claim_hold_for(None, Some(&standby), false, false), None);
+    let no_lease = LeaseFacts {
+        without_lease: true,
+        ..facts(here, Some(&Role::Holder { fence: 0 }))
+    };
+    assert_eq!(claim_hold_for(&no_lease, false), None);
+
+    // No merge ever arrives (holder unpaired or gone): the hold ends after one window.
+    let window = ferryx_hub::cron_pin::DEFINITION_PROPAGATION;
+    let t0 = std::time::Instant::now();
+    let mut hold = HoldClock::armed(t0);
+    let waiting = facts(here, Some(&standby));
+    assert_eq!(
+        hold.state(&waiting, t0),
+        ClaimState::Hold(HOLD_FOR_CHECKPOINT, window)
+    );
+    assert_eq!(
+        hold.state(&waiting, t0 + window),
+        ClaimState::Stale(HOLD_FOR_CHECKPOINT)
+    );
+    // A re-arm (lost session, sleep) holds again, bounded again; a fresh merge lifts it.
+    hold.rearm(t0 + window);
+    assert!(matches!(
+        hold.state(&waiting, t0 + window),
+        ClaimState::Hold(..)
+    ));
+    hold.mark_merged_fresh();
+    assert_eq!(hold.state(&waiting, t0 + window), ClaimState::Claim);
+    assert_eq!(
+        HoldClock::armed(t0).state(&facts(None, Some(&standby)), t0),
+        ClaimState::Claim
+    );
 
     let now = std::time::SystemTime::now();
-    let window = ferryx_hub::cron_pin::DEFINITION_PROPAGATION;
     assert!(fresh_checkpoint(Some(now - window), now));
     assert!(!fresh_checkpoint(
         Some(now - window - std::time::Duration::from_secs(1)),
@@ -338,6 +418,32 @@ fn an_enrolled_machine_claims_only_once_its_definitions_are_current() {
         "a holder clock ahead"
     );
     assert!(!fresh_checkpoint(None, now));
+}
+
+/// A sleep (the wall clock running ahead of the monotonic one) longer than one propagation
+/// window re-arms the hold; a short one does not. The relay's no-lease answer of an earlier
+/// boot holds until this boot's relay answers.
+#[test]
+fn a_long_sleep_re_arms_and_a_no_lease_answer_survives_a_boot() {
+    let window = ferryx_hub::cron_pin::DEFINITION_PROPAGATION;
+    let minute = std::time::Duration::from_secs(60);
+    assert!(slept_past_propagation(minute, minute + window + minute));
+    assert!(!slept_past_propagation(minute, minute + window));
+    assert!(!slept_past_propagation(window * 3, window * 3));
+
+    assert_eq!(
+        seeded_relay_lease(RELAY_LEASE_UNKNOWN, Some(false)),
+        RELAY_LEASE_UNSUPPORTED
+    );
+    assert_eq!(
+        seeded_relay_lease(RELAY_LEASE_UNKNOWN, None),
+        RELAY_LEASE_UNKNOWN
+    );
+    assert_eq!(
+        seeded_relay_lease(RELAY_LEASE_CAPABLE, Some(false)),
+        RELAY_LEASE_CAPABLE,
+        "this boot's answer wins"
+    );
 }
 
 /// A fixed lease role on the test's thread.
@@ -382,6 +488,7 @@ async fn defined_at(path: &std::path::Path, id: &str) -> Option<String> {
 async fn only_a_confirmed_holder_writes_a_cron_model_edit() {
     let (_dir, path, pool) = hub_db().await;
     due_job(&path, "nightly", "mach-a").await;
+    ferryx_hub::cron_pin::install(Pinning::of(Some("mach-a")));
     ferryx_hub::cron_pin::install_definition_gate(Some(Arc::new(definition_refusal_now)));
     let refused = [
         (
@@ -416,5 +523,6 @@ async fn only_a_confirmed_holder_writes_a_cron_model_edit() {
     assert_eq!(reply["status"], "ok", "{reply}");
     assert!(defined_at(&path, "nightly").await.is_some());
     set_lease_gate(None);
+    ferryx_hub::cron_pin::install(Pinning::default());
     ferryx_hub::storage::close_fully(&pool).await;
 }

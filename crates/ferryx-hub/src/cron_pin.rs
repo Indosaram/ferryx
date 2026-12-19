@@ -104,6 +104,49 @@ pub fn claim_hold() -> Option<&'static str> {
     *CLAIM_HOLD.read().unwrap_or_else(|e| e.into_inner())
 }
 
+static DEFINITIONS_STALE: RwLock<Option<&'static str>> = RwLock::new(None);
+
+/// Records why this machine runs its jobs on definitions that may be stale: its hold timed
+/// out before a fresh holder checkpoint arrived (`None`: they are current).
+pub fn set_definitions_stale(stale: Option<&'static str>) {
+    *DEFINITIONS_STALE.write().unwrap_or_else(|e| e.into_inner()) = stale;
+}
+
+/// Why this machine's job definitions may be stale, for `hub status`.
+pub fn definitions_stale() -> Option<&'static str> {
+    *DEFINITIONS_STALE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `hub_meta` key holding the last relay session's lease answer (`capable` or `unsupported`).
+pub const RELAY_LEASE_KEY: &str = "cron_relay_lease";
+
+/// The relay's lease answer this machine stored last: `Some(false)` when its relay never
+/// arbitrates the lease, `None` before any answer.
+pub async fn relay_lease_answer(pool: &SqlitePool) -> Result<Option<bool>> {
+    let value: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(RELAY_LEASE_KEY)
+        .fetch_optional(pool)
+        .await?;
+    Ok(match value.as_deref() {
+        Some("capable") => Some(true),
+        Some("unsupported") => Some(false),
+        _ => None,
+    })
+}
+
+/// Stores the relay's lease answer for the next boot ([`relay_lease_answer`]).
+pub async fn remember_relay_lease(pool: &SqlitePool, capable: bool) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(RELAY_LEASE_KEY)
+    .bind(if capable { "capable" } else { "unsupported" })
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// How long unpinned rows may wait for a relay-granted lease before `hub status` reports them
 /// as a problem rather than a warning.
 pub const UNSETTLED_GRACE: Duration = Duration::from_secs(10 * 60);
@@ -1012,6 +1055,17 @@ mod tests {
         );
         assert!(claimed(&local, &standby).await.is_empty());
         crate::storage::close_fully(&local).await;
+    }
+
+    /// The relay's lease answer survives a restart of the daemon (it is in the database).
+    #[tokio::test]
+    async fn the_relay_lease_answer_is_kept_for_the_next_boot() {
+        let pool = crate::storage::memory().await.unwrap();
+        assert_eq!(relay_lease_answer(&pool).await.unwrap(), None);
+        remember_relay_lease(&pool, false).await.unwrap();
+        assert_eq!(relay_lease_answer(&pool).await.unwrap(), Some(false));
+        remember_relay_lease(&pool, true).await.unwrap();
+        assert_eq!(relay_lease_answer(&pool).await.unwrap(), Some(true));
     }
 
     /// Unpinned rows start a clock when first seen; it resets once none are left.

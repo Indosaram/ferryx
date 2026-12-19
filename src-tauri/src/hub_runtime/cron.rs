@@ -32,8 +32,9 @@ impl Default for CronLanes {
 static CRON_POOL: std::sync::RwLock<Option<ferryx_hub::goals::SqlitePool>> =
     std::sync::RwLock::new(None);
 
-/// The newest pulled checkpoint whose definitions were merged.
-static MERGED_CHECKPOINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// The newest pulled checkpoint whose definitions were merged, and when the holder created it.
+static MERGED_CHECKPOINT: std::sync::Mutex<Option<(String, Option<std::time::SystemTime>)>> =
+    std::sync::Mutex::new(None);
 
 /// How often a scheduler with unpinned jobs looks at the lease again while no holder is
 /// confirmed (besides every role change of the lease client).
@@ -49,7 +50,8 @@ pub(super) async fn install_pinning() {
 }
 
 /// What the relay's control sessions said about the supervisor lease, latched across
-/// disconnects: [`RELAY_LEASE_UNKNOWN`] until a session opened.
+/// disconnects and seeded at boot from the last answer this machine stored
+/// ([`ferryx_hub::cron_pin::relay_lease_answer`]): [`RELAY_LEASE_UNKNOWN`] until either.
 static RELAY_LEASE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(RELAY_LEASE_UNKNOWN);
 pub(super) const RELAY_LEASE_UNKNOWN: u8 = 0;
@@ -67,6 +69,15 @@ pub(super) fn next_relay_lease(previous: u8, advertised: Option<bool>) -> u8 {
     }
 }
 
+/// The latch at boot: the stored answer of an earlier session until this boot's relay answers.
+pub(super) fn seeded_relay_lease(current: u8, stored: Option<bool>) -> u8 {
+    if current == RELAY_LEASE_UNKNOWN {
+        next_relay_lease(current, stored)
+    } else {
+        current
+    }
+}
+
 fn relay_without_lease() -> bool {
     RELAY_LEASE.load(std::sync::atomic::Ordering::SeqCst) == RELAY_LEASE_UNSUPPORTED
 }
@@ -76,10 +87,13 @@ static RELAY_LEASE_FOLLOWER: std::sync::Mutex<Option<tokio::task::AbortHandle>> 
     std::sync::Mutex::new(None);
 
 /// Follows the lease capability of `relay`'s control sessions into [`RELAY_LEASE`], waking the
-/// scheduler on every change.
+/// scheduler on every change. A session back after one lost for longer than
+/// [`ferryx_hub::cron_pin::DEFINITION_PROPAGATION`] (wall clock, so a sleep counts) re-arms
+/// the claim hold, and every reconnect pulls the holder's checkpoint at once.
 pub(super) fn follow_relay_lease(relay: &crate::remote::relay_client::RelayClient) {
     let mut capability = relay.subscribe_lease_capability();
     let task = tokio::spawn(async move {
+        let mut lost_at: Option<std::time::SystemTime> = None;
         loop {
             let advertised = *capability.borrow_and_update();
             let previous = RELAY_LEASE.load(std::sync::atomic::Ordering::SeqCst);
@@ -87,6 +101,22 @@ pub(super) fn follow_relay_lease(relay: &crate::remote::relay_client::RelayClien
             if next != previous {
                 RELAY_LEASE.store(next, std::sync::atomic::Ordering::SeqCst);
                 ferryx_hub::schedule::poke_scheduler();
+            }
+            match advertised {
+                None => {
+                    lost_at.get_or_insert_with(std::time::SystemTime::now);
+                }
+                Some(_) => {
+                    if let Some(lost_at) = lost_at.take() {
+                        let lost_for = std::time::SystemTime::now()
+                            .duration_since(lost_at)
+                            .unwrap_or_default();
+                        if lost_for > ferryx_hub::cron_pin::DEFINITION_PROPAGATION {
+                            rearm_claim_hold("the relay session was lost");
+                        }
+                        refresh_definitions();
+                    }
+                }
             }
             if capability.changed().await.is_err() {
                 return;
@@ -103,6 +133,18 @@ pub(super) fn follow_relay_lease(relay: &crate::remote::relay_client::RelayClien
     BOOT_TASKS.track(&task);
 }
 
+/// Pulls the holder's checkpoint now on a standby (and merges its definitions), so a re-armed
+/// hold usually clears within seconds.
+fn refresh_definitions() {
+    let standby = matches!(
+        arbitrated_role(),
+        Some(crate::daemon::supervisor_lease_role::Role::Standby { .. })
+    );
+    if standby {
+        BOOT_TASKS.track(&tokio::spawn(pull_and_merge_definitions()));
+    }
+}
+
 /// The lease role the cron rules read, `None` without a lease client and for a machine whose
 /// relay mode is off (no relay arbitrates it, as without a client).
 fn arbitrated_role() -> Option<crate::daemon::supervisor_lease_role::Role> {
@@ -116,42 +158,87 @@ fn arbitrated_role() -> Option<crate::daemon::supervisor_lease_role::Role> {
     Some(gate.current_role())
 }
 
-/// Why this daemon may not write a job definition, from its lease role.
-pub(super) fn definition_refusal_now() -> Option<&'static str> {
-    definition_refusal_for(arbitrated_role().as_ref(), relay_without_lease())
+/// What the cron rules read about this machine and its lease.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LeaseFacts<'a> {
+    /// This machine's account machine id; `None` without an enrollment.
+    pub machine: Option<&'a str>,
+    /// The arbitrated lease role; `None` when no relay arbitrates (no client, relay mode off).
+    pub role: Option<&'a crate::daemon::supervisor_lease_role::Role>,
+    /// A relay session said (now or last boot) that its relay never arbitrates the lease.
+    pub without_lease: bool,
+    /// The relay last counted one machine in the account: no other machine can hold the lease.
+    pub single_machine: bool,
 }
 
-/// Only one machine writes job definitions: the relay-confirmed holder (a fenced `Holder`),
-/// a machine whose relay does not arbitrate the lease (`without_lease`), or one no relay
-/// arbitrates at all (`None`). A provisional or not yet confirmed holder may later turn out
-/// to be a standby, so it writes nothing that could fork from the holder's copy.
-pub(super) fn definition_refusal_for(
-    role: Option<&crate::daemon::supervisor_lease_role::Role>,
-    without_lease: bool,
-) -> Option<&'static str> {
-    use crate::daemon::supervisor_lease_role::Role;
-    match role {
-        None => None,
-        Some(Role::Holder { fence }) if *fence > 0 || without_lease => None,
-        Some(Role::Holder { .. } | Role::Provisional) => {
-            Some(ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL)
-        }
-        Some(Role::Standby { .. } | Role::Unleased { .. }) => {
-            Some(ferryx_hub::cron_pin::STANDBY_DEFINITION_REFUSAL)
-        }
+impl LeaseFacts<'_> {
+    /// No other machine can own or write this machine's job definitions: no enrollment, no
+    /// arbitration, a relay that never arbitrates, or the relay-granted (fenced) holder.
+    fn sole_writer(&self) -> bool {
+        use crate::daemon::supervisor_lease_role::Role;
+        self.machine.is_none()
+            || self.without_lease
+            || matches!(self.role, None | Some(Role::Holder { fence: 1.. }))
     }
 }
 
-/// Hold reason: a standby has not merged a fresh holder checkpoint since it started.
+/// Why this daemon may not write a job definition, from its lease role.
+pub(super) fn definition_refusal_now() -> Option<&'static str> {
+    let pinning = ferryx_hub::cron_pin::current();
+    let role = arbitrated_role();
+    definition_refusal_for(&LeaseFacts {
+        machine: pinning.machine.as_deref(),
+        role: role.as_ref(),
+        without_lease: relay_without_lease(),
+        single_machine: single_machine_account(),
+    })
+}
+
+fn single_machine_account() -> bool {
+    lease_handle()
+        .is_some_and(|handle| handle.state().snapshot().account_machine_count == Some(1))
+}
+
+/// Only one machine writes job definitions, so no two copies fork: a refusal only where another
+/// machine may hold the lease. The sole writer ([`LeaseFacts::sole_writer`]) writes; so does a
+/// provisional or unconfirmed holder in an account the relay last counted as this one machine.
+/// A standby never writes; an unconfirmed holder of a larger account waits for the relay.
+pub(super) fn definition_refusal_for(facts: &LeaseFacts<'_>) -> Option<&'static str> {
+    use crate::daemon::supervisor_lease_role::Role;
+    if facts.sole_writer() {
+        return None;
+    }
+    match facts.role {
+        Some(Role::Holder { .. } | Role::Provisional) if facts.single_machine => None,
+        Some(Role::Holder { .. } | Role::Provisional) => {
+            Some(ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL)
+        }
+        _ => Some(ferryx_hub::cron_pin::STANDBY_DEFINITION_REFUSAL),
+    }
+}
+
+/// Hold reason: a standby has not merged a fresh holder checkpoint since its hold was armed.
 pub(super) const HOLD_FOR_CHECKPOINT: &str = "waiting for a fresh checkpoint from the lease \
      holder (a job may have been re-pinned away while this machine was offline)";
-/// Hold reason: the relay has not confirmed this machine as the lease holder yet.
+/// Hold reason: an unconfirmed holder waits for the relay's grant (or a fresh checkpoint).
 pub(super) const HOLD_FOR_RELAY: &str =
     "waiting for the relay to confirm this machine's supervisor lease";
 
-/// Whether this machine merged a holder checkpoint created at most
-/// [`ferryx_hub::cron_pin::DEFINITION_PROPAGATION`] before the merge, since the daemon started.
-static MERGED_FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why this machine's scheduler should wait before claiming: only where another machine may
+/// have re-pinned one of its jobs away while it could not see it, and the hold has not been
+/// lifted by a fresh holder checkpoint (`merged_fresh`). The sole writer and a provisional
+/// holder (the last holder of an account with no other machine) never wait.
+pub(super) fn claim_hold_for(facts: &LeaseFacts<'_>, merged_fresh: bool) -> Option<&'static str> {
+    use crate::daemon::supervisor_lease_role::Role;
+    if facts.sole_writer() || merged_fresh {
+        return None;
+    }
+    match facts.role {
+        Some(Role::Provisional) => None,
+        Some(Role::Holder { .. }) => Some(HOLD_FOR_RELAY),
+        _ => Some(HOLD_FOR_CHECKPOINT),
+    }
+}
 
 /// Whether a checkpoint the holder created at `created` carries every definition change older
 /// than one propagation window when merged at `now`.
@@ -166,25 +253,76 @@ pub(super) fn fresh_checkpoint(
     })
 }
 
-/// Why this machine's scheduler claims none of its jobs now. An enrolled machine claims only
-/// once it knows no job of its own was re-pinned away while it was offline: as the
-/// relay-confirmed holder, as a machine no relay arbitrates, or after merging a fresh holder
-/// checkpoint (`merged_fresh`). A machine without an account machine id is unaffected.
-pub(super) fn claim_hold_for(
-    machine: Option<&str>,
-    role: Option<&crate::daemon::supervisor_lease_role::Role>,
-    without_lease: bool,
+/// The claim hold of this daemon: armed at start, and again after a lost relay session or a
+/// sleep longer than one propagation window; lifted by a fresh holder checkpoint, and at most
+/// [`ferryx_hub::cron_pin::DEFINITION_PROPAGATION`] after it was armed (then the machine runs
+/// its own jobs on definitions that may be stale, and says so).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HoldClock {
+    armed_at: std::time::Instant,
     merged_fresh: bool,
-) -> Option<&'static str> {
-    use crate::daemon::supervisor_lease_role::Role;
-    machine?;
-    match role {
-        None => None,
-        Some(Role::Holder { fence }) if *fence > 0 || without_lease => None,
-        _ if merged_fresh => None,
-        Some(Role::Holder { .. } | Role::Provisional) => Some(HOLD_FOR_RELAY),
-        Some(Role::Standby { .. } | Role::Unleased { .. }) => Some(HOLD_FOR_CHECKPOINT),
+}
+
+/// What the scheduler does on a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClaimState {
+    Claim,
+    /// Claims nothing for at most the remaining time.
+    Hold(&'static str, std::time::Duration),
+    /// The hold timed out: claims, with this reason for definitions that may be stale.
+    Stale(&'static str),
+}
+
+impl HoldClock {
+    pub(super) fn armed(now: std::time::Instant) -> Self {
+        Self {
+            armed_at: now,
+            merged_fresh: false,
+        }
     }
+
+    pub(super) fn mark_merged_fresh(&mut self) {
+        self.merged_fresh = true;
+    }
+
+    pub(super) fn rearm(&mut self, now: std::time::Instant) {
+        *self = Self::armed(now);
+    }
+
+    pub(super) fn state(&self, facts: &LeaseFacts<'_>, now: std::time::Instant) -> ClaimState {
+        let Some(reason) = claim_hold_for(facts, self.merged_fresh) else {
+            return ClaimState::Claim;
+        };
+        let held = now.saturating_duration_since(self.armed_at);
+        match ferryx_hub::cron_pin::DEFINITION_PROPAGATION.checked_sub(held) {
+            Some(left) if !left.is_zero() => ClaimState::Hold(reason, left),
+            _ => ClaimState::Stale(reason),
+        }
+    }
+}
+
+static HOLD: std::sync::Mutex<Option<HoldClock>> = std::sync::Mutex::new(None);
+
+fn with_hold<T>(f: impl FnOnce(&mut HoldClock) -> T) -> T {
+    let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    f(hold.get_or_insert_with(|| HoldClock::armed(std::time::Instant::now())))
+}
+
+/// Re-arms the claim hold (and wakes the scheduler) after this machine may have missed a
+/// re-pin: a lost relay session or a sleep longer than one propagation window.
+fn rearm_claim_hold(why: &str) {
+    tracing::info!(why, "cron claim hold re-armed until the holder's definitions are current");
+    with_hold(|hold| hold.rearm(std::time::Instant::now()));
+    ferryx_hub::schedule::poke_scheduler();
+}
+
+/// Whether the wall clock ran ahead of the monotonic one by more than one propagation window
+/// between two passes: the machine slept (or its clock jumped) long enough to miss a re-pin.
+pub(super) fn slept_past_propagation(
+    mono: std::time::Duration,
+    wall: std::time::Duration,
+) -> bool {
+    wall.saturating_sub(mono) > ferryx_hub::cron_pin::DEFINITION_PROPAGATION
 }
 
 /// The machine whose unpinned jobs the scheduler settles itself: this machine, once the relay
@@ -242,11 +380,16 @@ pub(super) async fn merge_pulled_definitions() {
     let Some(stored) = crate::supervisor_checkpoint::shared().local() else {
         return;
     };
+    if !stored.pulled {
+        return;
+    }
     let merged = MERGED_CHECKPOINT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if !stored.pulled || merged.as_deref() == Some(stored.id.as_str()) {
+    // Already merged: a re-armed hold still lifts if that checkpoint is fresh enough.
+    if let Some((_, created)) = merged.filter(|(id, _)| *id == stored.id) {
+        lift_hold_if_fresh(created);
         return;
     }
     let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() else {
@@ -256,17 +399,30 @@ pub(super) async fn merge_pulled_definitions() {
     let pinning = ferryx_hub::cron_pin::current();
     match ferryx_hub::cron_pin::merge_checkpoint(&pool, &archive, &pinning).await {
         Ok((changed, created)) => {
-            *MERGED_CHECKPOINT.lock().unwrap_or_else(|e| e.into_inner()) = Some(stored.id);
-            let fresh = fresh_checkpoint(created, std::time::SystemTime::now())
-                && !MERGED_FRESH.swap(true, std::sync::atomic::Ordering::SeqCst);
+            *MERGED_CHECKPOINT.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((stored.id, created));
             if changed > 0 {
                 tracing::info!(changed, "the holder's cron job definitions were merged");
-            }
-            if changed > 0 || fresh {
                 ferryx_hub::schedule::poke_scheduler();
             }
+            lift_hold_if_fresh(created);
         }
         Err(error) => tracing::warn!(%error, "the holder's cron job definitions were not merged"),
+    }
+}
+
+/// Lifts the claim hold when the merged checkpoint (created at `created`) is fresh.
+fn lift_hold_if_fresh(created: Option<std::time::SystemTime>) {
+    if !fresh_checkpoint(created, std::time::SystemTime::now()) {
+        return;
+    }
+    let lifted = with_hold(|hold| {
+        let was = hold.merged_fresh;
+        hold.mark_merged_fresh();
+        !was
+    });
+    if lifted {
+        ferryx_hub::schedule::poke_scheduler();
     }
 }
 
@@ -310,23 +466,57 @@ pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
 
 async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
     let lanes = CronLanes::default();
+    // The relay's no-lease answer of an earlier boot holds until this boot's relay answers.
+    if let Ok(stored) = ferryx_hub::cron_pin::relay_lease_answer(&pool).await {
+        let current = RELAY_LEASE.load(std::sync::atomic::Ordering::SeqCst);
+        RELAY_LEASE.store(
+            seeded_relay_lease(current, stored),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+    let mut remembered = RELAY_LEASE_UNKNOWN;
+    let mut last_pass = (std::time::Instant::now(), std::time::SystemTime::now());
     loop {
         let pinning = ferryx_hub::cron_pin::current();
         // Subscribed before the role is read, so a role change from here on wakes the loop.
         let mut roles = lease_handle().map(|handle| handle.subscribe());
         let role = arbitrated_role();
-        let without_lease = relay_without_lease();
-        let unsettled = settle_unpinned_for(&pool, &pinning, role.as_ref(), without_lease).await;
-        let hold = claim_hold_for(
-            pinning.machine.as_deref(),
-            role.as_ref(),
-            without_lease,
-            MERGED_FRESH.load(std::sync::atomic::Ordering::SeqCst),
-        );
+        let relay_lease = RELAY_LEASE.load(std::sync::atomic::Ordering::SeqCst);
+        if relay_lease != RELAY_LEASE_UNKNOWN && relay_lease != remembered {
+            let capable = relay_lease == RELAY_LEASE_CAPABLE;
+            if ferryx_hub::cron_pin::remember_relay_lease(&pool, capable)
+                .await
+                .is_ok()
+            {
+                remembered = relay_lease;
+            }
+        }
+        let now = (std::time::Instant::now(), std::time::SystemTime::now());
+        let wall = now.1.duration_since(last_pass.1).unwrap_or_default();
+        if slept_past_propagation(now.0.saturating_duration_since(last_pass.0), wall) {
+            rearm_claim_hold("this machine slept or its clock jumped");
+            refresh_definitions();
+        }
+        last_pass = now;
+        let facts = LeaseFacts {
+            machine: pinning.machine.as_deref(),
+            role: role.as_ref(),
+            without_lease: relay_lease == RELAY_LEASE_UNSUPPORTED,
+            single_machine: single_machine_account(),
+        };
+        let unsettled =
+            settle_unpinned_for(&pool, &pinning, role.as_ref(), facts.without_lease).await;
+        let state = with_hold(|hold| hold.state(&facts, now.0));
+        let (hold, stale) = match state {
+            ClaimState::Claim => (None, None),
+            ClaimState::Hold(reason, _) => (Some(reason), None),
+            ClaimState::Stale(reason) => (None, Some(reason)),
+        };
         ferryx_hub::cron_pin::set_claim_hold(hold);
-        let wait = if hold.is_some() {
-            // A fresh merge, the relay's answer and a role change each wake the loop.
-            UNSETTLED_RECHECK
+        ferryx_hub::cron_pin::set_definitions_stale(stale);
+        let wait = if let ClaimState::Hold(_, left) = state {
+            // A fresh merge, the relay's answer and a role change each wake the loop sooner.
+            left.min(UNSETTLED_RECHECK)
         } else {
             match run_pass(&pool, &pinning, &lanes).await {
                 Some(_started) => ferryx_hub::schedule::next_wait_now_as(&pool, &pinning)
