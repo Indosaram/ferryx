@@ -31,7 +31,7 @@ describe("settings compact control primitives", () => {
 
     const trigger = screen.getByRole("combobox", { name: "Default search engine" });
     expect(trigger).toHaveAttribute("data-slot", "select-trigger");
-    expect(trigger).toHaveClass("h-8", "text-[12px]", "no-drag", "w-[220px]");
+    expect(trigger).toHaveClass("h-8", "text-[12.5px]", "no-drag", "w-[220px]");
     expect(trigger).not.toHaveClass("w-[200px]");
     expect(ref.current).toBe(trigger);
 
@@ -49,7 +49,7 @@ describe("settings compact control primitives", () => {
     );
 
     const defaultTrigger = screen.getByRole("combobox", { name: "Search engine default width" });
-    expect(defaultTrigger).toHaveClass("h-8", "w-[200px]", "text-[12px]");
+    expect(defaultTrigger).toHaveClass("h-8", "w-[200px]", "text-[12.5px]");
     expect(defaultTrigger).not.toHaveClass("h-9");
     expect(defaultTrigger).not.toHaveClass("text-sm");
   });
@@ -65,7 +65,7 @@ describe("settings compact control primitives", () => {
     const button = screen.getByRole("button", { name: "Remove" });
     expect(button).toHaveAttribute("data-slot", "button");
     expect(button).toHaveAttribute("type", "button");
-    expect(button).toHaveClass("h-7", "px-2.5", "text-[12px]", "gap-1");
+    expect(button).toHaveClass("h-7", "px-2.5", "text-[12.5px]", "gap-1");
     expect(button).not.toHaveClass("h-8");
     expect(button).not.toHaveClass("px-3");
     expect(button).not.toHaveClass("text-xs");
