@@ -1,7 +1,8 @@
 #!/bin/sh
-# Installs the Ferryx shared sccache setup for the current user (Linux x86_64/aarch64, macOS).
-# Expects sccache-wrap and s3.toml next to this script and the secrets file s3.env either next
-# to it or already at ~/.config/sccache/s3.env (copy it from a configured host; never commit it).
+# Installs the Ferryx sccache setup for the current user (Linux x86_64/aarch64, macOS).
+# Expects sccache-wrap and s3.toml next to this script. If s3.env is present next to this
+# script or at ~/.config/sccache/s3.env, sccache-wrap uses S3 when reachable and falls back
+# automatically to local disk cache ($HOME/.cache/sccache, 30G) when S3 is down or absent.
 # Writes rustc-wrapper into $CARGO_HOME/config.toml (default ~/.cargo), backing it up once.
 set -eu
 SRC=$(cd "$(dirname "$0")" && pwd)
@@ -19,7 +20,6 @@ if [ ! -x "$D/sccache" ]; then
 fi
 mkdir -p "$HOME/.config/sccache" "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}"
 if [ -f "$SRC/s3.env" ]; then install -m 600 "$SRC/s3.env" "$HOME/.config/sccache/s3.env"; fi
-[ -f "$HOME/.config/sccache/s3.env" ] || { echo "missing ~/.config/sccache/s3.env" >&2; exit 1; }
 install -m 644 "$SRC/s3.toml" "$HOME/.config/sccache/s3.toml"
 install -m 755 "$SRC/sccache-wrap" "$HOME/.local/bin/sccache-wrap"
 C="${CARGO_HOME:-$HOME/.cargo}/config.toml"; W="$HOME/.local/bin/sccache-wrap"
@@ -32,7 +32,7 @@ else
   printf '\n[build]\nrustc-wrapper = "%s"\n' "$W" >> "$C"
 fi
 "$W" --start-server >/dev/null 2>&1 || true
-"$W" --show-stats | grep -E "Cache location|Version"
+"$W" --show-stats | grep -E "Cache location|Version" || true
 grep -n rustc-wrapper "$C"
 # Probe: a fixed crate in two git checkouts; the second must hit.
 P=$(mktemp -d)
@@ -40,7 +40,7 @@ for d in a b; do
   mkdir -p "$P/$d/src"; git -C "$P/$d" init -q 2>/dev/null || mkdir -p "$P/$d/.git"
   printf '[package]\nname="fxsccprobe"\nversion="0.1.0"\nedition="2021"\n' > "$P/$d/Cargo.toml"
   echo 'pub fn f()->u32{20261209}' > "$P/$d/src/lib.rs"
-  (cd "$P/$d" && PATH="$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="$P/$d/target" cargo build -q)
+  (cd "$P/$d" && PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$P/$d/target" cargo build -q)
 done
 "$W" --show-stats | grep -E "^Cache (hits|misses) \(Rust\)|Cache errors|Cache write errors" | tr -s ' ' | tr '\n' ';'; echo
 rm -rf "$P"
