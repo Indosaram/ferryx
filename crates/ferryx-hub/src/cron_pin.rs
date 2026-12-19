@@ -23,7 +23,7 @@
 //! from the database it replaced ([`carry_local_jobs`]), so an occurrence is never run twice and
 //! `next_run_at` never goes backwards; the machine's own deletions (`cron_job_tombstones`) are
 //! applied to the import, so a deleted job does not come back with the holder's copy.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::RwLock;
 
 use sqlx::{Connection, SqlitePool};
@@ -44,7 +44,9 @@ pub enum LastLease {
     Unknown,
     Holder,
     /// On standby under `holder` (when the lease named it).
-    Standby { holder: Option<String> },
+    Standby {
+        holder: Option<String>,
+    },
 }
 
 /// The machine this process runs jobs for.
@@ -267,19 +269,25 @@ async fn import_source(
     if tables == 0 {
         return Ok(None);
     }
-    sqlx::query_scalar(&format!("SELECT value FROM {schema}.hub_meta WHERE key = ?"))
-        .bind(IMPORT_SOURCE_KEY)
-        .fetch_optional(&mut *conn)
-        .await
+    sqlx::query_scalar(&format!(
+        "SELECT value FROM {schema}.hub_meta WHERE key = ?"
+    ))
+    .bind(IMPORT_SOURCE_KEY)
+    .fetch_optional(&mut *conn)
+    .await
 }
 
 /// Whether the hub directory of `db_path` shows an import: the import status file, or a
-/// `<db>.pre-move-*` backup other than `except` (the one this open's swap just made).
+/// `<db>.pre-move-<ts>` backup other than `except` (the one this open's swap just made).
 fn import_evidence(db_path: &Path, except: Option<&Path>, status_counts: bool) -> bool {
     let (Some(dir), Some(name)) = (db_path.parent(), db_path.file_name()) else {
         return false;
     };
-    if status_counts && dir.join(crate::checkpoint_import::IMPORT_STATUS_FILE).exists() {
+    if status_counts
+        && dir
+            .join(crate::checkpoint_import::IMPORT_STATUS_FILE)
+            .exists()
+    {
         return true;
     }
     let backup = format!("{}.pre-move-", name.to_string_lossy());
@@ -288,9 +296,9 @@ fn import_evidence(db_path: &Path, except: Option<&Path>, status_counts: bool) -
     };
     entries.flatten().any(|entry| {
         let file = entry.file_name().to_string_lossy().into_owned();
-        file.starts_with(&backup)
-            && !file.ends_with("-wal")
-            && !file.ends_with("-shm")
+        let stamp = file.strip_prefix(&backup).unwrap_or_default();
+        !stamp.is_empty()
+            && stamp.bytes().all(|byte| byte.is_ascii_digit())
             && except != Some(entry.path().as_path())
     })
 }
@@ -457,7 +465,7 @@ async fn shared_columns(conn: &mut sqlx::SqliteConnection, table: &str) -> Resul
 
 /// A scratch hub directory for tests, removed on drop.
 #[cfg(test)]
-pub(crate) struct ScratchDir(pub PathBuf);
+pub(crate) struct ScratchDir(pub std::path::PathBuf);
 
 #[cfg(test)]
 impl ScratchDir {
@@ -478,6 +486,7 @@ impl Drop for ScratchDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     async fn file_db(dir: &Path, name: &str) -> (SqlitePool, PathBuf) {
         let path = dir.join(name);
@@ -615,14 +624,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(pins, [Some("m-pro".to_owned())]);
-        let claimed = crate::schedule::claim_due_as(
-            &pool,
-            chrono::Utc::now(),
-            std::process::id(),
-            &standby,
-        )
-        .await
-        .unwrap();
+        let claimed =
+            crate::schedule::claim_due_as(&pool, chrono::Utc::now(), std::process::id(), &standby)
+                .await
+                .unwrap();
         assert!(claimed.is_empty(), "the standby runs none of them");
         crate::storage::close_fully(&pool).await;
 

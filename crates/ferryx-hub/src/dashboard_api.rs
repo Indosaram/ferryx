@@ -2215,7 +2215,11 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "a foreign job is not edited");
         let mixed = json!({"machine_id": "m-x", "enabled": false});
         let (status, _) = call(&app, "PUT", "/api/cron/jobs/lost", Some(mixed), &[]).await;
-        assert_eq!(status, StatusCode::CONFLICT, "a re-pin carries no other edit");
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "a re-pin carries no other edit"
+        );
 
         let (status, moved) = call(
             &app,
