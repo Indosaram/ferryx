@@ -294,8 +294,9 @@ impl GenerationEffects for DaemonEffects {
         };
         let facts = boot_facts(launch).await;
         let check = ferryx_hub::readiness::self_check(&launch.hub.pool, &delivery.home, &facts);
-        if let Err(error) = delivery.run(check).await {
-            tracing::warn!(%error, "hub start self-check did not run");
+        match delivery.run(check).await {
+            Ok(queued) => note_self_check_line(&facts, queued),
+            Err(error) => tracing::warn!(%error, "hub start self-check did not run"),
         }
     }
 

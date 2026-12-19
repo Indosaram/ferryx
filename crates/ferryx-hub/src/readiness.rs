@@ -566,7 +566,8 @@ async fn boot_check_in(conn: &mut sqlx::SqliteConnection, facts: &BootFacts) -> 
 /// Runs [`boot_check`] and posts its line to `home_session` when the outcome differs from the
 /// last one announced. A healthy outcome is silent; it only resets the record so the next
 /// failure is told again. A line an earlier outcome queued and nobody posted is cancelled, so a
-/// promoted standby never flushes a stale standby line. Returns whether a line was queued.
+/// promoted standby never flushes a stale standby line. Returns the outbox id of the line it
+/// queued, `None` when it queued none.
 ///
 /// A standby's chat sends wait for the lease holder, but this line is about this machine (it is
 /// the standby, or it cannot learn the lease), so it is posted under a holder gate of its own:
@@ -575,7 +576,7 @@ pub async fn self_check(
     pool: &sqlx::SqlitePool,
     home_session: &str,
     facts: &BootFacts,
-) -> crate::error::Result<bool> {
+) -> crate::error::Result<Option<i64>> {
     use crate::storage::WriteTx;
     // One write transaction from the job count to the recorded state: a concurrent run (an old
     // and a new lease client during a rebind) waits for it and then finds the state told.
@@ -588,7 +589,7 @@ pub async fn self_check(
         .await?;
     if told.as_deref() == Some(state.as_str()) {
         tx.commit().await?;
-        return Ok(false);
+        return Ok(None);
     }
     let now = crate::storage::now_rfc3339();
     sqlx::query(
@@ -639,14 +640,14 @@ pub async fn self_check(
     .await?;
     tx.commit().await?;
     let Some((id, line)) = queued else {
-        return Ok(false);
+        return Ok(None);
     };
     match post_line(pool, id, home_session, &line).await {
         Ok(true) => {}
         Ok(false) => tracing::warn!("hub self-check line is queued; no transport took it"),
         Err(error) => tracing::warn!(%error, "hub self-check line not posted; retried later"),
     }
-    Ok(true)
+    Ok(Some(id))
 }
 
 /// Posts the self-check line in outbox row `id` under a holder gate of its own (the line is
@@ -670,34 +671,36 @@ async fn post_line(
     Ok(true)
 }
 
-/// Where the newest self-check line stands ([`deliver_self_check_line`]).
+/// Where a self-check line stands ([`deliver_self_check_line`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineDelivery {
     /// It reached its channel.
     Delivered,
     /// It is still queued: no transport took it yet.
     Pending,
-    /// No self-check line is queued (or the newest one was cancelled).
+    /// No such self-check line, or it was cancelled (a newer outcome replaced it).
     Missing,
 }
 
-/// Posts the newest uncancelled self-check line again when it is still queued, under its own
-/// holder gate like [`self_check`]: the daemon retries a standby's line this way, since a
-/// standby never runs the holder's flush of queued replies. Reports where the line stands.
+/// Posts self-check line `id` (the outbox id [`self_check`] returned) again when it is still
+/// queued, under its own holder gate like [`self_check`]: the daemon retries a standby's line
+/// this way, since a standby never runs the holder's flush of queued replies. Only that exact
+/// row counts, never another self-check line delivered earlier. Reports where it stands.
 pub async fn deliver_self_check_line(
     pool: &sqlx::SqlitePool,
+    id: i64,
 ) -> crate::error::Result<LineDelivery> {
-    let newest: Option<(i64, String, String, bool)> = sqlx::query_as(
-        "SELECT id, session_key, text, delivered_at IS NOT NULL FROM chat_outbox
-          WHERE cancelled_at IS NULL
+    let row: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT session_key, text, delivered_at IS NOT NULL FROM chat_outbox
+          WHERE id = ? AND cancelled_at IS NULL
             AND id IN (SELECT outbox_id FROM report_delivery_parts
-                        WHERE json_extract(report_json, '$.topic_key') = ?)
-          ORDER BY id DESC LIMIT 1",
+                        WHERE json_extract(report_json, '$.topic_key') = ?)",
     )
+    .bind(id)
     .bind(BOOT_CHECK_TOPIC)
     .fetch_optional(pool)
     .await?;
-    let Some((id, home_session, line, delivered)) = newest else {
+    let Some((home_session, line, delivered)) = row else {
         return Ok(LineDelivery::Missing);
     };
     if delivered {
@@ -928,6 +931,16 @@ mod tests {
         facts: &BootFacts,
         holder: bool,
     ) -> bool {
+        start_id(pool, transport, facts, holder).await.is_some()
+    }
+
+    /// [`start`] returning the outbox id of the line it queued.
+    async fn start_id(
+        pool: &sqlx::SqlitePool,
+        transport: &std::sync::Arc<Sent>,
+        facts: &BootFacts,
+        holder: bool,
+    ) -> Option<i64> {
         let gate: crate::holder::HolderGate = std::sync::Arc::new(move || holder);
         crate::chat::reply::with_transport(
             transport.clone(),
@@ -1191,12 +1204,20 @@ mod tests {
         assert_eq!(baseline, "1", "a positive baseline is never replaced by 0");
     }
 
-    /// A standby's line no transport took stays queued; a later delivery pass posts it once
-    /// a transport is up, then reports it delivered without posting it again. A cancelled
-    /// line is not retried.
+    /// A standby's no-holder line no transport took stays queued; a delivery pass for exactly
+    /// that line is not satisfied by an older self-check line that was delivered (a standby
+    /// line), posts it once a transport is up, and then reports it delivered without posting it
+    /// again. A cancelled line is missing.
     #[tokio::test]
-    async fn a_queued_self_check_line_is_delivered_by_a_later_pass() {
+    async fn a_queued_no_holder_line_is_delivered_by_its_own_id_only() {
         let pool = crate::storage::memory().await.unwrap();
+        let standby_line = BootFacts {
+            lease: Some(standby(Some("Laptop B"))),
+            ..healthy()
+        };
+        let older = start_id(&pool, &sent(true), &standby_line, false)
+            .await
+            .expect("standby line queued");
         let no_holder = BootFacts {
             lease: Some(crate::control::LiveLease {
                 no_holder_past_ttl: true,
@@ -1204,16 +1225,23 @@ mod tests {
             }),
             ..healthy()
         };
-        assert!(start(&pool, &sent(false), &no_holder, false).await);
+        let id = start_id(&pool, &sent(false), &no_holder, false)
+            .await
+            .expect("no-holder line queued");
+        assert_ne!(id, older);
         let retry = |transport: std::sync::Arc<Sent>| {
             let pool = pool.clone();
             async move {
-                crate::chat::reply::with_transport(transport, deliver_self_check_line(&pool))
+                crate::chat::reply::with_transport(transport, deliver_self_check_line(&pool, id))
                     .await
                     .expect("delivery pass")
             }
         };
-        assert_eq!(retry(sent(false)).await, LineDelivery::Pending);
+        assert_eq!(
+            retry(sent(false)).await,
+            LineDelivery::Pending,
+            "the delivered standby line does not count"
+        );
         let transport = sent(true);
         assert_eq!(retry(transport.clone()).await, LineDelivery::Delivered);
         assert_eq!(retry(transport.clone()).await, LineDelivery::Delivered);
@@ -1221,7 +1249,6 @@ mod tests {
         assert_eq!(posts.len(), 1, "{posts:?}");
         assert!(posts[0].contains("no machine holds") || posts[0].contains("맡은 머신이 없어요"));
 
-        // A healthy outcome cancels nothing delivered and queues nothing: no line to retry.
         sqlx::query("UPDATE chat_outbox SET cancelled_at = 'now'")
             .execute(&pool)
             .await
