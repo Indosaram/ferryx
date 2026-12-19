@@ -7515,6 +7515,72 @@ mod tests {
             .any(|id| id == &state.browser_id));
     }
 
+    /// Todo 75 / r9 CHECK 69: the approval card hides the browser pane while it is up (a
+    /// viewport occluder drives `set_visible(browser_id, false)`), and the requester hears the
+    /// answer before the closing card shows the pane again. A screenshot right after Approve
+    /// must wait for the tab to come back, on every engine, instead of being refused
+    /// `tab_hidden` on a tab the user just saw. This is the shared layer above the engines: a
+    /// webview tab (the system engine on Windows, Linux and macOS) waits on the manager's
+    /// visibility signal exactly like a CEF tab waits on the engine's. Signal-driven: the wait
+    /// parks on the hidden tab and wakes the moment `set_visible(true)` notifies, never on a
+    /// fixed sleep.
+    #[tokio::test]
+    async fn a_screenshot_right_after_an_approval_waits_for_a_hidden_webview_tab() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let manager = BrowserManager::new();
+        // A webview tab the approval card hid (`visible: false`, engine = System).
+        let state = manager
+            .register_session(crate::browser::model::CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(false),
+            })
+            .unwrap();
+        assert!(manager.is_hidden(&state.browser_id));
+        crate::browser::agent::service::note_approval_answered(std::time::Instant::now());
+
+        let mut waiting = Box::pin(wait_for_post_approval_reshow(&manager, &state.browser_id));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(waiting.as_mut().poll(&mut cx), Poll::Pending),
+            "the screenshot waits while the card still hides the tab"
+        );
+
+        // The card closed: the frontend shows the pane again, and the wait resolves.
+        manager.set_visible(&state.browser_id, true).unwrap();
+        waiting.await;
+        assert!(!manager.is_hidden(&state.browser_id));
+    }
+
+    /// A visible tab is never parked by the post-approval grace, and outside the grace a hidden
+    /// tab is not waited on.
+    #[tokio::test]
+    async fn a_visible_tab_is_not_parked_by_the_post_approval_grace() {
+        let manager = BrowserManager::new();
+        let state = manager
+            .register_session(crate::browser::model::CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .unwrap();
+        crate::browser::agent::service::note_approval_answered(std::time::Instant::now());
+        // Resolves at once: the tab is on screen.
+        wait_for_post_approval_reshow(&manager, &state.browser_id).await;
+    }
+
     #[test]
     fn failed_creation_prunes_created_session_id() {
         let manager = BrowserManager::new();
@@ -9098,6 +9164,44 @@ mod thumbnail_tests {
     }
 }
 
+/// Waits, within the post-approval grace, for a hidden tab to come back on screen before its
+/// screenshot is decided. The approval card is a viewport occluder, so the frontend hides every
+/// browser pane while it is up; the requester hears the answer before the closing card shows the
+/// pane again, so a screenshot right after Approve can otherwise be refused `tab_hidden` on a
+/// tab the user just saw. This is the shared layer above the engines: it covers an engine tab
+/// (CEF, woken by `cef_engine::visibility_changed`) and a webview tab (woken by
+/// `browser::manager::browser_visibility_changed`) alike, so the system engine on Windows,
+/// Linux and macOS waits exactly like CEF (todo 75; todo 69 covered CEF only). Signal-driven,
+/// never a fixed sleep. Outside the grace a hidden tab is not waited on.
+async fn wait_for_post_approval_reshow(manager: &BrowserManager, browser_id: &str) {
+    let Some(left) =
+        crate::browser::agent::service::approval_reshow_left(std::time::Instant::now())
+    else {
+        return;
+    };
+    let deadline = tokio::time::Instant::now() + left;
+    let engine = crate::browser::agent::page::is_engine_tab(browser_id);
+    let engine_signal = crate::browser::cef_engine::visibility_changed();
+    let webview_signal = crate::browser::manager::browser_visibility_changed();
+    loop {
+        // Subscribe before reading, so a show between the read and the wait is not lost.
+        let changed = if engine { engine_signal } else { webview_signal }.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let hidden = if engine {
+            crate::browser::cef_engine::is_hidden(browser_id)
+        } else {
+            manager.is_hidden(browser_id)
+        };
+        if !hidden {
+            return;
+        }
+        if tokio::time::timeout_at(deadline, changed).await.is_err() {
+            return;
+        }
+    }
+}
+
 pub async fn screenshot_browser_session<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &BrowserManager,
@@ -9111,6 +9215,7 @@ pub async fn screenshot_browser_session<R: tauri::Runtime>(
         let checked = target.clone();
         crate::ipc::run_blocking(move || confine_agent_screenshot(&root, &checked)).await?;
     }
+    wait_for_post_approval_reshow(manager, browser_id).await;
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::agent::page::is_engine_tab(browser_id) {
         let source = crate::browser::agent::cef_backend::EngineSnapshotSource { browser_id };
