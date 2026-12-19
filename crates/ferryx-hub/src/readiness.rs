@@ -359,14 +359,17 @@ pub const BOOT_JOBS_MISSING: &str = "BOOT_JOBS_MISSING";
 /// The supervisor lease cannot be arbitrated.
 pub const BOOT_LEASE_UNAVAILABLE: &str = "BOOT_LEASE_UNAVAILABLE";
 /// This standby reports that no machine has held the supervisor lease past its TTL. A code of
-/// its own, recorded with the span it is about ([`BootFacts::no_holder_span`]), so each span
-/// is told once and a restart finds the line told for the span still running ([`self_check`]).
+/// its own, about one span ([`BootFacts::no_holder_span`]): each span is told in one line, kept
+/// in [`BOOT_NO_HOLDER_TOLD_KEY`] apart from the announced outcome, so neither a restart nor an
+/// outcome in between (the relay session down for a moment) tells it again ([`self_check`]).
 pub const BOOT_NO_HOLDER: &str = "BOOT_NO_HOLDER";
 
 /// `hub_meta`: how many scheduled jobs the hub had the last time it had any (start or stop).
 pub const LAST_JOB_COUNT_KEY: &str = "last_job_count";
 /// `hub_meta`: the self-check outcome last announced ([`BootCheck::state`]; `ok` is silent).
 pub const BOOT_CHECK_STATE_KEY: &str = "boot_check_state";
+/// `hub_meta`: the no-holder span last told and the outbox id of its line, `<fence>:<since>|<id>`.
+pub const BOOT_NO_HOLDER_TOLD_KEY: &str = "boot_no_holder_told";
 /// Report topic of the self-check line.
 pub const BOOT_CHECK_TOPIC: &str = "hub:boot-check";
 
@@ -380,9 +383,10 @@ pub struct BootFacts {
     pub workspace: std::result::Result<(), String>,
     /// This daemon's supervisor lease; `None` for an unleased hub.
     pub lease: Option<crate::control::LiveLease>,
-    /// The relay's anchor of the current span without a lease holder (when the lease went
-    /// free, relay time); `None` while a holder is known or from a relay that predates it.
-    pub no_holder_span: Option<u64>,
+    /// The relay's anchor of the current span without a lease holder: the free row's fence and
+    /// when it went free, relay time. `None` while a holder is known, or from a relay that
+    /// predates it.
+    pub no_holder_span: Option<(u64, u64)>,
 }
 
 /// The outcome of one start self-check.
@@ -393,7 +397,7 @@ pub struct BootCheck {
     /// standby that does not know its holder yet is still settling and says nothing).
     pub standby_holder: Option<String>,
     /// The no-holder span a [`BOOT_NO_HOLDER`] issue is about ([`BootFacts::no_holder_span`]).
-    pub no_holder_span: Option<u64>,
+    pub no_holder_span: Option<(u64, u64)>,
 }
 
 impl BootCheck {
@@ -404,7 +408,9 @@ impl BootCheck {
             .issues
             .iter()
             .map(|issue| match (issue.code, self.no_holder_span) {
-                (BOOT_NO_HOLDER, Some(span)) => format!("{BOOT_NO_HOLDER}@{span}"),
+                (BOOT_NO_HOLDER, Some((fence, since))) => {
+                    format!("{BOOT_NO_HOLDER}@{fence}:{since}")
+                }
                 (code, _) => code.to_owned(),
             })
             .collect();
@@ -580,11 +586,14 @@ async fn boot_check_in(conn: &mut sqlx::SqliteConnection, facts: &BootFacts) -> 
 /// Runs [`boot_check`] and posts its line to `home_session` when the outcome differs from the
 /// last one announced. A healthy outcome is silent; it only resets the record so the next
 /// failure is told again. A line an earlier outcome queued and nobody posted is cancelled, so a
-/// promoted standby never flushes a stale standby line. Returns the outbox id of the line it
-/// queued; for a no-holder outcome told already (the same span, e.g. after a daemon restart),
-/// the line queued for it then, so the caller can still post or report exactly that line;
-/// `None` otherwise. That read shares the transaction that compares the state, so a
-/// concurrent run that replaces the outcome cannot hand back a line of the replaced one.
+/// promoted standby never flushes a stale standby line.
+///
+/// A no-holder span is told once: while its line ([`BOOT_NO_HOLDER_TOLD_KEY`]) stands (queued
+/// or delivered, not cancelled), a later outcome with the same span leaves it out of any new
+/// line, whatever was announced in between. Returns the outbox id of the no-holder line for the
+/// current span (new, or told already, so the caller can still post or report exactly that
+/// line), else of the line it queued, `None` when there is neither. Everything runs in one
+/// write transaction, so a concurrent run cannot hand back a line it replaced.
 ///
 /// A standby's chat sends wait for the lease holder, but this line is about this machine (it is
 /// the standby, or it cannot learn the lease), so it is posted under a holder gate of its own:
@@ -598,42 +607,48 @@ pub async fn self_check(
     // One write transaction from the job count to the recorded state: a concurrent run (an old
     // and a new lease client during a rebind) waits for it and then finds the state told.
     let mut tx = pool.begin_write().await?;
-    let check = boot_check_in(&mut tx, facts).await;
+    let mut check = boot_check_in(&mut tx, facts).await;
     let state = check.state();
+    let span = check
+        .issues
+        .iter()
+        .any(|issue| issue.code == BOOT_NO_HOLDER)
+        .then_some(check.no_holder_span)
+        .flatten()
+        .map(|(fence, since)| format!("{fence}:{since}"));
+    let recorded = recorded_no_holder_line(&mut tx).await?;
+    let told_line = recorded
+        .as_ref()
+        .filter(|(told, _)| span.as_deref() == Some(told.as_str()))
+        .map(|(_, id)| *id);
+    // While the lease cannot be seen (the relay session dropped for a moment) the span's line
+    // is kept for the retry, not cancelled with the other unsent lines.
+    let unseen = check
+        .issues
+        .iter()
+        .any(|issue| issue.code == BOOT_LEASE_UNAVAILABLE);
+    let kept = told_line.or(recorded.filter(|_| unseen).map(|(_, id)| id));
     let told: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(BOOT_CHECK_STATE_KEY)
         .fetch_optional(&mut *tx)
         .await?;
     if told.as_deref() == Some(state.as_str()) {
-        let told_line = if check
-            .issues
-            .iter()
-            .any(|issue| issue.code == BOOT_NO_HOLDER)
-        {
-            sqlx::query_scalar(
-                "SELECT id FROM chat_outbox
-                  WHERE cancelled_at IS NULL
-                    AND id IN (SELECT outbox_id FROM report_delivery_parts
-                                WHERE json_extract(report_json, '$.topic_key') = ?)
-                  ORDER BY id DESC LIMIT 1",
-            )
-            .bind(BOOT_CHECK_TOPIC)
-            .fetch_optional(&mut *tx)
-            .await?
-        } else {
-            None
-        };
         tx.commit().await?;
         return Ok(told_line);
+    }
+    if told_line.is_some() {
+        // This span is told already: any new line says only what else changed.
+        check.issues.retain(|issue| issue.code != BOOT_NO_HOLDER);
     }
     let now = crate::storage::now_rfc3339();
     sqlx::query(
         "UPDATE chat_outbox SET cancelled_at = ?
-          WHERE delivered_at IS NULL AND cancelled_at IS NULL
+          WHERE delivered_at IS NULL AND cancelled_at IS NULL AND id IS NOT ?
             AND id IN (SELECT outbox_id FROM report_delivery_parts
                         WHERE json_extract(report_json, '$.topic_key') = ?)",
     )
     .bind(&now)
+    .bind(kept)
     .bind(BOOT_CHECK_TOPIC)
     .execute(&mut *tx)
     .await?;
@@ -665,6 +680,16 @@ pub async fn self_check(
         }
         None => None,
     };
+    if let (Some(span), None, Some((id, _))) = (&span, told_line, &queued) {
+        sqlx::query(
+            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(BOOT_NO_HOLDER_TOLD_KEY)
+        .bind(format!("{span}|{id}"))
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         "INSERT INTO hub_meta(key, value) VALUES(?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -674,15 +699,38 @@ pub async fn self_check(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    let Some((id, line)) = queued else {
+    if let Some((id, line)) = &queued {
+        match post_line(pool, *id, home_session, line).await {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!("hub self-check line is queued; no transport took it"),
+            Err(error) => tracing::warn!(%error, "hub self-check line not posted; retried later"),
+        }
+    }
+    Ok(told_line.or(queued.map(|(id, _)| id)))
+}
+
+/// The last told no-holder span (`<fence>:<since>`) and its line, while that line stands:
+/// recorded in [`BOOT_NO_HOLDER_TOLD_KEY`] and not cancelled.
+async fn recorded_no_holder_line(
+    conn: &mut sqlx::SqliteConnection,
+) -> crate::error::Result<Option<(String, i64)>> {
+    let record: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(BOOT_NO_HOLDER_TOLD_KEY)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some((span, id)) = record
+        .as_deref()
+        .and_then(|record| record.split_once('|'))
+        .and_then(|(span, id)| Some((span.to_owned(), id.parse::<i64>().ok()?)))
+    else {
         return Ok(None);
     };
-    match post_line(pool, id, home_session, &line).await {
-        Ok(true) => {}
-        Ok(false) => tracing::warn!("hub self-check line is queued; no transport took it"),
-        Err(error) => tracing::warn!(%error, "hub self-check line not posted; retried later"),
-    }
-    Ok(Some(id))
+    let standing: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM chat_outbox WHERE id = ? AND cancelled_at IS NULL")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(standing.map(|id| (span, id)))
 }
 
 /// Posts the self-check line in outbox row `id` under a holder gate of its own (the line is
@@ -1299,12 +1347,12 @@ mod tests {
     #[tokio::test]
     async fn a_no_holder_line_is_handed_back_only_for_its_own_span() {
         let pool = crate::storage::memory().await.unwrap();
-        let no_holder = |span| BootFacts {
+        let no_holder = |since| BootFacts {
             lease: Some(crate::control::LiveLease {
                 no_holder_past_ttl: true,
                 ..standby(None)
             }),
-            no_holder_span: Some(span),
+            no_holder_span: Some((3, since)),
             ..healthy()
         };
         let first = start_id(&pool, &sent(false), &no_holder(100), false)
@@ -1345,6 +1393,72 @@ mod tests {
             start_id(&pool, &sent(true), &standby_line, false).await,
             None,
             "only a no-holder outcome hands its line back"
+        );
+    }
+
+    /// The relay session drops and comes back inside one no-holder span: the outcome in between
+    /// (lease unavailable) is told, but the span's line is neither cancelled nor told again; a
+    /// regrant and release in the same second is another span (another fence), told anew.
+    #[tokio::test]
+    async fn a_relay_flap_never_tells_a_no_holder_span_twice() {
+        let pool = crate::storage::memory().await.unwrap();
+        let no_holder = |span| BootFacts {
+            lease: Some(crate::control::LiveLease {
+                no_holder_past_ttl: true,
+                ..standby(None)
+            }),
+            no_holder_span: Some(span),
+            ..healthy()
+        };
+        let session_down = BootFacts {
+            lease: Some(crate::control::LiveLease {
+                lease_unavailable: Some(crate::control::PromotionBlock {
+                    code: "LEASE_RELAY_SESSION_DOWN".into(),
+                    message: "relay session down".into(),
+                }),
+                ..standby(None)
+            }),
+            ..healthy()
+        };
+        let transport = sent(true);
+        let line = start_id(&pool, &transport, &no_holder((3, 100)), false)
+            .await
+            .expect("told");
+        assert!(start(&pool, &transport, &session_down, false).await);
+        assert_eq!(
+            start_id(&pool, &transport, &no_holder((3, 100)), false).await,
+            Some(line),
+            "the same span hands back its line"
+        );
+        assert_eq!(
+            start_id(&pool, &transport, &no_holder((3, 100)), false).await,
+            Some(line)
+        );
+        {
+            let posts = transport.0.lock().unwrap();
+            assert_eq!(posts.len(), 2, "the span once, the session drop once: {posts:?}");
+        }
+
+        // Undelivered and the session drops: the line stays queued for the retry.
+        let quiet = sent(false);
+        let undelivered = start_id(&pool, &quiet, &no_holder((5, 100)), false)
+            .await
+            .expect("same second, another fence: a new span");
+        assert_ne!(undelivered, line);
+        assert!(start(&pool, &quiet, &session_down, false).await);
+        assert_eq!(
+            start_id(&pool, &quiet, &no_holder((5, 100)), false).await,
+            Some(undelivered)
+        );
+        let live: Vec<_> = queued_lines(&pool)
+            .await
+            .into_iter()
+            .filter(|(_, cancelled)| !cancelled)
+            .collect();
+        assert!(
+            live.iter().any(|(text, _)| text.contains("맡은 머신이 없어요")
+                || text.contains("no machine holds")),
+            "{live:?}"
         );
     }
 

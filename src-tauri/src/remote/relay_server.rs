@@ -18900,6 +18900,7 @@ mod tests {
             Some(crate::remote::protocol::SupervisorLeaseNoHolder {
                 free_for_secs: Some(60),
                 since: Some(LEASE_T0 + 10),
+                fence: Some(fence),
                 reported_by: None,
             })
         );

@@ -38,7 +38,7 @@ pub(super) trait LeaseGate: Send + Sync {
     }
     /// The relay's anchor of the current span without a holder (see
     /// [`crate::daemon::supervisor_lease_client::SupervisorLeaseState::no_holder_span`]).
-    fn no_holder_span(&self) -> Option<u64> {
+    fn no_holder_span(&self) -> Option<(u64, u64)> {
         None
     }
     /// Whether the start self-check may record an outcome from this lease view now (see
@@ -240,7 +240,7 @@ impl LeaseGate for crate::daemon::supervisor_lease_client::SupervisorLeaseHandle
         self.state().view_settled()
     }
 
-    fn no_holder_span(&self) -> Option<u64> {
+    fn no_holder_span(&self) -> Option<(u64, u64)> {
         self.state().no_holder_span()
     }
 
@@ -958,7 +958,7 @@ const NO_HOLDER_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(
 
 /// A no-holder line: its outbox id and the span it is about (the relay's anchor,
 /// [`ferryx_hub::readiness::BootFacts::no_holder_span`]).
-type NoHolderLine = (i64, Option<u64>);
+type NoHolderLine = (i64, Option<(u64, u64)>);
 
 /// The no-holder line the newest self-check returned: set when a self-check run that saw the
 /// account without a holder queued its line, or found it queued for the same span already (a
@@ -1002,7 +1002,7 @@ fn note_self_check_line_on(
 async fn retry_no_holder_line<A, F>(
     mut lines: tokio::sync::watch::Receiver<Option<NoHolderLine>>,
     mut client: tokio::sync::watch::Receiver<bool>,
-    delivered: impl Fn(Option<u64>),
+    delivered: impl Fn(Option<(u64, u64)>),
     attempt: A,
 ) where
     A: Fn(i64) -> F,
@@ -1433,7 +1433,7 @@ mod no_holder_status_tests {
     #[tokio::test(start_paused = true)]
     async fn a_queued_no_holder_line_is_retried_with_backoff_until_delivered() {
         use ferryx_hub::readiness::LineDelivery;
-        let (line, lines) = tokio::sync::watch::channel(Some((3_i64, Some(100_u64))));
+        let (line, lines) = tokio::sync::watch::channel(Some((3_i64, Some((1_u64, 100_u64)))));
         let (client, client_alive) = tokio::sync::watch::channel(true);
         let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
         // Row 3 (an older line) was delivered; row 7 fails twice, then goes out; row 9 at once.
@@ -1475,7 +1475,7 @@ mod no_holder_status_tests {
         .expect("retry alive");
 
         let start = tokio::time::Instant::now();
-        line.send_replace(Some((7, Some(100))));
+        line.send_replace(Some((7, Some((1, 100)))));
         tokio::time::timeout(
             std::time::Duration::from_secs(600),
             delivered.wait_for(|n| *n == 2),
@@ -1500,7 +1500,7 @@ mod no_holder_status_tests {
             "told only after row 7 itself went out"
         );
 
-        line.send_replace(Some((9, Some(900))));
+        line.send_replace(Some((9, Some((2, 900)))));
         tokio::time::timeout(
             std::time::Duration::from_secs(600),
             delivered.wait_for(|n| *n == 3),
@@ -1511,7 +1511,7 @@ mod no_holder_status_tests {
         assert_eq!(attempts.lock().unwrap().len(), 5);
         assert_eq!(
             *spans.lock().unwrap(),
-            [Some(100), Some(100), Some(900)],
+            [Some((1, 100)), Some((1, 100)), Some((2, 900))],
             "each delivery names the span its line was about"
         );
         drop(client);
@@ -1530,11 +1530,11 @@ mod no_holder_status_tests {
                 no_holder_past_ttl,
                 ..Default::default()
             }),
-            no_holder_span: no_holder_past_ttl.then_some(100),
+            no_holder_span: no_holder_past_ttl.then_some((1, 100)),
         };
         let (line, mut lines) = tokio::sync::watch::channel(None);
         note_self_check_line_on(&line, &facts(true), Some(11));
-        assert_eq!(*lines.borrow_and_update(), Some((11, Some(100))));
+        assert_eq!(*lines.borrow_and_update(), Some((11, Some((1, 100)))));
         note_self_check_line_on(&line, &facts(true), None);
         assert!(!lines.has_changed().unwrap());
         // The same line handed back again (a restarted daemon's check): no new retry pass.

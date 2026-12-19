@@ -538,11 +538,13 @@ pub fn no_holder_span(
     report: Option<&str>,
 ) -> Result<SupervisorLeaseNoHolder, LeaseError> {
     let since = row.map(free_since);
+    let span_fence = row.map(|row| row.fence);
     let free_for_secs = since.map(|since| now.saturating_sub(since));
     if !table_exists(conn, NO_HOLDER_REPORTS_TABLE)? {
         return Ok(SupervisorLeaseNoHolder {
             free_for_secs,
             since,
+            fence: span_fence,
             reported_by: None,
         });
     }
@@ -573,6 +575,7 @@ pub fn no_holder_span(
     Ok(SupervisorLeaseNoHolder {
         free_for_secs,
         since,
+        fence: span_fence,
         reported_by,
     })
 }
@@ -1121,6 +1124,7 @@ mod tests {
             SupervisorLeaseNoHolder {
                 free_for_secs: None,
                 since: None,
+                fence: None,
                 reported_by: Some(A.into()),
             },
             "an account that never had a holder"
@@ -1130,6 +1134,7 @@ mod tests {
         let free = span(dir.path(), T0 + 40, None);
         assert_eq!(free.free_for_secs, Some(30));
         assert_eq!(free.since, Some(T0 + 10), "the span's anchor: its release");
+        assert_eq!(free.fence, Some(first.fence));
         assert_eq!(free.reported_by, None, "the grant ended the earlier span");
         assert_eq!(
             span(dir.path(), T0 + 300, Some(B)).reported_by,

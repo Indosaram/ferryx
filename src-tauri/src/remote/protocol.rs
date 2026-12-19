@@ -298,6 +298,10 @@ pub struct SupervisorLeaseNoHolder {
     /// when the account never had a lease row, and from a relay that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
+    /// The free row's fence: with [`Self::since`], the span's key (a release, regrant and
+    /// release inside one second is another span). `None` like `since`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<u64>,
     /// The first machine that told the owner about this span; `None` while nobody has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_by: Option<String>,
