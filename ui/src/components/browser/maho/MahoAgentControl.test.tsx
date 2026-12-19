@@ -233,9 +233,37 @@ describe("useBrowserAgentActivity surfaces", () => {
     };
     host.overview = overview([request]);
     await act(async () => {
+      // A bare wake-up: the event the request rode in on never arrived, so its payload is
+      // not what the row can come from.
       host.approvalsHandler?.([]);
     });
     expect((await view.findAllByTestId("maho-agent-task-approval")).length).toBe(1);
+  });
+
+  it("drops a row whose request the backend no longer holds", async () => {
+    // The other direction of the same contract: the request expired or was answered
+    // elsewhere, its removal event was lost, and this wake-up still carries the stale
+    // payload. A surface that trusts the payload keeps the row; the overview re-read
+    // clears it.
+    const request: BrowserAgentApproval = {
+      id: "a10",
+      kind: "originGrant",
+      controller: controllerId,
+      origin: "https://docs.example.com",
+      scopes: ["read"],
+      expiresInMs: 60_000,
+    };
+    host.overview = overview([request]);
+    const store = makeStore();
+    addTab(store, "docs", { title: "Docs" });
+    const view = await mountSurfaces(store, "docs");
+    expect((await view.findAllByTestId("maho-agent-task-approval")).length).toBe(1);
+
+    host.overview = overview([]);
+    await act(async () => {
+      host.approvalsHandler?.([request]);
+    });
+    await vi.waitFor(() => expect(view.queryByTestId("maho-agent-task-approval")).toBeNull());
   });
 
   it("focuses a controlled tab from the Agent Tasks section", async () => {
