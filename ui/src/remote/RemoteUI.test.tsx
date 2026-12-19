@@ -774,7 +774,11 @@ describe("Remote UI Components", () => {
     expect(row.closest(".overflow-y-auto")).toHaveClass("overflow-x-hidden", "min-h-0");
     expect(within(row).getByText("long".repeat(100))).toHaveClass("min-w-0", "truncate");
     const header = screen.getByRole("button", { name: workspaceId });
-    expect(within(header).getByText(workspaceId)).toHaveClass("min-w-0", "truncate");
+    // The project label truncates inside a min-w-0 flex item (the monogram header wraps the label
+    // and its optional owner line), which is what lets it shrink below its content width.
+    const headerLabel = within(header).getByText(workspaceId);
+    expect(headerLabel).toHaveClass("truncate");
+    expect(headerLabel.parentElement).toHaveClass("min-w-0", "flex-1");
     // The phone keeps the tab strip, and its New terminal tab button, beside the terminal.
     await switchToTerminalMode();
     expect(screen.getByRole("button", { name: "New terminal tab" })).toBeEnabled();
