@@ -945,15 +945,27 @@ mod tests {
         enabled(&local, "retired", false, None).await;
         enabled(&local, "untouched", false, None).await;
         let standby = Pinning::of(Some("m-s"));
-        merge_database(&local, &holder_path, &standby, Authority::Definitions, Some("m-h"))
-            .await
-            .unwrap();
+        merge_database(
+            &local,
+            &holder_path,
+            &standby,
+            Authority::Definitions,
+            Some("m-h"),
+        )
+        .await
+        .unwrap();
         let (retired_next, _, payload) = row(&local, "retired").await.unwrap();
-        assert!(!is_enabled(&local, "retired").await, "a model edit is not a resume");
+        assert!(
+            !is_enabled(&local, "retired").await,
+            "a model edit is not a resume"
+        );
         assert_eq!(retired_next, None);
         assert!(payload.contains("p/model-x"), "the edit itself applies");
         assert!(!is_enabled(&local, "untouched").await);
-        assert!(!is_enabled(&local, "paused-there").await, "the owner's pause applies");
+        assert!(
+            !is_enabled(&local, "paused-there").await,
+            "the owner's pause applies"
+        );
         assert!(claimed(&local, &standby).await.is_empty());
         crate::storage::close_fully(&local).await;
     }
@@ -968,7 +980,10 @@ mod tests {
         assert!(unsettled_line(3, late).0, "past the grace it is a problem");
         assert!(!unsettled_line(3, Duration::from_secs(60)).0);
         assert_eq!(clock.observe(0, t0 + UNSETTLED_GRACE), None);
-        assert_eq!(clock.observe(1, t0 + UNSETTLED_GRACE * 2), Some(Duration::ZERO));
+        assert_eq!(
+            clock.observe(1, t0 + UNSETTLED_GRACE * 2),
+            Some(Duration::ZERO)
+        );
     }
 
     /// The round-3 scenario: standby Y promoted on the Pro's old checkpoint, so Y's copy pins

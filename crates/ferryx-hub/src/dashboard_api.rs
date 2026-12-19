@@ -2286,15 +2286,30 @@ mod tests {
         let (_, list) = call(&app, "GET", "/api/cron/jobs", None, &[]).await;
         assert_eq!(list["items"][0]["pin"]["state"], "unknown");
         assert_eq!(list["items"][0]["pin"]["runs_here"], false);
-        assert!(list["items"][0]["next_run_at"].is_null(), "its machine owns it");
+        assert!(
+            list["items"][0]["next_run_at"].is_null(),
+            "its machine owns it"
+        );
 
         let standby: crate::holder::HolderGate = std::sync::Arc::new(|| false);
         crate::holder::scope(standby, async {
             let writes = [
-                ("PUT", "/api/cron/jobs/lost", Some(json!({"payload": {"prompt": "x"}}))),
-                ("PUT", "/api/cron/jobs/lost", Some(json!({"machine_id": "m-x"}))),
+                (
+                    "PUT",
+                    "/api/cron/jobs/lost",
+                    Some(json!({"payload": {"prompt": "x"}})),
+                ),
+                (
+                    "PUT",
+                    "/api/cron/jobs/lost",
+                    Some(json!({"machine_id": "m-x"})),
+                ),
                 ("POST", "/api/cron/jobs/lost/pause", None),
-                ("PUT", "/api/cron/jobs/lost/model", Some(json!({"model": "p/m"}))),
+                (
+                    "PUT",
+                    "/api/cron/jobs/lost/model",
+                    Some(json!({"model": "p/m"})),
+                ),
                 ("DELETE", "/api/cron/jobs/lost", None),
                 (
                     "POST",
@@ -2310,7 +2325,12 @@ mod tests {
         })
         .await;
         assert_eq!(
-            fetch_job(&pool, "lost").await.unwrap().unwrap().8.as_deref(),
+            fetch_job(&pool, "lost")
+                .await
+                .unwrap()
+                .unwrap()
+                .8
+                .as_deref(),
             Some("unknown"),
             "nothing was written"
         );
