@@ -338,8 +338,7 @@ mod tests {
     /// this machine on the holder is kept.
     #[tokio::test]
     async fn an_import_keeps_this_machines_jobs_and_runs() {
-        let dir =
-            std::env::temp_dir().join(format!("ferryx-cron-pin-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("ferryx-cron-pin-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (previous, previous_path) = file_db(&dir, "previous.sqlite").await;
         job(&previous, "mine", Some("m-a"), "2026-01-02T10:00:00Z").await;
