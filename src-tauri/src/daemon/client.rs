@@ -3030,6 +3030,18 @@ where
         UpgradeRoute::Unsupported => return Ok(ControlUpgradeOutcome::Unsupported),
         UpgradeRoute::RequestUpgrade => {}
     }
+    send_request_upgrade_on_client(&mut client, stage).await
+}
+
+async fn send_request_upgrade_on_client<F, Fut>(
+    client: &mut crate::daemon::control::ControlClient,
+    stage: F,
+) -> Result<ControlUpgradeOutcome, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<crate::daemon::runtime_stage::StagedRuntime, String>>,
+{
+    use crate::daemon::control::{ControlReply, ControlRequest};
     let staged = stage().await?;
     let generation_key = staged.key;
     let request = ControlRequest::RequestUpgrade {
@@ -5097,45 +5109,71 @@ impl DaemonClient {
         // have changed during the delay.
         let mut busy_retries = 0;
         loop {
-            let keeper_live = {
-                use crate::daemon::crash_supervisor::KeeperPresence as _;
-                crate::daemon::crash_supervisor::KeeperSocketProbe::for_runtime()
-                    .live_keeper()
-                    .is_live()
+            // Probe control-v1 once and reuse the same connection for `RequestUpgrade`.
+            // A single-daemon host advertising `RequestUpgrade` + `handover-v1` preserves live
+            // PTYs directly via rolling `SCM_RIGHTS` handover without a separate PTY keeper.
+            let control_outcome: Result<ControlUpgradeOutcome, String> = {
+                use crate::daemon::control::{
+                    self, ControlConnection, ControlReply, ControlRequest,
+                };
+                match control::connect(&control_dir).await {
+                    Ok(ControlConnection::Connected(mut control_client)) => {
+                        match control_client.call(&ControlRequest::Hello).await {
+                            Ok(ControlReply::Hello(hello)) => match upgrade_route(Some(&hello)) {
+                                UpgradeRoute::RequestUpgrade => {
+                                    tracing::info!(
+                                        "Daemon binary is stale (running daemon version: {daemon_version:?}, mtime: {daemon_mtime_ms:?}; own GUI version: {own_version}, mtime: {own_mtime:?}). Requesting a single-daemon handover upgrade through the control channel."
+                                    );
+                                    send_request_upgrade_on_client(&mut control_client, &stage)
+                                        .await
+                                }
+                                UpgradeRoute::LegacyDaemon => {
+                                    Ok(ControlUpgradeOutcome::LegacyDaemonLeftAlone)
+                                }
+                                UpgradeRoute::Unsupported => Ok(ControlUpgradeOutcome::Unsupported),
+                            },
+                            Ok(other) => Err(format!("unexpected control Hello reply: {other:?}")),
+                            Err(error) => Err(format!("control Hello failed: {error}")),
+                        }
+                    }
+                    Ok(ControlConnection::Missing) => {
+                        let keeper_live = {
+                            use crate::daemon::crash_supervisor::KeeperPresence as _;
+                            crate::daemon::crash_supervisor::KeeperSocketProbe::for_runtime()
+                                .live_keeper()
+                                .is_live()
+                        };
+                        match temp_client.list_sessions().await {
+                            Ok(sessions)
+                                if handover_would_lose_sessions(
+                                    daemon_version.as_deref(),
+                                    sessions.len(),
+                                    keeper_live,
+                                ) =>
+                            {
+                                tracing::warn!(
+                                    daemon_version = ?daemon_version,
+                                    live_sessions = sessions.len(),
+                                    keeper_live,
+                                    "Deferring the daemon upgrade: replacing this legacy daemon would lose the sessions it serves"
+                                );
+                                return;
+                            }
+                            Ok(_) => Ok(ControlUpgradeOutcome::LegacyDaemonLeftAlone),
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "Deferring the daemon upgrade: could not count the daemon's live sessions"
+                                );
+                                target_client.release_upgrade_latch_after_transient_failure();
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => Err(format!("control connect failed: {error}")),
+                }
             };
-            match temp_client.list_sessions().await {
-                Ok(sessions)
-                    if handover_would_lose_sessions(
-                        daemon_version.as_deref(),
-                        sessions.len(),
-                        keeper_live,
-                    ) =>
-                {
-                    tracing::warn!(
-                        daemon_version = ?daemon_version,
-                        live_sessions = sessions.len(),
-                        keeper_live,
-                        "Deferring the daemon upgrade: replacing this daemon would lose the sessions it serves"
-                    );
-                    return;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "Deferring the daemon upgrade: could not count the daemon's live sessions"
-                    );
-                    target_client.release_upgrade_latch_after_transient_failure();
-                    return;
-                }
-            }
-            tracing::info!(
-                "Daemon binary is stale (running daemon version: {daemon_version:?}, mtime: {daemon_mtime_ms:?}; own GUI version: {own_version}, mtime: {own_mtime:?}). Requesting an upgrade through the control channel."
-            );
-            // Never UpgradeBinary (todo 8): a daemon without control-v1 is a pre-plan owner that
-            // stays alive until it exits on its own; a control daemon gets RequestUpgrade only
-            // when its Hello lists RequestUpgrade and handover-v1.
-            match request_upgrade_via_control(&control_dir, &stage).await {
+            match control_outcome {
                 Ok(ControlUpgradeOutcome::Accepted {
                     generation_key,
                     requested_at_unix_ms,

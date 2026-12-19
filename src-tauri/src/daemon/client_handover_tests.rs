@@ -599,3 +599,96 @@ async fn a_second_local_write_on_the_same_session_sends_no_classification() {
         "the local classification is cached"
     );
 }
+
+/// Single-daemon hosts (no retired `ferryx-ptykeeper` sidecar) preserve live PTYs via rolling
+/// `SCM_RIGHTS` handover when `control-v1` advertises `RequestUpgrade` + `handover-v1`. Auto-upgrade
+/// must NOT defer just because live sessions exist without a separate keeper.
+#[tokio::test]
+async fn single_daemon_with_live_sessions_and_no_keeper_still_auto_upgrades_via_control() {
+    use crate::daemon::control::{self, ControlReply, HelloReply};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let daemon = FakeDaemon::start(Arc::new(
+        |_: usize, request: &DaemonRequest| match request {
+            DaemonRequest::Handshake { .. } => Reply::Send(Box::new(handshake_ok())),
+            DaemonRequest::ListSessions => Reply::Send(Box::new(DaemonResponse::Error {
+                code: None,
+                message: "list_sessions should not gate control-v1 handover".into(),
+                details: None,
+            })),
+            _ => Reply::Close,
+        },
+    ));
+    let control_dir = daemon.socket.parent().unwrap().to_path_buf();
+    let listener = UnixListener::bind(control_dir.join(control::CONTROL_SOCKET_FILE)).unwrap();
+    let saw_upgrade = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_upgrade_srv = Arc::clone(&saw_upgrade);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let saw = Arc::clone(&saw_upgrade_srv);
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let reply = match control::decode_request(&line).unwrap() {
+                        control::ControlRequest::Hello => ControlReply::Hello(HelloReply {
+                            daemon_version: "2026.1218.90".into(),
+                            protocol_version: DAEMON_PROTOCOL_VERSION,
+                            pid: 1,
+                            start_time: 1,
+                            generation_key: saw
+                                .load(Ordering::SeqCst)
+                                .then(|| "gen-single-daemon".to_string()),
+                            epoch: 1,
+                            ops: ["Hello", "RequestUpgrade", "handover-v1"]
+                                .map(String::from)
+                                .to_vec(),
+                        }),
+                        control::ControlRequest::RequestUpgrade { .. } => {
+                            saw.store(true, Ordering::SeqCst);
+                            ControlReply::UpgradeAccepted
+                        }
+                        _ => ControlReply::Failed(control::ControlFailure::code(
+                            control::CODE_BAD_REQUEST,
+                        )),
+                    };
+                    let frame = control::to_line(&control::encode_reply(&reply));
+                    let _ = write.write_all(frame.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let client = daemon.client();
+    assert!(client.admit_upgrade_attempt());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        DaemonClient::run_upgrade_attempt(
+            client.upgrade_rpc_client(),
+            client.clone(),
+            control_dir,
+            StaleDaemon {
+                version: Some("2026.1218.90".into()),
+                ..StaleDaemon::default()
+            },
+            || async {
+                Ok(crate::daemon::runtime_stage::StagedRuntime {
+                    key: "gen-single-daemon".into(),
+                    executable: PathBuf::from("/staged/gen-single-daemon/ferryx"),
+                })
+            },
+            UpgradeRetryPolicy {
+                busy_retry_delays: &[],
+                result_window: Duration::from_secs(2),
+            },
+        ),
+    )
+    .await
+    .expect("upgrade attempt settles");
+    assert!(
+        saw_upgrade.load(Ordering::SeqCst),
+        "single-daemon host advertising RequestUpgrade + handover-v1 must proceed to RequestUpgrade without a keeper"
+    );
+    server.abort();
+}
