@@ -69,40 +69,38 @@ export function AppearanceSection() {
           </MicroButton>
         }
       >
-        <div className="border-b border-border">
-          <SettingRow
-            label="Theme mode"
-            description={
-              settings.theme === "system"
-                ? `Follows your OS appearance, terminal included. Currently ${resolvedTheme === "light" ? "Light" : "Dark"}.`
-                : "Select the base color theme for the desktop interface."
-            }
+        <SettingRow
+          label="Theme mode"
+          description={
+            settings.theme === "system"
+              ? `Follows your OS appearance, terminal included. Currently ${resolvedTheme === "light" ? "Light" : "Dark"}.`
+              : "Select the base color theme for the desktop interface."
+          }
+        >
+          <Select
+            value={settings.theme}
+            onValueChange={(val) => {
+              clearThemeDraftPreview();
+              updateSettings({
+                theme: val as AppearanceSettingsState["theme"],
+                themeHalves: undefined,
+              });
+            }}
           >
-            <Select
-              value={settings.theme}
-              onValueChange={(val) => {
-                clearThemeDraftPreview();
-                updateSettings({
-                  theme: val as AppearanceSettingsState["theme"],
-                  themeHalves: undefined,
-                });
-              }}
+            <FieldSelectTrigger
+              id="appearance-theme-mode"
+              aria-label="Theme mode"
             >
-              <FieldSelectTrigger
-                id="appearance-theme-mode"
-                aria-label="Theme mode"
-              >
-                <SelectValue placeholder="Theme mode" />
-              </FieldSelectTrigger>
-              <SelectContent>
-                <SelectItem value="charcoal">Charcoal (Default)</SelectItem>
-                <SelectItem value="dark">Dark</SelectItem>
-                <SelectItem value="light">Light</SelectItem>
-                <SelectItem value="system">System (follow OS)</SelectItem>
-              </SelectContent>
-            </Select>
-          </SettingRow>
-        </div>
+              <SelectValue placeholder="Theme mode" />
+            </FieldSelectTrigger>
+            <SelectContent>
+              <SelectItem value="charcoal">Charcoal (Default)</SelectItem>
+              <SelectItem value="dark">Dark</SelectItem>
+              <SelectItem value="light">Light</SelectItem>
+              <SelectItem value="system">System (follow OS)</SelectItem>
+            </SelectContent>
+          </Select>
+        </SettingRow>
       </SettingsGroup>
       <p className="my-3 text-sm text-muted-foreground">
         Recover with Reset to defaults, Cmd+Option+A, or <code>ferryx-cli theme clear</code>.
