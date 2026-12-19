@@ -25,6 +25,17 @@ pub(super) trait LeaseGate: Send + Sync {
     fn no_holder_for(&self) -> Option<std::time::Duration> {
         None
     }
+    /// Whether this machine reports to the owner that no machine holds the lease (status
+    /// problem and start self-check line). A lease client answers its own alert, which knows
+    /// the owner's stop and the reporter order; by default, a no-holder span past
+    /// [`NO_HOLDER_ALERT_AFTER`].
+    ///
+    /// [`NO_HOLDER_ALERT_AFTER`]: crate::daemon::supervisor_lease_client::NO_HOLDER_ALERT_AFTER
+    fn no_holder_alert(&self) -> bool {
+        self.no_holder_for().is_some_and(|none| {
+            none > crate::daemon::supervisor_lease_client::NO_HOLDER_ALERT_AFTER
+        })
+    }
     /// The relay's newest list of account machines that speak the lease protocol.
     fn lease_peers(&self) -> Option<crate::daemon::supervisor_lease_client::LeasePeers> {
         None
@@ -203,6 +214,16 @@ impl LeaseGate for crate::daemon::supervisor_lease_client::SupervisorLeaseHandle
 
     fn no_holder_for(&self) -> Option<std::time::Duration> {
         self.state().no_holder_for()
+    }
+
+    /// The client's own alert, so status and the self-check line it drives always agree.
+    fn no_holder_alert(&self) -> bool {
+        self.state().no_holder_alert()
+    }
+
+    /// Its relay control session is down: nothing tells who holds the lease.
+    fn unavailable(&self) -> Option<(&'static str, &'static str)> {
+        self.state().unavailable()
     }
 
     fn lease_peers(&self) -> Option<crate::daemon::supervisor_lease_client::LeasePeers> {
@@ -386,9 +407,7 @@ pub(super) fn lease_status_with(
             lease.holder_machine_id = holder_machine_id;
             lease.holder_label = holder_label;
             lease.fence = fence.unwrap_or(0);
-            lease.no_holder_past_ttl = gate.no_holder_for().is_some_and(|none| {
-                none > crate::daemon::supervisor_lease_client::NO_HOLDER_ALERT_AFTER
-            });
+            lease.no_holder_past_ttl = gate.no_holder_alert();
         }
         Role::Unleased { .. } => lease.role = LeaseRole::Unleased,
     }
@@ -1049,4 +1068,63 @@ pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+#[cfg(test)]
+mod no_holder_status_tests {
+    use super::*;
+    use crate::daemon::supervisor_lease_role::Role;
+
+    /// A standby whose span and alert disagree, as a lease client's can between driver wakes
+    /// or when another machine is the reporter.
+    struct Standby {
+        none_for: Option<std::time::Duration>,
+        alert: bool,
+    }
+
+    #[async_trait]
+    impl LeaseGate for Standby {
+        fn allows_hub(&self) -> bool {
+            false
+        }
+        fn current_role(&self) -> Role {
+            Role::standby_unknown()
+        }
+        async fn try_acquire(&self) -> Option<Role> {
+            Some(self.current_role())
+        }
+        fn no_holder_for(&self) -> Option<std::time::Duration> {
+            self.none_for
+        }
+        fn no_holder_alert(&self) -> bool {
+            self.alert
+        }
+    }
+
+    /// `hub status` reports no holder exactly when the gate's alert says so, never from the
+    /// span alone: status and the self-check line the alert drives always agree.
+    #[test]
+    fn status_reports_no_holder_from_the_alert_not_the_span() {
+        let long = Some(crate::daemon::supervisor_lease_client::NO_HOLDER_ALERT_AFTER * 10);
+        let status = |gate: Standby| {
+            lease_status_with(
+                Some(&gate),
+                crate::supervisor_checkpoint::PromotionStatus {
+                    block_code: None,
+                    block_reason: None,
+                    checkpoint_id: None,
+                    checkpoint_age_secs: None,
+                },
+            )
+            .no_holder_past_ttl
+        };
+        assert!(!status(Standby {
+            none_for: long,
+            alert: false,
+        }));
+        assert!(status(Standby {
+            none_for: None,
+            alert: true,
+        }));
+    }
 }

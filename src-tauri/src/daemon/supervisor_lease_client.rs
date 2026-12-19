@@ -77,6 +77,14 @@ pub const TAKEOVER_MARGIN: Duration = Duration::from_secs(5);
 /// plus a checkpoint pull, far less.
 pub const NO_HOLDER_ALERT_AFTER: Duration =
     Duration::from_secs(crate::account::supervisor_lease::TTL_SECS);
+/// How much longer each further machine in the no-holder reporter order waits before it
+/// raises the alert ([`SupervisorLeaseState::reporter_rank`]): the first reporter alerts
+/// alone, and the next one only when the first stayed silent this long (offline, or stopped
+/// by its owner), so the owner hears it once and still hears it when that machine is gone.
+pub const NO_HOLDER_REPORTER_FALLBACK: Duration = Duration::from_secs(10 * 60);
+/// Status code: this daemon's relay control session is down, so it cannot see who holds the
+/// lease (status problem "lease unavailable").
+pub const LEASE_RELAY_SESSION_DOWN: &str = "RELAY_SESSION_DOWN";
 /// After a failed pull of the checkpoint a free lease records, how long the same checkpoint is
 /// not asked for again: each attempt may move whole archives from every source.
 const RECORDED_SYNC_RETRY: Duration =
@@ -235,9 +243,20 @@ struct StateInner {
     /// `None` for a state without a client.
     commands: Option<mpsc::WeakSender<LeaseCommand>>,
     /// Since when (monotonic, lease clock) this daemon has seen the account without a lease
-    /// holder: the newest relay answer shows the lease free, or (no answer yet) it is on standby
-    /// without a known holder. `None` while a holder is known or this daemon runs the hub.
+    /// holder: the relay session is up and its newest answer shows the lease free. `None`
+    /// otherwise (a holder is known, no answer yet, the session is down, or this daemon runs the
+    /// hub).
     no_holder_since: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// True while this daemon's relay control session is down (closed after it was up, or never
+    /// up past the boot wait): it cannot see the lease, so no no-holder span runs and
+    /// [`SupervisorLeaseState::unavailable`] reports it.
+    relay_down: AtomicBool,
+    /// The lease row's last holder, from the newest answer that showed the lease free: ranked
+    /// last among the no-holder reporters ([`SupervisorLeaseState::reporter_rank`]).
+    free_row_holder: parking_lot::Mutex<Option<String>>,
+    /// The promotion inputs, read for the owner's stop: a machine whose hub the owner stopped
+    /// never raises the no-holder alert.
+    checkpoints: Arc<crate::supervisor_checkpoint::CheckpointState>,
     /// What the newest relay answer said: `Some(true)` the lease is free, `Some(false)` a
     /// machine holds it (or a move reserved it); `None` before an answer or while this daemon
     /// runs the hub.
@@ -258,18 +277,6 @@ pub struct LeasePeers {
     pub account_machine_count: Option<u32>,
 }
 
-/// Standby that names no holder machine.
-fn holder_unknown(role: &Role) -> bool {
-    matches!(
-        role,
-        Role::Standby {
-            holder_machine_id: None,
-            holder_label: None,
-            ..
-        }
-    )
-}
-
 /// Cheap, cloneable view of the hub role shared with every side-effect gate.
 #[derive(Clone)]
 pub struct SupervisorLeaseState {
@@ -284,9 +291,9 @@ impl SupervisorLeaseState {
         machine: RoleMachine,
         clock: LeaseClock,
         commands: Option<mpsc::WeakSender<LeaseCommand>>,
+        checkpoints: Arc<crate::supervisor_checkpoint::CheckpointState>,
     ) -> Self {
         let (role_tx, _) = watch::channel(machine.role().clone());
-        let no_holder_since = holder_unknown(machine.role()).then(|| clock().mono);
         Self {
             inner: Arc::new(StateInner {
                 account,
@@ -299,7 +306,10 @@ impl SupervisorLeaseState {
                 handed_over: AtomicBool::new(false),
                 takeover: parking_lot::Mutex::new(None),
                 commands,
-                no_holder_since: parking_lot::Mutex::new(no_holder_since),
+                no_holder_since: parking_lot::Mutex::new(None),
+                relay_down: AtomicBool::new(false),
+                free_row_holder: parking_lot::Mutex::new(None),
+                checkpoints,
                 relay_free: parking_lot::Mutex::new(None),
                 no_holder_alert: watch::channel(false).0,
                 lease_peers: parking_lot::Mutex::new(None),
@@ -374,8 +384,10 @@ impl SupervisorLeaseState {
         Some((self.inner.clock)().mono.saturating_duration_since(since))
     }
 
-    /// Whether the account has been without a holder past [`NO_HOLDER_ALERT_AFTER`], as of the
-    /// last [`Self::refresh_no_holder`].
+    /// Whether this machine reports the account without a holder to the owner, as of the last
+    /// [`Self::refresh_no_holder`]: the span has run past its reporter deadline
+    /// ([`Self::alert_after`]) and the owner has not stopped the hub here. `hub status` and the
+    /// hub's self-check line both read this.
     pub fn no_holder_alert(&self) -> bool {
         *self.inner.no_holder_alert.borrow()
     }
@@ -385,9 +397,23 @@ impl SupervisorLeaseState {
         self.inner.no_holder_alert.subscribe()
     }
 
+    /// Why this daemon cannot see the lease now: its relay control session is down. `None`
+    /// while the session is up, before the first one (the boot wait reports that), or while
+    /// this daemon runs the hub.
+    pub fn unavailable(&self) -> Option<(&'static str, &'static str)> {
+        (self.inner.relay_down.load(Ordering::SeqCst) && !self.role().runs_hub()).then_some((
+            LEASE_RELAY_SESSION_DOWN,
+            "relay session down; no machine is known to hold the lease",
+        ))
+    }
+
     /// Keeps the newest relay answer's view of the lease (free, or held/reserved); an answer
-    /// that says neither (unavailable, a renew refusal) changes nothing.
+    /// that says neither (unavailable, a renew refusal), or one that arrives after the session
+    /// closed, changes nothing.
     fn note_relay_view(&self, ack: &SupervisorLeaseAck) {
+        if self.inner.relay_down.load(Ordering::SeqCst) {
+            return;
+        }
         let free = match ack.outcome {
             SupervisorLeaseOutcome::Released => {
                 !matches!(Reservation::from_wire(ack), Reservation::Live { .. })
@@ -402,6 +428,7 @@ impl SupervisorLeaseState {
             SupervisorLeaseOutcome::Unavailable => return,
         };
         *self.inner.relay_free.lock() = Some(free);
+        *self.inner.free_row_holder.lock() = ack.holder_machine_id.clone().filter(|_| free);
         self.refresh_no_holder();
     }
 
@@ -415,19 +442,22 @@ impl SupervisorLeaseState {
     fn update_no_holder(&self, role: &Role) {
         let free = {
             let mut relay_free = self.inner.relay_free.lock();
-            if role.runs_hub() {
+            if role.runs_hub() || self.inner.relay_down.load(Ordering::SeqCst) {
                 *relay_free = None;
             }
             *relay_free
         };
-        let none = !role.runs_hub() && free.unwrap_or_else(|| holder_unknown(role));
+        // Only a relay that is reachable and says the lease is free counts: a closed session or
+        // a standby that has not heard an answer yet knows nothing about the account.
+        let none = !role.runs_hub() && free == Some(true);
         // The clock is read only while a no-holder span is open or opening: every driver wake
         // calls this, and a holder's wake budget is what keeps its renew cadence, so a holder
         // must not pay for a span it does not have.
         let alert = if none {
             let now = (self.inner.clock)().mono;
             let since = *self.inner.no_holder_since.lock().get_or_insert(now);
-            now.saturating_duration_since(since) > NO_HOLDER_ALERT_AFTER
+            self.alert_after()
+                .is_some_and(|after| now.saturating_duration_since(since) > after)
         } else {
             *self.inner.no_holder_since.lock() = None;
             false
@@ -437,6 +467,7 @@ impl SupervisorLeaseState {
             if changed {
                 if alert {
                     tracing::warn!(
+                        rank = self.reporter_rank(),
                         "no machine has held the supervisor lease for over {}s",
                         NO_HOLDER_ALERT_AFTER.as_secs()
                     );
@@ -449,14 +480,49 @@ impl SupervisorLeaseState {
         });
     }
 
+    /// How long the account must be without a holder before this machine raises the alert:
+    /// `None` while the owner stopped the hub here (it never alerts), else
+    /// [`NO_HOLDER_ALERT_AFTER`] plus [`NO_HOLDER_REPORTER_FALLBACK`] for each machine ranked
+    /// before it ([`Self::reporter_rank`]).
+    fn alert_after(&self) -> Option<Duration> {
+        if self.inner.checkpoints.hub_stopped() {
+            return None;
+        }
+        let rank = u32::try_from(self.reporter_rank()).unwrap_or(u32::MAX);
+        Some(NO_HOLDER_ALERT_AFTER.saturating_add(NO_HOLDER_REPORTER_FALLBACK.saturating_mul(rank)))
+    }
+
+    /// This machine's place in the account's no-holder reporter order: the lease-capable
+    /// machines the relay names (this one included) by machine id, with the free row's last
+    /// holder (stopped by its owner or lost, the least likely to report) last. Every machine
+    /// derives the same order from the same relay answer, so exactly one reports first and the
+    /// next one only [`NO_HOLDER_REPORTER_FALLBACK`] later. 0 without the relay's list.
+    fn reporter_rank(&self) -> usize {
+        let Some(peers) = self.lease_peers() else {
+            return 0;
+        };
+        let me = self.inner.machine_id.as_str();
+        let last = self.inner.free_row_holder.lock().clone();
+        let mut ranked: Vec<(bool, &str)> = peers
+            .capable
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(me))
+            .map(|id| (last.as_deref() == Some(id), id))
+            .collect();
+        ranked.sort_unstable();
+        ranked.dedup();
+        ranked.iter().position(|(_, id)| *id == me).unwrap_or(0)
+    }
+
     /// When the no-holder alert is due (lease clock, monotonic), `None` when it is raised
-    /// already or a holder is known.
+    /// already, a holder is known or this machine never alerts (its hub is stopped).
     fn no_holder_alert_due(&self) -> Option<std::time::Instant> {
         if self.no_holder_alert() {
             return None;
         }
         let since = (*self.inner.no_holder_since.lock())?;
-        Some(since + NO_HOLDER_ALERT_AFTER + Duration::from_secs(1))
+        Some(since + self.alert_after()? + Duration::from_secs(1))
     }
 
     /// The newest relay answer naming the account machines that speak the lease protocol;
@@ -566,6 +632,16 @@ impl SupervisorLeaseState {
             } => Some((*fence, sent_at.wall + self.inner.valid_for)),
             _ => None,
         };
+        // The no-holder span only runs on a reachable relay's word: a session that closes (or
+        // never opened past the boot wait) drops what the relay last said.
+        match &event {
+            Event::SessionOpened { .. } => self.inner.relay_down.store(false, Ordering::SeqCst),
+            Event::SessionClosed | Event::RelayUnreachableAtBoot => {
+                self.inner.relay_down.store(true, Ordering::SeqCst);
+                *self.inner.relay_free.lock() = None;
+            }
+            _ => {}
+        }
         let (actions, role) = {
             let mut machine = self.inner.machine.lock();
             let actions = machine.handle(event, now);
@@ -881,6 +957,7 @@ where
         machine,
         config.clock.clone(),
         Some(commands.downgrade()),
+        Arc::clone(&config.checkpoints),
     );
     *state.inner.grant.lock() = resumed;
     // Subscribed before the task starts, so no capability change can slip past it.
@@ -1586,7 +1663,10 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 true
             }
             _ => {
-                *self.sync_retry.lock() = Some((recorded, now + RECORDED_SYNC_RETRY));
+                // The window opens when the pull gave up, not when it began: a pull that ran
+                // longer than the window must not be repeated at once.
+                let failed_at = tokio::time::Instant::now();
+                *self.sync_retry.lock() = Some((recorded, failed_at + RECORDED_SYNC_RETRY));
                 false
             }
         }
@@ -2699,6 +2779,7 @@ mod tests {
             machine,
             clock,
             None,
+            Arc::default(),
         );
         (state, secs)
     }
@@ -2971,7 +3052,27 @@ mod tests {
         assert_eq!(loaded.last_role, LastRole::Standby);
     }
 
-    /// Status reads: how long a standby has known no holder, then the grant's time left.
+    /// A relay answer showing the lease free (released, no reservation).
+    fn free_ack(holder: &str) -> SupervisorLeaseAck {
+        SupervisorLeaseAck {
+            request_id: "q".into(),
+            outcome: SupervisorLeaseOutcome::Released,
+            fence: Some(3),
+            holder_machine_id: Some(holder.into()),
+            holder_label: None,
+            expires_in_secs: None,
+            previous_expires_in_secs: None,
+            checkpoint_id: None,
+            account_machine_count: Some(2),
+            reason_code: None,
+            lease_capable_machines: None,
+            released: None,
+        }
+    }
+
+    /// Status reads: how long the relay has shown the lease free, then the grant's time left.
+    /// A standby that has no relay answer yet, or whose session closed, counts no span: it
+    /// knows nothing about the account, and status reports the lease unavailable instead.
     #[test]
     fn status_reads_how_long_no_holder_is_known_and_the_grant_time_left() {
         let latched = PersistedLease {
@@ -2980,14 +3081,36 @@ mod tests {
             ..Default::default()
         };
         let (state, secs) = state_at(Some("acct"), Some(latched));
-        assert_eq!(state.no_holder_for(), Some(Duration::ZERO));
+        assert_eq!(state.no_holder_for(), None, "no relay answer yet");
+        assert_eq!(state.unavailable(), None, "the boot wait still runs");
         assert_eq!(state.lease_expires_in(), 0);
-        *secs.lock() = 30;
-        assert_eq!(state.no_holder_for(), Some(Duration::from_secs(30)));
 
         state.handle(Event::SessionOpened {
             lease_capable: true,
         });
+        state.note_ack(&free_ack("mach-b"));
+        assert_eq!(state.no_holder_for(), Some(Duration::ZERO));
+        *secs.lock() = 30;
+        assert_eq!(state.no_holder_for(), Some(Duration::from_secs(30)));
+
+        // The session drops: the relay's last word no longer counts.
+        state.handle(Event::SessionClosed);
+        assert_eq!(state.no_holder_for(), None);
+        assert_eq!(
+            state.unavailable().map(|(code, _)| code),
+            Some(LEASE_RELAY_SESSION_DOWN)
+        );
+        *secs.lock() = 30 + 10 * NO_HOLDER_ALERT_AFTER.as_secs();
+        state.refresh_no_holder();
+        assert_eq!(state.no_holder_for(), None);
+        assert!(!state.no_holder_alert(), "an unreachable relay never alerts");
+        state.note_ack(&free_ack("mach-b"));
+        assert_eq!(state.no_holder_for(), None, "a late answer after the close");
+
+        state.handle(Event::SessionOpened {
+            lease_capable: true,
+        });
+        assert_eq!(state.unavailable(), None);
         let sent_at = (state.inner.clock)();
         state.handle(Event::AcquireAck {
             sent_at,
@@ -2999,9 +3122,38 @@ mod tests {
 
         assert_eq!(state.role(), Role::Holder { fence: 5 });
         assert_eq!(state.no_holder_for(), None);
+        let granted_at = *secs.lock();
         assert_eq!(state.lease_expires_in(), VALID_FOR.as_secs());
-        *secs.lock() = 70;
+        *secs.lock() = granted_at + 40;
         assert_eq!(state.lease_expires_in(), VALID_FOR.as_secs() - 40);
+        // A holder whose session drops still runs on its grant: nothing is unavailable yet.
+        state.handle(Event::SessionClosed);
+        assert_eq!(state.unavailable(), None);
+    }
+
+    /// The no-holder reporter order: lease-capable machines by id, the free row's last holder
+    /// last, the same on every machine. Without the relay's list every machine is first.
+    #[test]
+    fn the_reporter_order_puts_the_free_rows_last_holder_last() {
+        let (state, _) = state_at(Some("acct"), None);
+        assert_eq!(state.reporter_rank(), 0);
+        let mut free = free_ack("mach-0");
+        free.lease_capable_machines = Some(vec!["mach-0".into(), "mach-b".into()]);
+        state.handle(Event::SessionOpened {
+            lease_capable: true,
+        });
+        state.note_ack(&free);
+        // mach-a joins the list it was not on yet; mach-0 released the lease and goes last.
+        assert_eq!(state.reporter_rank(), 0);
+        free.holder_machine_id = Some("mach-b".into());
+        state.note_ack(&free);
+        assert_eq!(state.reporter_rank(), 1, "behind mach-0");
+        assert_eq!(
+            state.alert_after(),
+            Some(NO_HOLDER_ALERT_AFTER + NO_HOLDER_REPORTER_FALLBACK)
+        );
+        state.inner.checkpoints.set_hub_stopped(true);
+        assert_eq!(state.alert_after(), None, "an owner-stopped hub never alerts");
     }
 
     #[test]
@@ -3471,6 +3623,8 @@ mod tests {
         start: Instant,
         quarantine_until: Mutex<u64>,
         read_only: Mutex<bool>,
+        /// The lease-capable machines every answer names (`None`: a relay predating the list).
+        capable: Mutex<Option<Vec<String>>>,
     }
 
     impl StoreRelay {
@@ -3498,6 +3652,7 @@ mod tests {
                 start: Instant::now(),
                 quarantine_until: Mutex::new(0),
                 read_only: Mutex::new(false),
+                capable: Mutex::new(None),
             })
         }
 
@@ -3602,7 +3757,7 @@ mod tests {
                         checkpoint_id: row.and_then(|row| row.checkpoint_id.clone()),
                         account_machine_count: Some(2),
                         reason_code: reason.map(str::to_owned),
-                        lease_capable_machines: None,
+                        lease_capable_machines: self.capable.lock().clone(),
                         released: row
                             .and_then(|row| lease::release_report(row, epoch, now))
                             .map(
@@ -3993,10 +4148,24 @@ mod tests {
     }
 
     /// A [`RecordedCheckpointSync`] that can serve `serves` only (the released holder's final
-    /// checkpoint) and records what it was asked for and from which holder.
+    /// checkpoint) after `delay`, and records what it was asked for, from which holder, and
+    /// when each pull began and ended.
     struct FakeSync {
         serves: crate::supervisor_checkpoint::StoredCheckpoint,
+        delay: Duration,
         asked: Mutex<Vec<(String, Option<String>)>>,
+        pulls: watch::Sender<Vec<(Instant, Instant)>>,
+    }
+
+    impl FakeSync {
+        fn new(serves: crate::supervisor_checkpoint::StoredCheckpoint, delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                serves,
+                delay,
+                asked: Mutex::new(Vec::new()),
+                pulls: watch::channel(Vec::new()).0,
+            })
+        }
     }
 
     #[async_trait::async_trait]
@@ -4010,6 +4179,10 @@ mod tests {
         ) -> Option<crate::supervisor_checkpoint::StoredCheckpoint> {
             assert_ne!(holder.as_deref(), Some(me), "never pulled from itself");
             self.asked.lock().push((recorded.to_owned(), holder));
+            let began = Instant::now();
+            tokio::time::sleep(self.delay).await;
+            self.pulls
+                .send_modify(|pulls| pulls.push((began, Instant::now())));
             (self.serves.id == recorded).then(|| self.serves.clone())
         }
     }
@@ -4070,10 +4243,7 @@ mod tests {
         let last = checkpoint('f', true);
         let fence = relay.seed("mach-b", Some(older.id.as_str()));
         relay.release("mach-b", fence, &last.id);
-        let sync = Arc::new(FakeSync {
-            serves: last.clone(),
-            asked: Mutex::new(Vec::new()),
-        });
+        let sync = FakeSync::new(last.clone(), Duration::ZERO);
         let (a, a_task, a_link, a_checkpoints, _dir) =
             store_standby(&relay, "mach-a", older, Arc::clone(&sync), false).await;
 
@@ -4110,35 +4280,33 @@ mod tests {
     }
 
     /// A machine whose owner stopped the hub never takes the lease, not even a released one
-    /// recording exactly its own checkpoint, and pulls nothing for it. Once the account has been
-    /// without a holder past [`NO_HOLDER_ALERT_AFTER`] it raises the no-holder alert (watched by
-    /// the owner self-check and read by `hub status`), and clears it once a machine holds the
-    /// lease again.
+    /// recording exactly its own checkpoint, pulls nothing for it, and never raises the
+    /// no-holder alert however long the lease stays free: the owner stopped it, so it is not the
+    /// machine that reports the gap.
     #[tokio::test(start_paused = true)]
-    async fn an_owner_stopped_standby_never_promotes_and_alerts_while_no_machine_holds_the_lease() {
+    async fn an_owner_stopped_standby_never_promotes_and_never_alerts() {
         let relay = StoreRelay::new();
         let last = checkpoint('f', true);
         let fence = relay.seed("mach-b", Some(last.id.as_str()));
         relay.release("mach-b", fence, &last.id);
-        let released_at = relay.now();
-        let sync = Arc::new(FakeSync {
-            serves: last.clone(),
-            asked: Mutex::new(Vec::new()),
-        });
+        let sync = FakeSync::new(last.clone(), Duration::ZERO);
         let (a, a_task, a_link, a_checkpoints, _dir) =
             store_standby(&relay, "mach-a", last.clone(), Arc::clone(&sync), true).await;
-        let mut alerts = a.state().subscribe_no_holder_alert();
+        let alerts = a.state().subscribe_no_holder_alert();
 
-        tokio::time::timeout(Duration::from_secs(600), alerts.wait_for(|alert| *alert))
-            .await
-            .expect("alert raised in bounded (paused) time")
-            .expect("lease client alive");
+        tokio::time::sleep(NO_HOLDER_ALERT_AFTER * 10).await;
 
-        assert!(relay.now() > released_at + NO_HOLDER_ALERT_AFTER.as_secs());
-        assert!(a
-            .state()
-            .no_holder_for()
-            .is_some_and(|none| none > NO_HOLDER_ALERT_AFTER));
+        assert!(
+            a.state()
+                .no_holder_for()
+                .is_some_and(|none| none > NO_HOLDER_ALERT_AFTER),
+            "the relay shows the lease free all along"
+        );
+        assert!(!a.state().no_holder_alert());
+        assert!(
+            !alerts.has_changed().expect("lease client alive"),
+            "the alert was never raised"
+        );
         assert!(
             a_link.acquires().is_empty(),
             "an owner-stopped hub never promotes"
@@ -4160,6 +4328,41 @@ mod tests {
             (row.holder_machine_id.as_str(), row.released),
             ("mach-b", true)
         );
+        a_task.abort();
+    }
+
+    /// An eligible standby that cannot take a free lease (no machine serves the checkpoint it
+    /// records) raises the no-holder alert once the relay has shown the lease free past
+    /// [`NO_HOLDER_ALERT_AFTER`] (watched by the owner self-check, read by `hub status`), and
+    /// clears it once a machine holds the lease again.
+    #[tokio::test(start_paused = true)]
+    async fn an_eligible_standby_that_cannot_promote_alerts_until_a_machine_holds_the_lease() {
+        let relay = StoreRelay::new();
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-b", Some(last.id.as_str()));
+        relay.release("mach-b", fence, &last.id);
+        let started = Instant::now();
+        let sync = FakeSync::new(checkpoint('x', true), Duration::ZERO);
+        let (a, a_task, a_link, _, _dir) =
+            store_standby(&relay, "mach-a", checkpoint('o', true), Arc::clone(&sync), false)
+                .await;
+        let mut alerts = a.state().subscribe_no_holder_alert();
+
+        tokio::time::timeout(Duration::from_secs(600), alerts.wait_for(|alert| *alert))
+            .await
+            .expect("alert raised in bounded (paused) time")
+            .expect("lease client alive");
+
+        assert!(
+            Instant::now() >= started + NO_HOLDER_ALERT_AFTER,
+            "not before the threshold"
+        );
+        assert!(held_fence(&a.state().role()).is_none());
+        assert!(
+            !sync.asked.lock().is_empty(),
+            "it tried to pull the recorded checkpoint"
+        );
+        assert!(a_link.acquires().iter().all(|acquire| !acquire.force));
 
         // Another machine takes the lease: the alert clears on the next relay answer.
         relay.seed("mach-c", Some(last.id.as_str()));
@@ -4169,7 +4372,135 @@ mod tests {
             .expect("lease client alive");
         assert_eq!(a.state().no_holder_for(), None);
         assert!(names_holder(&a.state().role(), "mach-c"));
-        assert!(a_link.acquires().is_empty());
+        a_task.abort();
+    }
+
+    /// Several eligible standbys see the same free lease: exactly one reports it first (lowest
+    /// machine id, with the row's last holder ranked last), and the next one only after
+    /// [`NO_HOLDER_REPORTER_FALLBACK`] more, so the owner hears it once and still hears it when
+    /// the first reporter is offline.
+    #[tokio::test(start_paused = true)]
+    async fn one_standby_reports_no_holder_first_and_the_next_only_after_the_fallback() {
+        let relay = StoreRelay::new();
+        *relay.capable.lock() = Some(vec!["mach-a".into(), "mach-b".into(), "mach-c".into()]);
+        let last = checkpoint('f', true);
+        // mach-a, the lowest id, is the released holder: it reports last.
+        let fence = relay.seed("mach-a", Some(last.id.as_str()));
+        relay.release("mach-a", fence, &last.id);
+        let started = Instant::now();
+        let relay_ref = &relay;
+        let standby = move |machine| {
+            store_standby(
+                relay_ref,
+                machine,
+                checkpoint('o', true),
+                FakeSync::new(checkpoint('x', true), Duration::ZERO),
+                false,
+            )
+        };
+        let (b, b_task, _, _, _b_dir) = standby("mach-b").await;
+        let (c, c_task, _, _, _c_dir) = standby("mach-c").await;
+        let mut b_alerts = b.state().subscribe_no_holder_alert();
+        let mut c_alerts = c.state().subscribe_no_holder_alert();
+
+        tokio::time::timeout(Duration::from_secs(600), b_alerts.wait_for(|alert| *alert))
+            .await
+            .expect("mach-b reports in bounded (paused) time")
+            .expect("lease client alive");
+        assert!(Instant::now() >= started + NO_HOLDER_ALERT_AFTER);
+        assert!(!c.state().no_holder_alert(), "mach-c waits for mach-b");
+
+        // mach-b goes offline; mach-c reports in its place, but only after the fallback.
+        b_task.abort();
+        tokio::time::timeout(
+            NO_HOLDER_REPORTER_FALLBACK * 2,
+            c_alerts.wait_for(|alert| *alert),
+        )
+        .await
+        .expect("mach-c reports in bounded (paused) time")
+        .expect("lease client alive");
+        assert!(Instant::now() >= started + NO_HOLDER_ALERT_AFTER + NO_HOLDER_REPORTER_FALLBACK);
+        c_task.abort();
+    }
+
+    /// The relay session drops while the lease is free: the span ends instead of running on the
+    /// relay's last word, no alert is raised however long the session stays down, and status
+    /// reports the lease unavailable. Back online, the span starts afresh.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_relay_session_never_counts_as_an_account_without_a_holder() {
+        let relay = StoreRelay::new();
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-b", Some(last.id.as_str()));
+        relay.release("mach-b", fence, &last.id);
+        let sync = FakeSync::new(checkpoint('x', true), Duration::ZERO);
+        let (a, a_task, a_link, _, _dir) =
+            store_standby(&relay, "mach-a", checkpoint('o', true), sync, false).await;
+        wait_role(&a, |r| names_holder(r, "mach-b")).await;
+        assert!(a.state().no_holder_for().is_some(), "the relay shows it free");
+        assert_eq!(a.state().unavailable(), None);
+        let mut alerts = a.state().subscribe_no_holder_alert();
+
+        a_link.capability.send_replace(None);
+        tokio::time::sleep(NO_HOLDER_ALERT_AFTER * 5).await;
+
+        assert_eq!(a.state().no_holder_for(), None);
+        assert!(!a.state().no_holder_alert());
+        assert!(
+            !alerts.has_changed().expect("lease client alive"),
+            "never alerted while the relay was unreachable"
+        );
+        assert_eq!(
+            a.state().unavailable().map(|(code, _)| code),
+            Some(LEASE_RELAY_SESSION_DOWN)
+        );
+
+        let reopened = Instant::now();
+        a_link.capability.send_replace(Some(true));
+        tokio::time::timeout(Duration::from_secs(600), alerts.wait_for(|alert| *alert))
+            .await
+            .expect("alert raised in bounded (paused) time")
+            .expect("lease client alive");
+        assert!(
+            Instant::now() >= reopened + NO_HOLDER_ALERT_AFTER,
+            "counted from the reconnect"
+        );
+        assert_eq!(a.state().unavailable(), None);
+        a_task.abort();
+    }
+
+    /// A failed pull of the recorded checkpoint is not asked for again until
+    /// [`RECORDED_SYNC_RETRY`] after it gave up, even when the pull itself ran longer than that.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_slow_pull_waits_the_retry_window_from_its_end() {
+        let relay = StoreRelay::new();
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-b", Some(last.id.as_str()));
+        relay.release("mach-b", fence, &last.id);
+        let sync = FakeSync::new(
+            checkpoint('x', true),
+            RECORDED_SYNC_RETRY + Duration::from_secs(30),
+        );
+        let (_a, a_task, _, _, _dir) =
+            store_standby(&relay, "mach-a", checkpoint('o', true), Arc::clone(&sync), false)
+                .await;
+        let mut pulls = sync.pulls.subscribe();
+
+        let pulls = tokio::time::timeout(
+            Duration::from_secs(3600),
+            pulls.wait_for(|pulls| pulls.len() >= 2),
+        )
+        .await
+        .expect("a second pull in bounded (paused) time")
+        .expect("fake alive")
+        .clone();
+
+        let (_, first_end) = pulls[0];
+        let (second_start, _) = pulls[1];
+        assert!(
+            second_start >= first_end + RECORDED_SYNC_RETRY,
+            "retried {:?} after the failed pull ended",
+            second_start - first_end
+        );
         a_task.abort();
     }
 
