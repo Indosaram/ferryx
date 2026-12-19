@@ -101,14 +101,14 @@ export function VaultSecretsSection() {
   return (
     <div className="space-y-3">
       <div className="grid gap-2 sm:grid-cols-2">
-        <label className="space-y-1 text-[11px]">
+        <label className="space-y-1 text-[12px]">
           <span className="text-muted-foreground">Kind</span>
           <select
             value={kind}
             onChange={(event) => setKind(event.target.value as VaultItemKind)}
             data-testid="vault-secret-kind"
             aria-label="Secret kind"
-            className="h-8 w-full rounded-md border border-input bg-background px-2 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="h-8 w-full rounded-md border border-input bg-background px-2 text-[12px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             {KINDS.map((item) => (
               <option key={item} value={item}>
@@ -117,17 +117,17 @@ export function VaultSecretsSection() {
             ))}
           </select>
         </label>
-        <label className="space-y-1 text-[11px]">
+        <label className="space-y-1 text-[12px]">
           <span className="text-muted-foreground">Title</span>
           <Input
             value={title}
             onChange={(event) => setTitle(event.target.value)}
             data-testid="vault-secret-title"
             aria-label="Secret title"
-            className="h-8 text-[11px]"
+            className="h-8 text-[12px]"
           />
         </label>
-        <label className="space-y-1 text-[11px]">
+        <label className="space-y-1 text-[12px]">
           <span className="text-muted-foreground">Origin</span>
           <Input
             value={origin}
@@ -135,10 +135,10 @@ export function VaultSecretsSection() {
             data-testid="vault-secret-origin"
             aria-label="Secret origin"
             placeholder="https://example.com"
-            className="h-8 text-[11px]"
+            className="h-8 text-[12px]"
           />
         </label>
-        <label className="space-y-1 text-[11px]">
+        <label className="space-y-1 text-[12px]">
           <span className="text-muted-foreground">Tags</span>
           <Input
             value={tags}
@@ -146,10 +146,10 @@ export function VaultSecretsSection() {
             data-testid="vault-secret-tags"
             aria-label="Secret tags"
             placeholder="cloud-host, billing"
-            className="h-8 text-[11px]"
+            className="h-8 text-[12px]"
           />
         </label>
-        <label className="space-y-1 text-[11px] sm:col-span-2">
+        <label className="space-y-1 text-[12px] sm:col-span-2">
           <span className="text-muted-foreground">Secret value</span>
           <Input
             type="password"
@@ -159,7 +159,7 @@ export function VaultSecretsSection() {
             aria-label="Secret value"
             autoComplete="off"
             spellCheck={false}
-            className="h-8 text-[11px]"
+            className="h-8 text-[12px]"
           />
         </label>
       </div>
@@ -177,12 +177,12 @@ export function VaultSecretsSection() {
 
       <div className="divide-y divide-border/40 border-t border-border">
         {secrets.length === 0 ? (
-          <p data-testid="vault-secrets-empty" className="py-3 text-center text-[11px] text-muted-foreground">
+          <p data-testid="vault-secrets-empty" className="py-3 text-center text-[12px] text-muted-foreground">
             {listed === false ? "The vault cannot list items yet." : "No agent secrets saved."}
           </p>
         ) : (
           secrets.map((secret) => (
-            <div key={secret.id} data-testid="vault-secret-row" className="flex items-center gap-2 py-2 text-[11px]">
+            <div key={secret.id} data-testid="vault-secret-row" className="flex items-center gap-2 py-2 text-[12px]">
               <div className="min-w-0 flex-1">
                 <div className="truncate font-medium">{secret.title}</div>
                 <div className="truncate text-muted-foreground">

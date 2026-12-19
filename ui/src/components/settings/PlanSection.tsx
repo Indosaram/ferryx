@@ -75,7 +75,7 @@ function ComingSoonBadge({ tier }: { tier: "pro" | "team" }) {
     <Badge
       data-testid={`plan-coming-soon-${tier}`}
       variant="secondary"
-      className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground shadow-none"
+      className="rounded bg-muted px-1.5 py-0.5 text-[12px] text-muted-foreground shadow-none"
     >
       Coming soon
     </Badge>
@@ -424,13 +424,13 @@ export function PlanSection({
               loadError.code === "UNAUTHORIZED" ? "text-destructive" : "text-status-warning"
             }`}
           />
-          <AlertDescription className="min-w-0 text-[11px] leading-normal text-muted-foreground">
+          <AlertDescription className="min-w-0 text-[12px] leading-normal text-muted-foreground">
             <p>{errorText(loadError)}</p>
             <Button
               type="button"
               variant="outline"
               size="sm"
-              className="mt-2 h-7 text-[11px]"
+              className="mt-2 h-7 text-[12px]"
               disabled={loading}
               onClick={() => void load()}
             >
@@ -456,12 +456,12 @@ export function PlanSection({
                   </span>
                   <Badge
                     variant="secondary"
-                    className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground shadow-none"
+                    className="rounded bg-muted px-1.5 py-0.5 text-[12px] text-muted-foreground shadow-none"
                   >
                     {STATUS_LABELS[entitlement.status]}
                   </Badge>
                 </div>
-                <p className="mt-1 text-[11px] text-muted-foreground" data-testid="plan-usage">
+                <p className="mt-1 text-[12px] text-muted-foreground" data-testid="plan-usage">
                   {entitlement.machinesUsed} of {entitlement.machineLimit} machines used remotely
                   {entitlement.hostPacks > 0 ? ` · ${entitlement.hostPacks} extra packs` : ""}
                   {entitlement.seats !== null ? ` · ${entitlement.seats} seats` : ""}
@@ -472,7 +472,7 @@ export function PlanSection({
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-7 text-[11px]"
+                  className="h-7 text-[12px]"
                   onClick={() => void handleManageBilling(manageUrl)}
                 >
                   Manage billing
@@ -497,7 +497,7 @@ export function PlanSection({
               className="mt-4 flex flex-wrap items-start gap-2 rounded-md border border-status-warning-border bg-status-warning-container p-3 [&>svg]:static [&>svg~*]:pl-0"
             >
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-warning" />
-              <AlertDescription className="min-w-0 text-[11px] leading-normal text-foreground">
+              <AlertDescription className="min-w-0 text-[12px] leading-normal text-foreground">
                 <p>
                   {graceDays === null
                     ? "Remote access is in its grace period."
@@ -522,7 +522,7 @@ export function PlanSection({
               className="mt-4 flex flex-wrap items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-3 [&>svg]:static [&>svg~*]:pl-0"
             >
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-              <AlertDescription className="min-w-0 text-[11px] leading-normal">
+              <AlertDescription className="min-w-0 text-[12px] leading-normal">
                 <p>
                   Remote access is stopped
                   {entitlement.graceEndsAt === null
@@ -547,14 +547,14 @@ export function PlanSection({
               className="mt-4 flex flex-wrap items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-3 [&>svg]:static [&>svg~*]:pl-0"
             >
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
-              <AlertDescription className="min-w-0 text-[11px] leading-normal text-destructive">
+              <AlertDescription className="min-w-0 text-[12px] leading-normal text-destructive">
                 {errorText(actionError)}
               </AlertDescription>
             </Alert>
           ) : null}
 
           <div className="mt-8 space-y-3">
-            <h3 className="text-[12px] font-semibold">Change Plan</h3>
+            <h3 className="text-[12.5px] font-semibold">Change Plan</h3>
             {canManagePlan(entitlement) ? (
               <div className="border-y border-border">
                 <SettingRow
@@ -568,7 +568,7 @@ export function PlanSection({
                           <Badge
                             key={choice.plan}
                             variant="secondary"
-                            className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground shadow-none"
+                            className="rounded bg-muted px-1.5 py-0.5 text-[12px] text-muted-foreground shadow-none"
                           >
                             {choice.label} · current
                           </Badge>
@@ -578,7 +578,7 @@ export function PlanSection({
                             type="button"
                             variant="outline"
                             size="sm"
-                            className="h-7 text-[11px]"
+                            className="h-7 text-[12px]"
                             disabled={busy}
                             onClick={() => void handleCheckout(choice.plan)}
                           >
@@ -606,14 +606,14 @@ export function PlanSection({
                         value={seatsText}
                         onChange={(event) => setSeatsText(event.target.value)}
                         onBlur={() => setSeatsText(String(seatsDraft))}
-                        className="h-7 w-20 rounded-md px-2 text-[12px] md:text-[12px]"
+                        className="h-7 w-20 rounded-md px-2 text-[12.5px] md:text-[12.5px]"
                       />
                       {teamPlan ? (
                         <Button
                           type="button"
                           variant="outline"
                           size="sm"
-                          className="h-7 text-[11px]"
+                          className="h-7 text-[12px]"
                           disabled={busy || seatsDraft === entitlement.seats}
                           onClick={() => void handleQuantity({ seats: seatsDraft }, "seats")}
                         >
@@ -626,7 +626,7 @@ export function PlanSection({
                             type="button"
                             variant="outline"
                             size="sm"
-                            className="h-7 text-[11px]"
+                            className="h-7 text-[12px]"
                             disabled={busy}
                             onClick={() => void handleCheckout(choice.plan, seatsDraft)}
                           >
@@ -655,13 +655,13 @@ export function PlanSection({
                         value={packsText}
                         onChange={(event) => setPacksText(event.target.value)}
                         onBlur={() => setPacksText(String(packsDraft))}
-                        className="h-7 w-20 rounded-md px-2 text-[12px] md:text-[12px]"
+                        className="h-7 w-20 rounded-md px-2 text-[12.5px] md:text-[12.5px]"
                       />
                       <Button
                         type="button"
                         variant="outline"
                         size="sm"
-                        className="h-7 text-[11px]"
+                        className="h-7 text-[12px]"
                         disabled={busy || packsDraft === entitlement.hostPacks}
                         onClick={() => void handleQuantity({ hostPacks: packsDraft }, "hostPacks")}
                       >
@@ -674,13 +674,13 @@ export function PlanSection({
             ) : (
               <p
                 data-testid="plan-managed-note"
-                className="text-[11px] text-muted-foreground"
+                className="text-[12px] text-muted-foreground"
               >
                 Only the team owner or an admin can change the plan.
               </p>
             )}
             {!paidPlansOpen ? (
-              <p data-testid="plan-coming-soon-note" className="text-[11px] text-muted-foreground">
+              <p data-testid="plan-coming-soon-note" className="text-[12px] text-muted-foreground">
                 Paid plans are coming soon. The Free plan stays available in the meantime.{" "}
                 <button
                   type="button"
@@ -698,7 +698,7 @@ export function PlanSection({
                 data-charge="next-renewal"
                 data-change={renewalNotice.change}
                 data-limit={renewalNotice.limit}
-                className="text-[11px] text-muted-foreground"
+                className="text-[12px] text-muted-foreground"
               >
                 Machine limit is now {renewalNotice.limit}. The extra charge starts on your next
                 renewal.
@@ -708,7 +708,7 @@ export function PlanSection({
 
           {teamPlan ? (
             <div className="mt-8 space-y-3">
-              <h3 className="text-[12px] font-semibold">Team Members</h3>
+              <h3 className="text-[12.5px] font-semibold">Team Members</h3>
               {showMembers ? (
                 <>
                   {membersError ? (
@@ -722,10 +722,10 @@ export function PlanSection({
                   >
                     {members === null ? (
                       membersError ? null : (
-                        <div className="p-4 text-center text-[12px] text-muted-foreground">Loading members</div>
+                        <div className="p-4 text-center text-[12.5px] text-muted-foreground">Loading members</div>
                       )
                     ) : members.length === 0 ? (
-                      <div className="p-4 text-center text-[12px] text-muted-foreground">
+                      <div className="p-4 text-center text-[12.5px] text-muted-foreground">
                         No members yet. Invite teammates so their machines join the team pool.
                       </div>
                     ) : (
@@ -744,7 +744,7 @@ export function PlanSection({
                               </span>
                               <Badge
                                 variant="secondary"
-                                className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] uppercase text-muted-foreground shadow-none"
+                                className="rounded bg-muted px-1.5 py-0.5 font-mono text-[12px] uppercase text-muted-foreground shadow-none"
                               >
                                 {member.role}
                               </Badge>
@@ -797,7 +797,7 @@ export function PlanSection({
                         placeholder="teammate@example.com"
                         value={inviteEmail}
                         onChange={(event) => setInviteEmail(event.target.value)}
-                        className="h-8 w-full max-w-72 rounded-md px-2 text-[12px] md:text-[12px]"
+                        className="h-8 w-full max-w-72 rounded-md px-2 text-[12.5px] md:text-[12.5px]"
                       />
                       <Button
                         type="button"
@@ -805,7 +805,7 @@ export function PlanSection({
                         size="sm"
                         disabled={busy || !inviteEmail.trim()}
                         onClick={() => void handleInvite()}
-                        className="h-7 text-[11px]"
+                        className="h-7 text-[12px]"
                       >
                         <UserPlus className="size-3" />
                         Invite
@@ -818,7 +818,7 @@ export function PlanSection({
                       data-testid="plan-invite-sent"
                       data-email={inviteSent.email}
                       data-expires-at={inviteSent.expiresAt}
-                      className="text-[11px] text-muted-foreground"
+                      className="text-[12px] text-muted-foreground"
                     >
                       Invitation sent to {inviteSent.email}. They join the team only after opening
                       the emailed link and signing in; it expires on{" "}
@@ -827,7 +827,7 @@ export function PlanSection({
                   ) : null}
                 </>
               ) : (
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-[12px] text-muted-foreground">
                   Team membership is managed by the team owner.
                 </p>
               )}

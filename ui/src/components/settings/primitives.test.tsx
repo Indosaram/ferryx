@@ -31,8 +31,8 @@ describe("settings compact control primitives", () => {
 
     const trigger = screen.getByRole("combobox", { name: "Default search engine" });
     expect(trigger).toHaveAttribute("data-slot", "select-trigger");
-    expect(trigger).toHaveClass("h-8", "text-[11px]", "no-drag", "w-[220px]");
-    expect(trigger).not.toHaveClass("w-[180px]");
+    expect(trigger).toHaveClass("h-8", "text-[12.5px]", "no-drag", "w-[220px]");
+    expect(trigger).not.toHaveClass("w-[200px]");
     expect(ref.current).toBe(trigger);
 
     cleanup();
@@ -49,7 +49,7 @@ describe("settings compact control primitives", () => {
     );
 
     const defaultTrigger = screen.getByRole("combobox", { name: "Search engine default width" });
-    expect(defaultTrigger).toHaveClass("h-8", "w-[180px]", "text-[11px]");
+    expect(defaultTrigger).toHaveClass("h-8", "w-[200px]", "text-[12.5px]");
     expect(defaultTrigger).not.toHaveClass("h-9");
     expect(defaultTrigger).not.toHaveClass("text-sm");
   });
@@ -65,7 +65,7 @@ describe("settings compact control primitives", () => {
     const button = screen.getByRole("button", { name: "Remove" });
     expect(button).toHaveAttribute("data-slot", "button");
     expect(button).toHaveAttribute("type", "button");
-    expect(button).toHaveClass("h-7", "px-2", "text-[11px]", "gap-1");
+    expect(button).toHaveClass("h-7", "px-2.5", "text-[12.5px]", "gap-1");
     expect(button).not.toHaveClass("h-8");
     expect(button).not.toHaveClass("px-3");
     expect(button).not.toHaveClass("text-xs");
@@ -83,11 +83,11 @@ describe("settings compact control primitives", () => {
     const label = screen.getByText("Account id");
     expect(label.tagName).toBe("LABEL");
     expect(label).toHaveAttribute("for", "account-id");
-    expect(label).toHaveClass("text-[12px]", "font-medium", "text-foreground", "block");
+    expect(label).toHaveClass("text-[12.5px]", "font-medium", "text-foreground", "block");
     expect(ref.current).toBe(label);
   });
 
-  it("AlertText renders a role=alert paragraph with destructive 11px classes", () => {
+  it("AlertText renders a role=alert paragraph with destructive classes", () => {
     const ref = createRef<HTMLParagraphElement>();
     render(
       <AlertText ref={ref} data-testid="settings-error" className="mt-1">
@@ -99,11 +99,11 @@ describe("settings compact control primitives", () => {
     expect(alert.tagName).toBe("P");
     expect(alert).toHaveTextContent("Failed to save");
     expect(alert).toHaveAttribute("data-testid", "settings-error");
-    expect(alert).toHaveClass("text-[11px]", "text-destructive", "mt-1");
+    expect(alert).toHaveClass("text-[12px]", "text-destructive", "mt-1");
     expect(ref.current).toBe(alert);
   });
 
-  it("SubsectionHeading renders an h4 with its 12px semibold class contract", () => {
+  it("SubsectionHeading renders an h4 with its semibold class contract", () => {
     const ref = createRef<HTMLHeadingElement>();
     render(
       <SubsectionHeading ref={ref} className="mb-2">
@@ -113,7 +113,7 @@ describe("settings compact control primitives", () => {
 
     const heading = screen.getByRole("heading", { level: 4, name: "Claude" });
     expect(heading.tagName).toBe("H4");
-    expect(heading).toHaveClass("text-[12px]", "font-semibold", "text-foreground", "mb-2");
+    expect(heading).toHaveClass("text-[12.5px]", "font-semibold", "text-foreground", "mb-2");
     expect(ref.current).toBe(heading);
   });
 });

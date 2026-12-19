@@ -69,40 +69,38 @@ export function AppearanceSection() {
           </MicroButton>
         }
       >
-        <div className="border-b border-border">
-          <SettingRow
-            label="Theme mode"
-            description={
-              settings.theme === "system"
-                ? `Follows your OS appearance, terminal included. Currently ${resolvedTheme === "light" ? "Light" : "Dark"}.`
-                : "Select the base color theme for the desktop interface."
-            }
+        <SettingRow
+          label="Theme mode"
+          description={
+            settings.theme === "system"
+              ? `Follows your OS appearance, terminal included. Currently ${resolvedTheme === "light" ? "Light" : "Dark"}.`
+              : "Select the base color theme for the desktop interface."
+          }
+        >
+          <Select
+            value={settings.theme}
+            onValueChange={(val) => {
+              clearThemeDraftPreview();
+              updateSettings({
+                theme: val as AppearanceSettingsState["theme"],
+                themeHalves: undefined,
+              });
+            }}
           >
-            <Select
-              value={settings.theme}
-              onValueChange={(val) => {
-                clearThemeDraftPreview();
-                updateSettings({
-                  theme: val as AppearanceSettingsState["theme"],
-                  themeHalves: undefined,
-                });
-              }}
+            <FieldSelectTrigger
+              id="appearance-theme-mode"
+              aria-label="Theme mode"
             >
-              <FieldSelectTrigger
-                id="appearance-theme-mode"
-                aria-label="Theme mode"
-              >
-                <SelectValue placeholder="Theme mode" />
-              </FieldSelectTrigger>
-              <SelectContent>
-                <SelectItem value="charcoal">Charcoal (Default)</SelectItem>
-                <SelectItem value="dark">Dark</SelectItem>
-                <SelectItem value="light">Light</SelectItem>
-                <SelectItem value="system">System (follow OS)</SelectItem>
-              </SelectContent>
-            </Select>
-          </SettingRow>
-        </div>
+              <SelectValue placeholder="Theme mode" />
+            </FieldSelectTrigger>
+            <SelectContent>
+              <SelectItem value="charcoal">Charcoal (Default)</SelectItem>
+              <SelectItem value="dark">Dark</SelectItem>
+              <SelectItem value="light">Light</SelectItem>
+              <SelectItem value="system">System (follow OS)</SelectItem>
+            </SelectContent>
+          </Select>
+        </SettingRow>
       </SettingsGroup>
       <p className="my-3 text-sm text-muted-foreground">
         Recover with Reset to defaults, Cmd+Option+A, or <code>ferryx-cli theme clear</code>.
@@ -297,8 +295,8 @@ export function ThemeLibrary({
         ) : null}
 
         <div className="space-y-2">
-          <p className="text-[12px] font-medium text-foreground">Curated T3 Code themes</p>
-          <p className="text-[11px] text-muted-foreground">
+          <p className="text-[12.5px] font-medium text-foreground">Curated T3 Code themes</p>
+          <p className="text-[12px] text-muted-foreground">
             Click a theme to activate it, or click its light/dark circle to assign independent light and dark themes.
           </p>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -325,10 +323,10 @@ export function ThemeLibrary({
                     }}
                     className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
-                    <span className="block truncate text-[12px] font-medium text-foreground">
+                    <span className="block truncate text-[12.5px] font-medium text-foreground">
                       {curated.label}
                     </span>
-                    <span className="block text-[11px] text-muted-foreground">
+                    <span className="block text-[12px] text-muted-foreground">
                       Light &amp; Dark
                     </span>
                   </button>
@@ -349,7 +347,7 @@ export function ThemeLibrary({
 
         {publishedThemes.length > 0 ? (
           <div className="space-y-2">
-            <p className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+            <p className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground">
               <Sparkles className="size-3.5 text-primary" aria-hidden="true" />
               Environment themes
             </p>
@@ -377,8 +375,8 @@ export function ThemeLibrary({
                         size="sm"
                       />
                       <div>
-                        <p className="text-[12px] font-medium text-foreground">{doc.name}</p>
-                        <p className="text-[11px] text-muted-foreground">
+                        <p className="text-[12.5px] font-medium text-foreground">{doc.name}</p>
+                        <p className="text-[12px] text-muted-foreground">
                           Published · {doc.appearance}
                           {doc.css ? " · CSS" : ""}
                           {hasBackground ? " · Wallpaper" : ""}
@@ -412,7 +410,7 @@ export function ThemeLibrary({
           </div>
         ) : null}
 
-        <p className="text-[12px] font-medium text-foreground">Installed themes</p>
+        <p className="text-[12.5px] font-medium text-foreground">Installed themes</p>
         <ul aria-label="Installed themes" className="space-y-2">
           {settings.customThemes.map((theme) => (
             <li

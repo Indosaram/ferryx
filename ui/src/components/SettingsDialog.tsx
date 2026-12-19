@@ -193,13 +193,12 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
             ref={backButtonRef}
             type="button"
             onClick={onClose}
-            className="no-drag mb-5 flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="no-drag mb-5 flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             <ArrowLeft className="size-3.5" />
             Back to app
           </button>
-          <div className="mb-2 px-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/55">Settings</div>
-          <nav aria-label="Settings sections" className="space-y-0.5">
+          <nav aria-label="Settings sections" className="space-y-px">
             <NavButton active={section === "general"} icon={<Settings2 />} label="General" onClick={() => setSection("general")} />
             <NavButton active={section === "appearance"} icon={<Palette />} label="Appearance" onClick={() => setSection("appearance")} />
             <NavButton active={section === "terminal"} icon={<TerminalSquare />} label="Terminal" onClick={() => setSection("terminal")} />
@@ -224,10 +223,10 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
       </aside>
 
       <main data-settings-page-scroll="" className="min-w-0 flex-1 overflow-y-auto bg-background scrollbar-sleek">
-        <div data-tauri-drag-region className="h-titlebar shrink-0 border-b border-border/70" />
+        <div data-tauri-drag-region className="h-titlebar shrink-0" />
         {/* Labels and descriptions are app chrome: Ctrl/Cmd+A must not select them. Inputs stay
             editable, and values worth copying (paths, commands) opt in with `selectable`. */}
-        <div data-testid="settings-content" className="mx-auto w-full max-w-[896px] px-8 pb-16 pt-10">
+        <div data-testid="settings-content" className="mx-auto w-full max-w-[780px] px-8 pb-24 pt-9">
           {section === "general" ? <GeneralSection /> : null}
           {section === "appearance" ? <AppearanceSection /> : null}
           {section === "chat" ? <ChatSection /> : null}
@@ -323,11 +322,11 @@ function NavButton({
       type="button"
       onClick={onClick}
       aria-current={active ? "page" : undefined}
-      className={`no-drag flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] transition-colors ${
-        active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+      className={`no-drag flex h-[38px] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] transition-colors ${
+        active ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
       }`}
     >
-      <span className="[&>svg]:size-3.5">{icon}</span>
+      <span className="[&>svg]:size-4">{icon}</span>
       {label}
     </button>
   );

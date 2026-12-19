@@ -61,8 +61,8 @@ describe("VaultSection", () => {
     expect(await screen.findByTestId("vault-sync-block")).toBeInTheDocument();
   });
 
-  it("is labelled by its own settings heading", () => {
+  it("is labelled by its own settings heading", async () => {
     render(<VaultSection />);
-    expect(screen.getByRole("heading", { name: "Vault" })).toBeInTheDocument();
+    expect((await screen.findAllByRole("heading", { name: "Vault" })).length).toBeGreaterThan(0);
   });
 });

@@ -88,7 +88,7 @@ export function ThemeCssEditor({ value, onChange }: ThemeCssEditorProps) {
           spellCheck={false}
           wrap="off"
           placeholder={'.dark [data-slot="sidebar"] {\n  backdrop-filter: blur(12px);\n}'}
-          className="block h-44 w-full resize-y bg-transparent p-3 font-mono text-[12px] leading-5 outline-none"
+          className="block h-44 w-full resize-y bg-transparent p-3 font-mono text-[12.5px] leading-5 outline-none"
           value={value}
           onFocus={() => setTabIndents(true)}
           onChange={(event) => {
@@ -98,14 +98,14 @@ export function ThemeCssEditor({ value, onChange }: ThemeCssEditorProps) {
           onSelect={(event) => updatePosition(event.currentTarget)}
           onKeyDown={handleKeyDown}
         />
-        <div className="flex items-center justify-between border-t border-border bg-panel px-3 py-1 font-mono text-[11px] text-muted-foreground">
+        <div className="flex items-center justify-between border-t border-border bg-panel px-3 py-1 font-mono text-[12px] text-muted-foreground">
           <span>CSS · {value.length.toLocaleString()} / {THEME_CSS_MAX_LENGTH.toLocaleString()}</span>
           <span>Ln {position.line}, Col {position.column}</span>
         </div>
       </div>
 
       {hasRemoteFetch ? (
-        <div role="alert" className="flex items-start gap-2 rounded-md border border-status-warning-border bg-status-warning-container px-2.5 py-2 text-[11px] text-status-warning-on">
+        <div role="alert" className="flex items-start gap-2 rounded-md border border-status-warning-border bg-status-warning-container px-2.5 py-2 text-[12px] text-status-warning-on">
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
           <span>
             Remote fetches (@import, image-set(), and non-data:/#id url()) are stripped at runtime.
@@ -121,7 +121,7 @@ export function ThemeCssEditor({ value, onChange }: ThemeCssEditorProps) {
       ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p id={hintId} className="text-[11px] text-muted-foreground">
+        <p id={hintId} className="text-[12px] text-muted-foreground">
           {tabIndents
             ? "Tab indents. Shift+Tab unindents. Press Escape, then Tab to leave."
             : "Tab moves to the next control."}
@@ -151,13 +151,13 @@ export function ThemeCssEditor({ value, onChange }: ThemeCssEditorProps) {
       </div>
 
       {showHooks ? (
-        <div className="max-h-40 overflow-y-auto rounded-md border border-border bg-panel p-2.5 text-[11px]">
+        <div className="max-h-40 overflow-y-auto rounded-md border border-border bg-panel p-2.5 text-[12px]">
           <p className="mb-1.5 font-medium text-foreground">Stable CSS selectors (safe across releases):</p>
           <ul className="space-y-1 font-mono text-muted-foreground">
             {THEME_CSS_HOOKS.map((hook) => (
               <li key={hook.selector} className="flex items-baseline justify-between gap-2">
                 <code className="text-foreground">{hook.selector}</code>
-                <span className="font-sans text-[11px]">{hook.styles}</span>
+                <span className="font-sans text-[12px]">{hook.styles}</span>
               </li>
             ))}
           </ul>

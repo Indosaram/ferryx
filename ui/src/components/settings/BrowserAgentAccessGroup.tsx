@@ -58,7 +58,7 @@ export function BrowserAgentAccessGroup() {
         />
       </SettingRow>
       {controllers.length === 0 ? (
-        <p className="px-3 py-2 text-[12px] text-muted-foreground" data-testid="browser-agent-none">
+        <p className="px-3 py-2 text-[12.5px] text-muted-foreground" data-testid="browser-agent-none">
           No agents are paired.
         </p>
       ) : (
@@ -77,7 +77,7 @@ export function BrowserAgentAccessGroup() {
               </MicroButton>
             </div>
             {controller.grants.length === 0 ? (
-              <p className="mt-1 text-[11px] text-muted-foreground">No sites allowed.</p>
+              <p className="mt-1 text-[12px] text-muted-foreground">No sites allowed.</p>
             ) : (
               <ul className="mt-1 space-y-1">
                 {controller.grants.map((grant) => {
@@ -88,7 +88,7 @@ export function BrowserAgentAccessGroup() {
                       key={grant.origin}
                       data-testid="browser-agent-grant"
                       data-risk={risk}
-                      className={`flex items-center justify-between gap-2 text-[12px] ${
+                      className={`flex items-center justify-between gap-2 text-[12.5px] ${
                         risk === "evalAll" ? "rounded border border-destructive bg-destructive/10 px-1.5 py-1" : ""
                       }`}
                     >
@@ -105,7 +105,7 @@ export function BrowserAgentAccessGroup() {
                           {grant.persistent ? ", kept" : ", this session"})
                         </span>
                         {risk === "evalAll" ? (
-                          <span role="note" className="block text-[11px] font-medium text-destructive">
+                          <span role="note" className="block text-[12px] font-medium text-destructive">
                             Can run scripts on every website you open. Saved passwords are blocked everywhere while this
                             stays.
                           </span>

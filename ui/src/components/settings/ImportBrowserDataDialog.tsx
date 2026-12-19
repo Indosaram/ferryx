@@ -30,7 +30,7 @@ type Props = {
 
 const PASSWORD_FILE_SOURCE = "password-file";
 const selectClass =
-  "h-8 w-full rounded-md border border-border bg-background px-2 text-[12px] text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60";
+  "h-8 w-full rounded-md border border-border bg-background px-2 text-[12.5px] text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60";
 
 export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultProfileId }: Props) {
   const [sources, setSources] = useState<BrowserImportSource[] | null>(null);
@@ -143,7 +143,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
         </DialogDescription>
 
         <div className="grid gap-3">
-          <label className="grid gap-1 text-[12px]">
+          <label className="grid gap-1 text-[12.5px]">
             <span className="text-muted-foreground">Import from</span>
             <select
               aria-label="Import from"
@@ -162,15 +162,15 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
             </select>
           </label>
           {loadError ? (
-            <div role="alert" className="text-[11px] text-destructive">
+            <div role="alert" className="text-[12px] text-destructive">
               Finding browsers failed: {loadError}
             </div>
           ) : null}
           {sources !== null && sources.length === 0 && !loadError ? (
-            <div className="text-[11px] text-muted-foreground">No other browsers were found on this computer.</div>
+            <div className="text-[12px] text-muted-foreground">No other browsers were found on this computer.</div>
           ) : null}
 
-          <label className="grid gap-1 text-[12px]">
+          <label className="grid gap-1 text-[12.5px]">
             <span className="text-muted-foreground">Into Ferryx profile</span>
             <select
               aria-label="Into Ferryx profile"
@@ -189,7 +189,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
 
           {fromPasswordFile ? (
             <div className="grid gap-2">
-              <label className="grid gap-1 text-[12px]">
+              <label className="grid gap-1 text-[12.5px]">
                 <span className="text-muted-foreground">File format</span>
                 <select
                   aria-label="File format"
@@ -216,21 +216,21 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
             </div>
           ) : source ? (
             <fieldset className="grid gap-1.5" disabled={running}>
-              <legend className="mb-1 text-[12px] text-muted-foreground">Data</legend>
+              <legend className="mb-1 text-[12.5px] text-muted-foreground">Data</legend>
               {source.types.map((type) => (
-                <label key={type} className="flex items-center gap-2 text-[12px]">
+                <label key={type} className="flex items-center gap-2 text-[12.5px]">
                   <input type="checkbox" checked={types.has(type)} onChange={() => toggle(type)} />
                   {browserImportTypeLabel(type)}
                 </label>
               ))}
               {source.requiresFullDiskAccess ? (
-                <div className="text-[11px] text-muted-foreground">
+                <div className="text-[12px] text-muted-foreground">
                   macOS asks for Full Disk Access before Ferryx can read {source.name}.
                 </div>
               ) : null}
               {needsPasswordCsv ? (
                 <div className="grid gap-1">
-                  <div className="text-[11px] text-muted-foreground">
+                  <div className="text-[12px] text-muted-foreground">
                     {source.name} passwords: export them to a CSV file first (File › Export › Passwords).
                   </div>
                   <FilePicker file={passwordFile} disabled={running} onChoose={() => void chooseFile(["csv"])} />
@@ -241,12 +241,12 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
         </div>
 
         {results ? (
-          <ul aria-label="Import results" className="grid gap-1 text-[12px]">
+          <ul aria-label="Import results" className="grid gap-1 text-[12.5px]">
             {results.map((result) => (
               <li key={result.type} className={result.error ? "text-destructive" : "text-foreground"}>
                 {describeBrowserImportResult(result)}
                 {result.notes.map((note) => (
-                  <div key={note} className="text-[11px] text-muted-foreground">
+                  <div key={note} className="text-[12px] text-muted-foreground">
                     {note}
                   </div>
                 ))}
@@ -255,7 +255,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
           </ul>
         ) : null}
         {runError ? (
-          <div role="alert" className="text-[12px] text-destructive">
+          <div role="alert" className="text-[12.5px] text-destructive">
             {runError}
           </div>
         ) : null}
@@ -285,7 +285,7 @@ function FilePicker({ file, disabled, onChoose }: { file: string | null; disable
       <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={onChoose}>
         Choose file…
       </Button>
-      <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">{file ?? "No file chosen"}</span>
+      <span className="min-w-0 truncate font-mono text-[12px] text-muted-foreground">{file ?? "No file chosen"}</span>
     </div>
   );
 }

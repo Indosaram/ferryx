@@ -125,7 +125,7 @@ export function BrowserSyncGroup() {
 
       {shownSecret ? (
         <div data-testid="sync-recovery-secret" className="mb-4 rounded-md border border-border bg-panel p-3">
-          <p className="mb-2 text-[12px] text-foreground">
+          <p className="mb-2 text-[12.5px] text-foreground">
             Recovery secret. Keep it somewhere safe: it is the only way to get your synced data onto a new device
             if no other device can share the key. Ferryx can't recover it for you.
           </p>
@@ -142,7 +142,7 @@ export function BrowserSyncGroup() {
       ) : null}
 
       {!status.signedIn ? (
-        <p data-testid="sync-signed-out" className="text-[12px] text-muted-foreground">
+        <p data-testid="sync-signed-out" className="text-[12.5px] text-muted-foreground">
           Sign in to your Ferryx account (Settings &gt; Remote) to sync this browser across your devices.
         </p>
       ) : !status.enabled ? (
@@ -182,7 +182,7 @@ export function BrowserSyncGroup() {
 
           {!status.hasKey ? (
             <div data-testid="sync-needs-key" className="mb-4 rounded-md border border-border p-3">
-              <p className="mb-2 text-[12px] text-muted-foreground">
+              <p className="mb-2 text-[12.5px] text-muted-foreground">
                 This device needs the sync key. Approve it from a device that already syncs (Passwords &gt; Devices),
                 and the key arrives on its next sync. Or enter the recovery secret.
               </p>
@@ -212,14 +212,14 @@ export function BrowserSyncGroup() {
 
           {meta ? (
             <div className="mb-4">
-              <div className="mb-2 text-[12px] font-medium text-foreground">Devices</div>
+              <div className="mb-2 text-[12.5px] font-medium text-foreground">Devices</div>
               <ul data-testid="sync-devices" className="space-y-1">
                 {meta.devices.map((device) => {
                   const tabs = remoteTabs.find((entry) => entry.deviceId === device.deviceId);
                   const isThis = device.deviceId === status.deviceId;
                   return (
                     <li key={device.deviceId} data-testid="sync-device" className="rounded-md border border-border p-2">
-                      <div className="flex items-center gap-2 text-[12px]">
+                      <div className="flex items-center gap-2 text-[12.5px]">
                         <Laptop className="size-3.5 text-muted-foreground" />
                         <span className="font-medium">{device.name}</span>
                         {isThis ? <span className="text-muted-foreground">(this device)</span> : null}
@@ -244,7 +244,7 @@ export function BrowserSyncGroup() {
                                 key={`${space.id}-${index}`}
                                 type="button"
                                 data-testid="sync-remote-tab"
-                                className="block w-full truncate pl-6 text-left text-[11px] text-muted-foreground hover:text-foreground"
+                                className="block w-full truncate pl-6 text-left text-[12px] text-muted-foreground hover:text-foreground"
                                 title={tab.url}
                                 onClick={() => openBrowserUrlInNewTab(tab.url)}
                               >
@@ -257,7 +257,7 @@ export function BrowserSyncGroup() {
                   );
                 })}
               </ul>
-              <p className="mt-2 text-[11px] text-muted-foreground">
+              <p className="mt-2 text-[12px] text-muted-foreground">
                 {formatBytes(meta.usedBytes)} of {formatBytes(meta.quotaBytes)} used
               </p>
             </div>
@@ -276,7 +276,7 @@ export function BrowserSyncGroup() {
               </Button>
             </div>
           ) : (
-            <div data-testid="sync-confirm" className="rounded-md border border-border p-3 text-[12px]">
+            <div data-testid="sync-confirm" className="rounded-md border border-border p-3 text-[12.5px]">
               {confirming === "secret" ? (
                 <p className="mb-2">Show the recovery secret on screen? Anyone who sees it can read your synced data.</p>
               ) : confirming === "reset" ? (

@@ -3,10 +3,10 @@
   --background-rgb: 10 10 10;
   --card: #141414;
   --card-rgb: 20 20 20;
-  /* Raised surface for grouped settings cards. Already one step above this canvas,
-     so it tracks --card here instead of taking charcoal's separate step. */
-  --panel: #141414;
-  --panel-rgb: 20 20 20;
+  /* Raised surface for grouped settings cards: one step above this canvas so a
+     card reads against the background by more than its hairline border. */
+  --panel: #1c1c1c;
+  --panel-rgb: 28 28 28;
   /* Floating layer: #141414 against the 45% scrim over a dark terminal was
      1.12:1. #333333 measures 1.41:1 (charcoal's equivalent is 1.38:1) while
      keeping foreground 12.10 and muted 4.89. */

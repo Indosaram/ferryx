@@ -193,14 +193,14 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
               Remote desktop host
             </h2>
           ) : null}
-          <p className="text-[12px] text-muted-foreground">
+          <p className="text-[12.5px] text-muted-foreground">
             {state ? (isRunning ? "Hosting is running." : "Hosting is stopped.") : "Loading…"}
           </p>
         </div>
         {state ? (
           <span
             className={cn(
-              "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium",
+              "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[12px] font-medium",
               isRunning
                 ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
                 : "border-status-idle-border/40 bg-status-idle-container text-status-idle-on",
@@ -217,7 +217,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
 
       {hostError ? (
         <div className={cn(embedded ? "py-3" : "px-4 py-3")}>
-          <p role="alert" className="break-words rounded-lg bg-destructive/10 px-3 py-2 text-[12px] text-destructive">
+          <p role="alert" className="break-words rounded-lg bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
             {hostError}
           </p>
         </div>
@@ -233,7 +233,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
                 <label htmlFor={id} className="block text-[13px] font-medium text-foreground">
                   {label}
                 </label>
-                <p className="mt-0.5 text-pretty text-[12px] leading-snug text-muted-foreground">{description}</p>
+                <p className="mt-0.5 text-pretty text-[12.5px] leading-snug text-muted-foreground">{description}</p>
               </div>
               <Switch
                 id={id}
@@ -252,7 +252,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
         data-testid="rd-host-pairing-pin"
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium text-foreground">
+          <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-foreground">
             <KeyRound aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
             <span>Pairing PIN</span>
           </div>
@@ -260,7 +260,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             type="button"
             size="sm"
             variant="outline"
-            className="h-7 px-2.5 text-[11px]"
+            className="h-7 px-2.5 text-[12px]"
             disabled={pairingBusy}
             onClick={handleGeneratePin}
           >
@@ -279,14 +279,14 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
               type="button"
               aria-label="Copy pairing PIN"
               onClick={handleCopyPin}
-              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               {pinCopied ? <Check aria-hidden="true" className="size-3.5 text-status-success" /> : <Copy aria-hidden="true" className="size-3.5" />}
               <span>{pinCopied ? "Copied" : "Copy"}</span>
             </button>
           </div>
         ) : (
-          <p className="text-pretty text-[12px] leading-snug text-muted-foreground">
+          <p className="text-pretty text-[12.5px] leading-snug text-muted-foreground">
             Generate a one-time PIN to pair another device.
           </p>
         )}
@@ -294,16 +294,16 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
 
       {state && state.pending.length > 0 ? (
         <div className={cn("space-y-2 py-3.5", !embedded && "px-4")} data-testid="rd-host-pending-requests">
-          <h3 className="flex items-center gap-1.5 text-[12px] font-medium text-status-warning">
+          <h3 className="flex items-center gap-1.5 text-[12.5px] font-medium text-status-warning">
             <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0" />
             <span>Pending guest requests</span>
-            <span className="ml-auto tabular-nums text-[11px] text-muted-foreground">{state.pending.length}</span>
+            <span className="ml-auto tabular-nums text-[12px] text-muted-foreground">{state.pending.length}</span>
           </h3>
           <ul aria-label="Pending guest requests" className="space-y-1.5">
             {state.pending.map((req) => (
               <li
                 key={req.requestId}
-                className="flex items-center justify-between gap-2 rounded-lg bg-background/70 px-2.5 py-2 text-[12px] text-foreground"
+                className="flex items-center justify-between gap-2 rounded-lg bg-background/70 px-2.5 py-2 text-[12.5px] text-foreground"
               >
                 <span className="truncate font-medium">{req.clientName || "Guest device"}</span>
                 <span className="flex shrink-0 gap-1.5">
@@ -322,12 +322,12 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
 
       <div className={cn("space-y-2 py-3.5", !embedded && "px-4")}>
         <div className="flex items-center justify-between gap-2">
-          <h3 className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+          <h3 className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground">
             <Users aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
             <span>Active sessions</span>
           </h3>
           {state && state.sessions.length > 0 ? (
-            <span className="tabular-nums text-[11px] text-status-success">{state.sessions.length}</span>
+            <span className="tabular-nums text-[12px] text-status-success">{state.sessions.length}</span>
           ) : null}
         </div>
         {state && state.sessions.length > 0 ? (
@@ -335,7 +335,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             {state.sessions.map((session) => (
               <li
                 key={session.sessionId}
-                className="flex items-center gap-2 rounded-lg bg-background/60 px-2.5 py-1.5 text-[12px] text-foreground"
+                className="flex items-center gap-2 rounded-lg bg-background/60 px-2.5 py-1.5 text-[12.5px] text-foreground"
               >
                 <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-success" />
                 <span className="truncate">{session.clientName || "Unknown device"}</span>
@@ -343,18 +343,18 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             ))}
           </ul>
         ) : (
-          <p className="text-[12px] text-muted-foreground">No one is viewing this machine.</p>
+          <p className="text-[12.5px] text-muted-foreground">No one is viewing this machine.</p>
         )}
       </div>
 
       <div className={cn("space-y-2 py-3.5", !embedded && "px-4")} data-testid="rd-host-trusted-devices">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+          <h3 className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground">
             <Laptop aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
             <span>Trusted devices</span>
           </h3>
           {devices.length > 0 ? (
-            <span className="tabular-nums text-[11px] text-muted-foreground">{devices.length}</span>
+            <span className="tabular-nums text-[12px] text-muted-foreground">{devices.length}</span>
           ) : null}
         </div>
         {devices.length > 0 ? (
@@ -362,7 +362,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             {devices.map((device) => (
               <li
                 key={device.id}
-                className="flex items-center justify-between gap-2 rounded-lg bg-background/60 px-2.5 py-1.5 text-[12px] text-foreground"
+                className="flex items-center justify-between gap-2 rounded-lg bg-background/60 px-2.5 py-1.5 text-[12.5px] text-foreground"
               >
                 <span className="truncate">{device.name}</span>
                 <MicroButton
@@ -379,7 +379,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             ))}
           </ul>
         ) : (
-          <p className="text-[12px] text-muted-foreground">No trusted devices yet.</p>
+          <p className="text-[12.5px] text-muted-foreground">No trusted devices yet.</p>
         )}
       </div>
     </section>
@@ -453,7 +453,7 @@ export function RemoteDesktopConsentDialog() {
         <DialogDescription>
           {clientName} wants to view this machine's screen with Ferryx.
         </DialogDescription>
-        {error ? <p role="alert" className="text-[12px] text-destructive">{error}</p> : null}
+        {error ? <p role="alert" className="text-[12.5px] text-destructive">{error}</p> : null}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => respond(true)}>
             Allow

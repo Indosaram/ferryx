@@ -75,7 +75,7 @@ export function VaultDevicesSection() {
       <div className="space-y-3">
         <SubsectionHeading>Paired devices</SubsectionHeading>
         {!loaded ? (
-          <div data-testid="vault-devices-unloaded" className="flex items-start gap-2 text-[11px] text-destructive">
+          <div data-testid="vault-devices-unloaded" className="flex items-start gap-2 text-[12px] text-destructive">
             <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
             <div className="min-w-0">
               {error ? <AlertText className="break-words">{error}</AlertText> : <p>Reading paired devices...</p>}
@@ -97,12 +97,12 @@ export function VaultDevicesSection() {
         {loaded ? (
           <div className="divide-y divide-border/40 border-t border-border">
             {devices.length === 0 ? (
-              <p data-testid="vault-devices-empty" className="py-3 text-center text-[11px] text-muted-foreground">
+              <p data-testid="vault-devices-empty" className="py-3 text-center text-[12px] text-muted-foreground">
                 No other devices paired.
               </p>
             ) : (
               devices.map((device) => (
-                <div key={device.deviceId} data-testid="vault-device-row" className="flex items-center gap-2 py-2 text-[11px]">
+                <div key={device.deviceId} data-testid="vault-device-row" className="flex items-center gap-2 py-2 text-[12px]">
                   <div className="min-w-0 flex-1">
                     <div className="truncate font-medium">{device.name ?? device.deviceId}</div>
                     <div className="truncate font-mono text-muted-foreground">{device.deviceId}</div>
@@ -122,7 +122,7 @@ export function VaultDevicesSection() {
         ) : null}
 
         {note ? (
-          <p role="status" data-testid="vault-device-note" className="text-[11px] text-muted-foreground">
+          <p role="status" data-testid="vault-device-note" className="text-[12px] text-muted-foreground">
             {note}
           </p>
         ) : null}
@@ -190,11 +190,11 @@ function VaultSyncBlock() {
       </div>
 
       {hosts === null ? (
-        <p data-testid="vault-sync-loading" className="py-2 text-[11px] text-muted-foreground">
+        <p data-testid="vault-sync-loading" className="py-2 text-[12px] text-muted-foreground">
           Reading sync state...
         </p>
       ) : hosts.length === 0 ? (
-        <p data-testid="vault-sync-empty" className="py-2 text-[11px] text-muted-foreground">
+        <p data-testid="vault-sync-empty" className="py-2 text-[12px] text-muted-foreground">
           No paired machines. Pair a machine in Settings &gt; Remote and its vault joins automatically.
         </p>
       ) : (
@@ -206,7 +206,7 @@ function VaultSyncBlock() {
                 key={host.hostId}
                 data-testid="vault-sync-host"
                 data-state={state.kind}
-                className="flex items-center gap-2 py-2 text-[11px]"
+                className="flex items-center gap-2 py-2 text-[12px]"
               >
                 <div className="min-w-0 flex-1 truncate font-medium">{host.displayLabel}</div>
                 <div

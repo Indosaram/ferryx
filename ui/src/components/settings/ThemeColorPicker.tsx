@@ -39,7 +39,7 @@ export const ThemeColorField = memo(function ThemeColorField({
         highlighted ? "border-primary bg-accent/40" : "border-border bg-background/60"
       }`}
     >
-      <label htmlFor={id} className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground">
+      <label htmlFor={id} className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-foreground">
         {label}
       </label>
       <div className="flex shrink-0 items-center gap-1.5">
@@ -78,7 +78,7 @@ export const ThemeColorField = memo(function ThemeColorField({
               setText(value);
             }
           }}
-          className={`h-7 w-[112px] rounded border bg-background px-2 font-mono text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+          className={`h-7 w-[112px] rounded border bg-background px-2 font-mono text-[12px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
             invalid ? "border-destructive" : "border-input"
           }`}
         />

@@ -7,7 +7,7 @@ const heldMessages = [{ id: "appearance-preview", text: "Compare the light palet
 const refuseSend = () => false;
 
 export function AppearanceChatPreview() {
-  return <SettingsGroup title="Live chat preview" description="A read-only sample using your current chat appearance.">
+  return <SettingsGroup bare title="Live chat preview" description="A read-only sample using your current chat appearance.">
     {/* These are the production components, not a second workspace or token resolver.
         Keep the scope on the sample only: theme recovery controls stay outside it. */}
     <div data-chat-scope="" data-testid="appearance-chat-preview"
