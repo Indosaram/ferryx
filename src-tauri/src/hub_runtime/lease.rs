@@ -888,6 +888,8 @@ pub(super) async fn spawn_lease_client(
         retry_self_check_line,
     ));
     BOOT_TASKS.track(&retries);
+    let recovery = tokio::spawn(recover_no_holder_line());
+    BOOT_TASKS.track(&recovery);
     (gate, task)
 }
 
@@ -1029,6 +1031,35 @@ async fn retry_no_holder_line<A, F>(
     }
 }
 
+/// Once the hub is published, reads back the no-holder line a previous daemon announced
+/// ([`ferryx_hub::readiness::recover_no_holder_line`]) into [`NO_HOLDER_LINE`] when no line is
+/// kept yet: the retry then posts it if it never went out, or reports it to the relay if it did.
+/// The same outcome is never queued again, so without this a restart would leave it unposted
+/// or unreported.
+async fn recover_no_holder_line() {
+    let mut published = HUB_PUBLISHED.subscribe();
+    if published.wait_for(|published| *published).await.is_err() {
+        return;
+    }
+    let Some(launch) = supervisor_launch() else {
+        return;
+    };
+    match ferryx_hub::readiness::recover_no_holder_line(&launch.hub.pool).await {
+        Ok(Some((id, delivered))) => {
+            tracing::info!(id, delivered, "recovered the no-holder line announced before");
+            NO_HOLDER_LINE.send_if_modified(|line| {
+                let empty = line.is_none();
+                if empty {
+                    *line = Some(id);
+                }
+                empty
+            });
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "the no-holder line was not recovered"),
+    }
+}
+
 /// One delivery pass over self-check line `id` (see
 /// [`ferryx_hub::readiness::deliver_self_check_line`]), with this machine's delivery keys.
 async fn retry_self_check_line(id: i64) -> ferryx_hub::readiness::LineDelivery {
@@ -1078,12 +1109,18 @@ pub(super) async fn self_check_delivery(launch: &HubLaunch) -> Option<SelfCheckD
         return None;
     }
     let local_home = launch.hub.home_session();
-    let local = slack_delivery_set_locally(
-        |key| ferryx_hub::hub_env::var(key).ok(),
-        |path| std::fs::read_to_string(path).ok(),
-        ferryx_hub::config::secret_home().as_deref(),
-        !local_home.channel_id.trim().is_empty(),
-    );
+    let home_channel_set = !local_home.channel_id.trim().is_empty();
+    // The local secret chain reads files: off the async runtime threads.
+    let local = crate::ipc::run_blocking(move || {
+        Ok(slack_delivery_set_locally(
+            |key| ferryx_hub::hub_env::var(key).ok(),
+            |path| std::fs::read_to_string(path).ok(),
+            ferryx_hub::config::secret_home().as_deref(),
+            home_channel_set,
+        ))
+    })
+    .await
+    .unwrap_or(true);
     // Never mixed: a machine with any Slack delivery setting of its own posts with its own.
     let env = if local {
         std::collections::BTreeMap::new()

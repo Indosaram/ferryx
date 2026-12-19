@@ -426,11 +426,13 @@ impl SupervisorLeaseState {
         ))
     }
 
-    /// The hub's alert line about the current no-holder span reached the owner: from now on
-    /// every query tells the relay, which records this machine as the span's reporter (the
-    /// first one wins) so no other machine raises it. Ignored while no alert is raised.
+    /// The hub's line telling the owner that no machine holds the lease reached the owner
+    /// (just now, or before a restart): from now on every query tells the relay, which records
+    /// this machine as the span's reporter (the first one wins) so no other machine raises it,
+    /// and this one keeps its alert. Kept until a holder is known again; ignored while this
+    /// daemon runs the hub.
     pub fn note_no_holder_delivered(&self) {
-        if self.no_holder_alert() {
+        if !self.role().runs_hub() {
             self.inner.no_holder_delivered.store(true, Ordering::SeqCst);
         }
     }
@@ -4828,6 +4830,35 @@ mod tests {
         assert!(Instant::now() < restarted + NO_HOLDER_ALERT_AFTER);
         assert!(*settled.borrow_and_update());
         again_task.abort();
+    }
+
+    /// Restarted after its line went out but before the relay recorded it: the recovered line
+    /// is reported at once, the relay records this machine, and its alert is raised again
+    /// without the threshold wait, so a later machine in the order stays silent.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_delivered_before_a_restart_is_reported_to_the_relay() {
+        let relay = StoreRelay::new();
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-b", Some(last.id.as_str()));
+        relay.release("mach-b", fence, &last.id);
+        let started = Instant::now();
+        let (a, a_task, _, _, _dir) = store_standby(
+            &relay,
+            "mach-a",
+            checkpoint('o', true),
+            FakeSync::new(checkpoint('x', true), Duration::ZERO),
+            false,
+        )
+        .await;
+        a.state().note_no_holder_delivered();
+        let mut alerts = a.state().subscribe_no_holder_alert();
+        tokio::time::timeout(Duration::from_secs(60), alerts.wait_for(|alert| *alert))
+            .await
+            .expect("alert raised in bounded (paused) time")
+            .expect("lease client alive");
+        assert!(Instant::now() < started + NO_HOLDER_ALERT_AFTER);
+        assert_eq!(relay.reporter().as_deref(), Some("mach-a"));
+        a_task.abort();
     }
 
     /// A failed pull of the recorded checkpoint is not asked for again until

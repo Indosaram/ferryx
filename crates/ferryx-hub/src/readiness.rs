@@ -356,8 +356,11 @@ pub const BOOT_OWNER_MISSING: &str = "BOOT_OWNER_MISSING";
 pub const BOOT_WORKSPACE_UNRESOLVED: &str = "BOOT_WORKSPACE_UNRESOLVED";
 /// The hub had scheduled jobs before it stopped and has none now (a lost or swapped database).
 pub const BOOT_JOBS_MISSING: &str = "BOOT_JOBS_MISSING";
-/// The supervisor lease cannot be arbitrated, or no machine has held it past its TTL.
+/// The supervisor lease cannot be arbitrated.
 pub const BOOT_LEASE_UNAVAILABLE: &str = "BOOT_LEASE_UNAVAILABLE";
+/// This standby reports that no machine has held the supervisor lease past its TTL. A code of
+/// its own, so the announced state tells this line apart ([`recover_no_holder_line`]).
+pub const BOOT_NO_HOLDER: &str = "BOOT_NO_HOLDER";
 
 /// `hub_meta`: how many scheduled jobs the hub had the last time it had any (start or stop).
 pub const LAST_JOB_COUNT_KEY: &str = "last_job_count";
@@ -548,7 +551,7 @@ async fn boot_check_in(conn: &mut sqlx::SqliteConnection, facts: &BootFacts) -> 
             });
         } else if lease.role == LeaseRole::Standby && lease.no_holder_past_ttl {
             check.issues.push(LivenessIssue {
-                code: BOOT_LEASE_UNAVAILABLE,
+                code: BOOT_NO_HOLDER,
                 count: 1,
                 detail: crate::locale::text(
                     "supervisor를 맡은 머신이 없어요",
@@ -680,6 +683,32 @@ pub enum LineDelivery {
     Pending,
     /// No such self-check line, or it was cancelled (a newer outcome replaced it).
     Missing,
+}
+
+/// The self-check line that told the owner no machine holds the lease, when that is still the
+/// announced outcome: the newest uncancelled self-check row and whether it was delivered.
+/// `None` once another outcome was announced. The daemon keeps the line to retry in memory
+/// only, so it reads it back here after a restart: the same outcome is never queued again.
+pub async fn recover_no_holder_line(
+    pool: &sqlx::SqlitePool,
+) -> crate::error::Result<Option<(i64, bool)>> {
+    let told: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(BOOT_CHECK_STATE_KEY)
+        .fetch_optional(pool)
+        .await?;
+    if !told.is_some_and(|state| state.split('|').any(|part| part == BOOT_NO_HOLDER)) {
+        return Ok(None);
+    }
+    Ok(sqlx::query_as(
+        "SELECT id, delivered_at IS NOT NULL FROM chat_outbox
+          WHERE cancelled_at IS NULL
+            AND id IN (SELECT outbox_id FROM report_delivery_parts
+                        WHERE json_extract(report_json, '$.topic_key') = ?)
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(BOOT_CHECK_TOPIC)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Posts self-check line `id` (the outbox id [`self_check`] returned) again when it is still
@@ -1254,6 +1283,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(retry(sent(true)).await, LineDelivery::Missing);
+    }
+
+    /// After a restart the announced no-holder line is read back: undelivered (to post it), or
+    /// delivered (to report it); never once another outcome replaced it.
+    #[tokio::test]
+    async fn a_no_holder_line_is_recovered_after_a_restart() {
+        let pool = crate::storage::memory().await.unwrap();
+        assert_eq!(recover_no_holder_line(&pool).await.unwrap(), None);
+        let no_holder = BootFacts {
+            lease: Some(crate::control::LiveLease {
+                no_holder_past_ttl: true,
+                ..standby(None)
+            }),
+            ..healthy()
+        };
+        let id = start_id(&pool, &sent(false), &no_holder, false)
+            .await
+            .expect("queued");
+        // The restarted daemon's self-check finds the outcome told and queues nothing.
+        assert_eq!(start_id(&pool, &sent(false), &no_holder, false).await, None);
+        assert_eq!(recover_no_holder_line(&pool).await.unwrap(), Some((id, false)));
+        let transport = sent(true);
+        crate::chat::reply::with_transport(transport, deliver_self_check_line(&pool, id))
+            .await
+            .unwrap();
+        assert_eq!(recover_no_holder_line(&pool).await.unwrap(), Some((id, true)));
+
+        let standby_line = BootFacts {
+            lease: Some(standby(Some("Laptop B"))),
+            ..healthy()
+        };
+        start_id(&pool, &sent(true), &standby_line, false).await;
+        assert_eq!(recover_no_holder_line(&pool).await.unwrap(), None);
     }
 
     #[tokio::test]
