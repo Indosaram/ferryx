@@ -584,7 +584,8 @@ describe("MobileSheet swipe to dismiss", () => {
     expect(onOpenChange).toHaveBeenCalledTimes(1);
 
     // the click synthesized right after a drag that sprang back does not hit the button under it
-    drag(screen.getByLabelText("Close Actions"), 40, {}, advance);
+    // (the drag starts on the title: the close button itself is never a drag surface)
+    drag(screen.getByRole("heading", { name: "Actions" }), 40, {}, advance);
     fireEvent.click(screen.getByLabelText("Close Actions"));
     expect(onOpenChange).toHaveBeenCalledTimes(1);
   });

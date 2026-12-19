@@ -250,10 +250,14 @@ describe("claim 1: decoding", () => {
     // resurrect the turn (that would pin the composer's running state forever).
     const settled = [assistant(1, "done", "t1"), at(2, { type: "raw", rawType: "futureKind", value: {} })];
     expect(structuredChatRunning(settled)).toBe(false);
-    // A raw part draws as a notice, never as something the user is shown as their own message.
+    // A raw part draws as a notice part, never as something the user is shown as their own message.
     const messages = structuredChatMessages([user(1, "go", "t1"), at(2, { turnId: "t1", type: "raw", rawType: "x", value: { a: 1 } })]);
     expect(messages.filter((message) => message.role === "user").map((message) => message.content)).toEqual(["go"]);
-    expect(messages.some((message) => message.content.includes('"a":1'))).toBe(true);
+    expect(
+      messages.some((message) =>
+        (message.referenceParts ?? []).some((part) => part.kind === "notice" && part.text.includes('"a":1')),
+      ),
+    ).toBe(true);
   });
 
   it("dedupes a replayed page by seq and lets the later copy of a seq win", () => {
