@@ -215,7 +215,8 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
     const panel = screen.getByTestId("phone-chat-panel");
     expect(panel).toHaveAttribute("data-variant", "phone");
     expect(within(panel).getByTestId("supervisor-chat-surface")).toBeInTheDocument();
-    expect(within(panel).getByTestId("phone-chat-route")).toHaveTextContent("Running on Mac Studio");
+    // The phone screen is only the chat: a reachable holder needs no route chip.
+    expect(within(panel).queryByTestId("phone-chat-route")).toBeNull();
     await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
     expect(within(await feed()).getAllByTestId("chat-turn")[1]).toHaveTextContent("Drafted three sections.");
     await waitFor(() => expect(screen.getByTestId("supervisor-strip-chat")).toHaveTextContent("Chat: Release notes"));
@@ -228,6 +229,33 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
     expect(standby.fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(0);
     expect(screen.queryByTestId("chat-queued-turn")).toBeNull();
     expect(screen.getByTestId("supervisor-strip-chat")).not.toHaveTextContent("queued");
+  });
+
+  it("delivers lease news and an unreachable holder as supervisor messages in the chat, with nothing above it", async () => {
+    const holder = machine("mach-studio", "Mac Studio");
+    const standby = machine("mach-mini", "Mac mini", { queues: true });
+    seedThread(holder.fake, "thr-123", "Release notes");
+    holder.up = false;
+    render(
+      <PhoneSupervisorHome
+        state={{ kind: "ready", snapshot: panelSnapshotFixture }}
+        now={NOW}
+        actions={actionsMock()}
+        onRefresh={vi.fn()}
+        chat={inputs([holder, standby], holder.machineId)}
+        chatThreadId="thr-123"
+        notices={[{ key: "unreachable-hosts:mach-studio", tone: "warning", body: <p>The supervisor cannot reach Mac mini.</p> }]}
+      />,
+    );
+    const panel = screen.getByTestId("phone-chat-panel");
+    const events = async () => within(await feed()).getAllByTestId("chat-feed-event");
+    await waitFor(async () => expect((await events()).some((event) => event.textContent?.includes("The supervisor cannot reach Mac mini."))).toBe(true));
+    const lease = (await events()).find((event) => event.textContent?.includes("The supervisor cannot reach Mac mini."))!;
+    expect(within(lease).getByTestId("supervisor-notice")).toHaveAttribute("data-notice", "unreachable-hosts:mach-studio");
+    await waitFor(async () => expect(within(await feed()).getByTestId("phone-chat-route")).toHaveTextContent("I can't reach Mac Studio right now."));
+    // Nothing but the chat: no route chip, no banner strip above the conversation.
+    expect(within(panel).getAllByTestId("phone-chat-route")).toHaveLength(1);
+    expect(screen.queryByTestId("supervisor-lease")).toBeNull();
   });
 
   it("queues a send on the standby once the holder is unreachable, and the pill, the turn and the strip name the queue", async () => {

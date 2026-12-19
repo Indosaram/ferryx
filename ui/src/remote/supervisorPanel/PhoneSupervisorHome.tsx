@@ -59,6 +59,7 @@ import type { SealedSecretEnvelope } from "../secretSeal";
 import { PhoneChatPanel, type PhoneChatSource } from "../supervisorChat/PhoneChatPanel";
 import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
 import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
+import type { SupervisorNotice } from "./leaseFeed";
 import type { PanelState } from "./usePhonePanel";
 
 export type PhoneSupervisorHomeProps = {
@@ -73,7 +74,8 @@ export type PhoneSupervisorHomeProps = {
   readonly onOpenAccount?: () => void;
   readonly onOpenAppearance?: () => void;
   readonly resume?: { readonly title: string; readonly subtitle: string; readonly onOpen: () => void } | null;
-  readonly lease?: ReactNode;
+  /** What the supervisor has to tell the owner (lease news), drawn as its messages in the chat. */
+  readonly notices?: readonly SupervisorNotice[];
   readonly suppressSetupCard?: boolean;
   readonly prLane?: PrLane | null;
   readonly voice?: {
@@ -137,6 +139,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const [decisionIdx, setDecisionIdx] = useState(0);
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>("all");
   const swipeStart = useRef<{ x: number; y: number } | null>(null);
+  // A notice keeps the time it first appeared, so it stays where it arrived in the conversation.
+  const noticeSeenAt = useRef(new Map<string, number>());
 
   // A subview is its own history entry: the platform back gesture returns to the home screen
   // instead of leaving the Supervisor tab.
@@ -671,8 +675,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 </header>
   );
 
-  if (chatFirst && props.chat && snapshot && view && subview === "home") {
-    const feed: ChatFeedEntry[] = [
+  if (props.chat && subview === "home") {
+    const feed: ChatFeedEntry[] = !chatFirst || !snapshot || !view ? [] : [
       ...view.decisions.map((decision) => ({
         key: "decision:" + decision.promptId,
         atMs: decision.createdAtMs,
@@ -750,52 +754,123 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
         ),
       })),
     ];
-    const banner =
-      props.lease || feedback || view.paused ? (
-        <>
-          {props.lease}
-          <FeedbackLine feedback={feedback} touch />
-          {view.paused ? (
-            <div className="flex items-center gap-3 rounded-xl bg-chat-surface-raised px-4 py-3">
-              <Pause aria-hidden className="size-5 shrink-0 text-chat-foreground-secondary" />
-              <p className="min-w-0 flex-1 text-phone-body font-semibold text-chat-foreground">{SUPERVISOR_COPY.paused}</p>
-              <button
-                type="button"
-                disabled={controls.pausing}
-                onClick={() => void controls.togglePause()}
-                className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-lg bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50"
-              >
-                Resume
-              </button>
+    // Everything the owner has to be told arrives as a supervisor message, never as a banner.
+    const notice = (key: string, body: ReactNode, tone?: "warning"): ChatFeedEntry => {
+      let atMs = noticeSeenAt.current.get(key);
+      if (atMs === undefined) {
+        atMs = now;
+        noticeSeenAt.current.set(key, atMs);
+      }
+      return {
+        key: "notice:" + key,
+        atMs,
+        open: true,
+        node: (
+          <SupervisorEvent touch label={tone ? "heads up" : undefined} tone={tone} atMs={atMs}>
+            <div data-testid="supervisor-notice" data-notice={key} className="flex flex-col gap-2">
+              {body}
             </div>
-          ) : null}
-        </>
-      ) : null;
+          </SupervisorEvent>
+        ),
+      };
+    };
+    const noticeText = "text-phone-body text-chat-foreground";
+    const noticeButton =
+      "inline-flex min-h-11 items-center justify-center gap-2 self-start rounded-lg bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50";
+    const notices: ChatFeedEntry[] = (props.notices ?? []).map((item) => notice(item.key, item.body, item.tone));
+    if (state.kind === "error" || (state.kind !== "loading" && !view)) {
+      const message = state.kind === "error" ? state.message : "The supervisor is not available on this computer yet.";
+      notices.push(
+        notice(
+          "panel-error:" + message,
+          <>
+            <p role="alert" className={noticeText}>{message}</p>
+            <button type="button" onClick={() => void props.onRefresh()} className={noticeButton}>
+              <RotateCw aria-hidden className="size-4" />
+              {SUPERVISOR_COPY.tryAgain}
+            </button>
+          </>,
+          "warning",
+        ),
+      );
+    }
+    if (view?.setupRequired && !props.suppressSetupCard) {
+      notices.push(
+        notice(
+          "setup",
+          <SetupCard
+            touch
+            computer={props.computerLabel ?? "this computer"}
+            onTurnOn={() => void controls.turnOn()}
+            pending={controls.setupPending}
+            error={controls.setupError}
+          />,
+        ),
+      );
+    }
+    if (view?.paused && !view.setupRequired) {
+      notices.push(
+        notice(
+          "paused",
+          <>
+            <p className={noticeText}>{SUPERVISOR_COPY.paused}. {SUPERVISOR_COPY.pausedDetail}</p>
+            <button type="button" disabled={controls.pausing} onClick={() => void controls.togglePause()} className={noticeButton}>
+              Resume
+            </button>
+          </>,
+        ),
+      );
+    }
+    if (feedback.error) {
+      notices.push(notice("feedback-error:" + feedback.error, <p role="alert" className={noticeText}>{feedback.error}</p>, "warning"));
+    } else if (feedback.notice) {
+      notices.push(notice("feedback:" + feedback.notice, <p role="status" className={noticeText}>{feedback.notice}</p>));
+    }
+    const resumeBar = resume ? (
+      <aside aria-label="Open session" className="shrink-0 border-t border-chat-border bg-chat-header">
+        <button type="button" data-testid="mobile-home-resume" onClick={resume.onOpen} className={cn(ROW_BUTTON, "min-h-11 rounded-none px-4")}>
+          <span className="min-w-0 flex-1 truncate text-sm">
+            <span className="text-chat-foreground-secondary">Back to </span>
+            <span className="font-medium text-chat-foreground">{resume.title}</span>
+          </span>
+          <span className="min-w-0 max-w-[40%] truncate text-xs text-chat-foreground-secondary">{resume.subtitle}</span>
+          <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
+        </button>
+      </aside>
+    ) : null;
     return (
       <div data-testid="phone-supervisor-home" data-subview="home" data-layout="chat" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
         <div className="shrink-0 px-4 pt-1">{headerBlock}</div>
-        <PhoneChatPanel
-          fill
-          variant="phone"
-          chat={props.chat}
-          threadId={props.chatThreadId}
-          feed={feed}
-          banner={banner}
-          nowMs={judgedNow}
-          composerActions={voiceConversation ? <VoiceConversationButton {...voiceConversation} /> : null}
-        />
-        {resume ? (
-          <aside aria-label="Open session" className="shrink-0 border-t border-chat-border bg-chat-header">
-            <button type="button" data-testid="mobile-home-resume" onClick={resume.onOpen} className={cn(ROW_BUTTON, "min-h-11 rounded-none px-4")}>
-              <span className="min-w-0 flex-1 truncate text-sm">
-                <span className="text-chat-foreground-secondary">Back to </span>
-                <span className="font-medium text-chat-foreground">{resume.title}</span>
-              </span>
-              <span className="min-w-0 max-w-[40%] truncate text-xs text-chat-foreground-secondary">{resume.subtitle}</span>
-              <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
-            </button>
-          </aside>
-        ) : null}
+        {chatFirst ? (
+          <PhoneChatPanel
+            fill
+            variant="phone"
+            chat={props.chat}
+            threadId={props.chatThreadId}
+            feed={[...feed, ...notices]}
+            nowMs={judgedNow}
+            composerActions={voiceConversation ? <VoiceConversationButton {...voiceConversation} /> : null}
+          />
+        ) : (
+          // No supervisor to talk to yet (still loading, off, or unreadable): only its messages.
+          <div data-testid="phone-supervisor-notices" className="min-h-0 flex-1 overflow-y-auto px-3 scrollbar-sleek">
+            {state.kind === "loading" && notices.length === 0 ? (
+              <p data-testid="phone-panel-loading" role="status" className="px-1 py-4 text-sm text-chat-foreground-secondary">
+                Checking your computers…
+              </p>
+            ) : null}
+            <ol role="log" aria-label="Supervisor messages" className="mx-auto flex w-full max-w-[672px] flex-col gap-5 py-4">
+              {[...notices]
+                .sort((a, b) => a.atMs - b.atMs)
+                .map((entry) => (
+                  <li key={entry.key} data-testid="chat-feed-event" className="min-w-0">
+                    {entry.node}
+                  </li>
+                ))}
+            </ol>
+          </div>
+        )}
+        {resumeBar}
       </div>
     );
   }
@@ -810,7 +885,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               <>
                 {headerBlock}
 
-                {props.lease}
+                {props.notices?.map((item) => <div key={item.key}>{item.body}</div>)}
                 <FeedbackLine feedback={feedback} touch />
                 {homeBody()}
               </>

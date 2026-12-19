@@ -349,6 +349,7 @@ import {
 import { WidePanel } from "./supervisorPanel/WidePanel";
 import type { PhoneChatInputs } from "./supervisorChat/PhoneChatPanel";
 import { supervisorLeaseCards } from "./supervisorPanel/leaseCards";
+import { supervisorLeaseNotices } from "./supervisorPanel/leaseFeed";
 import { WorktreesHome } from "./home/WorktreesHome";
 import { PhoneFleetView, type PhoneFleetHost } from "./home/PhoneFleetView";
 import {
@@ -4524,9 +4525,18 @@ export const RemoteHostConnection: React.FC<{
     const result = await phoneSupervisor.startHub(setupHost.machineId);
     return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: result.message };
   };
-  // The account supervisor lease: each computer on standby says where the supervisor runs and
-  // offers the move; the holder's own warnings (hosts it cannot reach, ...) show above the panel.
-  const panelLease = supervisorLeaseCards(phoneSupervisor, phoneHome);
+  // The account supervisor lease. The wide remote shows a standby card per computer on standby
+  // and the holder's own warnings above the panel; the phone screen is only the chat, so there
+  // the same news (and the archived goals to adopt) arrives as supervisor messages.
+  const panelLease = phoneHome ? null : supervisorLeaseCards(phoneSupervisor, false);
+  const [decisionGoneAtMs, setDecisionGoneAtMs] = useState<number | null>(null);
+  const phoneLeaseNotices = phoneHome ? supervisorLeaseNotices(phoneSupervisor) : [];
+  if (phoneHome && decisionGoneAtMs !== null) {
+    phoneLeaseNotices.push({
+      key: `decision-gone:${decisionGoneAtMs}`,
+      body: <p className="text-phone-body text-chat-foreground">The decision you opened isn't waiting anymore. It was answered, or its session ended.</p>,
+    });
+  }
   // The phone's call entry: the same overlay as the desktop, carried by the host's own signed
   // fetch. It exists only while a live host can answer, so a dead computer never offers a call.
   const phoneCallHost = phoneSupervisor.host;
@@ -7594,7 +7604,10 @@ export const RemoteHostConnection: React.FC<{
     else if (desktopSidebar) setRequestedSidebarView((prev) => ({ view: "supervisor", nonce: (prev?.nonce ?? 0) + 1 }));
   }, [phoneHome, phoneNav.selectTab, desktopSidebar]);
   const decisionFocus = useDecisionDeepLink(showPanelForDecision, (expired) => {
-    if (expired.sessionRef) {
+    if (!expired.sessionRef) return;
+    // The phone's Supervisor screen is only the chat: the supervisor says it there.
+    if (phoneHome) setDecisionGoneAtMs(Date.now());
+    else {
       toast.error("That decision isn't waiting anymore", {
         description: "It was answered, or its session ended.",
       });
@@ -8517,8 +8530,8 @@ export const RemoteHostConnection: React.FC<{
             onOpenAccount: () => setAccountSheetOpen(true),
             onOpenAppearance: () => setAppearanceOpen(true),
             resume: phoneResume,
-            lease: panelLease,
-            suppressSetupCard: panelHostId === null && setupHost.kind === "none" && panelLease !== null,
+            notices: phoneLeaseNotices,
+            suppressSetupCard: panelHostId === null && setupHost.kind === "none" && phoneLeaseNotices.length > 0,
             voice: phoneCall,
             chat: phoneChat,
             chatThreadId,

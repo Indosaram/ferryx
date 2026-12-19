@@ -151,12 +151,20 @@ pub struct HostMapping {
 
 /// The local host id for an exported `machine:<id>` host id: `local` for this machine, the
 /// paired host id for a paired machine, `None` when that machine is not paired here.
+///
+/// An `unmapped:<relay>/host/<machine>` host id is a paired computer's relay URL the exporter
+/// had no paired-host entry for (its own URL included): the URL names the machine, so it maps
+/// like `machine:<machine>`.
 pub fn local_host_id(
     host_id: &str,
     own_machine_id: &str,
     paired: &[PairedHostMapping],
 ) -> Option<String> {
-    let machine = host_id.strip_prefix(MACHINE_HOST_PREFIX)?;
+    let machine = match host_id.strip_prefix(MACHINE_HOST_PREFIX) {
+        Some(machine) => machine.to_owned(),
+        None => relay_host_machine(host_id.strip_prefix(UNMAPPED_HOST_PREFIX)?)?,
+    };
+    let machine = machine.as_str();
     if machine == own_machine_id {
         return Some(LOCAL_HOST_ID.to_owned());
     }
@@ -164,6 +172,29 @@ pub fn local_host_id(
         .iter()
         .find(|host| host.machine_id == machine)
         .map(|host| host.host_id.clone())
+}
+
+/// The machine id a relay host URL (`https://relay/host/<machine>`, the machine part
+/// percent-encoded) names; `None` for anything else.
+fn relay_host_machine(host_id: &str) -> Option<String> {
+    let (scheme, rest) = host_id.split_once("://")?;
+    if scheme.is_empty() {
+        return None;
+    }
+    let (_, encoded) = rest.split_once("/host/")?;
+    let encoded = encoded.split(['/', '?', '#']).next()?;
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut iter = encoded.bytes();
+    while let Some(byte) = iter.next() {
+        if byte != b'%' {
+            bytes.push(byte);
+            continue;
+        }
+        let hex = [iter.next()?, iter.next()?];
+        bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+    }
+    let machine = String::from_utf8(bytes).ok()?;
+    (!machine.is_empty()).then_some(machine)
 }
 
 fn timestamp(now_ts: i64) -> String {
@@ -1200,6 +1231,27 @@ mod tests {
             host_id: host_id.to_owned(),
             machine_id: machine_id.to_owned(),
         }
+    }
+
+    #[test]
+    fn an_unmapped_relay_url_maps_by_the_machine_it_names() {
+        let paired = [paired("https://relay.example/host/machine-c", "machine-c")];
+        // The exporter had no paired-host entry for this machine's own URL: it is local here.
+        assert_eq!(
+            local_host_id("unmapped:https://relay.example/host/machine-a", "machine-a", &paired),
+            Some(LOCAL_HOST_ID.to_owned())
+        );
+        assert_eq!(
+            local_host_id("unmapped:https://relay.example/host/machine%2Dc", "machine-a", &paired),
+            Some("https://relay.example/host/machine-c".to_owned())
+        );
+        // A machine not paired here, or a key that names no machine, stays unmapped.
+        assert_eq!(
+            local_host_id("unmapped:https://relay.example/host/machine-d", "machine-a", &paired),
+            None
+        );
+        assert_eq!(local_host_id("unmapped:stranger", "machine-a", &paired), None);
+        assert_eq!(local_host_id("unmapped:https://relay.example/host/", "machine-a", &paired), None);
     }
 
     /// The hub of machine-a. Host ids are as machine-a sees them: `local`, or its paired host

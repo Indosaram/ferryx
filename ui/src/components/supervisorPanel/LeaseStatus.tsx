@@ -51,7 +51,7 @@ export function useStandbyLease(adoptArchived?: (goalIds: readonly string[]) => 
   return { adopting, error, adopt };
 }
 
-/** Lease warnings of one computer (`here` names it): unreachable hosts, dropped observations, a blocked takeover. */
+/** Lease warnings of one computer (`here` names it): unreachable hosts, a blocked takeover, connector problems. */
 export function LeaseNotices({ hub, here, touch }: { hub: SupervisorHubState; here: string; touch?: boolean }) {
   const notices = leaseNotices(hub, here);
   if (notices.length === 0) return null;

@@ -1,6 +1,7 @@
 // The hub supervisor's pure model: snapshot shape, per-pane derivation, and expiry timing.
 // No Tauri or transport imports, so the desktop feed and the remote phone client share it.
 import type { CanonicalDeliveryState } from "./scopedContracts";
+import { isOpaqueMachineId } from "./machineLabel";
 import { deliveryStateOfRefusal } from "./supervisorPanel/model";
 import { normalizeUnified, type UnifiedSupervisorView } from "./unifiedSupervisor";
 import { normalizeSetupStatus, type SetupStatus } from "./supervisorSetupModel";
@@ -227,7 +228,6 @@ export function isStandbyRole(role: SupervisorLeaseRole | null | undefined): boo
 export type LeaseNotice = {
   kind:
     | "unreachable-hosts"
-    | "observe-dropped"
     | "promotion-blocked"
     | "machines-without-lease"
     | "telegram-no-owner"
@@ -236,23 +236,55 @@ export type LeaseNotice = {
   text: string;
 };
 
+/** A host id as a person reads it, or null when it names nothing readable (a relay URL, a raw id). */
+export type HostNamer = (host: string) => string | null;
+
+const readableHost: HostNamer = (host) => (isOpaqueMachineId(host) ? null : host);
+
+/** Hosts as one phrase: "Laptop", "Laptop and Desk", "Laptop and 1 other computer", "2 computers". */
+export function computersText(hosts: readonly string[], nameHost: HostNamer = readableHost): string {
+  const names: string[] = [];
+  let unnamed = 0;
+  for (const host of hosts) {
+    const name = nameHost(host);
+    if (name === null) unnamed += 1;
+    else if (!names.includes(name)) names.push(name);
+  }
+  if (unnamed > 0) {
+    const other = names.length > 0 ? "other " : "";
+    names.push(unnamed === 1 ? (other ? "1 other computer" : "a computer") : `${unnamed} ${other}computers`);
+  }
+  return names.length <= 1 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/**
+ * A standby's promotion block matters only when a takeover could be needed: the owner stopped
+ * the hub on purpose (HUB_STOPPED), and a live holder keeping its lease (LEASE_HELD, or a
+ * holder this standby read without error) is the normal standby state, not a problem.
+ */
+function promotionBlockMatters(hub: SupervisorHubState): boolean {
+  if (!hub.promotionBlockReason) return false;
+  if (hub.promotionBlockCode === "HUB_STOPPED" || hub.promotionBlockReason === HUB_STOPPED_MESSAGE) return false;
+  if (hub.promotionBlockCode === "LEASE_HELD") return false;
+  return !hub.holderView || hub.holderView.error !== null;
+}
+
 /**
  * Warnings from the lease status of one machine (`here` names it: "This computer" or its
- * label). Fields the daemon did not send add nothing.
+ * label; `nameHost` names the hosts it lists). Fields the daemon did not send add nothing. The
+ * dropped-observation counter is history since the daemon started, not a current problem: an
+ * unpaired standby says so through `holderPaired`.
  */
-export function leaseNotices(hub: SupervisorHubState, here: string): LeaseNotice[] {
+export function leaseNotices(hub: SupervisorHubState, here: string, nameHost: HostNamer = readableHost): LeaseNotice[] {
   const notices: LeaseNotice[] = [];
   const unreachable = hub.unreachableHosts ?? [];
   if (unreachable.length > 0) {
-    notices.push({ kind: "unreachable-hosts", text: `The supervisor cannot reach ${unreachable.join(", ")}. Sessions there wait until it is reachable again.` });
+    notices.push({
+      kind: "unreachable-hosts",
+      text: `The supervisor cannot reach ${computersText(unreachable, nameHost)}. Sessions there wait until ${unreachable.length === 1 ? "it is" : "they are"} reachable again.`,
+    });
   }
-  const dropped = hub.observeDropped ?? 0;
-  if (dropped > 0 && hub.holderPaired !== false) {
-    notices.push({ kind: "observe-dropped", text: `${here} dropped ${dropped} pane update${dropped === 1 ? "" : "s"} because no paired supervisor took ${dropped === 1 ? "it" : "them"}.` });
-  }
-  const intentionallyStopped =
-    hub.promotionBlockCode === "HUB_STOPPED" || hub.promotionBlockReason === HUB_STOPPED_MESSAGE;
-  if (hub.promotionBlockReason && !intentionallyStopped) {
+  if (promotionBlockMatters(hub)) {
     notices.push({ kind: "promotion-blocked", text: `${here} will not take over the supervisor: ${hub.promotionBlockReason}` });
   }
   // Generic "N unpaired machine(s)" comes from subtracting online lease contacts from every

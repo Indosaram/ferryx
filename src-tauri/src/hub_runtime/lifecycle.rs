@@ -689,6 +689,11 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     // A move reaches the holder over the paired encrypted channel; the publisher checkpoints
     // while this machine holds the lease and pulls the holder's checkpoint while it stands by.
     crate::supervisor_move::install_hosts(server.paired_hosts().clone());
+    // Host ids an earlier import could not map (this machine's own relay URL among them) hold
+    // their goals; map what this machine can map now.
+    BOOT_TASKS.track(&tokio::spawn(crate::supervisor_move::remap_unmapped_hosts(
+        hub.pool.clone(),
+    )));
     BOOT_TASKS.track(&spawn_checkpoint_publisher());
     let remote = Arc::clone(server.remote_state());
     let handover = Arc::clone(&server.handover_manager);

@@ -3,9 +3,11 @@
 //! On every Standby->Holder transition the hub starts a new generation, and with it a new
 //! [`FenceGate`]. Before its first dispatch the new holder pushes its lease fence to its own
 //! daemon and to every paired host ([`FenceGate::push_all`]), so a machine it reaches later
-//! cannot accept the previous holder's lower fence. A host whose push fails is listed
-//! ([`FenceGate::unreachable_hosts`]), and its bindings are not dispatched until a push to it
-//! succeeds ([`FenceGate::ensure`]); the intent stays `ready`.
+//! cannot accept the previous holder's lower fence. A host whose push fails has its bindings
+//! held until a push to it succeeds ([`FenceGate::ensure`]); the intent stays `ready`. Only a
+//! host a dispatch is waiting on is listed ([`FenceGate::unreachable_hosts`]): a paired host
+//! that was offline when the term started and has nothing to run is not "waiting", and it is
+//! pushed again before its first dispatch.
 //!
 //! When an executing daemon refuses a dispatch as `STALE_SUPERVISOR_FENCE`, the dispatcher
 //! holds the goal and calls [`FenceGate::stand_down`]: this hub dispatches nothing more and the
@@ -70,6 +72,11 @@ impl FenceGate {
     /// `Ok` once `host_id` (`None`: this machine) has taken this holder's fence; pushes it
     /// when it has not. A failed push is listed and refuses the dispatch.
     pub async fn ensure(&self, host_id: Option<&str>) -> Result<(), String> {
+        self.push_to(host_id, true).await
+    }
+
+    /// [`Self::ensure`]; a failure is listed only when `waiting` (a dispatch needs the host).
+    async fn push_to(&self, host_id: Option<&str>, waiting: bool) -> Result<(), String> {
         if self.stood_down() {
             return Err(format!(
                 "{STALE_SUPERVISOR_FENCE}: this hub stood down after a stale fence refusal"
@@ -95,10 +102,12 @@ impl FenceGate {
                     // A daemon already took a newer holder's fence: this holder is stale.
                     self.stand_down();
                 }
-                self.unreachable
-                    .lock()
-                    .expect("unreachable")
-                    .insert(key, why.clone());
+                if waiting {
+                    self.unreachable
+                        .lock()
+                        .expect("unreachable")
+                        .insert(key, why.clone());
+                }
                 Err(why)
             }
         }
@@ -111,20 +120,21 @@ impl FenceGate {
         self.push_all(&hosts).await;
     }
 
-    /// Pushes the fence to this machine's daemon, then to each of `hosts`. Failures are
-    /// listed and retried by [`Self::ensure`] before that host's next dispatch.
+    /// Pushes the fence to this machine's daemon, then to each of `hosts`. A failure is
+    /// retried by [`Self::ensure`] before that host's next dispatch, and listed only then.
     pub async fn push_all(&self, hosts: &[String]) {
-        if let Err(why) = self.ensure(None).await {
+        if let Err(why) = self.push_to(None, false).await {
             tracing::warn!(%why, "the supervisor fence was not pushed to this machine's daemon");
         }
         for host in hosts {
-            if let Err(why) = self.ensure(Some(host)).await {
+            if let Err(why) = self.push_to(Some(host), false).await {
                 tracing::warn!(host = %host, %why, "the supervisor fence was not pushed to a paired host; its bindings wait");
             }
         }
     }
 
-    /// Hosts whose fence push failed and why (`None`: this machine's daemon).
+    /// Hosts a dispatch is waiting on because their fence push failed, and why (`None`: this
+    /// machine's daemon).
     pub fn unreachable_hosts(&self) -> Vec<(Option<String>, String)> {
         self.unreachable
             .lock()

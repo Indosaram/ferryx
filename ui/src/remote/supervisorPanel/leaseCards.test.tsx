@@ -172,14 +172,28 @@ describe("supervisor lease cards", () => {
     expect(unmappedHostsText(["host-9"])).toBe("a computer (host-9)");
   });
 
-  it("warns about dropped observations and a blocked takeover on a standby", () => {
-    const snap = standbyHub({ observeDropped: 2, promotionBlockReason: "this machine has no checkpoint; the lease records cp-9" });
+  it("keeps a healthy standby quiet: a live holder's lease and the dropped-update history are no warning", () => {
+    const snap = standbyHub({
+      observeDropped: 2,
+      holderView: { reachedAtMs: 1, error: null },
+      promotionBlockReason: "this machine's checkpoint cp-1 is stale; the lease records cp-9",
+      promotionBlockCode: "CHECKPOINT_STALE",
+    });
+    renderLease([machine({ machineId: "laptop", label: "Laptop", snapshot: snap })]);
+    expect(screen.queryByTestId("supervisor-lease-notice")).toBeNull();
+  });
+
+  it("warns about a blocked takeover on a standby that cannot read the holder", () => {
+    const snap = standbyHub({
+      observeDropped: 2,
+      holderView: { reachedAtMs: 1, error: { code: "HOST_UNAVAILABLE", message: "offline" } },
+      promotionBlockReason: "this machine has no checkpoint; the lease records cp-9",
+    });
     renderLease([machine({ machineId: "laptop", label: "Laptop", snapshot: snap })]);
     const notices = screen.getAllByTestId("supervisor-lease-notice");
-    expect(notices.map((notice) => notice.dataset.kind)).toEqual(["observe-dropped", "promotion-blocked"]);
-    expect(notices[0]).toHaveTextContent("Laptop dropped 2 pane updates");
-    expect(notices[1]).toHaveTextContent("this machine has no checkpoint; the lease records cp-9");
-    expect(notices[1]).toHaveTextContent('Run "ferryx hub move-here" on the machine that should take over.');
+    expect(notices.map((notice) => notice.dataset.kind)).toEqual(["promotion-blocked"]);
+    expect(notices[0]).toHaveTextContent("this machine has no checkpoint; the lease records cp-9");
+    expect(notices[0]).toHaveTextContent('Run "ferryx hub move-here" on the machine that should take over.');
   });
 
   it("suppresses HUB_STOPPED, unpaired observe-dropped, and unnamed account machine count noise", () => {

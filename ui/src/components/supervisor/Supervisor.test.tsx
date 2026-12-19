@@ -149,14 +149,36 @@ describe("StandbyCard", () => {
     expect(screen.queryByTestId("supervisor-lease-notice")).toBeNull();
   });
 
-  it("warns on a standby about dropped observations and why it will not take over", () => {
-    render(<StandbyCard hub={standbyHub({ observeDropped: 1, promotionBlockReason: "this machine has no checkpoint; the lease records cp-9" })} here="This computer" />);
+  it("warns on a standby that cannot read the holder why it will not take over, and never about dropped-update history", () => {
+    render(
+      <StandbyCard
+        hub={standbyHub({
+          observeDropped: 1,
+          holderView: { reachedAtMs: null, error: { code: "HOST_UNAVAILABLE", message: "offline" } },
+          promotionBlockReason: "this machine has no checkpoint; the lease records cp-9",
+        })}
+        here="This computer"
+      />,
+    );
     const notices = screen.getAllByTestId("supervisor-lease-notice");
-    expect(notices.map((notice) => notice.dataset.kind)).toEqual(["observe-dropped", "promotion-blocked"]);
-    expect(notices[0]?.textContent).toBe("This computer dropped 1 pane update because no paired supervisor took it.");
+    expect(notices.map((notice) => notice.dataset.kind)).toEqual(["promotion-blocked"]);
     // A blocked takeover names the one manual path: the CLI on the machine that should take over.
-    expect(notices[1]?.textContent).toContain("this machine has no checkpoint; the lease records cp-9");
-    expect(notices[1]?.textContent).toContain('Run "ferryx hub move-here" on the machine that should take over.');
+    expect(notices[0]?.textContent).toContain("this machine has no checkpoint; the lease records cp-9");
+    expect(notices[0]?.textContent).toContain('Run "ferryx hub move-here" on the machine that should take over.');
+  });
+
+  it("says nothing about a takeover while the holder answers and keeps its lease", () => {
+    render(
+      <StandbyCard
+        hub={standbyHub({
+          holderView: { reachedAtMs: 1, error: null },
+          promotionBlockCode: "LEASE_HELD",
+          promotionBlockReason: "Studio still holds the supervisor lease",
+        })}
+        here="This computer"
+      />,
+    );
+    expect(screen.queryByTestId("supervisor-lease-notice")).toBeNull();
   });
 });
 
@@ -196,7 +218,7 @@ describe("SupervisorPanelHost supervisor lease", () => {
     host();
     const notice = await screen.findByTestId("supervisor-lease-notice");
     expect(notice.dataset.kind).toBe("unreachable-hosts");
-    expect(notice.textContent).toBe("The supervisor cannot reach Laptop, Desk. Sessions there wait until it is reachable again.");
+    expect(notice.textContent).toBe("The supervisor cannot reach Laptop and Desk. Sessions there wait until they are reachable again.");
     expect(screen.queryByTestId("supervisor-standby")).toBeNull();
     expect(await screen.findByRole("region", { name: "Supervisor setup" })).toBeTruthy();
   });

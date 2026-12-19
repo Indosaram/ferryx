@@ -1,15 +1,17 @@
 // Supervisor chat on the phone and the wide remote: the shared chat surface over a client routed
 // to the lease holder (or, with the holder unreachable, to the first reachable standby that
-// queues sends), a passive pill naming where chat runs, the latest runtime stamp, and sheets for
-// the read-only harness list, the synced memory and a thread's folded children. There is no
-// control here that moves the supervisor; `ferryx hub move-here` stays the only way.
+// queues sends), and sheets for the read-only harness list, the synced memory and a thread's
+// folded children. The wide remote names where chat runs in a passive pill with the latest
+// runtime stamp; the phone screen is only the chat, so there that news is a supervisor message.
+// There is no control here that moves the supervisor; `ferryx hub move-here` stays the only way.
 import { Brain, Cpu, GitBranch } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
 import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPill";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { SyncedMemoryDrawer } from "../../components/supervisorChat/SyncedMemoryDrawer";
+import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { FoldedChildSummary, HarnessView, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
@@ -41,8 +43,6 @@ export type PhoneChatPanelProps = {
   readonly variant: "phone" | "wide";
   /** Supervisor events drawn in the conversation (questions, live handling, automatic actions). */
   readonly feed?: readonly ChatFeedEntry[];
-  /** Notices under the thread's top bar. */
-  readonly banner?: ReactNode;
   /** Extra composer controls beside Send (the voice button). */
   readonly composerActions?: ReactNode;
   /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
@@ -91,7 +91,7 @@ function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChat
   return <PhoneChatView {...props} routing={routing} />;
 }
 
-function PhoneChatView({ threadId, variant, feed, banner, composerActions, fill = false, nowMs, routing }: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
+function PhoneChatView({ threadId, variant, feed, composerActions, fill = false, nowMs, routing }: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
   const { client } = routing;
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId ?? null);
   const [sheet, setSheet] = useState<Sheet | null>(null);
@@ -150,6 +150,35 @@ function PhoneChatView({ threadId, variant, feed, banner, composerActions, fill 
     if (!open) setSheet(null);
   };
   const holderLabel = routing.holder?.label ?? "your supervisor's computer";
+  const harnessButton = (
+    <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={() => setSheet("harnesses")} className={cn(SHEET_BUTTON, fill && "bg-transparent px-2 text-chat-foreground-secondary")}>
+      <Cpu aria-hidden className="size-4" />
+    </button>
+  );
+  // The phone screen is only the chat: where sends wait while the holder is away is a message.
+  const routeText = chatRouteText(routing);
+  const routeMessage = routing.queueMachine
+    ? `I can't reach ${holderLabel} right now. Messages you send wait on ${routing.queueMachine.label}${routing.queued > 0 ? ` (${routing.queued} queued)` : ""} and reach me when it's back.`
+    : `I can't reach ${holderLabel} right now. New chats wait until it's back.`;
+  const routeSeenAt = useRef<{ text: string; atMs: number } | null>(null);
+  if (fill && !routing.holderReachable && routeSeenAt.current?.text !== routeMessage) {
+    routeSeenAt.current = { text: routeMessage, atMs: nowMs ?? Date.now() };
+  }
+  const routeNotice: ChatFeedEntry | null =
+    fill && !routing.holderReachable && routeSeenAt.current
+      ? {
+          key: "route",
+          atMs: routeSeenAt.current.atMs,
+          open: true,
+          node: (
+            <SupervisorEvent touch label="heads up" tone="warning" atMs={routeSeenAt.current.atMs}>
+              <p role="status" data-testid="phone-chat-route" data-reachable="false" className="text-phone-body text-chat-foreground">
+                {routeMessage}
+              </p>
+            </SupervisorEvent>
+          ),
+        }
+      : null;
 
   return (
     <section
@@ -160,9 +189,7 @@ function PhoneChatView({ threadId, variant, feed, banner, composerActions, fill 
     >
       <div className={cn("flex min-w-0 flex-wrap items-center gap-2", fill && "hidden")}>
         <h2 className="min-w-0 flex-1 truncate px-1 text-phone-title font-semibold text-chat-foreground">Chat</h2>
-        <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={() => setSheet("harnesses")} className={SHEET_BUTTON}>
-          <Cpu aria-hidden className="size-4" />
-        </button>
+        {fill ? null : harnessButton}
         <button type="button" data-testid="phone-chat-open-memory" aria-label="Memory" onClick={() => setSheet("memory")} className={SHEET_BUTTON}>
           <Brain aria-hidden className="size-4" />
         </button>
@@ -179,26 +206,23 @@ function PhoneChatView({ threadId, variant, feed, banner, composerActions, fill 
           </button>
         ) : null}
       </div>
-      <div className={cn("flex min-w-0 flex-wrap items-center gap-2 px-1", fill && "px-4 pb-1")}>
-        <span
-          role="status"
-          data-testid="phone-chat-route"
-          data-reachable={routing.holderReachable ? "true" : "false"}
-          className="inline-flex min-h-7 max-w-full items-center truncate rounded-full bg-chat-surface-raised px-2.5 text-phone-label text-chat-foreground-secondary"
-        >
-          {chatRouteText(routing)}
-        </span>
-        {fill ? (
-          <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={() => setSheet("harnesses")} className={cn(SHEET_BUTTON, "ml-auto bg-transparent px-2 text-chat-foreground-secondary")}>
-            <Cpu aria-hidden className="size-4" />
-          </button>
-        ) : null}
-        {stamp && !fill ? (
-          <span data-testid="phone-chat-stamp" className="min-w-0 max-w-full">
-            <RuntimeStampPill stamp={stamp.stamp} durationMs={stamp.durationMs} compact />
+      {fill ? null : (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 px-1">
+          <span
+            role="status"
+            data-testid="phone-chat-route"
+            data-reachable={routing.holderReachable ? "true" : "false"}
+            className="inline-flex min-h-7 max-w-full items-center truncate rounded-full bg-chat-surface-raised px-2.5 text-phone-label text-chat-foreground-secondary"
+          >
+            {routeText}
           </span>
-        ) : null}
-      </div>
+          {stamp ? (
+            <span data-testid="phone-chat-stamp" className="min-w-0 max-w-full">
+              <RuntimeStampPill stamp={stamp.stamp} durationMs={stamp.durationMs} compact />
+            </span>
+          ) : null}
+        </div>
+      )}
       <SupervisorChatSurface
         client={client}
         variant="mobile"
@@ -206,8 +230,8 @@ function PhoneChatView({ threadId, variant, feed, banner, composerActions, fill 
         onThreadChange={setActiveThreadId}
         holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. New threads wait until it's back.`}
         queueMachineLabel={routing.queueMachine?.label ?? null}
-        feed={feed}
-        banner={banner}
+        feed={routeNotice ? [...(feed ?? []), routeNotice] : feed}
+        headerActions={fill ? harnessButton : undefined}
         composerActions={composerActions}
         nowMs={nowMs}
         className={fill ? "min-h-0 flex-1" : undefined}

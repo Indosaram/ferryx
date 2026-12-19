@@ -257,7 +257,7 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
   it("suppresses the setup card and zero-session subtitle when standby already accounts for the offline holder", () => {
     renderHome({
       state: { kind: "ready", snapshot: { ...panelSnapshotFixture, setupRequired: true } },
-      lease: <div data-testid="standby-lease-stub">Standby</div>,
+      notices: [{ key: "unpaired:laptop", body: <p data-testid="standby-lease-stub">Standby</p> }],
       suppressSetupCard: true,
     });
     expect(screen.getByTestId("standby-lease-stub")).toBeInTheDocument();
@@ -291,7 +291,7 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(onSelectTab).toHaveBeenCalledWith("worktrees");
   });
 
-  it("shows supervisor chat on home, opens a deep-linked thread and names the holder, with no move control", async () => {
+  it("shows only the supervisor chat on home, opens a deep-linked thread, with no route chip and no move control", async () => {
     const holder = fakeMachine("mach-holder", "Studio", {
       "GET /api/v1/supervisor/chat/threads/thr-123": () => json(200, { thread: THREAD, turns: [], children: [] }),
     });
@@ -299,12 +299,32 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     const panel = screen.getByTestId("phone-chat-panel");
     expect(panel).toHaveAttribute("data-variant", "phone");
     expect(within(panel).getByTestId("chat-surface")).toHaveAttribute("data-thread", "thr-123");
-    expect(within(panel).getByTestId("phone-chat-route")).toHaveTextContent("Running on Studio");
+    expect(within(panel).queryByTestId("phone-chat-route")).toBeNull();
     for (const button of within(panel).getAllByRole("button")) {
       expect(button.className).toMatch(/min-h-11/);
     }
     expect(screen.queryByRole("button", { name: /move/i })).toBeNull();
     await waitFor(() => expect(holder.requests).toContain("GET /api/v1/supervisor/chat/threads/thr-123"));
+  });
+
+  it("tells a panel read error as a supervisor message with Try again when the chat owns the screen", () => {
+    const onRefresh = vi.fn();
+    renderHome({
+      state: { kind: "error", message: "Couldn't read the supervisor panel." },
+      onRefresh,
+      chat: chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder"),
+      notices: [{ key: "holder-unreachable:mach-holder", tone: "warning", body: <p>I run on Studio, and it is offline right now.</p> }],
+    });
+    expect(screen.queryByTestId("phone-panel-error")).toBeNull();
+    const log = screen.getByRole("log", { name: "Supervisor messages" });
+    const messages = within(log).getAllByTestId("chat-feed-event");
+    expect(messages.map((message) => within(message).getByTestId("supervisor-notice").dataset.notice)).toEqual([
+      "holder-unreachable:mach-holder",
+      "panel-error:Couldn't read the supervisor panel.",
+    ]);
+    expect(messages[1]).toHaveTextContent("Couldn't read the supervisor panel.");
+    fireEvent.click(within(messages[1]!).getByRole("button", { name: "Try again" }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 
   it("shows supervisor chat in the wide panel with the deep-linked thread", () => {

@@ -24,6 +24,20 @@ export function isOpaqueMachineId(value: string): boolean {
 }
 
 /**
+ * The account machine id a relay host URL names (`https://relay/host/<machine>`, also behind an
+ * `unmapped:` key); null for anything else.
+ */
+export function relayHostMachineId(value: string): string | null {
+  const match = /^(?:unmapped:)?[a-z][a-z0-9+.-]*:\/\/[^/]+(?:\/[^?#]*)?\/host\/([^/?#]+)/i.exec(value.trim());
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]!) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The machine's own name when it has one, then a readable id; otherwise its kind and the first
  * characters of its id ("Linux computer bb0c"), so two unnamed machines still read apart.
  */

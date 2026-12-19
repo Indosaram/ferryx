@@ -349,13 +349,9 @@ async fn a_host_that_refuses_the_fence_keeps_its_bindings_undispatched() {
     let dispatcher = dispatcher(&pool, control.clone()).with_fence_gate(gate.clone());
 
     gate.push_on_start().await;
-    assert_eq!(
-        gate.unreachable_hosts()
-            .into_iter()
-            .map(|(host, _)| host)
-            .collect::<Vec<_>>(),
-        vec![Some(PAIRED.to_owned())],
-        "status lists the host the fence did not reach"
+    assert!(
+        gate.unreachable_hosts().is_empty(),
+        "a host nothing is waiting on is not listed"
     );
     assert_eq!(
         dispatcher.drain().await,
@@ -363,6 +359,14 @@ async fn a_host_that_refuses_the_fence_keeps_its_bindings_undispatched() {
             request_id: request_id.clone(),
             code: SUPERVISOR_FENCE_PENDING.into(),
         }]
+    );
+    assert_eq!(
+        gate.unreachable_hosts()
+            .into_iter()
+            .map(|(host, _)| host)
+            .collect::<Vec<_>>(),
+        vec![Some(PAIRED.to_owned())],
+        "status lists the host a dispatch waits on"
     );
     assert!(
         sends(&control).is_empty(),

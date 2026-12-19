@@ -35,6 +35,33 @@ pub(crate) async fn paired_host_views() -> Vec<crate::paired_host::inventory::Ho
     }
 }
 
+/// Maps the host ids an earlier import left unmapped that this machine can map now (its own
+/// relay URL, a computer paired since), and lifts the holds on goals whose hosts are all mapped.
+/// Runs once when the hub opens; does nothing while no host id is unmapped.
+pub(crate) async fn remap_unmapped_hosts(pool: ferryx_hub::goals::SqlitePool) {
+    if ferryx_hub::control::unmapped_hosts(&pool).await.is_empty() {
+        return;
+    }
+    let own = crate::hub_runtime::lease_machine_id().await;
+    let paired: Vec<_> = paired_host_views()
+        .await
+        .into_iter()
+        .map(|host| ferryx_hub::checkpoint::PairedHostMapping {
+            host_id: host.host_id,
+            machine_id: host.machine_id,
+        })
+        .collect();
+    let now = crate::hub_runtime::unix_now() as i64;
+    match ferryx_hub::checkpoint_import::map_host_ids(&pool, &own, &paired, now).await {
+        Ok(mapping) => tracing::info!(
+            still_unmapped = mapping.unmapped_hosts.len(),
+            restored = mapping.restored_goals.len(),
+            "unmapped supervisor host ids remapped"
+        ),
+        Err(error) => tracing::warn!(%error, "unmapped supervisor host ids were not remapped"),
+    }
+}
+
 /// One request to the paired host on a machine over the shared end-to-end encrypted session:
 /// [`crate::paired_host::client::supervisor_secure_request`] in production.
 #[async_trait]
