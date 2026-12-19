@@ -4501,9 +4501,12 @@ pub fn install_service(runtime: &tokio::runtime::Runtime) -> ServiceReport {
 
 /// `service status`: read-only.
 pub fn service_status(runtime: &tokio::runtime::Runtime) -> ServiceReport {
+    service_status_with_pid(runtime, answering_daemon_pid(runtime))
+}
+
+fn service_status_with_pid(runtime: &tokio::runtime::Runtime, pid: Option<u32>) -> ServiceReport {
     let supported = crate::daemon::supervisor::supported();
     let unit = supported && crate::daemon::supervisor::installed();
-    let pid = answering_daemon_pid(runtime);
     let (tcc_identity, tcc_warning) = if unit || pid.is_some() {
         macos_service_tcc_report(runtime, pid)
     } else {
@@ -4708,8 +4711,7 @@ pub fn restart_service(runtime: &tokio::runtime::Runtime) -> Result<ServiceRepor
             HANDOVER_RESULT_WINDOW,
         )) {
             Ok(new_pid) => {
-                let mut report = service_status(runtime);
-                report.pid = Some(new_pid);
+                let mut report = service_status_with_pid(runtime, Some(new_pid));
                 report.reason = Some(format!(
                     "rolling handover completed (pid {previous_pid} -> {new_pid}, generation {generation_key})"
                 ));

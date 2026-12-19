@@ -2819,11 +2819,23 @@ pub(crate) fn handover_retry_delay(
     }
 }
 
-/// Whether the control endpoint in `runtime_dir` answers Hello as `generation_key` (the requested
-/// generation took over). Any failure to ask, bounded at 2 s, is false.
-async fn control_reports_generation(runtime_dir: &Path, generation_key: &str) -> bool {
+/// Upper bound on a single control-v1 `Hello` probe so a stalled socket during predecessor
+/// shutdown cannot hang handover polling past its deadline.
+const CONTROL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const HANDOVER_POLL_INITIAL: Duration = Duration::from_millis(25);
+const HANDOVER_POLL_MAX: Duration = Duration::from_millis(250);
+
+/// Connects to `control-v1` in `runtime_dir` and sends `Hello`, bounded by `timeout`.
+/// Any connect, protocol, or timeout error returns `None` so callers can keep polling.
+async fn probe_control_hello(
+    runtime_dir: &Path,
+    timeout: Duration,
+) -> Option<crate::daemon::control::HelloReply> {
     use crate::daemon::control::{self, ControlConnection, ControlReply, ControlRequest};
-    let hello = tokio::time::timeout(Duration::from_secs(2), async {
+    if timeout.is_zero() {
+        return None;
+    }
+    let reply = tokio::time::timeout(timeout, async {
         match control::connect(runtime_dir).await {
             Ok(ControlConnection::Connected(mut client)) => {
                 client.call(&ControlRequest::Hello).await.ok()
@@ -2831,17 +2843,43 @@ async fn control_reports_generation(runtime_dir: &Path, generation_key: &str) ->
             _ => None,
         }
     })
-    .await;
-    matches!(
-        hello,
-        Ok(Some(ControlReply::Hello(hello))) if hello.generation_key.as_deref() == Some(generation_key)
-    )
+    .await
+    .ok()
+    .flatten();
+    match reply {
+        Some(ControlReply::Hello(hello)) => Some(hello),
+        _ => None,
+    }
+}
+
+/// Whether the control endpoint in `runtime_dir` answers Hello as `generation_key`.
+async fn control_reports_generation(runtime_dir: &Path, generation_key: &str) -> bool {
+    probe_control_hello(runtime_dir, CONTROL_PROBE_TIMEOUT)
+        .await
+        .is_some_and(|hello| hello.generation_key.as_deref() == Some(generation_key))
+}
+
+/// Checks for a recorded handover abort code without per-poll heap allocations.
+async fn take_handover_abort_code(
+    runtime_dir: &std::sync::Arc<Path>,
+    generation_key: &std::sync::Arc<str>,
+    requested_at_unix_ms: u64,
+) -> Result<Option<String>, IpcError> {
+    let dir = std::sync::Arc::clone(runtime_dir);
+    let key = std::sync::Arc::clone(generation_key);
+    crate::ipc::run_blocking(move || {
+        Ok(
+            crate::daemon::handover_request::take_outcome(&dir, &key, requested_at_unix_ms)
+                .map(|outcome| outcome.code),
+        )
+    })
+    .await
 }
 
 /// Watches an accepted handover until either the candidate records an abort outcome or the
-/// control endpoint answers from a successor PID (`pid != previous_pid`). Unlike
-/// [`await_handover_result`], this also handles same-generation restarts where `generation_key`
-/// is unchanged.
+/// control endpoint answers from a successor PID (`pid != previous_pid`) whose generation key
+/// matches (or is unset). Unlike [`await_handover_result`], this also handles same-generation
+/// restarts where `generation_key` is unchanged.
 pub(crate) async fn await_handover_takeover(
     runtime_dir: &Path,
     generation_key: &str,
@@ -2849,39 +2887,40 @@ pub(crate) async fn await_handover_takeover(
     requested_at_unix_ms: u64,
     window: Duration,
 ) -> Result<u32, HandoverResult> {
-    use crate::daemon::control::{self, ControlConnection, ControlReply, ControlRequest};
-
     let deadline = tokio::time::Instant::now() + window;
+    let shared_dir: std::sync::Arc<Path> = std::sync::Arc::from(runtime_dir);
+    let shared_key: std::sync::Arc<str> = std::sync::Arc::from(generation_key);
+    let mut poll_delay = HANDOVER_POLL_INITIAL;
+
     loop {
-        let dir = runtime_dir.to_path_buf();
-        let key = generation_key.to_string();
-        let recorded = crate::ipc::run_blocking(move || {
-            Ok(crate::daemon::handover_request::take_outcome(
-                &dir,
-                &key,
-                requested_at_unix_ms,
-            ))
-        })
-        .await;
-        if let Ok(Some(outcome)) = recorded {
-            return Err(HandoverResult::Aborted(outcome.code));
+        match take_handover_abort_code(&shared_dir, &shared_key, requested_at_unix_ms).await {
+            Ok(Some(code)) => return Err(HandoverResult::Aborted(code)),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "Could not read the handover outcome"),
         }
-        if let Ok(ControlConnection::Connected(mut client)) = control::connect(runtime_dir).await {
-            if let Ok(ControlReply::Hello(hello)) = client.call(&ControlRequest::Hello).await {
-                if hello.pid != 0 && hello.pid != previous_pid {
-                    return Ok(hello.pid);
-                }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(hello) =
+            probe_control_hello(runtime_dir, remaining.min(CONTROL_PROBE_TIMEOUT)).await
+        {
+            let generation_matches = hello
+                .generation_key
+                .as_deref()
+                .is_none_or(|key| key == generation_key);
+            if hello.pid != 0 && hello.pid != previous_pid && generation_matches {
+                return Ok(hello.pid);
             }
         }
-        if tokio::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             return Err(HandoverResult::Unknown);
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(poll_delay.min(remaining)).await;
+        poll_delay = (poll_delay * 2).min(HANDOVER_POLL_MAX);
     }
 }
 
 /// Watches an accepted RequestUpgrade until the candidate recorded an outcome or the control
-/// endpoint answers as `generation_key`, polling once a second for at most `window`.
+/// endpoint answers as `generation_key`, polling with adaptive backoff for at most `window`.
 pub(crate) async fn await_handover_result(
     runtime_dir: &Path,
     generation_key: &str,
@@ -2889,29 +2928,30 @@ pub(crate) async fn await_handover_result(
     window: Duration,
 ) -> HandoverResult {
     let deadline = tokio::time::Instant::now() + window;
+    let shared_dir: std::sync::Arc<Path> = std::sync::Arc::from(runtime_dir);
+    let shared_key: std::sync::Arc<str> = std::sync::Arc::from(generation_key);
+    let mut poll_delay = Duration::from_millis(50);
+
     loop {
-        let dir = runtime_dir.to_path_buf();
-        let key = generation_key.to_string();
-        let recorded = crate::ipc::run_blocking(move || {
-            Ok(crate::daemon::handover_request::take_outcome(
-                &dir,
-                &key,
-                requested_at_unix_ms,
-            ))
-        })
-        .await;
-        match recorded {
-            Ok(Some(outcome)) => return HandoverResult::Aborted(outcome.code),
+        match take_handover_abort_code(&shared_dir, &shared_key, requested_at_unix_ms).await {
+            Ok(Some(code)) => return HandoverResult::Aborted(code),
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, "Could not read the handover outcome"),
         }
-        if control_reports_generation(runtime_dir, generation_key).await {
-            return HandoverResult::TookOver;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(hello) =
+            probe_control_hello(runtime_dir, remaining.min(CONTROL_PROBE_TIMEOUT)).await
+        {
+            if hello.generation_key.as_deref() == Some(generation_key) {
+                return HandoverResult::TookOver;
+            }
         }
-        if tokio::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             return HandoverResult::Unknown;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(poll_delay.min(remaining)).await;
+        poll_delay = (poll_delay * 2).min(Duration::from_millis(500));
     }
 }
 
@@ -3147,6 +3187,100 @@ mod control_upgrade_route_tests {
             .unwrap()
             .unwrap();
         assert_eq!(ops, vec!["Hello".to_string()]);
+    }
+
+    /// `await_handover_takeover` detects a successor PID quickly even when `generation_key` is
+    /// unchanged (same-generation restart), while ignoring replies from `previous_pid` or an
+    /// unrelated generation.
+    #[tokio::test]
+    async fn await_handover_takeover_detects_successor_pid_for_same_generation() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(
+            dir.path().join(crate::daemon::control::CONTROL_SOCKET_FILE),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let replies = [
+                // 1. Predecessor still answering
+                (1001u32, Some("gen-same".to_string())),
+                // 2. Unrelated generation must not satisfy the wait
+                (2002u32, Some("gen-other".to_string())),
+                // 3. Real successor with matching generation_key
+                (3003u32, Some("gen-same".to_string())),
+            ];
+            for (pid, generation_key) in replies {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = tokio::io::BufReader::new(read).lines();
+                if let Ok(Some(line)) = lines.next_line().await {
+                    let _ = crate::daemon::control::decode_request(&line).unwrap();
+                    let mut h = hello(&["Hello", "RequestUpgrade", "handover-v1"]);
+                    h.pid = pid;
+                    h.generation_key = generation_key;
+                    let reply = crate::daemon::control::ControlReply::Hello(h);
+                    let frame = crate::daemon::control::to_line(
+                        &crate::daemon::control::encode_reply(&reply),
+                    );
+                    write.write_all(frame.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let new_pid = await_handover_takeover(
+            dir.path(),
+            "gen-same",
+            1001,
+            u64::MAX,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("successor PID should be detected");
+        assert_eq!(new_pid, 3003);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "adaptive polling should detect fast takeover well under 500ms (took {:?})",
+            started.elapsed()
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// `await_handover_takeover` respects its deadline and returns `Unknown` when no successor
+    /// ever takes over (including when a control socket stalls without replying).
+    #[tokio::test]
+    async fn await_handover_takeover_respects_deadline_on_stalled_control_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(
+            dir.path().join(crate::daemon::control::CONTROL_SOCKET_FILE),
+        )
+        .unwrap();
+        let _stall_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let err = await_handover_takeover(
+            dir.path(),
+            "gen-stall",
+            1001,
+            u64::MAX,
+            Duration::from_millis(120),
+        )
+        .await
+        .expect_err("stalled socket must time out");
+        assert_eq!(err, HandoverResult::Unknown);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stalled control probe must be bounded by window deadline (took {:?})",
+            started.elapsed()
+        );
     }
 }
 
