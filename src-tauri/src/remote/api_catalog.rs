@@ -239,6 +239,7 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/cloud/socket", Ticket, "WebSocket: raw forward to the host's RPC socket (machine Control devices)."),
     route("GET", "/api/v1/exec/stream", Ticket, "WebSocket: run one non-interactive command and stream its output (machine Control devices)."),
     route("GET", "/api/v1/tunnel/tcp", Ticket, "WebSocket: TCP port forward from the host (machine Control devices)."),
+    route("GET", "/api/v1/tunnel/ssh", Ticket, "WebSocket: built-in SSHv2 server (shell, exec, sftp, port forwards) for OpenSSH clients (machine Control devices)."),
     // Vault
     route("POST", "/api/v1/vault/join", Device, "Record a pending vault join."),
     route("POST", "/api/v1/vault/join/approve", Device, "Approve a pending vault join."),

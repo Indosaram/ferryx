@@ -672,6 +672,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "dagStreamingV1",
             "execV1",
             "tcp_forward_v1",
+            "ssh_v1",
             "agentControlV1",
             "agentControlRemoteV1",
             "agentControlEpochCursorV1",

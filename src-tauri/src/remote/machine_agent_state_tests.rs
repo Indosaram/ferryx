@@ -1394,7 +1394,7 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
             Duration::from_secs(3), terminal.paired().hold_next_recovery(&id),
         ).await.unwrap();
         let mut recovery = terminal.paired().subscribe_recovery_outcome(&id).unwrap();
-        terminal.paired().get_or_rearm(descriptor, terminal.output_hub().clone(), fixture.paired_service.clone()).unwrap();
+        terminal.paired().get_or_rearm(descriptor, terminal.output_hub().clone(), fixture.paired_service.clone(), None).unwrap();
         tokio::time::timeout(Duration::from_secs(3), recovery_entered).await.unwrap().unwrap();
         let (mut cancelled_recovery_resize, enqueued) = terminal.paired().resize_with_enqueue_receipt(&id, 0, 210, 65);
         tokio::time::timeout(Duration::from_secs(3), async {

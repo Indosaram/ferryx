@@ -6,6 +6,15 @@ use serde::Deserialize;
 use crate::chat::router::ProfileRoute;
 use crate::error::{HubError, Result};
 
+/// Browser bridge settings in hub config (`browser.loopback_allowlist`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserConfig {
+    /// Exact `scheme://host:port` loopback origins allowed for hub browser navigation.
+    #[serde(alias = "loopback_allowlist")]
+    pub loopback_allowlist: Vec<String>,
+}
+
 /// Settings the hub reads from a JSON file plus `FERRYX_HUB_*` and token env vars.
 ///
 /// The importer stays off until `FERRYX_HUB_IMPORT=1`. Discord and voice stay off unless
@@ -56,6 +65,9 @@ pub struct HubConfig {
     /// The owner's IANA time zone (`Asia/Seoul`, `Europe/Paris`): the config-file counterpart of
     /// `FERRYX_HUB_OWNER_TIMEZONE`. The environment and the hub env file win over it.
     pub owner_timezone: Option<String>,
+    /// Browser bridge configuration (`browser.loopback_allowlist`).
+    #[serde(default)]
+    pub browser: BrowserConfig,
 }
 
 impl HubConfig {

@@ -564,15 +564,26 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
     let database = hub_database(&config);
     // Read before a predecessor's hub is stopped below: that stop persists hub_stopped=1.
     let persisted_stop = stored_stop(&database).await;
-    // A predecessor from before 2026.1022.7 keeps its hub through the drain. Stop it over
-    // control.sock; its stop persists hub_stopped=1, so the value read above is put back.
     #[cfg(unix)]
-    if ferryx_hub::lifecycle::preempt_foreign_hub(&ferryx_hub::control::control_socket(&home_dir()))
-        .await
-        .is_some()
-        && !persisted_stop
     {
-        restore_running(&database).await;
+        let control = ferryx_hub::control::control_socket(&home_dir());
+        if crate::daemon::logging::is_handover_successor() {
+            // A predecessor from before 2026.1022.7 keeps its hub through the drain. Stop it over
+            // control.sock; its stop persists hub_stopped=1, so the value read above is put back.
+            if ferryx_hub::lifecycle::preempt_foreign_hub(&control)
+                .await
+                .is_some()
+                && !persisted_stop
+            {
+                restore_running(&database).await;
+            }
+        } else if ferryx_hub::lifecycle::control_socket_answers(&control).await {
+            // Another daemon that shares this HOME (the user's own daemon, seen from a QA or dev
+            // daemon) runs the hub. Only its handover successor may stop it: a stop releases the
+            // supervisor lease, and two hubs on one database would both serve Slack and cron.
+            tracing::warn!(path = %control.display(), "another daemon's hub answers control.sock; this daemon is not its handover successor, so it opens no hub and leaves that one running");
+            return Ok(());
+        }
     }
     // A checkpoint import staged a database that replaces this one: its stop flag is read once
     // the open swapped it in, so such a boot opens the hub.

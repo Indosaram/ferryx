@@ -121,9 +121,8 @@ pub enum HostSpelling {
 
 pub fn spelling(group: &str) -> HostSpelling {
     match group {
-        "agents" | "supervisor" | "browser" | "capabilities" | "exec" | "tunnel" => {
-            HostSpelling::Flag
-        }
+        "agents" | "supervisor" | "browser" | "capabilities" | "exec" | "tunnel" | "ssh"
+        | "ssh-proxy" => HostSpelling::Flag,
         _ => HostSpelling::Unsupported,
     }
 }

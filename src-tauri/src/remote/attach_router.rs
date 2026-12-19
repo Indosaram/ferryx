@@ -105,6 +105,9 @@ async fn serve_direct_attach(socket: axum::extract::ws::WebSocket, deps: Arc<Att
 }
 
 /// Bridges axum's websocket into the byte-stream shape the shared attach handshake needs.
+/// The largest WebSocket message one `poll_write` sends, the relay mux segment size.
+const MAX_WRITE_MESSAGE: usize = 32 * 1024;
+
 pub(crate) struct AxumWebSocketStream {
     socket: axum::extract::ws::WebSocket,
     read_buffer: Vec<u8>,
@@ -174,6 +177,9 @@ impl AsyncWrite for AxumWebSocketStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(std::io::Error::other(error))),
             Poll::Ready(Ok(())) => {
+                // One message per write must fit an end-to-end attach frame (MAX_ATTACH_FRAME);
+                // a writer that flushes a large buffer at once (russh) gets a partial write.
+                let data = &data[..data.len().min(MAX_WRITE_MESSAGE)];
                 match Pin::new(&mut self.socket)
                     .start_send(axum::extract::ws::Message::Binary(data.to_vec().into()))
                 {

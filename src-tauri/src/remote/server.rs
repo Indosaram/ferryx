@@ -415,6 +415,7 @@ fn valid_socket_target(target: &str) -> bool {
         || target == super::exec_api::EXEC_SOCKET_TARGET
         || target == super::tcp_forward::TCP_FORWARD_TARGET
         || target == super::tcp_forward::PREVIEW_FORWARD_TARGET
+        || target == super::ssh_server::SSH_TARGET
 }
 
 /// Mints a single-use ticket for one WebSocket upgrade.
@@ -6440,6 +6441,7 @@ fn gateway_capability_names(
         capabilities.push(super::cloud_socket::SOCKET_FORWARD_CAPABILITY);
         capabilities.push(super::exec_api::EXEC_CAPABILITY);
         capabilities.push(super::tcp_forward::TCP_FORWARD_CAPABILITY);
+        capabilities.push(super::ssh_server::SSH_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
@@ -6607,6 +6609,7 @@ mod gateway_capability_name_tests {
         let names = gateway_capability_names(true, true, true, true, false, false);
         assert!(names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
         assert!(names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
+        assert!(names.contains(&crate::remote::ssh_server::SSH_CAPABILITY));
     }
 
     #[test]
@@ -6646,6 +6649,7 @@ mod gateway_capability_name_tests {
         let names = gateway_capability_names(true, true, false, true, false, false);
         assert!(!names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
         assert!(!names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
+        assert!(!names.contains(&crate::remote::ssh_server::SSH_CAPABILITY));
     }
 }
 
@@ -15475,6 +15479,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/tunnel/tcp",
             get(super::tcp_forward::ws_tcp_forward_handler),
         )
+        .route("/api/v1/tunnel/ssh", get(super::ssh_server::ws_ssh_handler))
         // Team-machine routes. Each is listed in `relay_server::E2E_ONLY_ROUTES`, so the relay's
         // plaintext proxy never forwards it and it is reachable only inside a paired E2E channel
         // or on this host's own listeners.
@@ -22025,6 +22030,7 @@ mod tests {
             crate::remote::dag_api::DAG_SOCKET_TARGET,
             crate::remote::exec_api::EXEC_SOCKET_TARGET,
             crate::remote::tcp_forward::TCP_FORWARD_TARGET,
+            crate::remote::ssh_server::SSH_TARGET,
             crate::remote::cloud_socket::SOCKET_FORWARD_TARGET,
         ] {
             let ticket = socket_ticket(target).await;

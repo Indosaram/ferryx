@@ -14,6 +14,13 @@ import { sessionTriageChips, type SessionTriageChips } from "../../lib/superviso
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { SupervisorRunState, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import type { VoiceCallPort } from "../../lib/voiceCall";
+import { AutomationsPanel } from "../automations/AutomationsPanel";
+import type { CronClient } from "../automations/cronClient";
+import {
+  DEFAULT_SUPERVISOR_WORKSPACE_SECTION,
+  SUPERVISOR_WORKSPACE_SECTIONS,
+  type SupervisorWorkspaceSection,
+} from "../sidebar/sidebarSupervisor";
 import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../supervisorChat/SupervisorChatSurface";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
@@ -186,6 +193,10 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly readOnly?: boolean;
   /** False while the workspace is hidden: its window-level shortcuts stand down. */
   readonly visible?: boolean;
+  /** Initial workspace section ("overview" or "automations"). */
+  readonly initialSection?: SupervisorWorkspaceSection;
+  /** Optional cron client override for the Automations section. */
+  readonly cronClient?: CronClient;
   /** Supervisor chat through this computer's daemon; omitted, no chat section. */
   readonly chat?: {
     readonly client: SupervisorChatClient;
@@ -239,8 +250,11 @@ export function DesktopSupervisorWorkspace({
   menuItems = [],
   readOnly = false,
   visible = true,
+  initialSection = DEFAULT_SUPERVISOR_WORKSPACE_SECTION,
+  cronClient,
   chat,
 }: DesktopSupervisorWorkspaceProps) {
+  const [activeSection, setActiveSection] = useState<SupervisorWorkspaceSection>(initialSection);
   const [filter, setFilter] = useState<SessionFilter>("all");
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [selectedRef, setSelectedRef] = useState<string | null>(null);
@@ -469,7 +483,37 @@ export function DesktopSupervisorWorkspace({
     ) : null;
 
 
-  if (chat && snapshot && view && !snapshot.setupRequired && !standby) {
+  const sectionTabs = (
+    <div
+      role="tablist"
+      aria-label="Supervisor workspace sections"
+      className="flex shrink-0 items-center gap-0.5 rounded-md border border-border bg-card/60 p-0.5"
+    >
+      {SUPERVISOR_WORKSPACE_SECTIONS.map((section) => {
+        const selectedTab = activeSection === section.id;
+        return (
+          <button
+            key={section.id}
+            type="button"
+            role="tab"
+            aria-selected={selectedTab}
+            data-testid={`supervisor-section-tab-${section.id}`}
+            onClick={() => setActiveSection(section.id)}
+            className={cn(
+              "inline-flex h-6 items-center rounded px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              selectedTab
+                ? "bg-accent font-medium text-foreground"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {section.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  if (chat && snapshot && view && !snapshot.setupRequired && !standby && activeSection !== "automations") {
     const undo = (id: number) => {
       const entry = view.log.all.find((line) => line.id === id);
       void feedback.report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
@@ -638,6 +682,7 @@ export function DesktopSupervisorWorkspace({
 
     const headerActions = (
       <>
+        {sectionTabs}
         {!readOnly ? (
           <SupervisorCallButton
             variant="icon"
@@ -816,6 +861,7 @@ export function DesktopSupervisorWorkspace({
           </button>
           )}
           <h1 className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
+          {sectionTabs}
           {status ? (
             <span
               data-testid="supervisor-connection"
@@ -871,7 +917,14 @@ export function DesktopSupervisorWorkspace({
 
         {holder}
 
-        {standby ? (
+        {activeSection === "automations" ? (
+          <div
+            data-testid="supervisor-automations-view"
+            className="min-h-0 flex-1 overflow-y-auto px-5 py-4 scrollbar-sleek"
+          >
+            <AutomationsPanel client={cronClient} className="mx-auto max-w-4xl" />
+          </div>
+        ) : standby ? (
           <div className="flex-1 overflow-y-auto p-6 scrollbar-sleek">
             <div className={cn("max-w-lg", chat && "mx-auto mt-[8vh]")}>{standby}</div>
           </div>

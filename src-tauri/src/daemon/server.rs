@@ -5429,6 +5429,26 @@ pub(crate) fn handover_delivery_verdict(offered: usize, accepted: usize) -> Resu
     ))
 }
 
+/// Rewrite `~/.ferryx/ssh_config` from the saved paired hosts so OpenSSH clients reach every
+/// machine-scope host by alias. A failed read or write leaves the previous file in place. Unit
+/// tests run daemons under the developer's real HOME, so they never write it.
+async fn refresh_ssh_config(paired_hosts: crate::paired_host::service::PairedHostService) {
+    if cfg!(test) {
+        return;
+    }
+    let (Ok(hosts), Some(home)) = (paired_hosts.list().await, dirs::home_dir()) else {
+        return;
+    };
+    let written = crate::ipc::run_blocking(move || {
+        crate::paired_host::ssh_config::sync(&home, &hosts, None)
+            .map_err(crate::ipc::IpcError::internal)
+    })
+    .await;
+    if let Err(error) = written {
+        tracing::warn!("ssh_config refresh failed: {error}");
+    }
+}
+
 /// Publish the saved paired hosts' origins to the gateway's CORS allowlist. A failed read
 /// leaves the previous list in place.
 async fn refresh_cors_saved_host_origins(
@@ -6402,14 +6422,18 @@ impl DaemonServer {
             let cors_lister = paired_hosts.clone();
             let cors_state = Arc::downgrade(&remote_state);
             let inventory_sink_tx = remote_event_tx.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(refresh_ssh_config(cors_lister.clone()));
+            }
             paired_hosts.set_event_sink(Arc::new(move |event| {
-                if let (Ok(runtime), Some(cors_state)) =
-                    (tokio::runtime::Handle::try_current(), cors_state.upgrade())
-                {
-                    runtime.spawn(refresh_cors_saved_host_origins(
-                        cors_lister.clone(),
-                        cors_state,
-                    ));
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(refresh_ssh_config(cors_lister.clone()));
+                    if let Some(cors_state) = cors_state.upgrade() {
+                        runtime.spawn(refresh_cors_saved_host_origins(
+                            cors_lister.clone(),
+                            cors_state,
+                        ));
+                    }
                 }
                 let payload = serde_json::to_value(&event).unwrap_or(serde_json::Value::Null);
                 let _ = inventory_sink_tx.send(DaemonRemoteEvent {
@@ -10193,6 +10217,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::SubscribeDag { .. })
                             | Ok(DaemonRequest::PairedExecAttach { .. })
                             | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
+                            | Ok(DaemonRequest::PairedSshAttach { .. })
                             | Ok(DaemonRequest::SubscribeMail)
                             | Ok(DaemonRequest::SubscribeGrid { .. })
                             | Ok(DaemonRequest::SubscribeMailPassive)
@@ -11149,6 +11174,9 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::Resize { session_id, cols, rows }) if self.serves_paired_here(&session_id) => {
+                    // Recorded like every other desktop resize: it is the size a replacement proxy
+                    // re-asserts and the baseline a departing phone restores this pane to.
+                    self.record_desktop_geometry(&session_id, cols, rows);
                     match self.terminal_service.resize_operation(&session_id, 0, cols, rows) {
                         Ok(pending) => match pending.await {
                             Ok(()) => DaemonResponse::ResizeOk,
@@ -11666,8 +11694,12 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::PairedTerminalReattach { descriptor }) => {
+                    // A replacement proxy re-asserts the size this desktop last gave the pane.
+                    let geometry = crate::remote::machine_protocol::proxy_backend_id(&descriptor.host_id, &descriptor.target)
+                        .ok()
+                        .and_then(|id| self.desktop_geometry(&id));
                     let result = self.terminal_service.paired().get_or_rearm(
-                        descriptor, self.terminal_service.output_hub().clone(), self.paired_hosts.clone(),
+                        descriptor, self.terminal_service.output_hub().clone(), self.paired_hosts.clone(), geometry,
                     );
                     match result {
                         Ok((session_id, generation)) => DaemonResponse::PairedTerminalReattachOk { session_id, generation },
@@ -11939,6 +11971,30 @@ impl DaemonServer {
                                 crate::remote::attach_crypto::WebSocketByteStream::new(forward.socket);
                             let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream).await;
                             drop(forward.lease);
+                            return;
+                        }
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
+                Ok(DaemonRequest::PairedSshAttach { host_id, generation }) => {
+                    match crate::paired_host::client::MachineClient::new()
+                        .attach_ssh(&self.paired_hosts, host_id, generation)
+                        .await
+                    {
+                        Ok(ssh) => {
+                            let mut resp_json =
+                                serde_json::to_string(&DaemonResponse::PairedSshAttachOk).unwrap();
+                            resp_json.push('\n');
+                            if write_half.write_all(resp_json.as_bytes()).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            let mut uds_stream = tokio::io::join(reader.into_inner(), write_half);
+                            let mut ws_stream =
+                                crate::remote::attach_crypto::WebSocketByteStream::new(ssh.socket);
+                            let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream).await;
+                            drop(ssh.lease);
                             return;
                         }
                         Err(error) => DaemonResponse::PairedHostOperationError { error },

@@ -2,6 +2,7 @@ pub mod changes;
 pub mod checkpoint;
 pub mod custody;
 pub mod disk;
+pub mod external_config;
 pub mod git;
 pub mod hydrate;
 pub mod land;

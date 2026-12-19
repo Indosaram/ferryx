@@ -110,6 +110,7 @@ impl DaemonSessionService {
                         descriptor,
                         self.terminal_service.output_hub().clone(),
                         paired_hosts.clone(),
+                        self.desktop_geometry(id),
                     )
                     .map_err(|error| error.code)?;
             }

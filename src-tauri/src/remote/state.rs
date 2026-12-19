@@ -2684,7 +2684,7 @@ where
         })
 }
 
-fn remote_data_dir() -> Option<PathBuf> {
+pub(crate) fn remote_data_dir() -> Option<PathBuf> {
     resolve_remote_data_dir(|variable| std::env::var_os(variable))
 }
 
