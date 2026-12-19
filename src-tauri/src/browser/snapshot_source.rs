@@ -173,9 +173,7 @@ pub trait BrowserSnapshotSource: Send + Sync {
     /// overrides this with its own tab identity and visibility signal; the default does nothing
     /// (a source that does not name its tab cannot tell a card-hidden tab from a shown one).
     /// Never a fixed sleep and never parked past the grace.
-    fn wait_post_approval_reshow<'a>(
-        &'a self,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    fn wait_post_approval_reshow<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {})
     }
 
@@ -436,9 +434,9 @@ impl<R: tauri::Runtime> TauriBrowserSnapshotSource<R> {
             let Some(tab) = &self.reshow else {
                 return;
             };
-            let Some(left) = crate::browser::agent::service::approval_reshow_left(
-                std::time::Instant::now(),
-            ) else {
+            let Some(left) =
+                crate::browser::agent::service::approval_reshow_left(std::time::Instant::now())
+            else {
                 return;
             };
             let deadline = tokio::time::Instant::now() + left;
