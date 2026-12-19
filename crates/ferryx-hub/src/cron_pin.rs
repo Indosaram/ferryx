@@ -7,10 +7,12 @@
 //! is offline is not run anywhere; its machine records the missed occurrences when it is back
 //! (`cron_missed`). Only an explicit re-pin by the owner moves a job.
 //!
-//! A NULL pin is a row from before pinning. No enrolled machine runs it: the daemon pins such
-//! rows only from relay-confirmed lease facts ([`settle_unpinned`], called by the scheduler with
-//! the confirmed holder). A machine with no account machine id has nothing to pin to and runs
-//! its unpinned rows itself.
+//! A NULL pin is a row from before pinning. No enrolled machine runs it until it is settled
+//! from relay-confirmed facts: the holder (granted a fenced lease) pins its own to itself
+//! ([`settle_unpinned`]); a standby settles each from the holder's copy of that job when it
+//! merges the holder's checkpoint ([`merge_database`]), and the ones the holder lacks to the
+//! holder. A machine with no account machine id has nothing to pin to and runs its unpinned
+//! rows itself.
 //!
 //! Definitions and run state have different authorities. The lease holder's database is the
 //! authority for a job's definition (schedule, payload, enabled, pin, deletion); each machine is
@@ -27,7 +29,7 @@ use std::sync::RwLock;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
-use sqlx::{Connection, SqlitePool};
+use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
 
@@ -36,6 +38,13 @@ pub const UNKNOWN_MACHINE: &str = "unknown";
 
 /// `hub_meta` key holding the machine whose checkpoint was imported into this database.
 pub const IMPORT_SOURCE_KEY: &str = "cron_import_source";
+
+/// How long a job definition can take to reach another machine: a standby merges the holder's
+/// definitions from each checkpoint it pulls, and the holder publishes one and each standby
+/// pulls one every `PUBLISH_EVERY` (300 s, `supervisor_checkpoint`), plus a margin. A job
+/// re-pinned away from another machine first runs on its new machine no earlier than this
+/// after the re-pin, so the two never both run it.
+pub const DEFINITION_PROPAGATION: std::time::Duration = std::time::Duration::from_secs(2 * 300 + 60);
 
 /// Columns a merged definition never carries: the key and the run state, owned by the machine
 /// the job is pinned to.
@@ -259,11 +268,18 @@ pub enum Authority {
 
 /// Merges the jobs of the database file `other` into `pool`'s database. For each job the newer
 /// definition (`defined_at`) wins, with its pin; a tombstone on either side deletes a copy
-/// defined no later than it. For the jobs pinned to this machine the run state comes from this
-/// machine's side (`pool` for [`Authority::Definitions`], `other` for
-/// [`Authority::RunState`]); a definition that changed the schedule, enabled flag or pin takes
-/// the defining side's next run. A row `other` leaves unpinned gets `other_unpinned`. Returns
-/// the jobs added, changed or deleted.
+/// defined no later than it. Under [`Authority::Definitions`] the holder's copy (`other`) also
+/// wins a pin disagreement between equally old copies, settles each unpinned row of this
+/// database from the holder's copy of that job, and pins the unpinned rows the holder lacks to
+/// the holder (`other_unpinned`); the run state of a job not taken is never written. For the
+/// jobs pinned to this machine the run state comes from this machine's side (`pool` for
+/// [`Authority::Definitions`], `other` for [`Authority::RunState`]); a definition that changed
+/// the schedule, enabled flag or pin takes the defining side's next run. A row `other` leaves
+/// unpinned gets `other_unpinned`. Returns the jobs added, changed or deleted.
+///
+/// The merge holds a pooled connection (never a detached one) and the write lock from before it
+/// reads, so a scheduler claim cannot interleave and closing the pool for a staged swap waits
+/// for it.
 pub async fn merge_database(
     pool: &SqlitePool,
     other: &Path,
@@ -271,19 +287,31 @@ pub async fn merge_database(
     authority: Authority,
     other_unpinned: Option<&str>,
 ) -> Result<u64> {
-    let mut conn = pool.acquire().await?.detach();
+    let mut conn = pool.acquire().await?;
     sqlx::query("ATTACH DATABASE ? AS other")
         .bind(other.to_string_lossy().into_owned())
-        .execute(&mut conn)
+        .execute(&mut *conn)
         .await?;
-    let merged = merge_attached(&mut conn, pinning, authority, other_unpinned).await;
-    let detached = sqlx::query("DETACH DATABASE other")
-        .execute(&mut conn)
-        .await;
-    let _ = conn.close().await;
-    let merged = merged?;
-    detached?;
-    Ok(merged)
+    let merged = match sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await {
+        Ok(_) => {
+            let merged = merge_attached(&mut conn, pinning, authority, other_unpinned).await;
+            let end = if merged.is_ok() { "COMMIT" } else { "ROLLBACK" };
+            match sqlx::query(end).execute(&mut *conn).await {
+                Ok(_) => merged,
+                Err(error) => merged.and(Err(error.into())),
+            }
+        }
+        Err(error) => Err(error.into()),
+    };
+    if sqlx::query("DETACH DATABASE other")
+        .execute(&mut *conn)
+        .await
+        .is_err()
+    {
+        // Never hand a connection with the other database attached back to the pool.
+        conn.close_on_drop();
+    }
+    merged
 }
 
 #[derive(Debug, Clone)]
@@ -440,17 +468,24 @@ async fn merge_attached(
             .collect::<Vec<_>>(),
     );
     let ids: BTreeSet<&String> = others.keys().chain(mains.keys()).collect();
+    let definitions = authority == Authority::Definitions;
     let mut runs_from_other = Vec::new();
     let mut changed = 0;
-    let mut tx = conn.begin().await?;
+    let tx = &mut *conn;
     for id in ids {
         let (other, main) = (others.get(id), mains.get(id));
         let other_pin = other.map(|job| job.machine.as_deref().or(other_unpinned));
         let take = match (other, main) {
             (Some(other), None) => !deleted_after(main_tombstones.get(id), other.defined),
-            (Some(other), Some(main)) => other.defined > main.defined,
+            (Some(other), Some(main)) => {
+                other.defined > main.defined
+                    || (definitions && main.machine.is_none())
+                    || (definitions
+                        && other.defined == main.defined
+                        && other_pin.flatten() != main.machine.as_deref())
+            }
             _ => false,
-        } && (authority == Authority::Definitions || other_pin == Some(machine));
+        } && (definitions || other_pin == Some(machine));
         if !take {
             if let Some(main) = main {
                 if deleted_after(other_tombstones.get(id), main.defined) {
@@ -488,7 +523,7 @@ async fn merge_attached(
         }
         let (pin, defining) = match (take, other, main) {
             (true, Some(other), _) => (other_pin.flatten(), other),
-            (_, _, Some(main)) => (main.machine.as_deref(), main),
+            (false, _, Some(main)) if !definitions => (main.machine.as_deref(), main),
             _ => continue,
         };
         if !pinning.owns(pin) {
@@ -501,7 +536,7 @@ async fn merge_attached(
         let Some(local) = local else {
             continue;
         };
-        let same_schedule = local.machine.as_deref() == pin
+        let same_schedule = (local.machine.as_deref() == pin || local.machine.is_none())
             && local.expression == defining.expression
             && local.enabled == defining.enabled;
         let next = if same_schedule {
@@ -550,7 +585,18 @@ async fn merge_attached(
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await?;
+    match other_unpinned {
+        Some(holder) if definitions && holder != UNKNOWN_MACHINE => {
+            changed += sqlx::query(
+                "UPDATE main.scheduled_jobs SET machine_id = ? WHERE machine_id IS NULL",
+            )
+            .bind(holder)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        _ => {}
+    }
     Ok(changed)
 }
 
@@ -688,6 +734,117 @@ mod tests {
         .collect();
         ids.sort_unstable();
         ids
+    }
+
+    async fn legacy_job(pool: &SqlitePool, id: &str, machine: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, machine_id, created_at, defined_at)
+             VALUES(?, 'every 1h', '{}', 1, '2026-01-01T00:00:00Z', ?, '2025-06-01 00:00:00', NULL)",
+        )
+        .bind(id)
+        .bind(machine)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The round-3 scenario: standby Y promoted on the Pro's old checkpoint, so Y's copy pins
+    /// the Pro's jobs to the Pro, while the Pro (now a standby under Y) still has them unpinned,
+    /// or already wrongly pinned to Y, all from before `defined_at`. Merging Y's copy settles
+    /// every one on the Pro; Y claims none, the Pro claims all; an id Y lacks goes to Y.
+    #[tokio::test]
+    async fn the_pros_jobs_settle_on_the_pro_from_the_holders_copy() {
+        let dir = ScratchDir::new();
+        let (y, y_path) = file_db(&dir.0, "y.sqlite").await;
+        for index in 0..26 {
+            legacy_job(&y, &format!("pro-{index}"), Some("m-pro")).await;
+        }
+        let (pro, _) = file_db(&dir.0, "hub.sqlite").await;
+        for index in 0..24 {
+            legacy_job(&pro, &format!("pro-{index}"), None).await;
+        }
+        legacy_job(&pro, "pro-24", Some("m-y")).await;
+        legacy_job(&pro, "pro-25", Some("m-y")).await;
+        legacy_job(&pro, "only-here", None).await;
+
+        let here = Pinning::of(Some("m-pro"));
+        merge_database(&pro, &y_path, &here, Authority::Definitions, Some("m-y"))
+            .await
+            .unwrap();
+        let mine: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE machine_id = 'm-pro'")
+                .fetch_one(&pro)
+                .await
+                .unwrap();
+        assert_eq!(mine, 26);
+        assert_eq!(pin(&pro, "only-here").await.as_deref(), Some("m-y"));
+        assert_eq!(claimed(&pro, &here).await.len(), 26);
+        assert!(claimed(&y, &Pinning::of(Some("m-y"))).await.is_empty());
+        crate::storage::close_fully(&y).await;
+        crate::storage::close_fully(&pro).await;
+    }
+
+    /// A merge that starts while a scheduler claim holds the write lock waits for it and then
+    /// leaves the claimed run state alone: a job it does not take is not written at all, and a
+    /// definition it takes keeps this machine's `next_run_at`.
+    #[tokio::test]
+    async fn a_merge_does_not_undo_an_interleaved_claim() {
+        use crate::storage::WriteTx;
+        let dir = ScratchDir::new();
+        let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
+        job(&holder, "same", Some("m-s"), T0, T0).await;
+        job(&holder, "edited", Some("m-s"), T1, T0).await;
+        crate::storage::close_fully(&holder).await;
+        let (local, _) = file_db(&dir.0, "hub.sqlite").await;
+        job(&local, "same", Some("m-s"), T0, T0).await;
+        job(&local, "edited", Some("m-s"), T0, T0).await;
+
+        let mut claim = local.begin_write().await.unwrap();
+        sqlx::query("UPDATE scheduled_jobs SET next_run_at = NULL")
+            .execute(&mut *claim)
+            .await
+            .unwrap();
+        let merge = tokio::spawn({
+            let (local, holder_path) = (local.clone(), holder_path.clone());
+            async move {
+                let standby = Pinning::of(Some("m-s"));
+                merge_database(&local, &holder_path, &standby, Authority::Definitions, None).await
+            }
+        });
+        tokio::task::yield_now().await;
+        claim.commit().await.unwrap();
+        assert_eq!(merge.await.unwrap().unwrap(), 1);
+        assert_eq!(next(&local, "same").await, None);
+        assert_eq!(next(&local, "edited").await, None, "the claimed run is not replayed");
+        crate::storage::close_fully(&local).await;
+    }
+
+    /// Closing the pool for a staged swap waits for a merge in flight: the merge holds a pooled
+    /// connection, so it has finished when the close returns.
+    #[tokio::test]
+    async fn closing_the_pool_waits_for_a_merge() {
+        let dir = ScratchDir::new();
+        let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
+        for index in 0..50 {
+            job(&holder, &format!("job-{index}"), Some("m-s"), T1, T1).await;
+        }
+        crate::storage::close_fully(&holder).await;
+        let (local, _) = file_db(&dir.0, "hub.sqlite").await;
+        let merge = tokio::spawn({
+            let local = local.clone();
+            async move {
+                let standby = Pinning::of(Some("m-s"));
+                merge_database(&local, &holder_path, &standby, Authority::Definitions, None).await
+            }
+        });
+        tokio::task::yield_now().await;
+        crate::storage::close_fully(&local).await;
+        assert_eq!(local.size(), 0);
+        assert!(merge.is_finished(), "the close waited for the merge");
+        match merge.await.unwrap() {
+            Ok(merged) => assert_eq!(merged, 50),
+            Err(error) => assert!(error.to_string().contains("closed"), "{error}"),
+        }
     }
 
     #[test]

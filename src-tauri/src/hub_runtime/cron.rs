@@ -44,25 +44,20 @@ pub(super) async fn install_pinning() {
     ));
 }
 
-/// The machine unpinned jobs belong to, from relay-confirmed lease facts only: this machine
-/// when the relay granted it the lease (or there is no lease client at all: a single,
-/// never-leased machine), the holder a relay answer named while on standby (on a free lease,
-/// the row's last holder). `None` while nothing is confirmed (provisional, unknown holder,
-/// relay unavailable) and for a machine without an account machine id, which runs its
-/// unpinned rows itself.
+/// The machine whose unpinned jobs the scheduler settles itself: this machine, once the relay
+/// granted it a fenced lease (`Holder` with fence > 0). Nothing else is relay-confirmed here:
+/// a fence-0 holder (a missing or reset lease file starts so before any relay answer),
+/// provisional, unleased, or no lease client. A standby settles its unpinned jobs from the
+/// holder's copy when it merges the holder's checkpoint ([`merge_pulled_definitions`]). A
+/// machine without an account machine id runs its unpinned rows itself.
 pub(super) fn unpinned_owner(
     role: Option<&crate::daemon::supervisor_lease_role::Role>,
     machine: Option<&str>,
 ) -> Option<String> {
     use crate::daemon::supervisor_lease_role::Role;
-    let machine = machine?;
-    match role {
-        None | Some(Role::Holder { .. }) => Some(machine.to_owned()),
-        Some(Role::Standby {
-            holder_machine_id: Some(holder),
-            ..
-        }) => Some(holder.clone()),
-        Some(Role::Provisional | Role::Standby { .. } | Role::Unleased { .. }) => None,
+    match (role, machine) {
+        (Some(Role::Holder { fence }), Some(machine)) if *fence > 0 => Some(machine.to_owned()),
+        _ => None,
     }
 }
 
@@ -83,7 +78,7 @@ pub(super) async fn settle_unpinned_for(
     match ferryx_hub::cron_pin::settle_unpinned(pool, &owner).await {
         Ok(0) => {}
         Ok(pinned) => {
-            tracing::info!(pinned, %owner, "unpinned cron jobs were pinned to the confirmed lease holder");
+            tracing::info!(pinned, %owner, "unpinned cron jobs were pinned to this lease holder");
         }
         Err(error) => tracing::warn!(%error, "unpinned cron jobs were not settled"),
     }

@@ -61,20 +61,19 @@ fn standby_under(holder: Option<&str>) -> Role {
     }
 }
 
-/// Unpinned jobs are settled only from what the relay confirmed: a granted lease, or the
-/// holder a relay answer named. A persisted or provisional role settles nothing.
+/// The scheduler settles unpinned jobs only for a relay-granted (fenced) lease. A fence-0
+/// holder (what a missing or reset lease file starts as), no lease client, a standby (it
+/// settles from the holder's copy when it merges) and a provisional role settle nothing.
 #[test]
 fn unpinned_jobs_wait_for_a_relay_confirmed_holder() {
     let here = Some("mach-s");
-    assert_eq!(unpinned_owner(None, here).as_deref(), Some("mach-s"));
+    assert_eq!(unpinned_owner(None, here), None);
+    assert_eq!(unpinned_owner(Some(&Role::Holder { fence: 0 }), here), None);
     assert_eq!(
         unpinned_owner(Some(&Role::Holder { fence: 9 }), here).as_deref(),
         Some("mach-s")
     );
-    assert_eq!(
-        unpinned_owner(Some(&standby_under(Some("mach-pro"))), here).as_deref(),
-        Some("mach-pro")
-    );
+    assert_eq!(unpinned_owner(Some(&standby_under(Some("mach-pro"))), here), None);
     assert_eq!(unpinned_owner(Some(&standby_under(None)), here), None);
     assert_eq!(unpinned_owner(Some(&Role::Provisional), here), None);
     let unleased = Role::Unleased {
@@ -85,7 +84,8 @@ fn unpinned_jobs_wait_for_a_relay_confirmed_holder() {
 }
 
 /// A former holder whose database still holds the Pro's jobs unpinned runs none of them, not
-/// while its role is only provisional and not once the relay names the Pro as holder.
+/// while its role is only provisional, not as an unfenced holder, and not on standby under the
+/// Pro (the merge of the Pro's copy settles them).
 #[tokio::test]
 async fn a_stale_former_holder_runs_none_of_the_holders_jobs() {
     let (_dir, path, pool) = hub_db().await;
@@ -99,9 +99,10 @@ async fn a_stale_former_holder_runs_none_of_the_holders_jobs() {
     assert!(started.is_empty());
     assert_eq!(pin_of(&path, "pro-job").await, None);
 
+    assert!(settle_unpinned_for(&pool, &former, Some(&Role::Holder { fence: 0 })).await);
     let confirmed = standby_under(Some("mach-pro"));
-    assert!(!settle_unpinned_for(&pool, &former, Some(&confirmed)).await);
-    assert_eq!(pin_of(&path, "pro-job").await.as_deref(), Some("mach-pro"));
+    assert!(settle_unpinned_for(&pool, &former, Some(&confirmed)).await);
+    assert_eq!(pin_of(&path, "pro-job").await, None);
     let started = run_pass(&pool, &former, &CronLanes::default())
         .await
         .unwrap();
@@ -226,4 +227,14 @@ async fn an_owner_stopped_hub_runs_no_cron() {
         run.await.unwrap();
     }
     assert_eq!(run_statuses(&path, "mine").await, ["succeeded"]);
+}
+
+/// A re-pinned job's first run on its new machine waits out two checkpoint publishes (one by
+/// the holder, one pull by the standby) plus a margin.
+#[test]
+fn a_re_pin_waits_out_a_publish_and_a_pull() {
+    assert!(
+        ferryx_hub::cron_pin::DEFINITION_PROPAGATION
+            > 2 * crate::supervisor_checkpoint::PUBLISH_EVERY
+    );
 }

@@ -699,13 +699,15 @@ type JobRow = (
     String,
     String,
     Option<String>,
+    Option<String>,
 );
 
-const JOB_COLUMNS: &str =
-    "id, session_key, expression, payload_json, enabled, next_run_at, created_at, updated_at, machine_id";
+const JOB_COLUMNS: &str = "id, session_key, expression, payload_json, enabled, next_run_at, \
+     created_at, updated_at, machine_id, defined_at";
 
 fn job_view(row: JobRow) -> Value {
-    let (id, session_key, expression, payload_json, enabled, next, created, updated, machine) = row;
+    let (id, session_key, expression, payload_json, enabled, next, created, updated, machine, defined) =
+        row;
     let (payload, error) = match serde_json::from_str::<Value>(&payload_json) {
         Ok(payload) => (payload, Value::Null),
         Err(error) => (Value::Null, Value::String(error.to_string())),
@@ -721,7 +723,7 @@ fn job_view(row: JobRow) -> Value {
         "payload": payload,
         "enabled": enabled == 1,
         "next_run_at": next,
-        "pin": pin_view(machine.as_deref()),
+        "pin": pin_view(machine.as_deref(), defined.as_deref()),
         "machine_id": machine,
         "created_at": created,
         "updated_at": updated,
@@ -733,8 +735,9 @@ fn job_view(row: JobRow) -> Value {
 /// a re-pin is accepted here), `unknown` (no machine runs it until it is re-pinned) or
 /// `unsettled` (from before pinning; no machine runs it until the lease confirms its holder).
 /// A job defined on the holder for another machine reaches that machine with the next
-/// checkpoint it pulls.
-fn pin_view(machine: Option<&str>) -> Value {
+/// checkpoint it pulls: `pending_until` is when it has certainly arrived
+/// ([`crate::cron_pin::DEFINITION_PROPAGATION`] after the definition), `null` once it has.
+fn pin_view(machine: Option<&str>, defined: Option<&str>) -> Value {
     let pinning = crate::cron_pin::current();
     let state = match machine {
         Some(crate::cron_pin::UNKNOWN_MACHINE) => "unknown",
@@ -742,12 +745,45 @@ fn pin_view(machine: Option<&str>) -> Value {
         None => "unsettled",
         Some(_) => "other",
     };
-    json!({"state": state, "runs_here": state == "here"})
+    let pending_until = defined
+        .filter(|_| state == "other")
+        .and_then(|defined| chrono::DateTime::parse_from_rfc3339(defined).ok())
+        .map(|defined| defined.with_timezone(&chrono::Utc) + propagation())
+        .filter(|until| *until > chrono::Utc::now())
+        .map(|until| until.to_rfc3339());
+    json!({"state": state, "runs_here": state == "here", "pending_until": pending_until})
 }
 
-/// Refuses an edit of a job pinned to another machine: only that machine runs it, so an edit
-/// of this database's copy would never take effect there.
+fn propagation() -> chrono::TimeDelta {
+    chrono::TimeDelta::from_std(crate::cron_pin::DEFINITION_PROPAGATION).unwrap_or_default()
+}
+
+/// When the first run of a job the owner pins to `to` may be: now, or for a job taken away
+/// from another machine that may still run it until it merges the new definition, no earlier
+/// than [`crate::cron_pin::DEFINITION_PROPAGATION`] from now, so the two never both run it.
+fn first_run_base(from: Option<&str>, to: Option<&str>) -> chrono::DateTime<chrono::Utc> {
+    let here = crate::cron_pin::current().machine;
+    let handed_over = from.is_some_and(|from| {
+        from != crate::cron_pin::UNKNOWN_MACHINE
+            && Some(from) != to
+            && Some(from) != here.as_deref()
+    });
+    let now = chrono::Utc::now();
+    if handed_over {
+        now + propagation()
+    } else {
+        now
+    }
+}
+
+/// Refuses an edit of a job pinned to another machine, unless this daemon holds the lease:
+/// the holder's copy is the definition every machine merges, so its edit reaches the job's
+/// machine with the next checkpoint. A standby's copy of another machine's job is never
+/// merged anywhere, so an edit there would never take effect.
 async fn refuse_foreign(pool: &SqlitePool, id: &str) -> ApiResult<()> {
+    if crate::holder::is_holder_now() {
+        return Ok(());
+    }
     match crate::cron_pin::refusal_for(pool, id).await {
         Ok(None) => Ok(()),
         Ok(Some(refusal)) => Err(ApiError::new(StatusCode::CONFLICT, refusal)),
@@ -971,11 +1007,15 @@ pub async fn get_cron_job(
 
 /// The next occurrence for `expression` honoring the payload timezone, as the scheduler does.
 pub fn first_run_at(expression: &str, payload: &Value) -> Result<String, ApiError> {
-    crate::schedule::next_run_tz(
-        expression,
-        chrono::Utc::now(),
-        crate::schedule::payload_timezone(payload),
-    )
+    first_run_after(expression, payload, chrono::Utc::now())
+}
+
+fn first_run_after(
+    expression: &str,
+    payload: &Value,
+    after: chrono::DateTime<chrono::Utc>,
+) -> Result<String, ApiError> {
+    crate::schedule::next_run_tz(expression, after, crate::schedule::payload_timezone(payload))
     .map(|next| next.to_rfc3339())
     .map_err(|error| ApiError::bad_request(error.to_string()))
 }
@@ -1115,15 +1155,16 @@ pub async fn update_cron_job(
     {
         return repin_cron_job(&state.pool, &id, target).await;
     }
-    let (_, old_session, old_expression, old_payload_json, old_enabled, _, _, _, old_machine) =
+    let (_, old_session, old_expression, old_payload_json, old_enabled, _, _, _, old_machine, _) =
         fetch_job(&state.pool, &id)
             .await?
             .ok_or_else(|| ApiError::not_found("cron job"))?;
     refuse_foreign(&state.pool, &id).await?;
     let machine = match input.machine_id {
         Some(machine) => crate::cron_pin::current().pin_for(Some(&machine)),
-        None => old_machine,
+        None => old_machine.clone(),
     };
+    let base = first_run_base(old_machine.as_deref(), machine.as_deref());
     let expression = match input.expression {
         Some(expression) if expression.trim().is_empty() => {
             return Err(ApiError::bad_request("expression must not be empty"))
@@ -1156,7 +1197,7 @@ pub async fn update_cron_job(
     let (_, delivery) = crate::schedule::map_payload(&payload_json)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let next = if enabled {
-        Some(first_run_at(&expression, &payload)?)
+        Some(first_run_after(&expression, &payload, base)?)
     } else {
         None
     };
@@ -1267,10 +1308,11 @@ pub async fn delete_cron_job(
 }
 
 /// The owner moves a job to the machine `target` names (this one when empty): the one edit
-/// accepted for a job pinned to another or no known machine. An enabled job is scheduled from
-/// now on its new machine, so a stale `next_run_at` never fires there as a catch-up.
+/// accepted on a standby for a job pinned to another or no known machine. An enabled job is
+/// scheduled afresh on its new machine ([`first_run_base`]), so a stale `next_run_at` never
+/// fires there as a catch-up and a machine still running it never overlaps the new one.
 async fn repin_cron_job(pool: &SqlitePool, id: &str, target: &str) -> ApiResult<Json<Value>> {
-    let (_, _, expression, payload_json, enabled, _, _, _, _) = fetch_job(pool, id)
+    let (_, _, expression, payload_json, enabled, _, _, _, from, _) = fetch_job(pool, id)
         .await?
         .ok_or_else(|| ApiError::not_found("cron job"))?;
     let machine = crate::cron_pin::current()
@@ -1278,7 +1320,8 @@ async fn repin_cron_job(pool: &SqlitePool, id: &str, target: &str) -> ApiResult<
         .ok_or_else(|| ApiError::bad_request("machine_id must name a machine"))?;
     let next = if enabled == 1 {
         let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
-        Some(first_run_at(&expression, &payload)?)
+        let base = first_run_base(from.as_deref(), Some(&machine));
+        Some(first_run_after(&expression, &payload, base)?)
     } else {
         None
     };
@@ -1309,7 +1352,7 @@ pub async fn set_cron_enabled(
     id: &str,
     enabled: bool,
 ) -> ApiResult<Json<Value>> {
-    let (_, _, expression, payload_json, _, _, _, _, _) = fetch_job(pool, id)
+    let (_, _, expression, payload_json, _, _, _, _, _, _) = fetch_job(pool, id)
         .await?
         .ok_or_else(|| ApiError::not_found("cron job"))?;
     refuse_foreign(pool, id).await?;
@@ -2209,9 +2252,10 @@ mod tests {
         assert_eq!(body["error"], CHAT_UNAVAILABLE);
     }
 
-    /// A job pinned to no known machine (or another one) shows as such, refuses edits, and the
-    /// owner re-pins it with `machine_id`. Deleting a job leaves a tombstone; creating it again
-    /// clears it.
+    /// A job pinned to no known machine (or another one) shows as such. A standby refuses its
+    /// edits and only re-pins it; the holder edits any job's definition, and a job it moves away
+    /// from another machine first runs on the new one only after that machine merged the move.
+    /// Deleting a job leaves a tombstone; creating it again clears it.
     #[tokio::test]
     async fn a_foreign_job_is_visible_and_only_re_pinned() {
         let (app, pool) = app().await;
@@ -2223,29 +2267,57 @@ mod tests {
         assert_eq!(list["items"][0]["pin"]["state"], "unknown");
         assert_eq!(list["items"][0]["pin"]["runs_here"], false);
 
-        let edit = json!({"payload": {"prompt": "x"}});
-        let (status, _) = call(&app, "PUT", "/api/cron/jobs/lost", Some(edit), &[]).await;
-        assert_eq!(status, StatusCode::CONFLICT, "a foreign job is not edited");
-        let mixed = json!({"machine_id": "m-x", "enabled": false});
-        let (status, _) = call(&app, "PUT", "/api/cron/jobs/lost", Some(mixed), &[]).await;
-        assert_eq!(
-            status,
-            StatusCode::CONFLICT,
-            "a re-pin carries no other edit"
-        );
+        let standby: crate::holder::HolderGate = std::sync::Arc::new(|| false);
+        crate::holder::scope(standby, async {
+            let edit = json!({"payload": {"prompt": "x"}});
+            let (status, _) = call(&app, "PUT", "/api/cron/jobs/lost", Some(edit), &[]).await;
+            assert_eq!(status, StatusCode::CONFLICT, "a standby edits no foreign job");
+            let mixed = json!({"machine_id": "m-x", "enabled": false});
+            let (status, _) = call(&app, "PUT", "/api/cron/jobs/lost", Some(mixed), &[]).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "a re-pin carries no other edit"
+            );
+            let (status, moved) = call(
+                &app,
+                "PUT",
+                "/api/cron/jobs/lost",
+                Some(json!({"machine_id": "m-x"})),
+                &[],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(moved["machine_id"], "m-x");
+            assert_eq!(moved["pin"]["state"], "other");
+            assert_eq!(moved["payload"], json!({}), "a re-pin edits nothing else");
+        })
+        .await;
 
+        let edit = json!({"payload": {"prompt": "x"}});
+        let (status, edited) = call(&app, "PUT", "/api/cron/jobs/lost", Some(edit), &[]).await;
+        assert_eq!(status, StatusCode::OK, "the holder edits another machine's job");
+        assert_eq!(edited["payload"]["prompt"], "x");
+        assert!(edited["pin"]["pending_until"].is_string(), "pending on m-x");
+
+        let before = chrono::Utc::now();
         let (status, moved) = call(
             &app,
             "PUT",
             "/api/cron/jobs/lost",
-            Some(json!({"machine_id": "m-x"})),
+            Some(json!({"machine_id": "m-y"})),
             &[],
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(moved["machine_id"], "m-x");
-        assert_eq!(moved["pin"]["state"], "other");
-        assert_eq!(moved["payload"], json!({}), "a re-pin edits nothing else");
+        let first: chrono::DateTime<chrono::Utc> =
+            moved["next_run_at"].as_str().unwrap().parse().unwrap();
+        assert!(
+            first >= before + propagation(),
+            "m-y does not run it while m-x still may: {first}"
+        );
+        let (status, _) = call(&app, "POST", "/api/cron/jobs/lost/pause", None, &[]).await;
+        assert_eq!(status, StatusCode::OK, "the holder pauses another machine's job");
 
         let (status, _) = call(
             &app,
