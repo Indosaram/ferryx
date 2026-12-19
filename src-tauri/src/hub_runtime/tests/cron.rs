@@ -333,7 +333,10 @@ fn an_enrolled_machine_claims_only_once_its_definitions_are_current() {
         Some(now - window - std::time::Duration::from_secs(1)),
         now
     ));
-    assert!(fresh_checkpoint(Some(now + window), now), "a holder clock ahead");
+    assert!(
+        fresh_checkpoint(Some(now + window), now),
+        "a holder clock ahead"
+    );
     assert!(!fresh_checkpoint(None, now));
 }
 

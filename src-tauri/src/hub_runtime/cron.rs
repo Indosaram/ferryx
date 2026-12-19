@@ -160,8 +160,9 @@ pub(super) fn fresh_checkpoint(
     now: std::time::SystemTime,
 ) -> bool {
     created.is_some_and(|created| {
-        now.duration_since(created)
-            .map_or(true, |age| age <= ferryx_hub::cron_pin::DEFINITION_PROPAGATION)
+        now.duration_since(created).map_or(true, |age| {
+            age <= ferryx_hub::cron_pin::DEFINITION_PROPAGATION
+        })
     })
 }
 
