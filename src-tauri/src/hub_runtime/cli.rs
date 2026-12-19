@@ -282,7 +282,9 @@ fn cron_model_over_control_socket(
             _ => {
                 eprintln!(
                     "cron model: {}",
-                    reply["error"].as_str().unwrap_or("the daemon refused the edit")
+                    reply["error"]
+                        .as_str()
+                        .unwrap_or("the daemon refused the edit")
                 );
                 2
             }

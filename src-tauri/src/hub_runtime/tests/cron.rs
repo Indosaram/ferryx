@@ -68,7 +68,10 @@ fn standby_under(holder: Option<&str>) -> Role {
 fn unpinned_jobs_wait_for_a_relay_confirmed_holder() {
     let here = Some("mach-s");
     assert_eq!(unpinned_owner(None, here, false), None);
-    assert_eq!(unpinned_owner(Some(&Role::Holder { fence: 0 }), here, false), None);
+    assert_eq!(
+        unpinned_owner(Some(&Role::Holder { fence: 0 }), here, false),
+        None
+    );
     assert_eq!(
         unpinned_owner(Some(&Role::Holder { fence: 9 }), here, false).as_deref(),
         Some("mach-s")
@@ -77,13 +80,19 @@ fn unpinned_jobs_wait_for_a_relay_confirmed_holder() {
         unpinned_owner(Some(&standby_under(Some("mach-pro"))), here, false),
         None
     );
-    assert_eq!(unpinned_owner(Some(&standby_under(None)), here, false), None);
+    assert_eq!(
+        unpinned_owner(Some(&standby_under(None)), here, false),
+        None
+    );
     assert_eq!(unpinned_owner(Some(&Role::Provisional), here, false), None);
     let unleased = Role::Unleased {
         reason: "LEASE_UNSUPPORTED".into(),
     };
     assert_eq!(unpinned_owner(Some(&unleased), here, false), None);
-    assert_eq!(unpinned_owner(Some(&Role::Holder { fence: 9 }), None, false), None);
+    assert_eq!(
+        unpinned_owner(Some(&Role::Holder { fence: 9 }), None, false),
+        None
+    );
 }
 
 /// A former holder whose database still holds the Pro's jobs unpinned runs none of them, not
@@ -247,7 +256,10 @@ fn a_re_pin_waits_out_a_publish_and_a_pull() {
 /// they still wait.
 #[tokio::test]
 async fn a_relay_without_lease_support_settles_unpinned_jobs_here() {
-    assert_eq!(next_relay_lease(RELAY_LEASE_UNKNOWN, None), RELAY_LEASE_UNKNOWN);
+    assert_eq!(
+        next_relay_lease(RELAY_LEASE_UNKNOWN, None),
+        RELAY_LEASE_UNKNOWN
+    );
     assert_eq!(
         next_relay_lease(RELAY_LEASE_UNKNOWN, Some(false)),
         RELAY_LEASE_UNSUPPORTED
@@ -314,14 +326,14 @@ fn an_enrolled_machine_claims_only_once_its_definitions_are_current() {
     assert_eq!(claim_hold_for(here, None, false, false), None);
     assert_eq!(claim_hold_for(None, Some(&standby), false, false), None);
 
-    let now = chrono::Utc::now();
-    let window =
-        chrono::TimeDelta::from_std(ferryx_hub::cron_pin::DEFINITION_PROPAGATION).unwrap();
+    let now = std::time::SystemTime::now();
+    let window = ferryx_hub::cron_pin::DEFINITION_PROPAGATION;
     assert!(fresh_checkpoint(Some(now - window), now));
     assert!(!fresh_checkpoint(
-        Some(now - window - chrono::TimeDelta::seconds(1)),
+        Some(now - window - std::time::Duration::from_secs(1)),
         now
     ));
+    assert!(fresh_checkpoint(Some(now + window), now), "a holder clock ahead");
     assert!(!fresh_checkpoint(None, now));
 }
 
@@ -347,7 +359,8 @@ async fn defined_at(path: &std::path::Path, id: &str) -> Option<String> {
     let (path, id) = (path.to_owned(), id.to_owned());
     tokio::task::spawn_blocking(move || {
         let conn = rusqlite::Connection::open(path).unwrap();
-        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT).unwrap();
+        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT)
+            .unwrap();
         conn.query_row(
             "SELECT defined_at FROM scheduled_jobs WHERE id = ?1",
             [id],
@@ -368,16 +381,32 @@ async fn only_a_confirmed_holder_writes_a_cron_model_edit() {
     due_job(&path, "nightly", "mach-a").await;
     ferryx_hub::cron_pin::install_definition_gate(Some(Arc::new(definition_refusal_now)));
     let refused = [
-        (standby_under(Some("mach-h")), ferryx_hub::cron_pin::STANDBY_DEFINITION_REFUSAL),
-        (Role::Provisional, ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL),
-        (Role::Holder { fence: 0 }, ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL),
+        (
+            standby_under(Some("mach-h")),
+            ferryx_hub::cron_pin::STANDBY_DEFINITION_REFUSAL,
+        ),
+        (
+            Role::Provisional,
+            ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL,
+        ),
+        (
+            Role::Holder { fence: 0 },
+            ferryx_hub::cron_pin::UNCONFIRMED_DEFINITION_REFUSAL,
+        ),
     ];
     for (role, refusal) in refused {
         set_lease_gate(Some(Arc::new(FixedRole(role))));
         let reply = cron_model_reply(&pool, "nightly", Some("p/model")).await;
         assert_eq!(reply["status"], "failed", "{reply}");
-        assert!(reply["error"].as_str().unwrap().contains(refusal), "{reply}");
-        assert_eq!(defined_at(&path, "nightly").await, None, "nothing was written");
+        assert!(
+            reply["error"].as_str().unwrap().contains(refusal),
+            "{reply}"
+        );
+        assert_eq!(
+            defined_at(&path, "nightly").await,
+            None,
+            "nothing was written"
+        );
     }
     set_lease_gate(Some(Arc::new(FixedRole(Role::Holder { fence: 7 }))));
     let reply = cron_model_reply(&pool, "nightly", Some("p/model")).await;

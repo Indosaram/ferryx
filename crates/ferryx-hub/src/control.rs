@@ -226,7 +226,10 @@ pub fn control_line(op: ControlOp) -> String {
             format!("{}\n", json!({"op":"report_status", "outbox_id":id}))
         }
         ControlOp::CronModel { job, model } => {
-            format!("{}\n", json!({"op": "cron_model", "job": job, "model": model}))
+            format!(
+                "{}\n",
+                json!({"op": "cron_model", "job": job, "model": model})
+            )
         }
         ControlOp::ReportAdopt(request) => {
             let mut value = json!(request);

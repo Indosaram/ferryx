@@ -342,7 +342,7 @@ pub async fn merge_checkpoint(
     pool: &SqlitePool,
     archive: &Path,
     pinning: &Pinning,
-) -> Result<(u64, Option<DateTime<Utc>>)> {
+) -> Result<(u64, Option<std::time::SystemTime>)> {
     let dir = std::env::temp_dir().join(format!("ferryx-cron-defs-{}", uuid::Uuid::new_v4()));
     let (archive, db) = (archive.to_owned(), dir.join("hub.sqlite"));
     let extracted = {
@@ -360,7 +360,7 @@ pub async fn merge_checkpoint(
             let source = Some(manifest.source_machine_id.trim())
                 .filter(|source| !source.is_empty())
                 .unwrap_or(UNKNOWN_MACHINE);
-            let created = instant(&manifest.created_at);
+            let created = instant(&manifest.created_at).map(std::time::SystemTime::from);
             merge_database(pool, &db, pinning, Authority::Definitions, Some(source))
                 .await
                 .map(|changed| (changed, created))

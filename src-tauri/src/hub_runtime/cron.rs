@@ -50,7 +50,8 @@ pub(super) async fn install_pinning() {
 
 /// What the relay's control sessions said about the supervisor lease, latched across
 /// disconnects: [`RELAY_LEASE_UNKNOWN`] until a session opened.
-static RELAY_LEASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(RELAY_LEASE_UNKNOWN);
+static RELAY_LEASE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(RELAY_LEASE_UNKNOWN);
 pub(super) const RELAY_LEASE_UNKNOWN: u8 = 0;
 pub(super) const RELAY_LEASE_CAPABLE: u8 = 1;
 /// A relay session opened and its relay does not arbitrate the lease: nothing ever will, so
@@ -155,12 +156,13 @@ static MERGED_FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// Whether a checkpoint the holder created at `created` carries every definition change older
 /// than one propagation window when merged at `now`.
 pub(super) fn fresh_checkpoint(
-    created: Option<chrono::DateTime<chrono::Utc>>,
-    now: chrono::DateTime<chrono::Utc>,
+    created: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
 ) -> bool {
-    let window = chrono::TimeDelta::from_std(ferryx_hub::cron_pin::DEFINITION_PROPAGATION)
-        .unwrap_or_default();
-    created.is_some_and(|created| created >= now - window)
+    created.is_some_and(|created| {
+        now.duration_since(created)
+            .map_or(true, |age| age <= ferryx_hub::cron_pin::DEFINITION_PROPAGATION)
+    })
 }
 
 /// Why this machine's scheduler claims none of its jobs now. An enrolled machine claims only
@@ -254,7 +256,7 @@ pub(super) async fn merge_pulled_definitions() {
     match ferryx_hub::cron_pin::merge_checkpoint(&pool, &archive, &pinning).await {
         Ok((changed, created)) => {
             *MERGED_CHECKPOINT.lock().unwrap_or_else(|e| e.into_inner()) = Some(stored.id);
-            let fresh = fresh_checkpoint(created, chrono::Utc::now())
+            let fresh = fresh_checkpoint(created, std::time::SystemTime::now())
                 && !MERGED_FRESH.swap(true, std::sync::atomic::Ordering::SeqCst);
             if changed > 0 {
                 tracing::info!(changed, "the holder's cron job definitions were merged");
