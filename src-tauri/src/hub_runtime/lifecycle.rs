@@ -338,6 +338,7 @@ pub(super) async fn boot_facts(launch: &HubLaunch) -> ferryx_hub::readiness::Boo
         owner_missing: launch.hub.missing_owner_variable(),
         workspace,
         lease: lease_gate().map(|gate| lease_status(Some(gate.as_ref()))),
+        no_holder_span: lease_gate().and_then(|gate| gate.no_holder_span()),
     }
 }
 

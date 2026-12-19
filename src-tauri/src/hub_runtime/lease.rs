@@ -36,6 +36,11 @@ pub(super) trait LeaseGate: Send + Sync {
             none > crate::daemon::supervisor_lease_client::NO_HOLDER_ALERT_AFTER
         })
     }
+    /// The relay's anchor of the current span without a holder (see
+    /// [`crate::daemon::supervisor_lease_client::SupervisorLeaseState::no_holder_span`]).
+    fn no_holder_span(&self) -> Option<u64> {
+        None
+    }
     /// Whether the start self-check may record an outcome from this lease view now (see
     /// [`crate::daemon::supervisor_lease_client::SupervisorLeaseState::view_settled`]).
     fn view_settled(&self) -> bool {
@@ -233,6 +238,10 @@ impl LeaseGate for crate::daemon::supervisor_lease_client::SupervisorLeaseHandle
 
     fn view_settled(&self) -> bool {
         self.state().view_settled()
+    }
+
+    fn no_holder_span(&self) -> Option<u64> {
+        self.state().no_holder_span()
     }
 
     fn lease_peers(&self) -> Option<crate::daemon::supervisor_lease_client::LeasePeers> {
@@ -884,12 +893,10 @@ pub(super) async fn spawn_lease_client(
     let retries = tokio::spawn(retry_no_holder_line(
         NO_HOLDER_LINE.subscribe(),
         client_alive,
-        move || delivered_state.note_no_holder_delivered(),
+        move |span| delivered_state.note_no_holder_delivered(span),
         retry_self_check_line,
     ));
     BOOT_TASKS.track(&retries);
-    let recovery = tokio::spawn(recover_no_holder_line());
-    BOOT_TASKS.track(&recovery);
     (gate, task)
 }
 
@@ -930,6 +937,7 @@ async fn self_check_on_lease_change(
                 lease.known_holder(),
                 lease.lease_unavailable.is_some(),
                 lease.no_holder_past_ttl,
+                lease_gate().and_then(|gate| gate.no_holder_span()),
                 lease_gate().is_none_or(|gate| gate.view_settled()),
             )
         },
@@ -948,42 +956,53 @@ const NO_HOLDER_RETRY_FIRST: std::time::Duration = std::time::Duration::from_sec
 /// Longest wait between attempts to post a queued no-holder line.
 const NO_HOLDER_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// The outbox id of the no-holder line the newest self-check queued: set when a self-check run
-/// that saw the account without a holder queued its line, cleared when a later run queued any
-/// other line ([`note_self_check_line`]). The retry delivers exactly this row.
-pub(super) static NO_HOLDER_LINE: std::sync::LazyLock<tokio::sync::watch::Sender<Option<i64>>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::channel(None).0);
+/// A no-holder line: its outbox id and the span it is about (the relay's anchor,
+/// [`ferryx_hub::readiness::BootFacts::no_holder_span`]).
+type NoHolderLine = (i64, Option<u64>);
 
-/// Records what a self-check run with `facts` queued (`queued`, its outbox id): a standby's
-/// no-holder line becomes [`NO_HOLDER_LINE`], any other line clears it, and a run that queued
-/// nothing (the outcome was told already) leaves it.
-pub(super) fn note_self_check_line(facts: &ferryx_hub::readiness::BootFacts, queued: Option<i64>) {
-    note_self_check_line_on(&NO_HOLDER_LINE, facts, queued);
+/// The no-holder line the newest self-check returned: set when a self-check run that saw the
+/// account without a holder queued its line, or found it queued for the same span already (a
+/// restarted daemon), cleared when a later run queued any other line
+/// ([`note_self_check_line`]). The retry delivers exactly this row.
+pub(super) static NO_HOLDER_LINE: std::sync::LazyLock<
+    tokio::sync::watch::Sender<Option<NoHolderLine>>,
+> = std::sync::LazyLock::new(|| tokio::sync::watch::channel(None).0);
+
+/// Records the line a self-check run with `facts` returned (`line`, its outbox id): a standby's
+/// no-holder line becomes [`NO_HOLDER_LINE`] with its span, any other line clears it, and a
+/// run that returned none (the outcome was told already) leaves it.
+pub(super) fn note_self_check_line(facts: &ferryx_hub::readiness::BootFacts, line: Option<i64>) {
+    note_self_check_line_on(&NO_HOLDER_LINE, facts, line);
 }
 
 fn note_self_check_line_on(
-    line: &tokio::sync::watch::Sender<Option<i64>>,
+    kept: &tokio::sync::watch::Sender<Option<NoHolderLine>>,
     facts: &ferryx_hub::readiness::BootFacts,
-    queued: Option<i64>,
+    line: Option<i64>,
 ) {
-    let Some(id) = queued else { return };
+    let Some(id) = line else { return };
     let no_holder = facts.lease.as_ref().is_some_and(|lease| {
         lease.role == ferryx_hub::control::LeaseRole::Standby && lease.no_holder_past_ttl
     });
-    line.send_replace(no_holder.then_some(id));
+    let next = no_holder.then_some((id, facts.no_holder_span));
+    kept.send_if_modified(|current| {
+        let changed = *current != next;
+        *current = next;
+        changed
+    });
 }
 
 /// Posts the queued no-holder line [`NO_HOLDER_LINE`] names again (`attempt`) until it reached
 /// the owner, waiting [`NO_HOLDER_RETRY_FIRST`], then twice as long each time up to
 /// [`NO_HOLDER_RETRY_MAX`]: a standby never runs the holder's flush of queued replies, so a line
 /// its first post missed would otherwise stay queued. Only once that exact line was delivered
-/// does `delivered` tell the lease client (which then tells the relay, so no other machine
-/// raises it); a newer line, or a cancelled one, ends the attempts on it. Ends with the lease
-/// client (`client` closes).
+/// does `delivered` tell the lease client the span it was about (the client reports it to the
+/// relay only while that is the current span, so no other machine raises it); a newer line, or
+/// a cancelled one, ends the attempts on it. Ends with the lease client (`client` closes).
 async fn retry_no_holder_line<A, F>(
-    mut lines: tokio::sync::watch::Receiver<Option<i64>>,
+    mut lines: tokio::sync::watch::Receiver<Option<NoHolderLine>>,
     mut client: tokio::sync::watch::Receiver<bool>,
-    delivered: impl Fn(),
+    delivered: impl Fn(Option<u64>),
     attempt: A,
 ) where
     A: Fn(i64) -> F,
@@ -996,12 +1015,12 @@ async fn retry_no_holder_line<A, F>(
             let line = *lines.borrow_and_update();
             // A newer line replaced this one while it was being retried.
             let mut replaced = false;
-            if let Some(id) = line {
+            if let Some((id, span)) = line {
                 let mut wait = NO_HOLDER_RETRY_FIRST;
                 loop {
                     match attempt(id).await {
                         LineDelivery::Delivered => {
-                            delivered();
+                            delivered(span);
                             break;
                         }
                         LineDelivery::Missing => break,
@@ -1028,39 +1047,6 @@ async fn retry_no_holder_line<A, F>(
     tokio::select! {
         () = closed => {}
         () = run => {}
-    }
-}
-
-/// Once the hub is published, reads back the no-holder line a previous daemon announced
-/// ([`ferryx_hub::readiness::recover_no_holder_line`]) into [`NO_HOLDER_LINE`] when no line is
-/// kept yet: the retry then posts it if it never went out, or reports it to the relay if it did.
-/// The same outcome is never queued again, so without this a restart would leave it unposted
-/// or unreported.
-async fn recover_no_holder_line() {
-    let mut published = HUB_PUBLISHED.subscribe();
-    if published.wait_for(|published| *published).await.is_err() {
-        return;
-    }
-    let Some(launch) = supervisor_launch() else {
-        return;
-    };
-    match ferryx_hub::readiness::recover_no_holder_line(&launch.hub.pool).await {
-        Ok(Some((id, delivered))) => {
-            tracing::info!(
-                id,
-                delivered,
-                "recovered the no-holder line announced before"
-            );
-            NO_HOLDER_LINE.send_if_modified(|line| {
-                let empty = line.is_none();
-                if empty {
-                    *line = Some(id);
-                }
-                empty
-            });
-        }
-        Ok(None) => {}
-        Err(error) => tracing::warn!(%error, "the no-holder line was not recovered"),
     }
 }
 
@@ -1447,7 +1433,7 @@ mod no_holder_status_tests {
     #[tokio::test(start_paused = true)]
     async fn a_queued_no_holder_line_is_retried_with_backoff_until_delivered() {
         use ferryx_hub::readiness::LineDelivery;
-        let (line, lines) = tokio::sync::watch::channel(Some(3_i64));
+        let (line, lines) = tokio::sync::watch::channel(Some((3_i64, Some(100_u64))));
         let (client, client_alive) = tokio::sync::watch::channel(true);
         let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
         // Row 3 (an older line) was delivered; row 7 fails twice, then goes out; row 9 at once.
@@ -1459,12 +1445,17 @@ mod no_holder_status_tests {
             LineDelivery::Delivered,
         ])));
         let (delivered_tx, mut delivered) = tokio::sync::watch::channel(0u32);
+        let spans = Arc::new(std::sync::Mutex::new(Vec::new()));
         let retry = tokio::spawn({
             let attempts = Arc::clone(&attempts);
+            let spans = Arc::clone(&spans);
             retry_no_holder_line(
                 lines,
                 client_alive,
-                move || delivered_tx.send_modify(|count| *count += 1),
+                move |span| {
+                    spans.lock().unwrap().push(span);
+                    delivered_tx.send_modify(|count| *count += 1);
+                },
                 move |id| {
                     attempts
                         .lock()
@@ -1484,7 +1475,7 @@ mod no_holder_status_tests {
         .expect("retry alive");
 
         let start = tokio::time::Instant::now();
-        line.send_replace(Some(7));
+        line.send_replace(Some((7, Some(100))));
         tokio::time::timeout(
             std::time::Duration::from_secs(600),
             delivered.wait_for(|n| *n == 2),
@@ -1509,7 +1500,7 @@ mod no_holder_status_tests {
             "told only after row 7 itself went out"
         );
 
-        line.send_replace(Some(9));
+        line.send_replace(Some((9, Some(900))));
         tokio::time::timeout(
             std::time::Duration::from_secs(600),
             delivered.wait_for(|n| *n == 3),
@@ -1518,6 +1509,11 @@ mod no_holder_status_tests {
         .expect("delivered again in bounded (paused) time")
         .expect("retry alive");
         assert_eq!(attempts.lock().unwrap().len(), 5);
+        assert_eq!(
+            *spans.lock().unwrap(),
+            [Some(100), Some(100), Some(900)],
+            "each delivery names the span its line was about"
+        );
         drop(client);
         retry.await.expect("the retry ends with the lease client");
     }
@@ -1534,12 +1530,16 @@ mod no_holder_status_tests {
                 no_holder_past_ttl,
                 ..Default::default()
             }),
+            no_holder_span: no_holder_past_ttl.then_some(100),
         };
         let (line, mut lines) = tokio::sync::watch::channel(None);
         note_self_check_line_on(&line, &facts(true), Some(11));
-        assert_eq!(*lines.borrow_and_update(), Some(11));
+        assert_eq!(*lines.borrow_and_update(), Some((11, Some(100))));
         note_self_check_line_on(&line, &facts(true), None);
-        assert_eq!(*lines.borrow_and_update(), Some(11));
+        assert!(!lines.has_changed().unwrap());
+        // The same line handed back again (a restarted daemon's check): no new retry pass.
+        note_self_check_line_on(&line, &facts(true), Some(11));
+        assert!(!lines.has_changed().unwrap());
         note_self_check_line_on(&line, &facts(false), Some(12));
         assert_eq!(*lines.borrow_and_update(), None);
     }

@@ -293,6 +293,11 @@ pub struct SupervisorLeaseNoHolder {
     /// relay's clock; `None` when the account never had a lease row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_for_secs: Option<u64>,
+    /// When the lease went free, relay time: the span's anchor, the same in every answer about
+    /// the span, so a machine binds what it told the owner to the span it was about. `None`
+    /// when the account never had a lease row, and from a relay that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
     /// The first machine that told the owner about this span; `None` while nobody has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_by: Option<String>,

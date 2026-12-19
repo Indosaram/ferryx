@@ -267,10 +267,14 @@ struct StateInner {
     relay_spans: AtomicBool,
     /// The machine the relay records as having told the owner about the current free span.
     span_reporter: parking_lot::Mutex<Option<String>>,
-    /// This machine's alert line for the current span reached the owner
-    /// ([`SupervisorLeaseState::note_no_holder_delivered`]); sent with each query until a
-    /// machine holds the lease again, so the relay records it as the span's reporter.
-    no_holder_delivered: AtomicBool,
+    /// The relay's anchor of the current free span ([`crate::remote::protocol::SupervisorLeaseNoHolder::since`]);
+    /// `None` without a free answer from a relay that names it.
+    span_since: parking_lot::Mutex<Option<u64>>,
+    /// The span (its anchor) this machine's no-holder line was about once that line reached
+    /// the owner ([`SupervisorLeaseState::note_no_holder_delivered`]). Sent with each query
+    /// while it is the current span, so the relay records this machine as its reporter; a line
+    /// about an earlier span never counts for a later one.
+    no_holder_delivered: parking_lot::Mutex<Option<Option<u64>>>,
     /// Whether this daemon's view of the lease is settled enough for the hub's self-check to
     /// record an outcome ([`SupervisorLeaseState::view_settled`]).
     view_settled: watch::Sender<bool>,
@@ -328,7 +332,8 @@ impl SupervisorLeaseState {
                 relay_free: parking_lot::Mutex::new(None),
                 relay_spans: AtomicBool::new(false),
                 span_reporter: parking_lot::Mutex::new(None),
-                no_holder_delivered: AtomicBool::new(false),
+                span_since: parking_lot::Mutex::new(None),
+                no_holder_delivered: parking_lot::Mutex::new(None),
                 view_settled: watch::channel(settled).0,
                 no_holder_alert: watch::channel(false).0,
                 lease_peers: parking_lot::Mutex::new(None),
@@ -426,20 +431,30 @@ impl SupervisorLeaseState {
         ))
     }
 
-    /// The hub's line telling the owner that no machine holds the lease reached the owner
-    /// (just now, or before a restart): from now on every query tells the relay, which records
-    /// this machine as the span's reporter (the first one wins) so no other machine raises it,
-    /// and this one keeps its alert. Kept until a holder is known again; ignored while this
-    /// daemon runs the hub.
-    pub fn note_no_holder_delivered(&self) {
+    /// The hub's line telling the owner that no machine holds the lease, about the span
+    /// anchored at `span` ([`Self::no_holder_span`] when it was queued), reached the owner
+    /// (just now, or before a restart). While that is the current span every query tells the
+    /// relay, which records this machine as the span's reporter (the first one wins) so no other
+    /// machine raises it, and this one keeps its alert. Kept until a holder is known again;
+    /// ignored while this daemon runs the hub.
+    pub fn note_no_holder_delivered(&self, span: Option<u64>) {
         if !self.role().runs_hub() {
-            self.inner.no_holder_delivered.store(true, Ordering::SeqCst);
+            *self.inner.no_holder_delivered.lock() = Some(span);
         }
     }
 
-    /// Whether this machine told the owner about the current no-holder span.
+    /// Whether this machine told the owner about the current no-holder span: a delivered line
+    /// about another span (an earlier one, or one this view cannot place) does not count.
     pub fn no_holder_delivered(&self) -> bool {
-        self.inner.no_holder_delivered.load(Ordering::SeqCst)
+        let span = *self.inner.span_since.lock();
+        *self.inner.no_holder_delivered.lock() == Some(span)
+    }
+
+    /// The relay's anchor of the account's current span without a holder
+    /// ([`crate::remote::protocol::SupervisorLeaseNoHolder::since`]); `None` while a holder is known, the relay session
+    /// is down, or the relay predates the anchor.
+    pub fn no_holder_span(&self) -> Option<u64> {
+        *self.inner.span_since.lock()
     }
 
     /// Whether the hub's self-check may record an outcome from this view of the lease: this
@@ -485,14 +500,18 @@ impl SupervisorLeaseState {
             (Some(span), true) => {
                 self.inner.relay_spans.store(true, Ordering::SeqCst);
                 *self.inner.span_reporter.lock() = span.reported_by.clone();
+                *self.inner.span_since.lock() = span.since;
                 if let Some(age) = span.free_for_secs {
                     let now = (self.inner.clock)().mono;
                     let since = now.checked_sub(Duration::from_secs(age)).unwrap_or(now);
                     *self.inner.no_holder_since.lock() = Some(since);
                 }
             }
-            (_, true) => {}
-            (_, false) => *self.inner.span_reporter.lock() = None,
+            (_, true) => *self.inner.span_since.lock() = None,
+            (_, false) => {
+                *self.inner.span_reporter.lock() = None;
+                *self.inner.span_since.lock() = None;
+            }
         }
         self.refresh_no_holder();
     }
@@ -528,10 +547,9 @@ impl SupervisorLeaseState {
             *self.inner.no_holder_since.lock() = None;
             if role.runs_hub() || free == Some(false) {
                 // A machine holds the lease (or this one runs the hub): the span is over.
-                self.inner
-                    .no_holder_delivered
-                    .store(false, Ordering::SeqCst);
+                *self.inner.no_holder_delivered.lock() = None;
                 *self.inner.span_reporter.lock() = None;
+                *self.inner.span_since.lock() = None;
             }
             false
         };
@@ -744,6 +762,7 @@ impl SupervisorLeaseState {
             Event::SessionClosed | Event::RelayUnreachableAtBoot => {
                 self.inner.relay_down.store(true, Ordering::SeqCst);
                 *self.inner.relay_free.lock() = None;
+                *self.inner.span_since.lock() = None;
             }
             _ => {}
         }
@@ -3281,6 +3300,7 @@ mod tests {
             let mut ack = free.clone();
             ack.no_holder = Some(crate::remote::protocol::SupervisorLeaseNoHolder {
                 free_for_secs: Some(0),
+                since: Some(1),
                 reported_by: reported_by.map(str::to_owned),
             });
             ack
@@ -3863,13 +3883,21 @@ mod tests {
 
         /// The machine the relay records as having told the owner about the current free span.
         fn reporter(&self) -> Option<String> {
+            self.span().reported_by
+        }
+
+        /// The current free span's anchor.
+        fn span_since(&self) -> Option<u64> {
+            self.span().since
+        }
+
+        fn span(&self) -> crate::remote::protocol::SupervisorLeaseNoHolder {
             let now = self.now();
             lease::lease_read(self.dir.path(), |conn| {
                 let row = lease::current(conn, STORE_USER)?;
                 lease::no_holder_span(conn, STORE_USER, row.as_ref(), now, None)
             })
             .unwrap()
-            .reported_by
         }
 
         /// The primary is down; the read-only standby answers.
@@ -4732,7 +4760,7 @@ mod tests {
             "mach-c's alert is still undecided: its self-check records nothing"
         );
 
-        b.state().note_no_holder_delivered();
+        b.state().note_no_holder_delivered(relay.span_since());
         tokio::time::sleep(NO_HOLDER_REPORTER_FALLBACK * 3).await;
 
         assert_eq!(relay.reporter().as_deref(), Some("mach-b"));
@@ -4804,7 +4832,7 @@ mod tests {
             .await
             .expect("alert raised in bounded (paused) time")
             .expect("lease client alive");
-        a.state().note_no_holder_delivered();
+        a.state().note_no_holder_delivered(relay.span_since());
         tokio::time::sleep(IDLE_CHECK * 2).await;
         assert_eq!(relay.reporter().as_deref(), Some("mach-a"));
         a_task.abort();
@@ -4850,7 +4878,7 @@ mod tests {
             false,
         )
         .await;
-        a.state().note_no_holder_delivered();
+        a.state().note_no_holder_delivered(relay.span_since());
         let mut alerts = a.state().subscribe_no_holder_alert();
         tokio::time::timeout(Duration::from_secs(60), alerts.wait_for(|alert| *alert))
             .await
@@ -4858,6 +4886,40 @@ mod tests {
             .expect("lease client alive");
         assert!(Instant::now() < started + NO_HOLDER_ALERT_AFTER);
         assert_eq!(relay.reporter().as_deref(), Some("mach-a"));
+        a_task.abort();
+    }
+
+    /// A line delivered about an earlier span (sent before a restart, while another machine
+    /// then held the lease and lost it) is never reported for the span after it: the relay
+    /// records no reporter, so the machines in the order still raise the new span.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_about_an_earlier_span_is_not_reported_for_a_later_one() {
+        let relay = StoreRelay::new();
+        let last = checkpoint('f', true);
+        let fence = relay.seed("mach-b", Some(last.id.as_str()));
+        relay.release("mach-b", fence, &last.id);
+        let earlier = relay.span_since().expect("a free span");
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let fence = relay.seed("mach-b", Some(last.id.as_str()));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        relay.release("mach-b", fence, &last.id);
+        assert_ne!(relay.span_since(), Some(earlier));
+        let (a, a_task, _, _, _dir) = store_standby(
+            &relay,
+            "mach-a",
+            checkpoint('o', true),
+            FakeSync::new(checkpoint('x', true), Duration::ZERO),
+            false,
+        )
+        .await;
+        a.state().note_no_holder_delivered(Some(earlier));
+        tokio::time::sleep(IDLE_CHECK * 3).await;
+        assert!(!a.state().no_holder_delivered());
+        assert_eq!(relay.reporter(), None);
+        assert!(
+            !a.state().no_holder_alert(),
+            "no instant alert from a record of another span"
+        );
         a_task.abort();
     }
 
