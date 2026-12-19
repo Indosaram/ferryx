@@ -605,7 +605,11 @@ pub async fn self_check(
         .fetch_optional(&mut *tx)
         .await?;
     if told.as_deref() == Some(state.as_str()) {
-        let told_line = if check.issues.iter().any(|issue| issue.code == BOOT_NO_HOLDER) {
+        let told_line = if check
+            .issues
+            .iter()
+            .any(|issue| issue.code == BOOT_NO_HOLDER)
+        {
             sqlx::query_scalar(
                 "SELECT id FROM chat_outbox
                   WHERE cancelled_at IS NULL
@@ -1312,9 +1316,12 @@ mod tests {
             Some(first)
         );
         let transport = sent(true);
-        crate::chat::reply::with_transport(transport.clone(), deliver_self_check_line(&pool, first))
-            .await
-            .unwrap();
+        crate::chat::reply::with_transport(
+            transport.clone(),
+            deliver_self_check_line(&pool, first),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             start_id(&pool, &transport, &no_holder(100), false).await,
             Some(first),
