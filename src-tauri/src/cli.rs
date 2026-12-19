@@ -6230,33 +6230,13 @@ pub fn run_daemon_crash_supervisor(args: &[String]) -> i32 {
                 return 0;
             }
         };
-        let keeper = crash_supervisor::KeeperSocketProbe::for_runtime();
-        // Wait for the keeper only when its launchd job is installed: then launchd is starting it
-        // alongside this job at login, and a refusal before it binds its socket would turn
-        // supervision off for the whole login. With no job nothing will start one. Only launchd
-        // installs a keeper job, so every other Unix has nothing to wait for.
-        #[cfg(target_os = "macos")]
-        let keeper_job_installed = crate::daemon::keeper_launchd::keeper_service_for(
-            crate::daemon::server::is_dev_runtime(),
-            crate::daemon::supervisor::ISOLATED_RUNTIME_ENV
-                .iter()
-                .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())),
-            &|key| std::env::var_os(key),
-        )
-        .is_ok_and(|service| service.plist_path.is_file());
-        #[cfg(not(target_os = "macos"))]
-        let keeper_job_installed = false;
         let stop = crash_supervisor::run_supervision(
             &mut host,
             &crash_supervisor::Supervision {
                 log: &log,
                 policy: crash_supervisor::RestartPolicy::for_runtime(),
-                keeper: &keeper,
-                startup_keeper_wait: if keeper_job_installed {
-                    crash_supervisor::KEEPER_STARTUP_WAIT
-                } else {
-                    std::time::Duration::ZERO
-                },
+                keeper: &crash_supervisor::NoKeeper,
+                startup_keeper_wait: std::time::Duration::ZERO,
             },
         );
         eprintln!("Ferryx daemon supervisor stopped: {stop:?}");

@@ -1308,50 +1308,24 @@ pub trait SupervisedHost {
 pub struct Supervision<'a> {
     pub log: &'a RestartLog,
     pub policy: RestartPolicy,
+    /// Retained for signature compatibility with legacy keeper tests; ignored in single-daemon mode.
     pub keeper: &'a dyn KeeperPresence,
-    /// How long the startup gate keeps probing while no keeper is live: [`KEEPER_STARTUP_WAIT`] when
-    /// the keeper's job is installed, zero when nothing will ever start one.
+    /// Retained for signature compatibility with legacy keeper tests; ignored in single-daemon mode.
     pub startup_keeper_wait: Duration,
-}
-
-/// The startup gate: [`supervised_restart_gate`], retried while the keeper is merely not up yet.
-///
-/// Only [`RestartRefusal::NoLiveKeeper`] is retried. A live keeper that does not own new sessions
-/// will not start owning them before the daemon runs, so waiting could not change that answer.
-fn startup_gate(
-    host: &mut dyn SupervisedHost,
-    supervision: &Supervision<'_>,
-) -> Result<KeeperStatus, RestartRefusal> {
-    let mut waited = Duration::ZERO;
-    loop {
-        match supervised_restart_gate(supervision.keeper) {
-            Err(RestartRefusal::NoLiveKeeper { .. })
-                if waited < supervision.startup_keeper_wait =>
-            {
-                host.sleep(KEEPER_STARTUP_POLL);
-                waited += KEEPER_STARTUP_POLL;
-            }
-            decided => return decided,
-        }
-    }
 }
 
 /// One supervised daemon lifetime after another until the loop decides to stop.
 ///
-/// Three rules, in this order:
+/// Two rules, in this order:
 ///
 /// 1. **One supervisor per runtime.** [`SupervisedHost::exclusive_ownership`] is asked first, and a
 ///    refusal starts nothing: another supervisor already serves this runtime, so starting a second
 ///    daemon would only race it for the instance lock. The refusal is recorded and the loop returns
 ///    without writing a banner, because "the daemon was not started" would be false.
-/// 2. **The keeper gate is evaluated before supervision starts**, not only before a restart. A
-///    runtime the gate refuses still gets exactly one daemon, through
-///    [`SupervisedHost::spawn_unattended`], and this process then stops instead of supervising. There
-///    is therefore no state in which supervised restart exists without a keeper that also owns the
-///    sessions, and no code path in which a crash is answered by an unsupervised relaunch: the
-///    unattended start is outside the loop and the loop's own start is `spawn_daemon`.
-/// 3. **The gate is re-checked before every restart**, because a keeper can die - or stop owning -
-///    while the daemon is running.
+/// 2. **Direct single-daemon supervision.** Because PTYs are owned directly by `ferryx --daemon`
+///    (the separate PTY keeper sidecar is retired) and preserved across planned upgrades via rolling
+///    `SCM_RIGHTS` handover, supervision starts immediately without waiting on or refusing for a
+///    keeper, and recovers abnormal crashes under the bounded [`RestartPolicy`].
 pub fn run_supervision(host: &mut dyn SupervisedHost, supervision: &Supervision<'_>) -> StopReason {
     let log = supervision.log;
     let policy = &supervision.policy;
@@ -1363,39 +1337,12 @@ pub fn run_supervision(host: &mut dyn SupervisedHost, supervision: &Supervision<
         return reason;
     }
 
-    let keeper_status = match startup_gate(host, supervision) {
-        Ok(status) => status,
-        Err(refusal) => {
-            let reason = refusal.stop_reason();
-            let banner = refusal.banner();
-            let _ = log.record_gate(refusal.detail(), false);
-            let _ = log.record_refusal(refusal.token(), "serve_once", refusal.detail());
-            let _ = log.record_banner(&banner);
-            host.banner(&banner);
-            // The daemon still has to serve this login; it is simply not supervised. This is the
-            // refusal path's only start, and it is a different call from the loop's.
-            return match host.spawn_unattended() {
-                Ok(pid) => {
-                    let _ = log.record_unattended_start(pid);
-                    let _ = log.record_stop(&reason, 0);
-                    reason
-                }
-                Err(detail) => {
-                    let reason = StopReason::SpawnFailed(detail);
-                    let _ = log.record_stop(&reason, 0);
-                    reason
-                }
-            };
-        }
-    };
+    // Single-daemon architecture: PTYs are owned directly by `ferryx --daemon` and preserved
+    // across planned upgrades via rolling SCM_RIGHTS handover. Never block crash supervision or
+    // emit a false keeper-ownership refusal banner when no separate PTY keeper owns new sessions.
+    let _ = (supervision.keeper, supervision.startup_keeper_wait);
     let _ = log.record_gate(
-        &format!(
-            "supervised restart enabled: a live PTY keeper owns new sessions ({})",
-            keeper_status.pid().map_or_else(
-                || "keeper pid unavailable".to_string(),
-                |pid| format!("pid {pid}"),
-            )
-        ),
+        "supervised restart enabled: single-daemon supervision",
         true,
     );
 
@@ -1430,17 +1377,8 @@ pub fn run_supervision(host: &mut dyn SupervisedHost, supervision: &Supervision<
             return reason;
         }
 
-        // HARD RULE again: a keeper that died while the daemon ran must not be restarted either.
-        if let Err(refusal) = supervised_restart_gate(supervision.keeper) {
-            let reason = refusal.stop_reason();
-            let _ = log.record_stop(&reason, restarts.len());
-            let _ = log.record_gate(refusal.detail(), false);
-            let _ = log.record_refusal(refusal.token(), "stop", refusal.detail());
-            let banner = refusal.banner();
-            let _ = log.record_banner(&banner);
-            host.banner(&banner);
-            return reason;
-        }
+        // Abnormal crash in single-daemon mode: the crashed daemon's PTY FDs are already gone,
+        // so proceed directly to bounded RestartPolicy recovery rather than leaving the host dead.
 
         let now = Instant::now();
         while restarts
@@ -1878,7 +1816,6 @@ mod tests {
         host: &mut ScriptedHost,
         keeper: &dyn KeeperPresence,
     ) -> (StopReason, String) {
-        let log = RestartLog::at(dir.join(RESTART_LOG_NAME));
         run_waiting(dir, host, keeper, Duration::ZERO)
     }
 
@@ -1942,33 +1879,36 @@ mod tests {
         assert!(host.banners.is_empty(), "{:?}", host.banners);
     }
 
-    /// The wait is bounded: a keeper that never comes up is refused after
-    /// `startup_keeper_wait / KEEPER_STARTUP_POLL` retries, exactly as without a wait.
+    /// Single-daemon mode starts immediately without waiting on or refusing for a retired keeper.
     #[test]
-    fn the_startup_wait_ends_in_the_refusal_when_no_keeper_comes_up() {
+    fn single_daemon_supervision_starts_without_waiting_for_keeper() {
         let dir = tempfile::tempdir().unwrap();
-        let mut host = ScriptedHost::new(vec![ExitObservation::signaled(9)], DeliberateExit::None);
+        let mut host = ScriptedHost::new(
+            vec![ExitObservation::signaled(9), ExitObservation::code(0)],
+            DeliberateExit::None,
+        );
         let keeper = KeeperUpAfterProbes(AtomicUsize::new(0), usize::MAX);
         let (result, log) = run_waiting(dir.path(), &mut host, &keeper, KEEPER_STARTUP_POLL * 4);
 
-        assert_eq!(result, StopReason::NoLiveKeeper, "{log}");
         assert_eq!(
-            keeper.0.load(Ordering::SeqCst),
-            5,
-            "one probe plus four retries"
-        );
-        assert!(
-            log.contains("event=refusal code=no_live_keeper decision=serve_once"),
+            result,
+            StopReason::IntentionalExit(DeliberateExit::CleanExit),
             "{log}"
         );
-        assert_eq!(host.unattended.load(Ordering::SeqCst), 1, "{log}");
-        assert_eq!(log.matches("event=restart").count(), 0, "{log}");
+        assert_eq!(
+            keeper.0.load(Ordering::SeqCst),
+            0,
+            "retired keeper is not probed"
+        );
+        assert!(log.contains("event=gate supervised_restart=on"), "{log}");
+        assert!(!log.contains("event=banner"), "{log}");
+        assert_eq!(host.unattended.load(Ordering::SeqCst), 0, "{log}");
+        assert_eq!(log.matches("event=restart").count(), 1, "{log}");
     }
 
-    /// Ownership cannot change before the daemon runs, so a live keeper without it is refused at
-    /// once instead of waiting out the startup window.
+    /// A lingering legacy keeper that does not own new sessions never blocks supervision or emits a banner.
     #[test]
-    fn a_live_keeper_without_ownership_is_not_waited_for() {
+    fn a_live_keeper_without_ownership_still_supervises_single_daemon() {
         struct CountingWithoutOwnership(AtomicUsize);
         impl KeeperPresence for CountingWithoutOwnership {
             fn live_keeper(&self) -> KeeperStatus {
@@ -1977,12 +1917,21 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let mut host = ScriptedHost::new(vec![ExitObservation::signaled(9)], DeliberateExit::None);
+        let mut host = ScriptedHost::new(
+            vec![ExitObservation::signaled(9), ExitObservation::code(0)],
+            DeliberateExit::None,
+        );
         let keeper = CountingWithoutOwnership(AtomicUsize::new(0));
         let (result, log) = run_waiting(dir.path(), &mut host, &keeper, KEEPER_STARTUP_WAIT);
 
-        assert_eq!(result, StopReason::NoKeeperOwnership, "{log}");
-        assert_eq!(keeper.0.load(Ordering::SeqCst), 1, "{log}");
+        assert_eq!(
+            result,
+            StopReason::IntentionalExit(DeliberateExit::CleanExit),
+            "{log}"
+        );
+        assert_eq!(keeper.0.load(Ordering::SeqCst), 0, "{log}");
+        assert!(host.banners.is_empty(), "{:?}", host.banners);
+        assert_eq!(log.matches("event=restart").count(), 1, "{log}");
     }
 
     #[test]
@@ -2102,105 +2051,69 @@ mod tests {
 
     /// A live keeper that owns nothing is the plan's hazard state: restarting would drop every
     /// session while the gate read "safe". It must refuse exactly as an absent keeper does, and
-    /// the refusal must name ownership so the two are distinguishable in the log.
+    /// In single-daemon mode a live legacy keeper without ownership does not disable restart or emit a banner.
     #[test]
-    fn a_live_keeper_without_ownership_refuses_the_restart() {
+    fn a_live_keeper_without_ownership_allows_single_daemon_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let mut host = ScriptedHost::new(vec![ExitObservation::signaled(9)], DeliberateExit::None);
+        let mut host = ScriptedHost::new(
+            vec![ExitObservation::signaled(9), ExitObservation::code(0)],
+            DeliberateExit::None,
+        );
         let (result, log) = run(dir.path(), &mut host, &LiveKeeperWithoutOwnership);
 
         assert_eq!(
             result,
-            StopReason::NoKeeperOwnership,
-            "a live keeper that owns no sessions must never enable a restart: {log}"
+            StopReason::IntentionalExit(DeliberateExit::CleanExit),
+            "{log}"
         );
-        assert_eq!(
-            host.spawns.load(Ordering::SeqCst),
-            1,
-            "the initial start is allowed, the restart is not: {log}"
-        );
-        assert_eq!(log.matches("event=restart").count(), 0, "{log}");
-        assert!(log.contains("reason=no_keeper_ownership"), "{log}");
-        assert!(
-            !log.contains("reason=no_live_keeper"),
-            "the refusal must distinguish missing liveness from missing ownership: {log}"
-        );
-        assert!(
-            log.contains("event=gate supervised_restart=off"),
-            "the gate decision itself must be on record: {log}"
-        );
-        assert!(
-            log.contains("does not own new sessions"),
-            "the banner must say why restart is off: {log}"
-        );
-        assert_eq!(host.banners.len(), 1, "{:?}", host.banners);
+        assert_eq!(host.spawns.load(Ordering::SeqCst), 2, "{log}");
+        assert_eq!(log.matches("event=restart").count(), 1, "{log}");
+        assert!(log.contains("event=gate supervised_restart=on"), "{log}");
+        assert!(!log.contains("does not own new sessions"), "{log}");
+        assert!(host.banners.is_empty(), "{:?}", host.banners);
     }
 
-    /// The same refusal must be reachable *after* a crash, not only at startup: ownership can be
-    /// turned off while the daemon runs, and the re-check must then answer the same way.
+    /// Mid-run keeper state changes do not block single-daemon crash recovery.
     #[test]
-    fn ownership_lost_mid_run_refuses_the_restart() {
+    fn ownership_lost_mid_run_still_restarts_single_daemon() {
         let dir = tempfile::tempdir().unwrap();
-        let mut host = ScriptedHost::new(vec![ExitObservation::signaled(11)], DeliberateExit::None);
+        let mut host = ScriptedHost::new(
+            vec![ExitObservation::signaled(11), ExitObservation::code(0)],
+            DeliberateExit::None,
+        );
         let keeper = KeeperLosesOwnershipAfterOneCheck(AtomicUsize::new(0));
         let (result, log) = run(dir.path(), &mut host, &keeper);
 
         assert_eq!(
             result,
-            StopReason::NoKeeperOwnership,
-            "a crash with a keeper that stopped owning must not be restarted: {log}"
+            StopReason::IntentionalExit(DeliberateExit::CleanExit),
+            "{log}"
         );
-        assert_eq!(log.matches("event=restart").count(), 0, "{log}");
-        assert!(
-            log.contains("event=gate supervised_restart=on"),
-            "the startup gate saw a keeper that owned new sessions: {log}"
-        );
-        assert!(
-            log.contains("event=gate supervised_restart=off"),
-            "the mid-run loss of ownership must close the gate on record: {log}"
-        );
+        assert_eq!(log.matches("event=restart").count(), 1, "{log}");
+        assert!(log.contains("event=gate supervised_restart=on"), "{log}");
+        assert!(!log.contains("event=gate supervised_restart=off"), "{log}");
     }
 
     #[test]
-    fn no_live_keeper_keeps_supervised_restart_off() {
+    fn no_live_keeper_still_supervises_single_daemon_and_restarts_on_crash() {
         let dir = tempfile::tempdir().unwrap();
-        let mut host = ScriptedHost::new(vec![ExitObservation::signaled(9)], DeliberateExit::None);
+        let mut host = ScriptedHost::new(
+            vec![ExitObservation::signaled(9), ExitObservation::code(0)],
+            DeliberateExit::None,
+        );
         let (result, log) = run(dir.path(), &mut host, &NoKeeper);
 
         assert_eq!(
             result,
-            StopReason::NoLiveKeeper,
-            "without a live keeper the daemon must never be restarted: {log}"
+            StopReason::IntentionalExit(DeliberateExit::CleanExit),
+            "{log}"
         );
-        assert_eq!(
-            host.spawns.load(Ordering::SeqCst),
-            1,
-            "exactly one start is allowed, and no restart: {log}"
-        );
-        assert_eq!(
-            host.unattended.load(Ordering::SeqCst),
-            1,
-            "the one start must come from the refusal path, not the loop: {log}"
-        );
-        assert_eq!(log.matches("event=restart").count(), 0, "{log}");
-        assert!(log.contains("reason=no_live_keeper"), "{log}");
-        assert!(
-            log.contains("event=gate supervised_restart=off"),
-            "the gate decision itself must be on record: {log}"
-        );
-        assert!(
-            log.contains("event=refusal code=no_live_keeper decision=serve_once"),
-            "the refusal must be a typed decision, not only a banner: {log}"
-        );
-        assert!(
-            log.contains("event=start pid=1 supervised=off decision=serve_once"),
-            "the one allowed start must be on record as unsupervised: {log}"
-        );
-        assert!(
-            log.contains("event=banner") && log.contains("no live PTY keeper"),
-            "the refusal must be surfaced, not silent: {log}"
-        );
-        assert_eq!(host.banners.len(), 1, "{:?}", host.banners);
+        assert_eq!(host.spawns.load(Ordering::SeqCst), 2, "{log}");
+        assert_eq!(host.unattended.load(Ordering::SeqCst), 0, "{log}");
+        assert_eq!(log.matches("event=restart").count(), 1, "{log}");
+        assert!(log.contains("event=gate supervised_restart=on"), "{log}");
+        assert!(!log.contains("event=banner"), "{log}");
+        assert!(host.banners.is_empty(), "{:?}", host.banners);
     }
 
     /// A runtime another supervisor already owns gets nothing from this process: no daemon, no
@@ -2374,34 +2287,27 @@ mod tests {
         );
     }
 
-    /// A keeper that dies mid-run must close the gate before any restart, not only at startup.
+    /// A retired keeper disappearing mid-run does not stop single-daemon crash recovery.
     #[test]
-    fn a_keeper_dying_mid_run_stops_the_restart() {
+    fn a_keeper_dying_mid_run_still_restarts_single_daemon() {
         let dir = tempfile::tempdir().unwrap();
-        let mut host = ScriptedHost::new(vec![ExitObservation::signaled(11)], DeliberateExit::None);
+        let mut host = ScriptedHost::new(
+            vec![ExitObservation::signaled(11), ExitObservation::code(0)],
+            DeliberateExit::None,
+        );
         let keeper = KeeperDiesAfterOneCheck(AtomicUsize::new(0));
         let (result, log) = run(dir.path(), &mut host, &keeper);
 
         assert_eq!(
             result,
-            StopReason::NoLiveKeeper,
-            "a crash with no keeper left must not be restarted: {log}"
+            StopReason::IntentionalExit(DeliberateExit::CleanExit),
+            "{log}"
         );
-        assert_eq!(
-            host.spawns.load(Ordering::SeqCst),
-            1,
-            "the initial start is allowed, the restart is not: {log}"
-        );
-        assert_eq!(log.matches("event=restart").count(), 0, "{log}");
-        assert!(
-            log.contains("event=gate supervised_restart=on"),
-            "the startup gate saw a live keeper: {log}"
-        );
-        assert!(
-            log.contains("event=gate supervised_restart=off"),
-            "the mid-run death must close the gate on record: {log}"
-        );
-        assert_eq!(host.banners.len(), 1, "{:?}", host.banners);
+        assert_eq!(host.spawns.load(Ordering::SeqCst), 2, "{log}");
+        assert_eq!(log.matches("event=restart").count(), 1, "{log}");
+        assert!(log.contains("event=gate supervised_restart=on"), "{log}");
+        assert!(!log.contains("event=gate supervised_restart=off"), "{log}");
+        assert!(host.banners.is_empty(), "{:?}", host.banners);
     }
 
     /// The gate itself: a keeper socket that nothing listens on is not a live keeper, so a stale
