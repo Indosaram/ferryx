@@ -11953,8 +11953,10 @@ impl DaemonServer {
                     remote_host,
                     remote_port,
                 }) => {
-                    match crate::paired_host::client::MachineClient::new()
-                        .attach_tcp_forward(&self.paired_hosts, host_id, generation, &remote_host, remote_port)
+                    // Boxed, like every byte-pump arm here: inline, these futures sit in the request
+                    // loop's frame and overflow a 2 MiB debug test thread on Windows.
+                    match Box::pin(crate::paired_host::client::MachineClient::new()
+                        .attach_tcp_forward(&self.paired_hosts, host_id, generation, &remote_host, remote_port))
                         .await
                     {
                         Ok(forward) => {
@@ -11969,7 +11971,7 @@ impl DaemonServer {
                             let mut uds_stream = tokio::io::join(reader.into_inner(), write_half);
                             let mut ws_stream =
                                 crate::remote::attach_crypto::WebSocketByteStream::new(forward.socket);
-                            let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream).await;
+                            let _ = Box::pin(tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream)).await;
                             drop(forward.lease);
                             return;
                         }
@@ -11977,8 +11979,8 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::PairedSshAttach { host_id, generation }) => {
-                    match crate::paired_host::client::MachineClient::new()
-                        .attach_ssh(&self.paired_hosts, host_id, generation)
+                    match Box::pin(crate::paired_host::client::MachineClient::new()
+                        .attach_ssh(&self.paired_hosts, host_id, generation))
                         .await
                     {
                         Ok(ssh) => {
@@ -11993,7 +11995,7 @@ impl DaemonServer {
                             let mut uds_stream = tokio::io::join(reader.into_inner(), write_half);
                             let mut ws_stream =
                                 crate::remote::attach_crypto::WebSocketByteStream::new(ssh.socket);
-                            let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream).await;
+                            let _ = Box::pin(tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream)).await;
                             drop(ssh.lease);
                             return;
                         }
