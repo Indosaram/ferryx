@@ -1046,7 +1046,11 @@ async fn recover_no_holder_line() {
     };
     match ferryx_hub::readiness::recover_no_holder_line(&launch.hub.pool).await {
         Ok(Some((id, delivered))) => {
-            tracing::info!(id, delivered, "recovered the no-holder line announced before");
+            tracing::info!(
+                id,
+                delivered,
+                "recovered the no-holder line announced before"
+            );
             NO_HOLDER_LINE.send_if_modified(|line| {
                 let empty = line.is_none();
                 if empty {

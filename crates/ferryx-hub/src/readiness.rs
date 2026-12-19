@@ -1303,12 +1303,18 @@ mod tests {
             .expect("queued");
         // The restarted daemon's self-check finds the outcome told and queues nothing.
         assert_eq!(start_id(&pool, &sent(false), &no_holder, false).await, None);
-        assert_eq!(recover_no_holder_line(&pool).await.unwrap(), Some((id, false)));
+        assert_eq!(
+            recover_no_holder_line(&pool).await.unwrap(),
+            Some((id, false))
+        );
         let transport = sent(true);
         crate::chat::reply::with_transport(transport, deliver_self_check_line(&pool, id))
             .await
             .unwrap();
-        assert_eq!(recover_no_holder_line(&pool).await.unwrap(), Some((id, true)));
+        assert_eq!(
+            recover_no_holder_line(&pool).await.unwrap(),
+            Some((id, true))
+        );
 
         let standby_line = BootFacts {
             lease: Some(standby(Some("Laptop B"))),
