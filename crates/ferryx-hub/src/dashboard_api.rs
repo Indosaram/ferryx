@@ -721,11 +721,23 @@ fn job_view(row: JobRow) -> Value {
         "payload": payload,
         "enabled": enabled == 1,
         "next_run_at": next,
+        "pin": pin_view(machine.as_deref()),
         "machine_id": machine,
         "created_at": created,
         "updated_at": updated,
         "error": error,
     })
+}
+
+/// Where the job runs, as the owner fixes it: `here`, `other` (pinned to another machine; only
+/// a re-pin is accepted here) or `unknown` (no machine runs it until it is re-pinned).
+fn pin_view(machine: Option<&str>) -> Value {
+    let state = match machine {
+        Some(crate::cron_pin::UNKNOWN_MACHINE) => "unknown",
+        machine if crate::cron_pin::current().owns(machine) => "here",
+        _ => "other",
+    };
+    json!({"state": state, "runs_here": state == "here"})
 }
 
 /// Refuses an edit of a job pinned to another machine: only that machine runs it, so an edit
@@ -916,6 +928,9 @@ pub async fn install_cron_preset(
 
     let created = inserted.rows_affected() > 0;
     if created {
+        crate::cron_pin::forget_tombstone(&state.pool, &id)
+            .await
+            .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         crate::schedule::poke_scheduler();
     }
     let row = fetch_job(&state.pool, &id)
@@ -1022,6 +1037,9 @@ pub async fn create_cron_job(
             format!("cron job {id} already exists"),
         ));
     }
+    crate::cron_pin::forget_tombstone(&state.pool, &id)
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     crate::schedule::poke_scheduler();
     let row = fetch_job(&state.pool, &id)
         .await?
@@ -1080,6 +1098,16 @@ pub async fn update_cron_job(
     UrlPath(id): UrlPath<String>,
     Json(input): Json<CronJobUpdateInput>,
 ) -> ApiResult<Json<Value>> {
+    if let CronJobUpdateInput {
+        machine_id: Some(target),
+        expression: None,
+        payload: None,
+        session_key: None,
+        enabled: None,
+    } = &input
+    {
+        return repin_cron_job(&state.pool, &id, target).await;
+    }
     let (_, old_session, old_expression, old_payload_json, old_enabled, _, _, _, old_machine) =
         fetch_job(&state.pool, &id)
             .await?
@@ -1210,6 +1238,10 @@ pub async fn delete_cron_job(
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Response> {
     refuse_foreign(&state.pool, &id).await?;
+    let machine = crate::cron_pin::job_machine(&state.pool, &id)
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("cron job"))?;
     let deleted = sqlx::query("DELETE FROM scheduled_jobs WHERE id = ?")
         .bind(&id)
         .execute(&state.pool)
@@ -1217,8 +1249,46 @@ pub async fn delete_cron_job(
     if deleted.rows_affected() == 0 {
         return Err(ApiError::not_found("cron job"));
     }
+    // The holder's copy of a job pinned here must not come back with its next checkpoint.
+    crate::cron_pin::record_tombstone(&state.pool, &id, machine.as_deref())
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     crate::schedule::poke_scheduler();
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The owner moves a job to the machine `target` names (this one when empty): the one edit
+/// accepted for a job pinned to another or no known machine. The job keeps its schedule; a
+/// job pinned here that had no next run gets one.
+async fn repin_cron_job(pool: &SqlitePool, id: &str, target: &str) -> ApiResult<Json<Value>> {
+    let (_, _, expression, payload_json, enabled, next, _, _, _) = fetch_job(pool, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("cron job"))?;
+    let pinning = crate::cron_pin::current();
+    let machine = pinning
+        .pin_for(Some(target))
+        .ok_or_else(|| ApiError::bad_request("machine_id must name a machine"))?;
+    let next = match next {
+        None if enabled == 1 && pinning.owns(Some(&machine)) => {
+            let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+            Some(first_run_at(&expression, &payload)?)
+        }
+        next => next,
+    };
+    sqlx::query(
+        "UPDATE scheduled_jobs SET machine_id = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(&machine)
+    .bind(&next)
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    crate::schedule::poke_scheduler();
+    let row = fetch_job(pool, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("cron job"))?;
+    Ok(Json(job_view(row)))
 }
 
 /// Pause clears the next run; resume schedules the next occurrence from now. ferryx used to
@@ -2124,6 +2194,72 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"], CHAT_UNAVAILABLE);
+    }
+
+    /// A job pinned to no known machine (or another one) shows as such, refuses edits, and the
+    /// owner re-pins it with `machine_id`. Deleting a job leaves a tombstone; creating it again
+    /// clears it.
+    #[tokio::test]
+    async fn a_foreign_job_is_visible_and_only_re_pinned() {
+        let (app, pool) = app().await;
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, machine_id) VALUES('lost', 'every 1h', '{}', 1, NULL, 'unknown')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, list) = call(&app, "GET", "/api/cron/jobs", None, &[]).await;
+        assert_eq!(list["items"][0]["pin"]["state"], "unknown");
+        assert_eq!(list["items"][0]["pin"]["runs_here"], false);
+
+        let edit = json!({"payload": {"prompt": "x"}});
+        let (status, _) = call(&app, "PUT", "/api/cron/jobs/lost", Some(edit), &[]).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a foreign job is not edited");
+        let mixed = json!({"machine_id": "m-x", "enabled": false});
+        let (status, _) = call(&app, "PUT", "/api/cron/jobs/lost", Some(mixed), &[]).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a re-pin carries no other edit");
+
+        let (status, moved) = call(
+            &app,
+            "PUT",
+            "/api/cron/jobs/lost",
+            Some(json!({"machine_id": "m-x"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(moved["machine_id"], "m-x");
+        assert_eq!(moved["pin"]["state"], "other");
+        assert_eq!(moved["payload"], json!({}), "a re-pin edits nothing else");
+
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/cron/jobs",
+            Some(json!({"id": "mine", "expression": "every 1h", "payload": {}})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = call(&app, "DELETE", "/api/cron/jobs/mine", None, &[]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let tombstones = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM cron_job_tombstones WHERE job_id = 'mine'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(tombstones().await, 1);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/cron/jobs",
+            Some(json!({"id": "mine", "expression": "every 1h", "payload": {}})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(tombstones().await, 0, "a job created again is live");
     }
 
     #[tokio::test]

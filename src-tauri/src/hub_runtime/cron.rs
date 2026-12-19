@@ -25,11 +25,25 @@ impl Default for CronLanes {
     }
 }
 
-/// Installs the machine this daemon runs cron jobs for: its account machine id.
+/// Installs the machine this daemon runs cron jobs for: its account machine id, and the lease
+/// role it last persisted, which decides where a database's unpinned jobs came from.
 pub(super) async fn install_pinning() {
-    ferryx_hub::cron_pin::install(ferryx_hub::cron_pin::Pinning {
-        machine: account_machine_id().await,
-    });
+    use crate::daemon::supervisor_lease_client::{lease_file_path, load_persisted};
+    use crate::daemon::supervisor_lease_role::LastRole;
+    use ferryx_hub::cron_pin::LastLease;
+    let lease = match load_persisted(lease_file_path()).await {
+        None => LastLease::Unknown,
+        Some(persisted) => match persisted.last_role {
+            LastRole::Holder => LastLease::Holder,
+            LastRole::Standby => LastLease::Standby {
+                holder: persisted.holder_machine_id,
+            },
+            LastRole::Unleased => LastLease::Unknown,
+        },
+    };
+    ferryx_hub::cron_pin::install(
+        ferryx_hub::cron_pin::Pinning::of(account_machine_id().await.as_deref()).with_lease(lease),
+    );
 }
 
 /// Starts the scheduler and the cron sockets on `pool`, replacing the ones already running.

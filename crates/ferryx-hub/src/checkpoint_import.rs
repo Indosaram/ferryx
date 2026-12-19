@@ -710,6 +710,7 @@ fn install_env(
 struct ImportStatus<'a> {
     checkpoint_id: &'a str,
     supervisor_id: Option<&'a str>,
+    source_machine_id: &'a str,
     imported_at: String,
     unmapped_hosts: &'a [String],
     held_goals: &'a [String],
@@ -909,6 +910,7 @@ async fn import_staged(
     .await
     .map_err(io::Error::other)??;
 
+    let source_machine_id = unpacked.manifest.source_machine_id.clone();
     let outcome = ImportOutcome {
         checkpoint_id: unpacked.checkpoint_id,
         supervisor_id: unpacked.manifest.supervisor_id,
@@ -923,6 +925,7 @@ async fn import_staged(
     let status = ImportStatus {
         checkpoint_id: &outcome.checkpoint_id,
         supervisor_id: outcome.supervisor_id.as_deref(),
+        source_machine_id: &source_machine_id,
         imported_at: timestamp(now_ts),
         unmapped_hosts: &outcome.unmapped_hosts,
         held_goals: &outcome.held_goals,
@@ -1007,9 +1010,9 @@ fn undo_moves(moved: &[(PathBuf, PathBuf)]) {
     }
 }
 
-/// Copies the unpacked database to `tmp` and maps its host ids there. A job the exporter left
-/// unpinned (a build from before pinning) is pinned to the machine that exported it, the one
-/// that ran it.
+/// Copies the unpacked database to `tmp` and maps its host ids there. The checkpoint's source
+/// machine is recorded in it ([`crate::cron_pin::IMPORT_SOURCE_KEY`]) and a job the exporter
+/// left unpinned (a build from before pinning) is pinned to that machine, the one that ran it.
 async fn stage_database(
     unpacked_db: &Path,
     tmp: &Path,
@@ -1030,12 +1033,17 @@ async fn stage_database(
     .map_err(io::Error::other)??;
     let pool = open_staged(tmp).await?;
     let mapped = map_host_ids(&pool, own_machine_id, paired, now_ts).await;
-    let pinned = match source_machine_id.trim() {
-        "" => Ok(0),
-        source => match pool.acquire().await {
-            Ok(mut conn) => crate::cron_pin::adopt_unpinned(&mut conn, source).await,
+    // An exporter that did not name itself leaves its rows to no known machine.
+    let source = match source_machine_id.trim() {
+        "" => crate::cron_pin::UNKNOWN_MACHINE,
+        source => source,
+    };
+    let pinned = match pool.acquire().await {
+        Ok(mut conn) => match crate::cron_pin::record_import_source(&mut conn, source).await {
+            Ok(()) => crate::cron_pin::adopt_unpinned(&mut conn, source).await,
             Err(error) => Err(error),
         },
+        Err(error) => Err(error),
     };
     // The promotion seals this staged file next; no connection may keep it open.
     crate::storage::close_fully(&pool).await;
@@ -1049,28 +1057,23 @@ async fn stage_database(
 /// [`crate::hub::Hub::open`] calls this; a process opening beside the daemon (`ferryx-cli mcp`)
 /// uses [`crate::storage::connect`] and leaves the staged file for the daemon.
 ///
-/// After a swap the imported rows left unpinned are pinned away from this machine and this
-/// machine's own jobs and their runs are put back from the replaced database, so the import
-/// never replays or rewinds them; then rows from before pinning are pinned to this machine
-/// ([`crate::cron_pin::settle_opened`]).
+/// After a swap this machine's own jobs, their runs and its deletions are put back from the
+/// replaced database, so the import never replays, rewinds or revives them; then every
+/// unpinned row is pinned to the machine it came from ([`crate::cron_pin::settle_opened`]).
 pub async fn open_with_staged_swap(
     db_path: &Path,
     now_ts: i64,
 ) -> crate::error::Result<SqlitePool> {
-    let (mut swapped, mut replaced) = (false, None);
+    let mut replaced = None;
     if let Some(dir) = db_path.parent() {
         let dir = dir.to_owned();
-        (swapped, replaced) = tokio::task::spawn_blocking(move || {
-            let staged = dir.join(INCOMING_DB).exists();
-            let replaced = apply_staged_swap(&dir, now_ts)?;
-            io::Result::Ok((staged && !dir.join(INCOMING_DB).exists(), replaced))
-        })
-        .await
-        .map_err(|error| crate::error::HubError::message(format!("staged swap: {error}")))??;
+        replaced = tokio::task::spawn_blocking(move || apply_staged_swap(&dir, now_ts))
+            .await
+            .map_err(|error| crate::error::HubError::message(format!("staged swap: {error}")))??;
     }
     let pool = crate::storage::connect(db_path).await?;
-    let machine = crate::cron_pin::current().machine;
-    crate::cron_pin::settle_opened(&pool, swapped, replaced.as_deref(), machine.as_deref()).await?;
+    let pinning = crate::cron_pin::current();
+    crate::cron_pin::settle_opened(&pool, db_path, replaced.as_deref(), &pinning).await?;
     Ok(pool)
 }
 
@@ -1641,8 +1644,15 @@ mod tests {
             status["unmapped_hosts"],
             serde_json::json!(["machine:machine-c", "unmapped:stranger"])
         );
+        assert_eq!(status["source_machine_id"], "machine-a");
 
         let pool = open_target(&hub).await;
+        let source: String = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(crate::cron_pin::IMPORT_SOURCE_KEY)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(source, "machine-a", "the import records its source machine");
         type Held = (String, Option<String>, Option<String>, Option<String>);
         let held: Held = sqlx::query_as(
             "SELECT run_state, state_detail, held_from, held_detail FROM supervisor_goals WHERE goal_id = ?",
