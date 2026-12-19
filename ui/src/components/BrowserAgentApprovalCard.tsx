@@ -32,14 +32,16 @@ export function BrowserAgentApprovalCard() {
 
   useEffect(() => {
     let cancelled = false;
-    // The change event carries the authoritative pending list; the overview read only seeds
-    // the list until the first event and keeps controller names current.
-    let heardEvent = false;
+    // The event stream is only a wake-up: a single event can be lost (a webview (re)load
+    // racing the emit, a listener registered after it), and one lost event must not hide
+    // every pending card until the next change (F3 r3b, todo 76: six grant requests pending,
+    // no card). Every wake-up and the mount re-read the authoritative overview, so the card
+    // tracks the backend's pending list no matter which events arrived.
     const refresh = () =>
       getBrowserAgentOverview().then(
         (overview) => {
           if (cancelled || !overview) return;
-          if (!heardEvent) setPending(overview.pending);
+          setPending(overview.pending);
           setControllers(overview.controllers);
         },
         (failure: unknown) => {
@@ -47,11 +49,8 @@ export function BrowserAgentApprovalCard() {
         },
       );
     // Subscribe before the first read so a request arriving in between is not missed.
-    const unlisten = onBrowserAgentApprovals((next) => {
+    const unlisten = onBrowserAgentApprovals(() => {
       if (cancelled) return;
-      heardEvent = true;
-      setPending(next);
-      // A pairing just approved adds a controller name the card needs for later requests.
       void refresh();
     });
     void refresh();

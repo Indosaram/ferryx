@@ -213,6 +213,31 @@ describe("useBrowserAgentActivity surfaces", () => {
     expect(view.getByTestId("maho-agent-controlled-banner")).toBeInTheDocument();
   });
 
+  it("shows a pending request its change event never delivered", async () => {
+    // F3 r3b todo 76: the hook seeded with an empty overview, the request was added
+    // afterwards and its change event never reached the listener (a webview (re)load raced
+    // the emit). Any later wake-up re-reads the authoritative overview, so the row renders
+    // even though the event payload was stale.
+    const store = makeStore();
+    addTab(store, "docs", { title: "Docs" });
+    const view = await mountSurfaces(store, "docs");
+    expect(view.queryByTestId("maho-agent-task-approval")).toBeNull();
+
+    const request: BrowserAgentApproval = {
+      id: "a9",
+      kind: "originGrant",
+      controller: controllerId,
+      origin: "https://docs.example.com",
+      scopes: ["read"],
+      expiresInMs: 60_000,
+    };
+    host.overview = overview([request]);
+    await act(async () => {
+      host.approvalsHandler?.([]);
+    });
+    expect((await view.findAllByTestId("maho-agent-task-approval")).length).toBe(1);
+  });
+
   it("focuses a controlled tab from the Agent Tasks section", async () => {
     const store = makeStore();
     addTab(store, "docs", { title: "Docs", agentControlled: true });

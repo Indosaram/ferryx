@@ -319,14 +319,15 @@ export function useBrowserAgentActivity(options: BrowserAgentActivityOptions = {
 
   useEffect(() => {
     let cancelled = false;
-    // The change event carries the authoritative pending list; the overview read only seeds
-    // it until the first event and keeps controller names current (as the approval card does).
-    let heardEvent = false;
+    // The event stream is only a wake-up: a single event can be lost (a webview (re)load
+    // racing the emit), and one lost event must not hide pending requests, controller names or
+    // leases until the next change (F3 r3b, todo 76). Every wake-up and the mount re-read the
+    // authoritative overview, so the rows track the backend no matter which events arrived.
     const refresh = () =>
       getBrowserAgentOverview().then(
         (overview) => {
           if (cancelled || !overview) return;
-          if (!heardEvent) setPending(overview.pending);
+          setPending(overview.pending);
           setControllers(overview.controllers);
           setLeases(overview.leases ?? []);
         },
@@ -338,11 +339,8 @@ export function useBrowserAgentActivity(options: BrowserAgentActivityOptions = {
     // `listen` throws synchronously when the host exposes no event bridge (a web or remote
     // build), and this hook is mounted by the shell in every mode: a missing bridge must
     // leave the badge off, not tear down the mount.
-    const approvals = subscribeOrNothing(() => onBrowserAgentApprovals((next) => {
+    const approvals = subscribeOrNothing(() => onBrowserAgentApprovals(() => {
       if (cancelled) return;
-      heardEvent = true;
-      setPending(next);
-      // A pairing just approved adds a controller name the surfaces need for later requests.
       void refresh();
     }));
     const help = subscribeOrNothing(() => onBrowserAgentHelpRequest((request) => {

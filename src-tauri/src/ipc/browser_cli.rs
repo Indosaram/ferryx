@@ -4374,17 +4374,75 @@ where
     }
 }
 
-/// Holds this adapter process's presence with the running app until the app goes away, so the
-/// app closes the controller's approval requests and frees its tabs when the process ends. An
-/// app that does not know presence (older build) or is not running leaves nothing to hold.
+/// After a failed presence registration or a dropped held connection, the next registration
+/// attempt waits out the [`PresenceRetry`] backoff (its current `delay`). The adapter's own
+/// requests re-arm sooner (see `browser::agent::pipe::SocketTransport`); this bounds how long
+/// a connection dropped with no traffic leaves the app thinking the controller is gone.
+#[derive(Debug)]
+struct PresenceRetry {
+    delay: std::time::Duration,
+}
+
+impl PresenceRetry {
+    /// The test seam can pin the pause; production waits a beat between attempts.
+    fn new() -> Self {
+        Self {
+            delay: presence_retry_pause(),
+        }
+    }
+
+    /// Waits out the current pause, then grows it towards the ceiling so an app that is down
+    /// for a while is retried at a steady, idle rate instead of in a hot loop.
+    async fn wait(&mut self) {
+        let pause = self.delay;
+        tokio::time::sleep(pause).await;
+        self.delay = (self.delay * 2).min(std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(not(test))]
+fn presence_retry_pause() -> std::time::Duration {
+    std::time::Duration::from_secs(5)
+}
+
+/// Tests pin the retry pause per case, so "the adapter registers again" is observed as an
+/// event, not after a fixed production-length sleep.
+#[cfg(test)]
+static PRESENCE_RETRY_TEST_PAUSE: std::sync::Mutex<std::time::Duration> =
+    std::sync::Mutex::new(std::time::Duration::from_millis(50));
+
+#[cfg(test)]
+fn presence_retry_pause() -> std::time::Duration {
+    *PRESENCE_RETRY_TEST_PAUSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Holds this adapter process's presence with the running app until the process ends, so the
+/// app closes the controller's approval requests and frees its tabs when the process ends.
+/// Registration is retried for as long as the adapter lives: a one-shot failure (the app
+/// mid-restart, the endpoint replacing, the listener accepting and dropping) or a held
+/// connection that drops while the adapter keeps running would otherwise depart a controller
+/// that is still here, and the app would clear the leases its requests keep renewing (F3 r3b,
+/// todo 76). An app that does not know presence (older build) or is not running is retried the
+/// same way; the delay keeps that idle.
 pub async fn hold_agent_presence(auth: ControllerAuth) {
-    let held = match connect_browser_endpoint().await {
-        Ok((stream, token)) => open_agent_presence(stream, &token, auth).await,
-        Err(error) => Err(error.to_string()),
-    };
-    match held {
-        Ok((mut reader, _writer)) => peer_gone(&mut reader).await,
-        Err(error) => tracing::debug!(%error, "no presence held with the Ferryx app"),
+    hold_agent_presence_at(&browser_cli_socket_path(), auth).await
+}
+
+/// [`hold_agent_presence`] against the endpoint at `socket_path`.
+async fn hold_agent_presence_at(socket_path: &Path, auth: ControllerAuth) {
+    let mut retry = PresenceRetry::new();
+    loop {
+        let held = match connect_browser_endpoint_at(socket_path).await {
+            Ok((stream, token)) => open_agent_presence(stream, &token, auth.clone()).await,
+            Err(error) => Err(error.to_string()),
+        };
+        match held {
+            Ok((mut reader, _writer)) => peer_gone(&mut reader).await,
+            Err(error) => tracing::debug!(%error, "no presence held with the Ferryx app"),
+        }
+        retry.wait().await;
     }
 }
 
@@ -8801,5 +8859,116 @@ mod tests {
                 .any(|record| record.id == id && !record.revoked)
         });
         assert!(paired, "leaving keeps the pairing");
+    }
+
+    /// F3 r3b todo 76: the app must not learn "the controller is gone" while its adapter
+    /// process is still alive. `hold_agent_presence` registers presence once and then keeps
+    /// registering it: a held connection the server dropped (or a registration that failed
+    /// while the app restarted) is followed by another registration, not by silence for the
+    /// rest of the adapter's lifetime. Before, one lost registration departed the controller
+    /// and freed the leases its requests kept renewing.
+    #[cfg(feature = "desktop")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_presence_reregisters_while_the_adapter_lives() {
+        use crate::browser::agent::service::with_state_for_test;
+        use crate::browser::agent::{ApprovalResolution, ControllerId};
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = temp_dir.path().join("browser.sock");
+        start_browser_cli_server_for_test(
+            app.handle().clone(),
+            Arc::new(BrowserManager::new()),
+            &endpoint,
+        )
+        .expect("start browser CLI server");
+
+        let now = std::time::Instant::now();
+        let id = ControllerId::generate();
+        with_state_for_test(|state| {
+            let pairing = state
+                .request_pairing(id, "presence-retry", SECRET, now)
+                .expect("pairing request");
+            state
+                .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                .expect("pairing approved");
+        });
+        let auth = ControllerAuth {
+            id: id.to_string(),
+            secret: SECRET.into(),
+        };
+        let live = || async {
+            crate::browser::agent::service::controller_summary(&auth)
+                .await
+                .expect("own summary")[0]
+                .live
+        };
+        // Waits (bounded) until the live flag becomes `want`; polls the flag itself so no
+        // fixed sleep stands in for the event, and the deadline fails the test when the
+        // holder never re-registers.
+        async fn until_live(
+            live: &(dyn Fn() -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = bool> + Send>,
+            > + Send
+                  + Sync),
+            want: bool,
+        ) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while live().await != want {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the live flag never became {want}"));
+        }
+        let live_flag = {
+            let auth = auth.clone();
+            move || {
+                let auth = auth.clone();
+                Box::pin(async move {
+                    crate::browser::agent::service::controller_summary(&auth)
+                        .await
+                        .expect("own summary")[0]
+                        .live
+                })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+            }
+        };
+
+        // The holder runs as the adapter would run it, against an app that answers.
+        let holder = tokio::spawn(hold_agent_presence_at(&endpoint, auth.clone()));
+        until_live(&live_flag, true).await;
+
+        // The app takes its endpoint down (a restart, a crashed accept loop): the held
+        // connection closes, and the same holder registers with the endpoint that replaces
+        // it. The test cannot take the server's listener back, so the holder's server goes
+        // away differently: its task is replaced by one pointed at a path that only later
+        // gets a server.
+        holder.abort();
+        let _ = holder.await;
+        until_live(&live_flag, false).await;
+
+        let late_dir = tempfile::tempdir().expect("late tempdir");
+        let late_endpoint = late_dir.path().join("browser.sock");
+        let late = tokio::spawn(hold_agent_presence_at(&late_endpoint, auth.clone()));
+        // Nothing listens yet: the first registrations fail, and the holder must not die of
+        // it. It has not marked the controller live either (no server, no attend).
+        tokio::task::yield_now().await;
+        assert!(
+            !live().await,
+            "a holder that never reached a server marks nothing live"
+        );
+        start_browser_cli_server_for_test(
+            app.handle().clone(),
+            Arc::new(BrowserManager::new()),
+            &late_endpoint,
+        )
+        .expect("start the late server");
+        until_live(&live_flag, true).await;
+        late.abort();
+        let _ = late.await;
     }
 }
