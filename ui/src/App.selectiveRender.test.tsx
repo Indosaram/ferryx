@@ -135,7 +135,7 @@ vi.mock("./components/remoteDesktop/GlobalRemoteDesktopCanvas", () => ({
 vi.mock("./components/TerminalPane", () => ({
   TerminalPane: ({ session }: { session: TerminalSession }) => {
     renders.paneBySessionId[session.id] = (renders.paneBySessionId[session.id] ?? 0) + 1;
-    return <div data-testid="terminal-pane" data-session-id={session.id} />;
+    return <div data-testid="terminal-pane" data-session-id={session.id} data-remote-state={session.remoteConnectionState ?? ""} />;
   },
 }));
 
@@ -217,7 +217,7 @@ function store(): WorkspaceStore {
   return renders.store;
 }
 
-async function mountSplitApp() {
+async function mountSplitApp(overrides: Record<string, Partial<TerminalSession>> = {}) {
   const commits = { count: 0 };
   await act(async () => {
     render(
@@ -241,11 +241,11 @@ async function mountSplitApp() {
         activeWorktreePath: worktree.path,
         layout: splitLayout(),
         sessions: {
-          "session-1": session("session-1", "backend-1"),
-          "session-2": session("session-2", "backend-2"),
+          "session-1": { ...session("session-1", "backend-1"), ...overrides["session-1"] },
+          "session-2": { ...session("session-2", "backend-2"), ...overrides["session-2"] },
           // Already identified, so the agent report below changes activity only, not the session.
-          "session-3": session("session-3", "backend-3", "omo"),
-          "session-4": session("session-4", "backend-4"),
+          "session-3": { ...session("session-3", "backend-3", "omo"), ...overrides["session-3"] },
+          "session-4": { ...session("session-4", "backend-4"), ...overrides["session-4"] },
         },
       },
     });
@@ -263,6 +263,27 @@ function resetCounts(commits: { count: number }): void {
   renders.workspaceApp = 0;
   renders.paneBySessionId = {};
   commits.count = 0;
+}
+
+/** The split tab's second pane is an SSH pane that has already connected once. */
+const REMOTE_PANE: Record<string, Partial<TerminalSession>> = {
+  "session-2": { workspaceId: "ssh:remote-host", lifecycle: "running", remoteConnectionState: "connected", remoteGeneration: 0 },
+};
+
+/** The split tab's first pane carries the full recovery authority an affirmative exit is fenced on. */
+const EXIT_FENCED_PANE: Record<string, Partial<TerminalSession>> = {
+  "session-1": { incarnation: "inc-1", daemonEpoch: "epoch-1", recoveryToken: 7, recoveryKey: "key-1" },
+};
+
+function pane(sessionId: string): HTMLElement {
+  const match = screen.getAllByTestId("terminal-pane").find((candidate) => candidate.dataset.sessionId === sessionId);
+  if (!match) throw new Error(`pane ${sessionId} not mounted`);
+  return match;
+}
+
+function splitTabConnectionState(): string | null {
+  const splitTab = screen.getByText("Split").closest('[role="tab"]') as HTMLElement;
+  return splitTab.querySelector<HTMLElement>('[data-testid="tab-connection-indicator"]')?.dataset.connectionState ?? null;
 }
 
 describe("App selective re-rendering on per-pane reports", () => {
@@ -322,5 +343,91 @@ describe("App selective re-rendering on per-pane reports", () => {
     expect(renders.workspaceApp).toBe(0);
     expect(renders.paneBySessionId["session-1"] ?? 0).toBe(0);
     expect(renders.paneBySessionId["session-2"] ?? 0).toBe(0);
+  });
+
+  it("does not re-render WorkspaceApp on repeated remote status reports while the pane and its tab show the latest one", async () => {
+    const commits = await mountSplitApp(REMOTE_PANE);
+    resetCounts(commits);
+
+    // The SSH pane sits in the local fixture workspace, where a `reconnecting` or `disconnected`
+    // pane would also start local recovery (a real structural change); an SSH workspace never
+    // does. The reports here flap between states that only move the transport fields.
+    for (let generation = 1; generation <= 10; generation += 1) {
+      const state = generation % 2 === 1 ? "connected" : "missing";
+      act(() => {
+        store().dispatchWorkspaceAction({
+          type: "SESSION_REMOTE_STATUS",
+          status: {
+            sessionId: "backend-2",
+            state,
+            generation,
+            failure: state === "missing" ? { kind: "missing", message: "session not known to the queried daemon" } : null,
+            replayGap: null,
+          },
+        });
+      });
+      expect(pane("session-2").dataset.remoteState).toBe(state);
+      expect(splitTabConnectionState()).toBe(state === "missing" ? "disconnected" : null);
+    }
+
+    expect(pane("session-2").dataset.remoteState).toBe("missing");
+    expect(splitTabConnectionState()).toBe("disconnected");
+    expect(store().activity.getState().sessions["session-2"]?.remoteGeneration).toBe(10);
+    expect(commits.count).toBeGreaterThan(0);
+    expect(renders.workspaceApp).toBe(0);
+  });
+
+  it("re-renders WorkspaceApp when a remote session is confirmed gone", async () => {
+    const commits = await mountSplitApp(REMOTE_PANE);
+    resetCounts(commits);
+
+    act(() => {
+      store().dispatchWorkspaceAction({ type: "REMOTE_SESSION_GONE", sessionId: "session-2", backendSessionId: "backend-2" });
+    });
+
+    expect(renders.workspaceApp).toBeGreaterThan(0);
+    expect(store().state.sessions["session-2"]?.backendSessionId).not.toBe("backend-2");
+  });
+
+  it("re-renders WorkspaceApp when a remote status report confirms the process lost", async () => {
+    const commits = await mountSplitApp(REMOTE_PANE);
+    resetCounts(commits);
+
+    act(() => {
+      store().dispatchWorkspaceAction({
+        type: "SESSION_REMOTE_STATUS",
+        status: {
+          sessionId: "backend-2",
+          state: "expired",
+          generation: 1,
+          failure: { kind: "expired", message: "remote session expired" },
+          replayGap: null,
+        },
+      });
+    });
+
+    expect(renders.workspaceApp).toBeGreaterThan(0);
+    expect(store().state.sessions["session-2"]?.backendSessionId).not.toBe("backend-2");
+  });
+
+  it("re-renders WorkspaceApp on an affirmative exit", async () => {
+    const commits = await mountSplitApp(EXIT_FENCED_PANE);
+    resetCounts(commits);
+
+    act(() => {
+      store().dispatchWorkspaceAction({
+        type: "SESSION_AFFIRMATIVE_EXIT",
+        sessionId: "session-1",
+        backendSessionId: "backend-1",
+        incarnation: "inc-1",
+        daemonEpoch: "epoch-1",
+        token: 7,
+        key: "key-1",
+        exitCode: 0,
+      });
+    });
+
+    expect(renders.workspaceApp).toBeGreaterThan(0);
+    expect(store().state.sessions["session-1"]?.lifecycle).toBe("exited");
   });
 });

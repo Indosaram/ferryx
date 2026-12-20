@@ -1,4 +1,5 @@
 import { useRef, useSyncExternalStore } from "react";
+import type { TerminalSession } from "../lib/types";
 import type { WorkspaceState } from "./workspaceStore";
 
 /**
@@ -15,16 +16,47 @@ const VOLATILE_KEYS: ReadonlySet<string> = new Set<keyof WorkspaceState>([
   "attentionSuppressions",
 ]);
 
-function sameStructure(a: WorkspaceState, b: WorkspaceState): boolean {
+/**
+ * The per-session fields a remote status report rewrites: the transport's connection state,
+ * generation, failure and replay gap. A report that changes only these leaves the pane's identity,
+ * backend and lifecycle alone, so it is not a structural change; one that also moves the backend or
+ * the lifecycle (a confirmed loss, an exit) still is.
+ */
+const VOLATILE_SESSION_KEYS: ReadonlySet<string> = new Set<keyof TerminalSession>([
+  "remoteConnectionState",
+  "remoteGeneration",
+  "remoteFailure",
+  "remoteReplayGap",
+]);
+
+function sameExcept(a: object, b: object, volatile: ReadonlySet<string>, nested?: (key: string, left: unknown, right: unknown) => boolean): boolean {
   const left = a as Record<string, unknown>;
   const right = b as Record<string, unknown>;
   for (const key of Object.keys(left)) {
-    if (!VOLATILE_KEYS.has(key) && !Object.is(left[key], right[key])) return false;
+    if (volatile.has(key) || Object.is(left[key], right[key])) continue;
+    if (!nested?.(key, left[key], right[key])) return false;
   }
   for (const key of Object.keys(right)) {
-    if (!VOLATILE_KEYS.has(key) && !(key in left)) return false;
+    if (!volatile.has(key) && !(key in left)) return false;
   }
   return true;
+}
+
+function sameSessionsStructure(a: WorkspaceState["sessions"], b: WorkspaceState["sessions"]): boolean {
+  const ids = Object.keys(a);
+  if (ids.length !== Object.keys(b).length) return false;
+  for (const id of ids) {
+    const left = a[id];
+    const right = b[id];
+    if (left === right) continue;
+    if (!left || !right || !sameExcept(left, right, VOLATILE_SESSION_KEYS)) return false;
+  }
+  return true;
+}
+
+function sameStructure(a: WorkspaceState, b: WorkspaceState): boolean {
+  return sameExcept(a, b, VOLATILE_KEYS, (key, left, right) =>
+    key === "sessions" && sameSessionsStructure(left as WorkspaceState["sessions"], right as WorkspaceState["sessions"]));
 }
 
 /**
@@ -38,7 +70,8 @@ export type WorkspaceStateStore = {
   /**
    * The structure slice: the state as of its last structural change. A report that only touches
    * volatile fields returns the same object, so a structure subscriber does not render for it;
-   * its volatile fields may be stale and must be read through `getState` or a selector instead.
+   * its volatile fields, including each session's remote transport fields, may be stale and must
+   * be read through `getState` or a selector instead.
    */
   getStructure: () => WorkspaceState;
   setState: (next: WorkspaceState) => void;
@@ -48,11 +81,17 @@ export type WorkspaceStateStore = {
 export function createWorkspaceStateStore(initial: WorkspaceState): WorkspaceStateStore {
   let state = initial;
   let structure = initial;
+  // The state `structure` was last checked against: every `getSnapshot` call reads the structure,
+  // and the comparison walks the sessions, so it runs once per published state.
+  let checked = initial;
   const listeners = new Set<() => void>();
   return {
     getState: () => state,
     getStructure: () => {
-      if (structure !== state && !sameStructure(structure, state)) structure = state;
+      if (checked !== state) {
+        if (!sameStructure(structure, state)) structure = state;
+        checked = state;
+      }
       return structure;
     },
     setState: (next) => {

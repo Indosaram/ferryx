@@ -1437,6 +1437,8 @@ const selectSplitViewActivity = (views: WorkspaceActivityViews) => ({
   unreadTabIds: views.state.unreadTabIds,
   activityByTabId: views.tabActivity,
   activityBySessionId: views.paneActivityBySessionId,
+  liveSessions: views.state.sessions,
+  liveWorkspaceId: views.state.workspaceId,
 });
 const NO_PANE_ACTIVITY: Record<string, TerminalActivity> = {};
 const selectPaneActivity = (views: WorkspaceActivityViews) => views.paneActivityBySessionId ?? NO_PANE_ACTIVITY;
@@ -1603,8 +1605,13 @@ function ActivityTerminalSplitView({
   ...props
 }: { activity: WorkspaceActivitySource }
   & Omit<ComponentProps<typeof TerminalSplitView>, "unreadTabIds" | "activityByTabId" | "activityBySessionId">) {
-  const live = useWorkspaceActivity(activity, selectSplitViewActivity, sameShallow);
-  return <TerminalSplitView {...props} {...live} />;
+  const { liveSessions, liveWorkspaceId, ...live } = useWorkspaceActivity(activity, selectSplitViewActivity, sameShallow);
+  // WorkspaceApp does not render for a remote status report that only moves a session's transport
+  // fields, so its `sessions` can be stale there; the panes and tab indicators draw the live ones.
+  // While a project switch renders the incoming workspace before the store holds it, the live
+  // sessions still belong to the outgoing one and the rendered ones are used.
+  const sessions = liveWorkspaceId === props.workspaceId ? liveSessions : props.sessions;
+  return <TerminalSplitView {...props} {...live} sessions={sessions} />;
 }
 
 function ActivityValueMomentObserver({
