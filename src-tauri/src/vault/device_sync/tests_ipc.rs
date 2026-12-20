@@ -16,6 +16,11 @@ async fn harness(
     prefix: &str,
     presence: Vec<Result<PresenceMethod, PresenceError>>,
 ) -> (VaultBrokerSlot, tempfile::TempDir) {
+    // The broker only keeps a file identity with this opt-in; without it the test depended on an
+    // earlier test in the same process having set it. Every test sets the same value.
+    unsafe {
+        std::env::set_var("KEYFERRYX_ALLOW_FILE_IDENTITY", "1");
+    }
     let root = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
     let home = root.path().join("home");
     let runtime = root.path().join("runtime");
