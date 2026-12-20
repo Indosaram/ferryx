@@ -511,6 +511,15 @@ test("picker --release maps each library outcome to its documented exit code", a
 
 // --- build-remote.sh, end to end over stub transports -------------------------
 
+// build-remote.sh reads its sccache step from scripts/sccache. These stand-ins report a ready
+// host and pass the command's status through, so no test installs sccache on this machine.
+function stubSccache(scripts) {
+  mkdirSync(join(scripts, "sccache"), { recursive: true });
+  for (const f of ["install-host.sh", "sccache-wrap", "s3.toml"]) writeFileSync(join(scripts, "sccache", f), "");
+  writeFileSync(join(scripts, "sccache", "ensure-host.sh"), "echo __FERRYX_SCCACHE_READY__\n");
+  writeFileSync(join(scripts, "sccache", "build-env.sh"), 'fx_scc_report() { exit "$1"; }\n');
+}
+
 // A private copy of the real build-remote.sh, with the roster-reading picker and
 // the ssh binary replaced by stubs. Nothing here reaches a network or a real host:
 // the claim library under test is the shipped one.
@@ -522,6 +531,7 @@ function remoteSandbox(t, mode) {
   mkdirSync(bin, { recursive: true });
   copyFileSync(LIB, join(scripts, "lib", "build-host-claims.sh"));
   writeFileSync(join(scripts, "lib", "prune-shared-target.sh"), "");
+  stubSccache(scripts);
   copyFileSync(join(SCRIPTS, "build-remote.sh"), join(scripts, "build-remote.sh"));
   chmodSync(join(scripts, "build-remote.sh"), 0o755);
   writeFileSync(join(scripts, "pick-build-host.sh"), [
@@ -542,7 +552,13 @@ function remoteSandbox(t, mode) {
   writeFileSync(join(bin, "ssh"), [
     "#!/usr/bin/env bash",
     "cat >/dev/null",
+    // The sccache setup call runs `sh -s` on the host; the build itself names no command.
+    'if [ "${*: -1}" = "sh -s" ]; then',
+    '  if [ "$STUBMODE" = noscc ]; then echo "sccache-setup: no server"; echo __FERRYX_SCCACHE_FAILED__; else echo __FERRYX_SCCACHE_READY__; fi',
+    "  exit 0",
+    "fi",
     'case "$STUBMODE" in',
+    `  noscc) touch "$FERRYX_BUILD_LOCKDIR/ran"; echo "__FERRYX_EXIT__0" ;;`,
     `  ok) echo "__FERRYX_EXIT__0" ;;`,
     `  fail) echo "remote boom"; echo "__FERRYX_EXIT__7" ;;`,
     `  nomarker) echo "remote log, then silence" ;;`,
@@ -582,6 +598,15 @@ test("build-remote reports the remote status from the marker", async t => {
   const r = await invoke();
   assert.equal(r.code, 7, r.err);
   assert.equal(existsSync(join(dir, "stubhost")), false, "a failed build still releases");
+});
+
+test("a host whose sccache cannot be set up builds nothing and exits 6", async t => {
+  const { dir, invoke } = remoteSandbox(t, "noscc");
+  const r = await invoke();
+  assert.equal(r.code, 6, r.err);
+  assert.match(r.err, /refusing to build uncached/);
+  assert.equal(existsSync(join(dir, "ran")), false, "the command never reached the host");
+  assert.equal(existsSync(join(dir, "stubhost")), false, "the claim is released");
 });
 
 // No marker means the command may still be running on the host, but that run keeps its
@@ -631,6 +656,7 @@ function liveRemote(t) {
   for (const d of [scripts, real]) copyFileSync(LIB, join(d, "lib", "build-host-claims.sh"));
   // The stub ssh runs the command on this machine: a real prune would empty its shared target.
   writeFileSync(join(scripts, "lib", "prune-shared-target.sh"), "");
+  stubSccache(scripts);
   copyFileSync(join(SCRIPTS, "build-remote.sh"), join(scripts, "build-remote.sh"));
   copyFileSync(join(SCRIPTS, "pick-build-host.sh"), join(real, "pick-build-host.sh"));
   writeFileSync(join(scripts, "pick-build-host.sh"), [
