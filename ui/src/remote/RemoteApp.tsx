@@ -8851,7 +8851,7 @@ export const RemoteHostConnection: React.FC<{
         />
       ) : null}
 
-      {token && !accountPreselection && (activeRouteLabel !== null || historySearchAvailable) ? (
+      {!phoneHome && token && !accountPreselection && (activeRouteLabel !== null || historySearchAvailable) ? (
         <div data-testid="remote-route-row" className="mx-3 mt-1 flex min-h-8 items-center gap-2 text-xs text-chat-foreground-secondary">
           {activeRouteLabel !== null ? (
             <span
@@ -9217,8 +9217,18 @@ export const RemoteHostConnection: React.FC<{
                     ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING)
                     : chatWarnings
                 }
-                isRunning={chatIsRunning}
-                activityState={chatActivity === "working" ? "thinking" : "idle"}
+                isRunning={
+                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
+                    ? false
+                    : chatIsRunning
+                }
+                activityState={
+                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
+                    ? "idle"
+                    : chatActivity === "working"
+                      ? "thinking"
+                      : "idle"
+                }
                 onSendMessage={(text) => {
                   if (!desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode) {
                     const trimmed = text.trim();
