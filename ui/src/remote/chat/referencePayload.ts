@@ -6,6 +6,7 @@
  */
 import { remoteFetch } from "../relayE2E";
 import { referenceChatRoute, type ReferencePayloadRef, type ReferenceTargetRef } from "./referenceTypes";
+import { canonicalReferenceRegistryId } from "./referenceTypes";
 
 /** Payloads this client reads. Diff payloads are retired; a host answering one is unavailable. */
 export type ReferencePayloadKind = "output";
@@ -73,7 +74,7 @@ function payloadQuery(sessionId: string, target: ReferenceTargetRef, registryId:
   params.set("ownerId", ownerId);
   params.set("epoch", epoch);
   params.set("backendSessionId", backendSessionId);
-  params.set("registryId", registryId);
+  params.set("registryId", canonicalReferenceRegistryId(registryId));
   const providerSessionId = target.providerSessionId;
   if (typeof providerSessionId === "string" && providerSessionId.trim().length > 0) {
     params.set("providerSessionId", providerSessionId);

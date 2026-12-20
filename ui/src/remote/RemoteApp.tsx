@@ -150,6 +150,7 @@ import {
   referenceChatRoute,
   referenceIsOutcomeUnknown,
   referenceMentionFor,
+  canonicalReferenceRegistryId,
   referenceNativeKindFromRegistryId,
   referenceNativeKindIsNative,
   referencePromptNeedsConfirmation,
@@ -1709,7 +1710,7 @@ function referenceChatReadQuery(
   params.set("ownerId", ownerId);
   params.set("epoch", epoch);
   params.set("backendSessionId", backendSessionId);
-  params.set("registryId", registryId);
+  params.set("registryId", canonicalReferenceRegistryId(registryId));
   const providerSessionId = target.providerSessionId;
   if (typeof providerSessionId === "string" && providerSessionId.trim().length > 0) {
     params.set("providerSessionId", providerSessionId);
@@ -5903,7 +5904,7 @@ export const RemoteHostConnection: React.FC<{
         sessionId,
         token: bearer,
         target,
-        registryId: chatAgentTypeRef.current ?? "",
+        registryId: canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""),
         limit: CHAT_HISTORY_PAGE_LIMIT,
         cursor,
         signal,
@@ -5959,7 +5960,7 @@ export const RemoteHostConnection: React.FC<{
     (target: ReferenceTargetRef, params: unknown) => ({
       requestId: newChatRequestId(),
       target: target.target,
-      ...(chatAgentTypeRef.current ? { registryId: chatAgentTypeRef.current } : {}),
+      ...(chatAgentTypeRef.current ? { registryId: canonicalReferenceRegistryId(chatAgentTypeRef.current) } : {}),
       params,
     }),
     [],
@@ -6048,7 +6049,7 @@ export const RemoteHostConnection: React.FC<{
         {
           requestId,
           target: target.target,
-          ...(chatAgentTypeRef.current ? { registryId: chatAgentTypeRef.current } : {}),
+          ...(chatAgentTypeRef.current ? { registryId: canonicalReferenceRegistryId(chatAgentTypeRef.current) } : {}),
           params: payload,
         },
         undefined,
@@ -7070,7 +7071,7 @@ export const RemoteHostConnection: React.FC<{
     bindReferencePayloadRoute({
       baseUrl: transportBaseUrl,
       token,
-      registryId: chatAgentType,
+      registryId: canonicalReferenceRegistryId(chatAgentType),
     });
     return () => bindReferencePayloadRoute(null);
   }, [chatAgentType, chatTargetKey, payloadCapable, token, transportBaseUrl, viewMode]);
@@ -9357,7 +9358,7 @@ export const RemoteHostConnection: React.FC<{
                 }
                 pageDisclosure={
                   !desktopSidebar &&
-                  (chatPage?.availability === "scrollback" ||
+                  ((chatPage?.availability === "scrollback" && (!normalizedChatProvider || chatTranscript.length > 0)) ||
                     (supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode))
                     ? null
                     : chatPageDisclosure

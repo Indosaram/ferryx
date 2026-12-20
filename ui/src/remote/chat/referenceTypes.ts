@@ -691,6 +691,18 @@ export function referenceNativeKindIsNative(kind: ReferenceNativeHistoryKind): b
   return kind !== "unavailable";
 }
 
+/**
+ * Canonical wire registry id for reference-chat endpoints.
+ *
+ * Aliases such as `maho`/`mhc` (`omo`), `agy` (`antigravity`), and `cursor-agent` (`cursor`)
+ * map to their canonical native reader id so both current and older host daemons resolve the
+ * native transcript instead of falling back to empty scrollback.
+ */
+export function canonicalReferenceRegistryId(registryId: string): string {
+  const nativeKind = referenceNativeKindFromRegistryId(registryId);
+  return referenceNativeKindIsNative(nativeKind) ? nativeKind : registryId;
+}
+
 /** The native reader a history source belongs to. */
 export function referenceNativeKindOfSource(
   source: ReferenceHistorySource,
