@@ -81,7 +81,7 @@ ferryx-cli cloud reconcile
 - **Second-round live smoke on the other 3 active providers (commit `5b28975d`, all rolled back/deleted to 0 leftovers):**
   - `freestyle`: `create` + SSH bootstrap + `ensure_host` **PASS** (171s, Ubuntu glibc 2.39); `cloud socket` forward timed out at 30s (needs stream-local forward investigation).
   - `codespaces`: `gh codespace create -m basicLinux32gb` **PASS**; next step `ssh -T` `$HOME` probe returned empty output and rolled back cleanly.
-  - `blaxel`: create + BusyBox `flock -n` bootstrap (`omo` + `ferryx-cli` download/sha256) **PASS** (76s); `enroll` exited 127 (`not found`) because Blaxel runs musl/BusyBox while the pinned `ferryx-cli` artifact is dynamically linked against glibc (`ld-linux-x86-64.so.2`).
+  - `blaxel`: create + BusyBox `flock -n` bootstrap (`omo` + `ferryx-cli` download/sha256) **PASS** (76s); `enroll` exited 127 (`not found`) because Blaxel runs musl/BusyBox while the pinned `ferryx-cli` artifact is dynamically linked against glibc (`ld-linux-x86-64.so.2`). The bootstrap now runs the downloaded client before marking it installed and refuses a musl host with exit `10`, so this fails at `Bootstrap` and rolls back instead of failing at `Enroll`. Making Blaxel work still needs a statically linked (musl) `ferryx-cli` pin or a glibc image through `BL_IMAGE` (Blaxel's Debian images are `blaxel/ts-app`, `blaxel/py-app`); neither has been verified live.
 - **Skipped:** `instabox` (CLI session expired; `bong-i-1` untouched).
 - **Dropped (5 low-quota/unavailable providers removed in `5b28975d`):** `sprites`, `vercel`, `opencomputer`, `tensorlake`, `prized`.
 

@@ -3043,7 +3043,14 @@ impl Access {
         let result = self.run("printf %s \"$HOME\"", 30).await?;
         let home = result.stdout.trim().to_string();
         if home.is_empty() {
-            return Err("the box did not report a home directory".into());
+            // The transport's own exit and stderr are the only clue to why nothing came back (an
+            // ssh or ProxyCommand failure exits 255 with the reason on stderr), so they are kept.
+            return Err(format!(
+                "the box did not report a home directory (exit {:?}{}): {}",
+                result.exit_code,
+                if result.timed_out { ", timed out" } else { "" },
+                tail(&result.stderr, 600)
+            ));
         }
         Ok(home)
     }
@@ -5392,9 +5399,11 @@ mod housekeeping_tests {
 
     /// A provider that records what `write_file` was handed. `FakeProvider` deliberately leaves
     /// that at the trait default, so a test that asserts on pushed bytes needs its own double.
+    /// `exec_reply`, when set, is what every `exec` answers instead of the fake's empty success.
     struct RecordingProvider {
         inner: std::sync::Arc<crate::cloud_host::provider::fake::FakeProvider>,
         writes: parking_lot::Mutex<Vec<(String, u32, Vec<u8>)>>,
+        exec_reply: Option<ExecResult>,
     }
 
     impl RecordingProvider {
@@ -5402,7 +5411,13 @@ mod housekeeping_tests {
             Self {
                 inner,
                 writes: parking_lot::Mutex::new(Vec::new()),
+                exec_reply: None,
             }
+        }
+
+        fn with_exec_reply(mut self, reply: ExecResult) -> Self {
+            self.exec_reply = Some(reply);
+            self
         }
 
         fn writes(&self) -> Vec<(String, u32, Vec<u8>)> {
@@ -5469,7 +5484,8 @@ mod housekeeping_tests {
             command: &str,
             timeout_seconds: u64,
         ) -> Result<ExecResult, crate::cloud_host::provider::SandboxError> {
-            self.inner.exec(sandbox_id, command, timeout_seconds).await
+            let result = self.inner.exec(sandbox_id, command, timeout_seconds).await?;
+            Ok(self.exec_reply.clone().unwrap_or(result))
         }
 
         async fn write_file(
@@ -5605,6 +5621,26 @@ mod housekeeping_tests {
             .await
             .expect("nothing to push is not a failure");
         assert!(provider.writes().is_empty(), "{:?}", provider.writes());
+    }
+
+    #[tokio::test]
+    async fn a_failed_home_probe_keeps_the_transport_exit_and_stderr() {
+        let fake = std::sync::Arc::new(crate::cloud_host::provider::fake::FakeProvider::new());
+        let id = ready_machine(&fake).await;
+        let reply = ExecResult {
+            exit_code: Some(255),
+            stdout: String::new(),
+            stderr: "kex_exchange_identification: Connection closed by remote host".into(),
+            timed_out: false,
+        };
+        let provider = std::sync::Arc::new(RecordingProvider::new(fake).with_exec_reply(reply));
+
+        let error = relay_access(provider, &id)
+            .home()
+            .await
+            .expect_err("an empty probe is not a home directory");
+        assert!(error.contains("Some(255)"), "{error}");
+        assert!(error.contains("kex_exchange_identification"), "{error}");
     }
 
     #[test]

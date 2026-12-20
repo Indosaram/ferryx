@@ -642,6 +642,22 @@ start_host() {
   fail 1 "$FX_ENGINE rpc daemon is not reachable at $FX_RPC_SOCKET"
 }
 
+require_runnable_relay_client() {
+  # $1 ferryx-cli path. The pinned client is a dynamically linked glibc build,
+  # so on a musl image (Alpine/BusyBox, e.g. Blaxel's base image) its loader is
+  # missing and every later call exits 127, first seen at enrollment after the
+  # box was already provisioned. It is refused here instead, where the cause is
+  # known, and the same check keeps a cached install that cannot run from
+  # passing as installed.
+  if "$1" --version </dev/null >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -e /lib/ld-musl-x86_64.so.1 ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then
+    fail 10 "the pinned ferryx-cli needs glibc and this host has only musl; use a glibc image for the relay role"
+  fi
+  fail 10 "the pinned ferryx-cli does not run on this host"
+}
+
 install_relay_client() {
   # Filled in by the ferryx-cli release task: until FX_FERRYX_CLI_URL and
   # FX_FERRYX_CLI_SHA256 are pinned, the relay role fails loudly instead of
@@ -656,6 +672,7 @@ install_relay_client() {
   fi
   target="$FX_INSTALL_ROOT/relay/$FX_FERRYX_CLI_SHA256"
   if [ -f "$target/.install-complete" ] && [ -f "$target/ferryx-cli" ]; then
+    require_runnable_relay_client "$target/ferryx-cli"
     step "ferryx-cli $FX_FERRYX_CLI_SHA256 already installed, skipping download"
     FERRYX_CLI_BIN="$target/ferryx-cli"
     return 0
@@ -670,6 +687,7 @@ install_relay_client() {
     fail 12 "sha256 mismatch for ferryx-cli: expected $FX_FERRYX_CLI_SHA256 got $actual"
   fi
   chmod 700 "$FX_STAGING/ferryx-cli"
+  require_runnable_relay_client "$FX_STAGING/ferryx-cli"
   printf '%s\n' "$FX_FERRYX_CLI_SHA256" >"$FX_STAGING/.install-complete"
   rm -rf "$target"
   mv "$FX_STAGING" "$target"
