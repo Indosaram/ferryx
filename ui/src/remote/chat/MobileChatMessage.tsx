@@ -416,7 +416,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                 aria-label="Edit from here"
                 title="Edit from here"
                 onClick={() => onEditFrom(editFromSeq)}
-                className="flex min-h-9 items-center gap-1 rounded px-2 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="flex min-h-11 items-center gap-1 rounded px-2.5 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 Edit from here
               </button>

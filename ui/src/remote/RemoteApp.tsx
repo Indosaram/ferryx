@@ -6643,8 +6643,26 @@ export const RemoteHostConnection: React.FC<{
     return "omo";
   });
   const [preferredModelId, setPreferredModelId] = useState<string | null>(null);
-  const [preferredEffort, setPreferredEffort] = useState<ReasoningEffortId>("standard");
-  const [preferredPermissionMode, setPreferredPermissionMode] = useState<StructuredPermissionMode>("full-access");
+  const [preferredEffort, setPreferredEffort] = useState<ReasoningEffortId>(() => {
+    try {
+      const saved = localStorage.getItem("ferryx.mobile.preferredEffort.v1");
+      if (saved && REASONING_EFFORTS.some((item) => item.id === saved)) return saved as ReasoningEffortId;
+    } catch {
+      // Ignore storage failures.
+    }
+    return "standard";
+  });
+  const [preferredPermissionMode, setPreferredPermissionMode] = useState<StructuredPermissionMode>(() => {
+    try {
+      const saved = localStorage.getItem("ferryx.mobile.preferredPermissionMode.v1");
+      if (saved === "full-access" || saved === "auto" || saved === "auto-accept-edits" || saved === "supervised") {
+        return saved;
+      }
+    } catch {
+      // Ignore storage failures.
+    }
+    return "full-access";
+  });
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [structuredLiveModels, setStructuredLiveModels] = useState<readonly StructuredModelInfo[]>([]);
   const [structuredModelsLoading, setStructuredModelsLoading] = useState(false);
@@ -8882,7 +8900,7 @@ export const RemoteHostConnection: React.FC<{
           contextLabel={contextName(model.context)}
           pickerOpen={selectorOpen}
           onTogglePicker={() => setSelectorOpen((open) => !open)}
-          attention={mobileAttention}
+          attention={phoneHome ? null : mobileAttention}
           viewMode={viewMode === "chat" || viewMode === "terminal" ? viewMode : null}
           onViewModeChange={setViewMode}
           sessionCount={phoneHome ? undefined : (sessionSheetTabs.length >= 1 ? sessionSheetTabs.length : undefined)}
@@ -9232,12 +9250,15 @@ export const RemoteHostConnection: React.FC<{
                     aria-label={`Model and reasoning (${activeHarness.label})`}
                     title={`${activeHarness.label} · ${effortLabel}`}
                     onClick={() => {
-                      if (!chatStructuredMode && normalizedChatProvider) {
-                        setPreferredNewChatProvider(harnessDescriptor(normalizedChatProvider).id);
-                      }
+                      const activeId = chatStructuredMode && REMOTE_STRUCTURED_PROVIDERS.has(activeStructuredProvider)
+                        ? (activeStructuredProvider as HarnessId)
+                        : normalizedChatProvider
+                          ? harnessDescriptor(normalizedChatProvider).id
+                          : null;
+                      if (activeId) setPreferredNewChatProvider(activeId);
                       setModelSheetOpen(true);
                     }}
-                    className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="inline-flex h-11 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <HarnessIcon id={activeHarness.id} className="size-4" />
                     <ChevronDown aria-hidden="true" className="size-3.5 opacity-80" />
@@ -9536,7 +9557,7 @@ export const RemoteHostConnection: React.FC<{
         onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
         onNewTerminal={phoneHome ? undefined : createTerminalHere}
         onNewWorktree={phoneHome ? undefined : createWorktree}
-        onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}
+        onOpenMachines={phoneHome || isAccountMode ? undefined : () => setHostDrawerOpen(true)}
         onOpenBrowser={phoneHome ? undefined : (canOpenBrowser ? () => setViewMode("browser") : undefined)}
         onOpenPhoneAlerts={phoneHome ? undefined : token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
         onOpenPreview={phoneHome ? undefined : (token ? () => setPreviewOpen(true) : undefined)}
@@ -9600,11 +9621,7 @@ export const RemoteHostConnection: React.FC<{
       <ModelReasoningSheet
         open={modelSheetOpen}
         onClose={() => setModelSheetOpen(false)}
-        selectedHarness={
-          (chatStructuredMode && REMOTE_STRUCTURED_PROVIDERS.has(activeStructuredProvider)
-            ? activeStructuredProvider
-            : preferredNewChatProvider) as HarnessId
-        }
+        selectedHarness={preferredNewChatProvider}
         selectedModelId={preferredModelId ?? (!chatStructuredMode ? (chatPage?.composer?.models?.current ?? null) : null)}
         selectedEffort={preferredEffort}
         selectedPermissionMode={preferredPermissionMode}
@@ -9626,15 +9643,12 @@ export const RemoteHostConnection: React.FC<{
         }
         loadingModels={chatStructuredMode ? structuredModelsLoading : false}
         onSelectHarness={(nextHarness) => {
+          // Browsing harness tabs switches the viewed tab locally without spawning a session.
           setPreferredNewChatProvider(nextHarness);
-          setPreferredModelId(null);
           try {
             localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
           } catch {
             // Ignore storage failures.
-          }
-          if (chatStructuredMode && nextHarness !== activeStructuredProvider) {
-            void openRemoteStructuredChat(nextHarness);
           }
         }}
         onSelectModel={(nextHarness, nextModelId) => {
@@ -9647,6 +9661,11 @@ export const RemoteHostConnection: React.FC<{
           }
           if (chatStructuredMode && nextHarness !== activeStructuredProvider) {
             void openRemoteStructuredChat(nextHarness);
+          } else if (chatStructuredMode && chatStructuredSessionId) {
+            void remoteStructuredChatTransport()(
+              { op: "settings", sessionId: chatStructuredSessionId, body: { model: nextModelId } },
+              new AbortController().signal,
+            ).catch(() => undefined);
           } else if (!chatStructuredMode && nextModelId && chatPage?.composer?.models) {
             applyChatControl({
               controlId: "model",
@@ -9656,8 +9675,34 @@ export const RemoteHostConnection: React.FC<{
             });
           }
         }}
-        onSelectEffort={setPreferredEffort}
-        onSelectPermissionMode={setPreferredPermissionMode}
+        onSelectEffort={(nextEffort) => {
+          setPreferredEffort(nextEffort);
+          try {
+            localStorage.setItem("ferryx.mobile.preferredEffort.v1", nextEffort);
+          } catch {
+            // Ignore storage failures.
+          }
+          if (chatStructuredMode && chatStructuredSessionId) {
+            void remoteStructuredChatTransport()(
+              { op: "settings", sessionId: chatStructuredSessionId, body: { effort: nextEffort } },
+              new AbortController().signal,
+            ).catch(() => undefined);
+          }
+        }}
+        onSelectPermissionMode={(nextMode) => {
+          setPreferredPermissionMode(nextMode);
+          try {
+            localStorage.setItem("ferryx.mobile.preferredPermissionMode.v1", nextMode);
+          } catch {
+            // Ignore storage failures.
+          }
+          if (chatStructuredMode && chatStructuredSessionId) {
+            void remoteStructuredChatTransport()(
+              { op: "settings", sessionId: chatStructuredSessionId, body: { permissionMode: nextMode } },
+              new AbortController().signal,
+            ).catch(() => undefined);
+          }
+        }}
       />
 
       <MobileSheet open={chatPreferencesOpen} onOpenChange={setChatPreferencesOpen} title="Chat preferences" ariaLabel="Chat preferences" testId="remote-chat-preferences-sheet">
@@ -9754,6 +9799,7 @@ export const RemoteHostConnection: React.FC<{
           onOpenChange={setAccountSheetOpen}
           email={accountEmail}
           onOpenAppearance={() => setAppearanceOpen(true)}
+          onOpenPhoneAlerts={token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
           onSignOut={handleSignOut}
           onDelete={(confirmEmail) =>
             deleteAccount(getStoredAccountTokenOrigin() || relayUrl, accountSessionToken ?? "", confirmEmail)

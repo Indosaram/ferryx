@@ -89,7 +89,7 @@ export function DictionaryHintsPanel({ hints, onSave }: DictionaryHintsPanelProp
           setDraft(event.currentTarget.value);
           setNotice(null);
         }}
-        className="min-h-24 w-full rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-sm text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="min-h-24 w-full rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       />
       <div className="flex items-center justify-between gap-2">
         <span data-testid="dictionary-hints-count" className="text-xs text-chat-foreground-secondary">
@@ -243,7 +243,7 @@ function VoiceSheetBody({
             committedRef.current = event.currentTarget.value;
             setText(event.currentTarget.value);
           }}
-          className="min-h-20 min-w-0 flex-1 rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-sm text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="min-h-20 min-w-0 flex-1 rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         />
         <button
           type="button"

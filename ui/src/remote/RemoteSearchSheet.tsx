@@ -180,17 +180,28 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
 
   useEffect(() => () => abortRef.current?.abort(), []);
   useEffect(() => {
-    if (!open) abortRef.current?.abort();
-  }, [open]);
+    if (!open) {
+      abortRef.current?.abort();
+      return;
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, onClose]);
 
   const trimmedTag = tag.trim();
   const tagValid = trimmedTag === "" || TAG_PATTERN.test(trimmedTag);
+
+  const [loadingMore, setLoadingMore] = useState(false);
 
   const run = useCallback(async () => {
     if (!available || !tagValid) return;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    setLoadingMore(false);
     setState({ kind: "loading" });
     try {
       const page = await search({
@@ -207,16 +218,58 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
     }
   }, [available, humanOnly, provider, query, search, tagValid, trimmedTag]);
 
+  const loadMore = useCallback(async () => {
+    if (!available || !tagValid || loadingMore || state.kind !== "ready" || !state.page.nextCursor) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoadingMore(true);
+    try {
+      const nextPage = await search({
+        query: query.trim(),
+        provider,
+        humanOnly,
+        tags: trimmedTag ? [trimmedTag] : [],
+        cursor: state.page.nextCursor,
+        limit: PAGE_LIMIT,
+      }, controller.signal);
+      if (!controller.signal.aborted) {
+        setState((current) =>
+          current.kind !== "ready"
+            ? { kind: "ready", page: nextPage }
+            : {
+                kind: "ready",
+                page: {
+                  ...nextPage,
+                  items: [...current.page.items, ...nextPage.items],
+                },
+              },
+        );
+      }
+    } catch {
+      // Keep existing results on load-more error.
+    } finally {
+      if (!controller.signal.aborted) setLoadingMore(false);
+    }
+  }, [available, humanOnly, loadingMore, provider, query, search, state, tagValid, trimmedTag]);
+
   if (!open) return null;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      data-testid="remote-search-sheet"
-      className="fixed inset-x-0 bottom-0 z-50 flex max-h-[85dvh] flex-col rounded-t-2xl border-t border-chat-border bg-chat-surface text-chat-foreground shadow-lg"
-    >
+    <>
+      <button
+        type="button"
+        aria-label="Close search history"
+        data-testid="remote-search-backdrop"
+        onClick={onClose}
+        className="fixed inset-0 z-40 bg-black/50"
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        data-testid="remote-search-sheet"
+        className="fixed inset-x-0 bottom-0 z-50 flex max-h-[85dvh] flex-col rounded-t-2xl border-t border-chat-border bg-chat-surface pb-safe text-chat-foreground shadow-lg"
+      >
       <div className="flex items-center gap-2 px-4 pt-3 pb-2">
         <h2 id={titleId} className="min-w-0 flex-1 text-base font-semibold">Search history</h2>
         <button
@@ -228,7 +281,7 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
         </button>
       </div>
       {!available ? (
-        <p role="status" data-testid="remote-search-unavailable" className="px-4 pb-6 text-sm text-chat-foreground-secondary">
+        <p role="status" data-testid="remote-search-unavailable" className="px-4 pb-[calc(env(safe-area-inset-bottom,0px)+24px)] text-sm text-chat-foreground-secondary">
           History search needs an end-to-end encrypted connection to a computer whose Ferryx supports it.
         </p>
       ) : (
@@ -282,8 +335,13 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
                 Search
               </button>
             </div>
+            {!tagValid ? (
+              <p role="alert" data-testid="remote-search-tag-error" className="text-xs text-chat-danger">
+                Tags can only contain letters, numbers, dots, underscores, or hyphens.
+              </p>
+            ) : null}
           </form>
-          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-[calc(env(safe-area-inset-bottom,0px)+16px)]">
             {state.kind === "loading" ? <p role="status" className="px-2 py-3 text-sm text-chat-foreground-secondary">Searching...</p> : null}
             {state.kind === "failed" ? <p role="alert" className="px-2 py-3 text-sm text-chat-foreground">Couldn't search right now. Try again.</p> : null}
             {state.kind === "ready" ? (
@@ -315,11 +373,25 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
                     ))}
                   </ul>
                 )}
+                {state.page.nextCursor ? (
+                  <div className="px-2 pt-2">
+                    <button
+                      type="button"
+                      data-testid="remote-search-load-more"
+                      disabled={loadingMore}
+                      onClick={() => void loadMore()}
+                      className="flex min-h-11 w-full items-center justify-center rounded-lg border border-chat-border bg-chat-surface-raised px-3 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover disabled:opacity-50"
+                    >
+                      {loadingMore ? "Loading…" : "Load more"}
+                    </button>
+                  </div>
+                ) : null}
               </>
             ) : null}
           </div>
         </>
       )}
-    </div>
+      </div>
+    </>
   );
 }

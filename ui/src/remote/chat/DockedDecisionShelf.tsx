@@ -138,7 +138,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
               moveFocus.current = true;
               setFolded(false);
             }}
-            className="flex min-h-9 items-center rounded-full px-3 font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="flex min-h-11 items-center rounded-full px-3.5 font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             Show
           </button>
@@ -183,7 +183,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
               aria-label="Previous decision"
               aria-keyshortcuts="ArrowLeft"
               onClick={() => setIndex((at - 1 + count) % count)}
-              className="flex size-8 items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="flex size-10 items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <ChevronLeft aria-hidden="true" className="size-3.5" />
             </button>
@@ -196,7 +196,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
               aria-label="Next decision"
               aria-keyshortcuts="ArrowRight"
               onClick={() => setIndex((at + 1) % count)}
-              className="flex size-8 items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="flex size-10 items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <ChevronRight aria-hidden="true" className="size-3.5" />
             </button>
@@ -207,7 +207,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
           data-testid="decision-shelf-later"
           aria-keyshortcuts="Escape"
           onClick={fold}
-          className="flex min-h-8 items-center rounded-full px-2.5 text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex min-h-11 items-center rounded-full px-3 text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           Later
         </button>

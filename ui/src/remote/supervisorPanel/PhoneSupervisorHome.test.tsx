@@ -10,8 +10,10 @@ import { PhoneSupervisorHome, type PhoneSupervisorHomeProps } from "./PhoneSuper
 import { WidePanel } from "./WidePanel";
 
 vi.mock("../../components/supervisorChat/SupervisorChatSurface", () => ({
-  SupervisorChatSurface: (props: { threadId?: string | null; variant: string }) => (
-    <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-variant={props.variant} />
+  SupervisorChatSurface: (props: { threadId?: string | null; variant: string; headerActions?: unknown }) => (
+    <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-variant={props.variant}>
+      {props.headerActions as never}
+    </div>
   ),
 }));
 

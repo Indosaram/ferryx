@@ -1,6 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { Check, LoaderCircle, Terminal, X } from "lucide-react";
-import { SuccessCheck } from "./motionPrimitives";
+import { Check, LoaderCircle, X } from "lucide-react";
 import { AccountLoginPage } from "./AccountLoginPage";
 import {
   AccountSessionError,
@@ -322,30 +321,9 @@ export const ApprovePage: React.FC<ApprovePageProps> = ({ relayUrl }) => {
                 setCompletion(outcome);
               }}
             />
-            {completion ? (
-              <div data-testid="approve-page-done" className="space-y-2 rounded-xl border border-border bg-muted/20 p-4">
-                <p className="flex items-center gap-2 text-sm font-medium text-foreground">
-                  {/* onDecided runs only after the backend answered, so the tick draws once for a confirmed approval. */}
-                  {completion === "approved" ? (
-                    <SuccessCheck className="size-4 text-status-success" />
-                  ) : (
-                    <Check className="size-4 text-status-success" aria-hidden="true" />
-                  )}
-                  {completion === "approved" ? "Computer approved" : "Request denied"}
-                </p>
-                <p className="flex items-start gap-2 text-[13px] leading-relaxed text-muted-foreground">
-                  <Terminal className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                  <span>
-                    {completion === "approved"
-                      ? "You are not signed in here. Go back to the terminal on that computer — it finishes enrolling on its own, and you can close this tab."
-                      : "That computer was not added to your account. It can request access again from its terminal."}
-                  </span>
-                </p>
-              </div>
-            ) : null}
             <div className="flex w-full flex-col items-center gap-0.5">
               <Button type="button" variant="outline" className="h-11 w-full text-sm" onClick={clearPendingCode}>
-                {completion ? "Approve another computer" : "Enter a different code"}
+                Enter a different code
               </Button>
               <button
                 type="button"

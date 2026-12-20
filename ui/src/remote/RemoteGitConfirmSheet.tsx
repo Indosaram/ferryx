@@ -20,7 +20,8 @@ import {
   type WriteConfirmation,
 } from "../lib/gitWriteTypes";
 import type { GitWriteReceipt } from "../lib/scopedContracts";
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from "../components/ui/sheet";
+import { MobileSheet } from "./chat/MobileSheet";
+import { useOverlayHistory } from "./home/usePhoneNavigation";
 import { OPERATION_OUTCOME_UNKNOWN } from "../lib/canonicalOutcome";
 import { cn } from "../lib/cn";
 import type { StructuredIpcError } from "../lib/types";
@@ -344,15 +345,24 @@ export function RemoteGitConfirmSheet({
 
   const label = GIT_ACTION_LABEL[action];
   const submitting = phase.kind === "submitting";
+  useOverlayHistory(true, () => {
+    if (!submitting) onClose();
+  });
   return (
-    <Sheet open onOpenChange={(open) => (!open && !submitting ? onClose() : undefined)}>
-      <SheetContent data-testid="remote-git-confirm" data-action={action}>
-        <SheetTitle className="text-base">{label}</SheetTitle>
-        <SheetDescription className="text-sm">
+    <MobileSheet
+      open
+      onOpenChange={(open) => (!open && !submitting ? onClose() : undefined)}
+      title={label}
+      ariaLabel={label}
+      testId="remote-git-confirm"
+      fullHeight
+    >
+      <div data-action={action} className="flex flex-1 flex-col gap-3 px-2 pb-3">
+        <p className="text-sm text-chat-foreground-secondary">
           {isIrreversibleAction(action)
             ? "This rewrites the base branch on the remote and cannot be undone from here."
             : "This runs once on your computer, only at the head shown here."}
-        </SheetDescription>
+        </p>
 
         {!e2eReady ? (
           <div role="alert" data-testid="remote-git-e2e-required" data-error-code={E2E_CHANNEL_REQUIRED} className="rounded-md border border-status-warning/50 bg-status-warning/10 px-3 py-2 text-sm text-status-warning">
@@ -450,7 +460,7 @@ export function RemoteGitConfirmSheet({
             {phase.kind === "done" ? "Close" : "Cancel"}
           </button>
         </div>
-      </SheetContent>
-    </Sheet>
+      </div>
+    </MobileSheet>
   );
 }

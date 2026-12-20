@@ -90,7 +90,7 @@ export function WorktreesFilterPopover({
         role="dialog"
         aria-label="Filter worktrees"
         data-testid="worktrees-filter-popover"
-        className="fixed right-4 top-[calc(env(safe-area-inset-top,0px)+58px)] z-50 w-[min(320px,calc(100vw-32px))] rounded-2xl border border-chat-border bg-chat-surface-raised p-3 shadow-2xl"
+        className="fixed right-[max(1rem,env(safe-area-inset-right))] top-[calc(env(safe-area-inset-top,0px)+64px)] z-50 w-[min(320px,calc(100vw-32px))] rounded-2xl border border-chat-border bg-chat-surface-raised p-3 shadow-2xl"
       >
         <div className="relative flex items-center">
           <Search
@@ -105,7 +105,7 @@ export function WorktreesFilterPopover({
             placeholder="Search projects & worktrees…"
             value={query}
             onChange={(event) => onQueryChange(event.target.value)}
-            className="h-10 w-full rounded-xl border border-chat-border/70 bg-chat-screen pl-9 pr-8 text-sm text-chat-foreground placeholder:text-chat-foreground-tertiary focus:border-chat-border focus:outline-none focus:ring-1 focus:ring-ring"
+            className="h-11 w-full rounded-xl border border-chat-border/70 bg-chat-screen pl-9 pr-11 text-base text-chat-foreground placeholder:text-chat-foreground-tertiary focus:border-chat-border focus:outline-none focus:ring-1 focus:ring-ring"
           />
           {query.length > 0 ? (
             <button
@@ -115,7 +115,7 @@ export function WorktreesFilterPopover({
                 onQueryChange("");
                 inputRef.current?.focus();
               }}
-              className="absolute right-1.5 grid size-7 place-items-center rounded-lg text-chat-foreground-tertiary hover:bg-chat-row-hover hover:text-chat-foreground"
+              className="absolute right-0.5 grid size-10 place-items-center rounded-lg text-chat-foreground-tertiary hover:bg-chat-row-hover hover:text-chat-foreground"
             >
               <X aria-hidden="true" className="size-3.5" />
             </button>
@@ -194,7 +194,7 @@ export function WorktreesFilterPopover({
                 onQueryChange("");
                 onSelectedMachineChange("all");
               }}
-              className="rounded-lg px-2 py-1.5 text-xs font-medium text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
+              className="inline-flex min-h-11 items-center rounded-lg px-3 text-xs font-medium text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
             >
               Clear filters
             </button>
@@ -206,7 +206,7 @@ export function WorktreesFilterPopover({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg bg-chat-row-hover px-3 py-1.5 text-xs font-medium text-chat-foreground hover:bg-chat-surface-hover"
+            className="inline-flex min-h-11 items-center rounded-lg bg-chat-row-hover px-3.5 text-xs font-medium text-chat-foreground hover:bg-chat-surface-hover"
           >
             Done
           </button>

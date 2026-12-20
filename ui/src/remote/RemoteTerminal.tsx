@@ -32,7 +32,6 @@ import {
 } from "./remoteTerminalFrames";
 import { useTerminalSettings } from "../lib/terminalSettings";
 import { isTauriRuntime } from "../lib/tauri";
-import { BUILD_STAMP } from "../lib/buildStamp";
 import { composeJamoRuns, isUncomposedJamoRun } from "./hangulComposition";
 import { fileLinkAtCell, parseFileLinkToken } from "./terminalFileLinks";
 import { withSymbolFontFallback } from "./terminalFonts";
@@ -3036,7 +3035,43 @@ export function RemoteTerminal({
             </div>
           </div>
         ) : null}
-        <span className="flex min-w-0 items-center gap-2">
+        <span className="flex shrink-0 items-center gap-2">
+          <span
+            data-testid="remote-terminal-connection-status"
+            role="status"
+            className={connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null) ? "sr-only" : `${chip} text-chat-foreground-secondary`}
+          >
+            {connected ? null : <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />}
+            {connectionLabel}
+          </span>
+          {!connected && !outcomeVisible && retryInSeconds !== null ? (
+            <button
+              type="button"
+              data-testid="remote-terminal-retry-now"
+              onClick={retryTerminal}
+              className="rounded-full border border-chat-border bg-chat-surface px-2 py-0.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 text-xs font-medium leading-tight text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              Retry now
+            </button>
+          ) : null}
+          {showKeyDock ? (
+            <button
+              type="button"
+              data-testid="remote-terminal-menu-button"
+              aria-label="Terminal options"
+              title="Terminal options"
+              aria-haspopup="dialog"
+              aria-expanded={terminalMenuOpen}
+              onClick={() => setTerminalMenuOpen(true)}
+              className={iconButton}
+            >
+              <EllipsisVertical className="size-4" aria-hidden="true" />
+            </button>
+          ) : null}
+        </span>
+      </div>
+      {(inputOverflow || inputAckBackpressure || pendingInputBytes > 0 || replayGap) ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-chat-border bg-chat-surface px-2.5 py-1">
           {inputOverflow ? (
             <span data-testid="remote-terminal-overflow-indicator" role="status" className={`${chip} text-chat-danger`}>
               <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
@@ -3061,40 +3096,8 @@ export function RemoteTerminal({
               <span>Some output was skipped</span>
             </span>
           ) : null}
-          <span
-            data-testid="remote-terminal-connection-status"
-            role="status"
-            className={connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null) ? "sr-only" : `${chip} text-chat-foreground-secondary`}
-          >
-            {connected ? null : <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />}
-            {connectionLabel}
-          </span>
-          {!connected && !outcomeVisible && retryInSeconds !== null ? (
-            <button
-              type="button"
-              data-testid="remote-terminal-retry-now"
-              onClick={retryTerminal}
-              className="rounded-full border border-chat-border bg-chat-surface px-2 py-0.5 text-xs font-medium leading-tight text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Retry now
-            </button>
-          ) : null}
-          {showKeyDock ? (
-            <button
-              type="button"
-              data-testid="remote-terminal-menu-button"
-              aria-label="Terminal options"
-              title="Terminal options"
-              aria-haspopup="dialog"
-              aria-expanded={terminalMenuOpen}
-              onClick={() => setTerminalMenuOpen(true)}
-              className={iconButton}
-            >
-              <EllipsisVertical className="size-4" aria-hidden="true" />
-            </button>
-          ) : null}
-        </span>
-      </div>
+        </div>
+      ) : null}
       {heldUnknownInput !== null ? (
         <div
           data-testid="remote-terminal-input-unknown-held"
@@ -3111,7 +3114,7 @@ export function RemoteTerminal({
               type="button"
               data-testid="remote-terminal-copy-unknown-held"
               onClick={() => { void navigator.clipboard?.writeText(heldUnknownInput).catch(() => undefined); }}
-              className="rounded border border-chat-border px-2 py-0.5 text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+              className="rounded border border-chat-border px-2 py-0.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 text-chat-foreground transition-colors hover:bg-chat-surface-hover"
             >
               Copy
             </button>
@@ -3119,7 +3122,7 @@ export function RemoteTerminal({
               type="button"
               data-testid="remote-terminal-discard-unknown-held"
               onClick={() => setHeldUnknownInput(null)}
-              className="rounded px-1.5 py-0.5 text-chat-foreground-secondary transition-colors hover:text-chat-foreground"
+              className="rounded px-1.5 py-0.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 text-chat-foreground-secondary transition-colors hover:text-chat-foreground"
             >
               Discard
             </button>
@@ -3141,7 +3144,7 @@ export function RemoteTerminal({
                 type="button"
                 data-testid="remote-terminal-resend-dropped"
                 onClick={resendHeldDroppedInput}
-                className="rounded bg-chat-primary px-2 py-0.5 font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90"
+                className="rounded bg-chat-primary px-2 py-0.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90"
               >
                 Send
               </button>
@@ -3150,7 +3153,7 @@ export function RemoteTerminal({
               type="button"
               data-testid="remote-terminal-copy-dropped"
               onClick={() => { void navigator.clipboard?.writeText(heldDroppedInput).catch(() => undefined); }}
-              className="rounded border border-chat-border px-2 py-0.5 text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+              className="rounded border border-chat-border px-2 py-0.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 text-chat-foreground transition-colors hover:bg-chat-surface-hover"
             >
               Copy
             </button>
@@ -3158,7 +3161,7 @@ export function RemoteTerminal({
               type="button"
               data-testid="remote-terminal-dismiss-dropped"
               onClick={dismissHeldDroppedInput}
-              className="rounded px-1.5 py-0.5 text-chat-foreground-secondary transition-colors hover:text-chat-foreground"
+              className="rounded px-1.5 py-0.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 text-chat-foreground-secondary transition-colors hover:text-chat-foreground"
             >
               Dismiss
             </button>
@@ -3514,7 +3517,6 @@ export function RemoteTerminal({
           title="Terminal"
           ariaLabel="Terminal options"
           testId="remote-terminal-menu"
-          footer={<span data-testid="remote-terminal-build-stamp" className="block px-3 text-xs text-chat-foreground-secondary">Version {BUILD_STAMP}</span>}
         >
           <button
             type="button"

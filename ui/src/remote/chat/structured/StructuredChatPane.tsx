@@ -277,7 +277,6 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
             sentPrompts={sentPrompts}
             queuedMessages={queued}
             onCancelQueued={chat.removeQueued}
-            onRemoveQueued={chat.removeQueued}
             onEditQueued={chat.editQueued}
             onSendQueuedNow={sendQueuedNow}
             onInterruptQueued={() => void chat.interrupt()}

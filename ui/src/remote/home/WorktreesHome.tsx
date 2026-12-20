@@ -21,7 +21,7 @@ export type WorktreesHomeProps = {
   readonly loading?: boolean;
 };
 
-export function WorktreesHome({ children, headerAction, onOpenAccount, onRefresh, loading = false }: WorktreesHomeProps) {
+export function WorktreesHome({ children, headerAction, contextTitle, onOpenAccount, onRefresh, loading = false }: WorktreesHomeProps) {
   const trailing = headerAction ?? (onOpenAccount ? <AccountButton onOpen={onOpenAccount} /> : undefined);
   const contextRefresh = useContext(PullToRefreshContext);
   const refresh = onRefresh ?? contextRefresh;
@@ -40,9 +40,14 @@ export function WorktreesHome({ children, headerAction, onOpenAccount, onRefresh
     <div data-testid="worktrees-home" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
       <header data-testid="phone-home-header" className="flex shrink-0 flex-col px-5 pb-1.5 pt-2.5">
         <div className="flex min-h-11 items-center justify-between gap-2">
-          <h1 className="min-w-0 truncate text-[22px] font-semibold leading-7 tracking-[-0.02em] text-chat-foreground">
-            Worktrees
-          </h1>
+          <div className="min-w-0">
+            <h1 className="min-w-0 truncate text-[22px] font-semibold leading-7 tracking-[-0.02em] text-chat-foreground">
+              Worktrees
+            </h1>
+            {contextTitle ? (
+              <p className="truncate text-xs text-chat-foreground-secondary">{contextTitle}</p>
+            ) : null}
+          </div>
           {trailing ? <div className="-mr-2 flex shrink-0 items-center gap-0.5">{trailing}</div> : null}
         </div>
       </header>

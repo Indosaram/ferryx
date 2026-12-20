@@ -657,18 +657,32 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                         }
                         items={supervisorMenu}
                       />
-                      <OverflowMenu
-                        label="Profile and settings"
-                        touch
-                        triggerTestId="phone-profile-menu"
-                        triggerClassName={HEADER_ICON}
-                        trigger={
+                      {profileMenu.length === 1 && onOpenAccount && !onOpenAppearance ? (
+                        <button
+                          type="button"
+                          data-testid="account-open"
+                          aria-label="Account"
+                          onClick={onOpenAccount}
+                          className={HEADER_ICON}
+                        >
                           <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
                             <UserRound aria-hidden className="size-4" />
                           </span>
-                        }
-                        items={profileMenu}
-                      />
+                        </button>
+                      ) : (
+                        <OverflowMenu
+                          label="Profile and settings"
+                          touch
+                          triggerTestId="phone-profile-menu"
+                          triggerClassName={HEADER_ICON}
+                          trigger={
+                            <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
+                              <UserRound aria-hidden className="size-4" />
+                            </span>
+                          }
+                          items={profileMenu}
+                        />
+                      )}
                       {headerAction}
                     </div>
                   </div>
@@ -756,11 +770,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     ];
     // Everything the owner has to be told arrives as a supervisor message, never as a banner.
     const notice = (key: string, body: ReactNode, tone?: "warning"): ChatFeedEntry => {
-      let atMs = noticeSeenAt.current.get(key);
-      if (atMs === undefined) {
-        atMs = now;
-        noticeSeenAt.current.set(key, atMs);
-      }
+      const atMs = noticeSeenAt.current.get(key) ?? now;
       return {
         key: "notice:" + key,
         atMs,

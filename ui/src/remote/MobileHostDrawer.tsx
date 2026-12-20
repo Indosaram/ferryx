@@ -4,7 +4,6 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { cn } from "../lib/cn";
 import { MobileSheet } from "./chat/MobileSheet";
 import { useOverlayHistory } from "./home/usePhoneNavigation";
-import { BUILD_STAMP } from "../lib/buildStamp";
 import {
   remoteHostStore,
   selectHostList,
@@ -240,16 +239,6 @@ export function MobileHostDrawer({ open, onOpenChange, onDisconnect, onSignOut, 
           )}
         </div>
       ) : null}
-      {/* Build identity of the client this phone is actually running; a stamp older than the host
-          serves means a cached bundle. */}
-      <details data-testid="mobile-host-drawer-about" className="text-xs text-chat-foreground-secondary">
-        <summary className="flex min-h-11 cursor-pointer items-center justify-center rounded-lg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
-          About this app
-        </summary>
-        <p data-testid="mobile-host-drawer-build" className="pb-1 text-center font-mono text-xs">
-          {BUILD_STAMP}
-        </p>
-      </details>
     </div>
   );
 
