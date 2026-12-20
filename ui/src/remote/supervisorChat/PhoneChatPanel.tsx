@@ -187,7 +187,13 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
       : null;
 
   const memoryButton = (
-    <button type="button" data-testid="phone-chat-open-memory" aria-label="Memory" onClick={() => setSheet("memory")} className={SHEET_BUTTON}>
+    <button
+      type="button"
+      data-testid="phone-chat-open-memory"
+      aria-label="Memory"
+      onClick={() => setSheet("memory")}
+      className={cn(SHEET_BUTTON, fill && "min-w-11 bg-transparent px-2 text-chat-foreground-secondary")}
+    >
       <Brain aria-hidden className="size-4" />
     </button>
   );
@@ -197,7 +203,7 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
       data-testid="phone-chat-open-children"
       aria-label={`Sub-threads (${children.length})`}
       onClick={() => setSheet("children")}
-      className={SHEET_BUTTON}
+      className={cn(SHEET_BUTTON, fill && "min-w-11 bg-transparent px-2 text-chat-foreground-secondary")}
     >
       <GitBranch aria-hidden className="size-4" />
       <span className="tabular-nums">{children.length}</span>

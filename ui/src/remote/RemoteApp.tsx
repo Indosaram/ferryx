@@ -9581,7 +9581,7 @@ export const RemoteHostConnection: React.FC<{
               CONNECTION_SHORT[transport.type] ||
               transport.type
         }
-        buildStamp={phoneHome ? undefined : BUILD_STAMP}
+        buildStamp={!desktopSidebar ? undefined : BUILD_STAMP}
         disabled={pending !== null || !model.context.workspaceId}
       />
 

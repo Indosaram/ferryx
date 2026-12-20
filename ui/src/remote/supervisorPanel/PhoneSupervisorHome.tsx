@@ -140,7 +140,34 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>("all");
   const swipeStart = useRef<{ x: number; y: number } | null>(null);
   // A notice keeps the time it first appeared, so it stays where it arrived in the conversation.
-  const noticeSeenAt = useRef(new Map<string, number>());
+  const [noticeSeenAt, setNoticeSeenAt] = useState<Record<string, number>>({});
+  const seenKeysSignature = useMemo(() => {
+    const snap = state.kind === "ready" ? state.snapshot : null;
+    const keys: string[] = (props.notices ?? []).map((item) => item.key);
+    if (state.kind === "error" || (state.kind !== "loading" && !snap)) {
+      const msg = state.kind === "error" ? state.message : "The supervisor is not available on your computer yet.";
+      keys.push("panel-error:" + msg);
+    }
+    if (snap && !props.suppressSetupCard) keys.push("setup");
+    if (snap) keys.push("paused");
+    return keys.join("\n");
+  }, [props.notices, props.suppressSetupCard, state]);
+  useEffect(() => {
+    const keys = seenKeysSignature ? seenKeysSignature.split("\n") : [];
+    if (keys.length === 0) return;
+    setNoticeSeenAt((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      const stamp = props.now ?? Date.now();
+      for (const k of keys) {
+        if (next[k] === undefined) {
+          next[k] = stamp;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [props.now, seenKeysSignature]);
 
   // A subview is its own history entry: the platform back gesture returns to the home screen
   // instead of leaving the Supervisor tab.
@@ -770,7 +797,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     ];
     // Everything the owner has to be told arrives as a supervisor message, never as a banner.
     const notice = (key: string, body: ReactNode, tone?: "warning"): ChatFeedEntry => {
-      const atMs = noticeSeenAt.current.get(key) ?? now;
+      const atMs = noticeSeenAt[key] ?? now;
       return {
         key: "notice:" + key,
         atMs,

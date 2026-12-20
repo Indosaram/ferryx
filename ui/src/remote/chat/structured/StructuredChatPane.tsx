@@ -336,7 +336,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
         />
       </div>
       {drawerOpen && canNavigateTree ? (
-        <div data-testid="structured-tree-drawer-host" className="w-80 shrink-0">
+        <div data-testid="structured-tree-drawer-host" className="fixed inset-0 z-50 w-full bg-chat-surface sm:static sm:w-80 sm:shrink-0">
           <SessionTreeDrawer
             tree={chat.tree}
             capabilities={chat.capabilities}
