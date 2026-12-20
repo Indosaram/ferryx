@@ -166,9 +166,10 @@ describe('ui-bundle-budget', () => {
   });
 
   test('the CLI exits non-zero for a missing dist', async () => {
-    const { code, stderr } = await runCli('/nonexistent');
+    const missingDir = path.join(os.tmpdir(), 'ui-bundle-budget-cli-nonexistent');
+    const { code, stderr } = await runCli(missingDir);
     expect(code).toBe(2);
-    expect(stderr).toContain('missing /nonexistent/index.html');
+    expect(stderr).toContain(`missing ${path.join(path.resolve(missingDir), 'index.html')}`);
   });
 
   test('the CLI exits 1 when an optional vendor chunk joins the entry or the App boot graph', async () => {
