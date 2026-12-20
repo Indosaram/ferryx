@@ -328,7 +328,7 @@ describe("RemoteApp phone home", () => {
         if (url.endsWith("/api/account/v1/machines")) {
           return new Response(
             JSON.stringify([
-              { machineRecordId: "rec-1", machineId: "mach-1", displayName: "Studio", publicKey: "pub1", attachPublicKey: "attach-pub", relayOrigin: origin, platform: "darwin", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() },
+              { machineRecordId: "rec-1", machineId: "mach-1", displayName: "Studio", publicKey: "pub", attachPublicKey: "attach-pub", relayOrigin: origin, platform: "darwin", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() },
               { machineRecordId: "rec-2", machineId: "mach-2", displayName: "Linux Box", publicKey: "pub2", attachPublicKey: "ap2", relayOrigin: origin, platform: "linux", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() },
             ]),
             { status: 200 },
@@ -337,7 +337,7 @@ describe("RemoteApp phone home", () => {
         if (url.includes("/grants")) {
           const machineId = url.includes("mach-2") ? "mach-2" : "mach-1";
           return new Response(
-            JSON.stringify({ grantId: `grant-${machineId}`, machineId, relayOrigin: origin, pairingToken: `pair-${machineId}`, machineAttachPublicKey: "ap", grantScope: "machine", expiresAt: Date.now() + 600_000 }),
+            JSON.stringify({ grantId: `grant-${machineId}`, machineId, relayOrigin: origin, pairingToken: `pair-${machineId}`, machineAttachPublicKey: machineId === "mach-2" ? "ap2" : "attach-pub", grantScope: "machine", expiresAt: Date.now() + 600_000 }),
             { status: 200 },
           );
         }
