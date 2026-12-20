@@ -11,9 +11,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { copyTextToClipboard } from "../lib/clipboard";
+import { resolveSshHostToPairedHost } from "../lib/machineGroups";
+import { remoteHostStore } from "../state/remoteHostStore";
 import { createPairedWorktreeActions, pairedActionMessage } from "../lib/pairedWorktreeActions";
 import { createRemoteWorktree, registerRemoteProject, toRegisteredProject } from "../lib/remoteProject";
 import { formatSshTarget, useSshHosts } from "../lib/sshHosts";
@@ -114,7 +116,21 @@ export function AddProjectDialog({
   initialTarget,
 }: AddProjectDialogProps) {
   const initialHostId = initialTarget?.kind === "ssh" ? initialTarget.hostId : legacyHostId;
-  const [step, setStep] = useState<AddProjectStep>(initialTarget?.kind === "pairedDaemon" ? "paired-form" : initialHostId ? "remote-form" : "choose-location");
+  const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
+  const { hosts, loading: hostsLoading, error: hostsLoadError, refresh: refreshHosts } = useSshHosts();
+  const sshToPaired = useMemo(
+    () => resolveSshHostToPairedHost(hosts, remoteState),
+    [hosts, remoteState],
+  );
+  const initialPairedHostId = initialHostId ? sshToPaired.get(initialHostId) ?? null : null;
+  const [redirectedPairedHostId, setRedirectedPairedHostId] = useState<string | null>(initialPairedHostId);
+  const [step, setStep] = useState<AddProjectStep>(
+    initialTarget?.kind === "pairedDaemon" || initialPairedHostId
+      ? "paired-form"
+      : initialHostId
+        ? "remote-form"
+        : "choose-location",
+  );
   const [workspaceId, setWorkspaceId] = useState("");
   const [repoPath, setRepoPath] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -122,8 +138,11 @@ export function AddProjectDialog({
   const [localError, setLocalError] = useState<string | null>(null);
 
   // Remote flow state
-  const { hosts, loading: hostsLoading, error: hostsLoadError, refresh: refreshHosts } = useSshHosts();
   const enabledHosts = hosts.filter((h) => !h.disabled);
+  const unpairedEnabledHosts = useMemo(
+    () => enabledHosts.filter((h) => !sshToPaired.has(h.id)),
+    [enabledHosts, sshToPaired],
+  );
   const [selectedHostId, setSelectedHostId] = useState(initialHostId ?? "");
   const selectedHost = enabledHosts.find((host) => host.id === selectedHostId);
   const hostKey = selectedHost ? JSON.stringify(selectedHost) : "";
@@ -156,6 +175,15 @@ export function AddProjectDialog({
     };
   }, []);
 
+  // Route already-paired SSH machines straight to PairedDaemonProjectForm (even when offline).
+  useEffect(() => {
+    if (step !== "remote-form" || !selectedHostId) return;
+    const pairedHostId = sshToPaired.get(selectedHostId);
+    if (!pairedHostId) return;
+    setRedirectedPairedHostId(pairedHostId);
+    setStep("paired-form");
+  }, [selectedHostId, sshToPaired, step]);
+
   // Sync selectedHostId with available enabled hosts
   useEffect(() => {
     if (hostsLoading) return;
@@ -171,14 +199,14 @@ export function AddProjectDialog({
         // Previously selected host was deleted or disabled: clear selection and require explicit choice.
         return "";
       }
-      // Initial auto-selection
+      // Initial auto-selection: prefer unpaired SSH hosts so paired machines are not auto-hijacked
       if (!hasHadSelectionRef.current) {
         hasHadSelectionRef.current = true;
-        return enabledHosts[0].id;
+        return (unpairedEnabledHosts[0] ?? enabledHosts[0]).id;
       }
       return "";
     });
-  }, [enabledHosts, hostsLoading]);
+  }, [enabledHosts, unpairedEnabledHosts, hostsLoading]);
 
   const handleDismiss = () => {
     dismissedRef.current = true;
@@ -308,6 +336,13 @@ export function AddProjectDialog({
       setSubmitting(false);
       return;
     }
+    const authoritativePairedHostId = resolveSshHostToPairedHost(authoritativeHosts, remoteState).get(hostId);
+    if (authoritativePairedHostId) {
+      setRedirectedPairedHostId(authoritativePairedHostId);
+      setStep("paired-form");
+      setSubmitting(false);
+      return;
+    }
     if (JSON.stringify(host) !== hostKey) {
       setRemoteSelection(null);
       setRemoteError("The SSH machine changed. Open the folder again before adding it.");
@@ -339,9 +374,38 @@ export function AddProjectDialog({
   };
 
   if (step === "paired-form") {
-    return <PairedDaemonProjectForm initialTarget={initialTarget?.kind === "pairedDaemon" ? initialTarget : undefined}
-      onBack={initialTarget ? handleDismiss : () => setStep("choose-location")}
-      onClose={handleDismiss} onRegistered={onRegistered} />;
+    const redirectedPairedHost = redirectedPairedHostId
+      ? remoteState.hosts[redirectedPairedHostId]
+      : undefined;
+    const pairedInitialTarget =
+      initialTarget?.kind === "pairedDaemon"
+        ? initialTarget
+        : redirectedPairedHostId &&
+            typeof redirectedPairedHost?.generation === "string" &&
+            redirectedPairedHost.generation.length > 0
+          ? {
+              kind: "pairedDaemon" as const,
+              hostId: redirectedPairedHostId,
+              generation: redirectedPairedHost.generation,
+            }
+          : undefined;
+    const pairedInitialHostId = pairedInitialTarget ? undefined : (redirectedPairedHostId ?? undefined);
+    return (
+      <PairedDaemonProjectForm
+        initialTarget={pairedInitialTarget}
+        initialHostId={pairedInitialHostId}
+        onBack={
+          initialTarget || initialPairedHostId
+            ? handleDismiss
+            : () => {
+                setRedirectedPairedHostId(null);
+                setStep("choose-location");
+              }
+        }
+        onClose={handleDismiss}
+        onRegistered={onRegistered}
+      />
+    );
   }
 
   // 1. Initial Location Chooser
@@ -609,9 +673,16 @@ export function AddProjectDialog({
                     value={selectedHostId}
                     disabled={submitting}
                     onChange={(event) => {
+                      const nextHostId = event.target.value;
                       setRemoteSelection(null);
                       setRemoteError(null);
-                      setSelectedHostId(event.target.value);
+                      const pairedHostId = sshToPaired.get(nextHostId);
+                      if (pairedHostId) {
+                        setRedirectedPairedHostId(pairedHostId);
+                        setStep("paired-form");
+                        return;
+                      }
+                      setSelectedHostId(nextHostId);
                     }}
                   >
                     {!selectedHostId ? (

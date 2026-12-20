@@ -6,10 +6,10 @@ import { remoteHostStore, remoteHostKey, type HostEndpoint } from "../state/remo
 import type { PairedHostOperationRequest } from "../lib/pairedDaemonProject";
 import { AddProjectDialog } from "./ProjectDialogs";
 
-const native = vi.hoisted(() => ({ invoke: vi.fn(), open: vi.fn() }));
+const native = vi.hoisted(() => ({ invoke: vi.fn(), open: vi.fn(), sshHosts: [] as import("../lib/sshHosts").SshHost[] }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: native.invoke, isTauri: () => true }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: native.open }));
-vi.mock("../lib/sshHosts", async (importOriginal) => ({ ...await importOriginal<typeof import("../lib/sshHosts")>(), useSshHosts: () => ({ hosts: [], loading: false, refresh: vi.fn() }), formatSshTarget: vi.fn(),
+vi.mock("../lib/sshHosts", async (importOriginal) => ({ ...await importOriginal<typeof import("../lib/sshHosts")>(), useSshHosts: () => ({ hosts: native.sshHosts, loading: false, refresh: vi.fn(async () => native.sshHosts) }), formatSshTarget: vi.fn(() => "indo@100.110.225.110"),
   subscribeSshHosts: () => () => undefined }));
 const machines = ["machine-a", "machine-b"];
 let pairings = 5;
@@ -28,7 +28,7 @@ function listing(path: string) { return { path, homePath: "/home/test", parentPa
 function gate<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; }
 let respond: (request: PairedHostOperationRequest) => Promise<unknown>;
 beforeEach(() => {
-  native.invoke.mockReset(); native.open.mockReset();
+  native.invoke.mockReset(); native.open.mockReset(); native.sshHosts = [];
   hosts = pairHosts();
   remoteHostStore.setState(s => ({ ...s, hosts: Object.fromEntries(hosts.map(h => [h.hostId, h])), nativeStatus: "ready", machineFeaturesEnabled: true }));
   respond = async request => request.operation.kind === "capabilities" ? { ...fixture("capabilities"), machineId: hosts.find(h => h.hostId === request.hostId)!.machineId }
@@ -155,4 +155,97 @@ it("invalidates a selected folder when its host generation changes", async () =>
   expect(screen.getByTestId("add-project-confirm-paired")).toBeDisabled();
   await act(async () => { pending.resolve(listing("/new")); });
   expect(registered).not.toHaveBeenCalled();
+});
+
+it("routes an online paired machine opened via SSH initialTarget straight to pairedDaemon form", async () => {
+  native.sshHosts = [
+    { id: "ssh-machine-a", label: "machine-a", hostname: "100.110.225.110", username: "indo", source: "manual", authMethod: "agent" },
+  ];
+  remoteHostStore.setState(s => ({
+    ...s,
+    hosts: {
+      ...s.hosts,
+      [hosts[0].hostId]: { ...hosts[0], sshHostId: "ssh-machine-a" },
+    },
+  }));
+  await act(async () => {
+    render(
+      <AddProjectDialog
+        initialTarget={{ kind: "ssh", hostId: "ssh-machine-a" }}
+        onClose={vi.fn()}
+        onRegistered={vi.fn()}
+      />,
+    );
+  });
+  expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "Paired machine" })).toHaveTextContent(hosts[0].name);
+});
+
+it("routes an offline paired machine to pairedDaemon form without falling back to SSH", async () => {
+  native.sshHosts = [
+    { id: "ssh-machine-a", label: "machine-a", hostname: "100.110.225.110", username: "indo", source: "manual", authMethod: "agent" },
+  ];
+  remoteHostStore.setState(s => ({
+    ...s,
+    hosts: {
+      [hosts[0].hostId]: { ...hosts[0], sshHostId: "ssh-machine-a", online: false },
+    },
+  }));
+  await act(async () => {
+    render(
+      <AddProjectDialog
+        initialHostId="ssh-machine-a"
+        onClose={vi.fn()}
+        onRegistered={vi.fn()}
+      />,
+    );
+  });
+  expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
+  expect(screen.getByRole("alert")).toBeInTheDocument();
+  expect(screen.getByTestId("add-project-confirm-paired")).toBeDisabled();
+  expect(screen.queryByTestId("remote-host-select")).not.toBeInTheDocument();
+});
+
+it("handles a paired machine with undefined generation cleanly without false credential-mismatch error", async () => {
+  native.sshHosts = [
+    { id: "ssh-machine-a", label: "machine-a", hostname: "100.110.225.110", username: "indo", source: "manual", authMethod: "agent" },
+  ];
+  const { generation: _omit, ...hostWithoutGeneration } = hosts[0];
+  remoteHostStore.setState(s => ({
+    ...s,
+    hosts: {
+      [hosts[0].hostId]: { ...hostWithoutGeneration, sshHostId: "ssh-machine-a" },
+    },
+  }));
+  await act(async () => {
+    render(
+      <AddProjectDialog
+        initialTarget={{ kind: "ssh", hostId: "ssh-machine-a" }}
+        onClose={vi.fn()}
+        onRegistered={vi.fn()}
+      />,
+    );
+  });
+  expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/Upgrade the desktop and daemon/i);
+  expect(alert).not.toHaveTextContent(/Machine credentials changed/i);
+  expect(screen.getByTestId("add-project-confirm-paired")).toBeDisabled();
+});
+
+it("keeps unpaired SSH hosts on the SSH remote form", async () => {
+  native.sshHosts = [
+    { id: "ssh-omarchy", label: "omarchy", hostname: "100.91.254.71", username: "indo", source: "manual", authMethod: "agent" },
+  ];
+  await act(async () => {
+    render(
+      <AddProjectDialog
+        initialHostId="ssh-omarchy"
+        onClose={vi.fn()}
+        onRegistered={vi.fn()}
+      />,
+    );
+  });
+  expect(screen.getByRole("heading", { name: "Add Remote Project" })).toBeInTheDocument();
+  expect(screen.getByTestId("remote-host-select")).toHaveValue("ssh-omarchy");
 });

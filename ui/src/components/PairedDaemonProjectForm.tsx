@@ -24,8 +24,9 @@ function unavailable(host: HostEndpoint | undefined, nativeReady: boolean): stri
   return status.primaryEnabled ? null : status.reason;
 }
 
-export function PairedDaemonProjectForm({ onBack, onClose, onRegistered, initialTarget }: {
-  initialTarget?: Extract<MachineProjectTarget, { kind: "pairedDaemon" }>; 
+export function PairedDaemonProjectForm({ onBack, onClose, onRegistered, initialTarget, initialHostId }: {
+  initialTarget?: Extract<MachineProjectTarget, { kind: "pairedDaemon" }>;
+  initialHostId?: string;
   onBack: () => void; onClose: () => void; onRegistered: (project: RegisteredProject) => void;
 }) {
   const state = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
@@ -44,7 +45,7 @@ export function PairedDaemonProjectForm({ onBack, onClose, onRegistered, initial
   const hosts = Object.values(state.hosts);
   const reachabilitySnapshot = useSyncExternalStore(subscribePairedHostReachability,
     () => JSON.stringify(hosts.map(row => getPairedHostReachability(row.hostId))));
-  const [selectedHostId, setHostId] = useState("");
+  const [selectedHostId, setHostId] = useState(initialHostId ?? "");
   useEffect(() => {
     if (initialTarget || selectedHostId) return;
     const eligible = hosts.find(row => unavailable(row, nativeReady) === null);
