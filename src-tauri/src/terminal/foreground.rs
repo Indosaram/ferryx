@@ -342,6 +342,15 @@ impl ProtocolReporters {
             .map_or(0, |report| report.revision)
     }
 
+    /// Whether the session's newest report is transient and no release has consumed it yet.
+    #[cfg(test)]
+    pub(crate) fn pending(&self, session_id: &str) -> bool {
+        self.reports
+            .lock()
+            .get(session_id)
+            .is_some_and(|report| report.pending)
+    }
+
     /// Whether `current`, observed while `group` owned the foreground, proves the program behind
     /// the pending report gone. `Some` once per report, carrying the newest revision whose
     /// records that evidence covers: the mirror release drops only records applied by then, so a
