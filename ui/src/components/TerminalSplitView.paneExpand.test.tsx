@@ -137,7 +137,7 @@ describe("pane toolbar split-with actions", () => {
 });
 
 describe("pane maximize toggle", () => {
-  it.each(PANE_KINDS)("renders a maximize toggle on a $name pane", ({ content, testId }) => {
+  it.each(PANE_KINDS)("renders a maximize toggle on a $name pane", async ({ content, testId }) => {
     render(
       <TerminalSplitView
         layout={twoPaneLayout(content)}
@@ -146,7 +146,7 @@ describe("pane maximize toggle", () => {
       />,
     );
 
-    expect(screen.getByTestId(testId)).toBeInTheDocument();
+    expect(await screen.findByTestId(testId)).toBeInTheDocument();
     expect(screen.getAllByTestId("pane-toggle-expanded")).toHaveLength(2);
   });
 
@@ -186,7 +186,7 @@ describe("pane maximize toggle", () => {
     expect(zoomedOut).not.toContainElement(screen.getByTestId(testId));
   });
 
-  it("marks hidden siblings invisible so native surfaces yield", () => {
+  it("marks hidden siblings invisible so native surfaces yield", async () => {
     const layout = twoPaneLayout({ kind: "remoteDesktop", hostId: "h-1" });
     const expanded: LayoutState = {
       ...layout,
@@ -198,7 +198,7 @@ describe("pane maximize toggle", () => {
     render(<TerminalSplitView layout={expanded} sessions={{ "s-a": session }} />);
 
     // A hidden ancestor cannot hide a native child window, so the pane has to be told it is hidden.
-    expect(screen.getByTestId("remote-desktop-pane")).toHaveAttribute("data-visible", "true");
+    expect(await screen.findByTestId("remote-desktop-pane")).toHaveAttribute("data-visible", "true");
   });
 
   it("hides the toggle on a single-leaf tab, where it would be a no-op", () => {

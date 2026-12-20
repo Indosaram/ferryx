@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { usePaneChatPreferences } from "../../lib/usePaneChatPreferences";
+import { formatReferenceDuration } from "../../lib/formatReferenceDuration";
 import type * as ChatMathModule from "./chatMath";
 import { chatMathRehypePlugins, remarkMath } from "./chatMath";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
@@ -688,15 +689,6 @@ export function referenceTaskStatusWord(status: ReferenceTaskResult["status"]): 
   return REFERENCE_TASK_STATUS_WORDS[status];
 }
 
-/** A background task's elapsed time, as the reference prints it. */
-export function formatReferenceDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  const seconds = ms / 1000;
-  if (seconds < 60) return `${Math.round(seconds * 10) / 10}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rest = Math.round(seconds % 60);
-  return rest === 0 ? `${minutes}m` : `${minutes}m ${rest}s`;
-}
 
 /** What a finished background task reported about itself, in one line. */
 export function referenceTaskResultMeta(task: ReferenceTaskResult): string {

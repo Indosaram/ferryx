@@ -548,7 +548,7 @@ describe("App paired desktop shell", () => {
       expect(onNewChat).toBeTypeOf("function");
 
       await act(async () => { remoteHostStore.setActiveHost("host-a"); });
-      expect(screen.getByTestId("remote-host-view")).toBeInTheDocument();
+      expect(await screen.findByTestId("remote-host-view")).toBeInTheDocument();
       const spawned = native.spawnTerminalDetailed.mock.calls.length;
       await act(async () => {
         fireEvent.keyDown(window, { key: "t", code: "KeyT", altKey: true, metaKey: isMacShortcutPlatform(), ctrlKey: !isMacShortcutPlatform() });

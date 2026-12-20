@@ -23,7 +23,7 @@ import { continuationOutcomeUnknown, continuationUnknownHeld } from "../lib/agen
 import { getContinuationAffordance } from "../lib/agentResumeAffordance";
 import type { AgentContinueMode, SpawnTerminalRequest } from "../lib/tauri";
 import { ContinueInNewPaneButtons } from "./ContinueInNewPaneButtons";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { clearPaneFlash, usePaneFlashToken } from "../lib/paneFlash";
 
 import type { ActivitySummary, TerminalActivity } from "../lib/activity";
@@ -59,10 +59,7 @@ import {
   type ResolvedSeam,
 } from "../state/paneTree";
 import { BrowserPane } from "./BrowserPane";
-import { FilePreviewPane } from "./FilePreviewPane";
-import { RemoteDesktopPane } from "./RemoteDesktopPane";
-import { MailPane } from "./MailPane";
-import { DagGraphView } from "./dag/DagGraphView";
+import { DagGraphView, MailPane, RemoteDesktopPane } from "./lazyPanes";
 import { TabBar } from "./TabBar";
 import type { TabConnectionState } from "./tab-dnd/SortableTab";
 import { NativeTerminalVisibilityProvider } from "../lib/nativeTerminalVisibility";
@@ -86,6 +83,8 @@ import { TerminalPane } from "./TerminalPane";
 import { actingSessionIds, useSupervisor } from "../lib/supervisor";
 import { IconButton } from "./ui/IconButton";
 import { groupOf } from "../lib/attentionGroup";
+
+const FilePreviewPane = lazy(() => import("./FilePreviewPane").then((m) => ({ default: m.FilePreviewPane })));
 
 const MIN_PANE_SIZE_PX = 80;
 
@@ -2435,31 +2434,43 @@ const PaneLeafView = React.memo(function PaneLeafView({
             }
             case "file":
               return (
-                <FilePreviewPane
-                  previewId={content.previewId}
-                  remote={content.remote}
-                  path={content.path}
-                  backendSessionId={content.backendSessionId}
-                  line={content.line}
-                  col={content.col}
-                  workspaceId={content.workspaceId}
-                  visible={tabVisible}
-                />
+                <Suspense fallback={null}>
+                  <FilePreviewPane
+                    previewId={content.previewId}
+                    remote={content.remote}
+                    path={content.path}
+                    backendSessionId={content.backendSessionId}
+                    line={content.line}
+                    col={content.col}
+                    workspaceId={content.workspaceId}
+                    visible={tabVisible}
+                  />
+                </Suspense>
               );
             case "remoteDesktop":
               return (
-                <RemoteDesktopPane
-                  hostId={content.hostId}
-                  label={tab.label}
-                  visible={tabVisible && !hiddenByZoom}
-                  occluded={showsDropFeedback}
-                />
+                <Suspense fallback={null}>
+                  <RemoteDesktopPane
+                    hostId={content.hostId}
+                    label={tab.label}
+                    visible={tabVisible && !hiddenByZoom}
+                    occluded={showsDropFeedback}
+                  />
+                </Suspense>
               );
             case "dag": {
-              return <DagGraphView runId={content.runId ?? undefined} />;
+              return (
+                <Suspense fallback={null}>
+                  <DagGraphView runId={content.runId ?? undefined} />
+                </Suspense>
+              );
             }
             case "mail":
-              return <MailPane visible={tabVisible && !hiddenByZoom} />;
+              return (
+                <Suspense fallback={null}>
+                  <MailPane visible={tabVisible && !hiddenByZoom} />
+                </Suspense>
+              );
           }
         })()}
       </div>

@@ -7,25 +7,20 @@ import { useDesktopContinuity } from "./lib/useDesktopContinuity";
 import { deriveContinuitySelection } from "./lib/continuitySelection";
 
 import { BootSplash } from "./components/BootSplash";
-import { CommandPalette } from "./components/CommandPalette";
 import { ACTIVITY_BAR_MODES, DesktopActivityBar, MAC_TRAFFIC_LIGHT_OVERHANG } from "./components/activity/DesktopActivityBar";
 import { BrowserAgentApprovalCard } from "./components/BrowserAgentApprovalCard";
 import { VaultApprovalCard } from "./components/VaultApprovalCard";
 import { EmptyWorkspaceView } from "./components/EmptyWorkspaceView";
 import { SshWorkspaceStatus } from "./components/SshWorkspaceStatus";
-import { AddProjectDialog, AddWorktreeDialog, RemoveProjectDialog, type WorktreeAgentLaunch } from "./components/ProjectDialogs";
-import { ExternalWorktreeImportDialog } from "./components/ExternalWorktreeImportDialog";
+import type { WorktreeAgentLaunch } from "./components/ProjectDialogs";
 import { useExternalWorktreePrompt } from "./state/useExternalWorktreePrompt";
 import { Sidebar } from "./components/Sidebar";
-import { SupervisorPanelHost } from "./components/supervisorPanel/SupervisorPanelHost";
+import { MailPane, SupervisorPanelHost } from "./components/lazyPanes";
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
-import { LocalChatPane } from "./components/LocalChatPane";
-import { MailPane } from "./components/MailPane";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
-import { RemoteHostConnection } from "./remote/RemoteApp";
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
 import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remoteHostStore";
 import { pairedHostInventory } from "./lib/pairedHostInventory";
@@ -34,8 +29,6 @@ import { isSameWorktreePath } from "./components/sidebar/sidebarSupervisor";
 import { sidebarSyncStatus } from "./components/sidebar/sidebarSyncStatus";
 import { useAccountCollapse } from "./components/sidebar/useAccountCollapse";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
-import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
-import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
 import { agentHistoryProviderLabel, type AgentHistoryEntry } from "./lib/agentHistory";
 import { ConfirmCloseTabDialog } from "./components/ConfirmCloseTabDialog";
 import { TerminalLinkActions } from "./components/TerminalLinkActions";
@@ -357,6 +350,34 @@ const loadSettingsDialog = () =>
 const SettingsDialog = lazy(loadSettingsDialog);
 const ShortcutsHelpDialog = lazy(() =>
   import("./components/ShortcutsHelpDialog").then((m) => ({ default: m.ShortcutsHelpDialog })),
+);
+// Shared like the settings load: the palette is preloaded once startup settles so its first
+// shortcut-driven open does not wait on the module.
+let commandPaletteLoad: Promise<{ default: typeof import("./components/CommandPalette").CommandPalette }> | null = null;
+const loadCommandPalette = () =>
+  (commandPaletteLoad ??= import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
+const CommandPalette = lazy(loadCommandPalette);
+const LocalChatPane = lazy(() => import("./components/LocalChatPane").then((m) => ({ default: m.LocalChatPane })));
+const RemoteHostConnection = lazy(() =>
+  import("./remote/RemoteApp").then((m) => ({ default: m.RemoteHostConnection })),
+);
+const AddProjectDialog = lazy(() =>
+  import("./components/ProjectDialogs").then((m) => ({ default: m.AddProjectDialog })),
+);
+const AddWorktreeDialog = lazy(() =>
+  import("./components/ProjectDialogs").then((m) => ({ default: m.AddWorktreeDialog })),
+);
+const RemoveProjectDialog = lazy(() =>
+  import("./components/ProjectDialogs").then((m) => ({ default: m.RemoveProjectDialog })),
+);
+const ExternalWorktreeImportDialog = lazy(() =>
+  import("./components/ExternalWorktreeImportDialog").then((m) => ({ default: m.ExternalWorktreeImportDialog })),
+);
+const WorktreeDiskDialog = lazy(() =>
+  import("./components/WorktreeDiskDialog").then((m) => ({ default: m.WorktreeDiskDialog })),
+);
+const AgentHistoryDialog = lazy(() =>
+  import("./components/AgentHistoryDialog").then((m) => ({ default: m.AgentHistoryDialog })),
 );
 
 /** `tauri-plugin-global-shortcut` accelerator text for a recorded summon binding. */
@@ -1153,7 +1174,11 @@ export function deriveFocusedTerminal(
 
 /** No daemon judgment yet (or a store double without one): every pane uses groupOf's state mapping. */
 // Module-level so the split view's memoized panes see one identity across App renders.
-const renderLocalChatPane: RenderChatPane = (args) => <LocalChatPane {...args} />;
+const renderLocalChatPane: RenderChatPane = (args) => (
+  <Suspense fallback={null}>
+    <LocalChatPane {...args} />
+  </Suspense>
+);
 
 /*
  * WorkspaceApp subscribes to the workspace's structure only. Everything a title, activity or
@@ -7307,6 +7332,9 @@ function WorkspaceApp({
   }, [activeRemoteHost, activeWorktree, projects.length, runtimeError, workspaceRestoreStatus]);
 
   const startupSettled = useStartupSettled().settled;
+  useEffect(() => {
+    if (startupSettled) void loadCommandPalette();
+  }, [startupSettled]);
   const summonBinding = useMemo(
     () => summonAccelerator(resolvedShortcuts(shortcutOverrides, shortcutPreset).find((s) => s.id === "global.summonFerryx")?.binding),
     [shortcutOverrides, shortcutPreset],
@@ -7684,14 +7712,16 @@ function WorkspaceApp({
         )}
       </UnifiedAttentionView>
       {activityMode === "supervisor" ? (
-        <SupervisorPanelHost
-          layout="workspace"
-          visible={true}
-          onFocusSession={handleFocusSupervisorSession}
-          workspaceId={activeProject.workspaceId}
-          registeredWorkspaceId={registeredProjectId}
-          trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
-        />
+        <Suspense fallback={null}>
+          <SupervisorPanelHost
+            layout="workspace"
+            visible={true}
+            onFocusSession={handleFocusSupervisorSession}
+            workspaceId={activeProject.workspaceId}
+            registeredWorkspaceId={registeredProjectId}
+            trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
+          />
+        </Suspense>
       ) : null}
       {isSidebarOpen && worktreeDrawerMode ? (
         <UnifiedAttentionView attention={unifiedAttention} projects={projects} activeWorkspaceId={activeProject.workspaceId}>
@@ -7870,12 +7900,14 @@ function WorkspaceApp({
         {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}
         {activeRemoteHost ? (
           <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
-            <RemoteHostConnection
-              key={activeRemoteHost.hostId}
-              hostId={activeRemoteHost.hostId}
-              relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
-              readUrlHints={false}
-            />
+            <Suspense fallback={null}>
+              <RemoteHostConnection
+                key={activeRemoteHost.hostId}
+                hostId={activeRemoteHost.hostId}
+                relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
+                readUrlHints={false}
+              />
+            </Suspense>
           </div>
         ) : projects.length === 0 ? (
           <GettingStartedChecklist
@@ -8004,32 +8036,36 @@ function WorkspaceApp({
             activityMode === "mail" ? "flex" : "hidden",
           )}
         >
-          <MailPane
-            visible={activityMode === "mail"}
-            trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
-          />
+          <Suspense fallback={null}>
+            <MailPane
+              visible={activityMode === "mail"}
+              trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
+            />
+          </Suspense>
         </section>
       ) : null}
 
       {isCommandPaletteOpen && !activeRemoteHost ? (
-        <CommandPalette
-          open={true}
-          worktrees={state.worktrees}
-          tabs={state.layout.tabs}
-          onSelectWorktree={handleSelectWorktree}
-          onSelectTab={handleSelectTerminalTab}
-          onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
-          onSplitWithBrowser={handlePaletteSplitWithBrowser}
-          onSplitWithRemoteDesktop={handlePaletteSplitWithRemoteDesktop}
-          onSplitWithMail={handlePaletteSplitWithMail}
-          onOpenMail={handleOpenMail}
-          appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
-          shortcutHandlers={shortcutHandlers}
-          shortcutContext={shortcutContext}
-          onOpenTabInSplit={handlePaletteOpenInSplit}
-          canOpenTabInSplit={canPaletteOpenInSplit}
-          onClose={handleCloseCommandPalette}
-        />
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={true}
+            worktrees={state.worktrees}
+            tabs={state.layout.tabs}
+            onSelectWorktree={handleSelectWorktree}
+            onSelectTab={handleSelectTerminalTab}
+            onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
+            onSplitWithBrowser={handlePaletteSplitWithBrowser}
+            onSplitWithRemoteDesktop={handlePaletteSplitWithRemoteDesktop}
+            onSplitWithMail={handlePaletteSplitWithMail}
+            onOpenMail={handleOpenMail}
+            appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
+            shortcutHandlers={shortcutHandlers}
+            shortcutContext={shortcutContext}
+            onOpenTabInSplit={handlePaletteOpenInSplit}
+            canOpenTabInSplit={canPaletteOpenInSplit}
+            onClose={handleCloseCommandPalette}
+          />
+        </Suspense>
       ) : null}
       {isSettingsOpen ? (
         // The fallback has no data-testid: a placeholder sharing the dialog's test id is matched by
@@ -8168,43 +8204,49 @@ function WorkspaceApp({
         onValueMoment={tipStarNag.onValueMoment}
       />
       {externalWorktreePrompt.prompt && !activeRemoteHost ? (
-        <ExternalWorktreeImportDialog
-          key={externalWorktreePrompt.prompt.workspaceId}
-          workspaceId={externalWorktreePrompt.prompt.workspaceId}
-          worktrees={externalWorktreePrompt.prompt.worktrees}
-          projects={projects}
-          onImported={handleImportedExternalWorktrees}
-          onLater={externalWorktreePrompt.later}
-          onClose={externalWorktreePrompt.close}
-        />
+        <Suspense fallback={null}>
+          <ExternalWorktreeImportDialog
+            key={externalWorktreePrompt.prompt.workspaceId}
+            workspaceId={externalWorktreePrompt.prompt.workspaceId}
+            worktrees={externalWorktreePrompt.prompt.worktrees}
+            projects={projects}
+            onImported={handleImportedExternalWorktrees}
+            onLater={externalWorktreePrompt.later}
+            onClose={externalWorktreePrompt.close}
+          />
+        </Suspense>
       ) : null}
       {isAddProjectOpen ? (
-        <AddProjectDialog
-          projects={projects}
-          initialHostId={addProjectHostId}
-          initialTarget={addProjectTarget}
-          onClose={handleCloseAddProject}
-          onRegistered={(project) => {
-            handleRegisteredProject(project);
-            const resume = onboardingResumeRef.current;
-            onboardingResumeRef.current = null;
-            if (!resume || project.target?.kind === "ssh" || project.target?.kind === "pairedDaemon") return;
-            setOnboardingAddedProject(project);
-            setOnboardingInitialStepIndex(Math.max(0, resume.steps.indexOf("try")));
-            setOnboardingDoneSteps((done) => (done.includes("project") ? done : [...done, "project"]));
-            setOnboardingSteps(resume.steps);
-          }}
-          onOpenSettings={handleOpenSshSettings}
-        />
+        <Suspense fallback={null}>
+          <AddProjectDialog
+            projects={projects}
+            initialHostId={addProjectHostId}
+            initialTarget={addProjectTarget}
+            onClose={handleCloseAddProject}
+            onRegistered={(project) => {
+              handleRegisteredProject(project);
+              const resume = onboardingResumeRef.current;
+              onboardingResumeRef.current = null;
+              if (!resume || project.target?.kind === "ssh" || project.target?.kind === "pairedDaemon") return;
+              setOnboardingAddedProject(project);
+              setOnboardingInitialStepIndex(Math.max(0, resume.steps.indexOf("try")));
+              setOnboardingDoneSteps((done) => (done.includes("project") ? done : [...done, "project"]));
+              setOnboardingSteps(resume.steps);
+            }}
+            onOpenSettings={handleOpenSshSettings}
+          />
+        </Suspense>
       ) : null}
       {isCreateOpen ? (
-        <AddWorktreeDialog
-          project={createTargetProject ?? activeProject}
-          onClose={handleCloseCreateWorktree}
-          agents={launchableAgents}
-          defaultAgentId={agentSettings.defaultAgentId}
-          onCreated={(worktree, launch) => handleWorktreeCreated(createTargetProject ?? activeProject, worktree, launch)}
-        />
+        <Suspense fallback={null}>
+          <AddWorktreeDialog
+            project={createTargetProject ?? activeProject}
+            onClose={handleCloseCreateWorktree}
+            agents={launchableAgents}
+            defaultAgentId={agentSettings.defaultAgentId}
+            onCreated={(worktree, launch) => handleWorktreeCreated(createTargetProject ?? activeProject, worktree, launch)}
+          />
+        </Suspense>
       ) : null}
       {deleteTarget ? (
         <WorktreeDeleteDialog
@@ -8241,15 +8283,17 @@ function WorkspaceApp({
         />
       ) : null}
       {pendingProjectRemove ? (
-        <RemoveProjectDialog
-          project={pendingProjectRemove}
-          allMachines={accountProjects.active && accountProjects.keyOf(pendingProjectRemove) !== null}
-          sessionsKept={accountProjects.active && accountProjects.keyOf(pendingProjectRemove) !== null &&
-            (!pendingProjectRemove.target || pendingProjectRemove.target.kind === "local" || pendingProjectRemove.target.kind === "ssh") &&
-            closeSessionsSupported === false}
-          onClose={() => setPendingProjectRemove(null)}
-          onConfirm={handleConfirmRemoveProject}
-        />
+        <Suspense fallback={null}>
+          <RemoveProjectDialog
+            project={pendingProjectRemove}
+            allMachines={accountProjects.active && accountProjects.keyOf(pendingProjectRemove) !== null}
+            sessionsKept={accountProjects.active && accountProjects.keyOf(pendingProjectRemove) !== null &&
+              (!pendingProjectRemove.target || pendingProjectRemove.target.kind === "local" || pendingProjectRemove.target.kind === "ssh") &&
+              closeSessionsSupported === false}
+            onClose={() => setPendingProjectRemove(null)}
+            onConfirm={handleConfirmRemoveProject}
+          />
+        </Suspense>
       ) : null}
       {pendingClose ? (
         <ConfirmCloseTabDialog
@@ -8263,71 +8307,75 @@ function WorkspaceApp({
         />
       ) : null}
       {diskManageProject ? (
-        <WorktreeDiskDialog
-          workspaceId={diskManageProject.workspaceId}
-          projectName={diskManageProject.workspaceId}
-          repoRoot={diskManageProject.repoRoot}
-          onClose={() => setDiskManageProject(null)}
-        />
+        <Suspense fallback={null}>
+          <WorktreeDiskDialog
+            workspaceId={diskManageProject.workspaceId}
+            projectName={diskManageProject.workspaceId}
+            repoRoot={diskManageProject.repoRoot}
+            onClose={() => setDiskManageProject(null)}
+          />
+        </Suspense>
       ) : null}
       {historyProject ? (
-        <AgentHistoryDialog
-          workspaceId={historyProject.workspaceId}
-          projectName={historyProject.workspaceId}
-          cwd={historyProject.repoRoot || null}
-          onClose={() => setHistoryProject(null)}
-          onResume={async (entry: AgentHistoryEntry) => {
-            const project = historyProject;
-            try {
-              const targetWorktree =
-                (project.workspaceId === activeProjectRef.current.workspaceId ? activeWorktreeRef.current : null) ??
-                stateRef.current.worktrees.find((wt) => resolveWorktreeOwnerId(wt, projectsRef.current, project.workspaceId) === project.workspaceId) ??
-                stateRef.current.worktrees[0];
-              await ensureTerminalEvents().catch(() => undefined);
-              const grid = await measureInitialGeometry({
-                kind: "newTab",
-                groupId: stateRef.current.layout.focusedGroupId ?? null,
-              }).catch(() => null);
-              const spawned = await spawnTerminalDetailed({
-                workspaceId: project.workspaceId,
-                worktree: targetWorktree ? worktreeIdentity(targetWorktree) : null,
-                cwd: entry.cwd || targetWorktree?.path || project.repoRoot,
-                ...initialGridFields(grid),
-                startup: {
-                  kind: "agentResume",
-                  agentType: entry.provider,
-                  // AgentProviderSession rejects an explicit null transcriptPath, so drop it
-                  // rather than widening the wire type for one optional field.
-                  providerSession: {
-                    key: entry.providerSession.key,
-                    id: entry.providerSession.id,
-                    ...(typeof entry.providerSession.transcriptPath === "string"
-                      ? { transcriptPath: entry.providerSession.transcriptPath }
-                      : {}),
+        <Suspense fallback={null}>
+          <AgentHistoryDialog
+            workspaceId={historyProject.workspaceId}
+            projectName={historyProject.workspaceId}
+            cwd={historyProject.repoRoot || null}
+            onClose={() => setHistoryProject(null)}
+            onResume={async (entry: AgentHistoryEntry) => {
+              const project = historyProject;
+              try {
+                const targetWorktree =
+                  (project.workspaceId === activeProjectRef.current.workspaceId ? activeWorktreeRef.current : null) ??
+                  stateRef.current.worktrees.find((wt) => resolveWorktreeOwnerId(wt, projectsRef.current, project.workspaceId) === project.workspaceId) ??
+                  stateRef.current.worktrees[0];
+                await ensureTerminalEvents().catch(() => undefined);
+                const grid = await measureInitialGeometry({
+                  kind: "newTab",
+                  groupId: stateRef.current.layout.focusedGroupId ?? null,
+                }).catch(() => null);
+                const spawned = await spawnTerminalDetailed({
+                  workspaceId: project.workspaceId,
+                  worktree: targetWorktree ? worktreeIdentity(targetWorktree) : null,
+                  cwd: entry.cwd || targetWorktree?.path || project.repoRoot,
+                  ...initialGridFields(grid),
+                  startup: {
+                    kind: "agentResume",
+                    agentType: entry.provider,
+                    // AgentProviderSession rejects an explicit null transcriptPath, so drop it
+                    // rather than widening the wire type for one optional field.
+                    providerSession: {
+                      key: entry.providerSession.key,
+                      id: entry.providerSession.id,
+                      ...(typeof entry.providerSession.transcriptPath === "string"
+                        ? { transcriptPath: entry.providerSession.transcriptPath }
+                        : {}),
+                    },
                   },
-                },
-              });
-              const label = agentHistoryProviderLabel(entry.provider);
-              const tabId = targetWorktree
-                ? await openTab(targetWorktree, label, {
-                    sessionId: spawned.sessionId,
-                    daemonEpoch: spawned.daemonEpoch ?? null,
-                    incarnation: spawned.session?.incarnation ?? null,
-                  })
-                : null;
-              // openTab does not own a pre-spawned backend, so a discarded tab would orphan the
-              // PTY; a missing worktree would leave the resumed agent running with nothing on screen.
-              if (tabId === null) {
-                await closeTerminal(spawned.sessionId);
-                toast.warning("The agent could not be resumed into a tab, so its session was closed.");
-                return;
+                });
+                const label = agentHistoryProviderLabel(entry.provider);
+                const tabId = targetWorktree
+                  ? await openTab(targetWorktree, label, {
+                      sessionId: spawned.sessionId,
+                      daemonEpoch: spawned.daemonEpoch ?? null,
+                      incarnation: spawned.session?.incarnation ?? null,
+                    })
+                  : null;
+                // openTab does not own a pre-spawned backend, so a discarded tab would orphan the
+                // PTY; a missing worktree would leave the resumed agent running with nothing on screen.
+                if (tabId === null) {
+                  await closeTerminal(spawned.sessionId);
+                  toast.warning("The agent could not be resumed into a tab, so its session was closed.");
+                  return;
+                }
+                setHistoryProject(null);
+              } catch (error) {
+                reportRuntimeError(error);
               }
-              setHistoryProject(null);
-            } catch (error) {
-              reportRuntimeError(error);
-            }
-          }}
-        />
+            }}
+          />
+        </Suspense>
       ) : null}
       {/* Browser mode's overlay surfaces (Command Bar, Ctrl+Tab switcher). They render nothing
           while closed, and their `role="dialog"` is what occludes the native page underneath. */}

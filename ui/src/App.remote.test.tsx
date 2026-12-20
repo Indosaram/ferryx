@@ -801,7 +801,8 @@ describe("App SSH project lifecycle", () => {
     native.registerRemoteProject.mockReturnValue(registration.promise);
     await mount();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add Project" })); });
-    await act(async () => { fireEvent.click(screen.getByTestId("project-type-remote")); });
+    const remoteType = await screen.findByTestId("project-type-remote");
+    await act(async () => { fireEvent.click(remoteType); });
     await act(async () => { fireEvent.change(screen.getByTestId("remote-repo-path-input"), { target: { value: "/srv/input/" } }); });
     await act(async () => {});
     await act(async () => { fireEvent.click(screen.getByTestId("add-project-confirm-remote")); });
@@ -816,7 +817,7 @@ describe("App SSH project lifecycle", () => {
     seed([]);
     await mount();
     fireEvent.click(screen.getByRole("button", { name: "Add Project" }));
-    fireEvent.click(screen.getByTestId("project-type-remote"));
+    fireEvent.click(await screen.findByTestId("project-type-remote"));
     await act(async () => {
       fireEvent.click(screen.getByTestId("configure-ssh-settings"));
       await import("./components/SettingsDialog");
@@ -829,7 +830,7 @@ describe("App SSH project lifecycle", () => {
     seed([]);
     await mount();
     fireEvent.click(screen.getByRole("button", { name: "Add Project" }));
-    fireEvent.click(screen.getByTestId("project-type-remote"));
+    fireEvent.click(await screen.findByTestId("project-type-remote"));
     await act(async () => {
       fireEvent.click(screen.getByTestId("configure-ssh-settings"));
       await import("./components/SettingsDialog");
@@ -845,7 +846,7 @@ describe("App SSH project lifecycle", () => {
     seed([]);
     await mount();
     fireEvent.click(screen.getByRole("button", { name: "Add Project" }));
-    fireEvent.click(screen.getByTestId("project-type-remote"));
+    fireEvent.click(await screen.findByTestId("project-type-remote"));
     await act(async () => {
       fireEvent.click(screen.getByTestId("configure-ssh-settings"));
       await import("./components/SettingsDialog");

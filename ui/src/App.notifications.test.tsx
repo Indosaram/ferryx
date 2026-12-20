@@ -1238,7 +1238,7 @@ describe("App notification coordinator wiring", () => {
       expect(view.queryByTestId("mock-sidebar")).toBeNull();
 
       key("KeyI", true);
-      expect(view.getByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
+      expect(await view.findByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
 
       // Already open: the shortcut leaves it open.
       key("KeyI", true);
@@ -1263,7 +1263,7 @@ describe("App notification coordinator wiring", () => {
 
       fireEvent.click(view.getByRole("tab", { name: "Supervisor" }));
 
-      expect(view.getByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
+      expect(await view.findByTestId("desktop-supervisor-workspace")).toBeInTheDocument();
     });
 
     it("counts waiting sessions like the Supervisor screen, never double-counts their decisions and ignores agent completions", async () => {

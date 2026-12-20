@@ -174,10 +174,8 @@ import {
 import { getContinuationAffordance } from "../lib/agentResumeAffordance";
 import type { AgentContinueMode } from "../lib/tauri";
 import type { AgentProviderSession, TerminalLifecycle, TerminalSession } from "../lib/types";
-import {
-  formatReferenceDuration,
-  type ReferencePartRenderContext,
-} from "./chat/MobileChatComponents";
+import type { ReferencePartRenderContext } from "./chat/MobileChatComponents";
+import { formatReferenceDuration } from "../lib/formatReferenceDuration";
 import {
   hostTransportUrl,
   noteTokenRotation,

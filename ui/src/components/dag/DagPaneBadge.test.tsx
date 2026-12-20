@@ -159,7 +159,7 @@ describe("DagPaneBadge", () => {
     }
   });
 
-  it("click opens a large centered modal with live graph and closes on backdrop click", () => {
+  it("click opens a large centered modal with live graph and closes on backdrop click", async () => {
     const runningRun: DagRunSnapshot = {
       ...baseSnapshot,
       runId: "run-popover-1",
@@ -184,7 +184,7 @@ describe("DagPaneBadge", () => {
     expect(modal).toHaveClass("h-[min(820px,86vh)]", "w-[min(1280px,92vw)]");
     expect(modal.closest("[data-testid='dag-pane-badge']")).toBeNull();
 
-    expect(screen.getByTestId("dag-graph-view")).toBeInTheDocument();
+    expect(await screen.findByTestId("dag-graph-view")).toBeInTheDocument();
     expect(screen.getByTestId("dag-pane-modal-title")).toHaveTextContent("Pipeline Alpha");
 
     const backdrop = screen.getByTestId("dag-pane-modal-backdrop");
@@ -460,7 +460,7 @@ describe("DagPaneBadge", () => {
     expect(screen.getAllByText("Unique Run Title")).toHaveLength(1);
   });
 
-  it("shows only this pane's newest run instead of listing every project run", () => {
+  it("shows only this pane's newest run instead of listing every project run", async () => {
     const run1: DagRunSnapshot = {
       ...baseSnapshot,
       runId: "run-1",
@@ -485,7 +485,7 @@ describe("DagPaneBadge", () => {
     expect(screen.getByTestId("dag-pane-run-run-2")).toBeInTheDocument();
     expect(screen.queryByTestId("dag-pane-run-run-1")).not.toBeInTheDocument();
 
-    expect(screen.getByTestId("dag-graph-view")).toHaveAttribute("data-run-id", "run-2");
+    expect(await screen.findByTestId("dag-graph-view")).toHaveAttribute("data-run-id", "run-2");
     expect(screen.getByTestId("dag-pane-modal-title")).toHaveTextContent("Run Second");
   });
 

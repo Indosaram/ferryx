@@ -2,7 +2,7 @@
  * Desktop chat lens over one terminal pane: transport contract and pure helpers.
  * Reuses the rev3 reference-chat DTOs; the transport is injected, nothing here fetches.
  */
-import { formatReferenceDuration } from "../remote/chat/MobileChatComponents";
+import { formatReferenceDuration } from "./formatReferenceDuration";
 import type { MobileChatMessageProps } from "../remote/chat/MobileChatMessage";
 import {
   REFERENCE_OUTCOME_UNKNOWN_CODE,

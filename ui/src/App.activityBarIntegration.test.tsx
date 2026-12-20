@@ -450,7 +450,7 @@ describe("Activity Bar shell integration", () => {
 
     // Supervisor -> Worktrees -> Browser -> Remote Desktop -> Mail -> Worktrees.
     act(() => { railTab("Supervisor").click(); });
-    expect(screen.getByTestId("desktop-supervisor-workspace")).toBeVisible();
+    expect(await screen.findByTestId("desktop-supervisor-workspace")).toBeVisible();
     expect(screen.getByTestId("workspace-surface")).toBeInTheDocument();
     expect(screen.getByTestId("workspace-surface")).not.toBeVisible();
 
@@ -474,7 +474,7 @@ describe("Activity Bar shell integration", () => {
     expect(localStorage.getItem(ACTIVITY_MODE_STORAGE_KEY)).toBe("mail");
     expect(screen.getByTestId("activity-canvas-mail")).toHaveAttribute("data-active", "true");
     expect(screen.getByTestId("activity-canvas-mail")).toBeVisible();
-    expect(screen.getByTestId("mail-pane-probe")).toHaveAttribute("data-visible", "true");
+    expect(await screen.findByTestId("mail-pane-probe")).toHaveAttribute("data-visible", "true");
     expect(screen.getByTestId("mail-pane-probe")).toHaveAttribute("data-traffic-light-clearance", "24");
     expect(screen.getByTestId("workspace-surface")).toHaveAttribute("hidden");
 

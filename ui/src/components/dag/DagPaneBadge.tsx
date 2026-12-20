@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import type { DagRunSnapshot } from "../../lib/dagTypes";
 import type { TerminalSession } from "../../lib/types";
 import { dagStore } from "../../state/dagStore";
-import { DagGraphView } from "./DagGraphView";
+import { DagGraphView } from "../lazyPanes";
 
 export type DagPaneBadgeProps = {
   readonly projectPath?: string;
@@ -297,11 +297,13 @@ export function DagPaneBadge({
                     data-testid={`dag-pane-run-${activeRun?.runId}`}
                   >
                     {activeRun && (
-                      <DagGraphView
-                        snapshot={activeRun}
-                        showRunName={false}
-                        projectPath={projectPath}
-                      />
+                      <Suspense fallback={null}>
+                        <DagGraphView
+                          snapshot={activeRun}
+                          showRunName={false}
+                          projectPath={projectPath}
+                        />
+                      </Suspense>
                     )}
                   </div>
                 </div>

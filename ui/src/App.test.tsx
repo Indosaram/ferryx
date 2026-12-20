@@ -2331,7 +2331,7 @@ describe("App project workspace flow", () => {
     await act(async () => { render(<App />); });
 
     fireEvent.click(screen.getByRole("button", { name: "Add project" }));
-    fireEvent.click(screen.getByTestId("project-type-local"));
+    fireEvent.click(await screen.findByTestId("project-type-local"));
     expect(screen.getByRole("dialog", { name: "Add Project" })).toBeInTheDocument();
     fireEvent.change(screen.getByRole("textbox", { name: "Workspace id" }), { target: { value: "rorca" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Repository path" }), { target: { value: "/repos/rorca" } });
@@ -7080,7 +7080,7 @@ describe("App project workspace flow", () => {
       await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
 
       fireEvent.click(screen.getByRole("button", { name: "Add project" }));
-      fireEvent.click(screen.getByTestId("project-type-local"));
+      fireEvent.click(await screen.findByTestId("project-type-local"));
       fireEvent.change(screen.getByRole("textbox", { name: "Workspace id" }), { target: { value: "delta" } });
       fireEvent.change(screen.getByRole("textbox", { name: "Repository path" }), { target: { value: "/repo/delta" } });
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add Project" })); });
@@ -7286,7 +7286,7 @@ describe("App project workspace flow", () => {
       server.putRefusal = 413;
 
       fireEvent.click(screen.getByRole("button", { name: "Add project" }));
-      fireEvent.click(screen.getByTestId("project-type-local"));
+      fireEvent.click(await screen.findByTestId("project-type-local"));
       fireEvent.change(screen.getByRole("textbox", { name: "Workspace id" }), { target: { value: "delta" } });
       fireEvent.change(screen.getByRole("textbox", { name: "Repository path" }), { target: { value: "/repo/delta" } });
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add Project" })); });
@@ -7373,7 +7373,7 @@ describe("App project workspace flow", () => {
       await waitFor(() => expect(keptSessions()).toHaveLength(2), settled);
 
       fireEvent.click(screen.getByRole("button", { name: "Add project" }));
-      fireEvent.click(screen.getByTestId("project-type-local"));
+      fireEvent.click(await screen.findByTestId("project-type-local"));
       fireEvent.change(screen.getByRole("textbox", { name: "Workspace id" }), { target: { value: "alpha" } });
       fireEvent.change(screen.getByRole("textbox", { name: "Repository path" }), { target: { value: "/repo/alpha" } });
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add Project" })); });

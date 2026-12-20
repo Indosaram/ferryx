@@ -458,7 +458,7 @@ describe("Blocker H3: local workspace shortcut suppression when remote host is a
       native.commandPaletteMenuHandler?.();
     });
 
-    const commandPalette = screen.getByRole("dialog", { name: "Command palette" });
+    const commandPalette = await screen.findByRole("dialog", { name: "Command palette" });
     expect(commandPalette).toBeInTheDocument();
 
     // 5. In local mode, selecting a worktree in the command palette mutates workspace (calls ensureTabForWorktree)
@@ -488,7 +488,7 @@ describe("Blocker H3: local workspace shortcut suppression when remote host is a
     act(() => {
       native.commandPaletteMenuHandler?.();
     });
-    expect(screen.getByRole("dialog", { name: "Command palette" })).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: "Command palette" })).toBeInTheDocument();
 
     // Switch to remote host while command palette was open
     act(() => {
