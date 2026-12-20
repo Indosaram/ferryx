@@ -689,6 +689,9 @@ export function referenceTaskStatusWord(status: ReferenceTaskResult["status"]): 
   return REFERENCE_TASK_STATUS_WORDS[status];
 }
 
+// Kept as an export of this module for existing importers; the helper itself lives in lib so the
+// desktop chat lens can use it without pulling in this module.
+export { formatReferenceDuration };
 
 /** What a finished background task reported about itself, in one line. */
 export function referenceTaskResultMeta(task: ReferenceTaskResult): string {
