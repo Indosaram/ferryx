@@ -7,6 +7,7 @@
  * path is ever shown.
  */
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useOverlayHistory } from "./home/usePhoneNavigation";
 import {
   AGENT_HISTORY_PROVIDERS,
   agentHistoryProviderLabel,
@@ -170,6 +171,7 @@ function Snippet({ hit }: { readonly hit: RemoteHistoryHit }) {
 }
 
 export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose }: RemoteSearchSheetProps) {
+  useOverlayHistory(open, onClose);
   const titleId = useId();
   const [query, setQuery] = useState("");
   const [provider, setProvider] = useState<AgentHistoryProvider | null>(null);

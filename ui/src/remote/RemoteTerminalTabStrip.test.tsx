@@ -94,4 +94,15 @@ describe("stripTabs", () => {
     const tabs = stripTabs({ projects: [], orphanPanes: panes }, "leaf-1", context);
     expect(tabs.map((entry) => entry.active)).toEqual([true, false]);
   });
+
+  it("names generic Terminal panes by their running agent and disambiguates duplicates", () => {
+    const agentPanes: RemoteTerminalTabInfo[] = [
+      { id: "leaf-1", label: "Terminal", agentType: "maho", sessionId: "s-1" },
+      { id: "leaf-2", label: "Terminal", sessionId: "s-2" },
+      { id: "leaf-3", label: "Terminal", agentType: "maho", sessionId: "s-3" },
+    ];
+    const tabs = stripTabs({ projects: [], orphanPanes: agentPanes }, "leaf-3", context);
+    expect(tabs.map((entry) => entry.label)).toEqual(["Maho", "Terminal", "Maho (2)"]);
+    expect(tabs[2]?.ariaLabel).toBe("Maho (2)");
+  });
 });

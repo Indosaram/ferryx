@@ -4,6 +4,7 @@ import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { agentDisplayNameForType } from "../../lib/agentTitle";
 import { cn } from "../../lib/cn";
 import { disambiguateTabTexts } from "../../lib/tabTitle";
+import { useOverlayHistory } from "../home/usePhoneNavigation";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 
 /** Status vocabulary from t3code STATUS_LABEL_BY_STATUS (t3code, MIT): working -> "Working",
@@ -60,6 +61,7 @@ export function MobileSessionSwitcherSheet({
   onSelectTab,
   onNewTerminal,
 }: MobileSessionSwitcherSheetProps) {
+  useOverlayHistory(open, () => onOpenChange(false));
   const isPending = Boolean(pending);
   const rowLabels = sessionRowLabels(tabs, worktreeLabel);
 

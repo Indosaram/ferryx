@@ -2,6 +2,7 @@ import { Check, Search, SlidersHorizontal, X } from "lucide-react";
 import { useEffect, useRef } from "react";
 
 import { cn } from "../../lib/cn";
+import { useOverlayHistory } from "./usePhoneNavigation";
 
 export type WorktreesFilterMachine = {
   readonly machineId: string;
@@ -65,6 +66,8 @@ export function WorktreesFilterPopover({
 }: WorktreesFilterPopoverProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const hasActiveFilter = query.trim().length > 0 || selectedMachineId !== "all";
+
+  useOverlayHistory(open, onClose);
 
   useEffect(() => {
     if (!open) return;
@@ -131,7 +134,7 @@ export function WorktreesFilterPopover({
               data-testid="remote-worktrees-host-filter"
               role="tablist"
               aria-label="Filter computers"
-              className="flex flex-col gap-0.5"
+              className="flex max-h-[45vh] flex-col gap-0.5 overflow-y-auto"
             >
               <button
                 type="button"

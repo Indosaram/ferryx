@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
+import { useOverlayHistory } from "../home/usePhoneNavigation";
 import type { StructuredModelInfo, StructuredPermissionMode } from "../../lib/structuredChatTypes";
 
 export type HarnessId = "omo" | "maho" | "claude" | "codex" | "opencode" | "cline" | "antigravity";
@@ -140,6 +141,11 @@ export function ModelReasoningSheet({
   }, [availableHarnesses]);
 
   const activeHarness = harnessDescriptor(selectedHarness);
+
+  useOverlayHistory(open, () => {
+    if (permissionMenuOpen) setPermissionMenuOpen(false);
+    else onClose();
+  });
 
   useEffect(() => {
     if (!open) {

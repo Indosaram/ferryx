@@ -5,7 +5,9 @@ import type { KeyboardEvent } from "react";
 import { Check, ChevronLeft, ChevronRight, LoaderCircle, Plus, Terminal as TerminalIcon } from "lucide-react";
 
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
+import { agentDisplayNameForType } from "../lib/agentTitle";
 import { cn } from "../lib/cn";
+import { disambiguateTabTexts } from "../lib/tabTitle";
 import { selectionOption, type RemoteInventoryActivityState, type RemoteInventoryModel } from "./remoteInventoryView";
 import type { RemoteContextOption, RemoteTerminalTabInfo } from "./RemoteSessionList";
 
@@ -87,7 +89,29 @@ export function stripTabs(inventory: RemoteInventoryModel, activeTabId: string |
     }
   }
   for (const tab of inventory.orphanPanes) tabs.push(paneTab(tab, paneActive(tab), context.worktreeLabel));
-  return tabs;
+  const resolvedLabels = disambiguateTabTexts(tabs.map((tab) => {
+    const trimmed = tab.label.trim();
+    const generic =
+      !trimmed ||
+      trimmed === "Terminal" ||
+      trimmed === tab.pane?.worktreeLabel ||
+      trimmed === context.worktreeLabel;
+    const agent = generic ? agentDisplayNameForType(tab.agentType ?? undefined) : undefined;
+    return agent ?? (trimmed || "Terminal");
+  }));
+  return tabs.map((tab, index) => {
+    const nextLabel = resolvedLabels[index] ?? tab.label;
+    if (nextLabel === tab.label) return tab;
+    const foreign =
+      tab.pane?.worktreeLabel && tab.pane.worktreeLabel !== context.worktreeLabel
+        ? tab.pane.worktreeLabel
+        : null;
+    return {
+      ...tab,
+      label: nextLabel,
+      ariaLabel: ariaLabel(nextLabel, foreign, tab.activity),
+    };
+  });
 }
 
 function ActivityGlyph({ activity }: { readonly activity: RemoteInventoryActivityState | null }) {
