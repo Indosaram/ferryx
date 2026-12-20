@@ -486,7 +486,9 @@ export function CommandPalette({
             placeholder={
               mode === "themes"
                 ? "Search themes (hover to live preview)..."
-                : "Search commands, themes, worktrees, and tabs…"
+                : appearance
+                  ? "Search commands, themes, worktrees, and tabs…"
+                  : "Search commands, worktrees, and tabs…"
             }
             className="h-11 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
@@ -642,7 +644,7 @@ export function CommandPalette({
 
         <div
           data-testid="command-palette-footer"
-          className="flex items-center gap-3 border-t border-border px-3 py-2 text-[10px] text-muted-foreground"
+          className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border px-3 py-2 text-[10px] text-muted-foreground"
         >
           <span className="inline-flex items-center gap-1">
             <kbd className="rounded border border-border bg-muted px-1 py-px text-foreground">↑↓</kbd>

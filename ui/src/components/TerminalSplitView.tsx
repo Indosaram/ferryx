@@ -617,24 +617,28 @@ export function TerminalSplitView({
   const paletteChord = onOpenCommandPalette
     ? shortcutLabel("commandPalette.open", isMac, shortcutOverrides, shortcutPreset)
     : "";
-  const commandPaletteAction = onOpenCommandPalette ? (
-    <button
-      type="button"
-      data-testid="tabbar-command-palette-button"
-      aria-label="Command palette"
-      title={paletteChord ? `Command palette (${paletteChord})` : "Command palette"}
-      data-shortcut="commandPalette.open"
-      onClick={onOpenCommandPalette}
-      className="no-drag inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-    >
-      <Search className="size-3 shrink-0" aria-hidden="true" />
-      {paletteChord ? (
-        <kbd aria-hidden="true" className="rounded border border-border bg-muted px-1 py-px text-[10px] leading-none text-muted-foreground">
-          {paletteChord}
-        </kbd>
-      ) : null}
-    </button>
-  ) : undefined;
+  const commandPaletteAction = useMemo(
+    () =>
+      onOpenCommandPalette ? (
+        <button
+          type="button"
+          data-testid="tabbar-command-palette-button"
+          aria-label="Command palette"
+          title={paletteChord ? `Command palette (${paletteChord})` : "Command palette"}
+          data-shortcut="commandPalette.open"
+          onClick={onOpenCommandPalette}
+          className="no-drag inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <Search className="size-3 shrink-0" aria-hidden="true" />
+          {paletteChord ? (
+            <kbd aria-hidden="true" className="rounded border border-border bg-muted px-1 py-px text-[10px] leading-none text-muted-foreground">
+              {paletteChord}
+            </kbd>
+          ) : null}
+        </button>
+      ) : undefined,
+    [onOpenCommandPalette, paletteChord],
+  );
 
   const sharedGroupProps: Omit<TabGroupViewProps, "groupId" | "leadingSpacer" | "tabStripLeading" | "tabStripActions"> = {
     layout: normalizedLayout,

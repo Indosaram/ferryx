@@ -68,6 +68,10 @@ describe("EmptyWorkspaceView", () => {
     expect(browserKbd).toHaveTextContent(shortcutLabel("tab.newBrowser", isMac));
     expect(paletteKbd).toHaveAttribute("aria-hidden", "true");
     expect(paletteKbd).toHaveTextContent(shortcutLabel("commandPalette.open", isMac));
+
+    expect(terminalBtn.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    expect(browserBtn.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    expect(paletteBtn.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
   });
 
   it("omits empty kbd chips when shortcuts are unbound via overrides", () => {

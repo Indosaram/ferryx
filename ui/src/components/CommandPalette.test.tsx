@@ -178,12 +178,12 @@ describe("CommandPalette", () => {
     );
 
     expect(screen.getByRole("dialog", { name: "Command palette" })).toBeInTheDocument();
-    fireEvent.change(screen.getByPlaceholderText("Search commands, themes, worktrees, and tabs…"), { target: { value: "feature" } });
+    fireEvent.change(screen.getByPlaceholderText("Search commands, worktrees, and tabs…"), { target: { value: "feature" } });
     fireEvent.click(screen.getByRole("button", { name: /feature-search/i }));
     expect(onSelectWorktree).toHaveBeenCalledWith(worktrees[1]);
     expect(onClose).toHaveBeenCalledOnce();
 
-    fireEvent.change(screen.getByPlaceholderText("Search commands, themes, worktrees, and tabs…"), { target: { value: "shell" } });
+    fireEvent.change(screen.getByPlaceholderText("Search commands, worktrees, and tabs…"), { target: { value: "shell" } });
     fireEvent.click(screen.getByRole("button", { name: /feature shell/i }));
     expect(onSelectTab).toHaveBeenCalledWith("tab-feature");
   });
@@ -209,7 +209,7 @@ describe("CommandPalette", () => {
       <CommandPalette open worktrees={worktrees} tabs={tabs} onSelectWorktree={vi.fn()} onSelectTab={vi.fn()} onNewWindow={onNewWindow} onClose={onClose} />,
     );
     const palette = within(container);
-    fireEvent.change(palette.getByPlaceholderText("Search commands, themes, worktrees, and tabs…"), { target: { value: "window" } });
+    fireEvent.change(palette.getByPlaceholderText("Search commands, worktrees, and tabs…"), { target: { value: "window" } });
     const command = palette.getByRole("button", { name: "New Window" });
     expect(command).toHaveAttribute("data-command-id", "window.new");
     fireEvent.click(command);
@@ -221,13 +221,13 @@ describe("CommandPalette", () => {
     render(
       <CommandPalette open worktrees={worktrees} tabs={tabs} onSelectWorktree={vi.fn()} onSelectTab={vi.fn()} onClose={vi.fn()} />,
     );
-    fireEvent.change(screen.getByPlaceholderText("Search commands, themes, worktrees, and tabs…"), { target: { value: "shell" } });
+    fireEvent.change(screen.getByPlaceholderText("Search commands, worktrees, and tabs…"), { target: { value: "shell" } });
     const sessions = screen.getByRole("region", { name: "Sessions / Tabs" });
     const marks = Array.from(sessions.querySelectorAll("mark")).map((mark) => mark.textContent);
     expect(marks).toEqual(["shell"]);
     expect(within(sessions).getByRole("button", { name: "feature shell" })).toBeInTheDocument();
 
-    fireEvent.change(screen.getByPlaceholderText("Search commands, themes, worktrees, and tabs…"), { target: { value: "ma" } });
+    fireEvent.change(screen.getByPlaceholderText("Search commands, worktrees, and tabs…"), { target: { value: "ma" } });
     const worktreeRows = within(screen.getByRole("region", { name: "Worktrees" })).getAllByRole("button");
     expect(worktreeRows[0]).toHaveTextContent("main");
     expect(worktreeRows[0].querySelector("mark")).toHaveTextContent("ma");
@@ -240,7 +240,7 @@ describe("CommandPalette", () => {
     render(
       <CommandPalette open worktrees={worktrees} tabs={tabs} onSelectWorktree={onSelectWorktree} onSelectTab={onSelectTab} onClose={onClose} />,
     );
-    const input = screen.getByPlaceholderText("Search commands, themes, worktrees, and tabs…");
+    const input = screen.getByPlaceholderText("Search commands, worktrees, and tabs…");
     const activeLabel = () => document.getElementById(input.getAttribute("aria-activedescendant") ?? "")?.textContent;
     expect(activeLabel()).toContain("main");
     fireEvent.keyDown(input, { key: "ArrowUp" });
@@ -275,7 +275,7 @@ describe("CommandPalette", () => {
         onClose={onClose}
       />,
     );
-    const input = screen.getByPlaceholderText("Search commands, themes, worktrees, and tabs…");
+    const input = screen.getByPlaceholderText("Search commands, worktrees, and tabs…");
     fireEvent.change(input, { target: { value: "close active tab" } });
     const command = document.querySelector('[data-command-id="tab.close"]')!;
     expect(command).toHaveAttribute("aria-disabled", "true");
@@ -323,7 +323,7 @@ describe("CommandPalette", () => {
         onClose={onClose}
       />,
     );
-    const input = screen.getByPlaceholderText("Search commands, themes, worktrees, and tabs…");
+    const input = screen.getByPlaceholderText("Search commands, worktrees, and tabs…");
 
     fireEvent.change(input, { target: { value: "main" } });
     fireEvent.keyDown(input, { key: "Enter", altKey: true });
@@ -351,7 +351,7 @@ describe("CommandPalette", () => {
     render(
       <CommandPalette open worktrees={worktrees} tabs={tabs} onSelectWorktree={vi.fn()} onSelectTab={vi.fn()} onClose={vi.fn()} />,
     );
-    const input = screen.getByPlaceholderText("Search commands, themes, worktrees, and tabs…");
+    const input = screen.getByPlaceholderText("Search commands, worktrees, and tabs…");
     fireEvent.change(input, { target: { value: "shell" } });
     expect(screen.queryByRole("button", { name: "Open in split" })).not.toBeInTheDocument();
     fireEvent.keyDown(input, { key: "Enter", altKey: true });
@@ -363,6 +363,7 @@ describe("CommandPalette", () => {
       <CommandPalette open worktrees={worktrees} tabs={tabs} onSelectWorktree={vi.fn()} onSelectTab={vi.fn()} onClose={vi.fn()} />,
     );
     const footer = screen.getByTestId("command-palette-footer");
+    expect(footer).toHaveClass("flex-wrap");
     const isMac = isMacShortcutPlatform();
     const paletteChord = shortcutLabel("commandPalette.open", isMac);
     expect(footer).toHaveTextContent("↑↓Navigate");

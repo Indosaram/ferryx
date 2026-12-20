@@ -42,7 +42,7 @@ export function EmptyWorkspaceView({
           data-shortcut="tab.newTerminal"
           className="flex items-center gap-2 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground shadow-sm hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
-          <Terminal className="size-4" />
+          <Terminal className="size-4" aria-hidden="true" />
           <span>New Terminal</span>
           {newTerminalShortcut ? (
             <kbd
@@ -60,7 +60,7 @@ export function EmptyWorkspaceView({
             data-shortcut="tab.newBrowser"
             className="flex items-center gap-2 rounded-md border border-border bg-card/60 px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
-            <Globe className="size-4" />
+            <Globe className="size-4" aria-hidden="true" />
             <span>New Browser Tab</span>
             {newBrowserShortcut ? (
               <kbd
