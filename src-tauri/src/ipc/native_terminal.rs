@@ -30,6 +30,7 @@ pub const NATIVE_TERMINAL_INPUT_RECEIPT_EVENT: &str = "native_terminal_input_rec
 pub const NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT: &str = "pane_presentation_receipt";
 use crate::native_terminal::composition::{CellMetrics, LogicalBounds, SurfaceCompositionLayout};
 use crate::native_terminal::snapshot_slot::{PresentedFrame, SnapshotSlot};
+pub use crate::native_terminal::surface_host::NATIVE_TERMINAL_HIBERNATED_EVENT;
 use crate::native_terminal::surface_host::{
     NativeTerminalBoundsRequest, NativeTerminalSurfaceHostState, NativeTerminalSurfaceReceipt,
 };
@@ -1313,6 +1314,11 @@ async fn native_terminal_attach<R: Runtime>(
             session_id,
         )));
     }
+    let was_hibernated = state.clear_hibernated_session(&session_id).is_some();
+    if was_hibernated {
+        state.reset_replay_settled(&session_id);
+    }
+    let after_sequence = if was_hibernated { None } else { after_sequence };
     let is_new_reservation =
         attach_tuple.is_some() && state.session_attempt_generation(&session_id).is_none();
     if is_new_reservation {

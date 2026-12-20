@@ -1,7 +1,7 @@
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use tauri::{Manager, PhysicalSize, Runtime, Window};
 
@@ -32,6 +32,7 @@ use crate::terminal::preferences::cached_terminal_preferences;
 pub const NATIVE_TERMINAL_TITLE_EVENT: &str = "native_terminal_title";
 pub const NATIVE_TERMINAL_BELL_EVENT: &str = "native_terminal_bell";
 pub const NATIVE_TERMINAL_AGENT_STATE_EVENT: &str = "native_terminal_agent_state";
+pub const NATIVE_TERMINAL_HIBERNATED_EVENT: &str = "native_terminal_hibernated";
 
 /// Marks a state the agent reported about itself through the Ferryx extension. Such a report is
 /// authoritative: screen rules only infer, so once a session speaks for itself the inferred
@@ -64,6 +65,47 @@ const OUTPUT_BATCH_MAX: usize = 64;
 /// waiting for output to go idle. Its GPU host already went with the detach; a quick tab switch
 /// back within this window finds everything warm.
 const HIDDEN_PANE_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a hidden local pane waits before Tier-2 hibernation detaches its GUI daemon stream and
+/// drops its GUI-side `NativeTerminal` (`libghostty-vt`) and `SnapshotSlot`.
+/// Overridable via `FERRYX_HIDDEN_HIBERNATE_DELAY_SECS` (`"0"` disables hibernation for rollback).
+pub const HIDDEN_PANE_HIBERNATE_DELAY: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Maximum number of hidden local panes kept warm before the oldest eligible hidden panes are
+/// hibernated LRU. Overridable via `FERRYX_HIDDEN_WARM_CAP`.
+pub const HIDDEN_PANE_WARM_CAP: usize = 6;
+
+const ENV_HIDDEN_HIBERNATE_DELAY_SECS: &str = "FERRYX_HIDDEN_HIBERNATE_DELAY_SECS";
+const ENV_HIDDEN_WARM_CAP: &str = "FERRYX_HIDDEN_WARM_CAP";
+
+fn hidden_pane_hibernate_delay_from(value: Option<&str>) -> Option<std::time::Duration> {
+    match value.map(str::trim) {
+        Some("0") => None,
+        Some(raw) if !raw.is_empty() => match raw.parse::<u64>() {
+            Ok(0) => None,
+            Ok(secs) => Some(std::time::Duration::from_secs(secs)),
+            Err(_) => Some(HIDDEN_PANE_HIBERNATE_DELAY),
+        },
+        _ => Some(HIDDEN_PANE_HIBERNATE_DELAY),
+    }
+}
+
+fn hidden_pane_hibernate_delay_from_env() -> Option<std::time::Duration> {
+    let raw = std::env::var(ENV_HIDDEN_HIBERNATE_DELAY_SECS).ok();
+    hidden_pane_hibernate_delay_from(raw.as_deref())
+}
+
+fn hidden_pane_warm_cap_from(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        Some(raw) if !raw.is_empty() => raw.parse::<usize>().unwrap_or(HIDDEN_PANE_WARM_CAP),
+        _ => HIDDEN_PANE_WARM_CAP,
+    }
+}
+
+fn hidden_pane_warm_cap_from_env() -> usize {
+    let raw = std::env::var(ENV_HIDDEN_WARM_CAP).ok();
+    hidden_pane_warm_cap_from(raw.as_deref())
+}
 
 /// The pump wakes on an idle stream only for timed work: the end of an armed replay/redraw absorb
 /// window or a due scrollback-compression step. It waits for the soonest of them; with none armed
@@ -247,12 +289,31 @@ pub struct NativeTerminalScrollbarPayload {
     pub len: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTerminalHibernatedPayload {
+    pub session_id: String,
+    pub backend_session_id: String,
+}
+
+/// Lightweight metadata retained after Tier-2 hibernation drops a hidden local pane's GUI
+/// `NativeTerminal` (`libghostty-vt`), `SnapshotSlot`, and daemon stream/pump tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HibernatedSessionRecord {
+    pub session_id: String,
+    pub backend_session_id: String,
+    pub daemon_epoch: u64,
+    pub last_sequence: Option<u64>,
+    pub hibernated_at: std::time::Instant,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeTerminalEvent {
     Title(NativeTerminalTitlePayload),
     Bell(NativeTerminalBellPayload),
     AgentState(NativeTerminalAgentStatePayload),
     Scrollbar(NativeTerminalScrollbarPayload),
+    Hibernated(NativeTerminalHibernatedPayload),
 }
 
 pub type NativeTerminalEventSink = Arc<dyn Fn(NativeTerminalEvent) + Send + Sync>;
@@ -836,6 +897,22 @@ pub struct NativeTerminalSession {
     /// True when the PTY-owning host owns both history and live VT query replies for this session,
     /// so this native surface must keep PTY writes suppressed.
     pub host_answers_vt_queries: bool,
+    /// Monotonic detach sequence for LRU warm-cap eviction (`Some` only while hidden).
+    pub hidden_seq: Option<u64>,
+    /// When this session became hidden (`!surface_attached`), on the Tokio clock.
+    pub hidden_since: Option<tokio::time::Instant>,
+    /// Wakes this session's pump to evaluate Tier-2 hibernation (warm-cap LRU or lock release).
+    hibernate_notify: Arc<tokio::sync::Notify>,
+}
+
+/// Returns `true` only for local daemon PTY sessions. Active SSH, paired-host, and remote
+/// sessions are exempt from Tier-2 hibernation so `terminal_remote_status` and paired generation
+/// handshakes are never disrupted.
+fn is_local_daemon_session(session_id: &str, session: &NativeTerminalSession) -> bool {
+    !session.is_remote
+        && session.remote_generation.is_none()
+        && !crate::terminal::paired_runtime::Runtime::owns(session_id)
+        && !session_id.starts_with("ssh:")
 }
 
 impl NativeTerminalSession {
@@ -1033,11 +1110,389 @@ pub struct NativeTerminalSurfaceHostState {
     /// terminal area. macOS keeps surfaces attached underneath such overlays, so
     /// the native scroll-wheel monitor must let the event reach WebKit then.
     dom_overlay_owns_input: Arc<AtomicBool>,
+    /// Capability flag gating Tier-2 hibernation. Defaults to `false` (N-1 daemon fallback stays
+    /// on Tier-1) until the daemon-wide bell event bridge proves `sessionBellEventsV1`.
+    daemon_supports_session_bell_events: Arc<AtomicBool>,
+    /// Lightweight records for local sessions hibernated under Tier-2.
+    hibernated_sessions: Arc<Mutex<HashMap<String, HibernatedSessionRecord>>>,
+    /// Per-session replay-settlement barrier (`false` while cold-reattaching / absorbing replay,
+    /// `true` once initial replay completes).
+    replay_settlement: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    /// Per-session active modal/copy/search locks blocking Tier-2 hibernation.
+    hibernation_locks: Arc<Mutex<HashMap<String, usize>>>,
+    /// Monotonic counter ordering hidden detaches for deterministic LRU warm-cap eviction.
+    hidden_seq_counter: Arc<AtomicU64>,
+    /// Tier-2 hibernation delay (`None` when disabled via `FERRYX_HIDDEN_HIBERNATE_DELAY_SECS=0`).
+    hidden_hibernate_delay: Option<std::time::Duration>,
+    /// Maximum number of hidden local panes kept warm before LRU eviction.
+    hidden_warm_cap: usize,
+}
+
+/// RAII guard preventing a specific session from entering Tier-2 hibernation while an interactive
+/// modal, copy, or search operation is active on it.
+pub struct HibernationLockGuard {
+    state: NativeTerminalSurfaceHostState,
+    session_id: String,
+}
+
+impl Drop for HibernationLockGuard {
+    fn drop(&mut self) {
+        let unlocked = {
+            let mut locks = self.state.hibernation_locks.lock();
+            match locks.get_mut(&self.session_id) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    locks.remove(&self.session_id);
+                    true
+                }
+                None => false,
+            }
+        };
+        if unlocked {
+            self.state.notify_eligible_hibernation_candidates();
+        }
+    }
+}
+
+fn reset_replay_settled_in(
+    replay_settlement: &Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    session_id: &str,
+) {
+    let mut guard = replay_settlement.lock();
+    guard
+        .entry(session_id.to_string())
+        .and_modify(|tx| {
+            tx.send_replace(false);
+        })
+        .or_insert_with(|| tokio::sync::watch::channel(false).0);
+}
+
+fn mark_replay_settled_in(
+    replay_settlement: &Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    session_id: &str,
+) {
+    let mut guard = replay_settlement.lock();
+    guard
+        .entry(session_id.to_string())
+        .and_modify(|tx| {
+            tx.send_replace(true);
+        })
+        .or_insert_with(|| tokio::sync::watch::channel(true).0);
+}
+
+fn is_session_hibernation_locked(
+    hibernation_locks: &Mutex<HashMap<String, usize>>,
+    session_id: &str,
+) -> bool {
+    hibernation_locks
+        .lock()
+        .get(session_id)
+        .copied()
+        .unwrap_or(0)
+        > 0
+}
+
+fn eligible_hidden_local_sessions_locked(
+    hosts: &HostMap,
+    sessions: &Mutex<HashMap<String, SessionHandle>>,
+    hibernation_locks: &Mutex<HashMap<String, usize>>,
+) -> Vec<(
+    u64,
+    Option<tokio::time::Instant>,
+    String,
+    Arc<tokio::sync::Notify>,
+)> {
+    let snapshot: Vec<(String, SessionHandle)> = sessions
+        .lock()
+        .iter()
+        .map(|(id, handle)| (id.clone(), Arc::clone(handle)))
+        .collect();
+    let locked_ids: HashSet<String> = hibernation_locks
+        .lock()
+        .iter()
+        .filter_map(|(id, &count)| (count > 0).then(|| id.clone()))
+        .collect();
+
+    let mut eligible = Vec::new();
+    for (id, handle) in snapshot {
+        if session_has_any_host(hosts, &id) || locked_ids.contains(&id) {
+            continue;
+        }
+        let session = handle.lock();
+        if session.surface_attached || !is_local_daemon_session(&id, &session) {
+            continue;
+        }
+        let Some(hidden_seq) = session.hidden_seq else {
+            continue;
+        };
+        eligible.push((
+            hidden_seq,
+            session.hidden_since,
+            id,
+            Arc::clone(&session.hibernate_notify),
+        ));
+    }
+    eligible.sort_by_key(|(seq, _, _, _)| *seq);
+    eligible
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_hibernate_session(
+    hosts: &SharedHosts,
+    sessions: &Mutex<HashMap<String, SessionHandle>>,
+    hibernated_sessions: &Mutex<HashMap<String, HibernatedSessionRecord>>,
+    replay_settlement: &Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    hibernation_locks: &Mutex<HashMap<String, usize>>,
+    daemon_supports_session_bell_events: &AtomicBool,
+    dom_overlay_owns_input: &AtomicBool,
+    hidden_hibernate_delay: Option<std::time::Duration>,
+    hidden_warm_cap: usize,
+    session_id: &str,
+    owner: (u64, &Arc<SnapshotSlot>),
+) -> Option<NativeTerminalHibernatedPayload> {
+    let delay = hidden_hibernate_delay?;
+    if !daemon_supports_session_bell_events.load(Ordering::Acquire) {
+        return None;
+    }
+    if dom_overlay_owns_input.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let hosts_guard = hosts.lock();
+    if session_has_any_host(&hosts_guard, session_id) {
+        return None;
+    }
+    if is_session_hibernation_locked(hibernation_locks, session_id) {
+        return None;
+    }
+
+    // Evaluate warm-cap LRU eligibility before locking this session so we never hold two session
+    // locks simultaneously (preserving the `hosts -> one session` lock order).
+    let eligible = eligible_hidden_local_sessions_locked(&hosts_guard, sessions, hibernation_locks);
+    let excess = eligible.len().saturating_sub(hidden_warm_cap);
+    let exceeds_warm_cap = eligible
+        .iter()
+        .take(excess)
+        .any(|(_, _, id, _)| id == session_id);
+
+    let handle = sessions.lock().get(session_id).cloned()?;
+    let mut session = handle.lock();
+    if session.pump_generation != owner.0 || !Arc::ptr_eq(&session.snapshot_slot, owner.1) {
+        return None;
+    }
+    if !sessions
+        .lock()
+        .get(session_id)
+        .is_some_and(|current| Arc::ptr_eq(current, &handle))
+    {
+        return None;
+    }
+    if session.surface_attached || !is_local_daemon_session(session_id, &session) {
+        return None;
+    }
+    let now = tokio::time::Instant::now();
+    let ttl_expired = session
+        .hidden_since
+        .is_some_and(|since| now.saturating_duration_since(since) >= delay);
+    if !ttl_expired && !exceeds_warm_cap {
+        return None;
+    }
+
+    let backend_session_id = session
+        .active_attach_tuple
+        .as_ref()
+        .map(|tuple| tuple.backend_session_id.clone())
+        .unwrap_or_else(|| session_id.to_string());
+    let record = HibernatedSessionRecord {
+        session_id: session_id.to_string(),
+        backend_session_id: backend_session_id.clone(),
+        daemon_epoch: session.daemon_epoch,
+        last_sequence: session.last_sequence,
+        hibernated_at: std::time::Instant::now(),
+    };
+
+    {
+        let mut map = sessions.lock();
+        if map
+            .get(session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &handle))
+        {
+            map.remove(session_id);
+        }
+    }
+    session.snapshot_slot.set_attached(false);
+    session.render_coordinator.consume_render();
+    if let Some(task) = session.stream_task.take() {
+        task.abort();
+    }
+    if let Some(task) = session.pty_write_task.take() {
+        task.abort();
+    }
+    // Detach self handle without aborting: the caller breaks out of the pump loop immediately and
+    // drops its SnapshotSlot + stream channel before emitting `native_terminal_hibernated`.
+    let _ = session.pump_task.take();
+
+    hibernated_sessions
+        .lock()
+        .insert(session_id.to_string(), record);
+    reset_replay_settled_in(replay_settlement, session_id);
+
+    drop(session);
+    drop(handle);
+    drop(hosts_guard);
+
+    Some(NativeTerminalHibernatedPayload {
+        session_id: session_id.to_string(),
+        backend_session_id,
+    })
 }
 
 impl NativeTerminalSurfaceHostState {
     pub fn gpu_worker(&self) -> &Arc<GpuWorker> {
         &self.gpu_worker
+    }
+
+    /// Records whether the connected daemon supports daemon-wide session bell events
+    /// (`sessionBellEventsV1`). Tier-2 hibernation stays fail-closed on Tier-1 while `false`.
+    pub fn set_daemon_supports_session_bell_events(&self, supported: bool) {
+        self.daemon_supports_session_bell_events
+            .store(supported, Ordering::Release);
+        if supported {
+            self.notify_eligible_hibernation_candidates();
+        }
+    }
+
+    pub fn daemon_supports_session_bell_events(&self) -> bool {
+        self.daemon_supports_session_bell_events
+            .load(Ordering::Acquire)
+    }
+
+    pub fn hidden_hibernate_delay(&self) -> Option<std::time::Duration> {
+        self.hidden_hibernate_delay
+    }
+
+    pub fn hidden_warm_cap(&self) -> usize {
+        self.hidden_warm_cap
+    }
+
+    pub fn is_hibernated(&self, session_id: &str) -> bool {
+        self.hibernated_sessions.lock().contains_key(session_id)
+    }
+
+    pub fn hibernated_session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.hibernated_sessions.lock().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn hibernated_count(&self) -> usize {
+        self.hibernated_sessions.lock().len()
+    }
+
+    pub fn hibernated_record(&self, session_id: &str) -> Option<HibernatedSessionRecord> {
+        self.hibernated_sessions.lock().get(session_id).cloned()
+    }
+
+    pub fn clear_hibernated_session(&self, session_id: &str) -> Option<HibernatedSessionRecord> {
+        self.hibernated_sessions.lock().remove(session_id)
+    }
+
+    /// Acquires a per-session lock blocking Tier-2 hibernation (for modal/copy/search flows).
+    pub fn acquire_hibernation_lock(&self, session_id: &str) -> HibernationLockGuard {
+        {
+            let mut locks = self.hibernation_locks.lock();
+            *locks.entry(session_id.to_string()).or_insert(0) += 1;
+        }
+        HibernationLockGuard {
+            state: self.clone(),
+            session_id: session_id.to_string(),
+        }
+    }
+
+    pub fn has_hibernation_lock(&self, session_id: &str) -> bool {
+        is_session_hibernation_locked(&self.hibernation_locks, session_id)
+    }
+
+    /// Clears the replay-settlement barrier for `session_id` (used when cold-reattaching or
+    /// starting a fresh attach replay).
+    pub fn reset_replay_settled(&self, session_id: &str) {
+        reset_replay_settled_in(&self.replay_settlement, session_id);
+    }
+
+    /// Signals that initial attach replay absorption has completed for `session_id`.
+    pub fn mark_replay_settled(&self, session_id: &str) {
+        mark_replay_settled_in(&self.replay_settlement, session_id);
+    }
+
+    /// Synchronous pollable check for `qa_barrier.rs`'s `std::thread` polling loop.
+    pub fn is_replay_settled(&self, session_id: &str) -> bool {
+        self.replay_settlement
+            .lock()
+            .get(session_id)
+            .is_some_and(|tx| *tx.borrow())
+    }
+
+    /// Asynchronously waits until initial attach replay completes for `session_id`, or `timeout`
+    /// elapses (returns `true` if settled, `false` on timeout or session teardown).
+    pub async fn wait_replay_settled(
+        &self,
+        session_id: &str,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let mut rx = {
+            let mut guard = self.replay_settlement.lock();
+            let tx = guard
+                .entry(session_id.to_string())
+                .or_insert_with(|| tokio::sync::watch::channel(false).0);
+            if *tx.borrow() {
+                return true;
+            }
+            tx.subscribe()
+        };
+        tokio::time::timeout(timeout, async move {
+            loop {
+                if *rx.borrow_and_update() {
+                    return true;
+                }
+                if rx.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    fn next_hidden_seq(&self) -> u64 {
+        self.hidden_seq_counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn notify_eligible_hibernation_candidates(&self) {
+        let hosts = self.hosts.lock();
+        self.notify_eligible_hibernation_candidates_locked(&hosts);
+    }
+
+    fn notify_eligible_hibernation_candidates_locked(&self, hosts: &HostMap) {
+        let Some(delay) = self.hidden_hibernate_delay else {
+            return;
+        };
+        if !self.daemon_supports_session_bell_events() || self.dom_overlay_owns_input() {
+            return;
+        }
+        let eligible =
+            eligible_hidden_local_sessions_locked(hosts, &self.sessions, &self.hibernation_locks);
+        let excess = eligible.len().saturating_sub(self.hidden_warm_cap);
+        let now = tokio::time::Instant::now();
+        for (idx, (_, hidden_since, _, notify)) in eligible.iter().enumerate() {
+            let ttl_expired =
+                hidden_since.is_some_and(|since| now.saturating_duration_since(since) >= delay);
+            if idx < excess || ttl_expired {
+                notify.notify_one();
+            }
+        }
     }
 
     /// Records whether a DOM overlay currently owns input over the terminal area.
@@ -1047,6 +1502,9 @@ impl NativeTerminalSurfaceHostState {
     pub fn set_dom_overlay_owns_input(&self, owns_input: bool) {
         self.dom_overlay_owns_input
             .store(owns_input, Ordering::Relaxed);
+        if !owns_input {
+            self.notify_eligible_hibernation_candidates();
+        }
     }
 
     pub fn dom_overlay_owns_input(&self) -> bool {
@@ -3208,6 +3666,15 @@ impl Clone for NativeTerminalSurfaceHostState {
             pending_startups: Arc::clone(&self.pending_startups),
             gpu_worker: Arc::clone(&self.gpu_worker),
             dom_overlay_owns_input: Arc::clone(&self.dom_overlay_owns_input),
+            daemon_supports_session_bell_events: Arc::clone(
+                &self.daemon_supports_session_bell_events,
+            ),
+            hibernated_sessions: Arc::clone(&self.hibernated_sessions),
+            replay_settlement: Arc::clone(&self.replay_settlement),
+            hibernation_locks: Arc::clone(&self.hibernation_locks),
+            hidden_seq_counter: Arc::clone(&self.hidden_seq_counter),
+            hidden_hibernate_delay: self.hidden_hibernate_delay,
+            hidden_warm_cap: self.hidden_warm_cap,
         }
     }
 }
@@ -3222,6 +3689,13 @@ impl Default for NativeTerminalSurfaceHostState {
             pty_redraw_sink: Arc::new(RwLock::new(None)),
             pending_startups: Arc::new(Mutex::new(HashSet::new())),
             dom_overlay_owns_input: Arc::new(AtomicBool::new(false)),
+            daemon_supports_session_bell_events: Arc::new(AtomicBool::new(false)),
+            hibernated_sessions: Arc::new(Mutex::new(HashMap::new())),
+            replay_settlement: Arc::new(Mutex::new(HashMap::new())),
+            hibernation_locks: Arc::new(Mutex::new(HashMap::new())),
+            hidden_seq_counter: Arc::new(AtomicU64::new(0)),
+            hidden_hibernate_delay: hidden_pane_hibernate_delay_from_env(),
+            hidden_warm_cap: hidden_pane_warm_cap_from_env(),
             gpu_worker: Arc::new(
                 GpuWorker::new("ferryx-gpu-worker").expect("spawn native terminal gpu worker"),
             ),
@@ -4513,6 +4987,12 @@ fn emit_native_terminal_event<R: Runtime>(
                 NATIVE_TERMINAL_SCROLLBAR_EVENT,
                 payload,
             ),
+            NativeTerminalEvent::Hibernated(payload) => emit_to_session_owner(
+                app,
+                &payload.session_id,
+                NATIVE_TERMINAL_HIBERNATED_EVENT,
+                payload,
+            ),
         };
         if let Err(error) = result {
             tracing::debug!(%error, "Failed to emit native terminal event");
@@ -4881,6 +5361,9 @@ impl NativeTerminalSurfaceHostState {
                     snapshot_slot: Arc::new(SnapshotSlot::new()),
                     pty_resized_at: None,
                     host_answers_vt_queries: false,
+                    hidden_seq: None,
+                    hidden_since: None,
+                    hibernate_notify: Arc::new(tokio::sync::Notify::new()),
                 }));
                 sessions.insert(request.session_id.clone(), Arc::clone(&handle));
                 drop(sessions);
@@ -5143,6 +5626,8 @@ impl NativeTerminalSurfaceHostState {
         }
 
         session.surface_attached = true;
+        session.hidden_seq = None;
+        session.hidden_since = None;
         session.snapshot_slot.set_attached(true);
         let resized_dimensions = if let Some(bounds) = bounds {
             let layout = match geometry.resolve(bounds).and_then(|bounds| {
@@ -5301,6 +5786,7 @@ impl NativeTerminalSurfaceHostState {
             absorbs_replay_burst,
             redraw_dims,
             mut detached,
+            hibernate_notify,
         ) = {
             if token.is_some() && existing_handle.is_none() {
                 attachment.stream_task.abort();
@@ -5362,6 +5848,8 @@ impl NativeTerminalSurfaceHostState {
             // Replay rebuilds a grid from raw history, which cannot reproduce the last frame of a
             // full-screen or inline TUI. The PTY is usually already at the pane size, so nothing
             // sends SIGWINCH; ask the program to repaint once the grid has been rebuilt.
+            self.hibernated_sessions.lock().remove(session_id);
+            reset_replay_settled_in(&self.replay_settlement, session_id);
             let mut redraw_dims = None;
             let mut session = if let Some(mut session) = existing {
                 let is_fresh_startup = self.consume_pending_startup(session_id);
@@ -5377,6 +5865,8 @@ impl NativeTerminalSurfaceHostState {
                 // A backgrounded session kept streaming without a surface; this attach gives it
                 // one again and re-enables geometry updates.
                 session.surface_attached = true;
+                session.hidden_seq = None;
+                session.hidden_since = None;
                 session.snapshot_slot.set_attached(true);
                 session.output_stream_ended = false;
                 if let Some(task) = session.stream_task.take() {
@@ -5627,6 +6117,9 @@ impl NativeTerminalSurfaceHostState {
                     snapshot_slot: Arc::new(SnapshotSlot::new()),
                     pty_resized_at: None,
                     host_answers_vt_queries,
+                    hidden_seq: None,
+                    hidden_since: None,
+                    hibernate_notify: Arc::new(tokio::sync::Notify::new()),
                 }));
                 let session = created_handle.lock();
                 match self.sessions.lock().entry(session_id.to_string()) {
@@ -5652,6 +6145,7 @@ impl NativeTerminalSurfaceHostState {
             let pump_generation = session.pump_generation;
             let absorbs_replay_burst = session.is_remote;
             let detached = session.detach_sender.subscribe();
+            let hibernate_notify = Arc::clone(&session.hibernate_notify);
             (
                 update_sender,
                 render_coordinator,
@@ -5661,6 +6155,7 @@ impl NativeTerminalSurfaceHostState {
                 absorbs_replay_burst,
                 redraw_dims,
                 detached,
+                hibernate_notify,
             )
         };
 
@@ -5676,6 +6171,14 @@ impl NativeTerminalSurfaceHostState {
         let sessions = Arc::clone(&self.sessions);
         let hosts = Arc::clone(&self.hosts);
         let event_sink = Arc::clone(&self.event_sink);
+        let hibernated_sessions = Arc::clone(&self.hibernated_sessions);
+        let replay_settlement = Arc::clone(&self.replay_settlement);
+        let hibernation_locks = Arc::clone(&self.hibernation_locks);
+        let daemon_supports_session_bell_events =
+            Arc::clone(&self.daemon_supports_session_bell_events);
+        let dom_overlay_owns_input = Arc::clone(&self.dom_overlay_owns_input);
+        let hidden_hibernate_delay = self.hidden_hibernate_delay;
+        let hidden_warm_cap = self.hidden_warm_cap;
         let session_id_owned = session_id.to_string();
         let app_handle = app.clone();
         let gpu_worker = Arc::clone(&self.gpu_worker);
@@ -5757,9 +6260,10 @@ impl NativeTerminalSurfaceHostState {
                 lock_replay_to_bottom(&sessions, &session_id_owned, (pump_generation, &slot));
             };
             let mut replay_absorb = absorbs_replay_burst.then(|| {
-                let now = std::time::Instant::now();
+                let now = tokio::time::Instant::now();
                 (now, now, REPLAY_ABSORB_MAX, true)
             });
+            let mut initial_replay_settled = !absorbs_replay_burst;
             // Only this task feeds the terminal once it runs, so idle ticks skip the session lock
             // unless a handled message may have changed it.
             let mut deadline = None;
@@ -5769,13 +6273,15 @@ impl NativeTerminalSurfaceHostState {
             // the idle-timeout branch below, under the session lock, never while a replay or
             // redraw burst is being absorbed.
             let mut compression = CompressionScheduler::default();
-            // Hidden-pane release: armed by a detach that left the session without a surface,
-            // fired once the pane stayed hidden for HIDDEN_PANE_RELEASE_DELAY. While released, a
-            // finished compression pass frees the render caches again (agent detection rebuilds
-            // them from the screen).
+            // Hidden-pane release (Tier-1) and hibernation (Tier-2): armed by a detach that left
+            // the session without a surface. Tier-1 fires after HIDDEN_PANE_RELEASE_DELAY; Tier-2
+            // fires after `hidden_hibernate_delay` (or earlier via `hibernate_notify` on warm-cap
+            // LRU overflow) when all eligibility guards hold.
             let mut detach_watch_open = true;
             let mut hidden_release_at: Option<tokio::time::Instant> = None;
+            let mut hidden_hibernate_at: Option<tokio::time::Instant> = None;
             let mut hidden_released = false;
+            let mut hibernated_event: Option<NativeTerminalHibernatedPayload> = None;
             // A non-output message drained while batching output is handled on the next turn.
             let mut carried: Option<DaemonStreamMessage<'static>> = None;
             loop {
@@ -5857,12 +6363,21 @@ impl NativeTerminalSurfaceHostState {
                             detach_watch_open = false;
                             continue;
                         }
-                        let hidden = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |session| {
-                            !session.surface_attached
-                        })
-                        .unwrap_or(false);
+                        let (hidden, hidden_since) = with_session_owned_by(
+                            &sessions,
+                            &session_id_owned,
+                            (pump_generation, &slot),
+                            |session| (!session.surface_attached, session.hidden_since),
+                        )
+                        .unwrap_or((false, None));
                         hidden_released = false;
-                        hidden_release_at = hidden.then(|| tokio::time::Instant::now() + HIDDEN_PANE_RELEASE_DELAY);
+                        let now = tokio::time::Instant::now();
+                        hidden_release_at = hidden.then(|| now + HIDDEN_PANE_RELEASE_DELAY);
+                        hidden_hibernate_at = if hidden {
+                            hidden_hibernate_delay.map(|delay| hidden_since.unwrap_or(now) + delay)
+                        } else {
+                            None
+                        };
                         continue;
                     }
                     _ = async {
@@ -5882,6 +6397,50 @@ impl NativeTerminalSurfaceHostState {
                         .unwrap_or(false);
                         if hidden_released {
                             compression.arm_now(std::time::Instant::now());
+                        }
+                        continue;
+                    }
+                    _ = async {
+                        match hidden_hibernate_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        hidden_hibernate_at = None;
+                        if let Some(payload) = try_hibernate_session(
+                            &hosts,
+                            &sessions,
+                            &hibernated_sessions,
+                            &replay_settlement,
+                            &hibernation_locks,
+                            &daemon_supports_session_bell_events,
+                            &dom_overlay_owns_input,
+                            hidden_hibernate_delay,
+                            hidden_warm_cap,
+                            &session_id_owned,
+                            (pump_generation, &slot),
+                        ) {
+                            hibernated_event = Some(payload);
+                            break;
+                        }
+                        continue;
+                    }
+                    _ = hibernate_notify.notified() => {
+                        if let Some(payload) = try_hibernate_session(
+                            &hosts,
+                            &sessions,
+                            &hibernated_sessions,
+                            &replay_settlement,
+                            &hibernation_locks,
+                            &daemon_supports_session_bell_events,
+                            &dom_overlay_owns_input,
+                            hidden_hibernate_delay,
+                            hidden_warm_cap,
+                            &session_id_owned,
+                            (pump_generation, &slot),
+                        ) {
+                            hibernated_event = Some(payload);
+                            break;
                         }
                         continue;
                     }
@@ -5910,11 +6469,12 @@ impl NativeTerminalSurfaceHostState {
                         continue;
                     }
                     result = async {
+                        let now_tokio = tokio::time::Instant::now();
                         let now = std::time::Instant::now();
                         let absorb_ends_in = replay_absorb.map(|(started_at, last_output_at, max, _)| {
                             replay_absorb_remaining(
-                                now.duration_since(started_at),
-                                now.duration_since(last_output_at),
+                                now_tokio.saturating_duration_since(started_at),
+                                now_tokio.saturating_duration_since(last_output_at),
                                 max,
                             )
                         });
@@ -5947,6 +6507,9 @@ impl NativeTerminalSurfaceHostState {
                         })
                         .is_some();
                         if owned_stream_ended {
+                            if !initial_replay_settled {
+                                mark_replay_settled_in(&replay_settlement, &session_id_owned);
+                            }
                             if let Some(app) = app_handle.as_ref() {
                                 if let Err(error) = emit_to_session_owner(
                                     app,
@@ -5969,10 +6532,10 @@ impl NativeTerminalSurfaceHostState {
                         refresh_deadline = false;
                         if let Some((started_at, last_output_at, max, locks_bottom)) = replay_absorb
                         {
-                            let now = std::time::Instant::now();
+                            let now = tokio::time::Instant::now();
                             if !replay_absorb_continues(
-                                now.duration_since(started_at),
-                                now.duration_since(last_output_at),
+                                now.saturating_duration_since(started_at),
+                                now.saturating_duration_since(last_output_at),
                                 max,
                             ) {
                                 replay_absorb = None;
@@ -5980,6 +6543,21 @@ impl NativeTerminalSurfaceHostState {
                                 // only the attach replay must land on the bottom.
                                 if locks_bottom {
                                     lock_to_bottom();
+                                    if !initial_replay_settled
+                                        && with_session_owned_by(
+                                            &sessions,
+                                            &session_id_owned,
+                                            (pump_generation, &slot),
+                                            |_| (),
+                                        )
+                                        .is_some()
+                                    {
+                                        initial_replay_settled = true;
+                                        mark_replay_settled_in(
+                                            &replay_settlement,
+                                            &session_id_owned,
+                                        );
+                                    }
                                 }
                                 schedule_render();
                             }
@@ -6069,11 +6647,12 @@ impl NativeTerminalSurfaceHostState {
                         }
 
                         if session_exists {
-                            let now = std::time::Instant::now();
+                            let now_std = std::time::Instant::now();
+                            let now = tokio::time::Instant::now();
                             // First output after a PTY resize is the SIGWINCH redraw; absorb it.
                             if replay_absorb.is_none()
                                 && resized_at.is_some_and(|at| {
-                                    now.duration_since(at) < RESIZE_REDRAW_ARM_WINDOW
+                                    now_std.duration_since(at) < RESIZE_REDRAW_ARM_WINDOW
                                 })
                             {
                                 replay_absorb = Some((now, now, RESIZE_REDRAW_ABSORB_MAX, false));
@@ -6081,8 +6660,8 @@ impl NativeTerminalSurfaceHostState {
                             let absorbing = match replay_absorb {
                                 Some((started_at, last_output_at, max, locks_bottom))
                                     if replay_absorb_continues(
-                                        now.duration_since(started_at),
-                                        now.duration_since(last_output_at),
+                                        now.saturating_duration_since(started_at),
+                                        now.saturating_duration_since(last_output_at),
                                         max,
                                     ) =>
                                 {
@@ -6093,6 +6672,21 @@ impl NativeTerminalSurfaceHostState {
                                     replay_absorb = None;
                                     if locks_bottom {
                                         lock_to_bottom();
+                                        if !initial_replay_settled
+                                            && with_session_owned_by(
+                                                &sessions,
+                                                &session_id_owned,
+                                                (pump_generation, &slot),
+                                                |_| (),
+                                            )
+                                            .is_some()
+                                        {
+                                            initial_replay_settled = true;
+                                            mark_replay_settled_in(
+                                                &replay_settlement,
+                                                &session_id_owned,
+                                            );
+                                        }
                                     }
                                     false
                                 }
@@ -6522,6 +7116,9 @@ impl NativeTerminalSurfaceHostState {
                         })
                         .is_some();
                         if owned_stream_ended {
+                            if !initial_replay_settled {
+                                mark_replay_settled_in(&replay_settlement, &session_id_owned);
+                            }
                             if let Some(app) = app_handle.as_ref() {
                                 if let Err(error) = emit_to_session_owner(
                                     app,
@@ -6541,6 +7138,17 @@ impl NativeTerminalSurfaceHostState {
                         break;
                     }
                 }
+            }
+            drop(schedule_render);
+            drop(lock_to_bottom);
+            drop(slot);
+            drop(messages);
+            if let Some(payload) = hibernated_event {
+                emit_native_terminal_event(
+                    app_handle.as_ref(),
+                    &event_sink,
+                    NativeTerminalEvent::Hibernated(payload),
+                );
             }
         });
 
@@ -6730,6 +7338,10 @@ impl NativeTerminalSurfaceHostState {
             }
         }
 
+        if !absorbs_replay_burst {
+            self.mark_replay_settled(session_id);
+        }
+
         Ok(())
     }
 
@@ -6808,10 +7420,14 @@ impl NativeTerminalSurfaceHostState {
         session.layout = None;
         session.logical_bounds = None;
         session.surface_attached = false;
+        session.hidden_seq = Some(self.next_hidden_seq());
+        session.hidden_since = Some(tokio::time::Instant::now());
         session.snapshot_slot.set_attached(false);
         session.render_coordinator.consume_render();
         session.detach_sender.send_replace(());
+        drop(session);
         hosts.remove(session_id);
+        self.notify_eligible_hibernation_candidates_locked(hosts);
         true
     }
 
@@ -6836,6 +7452,9 @@ impl NativeTerminalSurfaceHostState {
             }
         }
         self.clear_pending_session(session_id);
+        self.hibernated_sessions.lock().remove(session_id);
+        self.replay_settlement.lock().remove(session_id);
+        self.hibernation_locks.lock().remove(session_id);
         if let (Some(handle), Some(session)) = (handle.as_ref(), session.as_deref_mut()) {
             let mut sessions = self.sessions.lock();
             if sessions
@@ -6877,6 +7496,9 @@ impl NativeTerminalSurfaceHostState {
                 task.abort();
             }
         }
+        self.hibernated_sessions.lock().clear();
+        self.replay_settlement.lock().clear();
+        self.hibernation_locks.lock().clear();
         hosts.clear();
     }
 
@@ -7443,6 +8065,9 @@ impl NativeTerminalSurfaceHostState {
             snapshot_slot: Arc::new(SnapshotSlot::new()),
             pty_resized_at: None,
             host_answers_vt_queries: false,
+            hidden_seq: None,
+            hidden_since: None,
+            hibernate_notify: Arc::new(tokio::sync::Notify::new()),
         };
         self.sessions
             .lock()
@@ -7689,6 +8314,9 @@ impl NativeTerminalSurfaceHostState {
                     snapshot_slot: Arc::new(SnapshotSlot::new()),
                     pty_resized_at: None,
                     host_answers_vt_queries: false,
+                    hidden_seq: None,
+                    hidden_since: None,
+                    hibernate_notify: Arc::new(tokio::sync::Notify::new()),
                 }));
                 sessions.insert(session_id.to_string(), Arc::clone(&handle));
                 handle
@@ -15539,6 +16167,617 @@ mod tests {
             );
         }
 
+        state.teardown();
+    }
+
+    static HIBERNATION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn default_state_for_hibernation_test() -> NativeTerminalSurfaceHostState {
+        let _guard = HIBERNATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        NativeTerminalSurfaceHostState::default()
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn make_hibernation_attachment(
+        session_id: &str,
+        history: &str,
+        remote_generation: Option<u64>,
+    ) -> (
+        tokio::sync::mpsc::Sender<DaemonStreamMessage<'static>>,
+        Arc<AtomicBool>,
+        DaemonAttachment,
+    ) {
+        let (tx, messages) = tokio::sync::mpsc::channel(16);
+        let stream_dropped = Arc::new(AtomicBool::new(false));
+        let drop_flag = DropFlag(Arc::clone(&stream_dropped));
+        let stream_task = tokio::spawn(async move {
+            let _flag = drop_flag;
+            std::future::pending::<()>().await;
+        });
+        let attachment = DaemonAttachment {
+            session_id: session_id.to_string(),
+            epoch: 1,
+            start_sequence: Some(1),
+            end_sequence: Some(1),
+            gap: None,
+            history: bytes::Bytes::from(history.as_bytes().to_vec()),
+            history_segments: Vec::new(),
+            pty_cols: Some(80),
+            pty_rows: Some(24),
+            remote_generation,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+            messages,
+            stream_task,
+        };
+        (tx, stream_dropped, attachment)
+    }
+
+    fn make_injected_viewer_host(
+        state: &NativeTerminalSurfaceHostState,
+        session_id: &str,
+    ) -> NativeTerminalSurfaceHost {
+        let cell_metrics = font_manager::derived_cell_metrics();
+        NativeTerminalSurfaceHost {
+            frame_target: HostFrameTarget::Injected(InjectedFrameTarget {
+                acquisitions: vec![SimulatedAcquisition::Frame].into(),
+                cell_metrics,
+                events: Arc::new(Mutex::new(Vec::new())),
+                defer_direct: false,
+                assert_host_locked: Box::new(|| {}),
+            }),
+            layout: state.session_layout(session_id),
+            presentation_slot: state
+                .session_snapshot_slot(session_id)
+                .map(|slot| Arc::downgrade(&slot)),
+            logical_bounds: Some(LogicalBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 640.0,
+                height: 384.0,
+                scale_factor: 1.0,
+            }),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tier2_hibernation_evicts_past_warm_cap_and_delay_and_drops_gui_vt_and_pump() {
+        let state = default_state_for_hibernation_test();
+        state.set_daemon_supports_session_bell_events(true);
+
+        let hibernated_events = Arc::new(Mutex::new(Vec::<NativeTerminalHibernatedPayload>::new()));
+        let hibernated_events_sink = Arc::clone(&hibernated_events);
+        state.set_event_sink(Arc::new(move |event| {
+            if let NativeTerminalEvent::Hibernated(payload) = event {
+                hibernated_events_sink.lock().push(payload);
+            }
+        }));
+
+        let mut _senders = Vec::new();
+        let mut slot_weaks = Vec::new();
+        let mut stream_dropped_flags = Vec::new();
+        for idx in 0..8 {
+            let session_id = format!("local-hib-{idx}");
+            let (tx, dropped, attachment) = make_hibernation_attachment(
+                &session_id,
+                &format!("history line for {session_id}\r\n"),
+                None,
+            );
+            state
+                .attach_daemon_attachment::<tauri::Wry>(&session_id, attachment, None)
+                .expect("attach local session");
+            let slot_weak = Arc::downgrade(
+                &state
+                    .session_snapshot_slot(&session_id)
+                    .expect("snapshot slot exists"),
+            );
+            slot_weaks.push((session_id.clone(), slot_weak));
+            stream_dropped_flags.push((session_id, dropped));
+            _senders.push(tx);
+        }
+
+        // Detach all 8 local sessions in order; warm cap is 6 so the 2 oldest (0, 1) hibernate LRU.
+        for idx in 0..8 {
+            state.detach_session(&format!("local-hib-{idx}"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert_eq!(state.hibernated_count(), 2);
+        assert_eq!(
+            state.hibernated_session_ids(),
+            vec!["local-hib-0".to_string(), "local-hib-1".to_string()]
+        );
+        assert_eq!(state.registered_session_ids().len(), HIDDEN_PANE_WARM_CAP);
+        assert!(state.is_hibernated("local-hib-0"));
+        assert!(state.is_hibernated("local-hib-1"));
+        assert!(!state.has_session("local-hib-0"));
+        assert!(!state.has_session("local-hib-1"));
+        for idx in 0..2 {
+            assert!(
+                slot_weaks[idx].1.upgrade().is_none(),
+                "hibernated session {} must drop its SnapshotSlot and GUI NativeTerminal",
+                slot_weaks[idx].0
+            );
+            assert!(
+                stream_dropped_flags[idx].1.load(Ordering::SeqCst),
+                "hibernated session {} must abort its GUI daemon stream task",
+                stream_dropped_flags[idx].0
+            );
+        }
+        for idx in 2..8 {
+            assert!(
+                !state.is_hibernated(&format!("local-hib-{idx}")),
+                "warm session {idx} must stay resident before TTL"
+            );
+            assert!(slot_weaks[idx].1.upgrade().is_some());
+        }
+        let emitted_ids: HashSet<(String, String)> = hibernated_events
+            .lock()
+            .iter()
+            .map(|p| (p.session_id.clone(), p.backend_session_id.clone()))
+            .collect();
+        assert!(emitted_ids.contains(&("local-hib-0".into(), "local-hib-0".into())));
+        assert!(emitted_ids.contains(&("local-hib-1".into(), "local-hib-1".into())));
+
+        // Advancing past HIDDEN_PANE_HIBERNATE_DELAY hibernates the remaining 6 warm hidden panes.
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY + std::time::Duration::from_secs(1)).await;
+        assert_eq!(state.hibernated_count(), 8);
+        assert!(state.registered_session_ids().is_empty());
+        for (id, weak) in &slot_weaks {
+            assert!(
+                weak.upgrade().is_none(),
+                "session {id} must drop its SnapshotSlot after Tier-2 TTL hibernation"
+            );
+        }
+        for (id, dropped) in &stream_dropped_flags {
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "session {id} must abort its stream task after Tier-2 TTL hibernation"
+            );
+        }
+
+        // Cold-reattaching a hibernated session clears its record and restores scrollback.
+        assert!(state.clear_hibernated_session("local-hib-0").is_some());
+        let (_reattach_tx, _reattach_dropped, reattach) =
+            make_hibernation_attachment("local-hib-0", "cold-reattach-restored-marker\r\n", None);
+        state
+            .attach_daemon_attachment::<tauri::Wry>("local-hib-0", reattach, None)
+            .expect("cold reattach");
+        assert!(!state.is_hibernated("local-hib-0"));
+        assert_eq!(state.hibernated_count(), 7);
+        assert!(state.is_replay_settled("local-hib-0"));
+        assert!(!state
+            .test_session("local-hib-0")
+            .lock()
+            .terminal
+            .search_grid("cold-reattach-restored-marker", false)
+            .expect("search grid")
+            .is_empty());
+
+        state.teardown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tier2_hibernation_leaves_daemon_session_untouched_and_alive() {
+        let state = default_state_for_hibernation_test();
+        state.set_daemon_supports_session_bell_events(true);
+
+        let hub = Arc::new(crate::terminal::output_hub::TerminalOutputHub::default());
+        let session_id = "daemon-survives-hibernation";
+        let _keepalive_rx = hub.register_session(session_id);
+        hub.publish(
+            session_id,
+            bytes::Bytes::from_static(b"before-hibernate-marker\r\n"),
+        );
+
+        let attach_from_hub = |hub: &Arc<crate::terminal::output_hub::TerminalOutputHub>| {
+            let sub = hub
+                .subscribe_with_sequence(session_id, None)
+                .expect("daemon hub session must stay alive");
+            let mut rx = sub.receiver;
+            let (tx, messages) = tokio::sync::mpsc::channel(16);
+            let sid = session_id.to_string();
+            let stream_task = tokio::spawn(async move {
+                while let Ok(chunk) = rx.recv().await {
+                    if tx
+                        .send(DaemonStreamMessage::Output {
+                            session_id: sid.clone().into(),
+                            sequence: chunk.sequence,
+                            data: chunk.bytes,
+                            metrics_read_unix_micros: chunk.metrics_read_unix_micros,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            DaemonAttachment {
+                session_id: session_id.to_string(),
+                epoch: 1,
+                start_sequence: sub.snapshot.history_start_sequence,
+                end_sequence: sub.snapshot.history_end_sequence,
+                gap: sub.snapshot.gap,
+                history: bytes::Bytes::from(sub.snapshot.history),
+                history_segments: sub.snapshot.history_segments,
+                pty_cols: Some(80),
+                pty_rows: Some(24),
+                remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+                messages,
+                stream_task,
+            }
+        };
+
+        state
+            .attach_daemon_attachment::<tauri::Wry>(session_id, attach_from_hub(&hub), None)
+            .expect("initial attach");
+        state.detach_session(session_id);
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY + std::time::Duration::from_secs(1)).await;
+
+        assert!(state.is_hibernated(session_id));
+        assert!(!state.has_session(session_id));
+        // The daemon session itself must remain live and continue accepting PTY output.
+        assert!(hub.has_session(session_id));
+        hub.publish(
+            session_id,
+            bytes::Bytes::from_static(b"during-hibernate-marker\r\n"),
+        );
+
+        // Cold-reattach transparently replays both pre- and during-hibernation lines.
+        state
+            .attach_daemon_attachment::<tauri::Wry>(session_id, attach_from_hub(&hub), None)
+            .expect("cold reattach from live daemon hub");
+        assert!(!state.is_hibernated(session_id));
+        assert!(state.is_replay_settled(session_id));
+        let handle = state.test_session(session_id);
+        let session = handle.lock();
+        assert!(!session
+            .terminal
+            .search_grid("before-hibernate-marker", false)
+            .expect("search pre-hibernate")
+            .is_empty());
+        assert!(!session
+            .terminal
+            .search_grid("during-hibernate-marker", false)
+            .expect("search during-hibernate")
+            .is_empty());
+        drop(session);
+
+        state.teardown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tier2_hibernation_refuses_session_with_active_viewer_window_or_modal_lock() {
+        let state = default_state_for_hibernation_test();
+        state.set_daemon_supports_session_bell_events(true);
+
+        // 1. Multi-window viewer_windows safety (IS-8).
+        let multi = "multi-window-session";
+        let (_tx_multi, _drop_multi, attach_multi) =
+            make_hibernation_attachment(multi, "multi window content\r\n", None);
+        state
+            .attach_daemon_attachment::<tauri::Wry>(multi, attach_multi, None)
+            .expect("attach multi-window session");
+        {
+            let host_main = make_injected_viewer_host(&state, multi);
+            let host_ws = make_injected_viewer_host(&state, multi);
+            let mut hosts = state.hosts.lock();
+            insert_viewer_host(&mut hosts, multi, "main", host_main);
+            insert_viewer_host(&mut hosts, multi, "ws-secondary", host_ws);
+        }
+        assert_eq!(state.viewer_windows(multi), vec!["main", "ws-secondary"]);
+
+        assert!(state.detach_viewer_fenced(multi, None, "main"));
+        assert_eq!(state.viewer_windows(multi), vec!["ws-secondary"]);
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY * 2).await;
+        assert!(
+            !state.is_hibernated(multi),
+            "session with a live secondary viewer window must never hibernate"
+        );
+        assert_eq!(state.hibernated_count(), 0);
+        assert!(state.has_session(multi));
+
+        // Even if surface_attached were false while a viewer host still exists in `hosts`,
+        // viewer_windows non-empty still blocks hibernation.
+        {
+            let handle = state.test_session(multi);
+            let mut sess = handle.lock();
+            sess.surface_attached = false;
+            sess.hidden_seq = Some(state.next_hidden_seq());
+            sess.hidden_since = Some(tokio::time::Instant::now());
+            sess.detach_sender.send_replace(());
+        }
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY + std::time::Duration::from_secs(1)).await;
+        assert!(
+            !state.is_hibernated(multi),
+            "non-empty viewer_windows must block hibernation even if surface_attached is false"
+        );
+
+        // Detaching the final viewer allows hibernation after the delay.
+        assert!(state.detach_viewer_fenced(multi, None, "ws-secondary"));
+        assert!(state.viewer_windows(multi).is_empty());
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY + std::time::Duration::from_secs(1)).await;
+        assert!(state.is_hibernated(multi));
+
+        // 2. Active modal/search DOM overlay blocks hibernation until cleared.
+        let modal_sid = "modal-locked-session";
+        let (_tx_modal, _drop_modal, attach_modal) =
+            make_hibernation_attachment(modal_sid, "modal content\r\n", None);
+        state
+            .attach_daemon_attachment::<tauri::Wry>(modal_sid, attach_modal, None)
+            .expect("attach modal session");
+        state.set_dom_overlay_owns_input(true);
+        state.detach_session(modal_sid);
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY + std::time::Duration::from_secs(1)).await;
+        assert!(!state.is_hibernated(modal_sid));
+        state.set_dom_overlay_owns_input(false);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(state.is_hibernated(modal_sid));
+
+        // 3. Per-session copy/search lock blocks hibernation until guard drops.
+        let lock_sid = "copy-locked-session";
+        let (_tx_lock, _drop_lock, attach_lock) =
+            make_hibernation_attachment(lock_sid, "copy content\r\n", None);
+        state
+            .attach_daemon_attachment::<tauri::Wry>(lock_sid, attach_lock, None)
+            .expect("attach copy-locked session");
+        let lock_guard = state.acquire_hibernation_lock(lock_sid);
+        assert!(state.has_hibernation_lock(lock_sid));
+        state.detach_session(lock_sid);
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY + std::time::Duration::from_secs(1)).await;
+        assert!(!state.is_hibernated(lock_sid));
+        drop(lock_guard);
+        assert!(!state.has_hibernation_lock(lock_sid));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(state.is_hibernated(lock_sid));
+
+        state.teardown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tier2_hibernation_exempts_remote_ssh_paired_sessions_and_n_minus_1_daemon() {
+        // Part A: Default N-1 daemon (daemon_supports_session_bell_events == false) stays Tier-1.
+        let n1_state = default_state_for_hibernation_test();
+        assert!(!n1_state.daemon_supports_session_bell_events());
+        let mut _n1_senders = Vec::new();
+        for idx in 0..8 {
+            let sid = format!("n1-local-{idx}");
+            let (tx, _dropped, att) = make_hibernation_attachment(&sid, "n1 line\r\n", None);
+            n1_state
+                .attach_daemon_attachment::<tauri::Wry>(&sid, att, None)
+                .expect("attach n1 local");
+            n1_state.detach_session(&sid);
+            _n1_senders.push(tx);
+        }
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY * 2).await;
+        assert_eq!(
+            n1_state.hibernated_count(),
+            0,
+            "N-1 daemon without sessionBellEventsV1 must stay on Tier-1"
+        );
+        assert_eq!(n1_state.registered_session_ids().len(), 8);
+        n1_state.teardown();
+
+        // Part B: Remote, SSH, and paired sessions remain exempt even when bell capability is true.
+        let state = default_state_for_hibernation_test();
+        state.set_daemon_supports_session_bell_events(true);
+
+        let (_tx1, _d1, att_remote) =
+            make_hibernation_attachment("remote-gen-session", "remote\r\n", Some(1));
+        let (_tx2, _d2, att_paired) =
+            make_hibernation_attachment("daemon-session:paired-host-1", "paired\r\n", None);
+        let (_tx3, _d3, att_ssh) = make_hibernation_attachment("ssh:prod-box-1", "ssh\r\n", None);
+        let (tx4, _d4, att_late_remote) =
+            make_hibernation_attachment("late-remote-session", "late\r\n", None);
+
+        state
+            .attach_daemon_attachment::<tauri::Wry>("remote-gen-session", att_remote, None)
+            .expect("attach remote_generation session");
+        state
+            .attach_daemon_attachment::<tauri::Wry>(
+                "daemon-session:paired-host-1",
+                att_paired,
+                None,
+            )
+            .expect("attach paired session");
+        state
+            .attach_daemon_attachment::<tauri::Wry>("ssh:prod-box-1", att_ssh, None)
+            .expect("attach ssh session");
+        state
+            .attach_daemon_attachment::<tauri::Wry>("late-remote-session", att_late_remote, None)
+            .expect("attach late-remote session");
+
+        tx4.send(DaemonStreamMessage::RemoteStatus {
+            session_id: "late-remote-session".into(),
+            state: crate::terminal::remote::RemoteConnectionState::Connected,
+            generation: 4,
+            failure: None,
+            replay_gap: None,
+            descriptor: None,
+        })
+        .await
+        .expect("send remote status");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        for sid in [
+            "remote-gen-session",
+            "daemon-session:paired-host-1",
+            "ssh:prod-box-1",
+            "late-remote-session",
+        ] {
+            state.detach_session(sid);
+        }
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY * 2).await;
+
+        assert_eq!(
+            state.hibernated_count(),
+            0,
+            "SSH, paired, and remote sessions must never hibernate"
+        );
+        for sid in [
+            "remote-gen-session",
+            "daemon-session:paired-host-1",
+            "ssh:prod-box-1",
+            "late-remote-session",
+        ] {
+            assert!(
+                state.has_session(sid),
+                "exempt session {sid} must stay live"
+            );
+        }
+        state.teardown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_settlement_barrier_tracks_both_local_sync_and_remote_absorb_paths() {
+        let state = default_state_for_hibernation_test();
+        state.set_daemon_supports_session_bell_events(true);
+
+        // 1. Local sync-history path (!absorbs_replay_burst): settles immediately once
+        // feed_attachment_history completes.
+        let local_id = "barrier-local-session";
+        assert!(!state.is_replay_settled(local_id));
+        let mut local_waiter =
+            Box::pin(state.wait_replay_settled(local_id, std::time::Duration::from_secs(5)));
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(noop_waker);
+        assert!(std::future::Future::poll(local_waiter.as_mut(), &mut cx).is_pending());
+
+        let (_tx_local, _d_local, att_local) =
+            make_hibernation_attachment(local_id, "local sync history\r\n", None);
+        state
+            .attach_daemon_attachment::<tauri::Wry>(local_id, att_local, None)
+            .expect("attach local session");
+        assert!(
+            state.is_replay_settled(local_id),
+            "local sync-history attach must signal replay-settlement barrier immediately"
+        );
+        assert!(local_waiter.await);
+
+        // Hibernating clears the replay barrier until cold-reattach completes.
+        state.detach_session(local_id);
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY + std::time::Duration::from_secs(1)).await;
+        assert!(state.is_hibernated(local_id));
+        assert!(
+            !state.is_replay_settled(local_id),
+            "hibernated session must reset replay-settlement barrier"
+        );
+
+        let (_tx_re, _d_re, att_re) =
+            make_hibernation_attachment(local_id, "cold reattach history\r\n", None);
+        state
+            .attach_daemon_attachment::<tauri::Wry>(local_id, att_re, None)
+            .expect("cold reattach local session");
+        assert!(!state.is_hibernated(local_id));
+        assert!(state.is_replay_settled(local_id));
+
+        // 2. Remote absorb path (absorbs_replay_burst == true): stays unsettled while streamed
+        // replay chunks arrive, then settles once REPLAY_ABSORB_IDLE elapses.
+        let remote_id = "barrier-remote-session";
+        let (tx_remote, _d_remote, att_remote) =
+            make_hibernation_attachment(remote_id, "", Some(1));
+        state
+            .attach_daemon_attachment::<tauri::Wry>(remote_id, att_remote, None)
+            .expect("attach remote session");
+        assert!(
+            !state.is_replay_settled(remote_id),
+            "remote session must stay unsettled while replay_absorb is active"
+        );
+        let mut remote_waiter =
+            Box::pin(state.wait_replay_settled(remote_id, std::time::Duration::from_secs(5)));
+        assert!(std::future::Future::poll(remote_waiter.as_mut(), &mut cx).is_pending());
+
+        for seq in 2..=4 {
+            tx_remote
+                .send(DaemonStreamMessage::Output {
+                    session_id: remote_id.into(),
+                    sequence: seq,
+                    data: bytes::Bytes::from(format!("remote replay chunk {seq}\r\n")),
+                    metrics_read_unix_micros: None,
+                })
+                .await
+                .expect("send remote replay chunk");
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            assert!(
+                !state.is_replay_settled(remote_id),
+                "barrier must not unblock mid-burst before REPLAY_ABSORB_IDLE"
+            );
+        }
+
+        tokio::time::sleep(REPLAY_ABSORB_IDLE + std::time::Duration::from_millis(50)).await;
+        assert!(
+            state.is_replay_settled(remote_id),
+            "remote replay barrier must settle once replay_absorb finishes"
+        );
+        assert!(remote_waiter.await);
+
+        state.teardown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tier2_hibernation_disabled_when_env_delay_is_zero() {
+        assert_eq!(hidden_pane_hibernate_delay_from(Some("0")), None);
+        assert_eq!(hidden_pane_hibernate_delay_from(Some(" 0 ")), None);
+        assert_eq!(
+            hidden_pane_hibernate_delay_from(Some("45")),
+            Some(std::time::Duration::from_secs(45))
+        );
+        assert_eq!(
+            hidden_pane_hibernate_delay_from(Some("not-a-number")),
+            Some(HIDDEN_PANE_HIBERNATE_DELAY)
+        );
+        assert_eq!(
+            hidden_pane_hibernate_delay_from(None),
+            Some(HIDDEN_PANE_HIBERNATE_DELAY)
+        );
+        assert_eq!(hidden_pane_warm_cap_from(Some("3")), 3);
+        assert_eq!(hidden_pane_warm_cap_from(None), HIDDEN_PANE_WARM_CAP);
+
+        let state = {
+            let _guard = HIBERNATION_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = std::env::var_os(ENV_HIDDEN_HIBERNATE_DELAY_SECS);
+            std::env::set_var(ENV_HIDDEN_HIBERNATE_DELAY_SECS, "0");
+            let state = NativeTerminalSurfaceHostState::default();
+            match prev {
+                Some(val) => std::env::set_var(ENV_HIDDEN_HIBERNATE_DELAY_SECS, val),
+                None => std::env::remove_var(ENV_HIDDEN_HIBERNATE_DELAY_SECS),
+            }
+            state
+        };
+
+        assert!(state.hidden_hibernate_delay().is_none());
+        state.set_daemon_supports_session_bell_events(true);
+
+        let mut _senders = Vec::new();
+        for idx in 0..8 {
+            let sid = format!("zero-delay-{idx}");
+            let (tx, _dropped, att) = make_hibernation_attachment(&sid, "zero delay\r\n", None);
+            state
+                .attach_daemon_attachment::<tauri::Wry>(&sid, att, None)
+                .expect("attach session with hibernation disabled");
+            state.detach_session(&sid);
+            _senders.push(tx);
+        }
+
+        tokio::time::sleep(HIDDEN_PANE_HIBERNATE_DELAY * 3).await;
+        assert_eq!(
+            state.hibernated_count(),
+            0,
+            "FERRYX_HIDDEN_HIBERNATE_DELAY_SECS=0 must disable both TTL and warm-cap hibernation"
+        );
+        assert_eq!(state.registered_session_ids().len(), 8);
         state.teardown();
     }
 }
