@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url'
 // `bun /path/to/ferryx/scripts/e2b-build-template.mjs`.
 // CPU/MEM override the 8 vCPU / 8192 MB default; E2B's plan ceiling validates them.
 // Toolchain-only part of scripts/lib/linux-build-provision.sh, baked in so a build box starts
-// ready: apt deps, rustup stable (+clippy/rustfmt), bun, zig 0.17.0.
+// ready: apt deps, rustup 1.100.1 (+clippy/rustfmt), bun, zig 0.17.0.
 const prov = readFileSync(fileURLToPath(new URL('./lib/linux-build-provision.sh', import.meta.url)), 'utf8')
-const aptLine = prov.slice(prov.indexOf('apt-get install'), prov.indexOf('# stable matches CI'))
+const aptLine = prov.slice(prov.indexOf('apt-get install'), prov.indexOf('# The rustc rust-toolchain.toml pins'))
   .replace(/\\\n\s*/g, ' ').replace('apt-get install -y -qq', '').trim()
 
 const template = Template()
@@ -22,7 +22,7 @@ const template = Template()
   ])
   .setUser('user')
   .runCmd([
-    'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --component clippy --component rustfmt',
+    'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --component clippy --component rustfmt',
     'curl -fsSL https://bun.sh/install | bash',
     '. $HOME/.cargo/env && cargo --version && $HOME/.bun/bin/bun --version',
   ])

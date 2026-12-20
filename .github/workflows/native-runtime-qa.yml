@@ -34,7 +34,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1 # rust-toolchain.toml
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'

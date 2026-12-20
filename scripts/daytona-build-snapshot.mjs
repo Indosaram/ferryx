@@ -16,7 +16,7 @@ const name = process.env.NAME || 'ferryx-build'
 const repo = fileURLToPath(new URL('..', import.meta.url))
 
 const prov = readFileSync(`${repo}/scripts/lib/linux-build-provision.sh`, 'utf8')
-const aptPackages = prov.slice(prov.indexOf('apt-get install'), prov.indexOf('# stable matches CI'))
+const aptPackages = prov.slice(prov.indexOf('apt-get install'), prov.indexOf('# The rustc rust-toolchain.toml pins'))
   .replace(/\\\n\s*/g, ' ').replace('apt-get install -y -qq', '').trim()
 const ghosttySha = Bun.spawnSync(['git', '-C', repo, 'ls-tree', 'HEAD', 'src-tauri/vendor/ghostty'])
   .stdout.toString().split(/\s+/)[2]
@@ -27,7 +27,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq && apt-get install -y -qq ${aptPackages} sudo python3 ca-certificates curl git xz-utils unzip && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz \\
  && tar xf /tmp/zig.tar.xz -C /opt && ln -sfn /opt/zig-x86_64-linux-0.17.0/zig /usr/local/bin/zig && rm /tmp/zig.tar.xz
-RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --component clippy --component rustfmt \\
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --component clippy --component rustfmt \\
  && curl -fsSL https://bun.sh/install | bash
 ENV PATH=/root/.cargo/bin:/root/.bun/bin:$PATH
 RUN git clone -q https://github.com/Indosaram/ghostty.git /tmp/ghostty && cd /tmp/ghostty && git checkout -q ${ghosttySha} \\

@@ -390,7 +390,7 @@ fi
 
 # Paid fallbacks, in order. Both cost money for a real build; neither is a probe target.
 #   1. Docker Cloud Sandboxes ($250 credit, Medium 4 vCPU/8 GiB $0.280/h, expires 2027-05-06)
-#   2. XenoCI macOS runners (prepaid credits)
+#   2. XenoBox macOS runners (prepaid Project-Maho wallet)
 if [ -z "$best" ]; then
   [ -z "$WANT_OS" ] || echo "no idle host with os $WANT_OS (FERRYX_BUILD_OS=$WANT_OS); wait and retry, never another OS" >&2
   cat >&2 <<'MSG'
@@ -399,8 +399,8 @@ Paid fallbacks, in this order:
   1. Docker Cloud Sandboxes  -> scripts/build-on-sbx.sh <slug> -- <command...>
      $250 credit, Medium (4 vCPU / 8 GiB) at $0.280/h, expires 2027-05-06.
      Requires: sbx daemon start, then sbx login (check: sbx --cloud diagnose).
-  2. XenoCI macOS runners    -> mcp_xenoci_build
-     Prepaid credits; the only paid path that can produce macOS app bundles.
+  2. XenoBox macOS runners   -> scripts/xenobox-gate.sh <slug> <rev> -- <command...>
+     macOS only; prepaid Project-Maho wallet (box status), checked before every run.
 Ask the user before spending on either.
 MSG
   [ -z "$WANT_OS" ] || echo "(only $WANT_OS hosts were considered)" >&2

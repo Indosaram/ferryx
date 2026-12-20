@@ -40,7 +40,7 @@ workflows:
           export PATH="$HOME/.bun/bin:$PATH"
           bun --version
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-            --profile minimal --default-toolchain stable \
+            --profile minimal --default-toolchain 1.100.1 \
             --component clippy --component rustfmt
           . "$HOME/.cargo/env"
           cargo -V; cargo clippy -V
@@ -135,7 +135,7 @@ workflows:
           export PATH="$HOME/.bun/bin:$PATH"
           bun --version
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-            --profile minimal --default-toolchain stable --target "$TARGET_TRIPLE"
+            --profile minimal --default-toolchain 1.100.1 --target "$TARGET_TRIPLE"
           . "$HOME/.cargo/env"
           rustc --version
           cargo --version
@@ -259,7 +259,7 @@ workflows:
         script: |
           set -euo pipefail
           curl -fsSL https://bun.sh/install | bash
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --target "$TARGET_TRIPLE"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --target "$TARGET_TRIPLE"
           curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" | tar -xJ -C "$HOME"
           echo "PATH=$HOME/zig-aarch64-macos-${ZIG_VERSION}:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH" >> "$CM_ENV"
       - name: Install JS deps and FFmpeg SDK
