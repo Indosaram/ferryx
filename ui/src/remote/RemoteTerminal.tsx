@@ -34,7 +34,7 @@ import { useTerminalSettings } from "../lib/terminalSettings";
 import { isTauriRuntime } from "../lib/tauri";
 import { BUILD_STAMP } from "../lib/buildStamp";
 import { composeJamoRuns, isUncomposedJamoRun } from "./hangulComposition";
-import { fileLinkAtCell } from "./terminalFileLinks";
+import { fileLinkAtCell, parseFileLinkToken } from "./terminalFileLinks";
 import { withSymbolFontFallback } from "./terminalFonts";
 import { remoteSocketTarget, SocketTicketError } from "./remoteClient";
 import { userFacingError } from "./userFacingError";
@@ -1249,10 +1249,33 @@ export function RemoteTerminal({
     const surface = surfaceRef.current;
     if (!onOpenFile || !surface || !grid || cellMetrics.width <= 0 || cellMetrics.height <= 0) return false;
     const rect = surface.getBoundingClientRect();
-    const row = Math.floor((clientY - rect.top + surface.scrollTop) / cellMetrics.height);
-    const col = Math.floor((clientX - rect.left + surface.scrollLeft) / cellMetrics.width);
-    const line = grid.lines[row];
-    const link = line ? fileLinkAtCell(line.runs, col) : null;
+    const hitEl =
+      typeof document.elementFromPoint === "function"
+        ? (document.elementFromPoint(clientX, clientY) as HTMLElement | null)
+        : null;
+    const lineEl = hitEl?.closest?.("[data-grid-line]") as HTMLElement | null;
+    const domRow = lineEl ? Number(lineEl.getAttribute("data-grid-line")) : Number.NaN;
+    const fallbackRow = Math.floor((clientY - rect.top + surface.scrollTop) / cellMetrics.height);
+    const line = Number.isInteger(domRow)
+      ? (grid.lines.find((candidate) => candidate.index === domRow) ?? grid.lines[domRow])
+      : grid.lines[fallbackRow];
+    if (!line) return false;
+    const originLeft = lineEl ? lineEl.getBoundingClientRect().left : rect.left - surface.scrollLeft;
+    const col = Math.floor((clientX - originLeft) / cellMetrics.width);
+    let link =
+      fileLinkAtCell(line.runs, col) ??
+      fileLinkAtCell(line.runs, col - 1) ??
+      fileLinkAtCell(line.runs, col + 1);
+    if (!link && hitEl && lineEl && hitEl !== lineEl && hitEl.textContent) {
+      for (const token of hitEl.textContent.split(/[\s"'`()[\]{}<>|,;]+/u)) {
+        if (!token) continue;
+        const parsed = parseFileLinkToken(token);
+        if (parsed) {
+          link = parsed;
+          break;
+        }
+      }
+    }
     if (!link) return false;
     onOpenFile(link.path, link.line);
     return true;
@@ -2563,7 +2586,11 @@ export function RemoteTerminal({
             setGestureHud("Previous terminal");
           }
         } else if (touchGestureRef.current === null && Math.abs(deltaX) <= 8 && Math.abs(deltaY) <= 8) {
-          if (!openFileLinkAt(endX, endY)) focusInput();
+          if (openFileLinkAt(endX, endY)) {
+            event.preventDefault();
+          } else {
+            focusInput();
+          }
         }
       }
       touchStartRef.current = null;
