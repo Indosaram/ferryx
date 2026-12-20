@@ -233,7 +233,6 @@ function TouchWorktreeSection({
 }) {
   const model = section.model;
   const locked = sidebar.pending !== null;
-  const notSynced = sidebarNotSynced(model);
   const [collapsed, setCollapsed] = useState<string[] | null>(() => readCollapsed(section.machineId));
   const effectiveModel: SidebarModel | null = model
     ? { ...model, collapsedGroupIds: collapsed ?? model.collapsedGroupIds }
@@ -271,45 +270,33 @@ function TouchWorktreeSection({
             </p>
           </div>
         ) : (
-          <div className="flex flex-col gap-4 px-4 pb-3 pt-1">
+          <div className="flex flex-col pb-4 pt-0.5">
             {entries.map(({ group: project, rows }, groupIdx) => {
               const headerText = showMachineName ? `${project.label} · ${section.label}` : project.label;
-              const owner = project.owner ?? null;
               const isCollapsed = query.trim().length === 0 && collapsedSet.has(project.groupId);
               return (
-                <div key={project.groupId} className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between gap-2 px-3.5">
+                <div key={project.groupId} className="flex flex-col">
+                  <div className={cn("mb-1 flex items-center gap-2.5 px-5", groupIdx === 0 ? "mt-2" : "mt-5")}>
                     <button
                       type="button"
                       aria-expanded={!isCollapsed}
                       data-testid="remote-sidebar-group-toggle"
                       onClick={() => toggleGroup(project.groupId)}
-                      className="flex min-h-11 min-w-0 items-center gap-1 rounded py-0.5 text-left text-phone-label font-medium uppercase tracking-[0.02em] text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="flex min-w-0 items-center gap-1.5 py-1 text-left text-xs font-medium text-chat-foreground-tertiary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
-                      {isCollapsed ? (
-                        <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
-                      ) : (
-                        <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
-                      )}
-                      <span className="flex min-w-0 flex-col">
-                        <span className="truncate">{headerText}</span>
-                        {owner ? <span className="truncate text-[10px] font-normal normal-case tracking-normal text-chat-foreground-tertiary">{owner}</span> : null}
-                      </span>
+                      <span className="truncate">{headerText}</span>
+                      {isCollapsed ? <ChevronRight aria-hidden="true" className="size-3 shrink-0 opacity-70" /> : null}
                     </button>
-                    {groupIdx === 0 && notSynced ? (
-                      <span data-testid="remote-sidebar-not-synced" className="shrink-0 text-xs text-chat-foreground-tertiary">
-                        {NOT_SYNCED_CAPTION}
-                      </span>
-                    ) : null}
+                    <div aria-hidden="true" className="h-px flex-1 bg-chat-border/45" />
                   </div>
                   {isCollapsed ? null : (
                   <div
                     role="list"
                     aria-label={`${project.groupId} worktrees`}
-                    className="overflow-hidden rounded-xl bg-chat-surface-raised"
+                    className="flex flex-col"
                   >
                     {rows.length === 0 ? (
-                      <div role="status" className="px-4 py-3 text-sm text-chat-foreground-secondary">
+                      <div role="status" className="px-5 py-3 text-sm text-chat-foreground-secondary">
                         {project.worktreesEmptyHint ?? SIDEBAR_EMPTY_TEXT.noWorktrees}
                       </div>
                     ) : (
@@ -324,8 +311,14 @@ function TouchWorktreeSection({
                         if (node.pullRequest && !node.pullRequest.url) {
                           subtitleParts.push(`#${node.pullRequest.prNumber} ${node.pullRequest.state}`);
                         }
-                        if (rowLive.active && !node.hostLabel && subtitleParts.length === 0) subtitleParts.push("Current");
                         const subtitle = subtitleParts.join(" · ");
+                        const canDelete = Boolean(
+                          sidebar.onDeleteWorktree &&
+                          node.worktreeSlug &&
+                          node.worktreeSlug !== "main" &&
+                          !node.stale &&
+                          !locked,
+                        );
 
                         return (
                           <div
@@ -337,10 +330,18 @@ function TouchWorktreeSection({
                             data-stale={node.stale ? "true" : undefined}
                             data-disabled={disabled ? "true" : undefined}
                             aria-busy={busy || undefined}
+                            onContextMenu={
+                              canDelete
+                                ? (event) => {
+                                    event.preventDefault();
+                                    sidebar.onDeleteWorktree?.({ machineId: section.machineId, project, node });
+                                  }
+                                : undefined
+                            }
                             className={cn(
                               "relative flex items-center transition-colors",
                               rowIdx > 0 &&
-                                "before:pointer-events-none before:absolute before:left-[52px] before:right-0 before:top-0 before:h-px before:bg-chat-border/50",
+                                "before:pointer-events-none before:absolute before:left-5 before:right-5 before:top-0 before:h-px before:bg-chat-border/35",
                               disabled && !(busy || statusText) && "opacity-60",
                             )}
                           >
@@ -353,23 +354,28 @@ function TouchWorktreeSection({
                               data-shortcut-worktree-path={node.path}
                               aria-current={rowLive.active ? "true" : undefined}
                               aria-disabled={disabled ? "true" : undefined}
-                              className="flex min-h-[54px] min-w-0 flex-1 items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-disabled:cursor-not-allowed"
+                              className="flex min-h-[58px] min-w-0 flex-1 items-center gap-3 px-5 py-3 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-disabled:cursor-not-allowed"
                             >
-                              <span className="grid size-6 shrink-0 place-items-center text-chat-foreground-secondary">
+                              <span
+                                className={cn(
+                                  "grid size-5 shrink-0 place-items-center",
+                                  rowLive.active ? "text-chat-foreground" : "text-chat-foreground-tertiary",
+                                )}
+                              >
                                 <GitBranch aria-hidden="true" className="size-4" />
                               </span>
                               <span className="min-w-0 flex-1">
                                 <span
                                   id={`${rowIdBase}-${groupIdx}-${rowIdx}`}
                                   className={cn(
-                                    "block truncate text-phone-input text-chat-foreground",
-                                    rowLive.active && "font-semibold",
+                                    "block truncate text-[15.5px] leading-snug text-chat-foreground",
+                                    rowLive.active ? "font-semibold" : "font-medium",
                                   )}
                                 >
                                   {node.label}
                                 </span>
                                 {node.hostLabel || subtitle ? (
-                                  <span className="flex min-w-0 items-center gap-1 truncate text-phone-label text-chat-foreground-secondary">
+                                  <span className="mt-0.5 flex min-w-0 items-center gap-1 truncate text-[13px] text-chat-foreground-tertiary">
                                     {node.hostLabel ? (
                                       <>
                                         <MachinePlatformMark platform={node.hostPlatform ?? "unknown"} className="size-3 shrink-0" />
@@ -386,7 +392,7 @@ function TouchWorktreeSection({
                                   data-testid="worktree-outcome-mark"
                                   data-outcome={rowLive.outcome}
                                   className={cn(
-                                    "shrink-0 text-phone-label font-medium",
+                                    "shrink-0 text-xs font-medium",
                                     rowLive.outcome === "error" ? "text-destructive" : "text-status-success",
                                   )}
                                 >
@@ -396,7 +402,7 @@ function TouchWorktreeSection({
                               {busy || statusText ? (
                                 <span
                                   data-testid="worktree-row-reason"
-                                  className="inline-flex shrink-0 items-center gap-1 text-phone-label text-chat-foreground-secondary"
+                                  className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground-secondary"
                                 >
                                   {busy ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" /> : null}
                                   <span>{busy ? "Opening…" : statusText}</span>
@@ -404,7 +410,7 @@ function TouchWorktreeSection({
                               ) : rowLive.supervisorTyping ? (
                                 <span
                                   data-testid="worktree-supervisor-slot"
-                                  className="inline-flex shrink-0 items-center gap-1 text-phone-label text-chat-foreground"
+                                  className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground"
                                 >
                                   <Eye aria-hidden="true" className="size-3.5" />
                                   <span>Supervisor typing</span>
@@ -414,26 +420,12 @@ function TouchWorktreeSection({
                                   data-testid="worktree-status-dot"
                                   data-slot-state={rowLive.slot ?? undefined}
                                   {...(outcomeInSlot ? { "data-outcome": rowLive.outcome } : {})}
-                                  className={cn("shrink-0 text-phone-label font-medium", slot.tone)}
+                                  className={cn("shrink-0 text-xs font-medium", slot.tone)}
                                 >
                                   {slot.text}
                                 </span>
                               ) : null}
-                              <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
                             </GroupedTouchWorktreeButton>
-                            {sidebar.onDeleteWorktree && node.worktreeSlug && !node.stale ? (
-                              <button
-                                type="button"
-                                data-testid="remote-sidebar-row-delete"
-                                aria-label="Delete worktree"
-                                aria-describedby={`${rowIdBase}-${groupIdx}-${rowIdx}`}
-                                disabled={locked}
-                                onClick={() => sidebar.onDeleteWorktree?.({ machineId: section.machineId, project, node })}
-                                className="mr-1 grid size-11 shrink-0 place-items-center rounded-lg text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                              >
-                                <Trash2 aria-hidden="true" className="size-4" />
-                              </button>
-                            ) : null}
                             {node.pullRequest?.url ? (
                               <a
                                 href={node.pullRequest.url}
@@ -446,7 +438,7 @@ function TouchWorktreeSection({
                                     void openExternalUrl(node.pullRequest!.url);
                                   }
                                 }}
-                                className="mr-3 inline-flex min-h-11 shrink-0 items-center rounded-md px-2 py-1 text-phone-label font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                className="mr-4 inline-flex min-h-10 shrink-0 items-center rounded-md px-2 py-1 text-xs font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                               >
                                 #{node.pullRequest.prNumber}
                               </a>

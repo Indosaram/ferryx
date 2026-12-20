@@ -38,14 +38,13 @@ export function WorktreesHome({ children, headerAction, onOpenAccount, onRefresh
 
   return (
     <div data-testid="worktrees-home" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
-      <header data-testid="phone-home-header" className="flex shrink-0 flex-col gap-0.5 px-4 pb-1.5 pt-1">
+      <header data-testid="phone-home-header" className="flex shrink-0 flex-col px-5 pb-1.5 pt-2.5">
         <div className="flex min-h-11 items-center justify-between gap-2">
-          <h1 className="min-w-0 truncate pl-1 text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
+          <h1 className="min-w-0 truncate text-[22px] font-semibold leading-7 tracking-[-0.02em] text-chat-foreground">
             Worktrees
           </h1>
-          {trailing ? <div className="-mr-1 flex shrink-0 items-center gap-0.5">{trailing}</div> : null}
+          {trailing ? <div className="-mr-2 flex shrink-0 items-center gap-0.5">{trailing}</div> : null}
         </div>
-
       </header>
       <div ref={scrollRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {refresh ? <PullToRefreshIndicator {...pull} /> : null}

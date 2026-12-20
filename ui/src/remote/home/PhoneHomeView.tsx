@@ -39,8 +39,6 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
     panel.state.kind === "ready" && !panel.state.snapshot.setupRequired
       ? needsYouCount(buildPanelView(panel.state.snapshot, { nowMs: panel.now }))
       : 0;
-  const tabs: PhoneDestination[] = ["worktrees", "supervisor"];
-  if (mail !== undefined) tabs.push("mail");
   const effectiveDestination: PhoneDestination =
     destination === "supervisor"
       ? "supervisor"
@@ -49,13 +47,6 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
         : showFleet
           ? "fleet"
           : "worktrees";
-  const currentTab: PhoneDestination | null =
-    effectiveDestination === "supervisor" || effectiveDestination === "worktrees"
-      ? effectiveDestination
-      : showMail
-        ? "mail"
-        : null;
-  const currentTabIndex = currentTab ? tabs.indexOf(currentTab) : -1;
 
   return (
     <div
@@ -81,31 +72,19 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
       <nav
         data-testid="phone-home-nav"
         aria-label="Primary tabs"
-        className="relative flex shrink-0 items-center justify-around border-t border-chat-border bg-chat-header pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5"
+        className="relative flex shrink-0 items-center justify-around border-t border-chat-border/45 bg-chat-screen pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-2"
       >
-        {/* transitions.dev tabs-sliding: one marker glides to the selected tab (transform only).
-            Tab changes never run the push/pop view transition, so the two slides cannot overlap. */}
-        {currentTabIndex >= 0 ? (
-          <span
-            aria-hidden="true"
-            data-testid="phone-home-nav-indicator"
-            className="pointer-events-none absolute left-0 top-0 flex justify-center transition-transform duration-[250ms] ease-out-quart motion-reduce:transition-none"
-            style={{ width: `${100 / tabs.length}%`, transform: `translateX(${currentTabIndex * 100}%)` }}
-          >
-            <span className="h-0.5 w-8 rounded-full bg-chat-link" />
-          </span>
-        ) : null}
         <button
           type="button"
           data-testid="phone-panel-start-session"
           aria-current={effectiveDestination === "worktrees" ? "page" : undefined}
           onClick={() => onSelectTab("worktrees")}
           className={cn(
-            "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-phone-meta font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-            effectiveDestination === "worktrees" ? "text-chat-link" : "text-chat-foreground-tertiary",
+            "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            effectiveDestination === "worktrees" ? "text-chat-foreground" : "text-chat-foreground-tertiary",
           )}
         >
-          <FolderGit2 aria-hidden className="size-6" />
+          <FolderGit2 aria-hidden className="size-[19px]" />
           <span>Worktrees</span>
         </button>
         <button
@@ -114,11 +93,11 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
           aria-current={effectiveDestination === "supervisor" ? "page" : undefined}
           onClick={() => onSelectTab("supervisor")}
           className={cn(
-            "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-phone-meta font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-            effectiveDestination === "supervisor" ? "text-chat-link" : "text-chat-foreground-tertiary",
+            "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            effectiveDestination === "supervisor" ? "text-chat-foreground" : "text-chat-foreground-tertiary",
           )}
         >
-          <Bot aria-hidden className="size-6" />
+          <Bot aria-hidden className="size-[19px]" />
           <span>Supervisor</span>
           {badgeCount > 0 ? (
             <span

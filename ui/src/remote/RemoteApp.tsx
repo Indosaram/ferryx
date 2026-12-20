@@ -8513,11 +8513,9 @@ export const RemoteHostConnection: React.FC<{
             title="New worktree"
             disabled={pending !== null || !phoneWorktreeTarget}
             onClick={() => openWorktreeDialogFor(phoneWorktreeTarget)}
-            className="grid size-11 shrink-0 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+            className="grid size-10 shrink-0 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
           >
-            <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
-              <Plus aria-hidden="true" className="size-[18px]" />
-            </span>
+            <Plus aria-hidden="true" className="size-5" />
           </button>
           <AccountButton onOpen={() => setAccountSheetOpen(true)} />
         </div>
