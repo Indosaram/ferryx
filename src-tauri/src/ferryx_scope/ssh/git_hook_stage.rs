@@ -157,6 +157,9 @@ if [ "${#ferryx_token}" -ne 32 ]; then exit 0; fi
 const PREPARE_COMMIT_MSG: &str = r#"ferryx_msg=${1:-}
 if [ -z "$ferryx_msg" ] || [ ! -f "$ferryx_msg" ]; then exit 0; fi
 if ! grep -v '^#' "$ferryx_msg" | grep -q '[^[:space:]]'; then exit 0; fi
+# `git merge -m` leaves the message without a final newline, and older interpret-trailers (seen
+# with git 2.43) then puts the trailer straight under the subject, outside a trailer paragraph.
+if [ -n "$(tail -c 1 "$ferryx_msg")" ]; then printf '\n' >> "$ferryx_msg"; fi
 if "$ferryx_git" interpret-trailers --parse "$ferryx_msg" 2>/dev/null </dev/null \
   | grep -q '^Ferryx-Attribution: *[0-9a-f]'; then exit 0; fi
 @OWNER@ferryx_model=$(printf '%s\n' "$ferryx_owner" | sed -n 's|.*"public_model":"\([A-Za-z0-9._:/@+-]*\)".*|\1|p')
