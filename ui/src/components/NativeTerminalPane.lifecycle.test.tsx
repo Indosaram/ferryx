@@ -440,6 +440,135 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     await act(async () => { view.unmount(); });
   });
 
+  it("re-attaches a hibernated hidden pane cold with valid bounds and no exit or error", async () => {
+    let hibernate: ((event: { payload: unknown }) => void) | undefined;
+    tauriListen.mockImplementation(async (event, handler) => {
+      if (event === "native_terminal_hibernated") hibernate = handler;
+      return () => undefined;
+    });
+    const attaches = [deferred(), deferred()];
+    const detached = deferred();
+    let attachCount = 0;
+    tauriInvoke.mockImplementation(async command => {
+      if (command === "cmd_native_terminal_attach") attaches[attachCount++]?.resolve();
+      if (command === "cmd_native_terminal_detach") detached.resolve();
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    const unavailable = vi.fn();
+    const retained = session("hibernate-cold");
+    const tuple = getDurableNativeBinding("hibernate-cold");
+    const pane = (visible: boolean) => (
+      <NativeTerminalVisibilityProvider visible={visible}>
+        <NativeTerminalPane session={retained} onBackendSessionUnavailable={unavailable} />
+      </NativeTerminalVisibilityProvider>
+    );
+    const view = render(pane(true));
+    await act(async () => { await attaches[0].promise; });
+    await act(async () => { view.rerender(pane(false)); });
+    await act(async () => { await detached.promise; });
+    expect(hibernate).toBeDefined();
+    const boundsBeforeShow = tauriInvoke.mock.calls.filter(([command]) => command === "cmd_native_terminal_set_bounds").length;
+    await act(async () => { hibernate?.({ payload: { sessionId: "hibernate-cold", backendSessionId: "hibernate-cold" } }); });
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.queryByTestId("native-terminal-stream-ended")).toBeNull();
+
+    await act(async () => { view.rerender(pane(true)); });
+    await act(async () => { await attaches[1].promise; });
+    const attachArgs = tauriInvoke.mock.calls
+      .filter(([command]) => command === "cmd_native_terminal_attach")
+      .map(([, args]) => args);
+    expect(attachArgs).toHaveLength(2);
+    // The cold attach carries the unchanged durable binding and the pane's measured geometry.
+    expect(attachArgs[1].attachTuple).toEqual(tuple);
+    expect(attachArgs[1].bounds).toEqual(attachArgs[0].bounds);
+    expect(attachArgs[1].bounds.width).toBeGreaterThan(0);
+    expect(attachArgs[1].bounds.height).toBeGreaterThan(0);
+    expect(attachArgs[1].scaleFactor).toBeGreaterThan(0);
+    await act(async () => {
+      await waitFor(() => expect(tauriInvoke.mock.calls.filter(([command]) => command === "cmd_native_terminal_set_bounds").length)
+        .toBeGreaterThan(boundsBeforeShow));
+    });
+    expect(getDurableNativeBinding("hibernate-cold")).toEqual(tuple);
+    expect(unavailable).not.toHaveBeenCalled();
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.queryByTestId("native-terminal-stream-ended")).toBeNull();
+    expect(tauriInvoke.mock.calls.some(([command]) => command.includes("spawn") || command === "cmd_native_terminal_close")).toBe(false);
+    await act(async () => { view.unmount(); });
+  });
+
+  it("ignores a stale hibernation for the visible pane and keeps input and resize live", async () => {
+    let hibernate: ((event: { payload: unknown }) => void) | undefined;
+    tauriListen.mockImplementation(async (event, handler) => {
+      if (event === "native_terminal_hibernated") hibernate = handler;
+      return () => undefined;
+    });
+    const presented = deferred();
+    const sent = deferred();
+    tauriInvoke.mockImplementation(async command => {
+      if (command === "cmd_native_terminal_send_input") sent.resolve();
+      if (command === "cmd_native_terminal_set_bounds") { presented.resolve(); return PRESENTED; }
+      return undefined;
+    });
+    const unavailable = vi.fn();
+    const live = session("hibernate-stale");
+    const tuple = getDurableNativeBinding("hibernate-stale");
+    const view = render(
+      <NativeTerminalVisibilityProvider visible>
+        <NativeTerminalPane session={live} onBackendSessionUnavailable={unavailable} />
+      </NativeTerminalVisibilityProvider>,
+    );
+    await act(async () => { await presented.promise; });
+    expect(hibernate).toBeDefined();
+
+    await act(async () => { hibernate?.({ payload: { sessionId: "hibernate-stale", backendSessionId: "hibernate-stale" } }); });
+    expect(lifecycleCalls()).toEqual([["cmd_native_terminal_attach", "hibernate-stale"]]);
+    expect(getDurableNativeBinding("hibernate-stale")).toEqual(tuple);
+
+    await act(async () => {
+      fireEvent.input(view.getByTestId("native-terminal-focus-sink"), { target: { value: "x" } });
+      await sent.promise;
+    });
+    expect(tauriInvoke.mock.calls.filter(([command]) => command === "cmd_native_terminal_send_input")
+      .every(([, args]) => args.sessionId === "hibernate-stale")).toBe(true);
+
+    const resized = { ...PANE_RECT, width: 1000, height: 700, right: 1010, bottom: 720 } as DOMRect;
+    HTMLElement.prototype.getBoundingClientRect = function () { return resized; };
+    await act(async () => { window.dispatchEvent(new Event("resize")); });
+    const resizedBounds = () => tauriInvoke.mock.calls
+      .filter(([command, args]) => command === "cmd_native_terminal_set_bounds" && args.bounds.width === 1000 && args.bounds.height === 700)
+      .map(([, args]) => args);
+    await act(async () => {
+      await waitFor(() => expect(resizedBounds().length).toBeGreaterThan(0));
+    });
+    for (const args of resizedBounds()) expect(args.attachTuple).toEqual(tuple);
+    // Still the one live attachment: no detach, no re-attach, no exit, no banner.
+    expect(lifecycleCalls()).toEqual([["cmd_native_terminal_attach", "hibernate-stale"]]);
+    expect(unavailable).not.toHaveBeenCalled();
+    expect(view.queryByRole("alert")).toBeNull();
+    await act(async () => { view.unmount(); });
+  });
+
+  it("releases the hibernation listener when the last pane unmounts", async () => {
+    const unlistenHibernated = vi.fn();
+    tauriListen.mockImplementation(async event => event === "native_terminal_hibernated" ? unlistenHibernated : () => undefined);
+    const attachedA = deferred();
+    const attachedB = deferred();
+    tauriInvoke.mockImplementation(async (command, args) => {
+      if (command === "cmd_native_terminal_attach" && args.sessionId === "hibernate-listener-a") attachedA.resolve();
+      if (command === "cmd_native_terminal_attach" && args.sessionId === "hibernate-listener-b") attachedB.resolve();
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    const first = render(<NativeTerminalPane session={session("hibernate-listener-a")} active={false} />);
+    const second = render(<NativeTerminalPane session={session("hibernate-listener-b")} active={false} />);
+    await act(async () => { await Promise.all([attachedA.promise, attachedB.promise]); });
+    expect(tauriListen.mock.calls.filter(([event]) => event === "native_terminal_hibernated")).toHaveLength(1);
+
+    await act(async () => { first.unmount(); });
+    expect(unlistenHibernated).not.toHaveBeenCalled();
+    await act(async () => { second.unmount(); });
+    expect(unlistenHibernated).toHaveBeenCalledTimes(1);
+  });
+
   it("presentation refusal never becomes transport reattachment", async () => {
     vi.useFakeTimers();
     const bounds = deferred();

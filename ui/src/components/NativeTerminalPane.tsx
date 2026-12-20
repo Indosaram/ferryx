@@ -27,6 +27,7 @@ import {
   nativeTerminalAttachIpcSettled,
   nativeBindingRemainingMs,
   registerDurableNativeBinding,
+  subscribeNativeTerminalHibernation,
   type NativeTerminalPresentationReceipt,
 } from "../lib/nativeTerminalLifecycle";
 import { switchDebug } from "../lib/switchDebug";
@@ -947,6 +948,27 @@ export function NativeTerminalPane({
       unlisten?.();
     };
   }, [targetSessionId]);
+
+  // Tier-2 hibernation drops the GUI terminal of a pane hidden long enough. The lifecycle
+  // already refuses the event while it holds the session attached; this pane also refuses it
+  // while it is the live surface owner, so a stale event can never blank a visible surface.
+  // Otherwise the frame this pane last presented no longer exists: forget it, so the cover
+  // stays up and a repeated receipt is consumed after the cold re-attach that showing the
+  // pane again runs through `cmd_native_terminal_attach`. Hibernation is not an exit: no
+  // error, stream-end cause or session-unavailable report is raised for it.
+  useEffect(() => {
+    if (!isTauri() || !targetSessionId) return;
+    return subscribeNativeTerminalHibernation(targetSessionId, () => {
+      const owner = attachmentOwnerRef.current;
+      if (owner?.live && owner.sessionId === targetSessionId) {
+        switchDebug("terminal.surface.hibernated.stale", { paneIdentity, backendSessionId: targetSessionId });
+        return;
+      }
+      consumedPresentationRef.current = null;
+      setPresentation((current) => current?.backendSessionId === targetSessionId ? null : current);
+      switchDebug("terminal.surface.hibernated", { paneIdentity, backendSessionId: targetSessionId });
+    });
+  }, [paneIdentity, targetSessionId]);
 
   const splitAttemptRef = useRef(splitAttempt);
   useLayoutEffect(() => {

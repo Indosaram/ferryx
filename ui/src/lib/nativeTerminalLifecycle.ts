@@ -1,4 +1,6 @@
+import { listen } from "@tauri-apps/api/event";
 import { switchDebug } from "./switchDebug";
+import { currentWindowLabel } from "./windowIdentity";
 import type { PaneAttachTuple } from "./types";
 import { createAttemptBudget, matchesAttachTuple, type AttemptBudget } from "./localSplitContract";
 
@@ -617,6 +619,136 @@ export function nativeTerminalPresentationPending(tuple: PaneAttachTuple): boole
   return false;
 }
 
+/** Mirrors `NATIVE_TERMINAL_HIBERNATED_EVENT` in `src-tauri/src/native_terminal/surface_host.rs`. */
+const NATIVE_TERMINAL_HIBERNATED_EVENT = "native_terminal_hibernated";
+
+/** Mirrors `NativeTerminalHibernatedPayload` (camelCase) in `surface_host.rs`. */
+export type NativeTerminalHibernatedPayload = {
+  readonly sessionId: string;
+  readonly backendSessionId: string;
+};
+
+type NativeTerminalHibernationListener = (payload: NativeTerminalHibernatedPayload) => void;
+
+const hibernationSubscribers = new Map<string, Set<NativeTerminalHibernationListener>>();
+// One Tauri listener serves every subscribed pane. The epoch fences a registration that
+// resolves after the last subscriber left (or a test reset), so it is disposed, not kept.
+let hibernationListenerEpoch = 0;
+let hibernationRegistration: Promise<void> | null = null;
+let hibernationUnlisten: (() => void) | null = null;
+
+function isNativeTerminalHibernatedPayload(payload: unknown): payload is NativeTerminalHibernatedPayload {
+  if (typeof payload !== "object" || payload === null) return false;
+  const { sessionId, backendSessionId } = payload as Record<string, unknown>;
+  return typeof sessionId === "string" && sessionId.length > 0 &&
+    typeof backendSessionId === "string" && backendSessionId.length > 0;
+}
+
+function ensureHibernationListener(): void {
+  if (hibernationRegistration) return;
+  const epoch = hibernationListenerEpoch;
+  // Owner-routed (emit_to): listen on this window only, see listenToThisWindow in tauri.ts.
+  // Wrapped so a bridge that throws synchronously is handled like a rejected registration.
+  hibernationRegistration = new Promise<() => void>((resolve) => {
+    resolve(listen<unknown>(
+      NATIVE_TERMINAL_HIBERNATED_EVENT,
+      (event) => { handleNativeTerminalHibernated(event.payload); },
+      { target: currentWindowLabel() },
+    ));
+  }).then((unlisten) => {
+    if (epoch !== hibernationListenerEpoch) {
+      unlisten();
+      return;
+    }
+    hibernationUnlisten = unlisten;
+  }, (error: unknown) => {
+    if (epoch === hibernationListenerEpoch) hibernationRegistration = null;
+    switchDebug("terminal.lifecycle.hibernated.listen.error", { error: String(error) });
+  });
+}
+
+function releaseHibernationListener(): void {
+  hibernationListenerEpoch += 1;
+  hibernationRegistration = null;
+  const unlisten = hibernationUnlisten;
+  hibernationUnlisten = null;
+  unlisten?.();
+}
+
+/**
+ * Applies a Tier-2 hibernation of a hidden local pane (`native_terminal_hibernated`).
+ *
+ * The backend dropped the session's GUI terminal, so nothing cached here may stand in for a
+ * live attachment: the next attach must run `cmd_native_terminal_attach` and rebuild the
+ * surface cold. Hibernation is not an exit. The durable binding, settled exits and session
+ * generation stay untouched, and nothing here reports an error or a missing session.
+ *
+ * The backend only hibernates a surface it already detached, so a session this lifecycle
+ * still holds attached (a visible pane, or an attach that started after that detach) is a
+ * stale event and is ignored: tearing it down would blank a live surface. Returns whether
+ * the event invalidated anything.
+ */
+export function handleNativeTerminalHibernated(payload: unknown): boolean {
+  if (!isNativeTerminalHibernatedPayload(payload)) {
+    switchDebug("terminal.lifecycle.hibernated.invalid", {});
+    return false;
+  }
+  const { sessionId, backendSessionId } = payload;
+  if (attachedSessionIds.has(sessionId)) {
+    switchDebug("terminal.lifecycle.hibernated.stale", {
+      backendSessionId: sessionId,
+      generation: getSessionGeneration(sessionId),
+    });
+    return false;
+  }
+  // Not attached means no operation is queued or reusable either; drop whatever a settled
+  // attachment left so no later attach can mistake it for a live one.
+  attachments.delete(sessionId);
+  queuedAttachments.delete(sessionId);
+  switchDebug("terminal.lifecycle.hibernated", {
+    backendSessionId: sessionId,
+    reportedBackendSessionId: backendSessionId,
+    generation: getSessionGeneration(sessionId),
+  });
+  for (const listener of [...(hibernationSubscribers.get(sessionId) ?? [])]) {
+    try {
+      listener(payload);
+    } catch (error) {
+      switchDebug("terminal.lifecycle.hibernated.listener.error", {
+        backendSessionId: sessionId,
+        error: String(error),
+      });
+    }
+  }
+  return true;
+}
+
+/**
+ * Observes hibernation of one native session (keyed like every lifecycle call, by the
+ * backend session ID the pane attaches). The Tauri event listener lives exactly as long as
+ * at least one subscription does. Returns an unsubscribe function.
+ */
+export function subscribeNativeTerminalHibernation(
+  sessionId: string,
+  listener: NativeTerminalHibernationListener,
+): () => void {
+  let listeners = hibernationSubscribers.get(sessionId);
+  if (!listeners) {
+    listeners = new Set();
+    hibernationSubscribers.set(sessionId, listeners);
+  }
+  // Each subscription owns its own entry, so one listener subscribed twice unsubscribes once each.
+  const entry: NativeTerminalHibernationListener = (payload) => listener(payload);
+  listeners.add(entry);
+  ensureHibernationListener();
+  return () => {
+    const current = hibernationSubscribers.get(sessionId);
+    if (!current?.delete(entry)) return;
+    if (current.size === 0) hibernationSubscribers.delete(sessionId);
+    if (hibernationSubscribers.size === 0) releaseHibernationListener();
+  };
+}
+
 function matchesSettledNativeTerminalExit(
   frontendSessionId: string,
   expected: Pick<PaneAttachTuple, "backendSessionId" | "incarnation" | "daemonEpoch" | "bindingKey" | "attemptGeneration">,
@@ -752,4 +884,6 @@ export function resetNativeTerminalLifecycleForTest(): void {
   }
   detachmentsWaitingForPresentation.clear();
   presentationSubscriptions.clear();
+  hibernationSubscribers.clear();
+  releaseHibernationListener();
 }

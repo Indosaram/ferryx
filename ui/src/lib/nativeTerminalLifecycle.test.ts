@@ -2,6 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("./switchDebug", () => ({ switchDebug: vi.fn() }));
 
+const eventMock = vi.hoisted(() => ({
+  listen: vi.fn(),
+  unlisten: vi.fn(),
+  handler: undefined as ((event: { payload: unknown }) => void) | undefined,
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (...args: unknown[]) => eventMock.listen(...args),
+}));
+vi.mock("./windowIdentity", () => ({ currentWindowLabel: () => "main" }));
+
 import {
   attachNativeTerminalLifecycle,
   reattachNativeTerminalLifecycle,
@@ -15,6 +25,9 @@ import {
   nativeBindingRemainingMs,
   nativeBindingStartupExpired,
   subscribeNativeTerminalPresentation,
+  subscribeNativeTerminalHibernation,
+  handleNativeTerminalHibernated,
+  type NativeTerminalHibernatedPayload,
   type NativeTerminalPresentationReceipt,
   type NativeTerminalPresentationSubscription,
 } from "./nativeTerminalLifecycle";
@@ -742,5 +755,147 @@ describe("nativeTerminalLifecycle positive presentation subscriptions", () => {
     // ...without ever notifying typed presentation subscribers.
     expect(received).toEqual([]);
     unsubscribe();
+  });
+});
+
+describe("nativeTerminalLifecycle Tier-2 hibernation", () => {
+  const tuple: PaneAttachTuple = {
+    backendSessionId: "hib", incarnation: "life-h", daemonEpoch: "8",
+    frontendSessionId: "front-h", paneIdentity: "pane-h", bindingKey: "bind-h", attemptGeneration: 2,
+  };
+
+  beforeEach(() => {
+    resetNativeTerminalLifecycleForTest();
+    eventMock.unlisten.mockReset();
+    eventMock.listen.mockReset();
+    eventMock.handler = undefined;
+    eventMock.listen.mockImplementation(async (_event: string, handler: (event: { payload: unknown }) => void) => {
+      eventMock.handler = handler;
+      return eventMock.unlisten;
+    });
+  });
+  afterEach(() => { resetNativeTerminalLifecycleForTest(); });
+
+  it("invalidates a detached session so the next attach runs, keeping its binding and exit settlement", async () => {
+    registerDurableNativeBinding(tuple);
+    const notified: NativeTerminalHibernatedPayload[] = [];
+    const unsubscribe = subscribeNativeTerminalHibernation("hib", (payload) => notified.push(payload));
+    expect(eventMock.listen).toHaveBeenCalledTimes(1);
+    expect(eventMock.listen.mock.calls[0]?.[0]).toBe("native_terminal_hibernated");
+    expect(eventMock.listen.mock.calls[0]?.[2]).toEqual({ target: "main" });
+
+    const firstAttach = vi.fn(async () => {});
+    await attachNativeTerminalLifecycle("hib", firstAttach);
+    await expect(detachNativeTerminalLifecycle("hib", async () => {})).resolves.toBe(true);
+
+    const payload = { sessionId: "hib", backendSessionId: "hib" };
+    eventMock.handler?.({ payload });
+    expect(notified).toEqual([payload]);
+
+    const coldAttach = vi.fn(async () => {});
+    await attachNativeTerminalLifecycle("hib", coldAttach);
+    expect(firstAttach).toHaveBeenCalledTimes(1);
+    expect(coldAttach).toHaveBeenCalledTimes(1);
+    expect(getDurableNativeBinding("hib")).toEqual(tuple);
+    // Hibernation is not an exit: the binding still settles once, then stays idempotent.
+    expect(settleNativeTerminalExit(tuple.frontendSessionId, tuple)).toBe(true);
+    expect(settleNativeTerminalExit(tuple.frontendSessionId, tuple)).toBe(true);
+    unsubscribe();
+  });
+
+  it("ignores a stale hibernation while the session is attached or attaching again", async () => {
+    registerDurableNativeBinding(tuple);
+    const notified = vi.fn();
+    subscribeNativeTerminalHibernation("hib", notified);
+    const payload = { sessionId: "hib", backendSessionId: "hib" };
+
+    await attachNativeTerminalLifecycle("hib", async () => {});
+    expect(handleNativeTerminalHibernated(payload)).toBe(false);
+    // The visible attachment is still the one reused: nothing was torn down.
+    const reused = vi.fn(async () => {});
+    await attachNativeTerminalLifecycle("hib", reused);
+    expect(reused).not.toHaveBeenCalled();
+
+    // Hidden, then shown again before a late event from the hidden period arrives.
+    await expect(detachNativeTerminalLifecycle("hib", async () => {})).resolves.toBe(true);
+    const reattach = deferred();
+    const reattachOp = vi.fn(() => reattach.promise);
+    const pending = attachNativeTerminalLifecycle("hib", reattachOp);
+    expect(handleNativeTerminalHibernated(payload)).toBe(false);
+    reattach.resolve();
+    await pending;
+    expect(reattachOp).toHaveBeenCalledTimes(1);
+    const reusedAgain = vi.fn(async () => {});
+    await attachNativeTerminalLifecycle("hib", reusedAgain);
+    expect(reusedAgain).not.toHaveBeenCalled();
+    expect(notified).not.toHaveBeenCalled();
+    expect(getDurableNativeBinding("hib")).toEqual(tuple);
+  });
+
+  it("ignores payloads that do not carry both camelCase session IDs", () => {
+    const notified = vi.fn();
+    subscribeNativeTerminalHibernation("odd", notified);
+    for (const payload of [
+      null, "odd", { sessionId: "odd" }, { sessionId: "", backendSessionId: "odd" },
+      { session_id: "odd", backend_session_id: "odd" },
+    ]) {
+      expect(handleNativeTerminalHibernated(payload)).toBe(false);
+    }
+    expect(notified).not.toHaveBeenCalled();
+  });
+
+  it("isolates a throwing hibernation subscriber and notifies only the hibernated session", () => {
+    const other = vi.fn();
+    const received = vi.fn();
+    subscribeNativeTerminalHibernation("hib", () => { throw new Error("boom"); });
+    subscribeNativeTerminalHibernation("hib", received);
+    subscribeNativeTerminalHibernation("other", other);
+    expect(handleNativeTerminalHibernated({ sessionId: "hib", backendSessionId: "hib" })).toBe(true);
+    expect(received).toHaveBeenCalledTimes(1);
+    expect(other).not.toHaveBeenCalled();
+  });
+
+  it("shares one event listener and releases it once the last subscriber leaves", async () => {
+    const released = deferred();
+    eventMock.unlisten.mockImplementation(() => released.resolve());
+    const listener = vi.fn();
+    const unsubscribeA = subscribeNativeTerminalHibernation("a", listener);
+    const unsubscribeASecond = subscribeNativeTerminalHibernation("a", listener);
+    const unsubscribeB = subscribeNativeTerminalHibernation("b", () => {});
+    expect(eventMock.listen).toHaveBeenCalledTimes(1);
+
+    unsubscribeA();
+    unsubscribeA();
+    expect(handleNativeTerminalHibernated({ sessionId: "a", backendSessionId: "a" })).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+    unsubscribeASecond();
+    expect(eventMock.unlisten).not.toHaveBeenCalled();
+    unsubscribeB();
+    await released.promise;
+    expect(eventMock.unlisten).toHaveBeenCalledTimes(1);
+
+    subscribeNativeTerminalHibernation("c", () => {});
+    expect(eventMock.listen).toHaveBeenCalledTimes(2);
+  });
+
+  it("disposes a registration that resolves after its last subscriber left, and releases on reset", async () => {
+    let resolveListen: (unlisten: () => void) => void = () => {};
+    eventMock.listen.mockImplementationOnce(() => new Promise<() => void>((resolve) => { resolveListen = resolve; }));
+    const late = deferred();
+    const lateUnlisten = vi.fn(() => late.resolve());
+    subscribeNativeTerminalHibernation("late", () => {})();
+    resolveListen(lateUnlisten);
+    await late.promise;
+    expect(lateUnlisten).toHaveBeenCalledTimes(1);
+
+    const released = deferred();
+    eventMock.unlisten.mockImplementation(() => released.resolve());
+    const notified = vi.fn();
+    subscribeNativeTerminalHibernation("reset", notified);
+    resetNativeTerminalLifecycleForTest();
+    await released.promise;
+    expect(eventMock.unlisten).toHaveBeenCalledTimes(1);
+    expect(handleNativeTerminalHibernated({ sessionId: "reset", backendSessionId: "reset" })).toBe(true);
+    expect(notified).not.toHaveBeenCalled();
   });
 });
