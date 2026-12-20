@@ -46,6 +46,7 @@ export interface StructuredChatPaneProps extends UseStructuredChatArgs {
   readonly className?: string;
   readonly composerHandleRef?: React.MutableRefObject<MobileChatComposerHandle | null>;
   readonly composerPlaceholder?: string;
+  readonly harnessTrigger?: React.ReactNode;
   /** Pane chat preferences (t3code Settings -> Chat), forwarded to the renderer that applies them. */
   readonly toolCallVisibility?: ToolCallVisibility;
   readonly announceLevel?: AnnounceLevel;
@@ -71,6 +72,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
   className,
   composerHandleRef,
   composerPlaceholder,
+  harnessTrigger,
   toolCallVisibility,
   announceLevel,
   active,
@@ -245,6 +247,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
             onDraftChange={chat.setDraft}
             composerHandleRef={composerHandleRef}
             composerPlaceholder={composerPlaceholder}
+            harnessTrigger={harnessTrigger}
             composerWarning={chat.composerWarning}
             /* A refused queued delivery is not silent: the lane keeps the row marked failed and offers
                Retry here; a stop's held queue offers Resume. */

@@ -181,5 +181,7 @@ export interface MobileChatComposerProps {
   readonly multiTargetVoice?: ComposerMultiTargetVoice;
   /** Shows the dictionary hints button next to the microphone. */
   readonly showDictionaryHints?: boolean;
+  /** Compact harness/model trigger rendered beside mic/send inside the composer pill. */
+  readonly harnessTrigger?: React.ReactNode;
 }
 

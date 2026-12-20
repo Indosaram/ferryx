@@ -107,6 +107,7 @@ export const MobileChatComposer = React.forwardRef<
   hostStt = null,
   multiTargetVoice,
   showDictionaryHints = false,
+  harnessTrigger,
 }, ref) => {
   const draft = useComposerDraft({ value, onValueChange, onClearDraft });
   const {
@@ -519,6 +520,8 @@ export const MobileChatComposer = React.forwardRef<
               />
             </div>
 
+            <div className="flex shrink-0 items-center gap-1">
+              {harnessTrigger}
             <ComposerPrimaryControls
               desktop={desktop}
               disabled={disabled}
@@ -551,6 +554,7 @@ export const MobileChatComposer = React.forwardRef<
               }}
               voiceConversation={voiceConversation}
             />
+            </div>
           </div>
           {dictation.error && dictation.error.code !== "unsupported" ? (
             <p role="status" data-testid="dictation-error" className="px-2 pb-1 text-xs text-chat-foreground-secondary">

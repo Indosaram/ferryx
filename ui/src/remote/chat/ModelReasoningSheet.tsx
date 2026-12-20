@@ -1,0 +1,468 @@
+import { Check, ChevronDown, Search, ShieldCheck, Star, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+
+import { cn } from "../../lib/cn";
+import type { StructuredModelInfo, StructuredPermissionMode } from "../../lib/structuredChatTypes";
+
+export type HarnessId = "omo" | "maho" | "claude" | "codex" | "opencode" | "cline" | "antigravity";
+
+export type HarnessDescriptor = {
+  readonly id: HarnessId;
+  readonly label: string;
+  readonly glyph: string;
+  readonly defaultModels: readonly { readonly id: string; readonly name: string; readonly provider: string }[];
+};
+
+export const HARNESS_CATALOG: readonly HarnessDescriptor[] = [
+  {
+    id: "omo",
+    label: "OmO",
+    glyph: "∞",
+    defaultModels: [
+      { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" },
+      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
+      { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic" },
+      { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", provider: "openai" },
+      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: "google" },
+    ],
+  },
+  {
+    id: "maho",
+    label: "mhc",
+    glyph: "m",
+    defaultModels: [
+      { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" },
+      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
+      { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", provider: "openai" },
+    ],
+  },
+  {
+    id: "claude",
+    label: "Claude",
+    glyph: "C",
+    defaultModels: [
+      { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" },
+      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
+      { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic" },
+    ],
+  },
+  {
+    id: "codex",
+    label: "Codex",
+    glyph: "◈",
+    defaultModels: [
+      { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", provider: "openai" },
+      { id: "gpt-5.2-codex", name: "GPT-5.2 Codex", provider: "openai" },
+      { id: "o3", name: "o3", provider: "openai" },
+    ],
+  },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    glyph: "O",
+    defaultModels: [
+      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
+      { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", provider: "openai" },
+    ],
+  },
+  {
+    id: "cline",
+    label: "Cline",
+    glyph: "CL",
+    defaultModels: [
+      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
+    ],
+  },
+  {
+    id: "antigravity",
+    label: "Antigravity",
+    glyph: "A",
+    defaultModels: [
+      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: "google" },
+    ],
+  },
+];
+
+export function harnessDescriptor(provider: string | null | undefined): HarnessDescriptor {
+  const norm = (provider ?? "").trim().toLowerCase();
+  if (norm === "mhc") return HARNESS_CATALOG[1]!;
+  return HARNESS_CATALOG.find((item) => item.id === norm) ?? HARNESS_CATALOG[0]!;
+}
+
+export const REASONING_EFFORTS = [
+  { id: "low", label: "Low" },
+  { id: "standard", label: "Standard" },
+  { id: "high", label: "High" },
+  { id: "max", label: "Max" },
+] as const;
+
+export type ReasoningEffortId = (typeof REASONING_EFFORTS)[number]["id"];
+
+const PERMISSION_OPTIONS: readonly { readonly id: StructuredPermissionMode; readonly label: string }[] = [
+  { id: "full-access", label: "Full access" },
+  { id: "auto", label: "Auto" },
+  { id: "auto-accept-edits", label: "Auto-accept edits" },
+  { id: "supervised", label: "Supervised" },
+];
+
+const FAVORITES_STORAGE_KEY = "ferryx.mobile.favoriteModels.v1";
+
+function readFavoriteModels(): string[] {
+  try {
+    const raw = localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.every((item) => typeof item === "string") ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeFavoriteModels(ids: readonly string[]): void {
+  try {
+    localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // Storage unavailable; keep favorites in memory only.
+  }
+}
+
+export type ModelReasoningSheetProps = {
+  readonly open: boolean;
+  readonly onClose: () => void;
+  readonly availableHarnesses?: readonly HarnessId[];
+  readonly selectedHarness: HarnessId;
+  readonly selectedModelId: string | null;
+  readonly selectedEffort: ReasoningEffortId;
+  readonly selectedPermissionMode: StructuredPermissionMode;
+  readonly liveModels?: readonly StructuredModelInfo[];
+  readonly onSelectHarness: (harness: HarnessId) => void;
+  readonly onSelectModel: (harness: HarnessId, modelId: string | null) => void;
+  readonly onSelectEffort: (effort: ReasoningEffortId) => void;
+  readonly onSelectPermissionMode: (mode: StructuredPermissionMode) => void;
+};
+
+export function ModelReasoningSheet({
+  open,
+  onClose,
+  availableHarnesses,
+  selectedHarness,
+  selectedModelId,
+  selectedEffort,
+  selectedPermissionMode,
+  liveModels = [],
+  onSelectHarness,
+  onSelectModel,
+  onSelectEffort,
+  onSelectPermissionMode,
+}: ModelReasoningSheetProps) {
+  const [search, setSearch] = useState("");
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [favorites, setFavorites] = useState<string[]>(() => readFavoriteModels());
+  const [permissionMenuOpen, setPermissionMenuOpen] = useState(false);
+
+  const harnesses = useMemo(() => {
+    if (!availableHarnesses || availableHarnesses.length === 0) return HARNESS_CATALOG;
+    const set = new Set(availableHarnesses);
+    const filtered = HARNESS_CATALOG.filter((item) => set.has(item.id));
+    return filtered.length > 0 ? filtered : HARNESS_CATALOG;
+  }, [availableHarnesses]);
+
+  const activeHarness = harnessDescriptor(selectedHarness);
+
+  useEffect(() => {
+    if (!open) {
+      setPermissionMenuOpen(false);
+      return;
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, onClose]);
+
+  const toggleFavorite = (key: string) => {
+    setFavorites((current) => {
+      const next = current.includes(key) ? current.filter((item) => item !== key) : [...current, key];
+      writeFavoriteModels(next);
+      return next;
+    });
+  };
+
+  const modelRows = useMemo(() => {
+    const base: { readonly id: string | null; readonly name: string; readonly provider: string | null }[] = [
+      { id: null, name: `${activeHarness.label} default`, provider: null },
+    ];
+    if (liveModels.length > 0) {
+      for (const m of liveModels) {
+        base.push({
+          id: m.id,
+          name: m.label || m.id,
+          provider: activeHarness.label,
+        });
+      }
+    } else {
+      for (const m of activeHarness.defaultModels) {
+        base.push(m);
+      }
+    }
+    const q = search.trim().toLowerCase();
+    return base.filter((row) => {
+      const favKey = `${activeHarness.id}:${row.id ?? "default"}`;
+      if (favoritesOnly && !favorites.includes(favKey)) return false;
+      if (!q) return true;
+      return (
+        row.name.toLowerCase().includes(q) ||
+        (row.provider?.toLowerCase().includes(q) ?? false) ||
+        (row.id?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [activeHarness, favorites, favoritesOnly, liveModels, search]);
+
+  const selectedModelLabel = useMemo(() => {
+    if (!selectedModelId) return `${activeHarness.label} default`;
+    const match = modelRows.find((row) => row.id === selectedModelId);
+    return match?.name ?? selectedModelId;
+  }, [activeHarness.label, modelRows, selectedModelId]);
+
+  const effortIndex = Math.max(
+    0,
+    REASONING_EFFORTS.findIndex((item) => item.id === selectedEffort),
+  );
+  const currentEffort = REASONING_EFFORTS[effortIndex] ?? REASONING_EFFORTS[1]!;
+  const currentPermission =
+    PERMISSION_OPTIONS.find((item) => item.id === selectedPermissionMode) ?? PERMISSION_OPTIONS[0]!;
+
+  if (!open) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col justify-end" data-testid="model-reasoning-sheet">
+      <button
+        type="button"
+        aria-label="Close Model & reasoning"
+        onClick={onClose}
+        className="absolute inset-0 bg-black/55"
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Model & reasoning"
+        className="relative z-10 flex max-h-[84dvh] w-full flex-col rounded-t-[24px] border-t border-chat-border/70 bg-chat-surface-raised shadow-2xl"
+      >
+        <div className="flex justify-center pt-2.5">
+          <span aria-hidden="true" className="h-1 w-9 rounded-full bg-chat-border/80" />
+        </div>
+
+        <div className="flex items-center justify-between px-3 py-2">
+          <button
+            type="button"
+            aria-label="Collapse"
+            onClick={onClose}
+            className="grid size-10 place-items-center rounded-full text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
+          >
+            <ChevronDown aria-hidden="true" className="size-5" />
+          </button>
+          <h2 className="text-[15.5px] font-semibold tracking-[-0.01em] text-chat-foreground">
+            Model &amp; reasoning
+          </h2>
+          <button
+            type="button"
+            aria-label="Close"
+            onClick={onClose}
+            className="grid size-10 place-items-center rounded-full text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
+          >
+            <X aria-hidden="true" className="size-5" />
+          </button>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Harnesses"
+          data-testid="model-sheet-harness-tabs"
+          className="flex items-center gap-1.5 overflow-x-auto px-4 pb-3 scrollbar-none"
+        >
+          <button
+            type="button"
+            aria-label="Favorite models"
+            aria-pressed={favoritesOnly}
+            onClick={() => setFavoritesOnly((v) => !v)}
+            className={cn(
+              "grid size-9 shrink-0 place-items-center rounded-xl border transition-colors",
+              favoritesOnly
+                ? "border-chat-border bg-chat-surface-hover text-chat-foreground"
+                : "border-transparent text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground",
+            )}
+          >
+            <Star aria-hidden="true" className={cn("size-4", favoritesOnly && "fill-current")} />
+          </button>
+          {harnesses.map((harness) => {
+            const active = harness.id === activeHarness.id && !favoritesOnly;
+            return (
+              <button
+                key={harness.id}
+                type="button"
+                role="tab"
+                data-testid={`harness-tab-${harness.id}`}
+                aria-selected={harness.id === activeHarness.id}
+                onClick={() => {
+                  setFavoritesOnly(false);
+                  onSelectHarness(harness.id);
+                }}
+                className={cn(
+                  "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-sm font-medium transition-colors",
+                  active
+                    ? "border-chat-border/80 bg-chat-surface-hover text-chat-foreground"
+                    : "border-transparent text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground",
+                )}
+              >
+                <span aria-hidden="true" className="font-mono text-xs opacity-90">
+                  {harness.glyph}
+                </span>
+                <span>{harness.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="mx-4 flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-chat-border/60 bg-chat-screen">
+          <div className="flex items-center gap-2 border-b border-chat-border/40 px-3.5 py-2.5">
+            <Search aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
+            <input
+              type="search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder={`Search ${activeHarness.label} models`}
+              aria-label={`Search ${activeHarness.label} models`}
+              className="min-w-0 flex-1 bg-transparent text-sm text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none"
+            />
+            {search.length > 0 ? (
+              <button
+                type="button"
+                aria-label="Clear model search"
+                onClick={() => setSearch("")}
+                className="grid size-6 place-items-center rounded-md text-chat-foreground-tertiary hover:text-chat-foreground"
+              >
+                <X aria-hidden="true" className="size-3.5" />
+              </button>
+            ) : null}
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-chat-border/25 scrollbar-sleek">
+            {modelRows.length === 0 ? (
+              <div className="px-4 py-6 text-center text-xs text-chat-foreground-tertiary">
+                No matching models
+              </div>
+            ) : (
+              modelRows.map((row) => {
+                const isSelected = selectedModelId === row.id;
+                const favKey = `${activeHarness.id}:${row.id ?? "default"}`;
+                const isFav = favorites.includes(favKey);
+                return (
+                  <div
+                    key={favKey}
+                    className={cn(
+                      "flex items-center gap-2 transition-colors",
+                      isSelected && "bg-chat-surface-raised/90",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectModel(activeHarness.id, row.id);
+                        onClose();
+                      }}
+                      className="flex min-h-[50px] min-w-0 flex-1 flex-col justify-center px-3.5 py-2 text-left hover:bg-chat-row-hover"
+                    >
+                      <span
+                        className={cn(
+                          "truncate text-[14.5px] leading-snug text-chat-foreground",
+                          isSelected ? "font-semibold" : "font-medium",
+                        )}
+                      >
+                        {row.name}
+                      </span>
+                      {row.provider ? (
+                        <span className="truncate text-xs text-chat-foreground-tertiary">
+                          {row.provider}
+                        </span>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={isFav ? `Unfavorite ${row.name}` : `Favorite ${row.name}`}
+                      onClick={() => toggleFavorite(favKey)}
+                      className="mr-1.5 grid size-9 shrink-0 place-items-center rounded-lg text-chat-foreground-tertiary hover:bg-chat-row-hover hover:text-chat-foreground"
+                    >
+                      <Star aria-hidden="true" className={cn("size-4", isFav && "fill-current text-status-warning")} />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        <div className="mt-3 border-t border-chat-border/50 px-4 pt-3 pb-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="truncate text-chat-foreground-secondary">{selectedModelLabel}</span>
+            <span className="shrink-0 font-semibold text-chat-foreground">{currentEffort.label}</span>
+          </div>
+          <div className="mt-2.5 flex items-center rounded-full border border-chat-border/50 bg-chat-screen px-2 py-1.5">
+            <input
+              type="range"
+              min={0}
+              max={REASONING_EFFORTS.length - 1}
+              step={1}
+              value={effortIndex}
+              aria-label="Reasoning effort"
+              onChange={(event) => {
+                const next = REASONING_EFFORTS[Number(event.target.value)];
+                if (next) onSelectEffort(next.id);
+              }}
+              className="h-4 w-full cursor-pointer accent-chat-foreground"
+            />
+          </div>
+        </div>
+
+        <div className="relative mt-1 flex items-center justify-end border-t border-chat-border/50 px-4 pt-2.5 pb-[calc(env(safe-area-inset-bottom,0px)+12px)]">
+          {permissionMenuOpen ? (
+            <div
+              role="menu"
+              aria-label="Permission mode"
+              className="absolute bottom-14 right-4 z-20 w-52 rounded-2xl border border-chat-border bg-chat-surface-raised p-1.5 shadow-2xl"
+            >
+              {PERMISSION_OPTIONS.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={option.id === currentPermission.id}
+                  onClick={() => {
+                    onSelectPermissionMode(option.id);
+                    setPermissionMenuOpen(false);
+                  }}
+                  className="flex min-h-10 w-full items-center justify-between gap-2 rounded-xl px-3 text-left text-sm text-chat-foreground hover:bg-chat-row-hover"
+                >
+                  <span>{option.label}</span>
+                  {option.id === currentPermission.id ? (
+                    <Check aria-hidden="true" className="size-4 text-status-working" />
+                  ) : null}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          <button
+            type="button"
+            data-testid="model-sheet-permission-button"
+            onClick={() => setPermissionMenuOpen((v) => !v)}
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-medium text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
+          >
+            <ShieldCheck aria-hidden="true" className="size-4" />
+            <span>{currentPermission.label}</span>
+            <ChevronDown aria-hidden="true" className="size-3.5 opacity-80" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

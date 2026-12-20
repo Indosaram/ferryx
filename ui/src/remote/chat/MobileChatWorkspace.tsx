@@ -165,6 +165,7 @@ export interface MobileChatWorkspaceProps {
   readonly className?: string;
   readonly warnings?: readonly string[];
   readonly composerPlaceholder?: string;
+  readonly harnessTrigger?: React.ReactNode;
   readonly disabled?: boolean;
   readonly composerCapabilities?: ReferenceComposerCapabilities | null;
   readonly onApplyControl?: (change: ComposerControlChange) => void;
@@ -507,6 +508,7 @@ const MobileChatWorkspaceBody: React.FC<
   className,
   warnings,
   composerPlaceholder,
+  harnessTrigger,
   disabled = false,
   composerCapabilities = null,
   onApplyControl,
@@ -1126,6 +1128,7 @@ const MobileChatWorkspaceBody: React.FC<
             warning={composerWarning}
             warningAction={composerWarningAction}
             onSend={onSendMessage}
+            harnessTrigger={harnessTrigger}
             voiceConversation={voiceConversation}
             onStop={onStopExecution}
             onInterrupt={onInterrupt}

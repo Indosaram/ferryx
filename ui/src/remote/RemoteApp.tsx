@@ -61,6 +61,14 @@ import { stripTabs } from "./RemoteTerminalTabStrip";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
 import { isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
+import {
+  harnessDescriptor,
+  ModelReasoningSheet,
+  REASONING_EFFORTS,
+  type HarnessId,
+  type ReasoningEffortId,
+} from "./chat/ModelReasoningSheet";
+import type { StructuredPermissionMode } from "../lib/structuredChatTypes";
 import { ChatDensityProvider } from "./chat/ChatDensityContext";
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
 import { machineDisplayLabel } from "../lib/machineLabel";
@@ -6620,7 +6628,19 @@ export const RemoteHostConnection: React.FC<{
   const [chatStructuredProvider, setChatStructuredProvider] = useState<string | null>(null);
   const [chatStructuredError, setChatStructuredError] = useState<string | null>(null);
   const [chatStructuredOpening, setChatStructuredOpening] = useState(false);
-  const [preferredNewChatProvider, setPreferredNewChatProvider] = useState<"claude" | "codex">("claude");
+  const [preferredNewChatProvider, setPreferredNewChatProvider] = useState<HarnessId>(() => {
+    try {
+      const saved = localStorage.getItem("ferryx.mobile.preferredHarness.v1");
+      if (saved && REMOTE_STRUCTURED_PROVIDERS.has(saved)) return saved as HarnessId;
+    } catch {
+      // Ignore storage failures.
+    }
+    return "omo";
+  });
+  const [preferredModelId, setPreferredModelId] = useState<string | null>(null);
+  const [preferredEffort, setPreferredEffort] = useState<ReasoningEffortId>("standard");
+  const [preferredPermissionMode, setPreferredPermissionMode] = useState<StructuredPermissionMode>("full-access");
+  const [modelSheetOpen, setModelSheetOpen] = useState(false);
 
   const structuredChatTransport = useCallback<ReturnType<typeof remoteStructuredChatTransport>>(
     (request, signal) => remoteStructuredChatTransport()(request, signal),
@@ -6762,7 +6782,7 @@ export const RemoteHostConnection: React.FC<{
     (!chatAgentType && resolvedWorktreeCwd !== null);
 
   const openRemoteStructuredChat = useCallback(async (providerOverride?: string, initialPrompt?: string) => {
-    const provider = (providerOverride ?? (REMOTE_STRUCTURED_PROVIDERS.has(normalizedChatProvider) ? normalizedChatProvider : "claude"))
+    const provider = (providerOverride ?? (REMOTE_STRUCTURED_PROVIDERS.has(normalizedChatProvider) ? normalizedChatProvider : preferredNewChatProvider))
       .trim()
       .toLowerCase();
     if (!REMOTE_STRUCTURED_PROVIDERS.has(provider) || chatStructuredOpening || !token) return;
@@ -6776,6 +6796,9 @@ export const RemoteHostConnection: React.FC<{
           provider,
           ...(terminalSessionId ? { terminalSessionId } : {}),
           ...(resolvedWorktreeCwd ? { cwd: resolvedWorktreeCwd } : {}),
+          ...(preferredModelId ? { model: preferredModelId } : {}),
+          ...(preferredEffort ? { effort: preferredEffort } : {}),
+          ...(preferredPermissionMode ? { permissionMode: preferredPermissionMode } : {}),
         }
       : null;
     if (!createBody) {
@@ -6851,6 +6874,10 @@ export const RemoteHostConnection: React.FC<{
     chatStructuredOpening,
     effectiveSessionId,
     normalizedChatProvider,
+    preferredEffort,
+    preferredModelId,
+    preferredNewChatProvider,
+    preferredPermissionMode,
     resolvedWorktreeCwd,
     token,
   ]);
@@ -9123,16 +9150,38 @@ export const RemoteHostConnection: React.FC<{
                 </div>
               ) : null}
               <ChatDensityProvider value={desktopSidebar ? "desktop" : "mobile"}>
-              {chatStructuredMode && chatStructuredSessionId ? (
+              {(() => {
+                const activeHarness = harnessDescriptor(
+                  chatStructuredMode ? activeStructuredProvider : (normalizedChatProvider || preferredNewChatProvider),
+                );
+                const effortLabel = REASONING_EFFORTS.find((e) => e.id === preferredEffort)?.label ?? "Standard";
+                const mobileHarnessTrigger = !desktopSidebar && supportsRemoteStructured ? (
+                  <button
+                    type="button"
+                    data-testid="composer-harness-trigger"
+                    aria-label={`Model and reasoning (${activeHarness.label})`}
+                    title={`${activeHarness.label} · ${effortLabel}`}
+                    onClick={() => setModelSheetOpen(true)}
+                    className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <span aria-hidden="true" className="font-mono text-[13px] font-semibold text-chat-foreground">
+                      {activeHarness.glyph}
+                    </span>
+                    <ChevronDown aria-hidden="true" className="size-3.5 opacity-80" />
+                  </button>
+                ) : undefined;
+                return chatStructuredMode && chatStructuredSessionId ? (
                 <div className="flex-1 min-h-0 flex flex-col" data-testid="remote-structured-chat-pane">
                   <StructuredChatPane
                     transport={structuredChatTransport}
                     sessionId={chatStructuredSessionId}
                     workspaceLabel={workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
                     showHeader={desktopSidebar}
-                    headerTitle={`${activeStructuredProvider} · structured`}
+                    headerTitle={`${activeHarness.label} · structured`}
                     headerSubtitle={model.context.worktreeLabel ?? workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
                     onBack={() => setSelectorOpen(true)}
+                    composerPlaceholder={`Message ${activeHarness.label}...`}
+                    harnessTrigger={mobileHarnessTrigger}
                     toolCallVisibility={paneChatPreferences.toolCallVisibility}
                     announceLevel={paneChatPreferences.announceLevel}
                     active={viewMode === "chat"}
@@ -9238,9 +9287,10 @@ export const RemoteHostConnection: React.FC<{
                 composerWarningAction={chatComposerNotice === CHAT_HELD_REMOVED_NOTICE ? chatComposerNoticeAction : null}
                 composerPlaceholder={
                   !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
-                    ? `Message ${preferredNewChatProvider === "codex" ? "Codex" : "Claude"}...`
+                    ? `Message ${activeHarness.label}...`
                     : chatComposerPlaceholder
                 }
+                harnessTrigger={mobileHarnessTrigger}
                 composerCapabilities={chatDerivedControls.capabilities}
                 chipSources={chatDerivedControls.chipSources}
                 permissionControl={chatDerivedControls.permissionControl}
@@ -9255,44 +9305,23 @@ export const RemoteHostConnection: React.FC<{
                 active={viewMode === "chat"}
                 emptyStateActions={
                   !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode ? (
-                    <>
-                      <button
-                        type="button"
-                        data-testid="remote-chat-structured-open-claude"
-                        aria-pressed={preferredNewChatProvider === "claude"}
-                        disabled={chatStructuredOpening}
-                        onClick={() => {
-                          setPreferredNewChatProvider("claude");
-                          void openRemoteStructuredChat("claude");
-                        }}
-                        className={cn(
-                          "min-h-10 rounded-full border px-4 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
-                          preferredNewChatProvider === "claude"
-                            ? "border-chat-primary bg-chat-primary text-chat-primary-foreground"
-                            : "border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-surface-hover",
-                        )}
-                      >
-                        {chatStructuredOpening && preferredNewChatProvider === "claude" ? "Starting…" : "Claude"}
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="remote-chat-structured-open-codex"
-                        aria-pressed={preferredNewChatProvider === "codex"}
-                        disabled={chatStructuredOpening}
-                        onClick={() => {
-                          setPreferredNewChatProvider("codex");
-                          void openRemoteStructuredChat("codex");
-                        }}
-                        className={cn(
-                          "min-h-10 rounded-full border px-4 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
-                          preferredNewChatProvider === "codex"
-                            ? "border-chat-primary bg-chat-primary text-chat-primary-foreground"
-                            : "border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-surface-hover",
-                        )}
-                      >
-                        {chatStructuredOpening && preferredNewChatProvider === "codex" ? "Starting…" : "Codex"}
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      data-testid="remote-chat-open-model-sheet"
+                      disabled={chatStructuredOpening}
+                      onClick={() => setModelSheetOpen(true)}
+                      className="inline-flex min-h-10 items-center gap-2 rounded-full border border-chat-border bg-chat-surface-raised px-4 py-1.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                    >
+                      <span aria-hidden="true" className="font-mono text-sm">
+                        {activeHarness.glyph}
+                      </span>
+                      <span>
+                        {chatStructuredOpening
+                          ? `Starting ${activeHarness.label}…`
+                          : `${activeHarness.label} · ${preferredModelId ?? `${activeHarness.label} default`} · ${effortLabel}`}
+                      </span>
+                      <ChevronDown aria-hidden="true" className="size-3.5 text-chat-foreground-tertiary" />
+                    </button>
                   ) : undefined
                 }
                 toolCallVisibility={paneChatPreferences.toolCallVisibility}
@@ -9305,7 +9334,8 @@ export const RemoteHostConnection: React.FC<{
                   referenceDrafts.isUnknownHeld(chatReferenceTarget)
                 }
               />
-              )}
+                );
+              })()}
               </ChatDensityProvider>
             </div>
           ) : viewMode === "browser" ? renderLazy(
@@ -9417,21 +9447,19 @@ export const RemoteHostConnection: React.FC<{
       <MobileOverflowSheet
         open={menuOpen}
         onOpenChange={setMenuOpen}
+        onOpenSearch={historySearchAvailable ? () => setSearchOpen(true) : undefined}
         onOpenChat={viewMode !== "chat" ? () => setViewMode("chat") : undefined}
         onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
-        onNewTerminal={createTerminalHere}
-        onNewWorktree={createWorktree}
+        onNewTerminal={phoneHome ? undefined : createTerminalHere}
+        onNewWorktree={phoneHome ? undefined : createWorktree}
         onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}
         onOpenBrowser={canOpenBrowser ? () => setViewMode("browser") : undefined}
-        onOpenMail={mailSupported ? () => setViewMode("mail") : undefined}
-        mailUnreadCount={mailUnreadCount}
-        mailReconnecting={mailReconnecting}
-        onOpenPhoneAlerts={token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
+        onOpenPhoneAlerts={phoneHome ? undefined : token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
         onOpenPreview={token ? () => setPreviewOpen(true) : undefined}
         onOpenAppearance={() => setAppearanceOpen(true)}
-        onOpenChatPreferences={() => setChatPreferencesOpen(true)}
+        onOpenChatPreferences={phoneHome ? undefined : () => setChatPreferencesOpen(true)}
         structuredChat={
-          !desktopSidebar && viewMode === "chat" && supportsRemoteStructured && (Boolean(normalizedChatProvider) || chatStructuredMode)
+          !phoneHome && !desktopSidebar && viewMode === "chat" && supportsRemoteStructured && (Boolean(normalizedChatProvider) || chatStructuredMode)
             ? {
                 label: chatStructuredMode ? "Use terminal chat" : chatStructuredOpening ? "Opening…" : "Use structured chat",
                 disabled: chatStructuredOpening,
@@ -9439,7 +9467,7 @@ export const RemoteHostConnection: React.FC<{
               }
             : undefined
         }
-        onGitAction={canRunGitActions ? setGitAction : undefined}
+        onGitAction={phoneHome ? undefined : canRunGitActions ? setGitAction : undefined}
         onSignOut={isAccountMode ? handleSignOut : undefined}
         connectionLabel={
           accountPreselection
@@ -9483,6 +9511,45 @@ export const RemoteHostConnection: React.FC<{
           if (openSearchHitSession(hit)) setPendingJumpMessageId(hit.messageId);
         }}
         onClose={() => setSearchOpen(false)}
+      />
+
+      <ModelReasoningSheet
+        open={modelSheetOpen}
+        onClose={() => setModelSheetOpen(false)}
+        selectedHarness={
+          (chatStructuredMode && REMOTE_STRUCTURED_PROVIDERS.has(activeStructuredProvider)
+            ? activeStructuredProvider
+            : preferredNewChatProvider) as HarnessId
+        }
+        selectedModelId={preferredModelId}
+        selectedEffort={preferredEffort}
+        selectedPermissionMode={preferredPermissionMode}
+        onSelectHarness={(nextHarness) => {
+          setPreferredNewChatProvider(nextHarness);
+          setPreferredModelId(null);
+          try {
+            localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
+          } catch {
+            // Ignore storage failures.
+          }
+          if (chatStructuredMode && nextHarness !== activeStructuredProvider) {
+            void openRemoteStructuredChat(nextHarness);
+          }
+        }}
+        onSelectModel={(nextHarness, nextModelId) => {
+          setPreferredNewChatProvider(nextHarness);
+          setPreferredModelId(nextModelId);
+          try {
+            localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
+          } catch {
+            // Ignore storage failures.
+          }
+          if (chatStructuredMode && nextHarness !== activeStructuredProvider) {
+            void openRemoteStructuredChat(nextHarness);
+          }
+        }}
+        onSelectEffort={setPreferredEffort}
+        onSelectPermissionMode={setPreferredPermissionMode}
       />
 
       <MobileSheet open={chatPreferencesOpen} onOpenChange={setChatPreferencesOpen} title="Chat preferences" ariaLabel="Chat preferences" testId="remote-chat-preferences-sheet">

@@ -14,6 +14,7 @@ import {
   MessageSquare,
   Palette,
   Plus,
+  Search,
   Server,
   SquareTerminal,
 } from "lucide-react";
@@ -38,6 +39,7 @@ const GIT_ACTIONS: readonly { action: GitLandingAction; icon: typeof GitMerge }[
 export interface MobileOverflowSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onOpenSearch?: () => void;
   onOpenChat?: () => void;
   onOpenTerminal?: () => void;
   onNewTerminal?: () => void;
@@ -68,6 +70,7 @@ export interface MobileOverflowSheetProps {
 export function MobileOverflowSheet({
   open,
   onOpenChange,
+  onOpenSearch,
   onOpenChat,
   onOpenTerminal,
   onNewTerminal,
@@ -104,7 +107,19 @@ export function MobileOverflowSheet({
       ariaLabel="Actions"
       testId="mobile-overflow-sheet"
     >
-      {onOpenChat ? (
+      {onOpenSearch ? (
+        <MobileSheetItem
+          icon={Search}
+          label="Search"
+          onSelect={() => {
+            onOpenSearch();
+            changeOpen(false);
+          }}
+          testId="overflow-action-search"
+        />
+      ) : null}
+
+            {onOpenChat ? (
         <MobileSheetItem
           icon={MessageSquare}
           label="Back to chat"
@@ -223,7 +238,7 @@ export function MobileOverflowSheet({
       {onOpenAppearance ? (
         <MobileSheetItem
           icon={Palette}
-          label="Appearance"
+          label="Settings"
           onSelect={() => {
             onOpenAppearance();
             changeOpen(false);
