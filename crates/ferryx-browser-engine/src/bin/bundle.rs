@@ -72,12 +72,16 @@ fn bundle(
         build_bundle(output, "ferryx_engine", info)?
     };
     // cef writes the executable name as the camera and microphone usage text; macOS shows it
-    // in the permission dialog, so it has to say why.
+    // in the permission dialog, so it has to say why. The engine is an agent application
+    // (LSUIElement): its page windows sit over Ferryx's window, and a regular application would
+    // show its own menu bar and Dock tile whenever a page took a click (F3 todo 36).
     let plist = app.join("Contents").join("Info.plist");
     let text = std::fs::read_to_string(&plist)?;
     let text = set_plist_string(&text, "NSCameraUsageDescription", CAMERA_USAGE)
         .and_then(|text| set_plist_string(&text, "NSMicrophoneUsageDescription", MICROPHONE_USAGE))
         .ok_or("the engine Info.plist lacks the camera or microphone usage key")?;
+    let text = set_plist_true(&text, "LSUIElement")
+        .ok_or("the engine Info.plist has a non-boolean LSUIElement or no top-level dict")?;
     std::fs::write(&plist, text)?;
     Ok(app)
 }
@@ -104,6 +108,25 @@ fn set_plist_string(plist: &str, key: &str, value: &str) -> Option<String> {
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     Some(format!("{}{escaped}{}", &plist[..open], &plist[close..]))
+}
+
+/// Sets the boolean `key` of an XML plist's top-level dict to `<true/>`, adding it when it is
+/// missing. `None` when the key holds something other than a boolean, or there is no dict.
+#[cfg(any(target_os = "macos", test))]
+fn set_plist_true(plist: &str, key: &str) -> Option<String> {
+    let key_tag = format!("<key>{key}</key>");
+    let Some(found) = plist.find(&key_tag) else {
+        let (head, tail) = plist.split_at(plist.rfind("</dict>")?);
+        return Some(format!("{head}\t{key_tag}\n\t<true/>\n{tail}"));
+    };
+    let rest = plist[found + key_tag.len()..].trim_start();
+    let (head, value) = plist.split_at(plist.len() - rest.len());
+    if value.starts_with("<true/>") {
+        Some(plist.to_string())
+    } else {
+        let tail = value.strip_prefix("<false/>")?;
+        Some(format!("{head}<true/>{tail}"))
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -213,5 +236,24 @@ mod tests {
             set_plist_string("<key>A</key><key>B</key><string>x</string>", "A", "y"),
             None
         );
+    }
+
+    #[test]
+    fn the_engine_bundle_is_marked_as_an_agent_application() {
+        let plist = "<plist>\n<dict>\n\t<key>CFBundleName</key>\n\t<string>ferryx_engine</string>\n\t<key>Nested</key>\n\t<dict>\n\t</dict>\n</dict>\n</plist>";
+        let added = set_plist_true(plist, "LSUIElement").expect("added");
+        assert_eq!(
+            added,
+            "<plist>\n<dict>\n\t<key>CFBundleName</key>\n\t<string>ferryx_engine</string>\n\t<key>Nested</key>\n\t<dict>\n\t</dict>\n\t<key>LSUIElement</key>\n\t<true/>\n</dict>\n</plist>"
+        );
+        assert_eq!(set_plist_true(&added, "LSUIElement"), Some(added.clone()));
+        let off = "<dict>\n\t<key>LSUIElement</key>\n\t<false/>\n</dict>";
+        assert_eq!(
+            set_plist_true(off, "LSUIElement").as_deref(),
+            Some("<dict>\n\t<key>LSUIElement</key>\n\t<true/>\n</dict>")
+        );
+        let text = "<dict>\n\t<key>LSUIElement</key>\n\t<string>1</string>\n</dict>";
+        assert_eq!(set_plist_true(text, "LSUIElement"), None);
+        assert_eq!(set_plist_true("<plist/>", "LSUIElement"), None);
     }
 }

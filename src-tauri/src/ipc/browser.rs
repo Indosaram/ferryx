@@ -2337,6 +2337,13 @@ fn cef_event_sink<R: tauri::Runtime>(
                 }
                 return;
             }
+            // Cmd+Q or the Quit item of a macOS engine, an application of its own (F3 todo 36):
+            // Ferryx quits as from its own Quit item, which ends its engines.
+            Event::QuitRequested => {
+                tracing::info!(%profile, "the Chromium engine asked Ferryx to quit");
+                app.exit(0);
+                return;
+            }
             Event::DevtoolsEvent {
                 tab,
                 method,

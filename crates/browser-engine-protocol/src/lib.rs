@@ -777,6 +777,11 @@ pub enum Event {
         tab: String,
         chord: KeyChord,
     },
+    /// The user asked the engine application to quit (Cmd+Q, its menu's Quit, a system quit
+    /// request). The engine serves every tab of a profile and never quits on its own, so Ferryx
+    /// runs its own quit, which ends its engines. Only macOS engines, which are applications of
+    /// their own, send it; an older Ferryx ignores the line.
+    QuitRequested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1836,6 +1841,7 @@ impl Event {
             Self::OsrCursor { tab, cursor } => format!("osr-cursor {tab} {cursor}"),
             Self::OsrCaret { tab, rect } => format!("osr-caret {tab} {}", rect_fields(rect)),
             Self::Accelerator { tab, chord } => format!("accelerator {tab} {}", chord.token()),
+            Self::QuitRequested => "quit-requested".to_string(),
         };
         format!("{EVENT_PREFIX}{body}")
     }
@@ -2139,6 +2145,7 @@ impl Event {
                     chord: KeyChord::parse(parts[1])?,
                 })
             }
+            "quit-requested" => rest.is_empty().then_some(Self::QuitRequested),
             _ => None,
         }
     }
@@ -2507,6 +2514,7 @@ mod tests {
                 tab,
                 reason: ClosedReason::Page,
             },
+            Event::QuitRequested,
         ];
         for event in events {
             assert_eq!(Event::parse(&event.to_line()), Some(event));

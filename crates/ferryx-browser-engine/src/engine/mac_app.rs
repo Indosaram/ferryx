@@ -1,5 +1,11 @@
 //! The NSApplication subclass and delegate CEF needs on macOS (from the cef-rs cefsimple
 //! example). The menu nib gives the engine the standard Edit menu, so copy and paste work.
+//!
+//! The engine runs as an accessory application: its page windows sit over Ferryx's window, and
+//! a regular application would put its own menu bar ("ferryx_engine") and Dock tile in front of
+//! Ferryx whenever a page took a click, and keep Cmd+Q from Ferryx (F3 todo 36). The bundle's
+//! Info.plist says the same (`LSUIElement`, `bin/bundle.rs`); `setup_application` also sets
+//! the policy, so an engine started from an older bundle layout behaves the same.
 
 use cef::application_mac::{CefAppProtocol, CrAppControlProtocol, CrAppProtocol};
 use objc2::{
@@ -10,8 +16,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApp, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSEvent,
-    NSUserInterfaceValidations, NSValidatedUserInterfaceItem,
+    NSApp, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSEvent, NSUserInterfaceValidations, NSValidatedUserInterfaceItem,
 };
 use objc2_foundation::{NSBundle, NSObjectNSThreadPerformAdditions, ns_string};
 use std::{cell::Cell, ptr};
@@ -119,10 +125,13 @@ define_class!(
             }
         }
 
-        /// Cmd+Q and the Dock's Quit reach here. The engine serves every tab of a profile, so it
-        /// does not quit on its own: Ferryx ends it by closing stdin.
+        /// Cmd+Q, the menu's Quit and a system quit request reach here. The engine serves every
+        /// tab of a profile, so it does not quit on its own: it asks Ferryx to quit, and Ferryx
+        /// ends it by closing stdin.
         #[unsafe(method(terminate:))]
-        unsafe fn terminate(&self, _sender: &AnyObject) {}
+        unsafe fn terminate(&self, _sender: Option<&AnyObject>) {
+            super::emit(ferryx_browser_engine_protocol::Event::QuitRequested);
+        }
     }
 
     unsafe impl CrAppControlProtocol for EngineApplication {
@@ -158,7 +167,11 @@ impl EngineApplication {
 pub fn setup_application() {
     // Initialize the EngineApplication instance.
     // SAFETY: mtm ensures that here is the main thread.
-    let _ = EngineApplication::shared_application();
+    let app = EngineApplication::shared_application();
+    // Before any window exists: no menu bar and no Dock tile of the engine's own.
+    if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
+        eprintln!("ferryx-engine: could not make the engine an accessory application");
+    }
 
     // If there was an invocation to NSApp prior to here,
     // then the NSApp will not be a EngineApplication.
