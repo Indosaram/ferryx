@@ -19,6 +19,7 @@ import {
 } from '../lib/perf-fixture.mjs';
 import {
   HIBERNATE_DELAY_ENV,
+  HIBERNATE_SETTLE_BUFFER_S,
   Sampler,
   defaultBin,
   desktopEntryScripts,
@@ -149,6 +150,49 @@ describe('parseGateArgs', () => {
     const [stderr, code] = await Promise.all([new Response(cli.stderr).text(), cli.exited]);
     expect(code).toBe(2);
     expect(stderr).toContain('GUARD --compare baseline is not comparable');
+  });
+
+  test('--gates wave2: accepted for every scenario; idle and busy need the post-Wave-1 baseline', () => {
+    const base = (scenario) => [scenario, '--daemon-bin', daemon, '--out', '/tmp/o', '--gates', 'wave2'];
+    expect(parseGateArgs([...base('gui'), '--sessions', '12', '--minutes', '3'], {})).toMatchObject({ gates: 'wave2', sessions: 12, minutes: 3, compare: null });
+    expect(parseGateArgs([...base('gui'), '--compare', 'b.json'], {}).gates).toBe('wave2');
+    for (const scenario of ['idle', 'busy']) {
+      expect(() => parseGateArgs(base(scenario), {})).toThrow(new RegExp(`--gates wave2 ${scenario} needs --compare`));
+      expect(parseGateArgs([...base(scenario), '--compare', 'b.json'], {}).gates).toBe('wave2');
+    }
+    // The Wave-1 default is unchanged: --compare alone still means --gates is.
+    expect(parseGateArgs(['busy', '--daemon-bin', daemon, '--out', '/tmp/o', '--compare', 'b.json'], {}).gates).toBe('is');
+    expect(() => parseGateArgs(['gui', '--daemon-bin', daemon, '--out', '/tmp/o', '--gates', 'wave3'], {})).toThrow(/--gates accepts "is", "wave2" or "none"/);
+  });
+
+  test('--gui-cycle-tabs: the hidden settle outlasts --gui-hibernate-delay-s by the 15 s buffer', () => {
+    const base = ['gui', '--daemon-bin', daemon, '--out', '/tmp/o', '--gui-cycle-tabs'];
+    expect(HIBERNATE_SETTLE_BUFFER_S).toBe(15);
+    // A defaulted settle is raised to delay + 15 when the default is too short, and noted.
+    expect(parseGateArgs([...base, '--gui-hibernate-delay-s', '120'], {})).toMatchObject({ guiHiddenSettleS: 135, guiHiddenSettleRaisedFrom: 75 });
+    expect(parseGateArgs([...base, '--gui-hibernate-delay-s', '60'], {})).toMatchObject({ guiHiddenSettleS: 75, guiHiddenSettleRaisedFrom: null });
+    expect(parseGateArgs([...base, '--gui-hibernate-delay-s', '61'], {})).toMatchObject({ guiHiddenSettleS: 76, guiHiddenSettleRaisedFrom: 75 });
+    expect(parseGateArgs([...base, '--gui-hibernate-delay-s', '0'], {}).guiHiddenSettleS).toBe(75);
+    // An explicit settle long enough is kept as given; a shorter one is refused, never raised behind the caller's back.
+    expect(parseGateArgs([...base, '--gui-hibernate-delay-s', '120', '--gui-hidden-settle-s', '135'], {})).toMatchObject({ guiHiddenSettleS: 135, guiHiddenSettleRaisedFrom: null });
+    expect(parseGateArgs([...base, '--gui-hidden-settle-s', '200', '--gui-hibernate-delay-s', '30'], {}).guiHiddenSettleS).toBe(200);
+    expect(() => parseGateArgs([...base, '--gui-hibernate-delay-s', '120', '--gui-hidden-settle-s', '134'], {}))
+      .toThrow(/--gui-hidden-settle-s 134 must be >= --gui-hibernate-delay-s 120 \+ 15/);
+    expect(() => parseGateArgs([...base, '--gui-hidden-settle-s', '10', '--gui-hibernate-delay-s', '0'], {})).toThrow(GuardError);
+    // Without a delay, or without --gui-cycle-tabs (no hidden settle runs), nothing changes.
+    expect(parseGateArgs([...base, '--gui-hidden-settle-s', '10'], {}).guiHiddenSettleS).toBe(10);
+    expect(parseGateArgs(['gui', '--daemon-bin', daemon, '--out', '/tmp/o', '--gui-hibernate-delay-s', '120'], {}))
+      .toMatchObject({ guiHiddenSettleS: 75, guiHiddenSettleRaisedFrom: null });
+  });
+
+  test('a hidden settle shorter than the hibernation delay exits 2 from the CLI before anything is spawned', async () => {
+    const cli = Bun.spawn([
+      process.execPath, path.join(import.meta.dir, 'perf-gate.mjs'), 'gui', '--daemon-bin', daemon, '--out', path.join(dir, 'out'),
+      '--gui-cycle-tabs', '--gui-hibernate-delay-s', '90', '--gui-hidden-settle-s', '60',
+    ], { stdout: 'pipe', stderr: 'pipe' });
+    const [stderr, code] = await Promise.all([new Response(cli.stderr).text(), cli.exited]);
+    expect(code).toBe(2);
+    expect(stderr).toContain('GUARD --gui-hidden-settle-s 60 must be >= --gui-hibernate-delay-s 90 + 15');
   });
 
   afterAll(() => rmSync(dir, { recursive: true, force: true }));

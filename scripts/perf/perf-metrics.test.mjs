@@ -8,6 +8,7 @@ import {
   GATE_ROWS,
   METRICS,
   REGRESS_FLOORS,
+  WAVE2_GATE_ROWS,
   WEBVIEW_METRICS,
   aggregateWebviewSample,
   baselineMismatches,
@@ -17,7 +18,9 @@ import {
   decideVerdict,
   descendantsOf,
   evaluateIsGates,
+  evaluateWave2Gates,
   formatRegression,
+  isRegression,
   isWebviewExempt,
   isWebviewProcessName,
   parseLinuxProcRow,
@@ -418,6 +421,219 @@ describe('verdict and exit codes', () => {
   test('no compare, no gates or only skipped gates pass', () => {
     expect(decideVerdict({}).exitCode).toBe(0);
     expect(decideVerdict({ comparison: { ok: true }, gates: [pass, skipped] }).exitCode).toBe(0);
+  });
+});
+
+describe('--gates wave2', () => {
+  const host = { ...result().processes.daemon };
+  const byGate = (gates) => Object.fromEntries(gates.map((gate) => [gate.gate, gate.status]));
+  // The CLI's own verdict path: schema problems, --compare and the wave-2 rows.
+  const verdict = (run, baseline = null) => decideVerdict({
+    problems: blockingProblems(validateResult(run)),
+    comparison: baseline ? compareResults(run, baseline) : null,
+    gates: evaluateWave2Gates(run, baseline),
+  });
+
+  const busy = (daemon = {}, overrides = {}) => result({
+    scenario: 'busy',
+    platform: 'linux-x64',
+    outBytes: 50 * MIB,
+    params: { sessions: 50, minutes: 3, bytesPerTick: 12288, keeper: 'off' },
+    processes: { daemon: { ...host, cpuSecPerMiBOut: 0.5, footprintMiBP50: 200, footprintMiBMax: 220, wakeupsPerSec: 50, ...daemon } },
+    ...overrides,
+  });
+  const busyBaseline = busy();
+
+  const webview = (overrides = {}) => ({ cpuPctAvg: 3, cpuSecPerMiBOut: null, threadsMax: 40, footprintMiBP50: 100, footprintMiBMax: 120, rssBytes: 180 * MIB, processCount: 2, ...overrides });
+  const gui = (platform, overrides = {}) => result({
+    scenario: 'gui',
+    platform,
+    params: { sessions: 12, minutes: 3, bytesPerTick: 0, keeper: 'off' },
+    processes: {
+      daemon: { ...host },
+      gui: { ...host },
+      webview: platform.startsWith('darwin') ? webviewUnsupported() : webview(),
+    },
+    hibernatedCount: 10,
+    ...overrides,
+  });
+  const hibernationGate = (gates) => gates.find((gate) => gate.gate === 'W2 gui hibernatedCount > 0');
+  const webviewGate = (gates) => gates.find((gate) => gate.gate.startsWith('W2 gui webview'));
+
+  test('rows: idle 20 x 3 min, busy 50 x 3 min, gui 12 x 3 min; the Wave-1 rows are untouched', () => {
+    expect(WAVE2_GATE_ROWS).toEqual({
+      idle: { sessions: 20, minutes: 3 },
+      busy: { sessions: 50, minutes: 3 },
+      gui: { sessions: 12, minutes: 3 },
+    });
+    expect(GATE_ROWS).toEqual({ idle: { sessions: 20, minutes: 10 }, busy: { sessions: 50, minutes: 10 }, gui: { sessions: 50 } });
+    // A wave-2 sized busy run is still judged by the Wave-1 rows under --gates is, unchanged.
+    expect(evaluateIsGates(busy(), busyBaseline).map((gate) => gate.gate)).toEqual([
+      'IS-2 daemon+keeper cpuSecPerMiBOut <= 60% of baseline',
+      'IS-3 daemon+keeper footprintMiBMax <= 70% of baseline',
+    ]);
+  });
+
+  test('happy busy: >= 25% less daemon P50 footprint with cheaper cpu and fewer wakeups exits 0', () => {
+    const run = busy({ footprintMiBP50: 140, footprintMiBMax: 150, cpuSecPerMiBOut: 0.4, wakeupsPerSec: 40 });
+    expect(byGate(evaluateWave2Gates(run, busyBaseline))).toEqual({
+      'W2 busy daemon.footprintMiBP50 <= 75% of baseline': 'pass',
+      'W2 busy daemon.cpuSecPerMiBOut not regressed': 'pass',
+      'W2 busy daemon.wakeupsPerSec not regressed': 'pass',
+    });
+    expect(verdict(run, busyBaseline)).toEqual({ exitCode: EXIT.pass, verdict: 'pass' });
+    // Exactly 25% less is the target, not a miss.
+    expect(evaluateWave2Gates(busy({ footprintMiBP50: 150, footprintMiBMax: 150 }), busyBaseline)[0].status).toBe('pass');
+  });
+
+  test('failure busy: a P50 footprint reduction under 25% fails the gate (exit 1)', () => {
+    const run = busy({ footprintMiBP50: 160, footprintMiBMax: 170, cpuSecPerMiBOut: 0.4, wakeupsPerSec: 40 });
+    const [footprint] = evaluateWave2Gates(run, busyBaseline);
+    expect(footprint).toMatchObject({ status: 'fail', detail: '160 vs baseline 200' });
+    expect(verdict(run, busyBaseline)).toEqual({ exitCode: EXIT.regressed, verdict: 'regressed' });
+    // No reduction at all fails too; the Wave-1 compare alone would have passed it.
+    expect(compareResults(busy(), busyBaseline).ok).toBe(true);
+    expect(verdict(busy(), busyBaseline).exitCode).toBe(EXIT.regressed);
+  });
+
+  test('failure busy: a cpu-per-MiB or wakeup regression fails even with the footprint target met', () => {
+    const slim = { footprintMiBP50: 140, footprintMiBMax: 150 };
+    const cpu = evaluateWave2Gates(busy({ ...slim, cpuSecPerMiBOut: 0.6 }), busyBaseline);
+    expect(byGate(cpu)['W2 busy daemon.cpuSecPerMiBOut not regressed']).toBe('fail');
+    const wake = evaluateWave2Gates(busy({ ...slim, wakeupsPerSec: 60 }), busyBaseline);
+    expect(byGate(wake)['W2 busy daemon.wakeupsPerSec not regressed']).toBe('fail');
+    expect(decideVerdict({ gates: wake }).exitCode).toBe(EXIT.regressed);
+    // Inside --max-regress and the wakeup slack is noise, not a regression.
+    expect(byGate(evaluateWave2Gates(busy({ ...slim, wakeupsPerSec: 51.5 }), busyBaseline))['W2 busy daemon.wakeupsPerSec not regressed']).toBe('pass');
+    expect(isRegression('wakeupsPerSec', 50, 51.5)).toBe(false);
+    expect(isRegression('cpuSecPerMiBOut', 0.5, 0.6)).toBe(true);
+    expect(isRegression('childForks', 0, 2)).toBe(false);
+    expect(isRegression('childForks', 0, 3)).toBe(true);
+  });
+
+  test('busy without a baseline, or with a baseline missing the metric, is UNVERIFIED (exit 4), never a pass', () => {
+    const run = busy({ footprintMiBP50: 140, footprintMiBMax: 150 });
+    const gates = evaluateWave2Gates(run, null);
+    expect(gates.map((gate) => gate.status)).toEqual(['unverified', 'unverified', 'unverified']);
+    expect(gates[0].detail).toContain('needs --compare');
+    expect(decideVerdict({ gates }).exitCode).toBe(EXIT.unverified);
+    const blind = busy();
+    blind.processes.daemon.footprintMiBP50 = null;
+    expect(evaluateWave2Gates(run, blind)[0]).toMatchObject({ status: 'unverified', detail: '140 vs baseline null: not measured in both' });
+  });
+
+  test('a run smaller than its wave-2 row is unverified, never pass or fail', () => {
+    const small = busy({ footprintMiBP50: 160 }, { params: { sessions: 50, minutes: 2, bytesPerTick: 12288, keeper: 'off' } });
+    const gates = evaluateWave2Gates(small, busyBaseline);
+    expect(gates.every((gate) => gate.status === 'unverified')).toBe(true);
+    expect(gates[0].detail).toContain('minutes >= 3 (got 2)');
+    const fewPanes = gui('linux-x64', { params: { sessions: 4, minutes: 3, bytesPerTick: 0, keeper: 'off' } });
+    expect(hibernationGate(evaluateWave2Gates(fewPanes)).detail).toContain('sessions >= 12 (got 4)');
+  });
+
+  test('happy gui: hibernated panes and a measured Linux/Windows webview or the macOS exemption exit 0', () => {
+    for (const platform of ['linux-x64', 'win32-x64', 'darwin-arm64']) {
+      const run = gui(platform);
+      const gates = evaluateWave2Gates(run);
+      expect(hibernationGate(gates)).toMatchObject({ status: 'pass', detail: '10' });
+      expect(webviewGate(gates).status).toBe('pass');
+      expect(verdict(run)).toEqual({ exitCode: EXIT.pass, verdict: 'pass' });
+    }
+    expect(webviewGate(evaluateWave2Gates(gui('darwin-arm64'))).detail).toBe('platformUnsupported macos-xpc');
+  });
+
+  test('gui webview is judged on the metrics it records; it has no wakeups or childForks', () => {
+    const run = gui('linux-x64');
+    expect(run.processes.webview).not.toHaveProperty('wakeupsPerSec');
+    expect(run.processes.webview).not.toHaveProperty('childForks');
+    expect(webviewGate(evaluateWave2Gates(run)).status).toBe('pass');
+    // A busy gui run must also report the webview's cpu per MiB.
+    const busyGui = gui('linux-x64', { outBytes: MIB });
+    for (const role of ['daemon', 'gui']) busyGui.processes[role].cpuSecPerMiBOut = 0.2;
+    expect(webviewGate(evaluateWave2Gates(busyGui))).toMatchObject({ status: 'unverified', detail: 'null: cpuSecPerMiBOut' });
+    busyGui.processes.webview.cpuSecPerMiBOut = 0.3;
+    expect(webviewGate(evaluateWave2Gates(busyGui)).status).toBe('pass');
+  });
+
+  test('failure gui: hibernatedCount 0, null or missing is UNVERIFIED (exit 4), never a pass', () => {
+    for (const platform of ['linux-x64', 'darwin-arm64']) {
+      for (const count of [0, null, undefined]) {
+        const run = gui(platform, { hibernatedCount: count });
+        if (count === undefined) delete run.hibernatedCount;
+        const gate = hibernationGate(evaluateWave2Gates(run));
+        expect(gate.status).toBe('unverified');
+        expect(gate.detail).toMatch(count === 0 ? /^0: no hidden pane hibernated/ : /^null: not reported/);
+        expect(verdict(run)).toEqual({ exitCode: EXIT.unverified, verdict: 'unverified' });
+      }
+    }
+    // Wave-1 never asked for hibernation: the same run passes --gates is.
+    expect(evaluateIsGates(gui('linux-x64', { hibernatedCount: 0 })).every((gate) => gate.status === 'skipped')).toBe(true);
+  });
+
+  test('failure gui: a missing, empty or borrowed-exemption webview off macOS is UNVERIFIED (exit 4)', () => {
+    for (const platform of ['linux-x64', 'win32-x64']) {
+      const missing = gui(platform);
+      delete missing.processes.webview;
+      expect(webviewGate(evaluateWave2Gates(missing))).toMatchObject({ status: 'unverified', detail: 'processes.webview missing' });
+      expect(verdict(missing).exitCode).toBe(EXIT.unverified);
+      // Even with the schema problems out of the way, the gate alone is unverified.
+      expect(decideVerdict({ gates: evaluateWave2Gates(missing) }).exitCode).toBe(EXIT.unverified);
+
+      const empty = gui(platform);
+      empty.processes.webview = summarizeWebview({ samples: [] });
+      expect(webviewGate(evaluateWave2Gates(empty)).status).toBe('unverified');
+      expect(decideVerdict({ gates: evaluateWave2Gates(empty) }).exitCode).toBe(EXIT.unverified);
+
+      const none = gui(platform);
+      none.processes.webview.processCount = 0;
+      expect(webviewGate(evaluateWave2Gates(none))).toMatchObject({ status: 'unverified', detail: 'processCount 0' });
+
+      const borrowed = gui(platform);
+      borrowed.processes.webview = webviewUnsupported();
+      expect(webviewGate(evaluateWave2Gates(borrowed)).detail).toContain(`is not an exemption on ${platform}`);
+      expect(decideVerdict({ gates: evaluateWave2Gates(borrowed) }).exitCode).toBe(EXIT.unverified);
+    }
+    // macOS without the exemption (or with a silent 0 under it) is unverified as well.
+    const bare = gui('darwin-arm64');
+    delete bare.processes.webview;
+    expect(webviewGate(evaluateWave2Gates(bare)).status).toBe('unverified');
+    const silentZero = gui('darwin-arm64');
+    silentZero.processes.webview.rssBytes = 0;
+    expect(webviewGate(evaluateWave2Gates(silentZero)).status).toBe('unverified');
+  });
+
+  test('gui initialDesktopChunkBytes: judged against the baseline when both carry one, else skipped', () => {
+    const chunkGate = (run, baseline) => evaluateWave2Gates(run, baseline).find((gate) => gate.gate.includes('initialDesktopChunkBytes'));
+    const baseline = gui('linux-x64', { initialDesktopChunkBytes: 900_000 });
+    expect(chunkGate(gui('linux-x64'), baseline).status).toBe('skipped');
+    expect(chunkGate(gui('linux-x64', { initialDesktopChunkBytes: 400_000 }), null).status).toBe('skipped');
+    expect(chunkGate(gui('linux-x64', { initialDesktopChunkBytes: 400_000 }), baseline)).toMatchObject({ status: 'pass', detail: '400000 vs baseline 900000' });
+    const heavier = gui('linux-x64', { initialDesktopChunkBytes: 950_000 });
+    expect(chunkGate(heavier, baseline).status).toBe('fail');
+    expect(verdict(heavier, baseline).exitCode).toBe(EXIT.regressed);
+    // A regression outranks a vacuous hibernation row.
+    expect(verdict(gui('linux-x64', { initialDesktopChunkBytes: 950_000, hibernatedCount: 0 }), baseline).exitCode).toBe(EXIT.regressed);
+  });
+
+  test('idle: valid metrics and no regression against the baseline exit 0; no baseline is UNVERIFIED', () => {
+    const idle = (daemon = {}) => result({
+      platform: 'linux-x64', params: { sessions: 20, minutes: 3, bytesPerTick: 0, keeper: 'off' }, processes: { daemon: { ...host, ...daemon } },
+    });
+    const baseline = idle();
+    const gates = evaluateWave2Gates(idle({ wakeupsPerSec: 4, footprintMiBP50: 40 }), baseline);
+    expect(byGate(gates)).toEqual({
+      'W2 idle process metrics valid': 'pass',
+      'W2 idle daemon.cpuPctAvg not regressed': 'pass',
+      'W2 idle daemon.footprintMiBP50 not regressed': 'pass',
+      'W2 idle daemon.wakeupsPerSec not regressed': 'pass',
+      'W2 idle daemon.childForks not regressed': 'pass',
+    });
+    expect(verdict(idle({ wakeupsPerSec: 4 }), baseline)).toEqual({ exitCode: EXIT.pass, verdict: 'pass' });
+    expect(byGate(evaluateWave2Gates(idle({ wakeupsPerSec: 20 }), baseline))['W2 idle daemon.wakeupsPerSec not regressed']).toBe('fail');
+    expect(decideVerdict({ gates: evaluateWave2Gates(idle(), null) }).exitCode).toBe(EXIT.unverified);
+    const nulled = evaluateWave2Gates(idle({ threadsMax: null }), baseline);
+    expect(nulled[0]).toMatchObject({ status: 'unverified', detail: 'null: daemon.threadsMax' });
+    expect(evaluateWave2Gates(result({ processes: {} }), baseline)[0]).toMatchObject({ status: 'unverified', detail: 'no processes measured' });
   });
 });
 

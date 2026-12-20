@@ -546,7 +546,6 @@ export function compareResults(current, baseline, maxRegressPct = DEFAULT_MAX_RE
   const regressions = [];
   const checked = [];
   const skipped = [];
-  const limit = 1 + maxRegressPct / 100;
   const judge = (name, metric, before, after) => {
     if (before === null || before === undefined) return;
     if (after === null || after === undefined) {
@@ -556,8 +555,7 @@ export function compareResults(current, baseline, maxRegressPct = DEFAULT_MAX_RE
     const pct = before === 0 ? (after === 0 ? 0 : Infinity) : ((after - before) / before) * 100;
     const floor = REGRESS_FLOORS[metric] ?? 0;
     checked.push({ name, baseline: before, current: after, pct, floor });
-    const regressed = (before === 0 ? after > 0 : after > before * limit) && after - before > floor;
-    if (regressed) regressions.push({ name, baseline: before, current: after, pct, floor, reason: 'regressed' });
+    if (isRegression(metric, before, after, maxRegressPct)) regressions.push({ name, baseline: before, current: after, pct, floor, reason: 'regressed' });
   };
   const baselineWebview = baseline.processes?.[WEBVIEW_ROLE];
   const webviewExempt = isWebviewExempt(current.platform, current.processes?.[WEBVIEW_ROLE])
@@ -574,6 +572,15 @@ export function compareResults(current, baseline, maxRegressPct = DEFAULT_MAX_RE
   }
   judge('tunnelSidecarWrites', 'tunnelSidecarWrites', baseline.tunnelSidecarWrites, current.tunnelSidecarWrites);
   return { ok: regressions.length === 0, regressions, checked, skipped, maxRegressPct };
+}
+
+/**
+ * The `--compare` rule for one lower-is-better metric: `after` is worse than `before` by more
+ * than `maxRegressPct` percent and by more than the metric's REGRESS_FLOORS slack.
+ */
+export function isRegression(metric, before, after, maxRegressPct = DEFAULT_MAX_REGRESS_PCT) {
+  const floor = REGRESS_FLOORS[metric] ?? 0;
+  return (before === 0 ? after > 0 : after > before * (1 + maxRegressPct / 100)) && after - before > floor;
 }
 
 /**
@@ -699,9 +706,100 @@ export function evaluateIsGates(result, baseline = null) {
 }
 
 /**
+ * The wave-2 rows (`--gates wave2`, plan cpu-mem-optimization-wave2-20261220), judged against a
+ * post-Wave-1 baseline measured on the same host and build profile:
+ *   W2 busy: daemon footprintMiBP50 <= 75% of baseline (>= 25% less); daemon cpuSecPerMiBOut and
+ *            wakeupsPerSec not regressed (isRegression: worse by > max-regress % and its slack)
+ *   W2 gui:  hibernatedCount > 0 (--gui-cycle-tabs --gui-show-check: the QA `memory` receipt);
+ *            the webview role measured on Linux/Windows (only the metrics it records, never
+ *            wakeups/childForks) or the macos-xpc exemption on macOS; initialDesktopChunkBytes
+ *            <= the baseline's when both runs carry one (the baseline is the budget)
+ *   W2 idle: every role's required metrics present; daemon cpuPctAvg, footprintMiBP50,
+ *            wakeupsPerSec and childForks not regressed
+ * The targets are relative, so a busy/idle row with no baseline is unverified, never skipped. A
+ * vacuous gui run (no pane hibernated, hibernatedCount not reported, webview not measured off
+ * macOS) is unverified, never a pass. A run smaller than its row is unverified as in GATE_ROWS.
+ * The Wave-1 rows (GATE_ROWS, evaluateIsGates) are separate and unchanged.
+ */
+export const WAVE2_GATE_ROWS = Object.freeze({
+  idle: { sessions: 20, minutes: 3 },
+  busy: { sessions: 50, minutes: 3 },
+  gui: { sessions: 12, minutes: 3 },
+});
+/** The busy daemon's P50 footprint must be at most this fraction of the baseline's. */
+export const WAVE2_FOOTPRINT_LIMIT = 0.75;
+
+export function evaluateWave2Gates(result, baseline = null, { maxRegressPct = DEFAULT_MAX_REGRESS_PCT } = {}) {
+  const gates = [];
+  const missing = shortfall(result.params ?? {}, WAVE2_GATE_ROWS[result.scenario] ?? {});
+  const add = (gate, status, detail) => {
+    if (status !== 'skipped' && missing.length > 0) {
+      gates.push({ gate, status: 'unverified', detail: `${detail}; run smaller than the row: ${missing.join(', ')}` });
+    } else gates.push({ gate, status, detail });
+  };
+  const value = (run, role, metric) => run?.processes?.[role]?.[metric] ?? null;
+  const notRegressed = (role, metric) => {
+    const gate = `W2 ${result.scenario} ${role}.${metric} not regressed`;
+    if (!baseline) return add(gate, 'unverified', 'needs --compare <post-Wave-1 baseline.json>');
+    const before = value(baseline, role, metric);
+    const now = value(result, role, metric);
+    if (!Number.isFinite(before) || !Number.isFinite(now)) return add(gate, 'unverified', `${now} vs baseline ${before}: not measured in both`);
+    add(gate, isRegression(metric, before, now, maxRegressPct) ? 'fail' : 'pass', `${now} vs baseline ${before}`);
+  };
+  if (result.scenario === 'busy') {
+    const gate = `W2 busy daemon.footprintMiBP50 <= ${WAVE2_FOOTPRINT_LIMIT * 100}% of baseline`;
+    const before = value(baseline, 'daemon', 'footprintMiBP50');
+    const now = value(result, 'daemon', 'footprintMiBP50');
+    if (!baseline) add(gate, 'unverified', 'needs --compare <post-Wave-1 busy baseline.json>');
+    else if (!Number.isFinite(before) || !Number.isFinite(now)) add(gate, 'unverified', `${now} vs baseline ${before}: not measured in both`);
+    else add(gate, now <= before * WAVE2_FOOTPRINT_LIMIT ? 'pass' : 'fail', `${now} vs baseline ${before}`);
+    notRegressed('daemon', 'cpuSecPerMiBOut');
+    notRegressed('daemon', 'wakeupsPerSec');
+  } else if (result.scenario === 'idle') {
+    const roles = Object.entries(result.processes ?? {});
+    const absent = roles.flatMap(([role, metrics]) => requiredMetrics(result.outBytes ?? 0, role)
+      .filter((metric) => !Number.isFinite(metrics?.[metric]))
+      .map((metric) => `${role}.${metric}`));
+    if (roles.length === 0) add('W2 idle process metrics valid', 'unverified', 'no processes measured');
+    else add('W2 idle process metrics valid', absent.length === 0 ? 'pass' : 'unverified', absent.length === 0 ? roles.map(([role]) => role).join(', ') : `null: ${absent.join(', ')}`);
+    for (const metric of ['cpuPctAvg', 'footprintMiBP50', 'wakeupsPerSec', 'childForks']) notRegressed('daemon', metric);
+  } else if (result.scenario === 'gui') {
+    const count = result.hibernatedCount;
+    if (Number.isInteger(count) && count > 0) add('W2 gui hibernatedCount > 0', 'pass', `${count}`);
+    else if (count === 0) add('W2 gui hibernatedCount > 0', 'unverified', '0: no hidden pane hibernated in the window, the run proves nothing');
+    else add('W2 gui hibernatedCount > 0', 'unverified', `${count ?? null}: not reported (needs a local-split-qa GUI with --gui-cycle-tabs --gui-show-check --gui-shown-output-lines N)`);
+
+    const webviewGate = 'W2 gui webview measured (macOS: macos-xpc exemption)';
+    const webview = result.processes?.[WEBVIEW_ROLE];
+    if (!webview) add(webviewGate, 'unverified', `processes.${WEBVIEW_ROLE} missing`);
+    else if (webview.platformUnsupported !== undefined) {
+      const exempt = isWebviewExempt(result.platform, webview) && WEBVIEW_METRICS.every((metric) => webview[metric] === null);
+      add(webviewGate, exempt ? 'pass' : 'unverified', exempt
+        ? `platformUnsupported ${WEBVIEW_UNSUPPORTED_MACOS}`
+        : `platformUnsupported ${JSON.stringify(webview.platformUnsupported)} is not an exemption on ${result.platform}`);
+    } else {
+      const absent = requiredMetrics(result.outBytes ?? 0, WEBVIEW_ROLE).filter((metric) => !Number.isFinite(webview[metric]));
+      if (absent.length > 0) add(webviewGate, 'unverified', `null: ${absent.join(', ')}`);
+      else if (!(webview.processCount > 0)) add(webviewGate, 'unverified', `processCount ${webview.processCount}`);
+      else add(webviewGate, 'pass', `processCount ${webview.processCount}, rssBytes ${webview.rssBytes}, footprintMiBP50 ${webview.footprintMiBP50}`);
+    }
+
+    const chunkGate = 'W2 gui initialDesktopChunkBytes <= baseline';
+    const chunk = result.initialDesktopChunkBytes;
+    const budget = baseline?.initialDesktopChunkBytes;
+    if (!Number.isFinite(chunk)) add(chunkGate, 'skipped', 'not measured (needs --gui-serve-dist)');
+    else if (!Number.isFinite(budget)) add(chunkGate, 'skipped', `${chunk}: no budget, the baseline carries no initialDesktopChunkBytes`);
+    else add(chunkGate, chunk <= budget ? 'pass' : 'fail', `${chunk} vs baseline ${budget}`);
+  }
+  return gates;
+}
+
+/**
  * Exit code and verdict of a run that completed its sampling window. A null required metric is
  * unverified (4) before anything else; a regression or a failed gate is 1; a gate the run was too
- * small to evaluate is unverified (4); otherwise pass (0).
+ * small to evaluate is unverified (4); otherwise pass (0). The gates are either profile's
+ * (evaluateIsGates or evaluateWave2Gates): a vacuous wave-2 gui row is an unverified gate, so it
+ * exits 4 unless something regressed.
  */
 export function decideVerdict({ problems = [], comparison = null, gates = null }) {
   if (problems.length > 0) return { exitCode: EXIT.unverified, verdict: 'unverified' };
