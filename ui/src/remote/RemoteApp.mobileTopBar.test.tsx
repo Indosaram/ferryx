@@ -112,7 +112,8 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
     render(<RemoteApp />);
 
     await screen.findByTestId("mobile-top-bar");
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByTestId("overflow-action-open-terminal"));
 
     expect(await screen.findByTestId("remote-terminal")).toBeInTheDocument();
     expect(screen.queryByTestId("remote-terminal-back")).not.toBeInTheDocument();
@@ -239,7 +240,8 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
     await screen.findByTestId("mobile-top-bar");
     expect(screen.queryByTestId("remote-terminal-tab-strip")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByTestId("overflow-action-open-terminal"));
     expect(await screen.findByTestId("remote-terminal-tab-strip")).toBeInTheDocument();
   });
 
@@ -259,13 +261,14 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
 
     render(<RemoteApp />);
     await screen.findByTestId("mobile-top-bar");
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByTestId("overflow-action-open-terminal"));
     await screen.findByTestId("remote-terminal");
 
     fireEvent.click(screen.getByRole("button", { name: /sessions/i }));
     fireEvent.click(await screen.findByTestId(`session-switcher-tab-${tabId}`));
 
-    expect(screen.getByTestId(`remote-view-mode-${lands}`)).toHaveAttribute("aria-pressed", "true");
+    expect(await screen.findByTestId("remote-terminal")).toBeInTheDocument();
   });
 
   it("renders desktop global header and omits mobile-top-bar when matchMedia matches:true", async () => {

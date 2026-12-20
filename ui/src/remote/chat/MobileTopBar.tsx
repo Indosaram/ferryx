@@ -1,13 +1,14 @@
 import { useId } from "react";
-import { ChevronLeft, Ellipsis, MessageSquare, Server, SquareTerminal } from "lucide-react";
+import { ChevronLeft, Ellipsis, MessageSquare, Server } from "lucide-react";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
 
 /**
  * The phone top bar (plan task 3): a left context island, the two-line title group and a
  * right control island - the structure of paseo compact-header.tsx:43-140 drawn in Ferryx
- * chat tokens. Purely presentational: the owner feeds every value and callback, and keeps
- * both view-mode buttons mounted in either mode so the compact layout contract holds.
+ * chat tokens. Chat is always the default view on phones, so Terminal lives in the overflow
+ * ("More actions") menu; the top bar shows a compact "Back to chat" control only when the
+ * user has explicitly opened another surface (Terminal, Browser, or Mail).
  */
 
 // Every control is a 44x44 target; the visible chip inside it stays 32px.
@@ -205,40 +206,18 @@ export function MobileTopBar({
               </button>
             ) : null}
 
-            <div role="group" aria-label="View" className="flex">
+            {viewMode !== "chat" ? (
               <button
                 type="button"
                 data-testid="remote-view-mode-chat"
-                title="Chat"
-                aria-pressed={viewMode === "chat"}
+                aria-label="Back to chat"
+                title="Back to chat"
                 onClick={() => onViewModeChange("chat")}
-                className={cn(
-                  ICON_BUTTON,
-                  viewMode === "chat"
-                    ? "bg-chat-surface-hover text-chat-foreground"
-                    : "text-chat-foreground-secondary"
-                )}
+                className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground")}
               >
                 <MessageSquare aria-hidden="true" className="size-4" />
-                <span className="sr-only">Chat</span>
               </button>
-              <button
-                type="button"
-                data-testid="remote-view-mode-terminal"
-                title="Terminal"
-                aria-pressed={viewMode === "terminal"}
-                onClick={() => onViewModeChange("terminal")}
-                className={cn(
-                  ICON_BUTTON,
-                  viewMode === "terminal"
-                    ? "bg-chat-surface-hover text-chat-foreground"
-                    : "text-chat-foreground-secondary"
-                )}
-              >
-                <SquareTerminal aria-hidden="true" className="size-4" />
-                <span className="sr-only">Terminal</span>
-              </button>
-            </div>
+            ) : null}
 
             <button
               type="button"

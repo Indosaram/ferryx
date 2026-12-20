@@ -9003,10 +9003,10 @@ export const RemoteHostConnection: React.FC<{
             />
           ) : viewMode === "chat" ? renderLazy(
             <div className="flex-1 flex flex-col min-h-0 bg-chat-screen overflow-hidden">
-              {/* A phone draws this bar only while there is a choice to make (or a refusal to
-                  read); switching an agent pane between its transcript and a structured session
-                  lives in the Actions sheet, so a live conversation keeps the whole screen. */}
-              {supportsRemoteStructured && (desktopSidebar || chatStructuredError !== null || (!normalizedChatProvider && !chatStructuredMode)) ? (
+              {/* On phones, empty-state agent launchers live inside MobileChatWorkspace's hero
+                  instead of stacking a second top bar; keep this strip on desktop, on structured
+                  errors, or when a plain shell already has chat messages. */}
+              {supportsRemoteStructured && (desktopSidebar || chatStructuredError !== null || (chatTranscript.length > 0 && !normalizedChatProvider && !chatStructuredMode)) ? (
                 <div className="flex min-h-11 items-center justify-between gap-2 border-b border-chat-border bg-chat-surface px-3 py-1.5 text-xs text-chat-foreground-secondary">
                   <span className="min-w-0 truncate">
                     {chatStructuredMode && chatStructuredSessionId
@@ -9160,6 +9160,30 @@ export const RemoteHostConnection: React.FC<{
                 dictationSuspended={viewMode !== "chat"}
                 referenceContext={chatPartContext}
                 active={viewMode === "chat"}
+                emptyStateActions={
+                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="remote-chat-structured-open-claude"
+                        disabled={chatStructuredOpening}
+                        onClick={() => void openRemoteStructuredChat("claude")}
+                        className="min-h-10 rounded-full border border-chat-border bg-chat-surface-raised px-4 py-1.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                      >
+                        {chatStructuredOpening ? "Opening…" : "Start Claude"}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="remote-chat-structured-open-codex"
+                        disabled={chatStructuredOpening}
+                        onClick={() => void openRemoteStructuredChat("codex")}
+                        className="min-h-10 rounded-full border border-chat-border bg-chat-surface-raised px-4 py-1.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                      >
+                        {chatStructuredOpening ? "Opening…" : "Start Codex"}
+                      </button>
+                    </>
+                  ) : undefined
+                }
                 toolCallVisibility={paneChatPreferences.toolCallVisibility}
                 announceLevel={paneChatPreferences.announceLevel}
                 onSaveImage={chatImageActions.onSaveImage}
@@ -9282,6 +9306,8 @@ export const RemoteHostConnection: React.FC<{
       <MobileOverflowSheet
         open={menuOpen}
         onOpenChange={setMenuOpen}
+        onOpenChat={viewMode !== "chat" ? () => setViewMode("chat") : undefined}
+        onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
         onNewTerminal={createTerminalHere}
         onNewWorktree={createWorktree}
         onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}

@@ -213,38 +213,21 @@ describe("MobileTopBar", () => {
     expect(onPress).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps both view buttons mounted and chat pressed in chat mode", () => {
+  it("hides both Chat and Terminal toggles in chat mode so Chat stays the clean default", () => {
     renderTopBar({ viewMode: "chat" });
-    const chat = screen.getByTestId("remote-view-mode-chat");
-    const terminal = screen.getByTestId("remote-view-mode-terminal");
-    expect(chat).toHaveAttribute("aria-pressed", "true");
-    expect(terminal).toHaveAttribute("aria-pressed", "false");
-    expect(chat).toHaveClass("bg-chat-surface-hover", "text-chat-foreground");
-    expect(terminal).toHaveClass("text-chat-foreground-secondary");
-    expect(chat).toHaveAccessibleName("Chat");
-    expect(terminal).toHaveAccessibleName("Terminal");
-    expect(screen.getByRole("group", { name: "View" })).toBeInTheDocument();
+    expect(screen.queryByTestId("remote-view-mode-chat")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("remote-view-mode-terminal")).not.toBeInTheDocument();
   });
 
-  it("keeps both view buttons mounted and terminal pressed in terminal mode", () => {
-    renderTopBar({ viewMode: "terminal" });
-    expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByTestId("remote-view-mode-terminal")).toHaveAttribute("aria-pressed", "true");
-  });
-
-  it("reports the same value when the already-active view button is clicked", () => {
+  it("shows only a Back to chat button in terminal mode (Terminal stays hidden in More actions)", () => {
     const onViewModeChange = vi.fn();
-    renderTopBar({ viewMode: "chat", onViewModeChange });
-    fireEvent.click(screen.getByTestId("remote-view-mode-chat"));
+    renderTopBar({ viewMode: "terminal", onViewModeChange });
+    expect(screen.queryByTestId("remote-view-mode-terminal")).not.toBeInTheDocument();
+    const backToChat = screen.getByTestId("remote-view-mode-chat");
+    expect(backToChat).toHaveAccessibleName("Back to chat");
+    fireEvent.click(backToChat);
     expect(onViewModeChange).toHaveBeenCalledTimes(1);
     expect(onViewModeChange).toHaveBeenCalledWith("chat");
-  });
-
-  it("reports terminal when the terminal view button is clicked", () => {
-    const onViewModeChange = vi.fn();
-    renderTopBar({ viewMode: "chat", onViewModeChange });
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
-    expect(onViewModeChange).toHaveBeenCalledWith("terminal");
   });
 
   it("renders the sessions button with its count badge when sessionCount is defined", () => {
@@ -307,11 +290,10 @@ describe("MobileTopBar", () => {
   });
 
   it("gives every control a 44x44 hit area in both axes", () => {
-    renderTopBar({ sessionCount: 3 });
+    renderTopBar({ viewMode: "terminal", sessionCount: 3 });
     const buttons = [
       screen.getByRole("button", { name: "Change workspace context" }),
       screen.getByTestId("remote-view-mode-chat"),
-      screen.getByTestId("remote-view-mode-terminal"),
       screen.getByRole("button", { name: "Sessions (3)" }),
       screen.getByRole("button", { name: "More actions" }),
     ];
@@ -322,6 +304,7 @@ describe("MobileTopBar", () => {
 
   it("provides title tooltips matching accessible names on icon-only buttons", () => {
     renderTopBar({
+      viewMode: "terminal",
       sessionCount: 2,
       attention: {
         label: "Approval",
@@ -344,8 +327,7 @@ describe("MobileTopBar", () => {
       screen.getByRole("button", { name: "Sessions (2)" })
     ).toHaveAttribute("title", "Sessions (2)");
 
-    expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("title", "Chat");
-    expect(screen.getByTestId("remote-view-mode-terminal")).toHaveAttribute("title", "Terminal");
+    expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("title", "Back to chat");
     expect(screen.getByRole("button", { name: "More actions" })).toHaveAttribute("title", "More actions");
   });
 });

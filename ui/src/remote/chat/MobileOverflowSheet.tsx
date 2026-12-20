@@ -15,6 +15,7 @@ import {
   Palette,
   Plus,
   Server,
+  SquareTerminal,
 } from "lucide-react";
 import { GIT_ACTION_LABEL, type GitLandingAction } from "../../lib/gitWriteTypes";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
@@ -37,6 +38,8 @@ const GIT_ACTIONS: readonly { action: GitLandingAction; icon: typeof GitMerge }[
 export interface MobileOverflowSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onOpenChat?: () => void;
+  onOpenTerminal?: () => void;
   onNewTerminal?: () => void;
   onNewWorktree?: () => void;
   onOpenMachines?: () => void;
@@ -65,6 +68,8 @@ export interface MobileOverflowSheetProps {
 export function MobileOverflowSheet({
   open,
   onOpenChange,
+  onOpenChat,
+  onOpenTerminal,
   onNewTerminal,
   onNewWorktree,
   onOpenMachines,
@@ -99,6 +104,30 @@ export function MobileOverflowSheet({
       ariaLabel="Actions"
       testId="mobile-overflow-sheet"
     >
+      {onOpenChat ? (
+        <MobileSheetItem
+          icon={MessageSquare}
+          label="Back to chat"
+          onSelect={() => {
+            onOpenChat();
+            changeOpen(false);
+          }}
+          testId="overflow-action-open-chat"
+        />
+      ) : null}
+
+      {onOpenTerminal ? (
+        <MobileSheetItem
+          icon={SquareTerminal}
+          label="Open terminal"
+          onSelect={() => {
+            onOpenTerminal();
+            changeOpen(false);
+          }}
+          testId="overflow-action-open-terminal"
+        />
+      ) : null}
+
       {onNewTerminal ? (
         <MobileSheetItem
           icon={Plus}

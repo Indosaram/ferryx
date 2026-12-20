@@ -231,6 +231,8 @@ export interface MobileChatWorkspaceProps {
    * (Find) answer only from the active pane; absent means this pane is the only one.
    */
   readonly active?: boolean;
+  /** Optional primary actions (e.g. start Claude/Codex) rendered directly inside the centered empty state. */
+  readonly emptyStateActions?: React.ReactNode;
 }
 export type {
   AdditionalDirsControl,
@@ -537,6 +539,7 @@ const MobileChatWorkspaceBody: React.FC<
   onSaveImage,
   onCopyImage,
   composerToolbar,
+  emptyStateActions,
   paneClaim,
 }) => {
   const density = useChatDensity();
@@ -921,7 +924,7 @@ const MobileChatWorkspaceBody: React.FC<
         className="messages-timeline-scroll flex-1 min-h-0 overflow-y-auto px-3 pt-4 pb-14 overscroll-contain select-text sm:px-5"
       >
         <div className="mx-auto flex min-h-full w-full max-w-[780px] flex-col space-y-3.5">
-        {warnings && warnings.length > 0 ? (
+        {warnings && warnings.length > 0 && (hasMessages || !warnings.some((w) => /no chat to show/i.test(w))) ? (
           <div
             data-testid="chat-history-warning"
             role="status"
@@ -951,7 +954,7 @@ const MobileChatWorkspaceBody: React.FC<
              below the composer; as a flex filler it starts at the top once room runs out. */
           <div
             data-testid="chat-empty-state"
-            className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-center gap-6 px-1 select-text"
+            className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-center gap-5 px-2 select-text"
           >
             {/* t3code's DraftHeroProjectHeading: one question naming the project, centered. */}
             <div data-testid="chat-draft-hero" className="w-full text-center">
@@ -965,19 +968,32 @@ const MobileChatWorkspaceBody: React.FC<
                   "What should we build?"
                 )}
               </h1>
-              <div className="mt-3 w-full space-y-1 border-l border-chat-border pl-3 text-left">
-                {workspaceLabel || worktreeLabel ? (
-                  <div
-                    data-testid="chat-empty-context"
-                    className="font-mono text-xs text-chat-foreground-secondary truncate"
-                  >
-                    {[workspaceLabel, worktreeLabel].filter(Boolean).join(" · ")}
-                  </div>
-                ) : null}
-                <p className="text-sm text-chat-foreground">
+              {workspaceLabel || worktreeLabel ? (
+                <div
+                  data-testid="chat-empty-context"
+                  className="mt-2 font-mono text-xs text-chat-foreground-secondary truncate"
+                >
+                  {[workspaceLabel, worktreeLabel].filter(Boolean).join(" · ")}
+                </div>
+              ) : null}
+              {warnings && warnings.some((w) => /no chat to show/i.test(w)) ? (
+                <p
+                  data-testid="chat-history-warning"
+                  role="status"
+                  className="mx-auto mt-3 max-w-md text-xs leading-relaxed text-chat-foreground-secondary"
+                >
+                  {warnings.join(" ")}
+                </p>
+              ) : (
+                <p className="mt-2.5 text-sm text-chat-foreground-secondary">
                   Messages go to the agent in this session's terminal.
                 </p>
-              </div>
+              )}
+              {emptyStateActions ? (
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  {emptyStateActions}
+                </div>
+              ) : null}
             </div>
             {starterPrompts.length > 0 ? (
             <div className="mt-3 flex flex-col gap-2 w-full">
