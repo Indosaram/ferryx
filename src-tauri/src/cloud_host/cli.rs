@@ -5484,7 +5484,10 @@ mod housekeeping_tests {
             command: &str,
             timeout_seconds: u64,
         ) -> Result<ExecResult, crate::cloud_host::provider::SandboxError> {
-            let result = self.inner.exec(sandbox_id, command, timeout_seconds).await?;
+            let result = self
+                .inner
+                .exec(sandbox_id, command, timeout_seconds)
+                .await?;
             Ok(self.exec_reply.clone().unwrap_or(result))
         }
 

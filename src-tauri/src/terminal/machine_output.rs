@@ -201,9 +201,9 @@ impl TerminalOutputHub {
                 .buffer
                 .snapshot_after_ranges(after, hub.resize_ledger.as_slices().0);
             let gap = gap.or_else(|| {
-                hub.replay_gap.clone().filter(|gap| {
-                    after.is_none_or(|after| after < gap.available_from_sequence - 1)
-                })
+                hub.replay_gap
+                    .clone()
+                    .filter(|gap| after.is_none_or(|after| after < gap.available_from_sequence - 1))
             });
             let mut replay = SessionAttachment {
                 snapshot: AttachmentSnapshot {
@@ -476,7 +476,9 @@ mod tests {
             .expect("an over-budget replay is admitted, never refused");
         let deferred = attachment.deferred.as_ref().expect("full replay held back");
         assert!(deferred.history.len() > payload_limit);
-        assert!(deferred.history.starts_with(b"\x1b[?2004h\x1b[31mfirst\r\n"));
+        assert!(deferred
+            .history
+            .starts_with(b"\x1b[?2004h\x1b[31mfirst\r\n"));
         assert!(deferred.history.ends_with(line(3999).as_bytes()));
         let tail = &attachment.snapshot.value;
         assert!(tail.gap.is_some(), "the client must reset before the tail");

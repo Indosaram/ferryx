@@ -473,7 +473,9 @@ async fn machine_socket_sends_the_newest_tail_first_and_the_full_history_on_requ
 
     // A client that never asks gets nothing more: a ping is answered with no history first.
     socket
-        .send(Message::Text(serde_json::json!({"type": "ping"}).to_string().into()))
+        .send(Message::Text(
+            serde_json::json!({"type": "ping"}).to_string().into(),
+        ))
         .await
         .expect("send ping");
     tokio::time::timeout(DEADLINE, async {
@@ -517,7 +519,10 @@ async fn machine_socket_sends_the_newest_tail_first_and_the_full_history_on_requ
     assert!(history.len() > crate::terminal::machine_output::MACHINE_OUTPUT_BYTES);
     assert!(!history.starts_with(HARD_RESET));
     for index in [0, 1999, 3999] {
-        assert!(contains(&history, line(index).as_bytes()), "line {index} missing");
+        assert!(
+            contains(&history, line(index).as_bytes()),
+            "line {index} missing"
+        );
     }
     socket.close(None).await.expect("close socket");
     fixture.stop().await;

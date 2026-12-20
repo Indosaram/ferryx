@@ -730,13 +730,12 @@ impl Proxy {
     /// cleaned like any replay. Sliced so no single hub record outgrows the recovery ring.
     fn rebuild_from_backfill(&self, backfill: Backfill) {
         self.hub.publish_gap(&self.id);
-        let mut bytes = Vec::with_capacity(
-            HARD_RESET.len() + backfill.history.len() + backfill.live.len(),
-        );
+        let mut bytes =
+            Vec::with_capacity(HARD_RESET.len() + backfill.history.len() + backfill.live.len());
         bytes.extend_from_slice(HARD_RESET);
         bytes.extend_from_slice(&backfill.history);
         bytes.extend_from_slice(&backfill.live);
-        // The live part was answered and rendered once already: replay it without its queries.
+        // The live part was answered and rendered once already: clean it like any replay.
         super::output_hub::retained_history::strip_replay_queries(&mut bytes);
         for slice in bytes.chunks(BACKFILL_PUBLISH_BYTES) {
             self.hub.publish(&self.id, slice.to_vec());

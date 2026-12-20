@@ -597,7 +597,7 @@ async fn deferred_history_is_requested_and_rebuilds_the_pane_after_live_output()
                 let gap = crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 0, available_from_sequence: 10 };
                 for (metadata, bytes) in [
                     (Metadata::Replay { start: Some(1), end: Some(10), gap: Some(gap) }, b"TAIL".as_slice()),
-                    (Metadata::Output { sequence: 11, gap: None }, b"live\x1b[6n"),
+                    (Metadata::Output { sequence: 11, gap: None }, b"live\x1b[c"),
                     (Metadata::History { start: Some(1), end: Some(10), last: false }, b"older-"),
                     (Metadata::History { start: Some(1), end: Some(10), last: true }, b"rest"),
                 ] {
@@ -663,8 +663,8 @@ async fn deferred_history_is_requested_and_rebuilds_the_pane_after_live_output()
             .position(|window| window == needle)
     };
     let tail = find(b"\x1bcTAIL").expect("the tail renders first, after a reset");
-    let live = find(b"live\x1b[6n").expect("live output renders as it arrives");
-    // The rebuild resets again and replays history then live output, without the live query.
+    let live = find(b"live\x1b[c").expect("live output renders as it arrives");
+    // The rebuild resets again and replays history then live output, cleaned like any replay.
     let rebuild = find(b"\x1bcolder-restlive").expect("the pane is rebuilt from the history");
     assert!(tail < live && live < rebuild);
     assert!(published.ends_with(b"\x1bcolder-restlive"));
