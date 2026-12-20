@@ -1,3 +1,4 @@
+import { openRemoteTerminalView, hasRemoteWorkspaceHeader } from "./testOpenTerminal";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { findSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -498,12 +499,12 @@ describe("RemoteApp machine inventory selection", () => {
       if (!found) throw new Error(`session row not rendered\n  timeline:\n    ${harness.timeline()}`);
       return found;
     });
-    const selected = r25State(() => screen.queryByTestId("remote-view-mode-terminal") !== null);
+    const selected = r25State(() => hasRemoteWorkspaceHeader());
     act(() => {
       fireEvent.click(sessionTab);
     });
     await selected;
-    await act(async () => fireEvent.click(screen.getByTestId("remote-view-mode-terminal")));
+    await act(async () => openRemoteTerminalView());
     const socket = await terminalReady.promise;
     await act(async () => socket.onmessage?.({ data: JSON.stringify({
       type: "attached", target: { machineId: MACHINE_ID, sessionId: SID_SECOND, daemonEpoch: EPOCH }, generation: "1",
@@ -592,7 +593,7 @@ describe("RemoteApp machine inventory selection", () => {
     await selected;
     const terminalReady = r25Signal<RecordingSocket>();
     terminalRead = terminalReady;
-    await act(async () => { fireEvent.click(screen.getByTestId("remote-view-mode-terminal")); });
+    await act(async () => { openRemoteTerminalView(); });
     const socket = await terminalReady.promise;
     /* Complete the machine attach handshake the real daemon sends. Since c7fbfab3 an online wake
        redials any socket that has not reached readiness (RemoteTerminal recover()), and frames on
@@ -666,8 +667,9 @@ describe("RemoteApp machine inventory selection", () => {
       await openWorkspacePicker();
       const main = await findSidebarRow("ws-ferryx", "main");
       await act(async () => { fireEvent.click(main); });
-      await act(async () => { fireEvent.click(await screen.findByTestId("remote-view-mode-terminal")); });
-      expect(screen.getByTestId("remote-view-mode-terminal")).toHaveAttribute("aria-pressed", "true");
+      await act(async () => { await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView(); });
+      expect(screen.getByTestId("remote-terminal")).toBeInTheDocument();
       return harness;
     }
 
@@ -687,7 +689,7 @@ describe("RemoteApp machine inventory selection", () => {
       const feature = await findSidebarRow("ws-ferryx", "feature");
       await act(async () => { fireEvent.click(feature); });
       await screen.findByText(/still listing its terminals/);
-      expect(screen.getByTestId("remote-view-mode-terminal")).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByTestId("remote-terminal")).toBeInTheDocument();
       expect(harness.sessionCreatePosts()).toEqual([]);
     });
   });
@@ -707,7 +709,8 @@ describe("RemoteApp machine inventory selection", () => {
     act(() => {
       fireEvent.click(row);
     });
-    fireEvent.click(await screen.findByTestId("remote-view-mode-terminal"));
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
 
     await waitFor(() => {
       expect(harness.terminalPaths().length).toBeGreaterThan(0);
@@ -791,7 +794,8 @@ describe("RemoteApp machine inventory selection", () => {
     act(() => {
       fireEvent.click(row);
     });
-    fireEvent.click(await screen.findByTestId("remote-view-mode-terminal"));
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
     await waitFor(() => {
       expect(harness.terminalPaths().some((path) => path.includes(SID_SECOND))).toBe(true);
     });
@@ -834,7 +838,8 @@ describe("RemoteApp machine inventory selection", () => {
     act(() => {
       fireEvent.click(row);
     });
-    fireEvent.click(await screen.findByTestId("remote-view-mode-terminal"));
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
     await waitFor(() => {
       expect(harness.terminalPaths().some((path) => path.includes(SID_SECOND))).toBe(true);
     });

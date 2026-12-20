@@ -87,6 +87,16 @@ describe("mobile remote entry", () => {
 
   it("desktop viewport opens the chat first and the terminal on request", async () => {
     Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true, writable: true });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
     vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(threadsState))));
 
     render(<RemoteApp />);
@@ -103,6 +113,16 @@ describe("mobile remote entry", () => {
 
   it("desktop viewport keeps the view switching affordances", async () => {
     Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true, writable: true });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
     vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(threadsState))));
 
     render(<RemoteApp />);

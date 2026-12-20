@@ -1,3 +1,4 @@
+import { openRemoteTerminalView, hasRemoteWorkspaceHeader } from "./testOpenTerminal";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { findSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -218,12 +219,14 @@ async function pickSession(sessionId: string) {
   act(() => {
     fireEvent.click(tab);
   });
-  fireEvent.click(await screen.findByTestId("remote-view-mode-terminal"));
+  await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
 }
 
 async function pickWorktree() {
   await selectWorktreeRow();
-  fireEvent.click(await screen.findByTestId("remote-view-mode-terminal"));
+  await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
 }
 
 async function eventsSocket(): Promise<MockSocket> {
@@ -688,7 +691,8 @@ describe("always-follow desktop focus", () => {
       available = true;
       await act(async () => { window.dispatchEvent(new Event("online")); });
     }
-    fireEvent.click(await screen.findByTestId("remote-view-mode-terminal"));
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
     await waitFor(() => expect(marked(sessionRow(SID_SECOND))).toBe(true));
     const socket = await eventsSocket();
     await stateRequested;
@@ -749,7 +753,8 @@ describe("always-follow desktop focus", () => {
     armState(focusOn(SID_FIRST));
     deferStateResponse = true;
     await mountAccountApp();
-    fireEvent.click(await screen.findByTestId("remote-view-mode-terminal"));
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
     await initialRequested;
     await act(async () => {
       deferStateResponse = false;

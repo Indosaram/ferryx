@@ -1,3 +1,4 @@
+import { openRemoteTerminalView } from "./testOpenTerminal";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { normalizeRemoteWorkspaceState } from "./RemoteSessionList";
@@ -54,7 +55,7 @@ it("sends the backend session identity when selecting an SSH session", async () 
   await act(async () => { render(<RemoteApp />); });
   // The phone keeps the tab strip beside the terminal only (Chat lists sessions in its sheet).
   await act(async () => {});
-  await act(async () => { fireEvent.click(screen.getByTestId("remote-view-mode-terminal")); });
+  await act(async () => { openRemoteTerminalView(); });
   const strip = screen.getByRole("tablist", { name: "Terminal tabs" });
   expect(within(strip).getAllByRole("tab").map((tab) => tab.getAttribute("data-session-id"))).toEqual(["ssh-one", "ssh-two"]);
   expect(within(strip).getAllByRole("tab").every((tab) => tab.getAttribute("aria-selected") === "false")).toBe(true);
@@ -70,7 +71,7 @@ it("sends the backend session identity when selecting an SSH session", async () 
   // Timer-free readiness: flush the mocked state read, then read the switch synchronously.
   await act(async () => {});
   await act(async () => {
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    openRemoteTerminalView();
   });
   expect(screen.getByTestId("session").textContent).toBe("ssh-two");
 });

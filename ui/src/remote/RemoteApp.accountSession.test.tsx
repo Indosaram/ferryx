@@ -1,3 +1,4 @@
+import { openRemoteTerminalView, hasRemoteWorkspaceHeader } from "./testOpenTerminal";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 /**
@@ -45,7 +46,7 @@ function buildFailureTrace(label: string, ...mocks: unknown[]): string[] {
         `[ui-diag] ${label} | mock${mockIndex + 1} order (${calls.length}): ${shown.join(" | ") || "(none)"}${more}`,
       );
     });
-    const selectors = ["remote-view-mode-terminal", "remote-terminal", "remote-terminal-grid", "mobile-chat-workspace"]
+    const selectors = ["mobile-top-bar", "remote-view-mode-terminal", "remote-terminal", "remote-terminal-grid", "mobile-chat-workspace"]
       .map((id) => `${id}=${document.querySelector(`[data-testid="${id}"]`) ? "present" : "absent"}`)
       .join(", ");
     const trigger = document.querySelector('button[aria-label="Change workspace context"]') ? "present" : "absent";
@@ -80,10 +81,9 @@ import { remoteHostStore } from "../state/remoteHostStore";
  * terminal asks for it explicitly through the mode switch the header always offers.
  */
 async function switchToTerminalMode(): Promise<void> {
-  const toggle = screen.queryByTestId("remote-view-mode-terminal");
-  if (!toggle) return;
+  if (!hasRemoteWorkspaceHeader()) return;
   await act(async () => {
-    fireEvent.click(toggle);
+    openRemoteTerminalView();
   });
 }
 
@@ -491,7 +491,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     // ask for the terminal. A switch that never appears fails here instead of silently leaving the
     // chat surface up and reporting only a missing grid.
     await waitFor(() => {
-      expect(screen.getByTestId("remote-view-mode-terminal")).toBeDefined();
+      expect(hasRemoteWorkspaceHeader()).toBe(true);
     });
     await switchToTerminalMode();
 
@@ -1649,7 +1649,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
 
     // Given a selected worktree on a live tunnel
     await pickWorktree();
-    await waitFor(() => expect(screen.getByTestId("remote-view-mode-terminal")).toBeInTheDocument());
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
     const activeBefore = transports.filter((t) => !t.isClosed);
     expect(activeBefore.length).toBeGreaterThan(0);
 
@@ -1830,7 +1830,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     } finally {
       vi.useRealTimers();
     }
-    await waitFor(() => expect(screen.getByTestId("remote-view-mode-terminal")).toBeInTheDocument());
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
     expect(screen.queryByText(/didn't confirm/i)).toBeNull();
   });
 
@@ -2051,7 +2051,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
       return requireSidebarRow(WS, null, picker);
     });
     await act(async () => { fireEvent.click(option); });
-    await waitFor(() => expect(screen.getByTestId("remote-view-mode-terminal")).toBeInTheDocument());
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
     await switchToTerminalMode();
     await waitFor(() => expect(terminalPathsFor(SID_X).length).toBeGreaterThan(0), { timeout: 10000 });
     await waitFor(() => expect(eventsSocket()).toBeDefined(), { timeout: 10000 });

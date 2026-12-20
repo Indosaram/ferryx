@@ -1,3 +1,4 @@
+import { openRemoteTerminalView } from "./testOpenTerminal";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useId } from "react";
@@ -48,7 +49,7 @@ function buildFailureTrace(label: string, ...mocks: unknown[]): string[] {
         `[ui-diag] ${label} | mock${mockIndex + 1} order (${calls.length}): ${shown.join(" | ") || "(none)"}${more}`,
       );
     });
-    const selectors = ["remote-view-mode-terminal", "remote-terminal", "remote-terminal-grid", "mobile-chat-workspace"]
+    const selectors = ["mobile-top-bar", "remote-view-mode-terminal", "remote-terminal", "remote-terminal-grid", "mobile-chat-workspace"]
       .map((id) => `${id}=${document.querySelector(`[data-testid="${id}"]`) ? "present" : "absent"}`)
       .join(", ");
     const trigger = document.querySelector('button[aria-label="Change workspace context"]') ? "present" : "absent";
@@ -123,7 +124,7 @@ async function switchToTerminalMode(): Promise<void> {
   // Deliberately NOT keyed on the chat surface: it is a lazily imported chunk, so on the first
   // render of a file it is absent - keying on it made a necessary switch a silent no-op.
   await act(async () => {
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    openRemoteTerminalView();
   });
 }
 

@@ -1,3 +1,4 @@
+import { openRemoteTerminalView } from "./testOpenTerminal";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createRemoteHostStore, remoteHostKey, remoteHostStore, REMOTE_HOST_STORAGE_KEY } from "../state/remoteHostStore";
@@ -90,7 +91,7 @@ it("retains the published context epoch when session discovery is unavailable wi
   vi.stubGlobal("fetch", fetcher);
   vi.stubGlobal("WebSocket", EventSocket);
   await act(async () => { render(<RemoteApp />); });
-  await act(async () => { fireEvent.click(screen.getByTestId("remote-view-mode-terminal")); });
+  await act(async () => { openRemoteTerminalView(); });
   expect(screen.getByTestId("terminal-transport")).toHaveAttribute("data-epoch", "42");
   expect(fetcher.mock.calls.some(([url]) => String(url).includes("/api/v1/workspace/select"))).toBe(false);
 });
@@ -116,7 +117,7 @@ it("switches API and event sockets to the selected host without reusing local cr
   expect(EventSocket.instances.at(-1)?.url).toBe("ws://192.168.1.9:8787/api/v1/events?ticket=ui-test-ticket");
   await act(async () => {});
   await act(async () => {
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    openRemoteTerminalView();
   });
   expect(screen.getByTestId("terminal-transport").textContent).toBe("http://192.168.1.9:8787");
 });
@@ -242,7 +243,7 @@ it("ignores pairing fragments, filters query hints and keeps transport on the re
   // on the relay origin.
   await act(async () => {});
   await act(async () => {
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    openRemoteTerminalView();
   });
   expect(screen.getByTestId("terminal-transport").textContent).toBe(window.location.origin);
 

@@ -1,3 +1,4 @@
+import { openRemoteTerminalView, hasRemoteWorkspaceHeader } from "./testOpenTerminal";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -118,7 +119,7 @@ describe("RemoteApp shell states", () => {
     render(<RemoteApp />);
 
     await screen.findByTestId("mobile-top-bar");
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    openRemoteTerminalView();
 
     const emptyState = await screen.findByTestId("remote-terminal-empty");
     fireEvent.click(within(emptyState).getByRole("button", { name: "New terminal" }));
@@ -403,7 +404,7 @@ describe("RemoteApp account shell states", () => {
     const picker = await openWorkspacePicker({ timeout: 5000 });
     const row = await waitFor(() => requireSidebarRow(ACCOUNT_WS, "main", picker), { timeout: 5000 });
     await act(async () => { fireEvent.click(row); });
-    await waitFor(() => expect(screen.getByTestId("remote-view-mode-terminal")).toBeInTheDocument(), { timeout: 5000 });
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true), { timeout: 5000 });
 
     // When the tunnel dies and the relay refuses the replacement because the session expired
     for (const tunnel of tunnels) tunnel.isClosed = true;

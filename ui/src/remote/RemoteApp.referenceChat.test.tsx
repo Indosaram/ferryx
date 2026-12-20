@@ -1,3 +1,4 @@
+import { openRemoteTerminalView } from "./testOpenTerminal";
 /**
  * Integration regression source for the reference chat lane (plan task 12).
  *
@@ -284,7 +285,7 @@ function setWidth(width: number): void {
 
 async function openTerminalMode(): Promise<void> {
   await act(async () => {
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    openRemoteTerminalView();
   });
 }
 

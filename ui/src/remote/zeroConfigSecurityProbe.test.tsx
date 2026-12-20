@@ -1,3 +1,4 @@
+import { openRemoteTerminalView } from "./testOpenTerminal";
 // Permanent security regressions derived from the 2026-09-10 final audit probes.
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, onTestFailed, vi } from "vitest";
@@ -47,7 +48,7 @@ function buildFailureTrace(label: string, ...mocks: unknown[]): string[] {
         `[ui-diag] ${label} | mock${mockIndex + 1} order (${calls.length}): ${shown.join(" | ") || "(none)"}${more}`,
       );
     });
-    const selectors = ["remote-view-mode-terminal", "remote-terminal", "remote-terminal-grid", "mobile-chat-workspace"]
+    const selectors = ["mobile-top-bar", "remote-view-mode-terminal", "remote-terminal", "remote-terminal-grid", "mobile-chat-workspace"]
       .map((id) => `${id}=${document.querySelector(`[data-testid="${id}"]`) ? "present" : "absent"}`)
       .join(", ");
     const trigger = document.querySelector('button[aria-label="Change workspace context"]') ? "present" : "absent";
@@ -185,7 +186,7 @@ it("retains the machine prefix, ticket and grid geometry in the real terminal so
   const socketOpened = Socket.whenTerminalOpened();
   await act(async () => {});
   await act(async () => {
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    openRemoteTerminalView();
   });
   await bounded(socketOpened, "the terminal socket to open");
   captureOnFailure("zero-config terminal socket URL", fetch);

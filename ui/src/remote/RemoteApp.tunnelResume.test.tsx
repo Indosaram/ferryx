@@ -1,3 +1,4 @@
+import { hasRemoteWorkspaceHeader } from "./testOpenTerminal";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -119,7 +120,7 @@ describe("RemoteApp account tunnel resume", () => {
     const picker = await openWorkspacePicker();
     const row = await waitFor(() => requireSidebarRow(WS, null, picker));
     await act(async () => { fireEvent.click(row); });
-    await waitFor(() => expect(screen.getByTestId("remote-view-mode-terminal")).toBeInTheDocument());
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
 
     // When the relay drops every tunnel while hidden and the page becomes visible again
     for (const tunnel of tunnels) tunnel.isClosed = true;
@@ -259,6 +260,6 @@ async function openLiveAccountWorktree() {
   const picker = await openWorkspacePicker();
   const row = await waitFor(() => requireSidebarRow(WS, null, picker));
   await act(async () => { fireEvent.click(row); });
-  await waitFor(() => expect(screen.getByTestId("remote-view-mode-terminal")).toBeInTheDocument());
+  await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
   return { tunnels, opened };
 }

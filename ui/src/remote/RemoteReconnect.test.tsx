@@ -1,3 +1,4 @@
+import { openRemoteTerminalView } from "./testOpenTerminal";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -57,7 +58,7 @@ it("reconnects events and refreshes missed focus without losing pairing", async 
   // Timer-free readiness: flush the mocked state read, then read the switch synchronously.
   await act(async () => {});
   await act(async () => {
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    openRemoteTerminalView();
   });
   expect(screen.getByTestId("session").textContent).toBe("before-outage");
   const first = EventSocket.instances[0];
@@ -120,7 +121,7 @@ it("event socket reconnect refreshes context without retrying selection mutation
   let unmount = () => {};
   await act(async () => { unmount = render(<RemoteApp />).unmount; });
   await act(async () => {
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    openRemoteTerminalView();
   });
   expect(screen.getByTestId("session").textContent).toBe("session-1");
 

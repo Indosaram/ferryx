@@ -1,3 +1,4 @@
+import { hasRemoteWorkspaceHeader } from "./testOpenTerminal";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { RemoteApp } from "./RemoteApp";
@@ -466,7 +467,7 @@ async function awaitSelectedWorktree(
   slug: string,
 ): Promise<void> {
   await awaitDomTransition(
-    () => screen.queryByTestId("remote-view-mode-terminal"),
+    () => (hasRemoteWorkspaceHeader() ? true : null),
     "view-mode switch after worktree selection",
   );
   await awaitDomTransition(() => {

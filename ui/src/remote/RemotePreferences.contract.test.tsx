@@ -1,3 +1,4 @@
+import { openRemoteTerminalView } from "./testOpenTerminal";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { RemoteApp } from "./RemoteApp";
@@ -48,7 +49,7 @@ function buildFailureTrace(label: string, ...mocks: unknown[]): string[] {
         `[ui-diag] ${label} | mock${mockIndex + 1} order (${calls.length}): ${shown.join(" | ") || "(none)"}${more}`,
       );
     });
-    const selectors = ["remote-view-mode-terminal", "remote-terminal", "remote-terminal-grid", "mobile-chat-workspace"]
+    const selectors = ["mobile-top-bar", "remote-view-mode-terminal", "remote-terminal", "remote-terminal-grid", "mobile-chat-workspace"]
       .map((id) => `${id}=${document.querySelector(`[data-testid="${id}"]`) ? "present" : "absent"}`)
       .join(", ");
     const trigger = document.querySelector('button[aria-label="Change workspace context"]') ? "present" : "absent";
@@ -89,7 +90,7 @@ async function bounded<T>(signal: Promise<T>): Promise<T> {
 async function switchHostInTerminal(hostKey: string): Promise<void> {
   await act(async () => { remoteHostStore.setActiveHost(hostKey); });
   await act(async () => {});
-  await act(async () => { fireEvent.click(screen.getByTestId("remote-view-mode-terminal")); });
+  await act(async () => { openRemoteTerminalView(); });
 }
 
 function appearance(fontSize: number, background: string) {
@@ -184,7 +185,7 @@ it("migrates real scoped auth and loads only the selected host's preferences acr
   // Timer-free readiness: flush the mocked state read, then read the switch synchronously.
   await act(async () => {});
   await act(async () => {
-    fireEvent.click(screen.getByTestId("remote-view-mode-terminal"));
+    openRemoteTerminalView();
   });
   try {
     await bounded(local.arrived.promise);

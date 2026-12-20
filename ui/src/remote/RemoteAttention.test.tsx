@@ -1,3 +1,4 @@
+import { openRemoteTerminalView } from "./testOpenTerminal";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -46,7 +47,7 @@ function buildFailureTrace(label: string, ...mocks: unknown[]): string[] {
         `[ui-diag] ${label} | mock${mockIndex + 1} order (${calls.length}): ${shown.join(" | ") || "(none)"}${more}`,
       );
     });
-    const selectors = ["remote-view-mode-terminal", "remote-terminal", "remote-terminal-grid", "mobile-chat-workspace"]
+    const selectors = ["mobile-top-bar", "remote-view-mode-terminal", "remote-terminal", "remote-terminal-grid", "mobile-chat-workspace"]
       .map((id) => `${id}=${document.querySelector(`[data-testid="${id}"]`) ? "present" : "absent"}`)
       .join(", ");
     const trigger = document.querySelector('button[aria-label="Change workspace context"]') ? "present" : "absent";
@@ -83,9 +84,8 @@ async function switchToTerminalMode(): Promise<void> {
   // fire and hangs the test instead of switching it. A switch that is genuinely missing now throws
   // loudly here rather than silently leaving chat up.
   await act(async () => {});
-  const toggle = screen.getByTestId("remote-view-mode-terminal");
   await act(async () => {
-    fireEvent.click(toggle);
+    openRemoteTerminalView();
   });
 }
 
