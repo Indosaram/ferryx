@@ -384,8 +384,11 @@ describe("RemoteApp phone home", () => {
     const inline = await screen.findByTestId("remote-worktrees-inline");
     await waitFor(() => requireSidebarRow("ws-2", "main", inline), { timeout: 3000 });
 
-    const linuxChip = await within(inline).findByRole("tab", { name: /Linux Box/ });
+    act(() => fireEvent.click(screen.getByTestId("worktrees-filter-button")));
+    const filterPopover = await screen.findByTestId("worktrees-filter-popover");
+    const linuxChip = await within(filterPopover).findByRole("tab", { name: /Linux Box/ });
     act(() => fireEvent.click(linuxChip));
+    act(() => fireEvent.click(within(filterPopover).getByRole("button", { name: "Done" })));
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "New worktree" }));

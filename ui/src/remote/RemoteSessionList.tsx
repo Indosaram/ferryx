@@ -671,6 +671,11 @@ type RemoteWorkspaceMirrorProps = {
   canCreateTerminal?: boolean;
   /** Notified when the user switches the touch Worktrees host filter chip. */
   onSelectedMachineChange?: (machineId: string | "all") => void;
+  /** Phone home: search & machine filter owned by the top-right header popover. */
+  externalFilter?: {
+    readonly query: string;
+    readonly selectedMachineId: string | "all";
+  };
   /**
    * Phone home only: render the sidebar as a full-width page body instead of a drawer, without
    * the view tabs, terminal tab strip or close control. `children` is ignored.
@@ -858,6 +863,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   onViewConnectionDetails,
   sessionVoice,
   onSelectedMachineChange,
+  externalFilter,
   canCreateTerminal,
   supervisor,
   onSidebarViewChange,
@@ -1039,6 +1045,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           {...(inline && onDeleteWorktree ? { onDeleteWorktree } : {})}
           {...(onViewConnectionDetails ? { onViewConnectionDetails } : {})}
           {...(onSelectedMachineChange ? { onSelectedMachineChange } : {})}
+          {...(externalFilter ? { externalFilter } : {})}
           status={pickerStatus}
         />
         {sidebarEmpty && !pickerStatus ? (

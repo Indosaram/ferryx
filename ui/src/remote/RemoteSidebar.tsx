@@ -2,7 +2,7 @@
 // model that machine's desktop published. The remote adds only what the desktop cannot know:
 // which groups this browser folded and which row is being attached right now.
 import { isTauri } from "@tauri-apps/api/core";
-import { ChevronRight, Eye, GitBranch, LoaderCircle } from "lucide-react";
+import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle } from "lucide-react";
 import { useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
 import { SidebarHoverCardProvider, sidebarActivityLabel, useSidebarHoverCardTrigger } from "../components/sidebar/SidebarHoverCard";
 
@@ -88,6 +88,11 @@ export type RemoteSidebarProps = {
   /** Opens the connection details for a machine whose read stalled. */
   readonly onViewConnectionDetails?: (machineId: string) => void;
   readonly onSelectedMachineChange?: (machineId: string | "all") => void;
+  /** Phone home: search & machine filter owned by the top-right header popover. */
+  readonly externalFilter?: {
+    readonly query: string;
+    readonly selectedMachineId: string | "all";
+  };
   readonly view: SidebarViewId;
   readonly onViewChange?: (view: SidebarViewId) => void;
   readonly supervisor?: { readonly content: ReactNode };
@@ -143,6 +148,31 @@ function SectionState({ section, sidebar, machineLabel }: {
   const text = section.state === "offline"
     ? "Can't reach this computer right now."
     : userFacingError(section.error, { action: "load the worktrees" });
+  if (touch) {
+    return (
+      <div className="mx-4 my-2 flex items-center justify-between gap-3 rounded-xl border border-chat-border/60 bg-chat-surface-raised px-3.5 py-2.5">
+        <div className="min-w-0 flex-1">
+          {machineLabel ? (
+            <p data-testid="remote-sidebar-section-machine" className="truncate text-xs font-semibold text-chat-foreground">
+              {machineLabel}
+            </p>
+          ) : null}
+          <p role="status" className="text-xs leading-snug text-chat-foreground-secondary">
+            {section.model ? `${text} Showing the last list.` : text}
+          </p>
+        </div>
+        {sidebar.onRetrySection && (section.state === "error" || section.state === "offline") ? (
+          <button
+            type="button"
+            onClick={() => sidebar.onRetrySection?.(section.machineId)}
+            className="inline-flex min-h-9 shrink-0 items-center rounded-lg border border-chat-border bg-chat-screen px-3 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            Retry
+          </button>
+        ) : null}
+      </div>
+    );
+  }
   return (
     <div className={classes}>
       {machineLabel ? <p data-testid="remote-sidebar-section-machine" className="font-medium text-chat-foreground">{machineLabel}</p> : null}
@@ -187,6 +217,50 @@ type SectionProps = {
 };
 
 const IDLE_TOUCH_ROW: SidebarRowLive = { active: false, slot: null, supervisorTyping: false };
+
+const PROJECT_BADGE_TONES = [
+  "bg-sky-500/15 text-sky-300 border-sky-400/20",
+  "bg-emerald-500/15 text-emerald-300 border-emerald-400/20",
+  "bg-violet-500/15 text-violet-300 border-violet-400/20",
+  "bg-amber-500/15 text-amber-300 border-amber-400/20",
+  "bg-rose-500/15 text-rose-300 border-rose-400/20",
+  "bg-cyan-500/15 text-cyan-300 border-cyan-400/20",
+] as const;
+
+function projectBadgeTone(label: string): string {
+  let hash = 0;
+  for (let i = 0; i < label.length; i += 1) {
+    hash = (hash * 31 + label.charCodeAt(i)) | 0;
+  }
+  return PROJECT_BADGE_TONES[Math.abs(hash) % PROJECT_BADGE_TONES.length]!;
+}
+
+function projectMonogram(label: string): string {
+  const trimmed = label.trim();
+  return trimmed ? trimmed[0]!.toUpperCase() : "P";
+}
+
+function shortWorktreePath(path: string | null | undefined): string | null {
+  if (!path) return null;
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return null;
+  return parts.length >= 2 ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}` : parts[0]!;
+}
+
+function touchSlotDotClass(slot: SidebarRowLive["slot"]): string | null {
+  switch (slot) {
+    case "working":
+      return "bg-status-working animate-pulse motion-reduce:animate-none";
+    case "waiting":
+      return "bg-status-warning";
+    case "done":
+      return "bg-status-success";
+    case "failed":
+      return "bg-destructive";
+    default:
+      return null;
+  }
+}
 
 function touchSlotLabel(slot: SidebarRowLive["slot"]): { text: string; tone: string } | null {
   switch (slot) {
@@ -270,33 +344,54 @@ function TouchWorktreeSection({
             </p>
           </div>
         ) : (
-          <div className="flex flex-col pb-4 pt-0.5">
+          <div className="flex flex-col pb-6 pt-1">
             {entries.map(({ group: project, rows }, groupIdx) => {
-              const headerText = showMachineName ? `${project.label} · ${section.label}` : project.label;
               const isCollapsed = query.trim().length === 0 && collapsedSet.has(project.groupId);
               return (
                 <div key={project.groupId} className="flex flex-col">
-                  <div className={cn("mb-1 flex items-center gap-2.5 px-5", groupIdx === 0 ? "mt-2" : "mt-5")}>
+                  <div className={cn("mb-1 flex items-center justify-between gap-2 px-4", groupIdx === 0 ? "mt-1.5" : "mt-5")}>
                     <button
                       type="button"
                       aria-expanded={!isCollapsed}
                       data-testid="remote-sidebar-group-toggle"
                       onClick={() => toggleGroup(project.groupId)}
-                      className="flex min-w-0 items-center gap-1.5 py-1 text-left text-xs font-medium text-chat-foreground-tertiary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="flex min-w-0 items-center gap-2 py-1 text-left transition-colors hover:opacity-90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
-                      <span className="truncate">{headerText}</span>
-                      {isCollapsed ? <ChevronRight aria-hidden="true" className="size-3 shrink-0 opacity-70" /> : null}
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "grid size-6 shrink-0 place-items-center rounded-md border text-[11px] font-semibold",
+                          projectBadgeTone(project.label),
+                        )}
+                      >
+                        {projectMonogram(project.label)}
+                      </span>
+                      <span className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-chat-foreground">
+                        {project.label}
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] text-chat-foreground-tertiary">
+                        {rows.length}
+                      </span>
+                      {isCollapsed ? (
+                        <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
+                      ) : (
+                        <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary/70" />
+                      )}
                     </button>
-                    <div aria-hidden="true" className="h-px flex-1 bg-chat-border/45" />
+                    {showMachineName ? (
+                      <span className="shrink-0 truncate font-mono text-[11px] text-chat-foreground-tertiary">
+                        {section.label}
+                      </span>
+                    ) : null}
                   </div>
                   {isCollapsed ? null : (
                   <div
                     role="list"
                     aria-label={`${project.groupId} worktrees`}
-                    className="flex flex-col"
+                    className="flex flex-col gap-0.5 px-2.5"
                   >
                     {rows.length === 0 ? (
-                      <div role="status" className="px-5 py-3 text-sm text-chat-foreground-secondary">
+                      <div role="status" className="px-3 py-2.5 text-sm text-chat-foreground-secondary">
                         {project.worktreesEmptyHint ?? SIDEBAR_EMPTY_TEXT.noWorktrees}
                       </div>
                     ) : (
@@ -306,12 +401,19 @@ function TouchWorktreeSection({
                         const statusText = node.stale ? "Out of date" : undefined;
                         const disabled = locked || node.stale;
                         const slot = touchSlotLabel(rowLive.slot);
+                        const slotDot = touchSlotDotClass(rowLive.slot);
                         const outcomeInSlot = rowLive.outcome !== undefined && (rowLive.slot === "done" || rowLive.slot === "failed");
-                        const subtitleParts: string[] = [];
-                        if (node.pullRequest && !node.pullRequest.url) {
-                          subtitleParts.push(`#${node.pullRequest.prNumber} ${node.pullRequest.state}`);
+                        const isMainBranch = node.worktreeSlug === null || node.worktreeSlug === "main";
+                        const pathTail = shortWorktreePath(node.path);
+                        const metaParts: string[] = [];
+                        metaParts.push(isMainBranch ? "default" : "worktree");
+                        if (pathTail && pathTail !== node.label) {
+                          metaParts.push(pathTail);
                         }
-                        const subtitle = subtitleParts.join(" · ");
+                        if (node.pullRequest && !node.pullRequest.url) {
+                          metaParts.push(`#${node.pullRequest.prNumber} ${node.pullRequest.state}`);
+                        }
+                        const metaLine = metaParts.join(" · ");
                         const canDelete = Boolean(
                           sidebar.onDeleteWorktree &&
                           node.worktreeSlug &&
@@ -339,9 +441,8 @@ function TouchWorktreeSection({
                                 : undefined
                             }
                             className={cn(
-                              "relative flex items-center transition-colors",
-                              rowIdx > 0 &&
-                                "before:pointer-events-none before:absolute before:left-5 before:right-5 before:top-0 before:h-px before:bg-chat-border/35",
+                              "relative flex items-center rounded-xl transition-colors",
+                              rowLive.active && "bg-chat-surface-raised/85",
                               disabled && !(busy || statusText) && "opacity-60",
                             )}
                           >
@@ -354,45 +455,44 @@ function TouchWorktreeSection({
                               data-shortcut-worktree-path={node.path}
                               aria-current={rowLive.active ? "true" : undefined}
                               aria-disabled={disabled ? "true" : undefined}
-                              className="flex min-h-[58px] min-w-0 flex-1 items-center gap-3 px-5 py-3 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-disabled:cursor-not-allowed"
+                              className="flex min-h-[54px] min-w-0 flex-1 items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-disabled:cursor-not-allowed"
                             >
-                              <span
-                                className={cn(
-                                  "grid size-5 shrink-0 place-items-center",
-                                  rowLive.active ? "text-chat-foreground" : "text-chat-foreground-tertiary",
+                              <span className="grid size-5 shrink-0 place-items-center">
+                                {slotDot ? (
+                                  <span aria-hidden="true" className={cn("size-2 rounded-full", slotDot)} />
+                                ) : rowLive.active ? (
+                                  <span aria-hidden="true" className="size-2 rounded-full bg-chat-foreground" />
+                                ) : (
+                                  <GitBranch aria-hidden="true" className="size-3.5 text-chat-foreground-tertiary/75" />
                                 )}
-                              >
-                                <GitBranch aria-hidden="true" className="size-4" />
                               </span>
                               <span className="min-w-0 flex-1">
                                 <span
                                   id={`${rowIdBase}-${groupIdx}-${rowIdx}`}
                                   className={cn(
-                                    "block truncate text-[15.5px] leading-snug text-chat-foreground",
+                                    "block truncate text-[15px] leading-snug text-chat-foreground",
                                     rowLive.active ? "font-semibold" : "font-medium",
                                   )}
                                 >
                                   {node.label}
                                 </span>
-                                {node.hostLabel || subtitle ? (
-                                  <span className="mt-0.5 flex min-w-0 items-center gap-1 truncate text-[13px] text-chat-foreground-tertiary">
-                                    {node.hostLabel ? (
-                                      <>
-                                        <MachinePlatformMark platform={node.hostPlatform ?? "unknown"} className="size-3 shrink-0" />
-                                        <span className="truncate">{node.hostLabel}</span>
-                                        {subtitle ? <span aria-hidden="true">·</span> : null}
-                                      </>
-                                    ) : null}
-                                    {subtitle}
-                                  </span>
-                                ) : null}
+                                <span className="mt-0.5 flex min-w-0 items-center gap-1.5 truncate font-mono text-[11.5px] leading-4 text-chat-foreground-tertiary">
+                                  {node.hostLabel ? (
+                                    <>
+                                      <MachinePlatformMark platform={node.hostPlatform ?? "unknown"} className="size-3 shrink-0" />
+                                      <span className="truncate">{node.hostLabel}</span>
+                                      {metaLine ? <span aria-hidden="true">·</span> : null}
+                                    </>
+                                  ) : null}
+                                  <span className="truncate">{metaLine}</span>
+                                </span>
                               </span>
                               {rowLive.outcome && !outcomeInSlot && !rowLive.supervisorTyping && !(busy || statusText) ? (
                                 <span
                                   data-testid="worktree-outcome-mark"
                                   data-outcome={rowLive.outcome}
                                   className={cn(
-                                    "shrink-0 text-xs font-medium",
+                                    "shrink-0 rounded-full bg-chat-surface-raised px-2 py-0.5 text-[11px] font-medium",
                                     rowLive.outcome === "error" ? "text-destructive" : "text-status-success",
                                   )}
                                 >
@@ -420,7 +520,7 @@ function TouchWorktreeSection({
                                   data-testid="worktree-status-dot"
                                   data-slot-state={rowLive.slot ?? undefined}
                                   {...(outcomeInSlot ? { "data-outcome": rowLive.outcome } : {})}
-                                  className={cn("shrink-0 text-xs font-medium", slot.tone)}
+                                  className={cn("shrink-0 rounded-full bg-chat-surface-raised px-2 py-0.5 text-[11px] font-medium", slot.tone)}
                                 >
                                   {slot.text}
                                 </span>
@@ -438,7 +538,7 @@ function TouchWorktreeSection({
                                     void openExternalUrl(node.pullRequest!.url);
                                   }
                                 }}
-                                className="mr-4 inline-flex min-h-10 shrink-0 items-center rounded-md px-2 py-1 text-xs font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                className="mr-2 inline-flex min-h-9 shrink-0 items-center rounded-md px-2 py-1 font-mono text-xs font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                               >
                                 #{node.pullRequest.prNumber}
                               </a>
@@ -566,20 +666,20 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
  * instead of a filter and a scroller per machine.
  */
 export function RemoteSidebar(sidebar: RemoteSidebarProps) {
-  const [query, setQuery] = useState("");
-  const [selectedMachineId, setSelectedMachineId] = useState<string>("all");
+  const [ownQuery, setQuery] = useState("");
+  const [ownSelectedMachineId, setSelectedMachineId] = useState<string>("all");
+  const hasExternalFilter = sidebar.externalFilter !== undefined;
+  const query = sidebar.externalFilter ? sidebar.externalFilter.query : ownQuery;
+  const selectedMachineId = sidebar.externalFilter ? sidebar.externalFilter.selectedMachineId : ownSelectedMachineId;
   const allSections = sidebar.view === "worktrees" ? sidebar.sections : sidebar.sections.slice(0, 1);
   const touch = sidebar.density === "touch";
   const groupedTouch = touch && sidebar.groupedTouch === true;
   const onlineSectionCount = allSections.filter((section) => section.state !== "offline").length;
-  const showHostChips = touch && sidebar.view === "worktrees" && onlineSectionCount > 1;
-  const totalTouchWorktrees = allSections.reduce(
-    (sum, section) => sum + (section.model?.projects.reduce((pSum, proj) => pSum + proj.worktrees.length, 0) ?? 0),
-    0,
-  );
-  const showTouchSearch = sidebar.view === "worktrees" && (totalTouchWorktrees > 5 || query.trim().length > 0);
+  const showInlineFilterControls = !groupedTouch && !hasExternalFilter;
+  const showHostChips = showInlineFilterControls && touch && sidebar.view === "worktrees" && onlineSectionCount > 1;
+  const showTouchSearch = showInlineFilterControls && sidebar.view === "worktrees";
   const activeMachineFilter =
-    showHostChips && selectedMachineId !== "all" && allSections.some((s) => s.machineId === selectedMachineId)
+    selectedMachineId !== "all" && allSections.some((s) => s.machineId === selectedMachineId)
       ? selectedMachineId
       : "all";
   useEffect(() => {

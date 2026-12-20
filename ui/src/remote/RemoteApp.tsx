@@ -351,6 +351,7 @@ import { WidePanel } from "./supervisorPanel/WidePanel";
 import type { PhoneChatInputs } from "./supervisorChat/PhoneChatPanel";
 import { supervisorLeaseCards } from "./supervisorPanel/leaseCards";
 import { supervisorLeaseNotices } from "./supervisorPanel/leaseFeed";
+import { WorktreesFilterButton, WorktreesFilterPopover } from "./home/WorktreesFilterMenu";
 import { WorktreesHome } from "./home/WorktreesHome";
 import {
   detectPreviewRuntime,
@@ -7396,6 +7397,8 @@ export const RemoteHostConnection: React.FC<{
   const [newWorktreeRefusal, setNewWorktreeRefusal] = useState<string | null>(null);
   const [newWorktreeBusy, setNewWorktreeBusy] = useState(false);
   const [worktreeFilterMachineId, setWorktreeFilterMachineId] = useState<string | "all">("all");
+  const [worktreeSearchQuery, setWorktreeSearchQuery] = useState("");
+  const [worktreeFilterOpen, setWorktreeFilterOpen] = useState(false);
   const [newWorktreeTarget, setNewWorktreeTarget] = useState<{
     machineId: string | null;
     workspaceId: string;
@@ -8004,9 +8007,20 @@ export const RemoteHostConnection: React.FC<{
     accountDiscovery.loading || accountStatuses.some((status) => status.status === "tunneling");
   const failedStatuses = accountStatuses.filter((status) => status.status === "error");
   const failedMachineIds = failedStatuses.map((status) => status.machine.machineId);
+  // Machines already rendered as their own sidebar section show a single per-machine status card
+  // via SectionState; suppress the duplicate top-level failure banner for those machines.
+  const sectionHandledFailureIds = new Set(
+    sidebarSections
+      .filter((section) => section.state === "error" || section.state === "offline")
+      .map((section) => section.machineId),
+  );
+  const unlistedFailedStatuses = failedStatuses.filter(
+    (status) => !sectionHandledFailureIds.has(status.machine.machineId),
+  );
+  const unlistedFailedMachineIds = unlistedFailedStatuses.map((status) => status.machine.machineId);
   const failureMessages = [
     ...new Set(
-      failedStatuses.map((status) => pickerFailureMessage(status)),
+      unlistedFailedStatuses.map((status) => pickerFailureMessage(status)),
     ),
   ];
   const accountInventorySettled =
@@ -8021,7 +8035,7 @@ export const RemoteHostConnection: React.FC<{
         : null;
   const accountPickerStatus =
     isAccountMode &&
-    (accountInventoryLoading || accountDiscovery.error || failedMachineIds.length > 0 || accountEmptyReason || continuityNotice || !continuityLoaded) ? (
+    (accountInventoryLoading || accountDiscovery.error || unlistedFailedMachineIds.length > 0 || accountEmptyReason || continuityNotice || !continuityLoaded) ? (
     <div data-testid="remote-account-inventory-status" className="space-y-1 pb-1">
       {continuityNotice || !continuityLoaded ? <p role="status" className="px-2 py-1 text-sm text-chat-foreground">{continuityNotice ?? continuityRestoreMessages.loading}</p> : null}
       {currentRead?.kind === "failed" ? (
@@ -8062,7 +8076,7 @@ export const RemoteHostConnection: React.FC<{
       {accountEmptyReason ? (
         <p className="px-2 py-6 text-center text-sm text-chat-foreground-secondary">{accountEmptyReason}</p>
       ) : null}
-      {failedMachineIds.length > 0 ? (
+      {unlistedFailedMachineIds.length > 0 ? (
         <div className="flex items-center gap-2 px-2 text-sm text-chat-foreground">
           <span role="alert" className="min-w-0 flex-1 break-words">
             {failureMessages.join(" ")}
@@ -8071,7 +8085,7 @@ export const RemoteHostConnection: React.FC<{
             type="button"
             aria-label="Retry loading worktrees"
             onClick={() => {
-              for (const machineId of failedMachineIds) void accountDiscovery.retryMachine(machineId);
+              for (const machineId of unlistedFailedMachineIds) void accountDiscovery.retryMachine(machineId);
             }}
             className="flex h-11 shrink-0 items-center rounded-lg px-3 text-sm font-medium text-worktree-sidebar-foreground transition-colors hover:bg-worktree-sidebar-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
@@ -8503,10 +8517,22 @@ export const RemoteHostConnection: React.FC<{
     return findInMachine(null);
   })();
 
+  const worktreeFilterMachines = sidebarSections.map((section) => ({
+    machineId: section.machineId,
+    label: section.label,
+    online: section.state !== "offline",
+  }));
+  const hasWorktreeFilter = worktreeSearchQuery.trim().length > 0 || worktreeFilterMachineId !== "all";
+
   const phoneWorktrees = (
     <WorktreesHome
       headerAction={
         <div className="flex items-center gap-0.5">
+          <WorktreesFilterButton
+            open={worktreeFilterOpen}
+            hasActiveFilter={hasWorktreeFilter}
+            onToggle={() => setWorktreeFilterOpen((open) => !open)}
+          />
           <button
             type="button"
             aria-label="New worktree"
@@ -8523,6 +8549,15 @@ export const RemoteHostConnection: React.FC<{
       contextTitle={model.context.workspaceId && contextWorktreeListed ? contextName(model.context) : null}
       loading={isAccountMode && accountInventoryLoading}
     >
+      <WorktreesFilterPopover
+        open={worktreeFilterOpen}
+        onClose={() => setWorktreeFilterOpen(false)}
+        query={worktreeSearchQuery}
+        onQueryChange={setWorktreeSearchQuery}
+        machines={worktreeFilterMachines}
+        selectedMachineId={worktreeFilterMachineId}
+        onSelectedMachineChange={setWorktreeFilterMachineId}
+      />
       <RemoteWorkspaceMirror
         inline
         model={effectiveModel}
@@ -8534,6 +8569,7 @@ export const RemoteHostConnection: React.FC<{
         onRetrySection={isAccountMode ? (id) => void accountDiscovery.retryMachine(id) : undefined}
         onDeleteWorktree={openDeleteWorktree}
         onSelectedMachineChange={setWorktreeFilterMachineId}
+        externalFilter={{ query: worktreeSearchQuery, selectedMachineId: worktreeFilterMachineId }}
         canCreateTerminal={Boolean(phoneWorktreeTarget)}
         pickerStatus={accountPickerStatus}
         onSelect={(option) => {
@@ -9117,10 +9153,20 @@ export const RemoteHostConnection: React.FC<{
                 worktreeLabel={model.context.worktreeLabel ?? undefined}
                 agentType={chatAgentType}
                 onBack={() => setSelectorOpen(true)}
-                messages={chatTranscript}
+                messages={
+                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode && chatPage?.availability === "scrollback"
+                    ? []
+                    : chatTranscript
+                }
                 // Only a message the pane itself produced proves a reader: the user's own optimistic echo
                 // (`pending-` ids) appears on a plain shell too, where the banner must stay.
-                warnings={chatTranscript.some((message) => !message.id.startsWith("pending-")) ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING) : chatWarnings}
+                // On mobile instant-chat-ready plain shells, hide the no-reader warning so the clean T3Code hero renders.
+                warnings={
+                  (!desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode) ||
+                  chatTranscript.some((message) => !message.id.startsWith("pending-"))
+                    ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING)
+                    : chatWarnings
+                }
                 isRunning={chatIsRunning}
                 activityState={chatActivity === "working" ? "thinking" : "idle"}
                 onSendMessage={(text) => {
@@ -9145,7 +9191,13 @@ export const RemoteHostConnection: React.FC<{
                     return startup !== null && continuationUnknownHeld(startup);
                   }) ?? false)
                 }
-                pageDisclosure={chatPageDisclosure}
+                pageDisclosure={
+                  !desktopSidebar &&
+                  (chatPage?.availability === "scrollback" ||
+                    (supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode))
+                    ? null
+                    : chatPageDisclosure
+                }
                 hasOlderPage={chatHasOlder}
                 loadedOlder={chatLoadedOlder}
                 olderState={chatOlderLoading ? "loading" : chatOlderFailed ? "failed" : "idle"}
