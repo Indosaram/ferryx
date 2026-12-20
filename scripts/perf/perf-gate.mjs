@@ -14,9 +14,9 @@
 // Flags: --sessions N (20), --minutes D (10), --bytes-per-tick B (busy 12288, else 0),
 //   --gui-serve-dist <dir>, --daemon-bin (default: $CARGO_TARGET_DIR/debug or
 //   src-tauri/target/debug), --gui-bin (default: --daemon-bin), --out <dir>
-//   (required), --compare <baseline.json>, --max-regress <pct> (5), --gates is|none (is with
-//   --compare, else none), --settle-s (10: startup settle before the child baseline and first
-//   sample), --sample-ms (1000).
+//   (required), --compare <baseline.json>, --max-regress <pct> (5), --gates is|wave2|none (is with
+//   --compare, else none; wave2 needs --compare for idle and busy), --settle-s (10: startup settle
+//   before the child baseline and first sample), --sample-ms (1000).
 //   gui with a local-split-qa GUI: --gui-cycle-tabs (show every tab once, then split tabs 0|1 so
 //   the rest are hidden), --gui-prefill-lines L, --gui-shown-output-lines L (each hidden-to-be pane
 //   prints L lines while shown), --gui-hidden-settle-s S (75), --gui-show-check (after the window,
@@ -25,6 +25,8 @@
 //   the GUI does not report one).
 //   gui: --gui-hibernate-delay-s S (unset: the GUI's own default) is passed to the GUI child only,
 //   as FERRYX_HIDDEN_HIBERNATE_DELAY_SECS (an integer >= 0; 0 turns hibernation off). With
+//   --gui-cycle-tabs the hidden settle must outlast it by 15 s (HIBERNATE_SETTLE_BUFFER_S): a
+//   defaulted --gui-hidden-settle-s is raised to S + 15, a shorter explicit one is refused. With
 //   --gui-serve-dist the entry module script(s) of its index.html are recorded as
 //   result.initialDesktopChunkBytes (raw) and result.initialDesktopChunk ({ files, rawBytes, gzipBytes }).
 //
@@ -89,6 +91,12 @@
 //   rows (evaluateIsGates; `--gates none` opts out for intermediate per-wave checks): a failing
 //   gate exits 1, a gate whose row needs a bigger run (e.g. idle 20 sessions x 10 min) is
 //   UNVERIFIED (exit 4), one that does not apply is SKIPPED; never a pass by default.
+//   --gates wave2 swaps those rows for the wave-2 ones (evaluateWave2Gates, WAVE2_GATE_ROWS: idle
+//   20 x 3 min, busy 50 x 3 min, gui 12 x 3 min): busy daemon footprintMiBP50 <= 75% of the
+//   baseline with cpuSecPerMiBOut and wakeupsPerSec not regressed; gui hibernatedCount > 0, the
+//   webview role measured (macOS: the macos-xpc exemption) and initialDesktopChunkBytes <= the
+//   baseline's; idle not regressed. A vacuous gui run (0 or no hibernated panes, no webview off
+//   macOS) is UNVERIFIED (exit 4), never a pass.
 //
 // Exit codes: 0 pass; 1 regression or failed gate; 2 usage/guard/incomparable baseline; 3 a
 //   measured process exited mid-run; 4 unverified (a required metric is null, the output was not
@@ -166,6 +174,7 @@ import {
   decideVerdict,
   descendantsOf,
   evaluateIsGates,
+  evaluateWave2Gates,
   formatRegression,
   parseLinuxProcRow,
   parsePowershellLine,
@@ -197,6 +206,12 @@ const PS_ENV = { LC_ALL: 'C', LANG: 'C' };
 const WORKSPACE_ID = 'perf-gate-workspace';
 /** The GUI's Tier-2 hidden-pane hibernation delay override (surface_host.rs). */
 export const HIBERNATE_DELAY_ENV = 'FERRYX_HIDDEN_HIBERNATE_DELAY_SECS';
+/**
+ * With --gui-cycle-tabs, the hidden settle has to outlast --gui-hibernate-delay-s by this much, so
+ * the Tier-2 hibernation of the hidden panes has fired before sampling starts.
+ */
+export const HIBERNATE_SETTLE_BUFFER_S = 15;
+const DEFAULT_GUI_HIDDEN_SETTLE_S = 75;
 /** How often the WebView helper set is re-listed (Linux /proc walk, Windows Win32_Process). */
 const WEBVIEW_REFRESH_MS = 5000;
 /** A Windows helper table older than this is stale: its pids may belong to other processes now. */
@@ -238,7 +253,8 @@ export function parseGateArgs(argv, env = process.env) {
     samplerTimeoutMs: 3000,
     guiRestoreTimeoutS: 120,
     guiCycleTabs: false,
-    guiHiddenSettleS: 75,
+    guiHiddenSettleS: null,
+    guiHiddenSettleRaisedFrom: null,
     guiPrefillLines: 0,
     guiShownOutputLines: 0,
     guiShowCheck: false,
@@ -299,6 +315,8 @@ export function parseGateArgs(argv, env = process.env) {
         else throw new GuardError(`unknown argument ${flag}`);
     }
   }
+  const explicitHiddenSettle = options.guiHiddenSettleS !== null;
+  if (!explicitHiddenSettle) options.guiHiddenSettleS = DEFAULT_GUI_HIDDEN_SETTLE_S;
   if (options.help) return options;
   if (options.binGitSha !== null && !/^[0-9a-f]{7,40}$/.test(options.binGitSha)) {
     throw new GuardError(`--bin-git-sha must be a git commit id, got ${options.binGitSha}`);
@@ -313,10 +331,15 @@ export function parseGateArgs(argv, env = process.env) {
   // --compare evaluates the Success-criteria gates too (the todo's contract); `--gates none` is the
   // explicit opt-out for intermediate per-wave regression checks, `--gates is` without a baseline
   // evaluates the absolute rows only.
-  if (options.gates !== null && options.gates !== 'is' && options.gates !== 'none') {
-    throw new GuardError('--gates accepts "is" or "none"');
+  if (options.gates !== null && !['is', 'wave2', 'none'].includes(options.gates)) {
+    throw new GuardError('--gates accepts "is", "wave2" or "none"');
   }
   if (options.gates === null) options.gates = options.compare ? 'is' : 'none';
+  // The wave-2 idle and busy targets are relative to a post-Wave-1 baseline; without one the run
+  // could only end UNVERIFIED, so it is refused before anything is spawned.
+  if (options.gates === 'wave2' && options.scenario !== 'gui' && !options.compare) {
+    throw new GuardError(`--gates wave2 ${options.scenario} needs --compare <post-Wave-1 baseline.json>`);
+  }
   if (!options.out) throw new GuardError('--out <dir> is required');
   if (!(options.minutes > 0)) throw new GuardError('--minutes must be > 0');
   if (options.bytesPerTick === null) options.bytesPerTick = options.scenario === 'busy' ? 12288 : 0;
@@ -328,6 +351,18 @@ export function parseGateArgs(argv, env = process.env) {
   }
   if (options.guiHibernateDelayS !== null && options.scenario !== 'gui') {
     throw new GuardError('--gui-hibernate-delay-s needs the gui scenario');
+  }
+  // Sampling starts after the hidden settle; if hibernation has not fired by then, the window
+  // measures panes that are merely hidden and hibernatedCount is 0.
+  if (options.guiCycleTabs && options.guiHibernateDelayS !== null) {
+    const need = options.guiHibernateDelayS + HIBERNATE_SETTLE_BUFFER_S;
+    if (options.guiHiddenSettleS < need) {
+      if (explicitHiddenSettle) {
+        throw new GuardError(`--gui-hidden-settle-s ${options.guiHiddenSettleS} must be >= --gui-hibernate-delay-s ${options.guiHibernateDelayS} + ${HIBERNATE_SETTLE_BUFFER_S}, or the hidden panes have not hibernated when sampling starts`);
+      }
+      options.guiHiddenSettleRaisedFrom = options.guiHiddenSettleS;
+      options.guiHiddenSettleS = need;
+    }
   }
   options.daemonBin = options.daemonBin ? path.resolve(options.daemonBin) : defaultBin('ferryx', { env });
   options.guiBin = path.resolve(options.guiBin ?? options.daemonBin);
@@ -1467,6 +1502,9 @@ async function main(argv = process.argv.slice(2)) {
         // Past HIDDEN_PANE_RELEASE_DELAY (60 s), so hidden panes have released before sampling.
         await sleep(options.guiHiddenSettleS * 1000);
         result.params.guiHiddenSettleS = options.guiHiddenSettleS;
+        if (options.guiHiddenSettleRaisedFrom !== null) {
+          result.notes.push(`--gui-hidden-settle-s raised from ${options.guiHiddenSettleRaisedFrom} to ${options.guiHiddenSettleS} (--gui-hibernate-delay-s ${options.guiHibernateDelayS} + ${HIBERNATE_SETTLE_BUFFER_S})`);
+        }
       }
       roles.set('gui', { pid: guiEntry.child.pid, name: path.basename(options.guiBin, EXE), entry: guiEntry });
     }
@@ -1647,7 +1685,9 @@ async function main(argv = process.argv.slice(2)) {
   // ---- verdict -------------------------------------------------------------------------------
   const problems = blockingProblems(validateResult(result));
   const comparison = baseline ? compareResults(result, baseline, options.maxRegress) : null;
-  const gates = options.gates === 'is' ? evaluateIsGates(result, baseline) : null;
+  const gates = options.gates === 'is' ? evaluateIsGates(result, baseline)
+    : options.gates === 'wave2' ? evaluateWave2Gates(result, baseline, { maxRegressPct: options.maxRegress })
+      : null;
   let { exitCode, verdict } = decideVerdict({ problems, comparison, gates });
   if (problems.length > 0) result.errors.push(...problems.map((problem) => `required metric unavailable: ${problem}`));
   result.comparison = comparison;
