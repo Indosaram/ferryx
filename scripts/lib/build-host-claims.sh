@@ -81,8 +81,29 @@ fx_transport_os() {
   case "${1:-}" in
     ssh-darwin) echo darwin ;;
     ssh-win32) echo windows ;;
-    ssh-unix|instabox|cloud) echo linux ;;
+    ssh-unix|instabox|cloud|codespace) echo linux ;;
   esac
+}
+
+# A `codespace` roster line is `<name> codespace <owner/repo> [machine=<type>] [idle=<dur>]
+# [retention=<dur>]`: one reused GitHub codespace on <owner/repo> whose display name is <name>.
+# build-remote.sh creates it on first use, provisions it once and stops it after every run;
+# GitHub stops it after `idle` without activity and deletes it `retention` after it stopped.
+# fx_line_field <key> <default> <tokens...> -> the last <key>=<value> among the tokens, or <default>.
+fx_line_field() {
+  local key=$1 val=$2 tok
+  shift 2
+  for tok in "$@"; do
+    case "$tok" in "$key"=?*) val=${tok#"$key"=} ;; esac
+  done
+  printf '%s\n' "$val"
+}
+FX_CODESPACE_MACHINE=premiumLinux
+
+# fx_codespace_lookup <owner/repo> <display-name> -> "<codespace-name> <state>", nothing when absent.
+fx_codespace_lookup() {
+  gh codespace list -R "$1" --json name,displayName,state \
+    -q ".[] | select(.displayName == \"$2\") | \"\(.name) \(.state)\"" 2>/dev/null | head -1
 }
 
 # fx_uname_os <uname -s output>: linux, darwin or windows; nothing for anything else.

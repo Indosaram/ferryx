@@ -13,7 +13,7 @@
 # Two optional filters narrow the roster before any claim or idle check:
 #   FERRYX_BUILD_OS=linux|darwin|windows (or `--os <os>` as the first argument; win32 is
 #     accepted for windows)   only lines running that OS: a line's `os=` field,
-#     else its transport (ssh-darwin, ssh-win32, ssh-unix/instabox/cloud = linux), else for a
+#     else its transport (ssh-darwin, ssh-win32, ssh-unix/instabox/cloud/codespace = linux), else for a
 #     relay line `uname -s` asked through `ferryx-cli exec`. A line whose OS stays unknown
 #     (unknown transport, failed probe) is skipped. Unset, every line is a candidate.
 #   FERRYX_BUILD_NO_CLOUD=1   cloud lines are skipped (boxes are small and Linux only).
@@ -104,7 +104,7 @@ n=$(date +%s); r=; for f in $(ls '"$FX_RUN_DIR"' 2>/dev/null); do t=$(cat '"$FX_
 echo "$c $l $m $d $b ${r:--}"'
 
 probe() {
-  # <transport> <target> <host> <slots> <cli>. The roster lives in HOSTS_FILE, outside the
+  # <transport> <target> <host> <slots> <cli> <machine>. The roster lives in HOSTS_FILE, outside the
   # repo: it is one person's infrastructure, not part of the product.
   # Prints: <cores> <load> <freeRAM> <freeDisk> <builds> <runs> [headroom], where <runs> is
   # the comma-terminated list of claim names with a fresh heartbeat on the host, or `-`.
@@ -147,6 +147,18 @@ if (-not $r) { $r='-' }
 Write-Output "$c $l $m $d $b $r"
 
 PWSH
+      ;;
+    codespace)
+      # A running codespace is probed like any ssh host. A stopped or not-yet-created one has
+      # nothing running and the whole machine free, so its line comes from the machine type
+      # ($6) without starting it: only build-remote.sh starts (or creates) it.
+      cs=$(fx_codespace_lookup "$2" "$3")
+      if [ "${cs#* }" = Available ]; then
+        tmo 60 gh codespace ssh -c "${cs%% *}" -- "$PROBE_UNIX" </dev/null 2>/dev/null | tail -1
+      else
+        tmo 20 gh api "repos/$2/codespaces/machines" \
+          -q ".machines[] | select(.name == \"$6\") | \"\(.cpus) 0 \(.memory_in_bytes / 1073741824 | floor) \(.storage_in_bytes / 1073741824 | floor) 0 -\"" 2>/dev/null
+      fi
       ;;
     instabox)   tmo 40 instabox exec "$2" -- 'echo "$(nproc) $(cut -d" " -f1 /proc/loadavg) $(awk "/MemAvailable/{printf \"%d\",\$2/1048576}" /proc/meminfo) $(df -k /data | awk "NR==2{printf \"%d\",\$4/1048576}") $(pgrep -x -c "cargo|rustc|zig")"' 2>/dev/null | tail -1 ;;
     salad)
@@ -318,7 +330,8 @@ while read -r h transport target f4 f5 _rest; do
       continue
     fi
   fi
-  read -r cores load ram disk busy runs extra < <(probe "$transport" "$target" "$h" "$nslots" "$lcli") || true
+  lmachine=$(fx_line_field machine "$FX_CODESPACE_MACHINE" ${f4:-} ${f5:-} ${_rest:-})
+  read -r cores load ram disk busy runs extra < <(probe "$transport" "$target" "$h" "$nslots" "$lcli" "$lmachine") || true
   if [ -z "${cores:-}" ]; then echo "$h: unreachable" >&2; continue; fi
   if [ "${extra:-}" = headroom ]; then
     echo "$h: not a shell target (SaladCloud org; $disk of quota free) - listed for reference, never auto-picked" >&2
@@ -359,7 +372,9 @@ while read -r h transport target f4 f5 _rest; do
   if [ "$ok" = 1 ]; then
     s=$(awk -v c="$cores" -v l="$load" 'BEGIN{printf "%d", l/c*1000}')
 
-    [ "$transport" = instabox ] && s=$((s+10000))
+    # Both are metered (instabox credit, codespace core-hours from a monthly quota), so an
+    # idle machine of the same priority always wins over them.
+    case "$transport" in instabox|codespace) s=$((s+10000)) ;; esac
     if fx_roster_better "$prio" "$s" "$best_prio" "$best_score"; then
       best=$h; best_score=$s; best_prio=$prio; best_slots=$nslots; best_runs=${runs:-}
     fi

@@ -109,16 +109,41 @@ cloud_cleanup() {
     echo "build-remote: could not delete cloud box $box; run: "$fx_cli" cloud delete $box" >&2
   fi
 }
+# A codespace is one reused machine: started (or created) for a run and stopped after it, unless
+# a sibling slot's run is still using it. GitHub stops it after its idle timeout either way.
+cs_name=""
+codespace_stop() {
+  [ -n "$cs_name" ] || return 0
+  local n name=$cs_name
+  cs_name=""
+  for n in $(fx_claim_names "$host"); do
+    [ "$n" != "$claim" ] || continue
+    if [ "$(fx_claim_state "$(fx_lockdir)/$n")" = live ]; then
+      echo "build-remote: codespace $name left running for $n" >&2
+      return 0
+    fi
+  done
+  if gh codespace stop -c "$name" >/dev/null 2>&1; then
+    echo "build-remote: codespace $name stopped" >&2
+  else
+    echo "build-remote: could not stop codespace $name; GitHub stops it after $cs_idle idle" >&2
+  fi
+}
 on_signal() {
   cloud_cleanup
+  codespace_stop
   release_claim
   exit 1
 }
-trap 'cloud_cleanup; release_claim' EXIT
+trap 'cloud_cleanup; codespace_stop; release_claim' EXIT
 trap 'on_signal' INT TERM HUP
 
 roster=${FERRYX_BUILD_HOSTS_FILE:-$HOME/.config/ferryx/build-hosts}
 read -r transport target extra < <(awk -v h="$host" '$1==h && $2 !~ /^#/ {$1=""; print; exit}' "$roster")
+# A codespace line's machine type, idle timeout and retention (see build-host-claims.sh).
+cs_machine=$(fx_line_field machine "$FX_CODESPACE_MACHINE" ${extra:-})
+cs_idle=$(fx_line_field idle 30m ${extra:-})
+cs_retention=$(fx_line_field retention 24h ${extra:-})
 for tok in ${extra:-}; do
   case "$tok" in
     cli=?*) [ -n "${FERRYX_CLI:-}" ] || fx_cli=${tok#cli=} ;;
@@ -197,6 +222,45 @@ case "$transport" in
     fi ;;
 esac
 
+# The ssh-style transports (ssh-unix, ssh-darwin, codespace) share one remote-shell command;
+# a codespace sets it in codespace_ready. `rsh_shell` is the shell a command-less run asks for:
+# ssh gives the login shell itself, `gh codespace ssh` needs it named.
+rsh=(ssh -o BatchMode=yes -o ClearAllForwardings=yes "$target")
+rsh_shell=""
+
+# codespace_ready: finds the line's codespace (display name = host name) or creates it, and on
+# its first run provisions it like a cloud box (scripts/lib/linux-build-provision.sh, clone at
+# ~/code/ferryx). `gh codespace ssh` starts a stopped codespace by itself.
+codespace_ready() {
+  local cs out rev repo_dir repo_url
+  cs=$(fx_codespace_lookup "$target" "$host")
+  if [ -n "$cs" ]; then
+    cs_name=${cs%% *}
+  else
+    echo "build-remote: creating codespace $host on $target ($cs_machine, idle $cs_idle, retention $cs_retention)" >&2
+    cs_name=$(gh codespace create -R "$target" -m "$cs_machine" -d "$host" \
+      --idle-timeout "$cs_idle" --retention-period "$cs_retention" </dev/null | tail -1) || cs_name=""
+    [ -n "$cs_name" ] || { echo "build-remote: could not create codespace $host on $target" >&2; return 1; }
+  fi
+  echo "build-remote: codespace $cs_name ($host)" >&2
+  rsh=(gh codespace ssh -c "$cs_name" --)
+  rsh_shell="bash -l"
+  out=$("${rsh[@]}" 'test -f "$HOME/.ferryx-build-provisioned" && echo __FERRYX_PROVISIONED__' </dev/null 2>&1)
+  case "$out" in *__FERRYX_PROVISIONED__*) return 0 ;; esac
+  repo_dir=$(cd "$HERE/.." && pwd)
+  repo_url=${FERRYX_BUILD_REPO_URL:-https://github.com/$target.git}
+  rev=$(git -C "$repo_dir" rev-parse "${FERRYX_BUILD_REV:-origin/main}" 2>/dev/null) || { echo "build-remote: cannot resolve ${FERRYX_BUILD_REV:-origin/main} to provision $cs_name" >&2; return 1; }
+  echo "build-remote: provisioning $cs_name at $rev (first run only)" >&2
+  out=$(mktemp) || return 1
+  # The script lands in a file first: the provisioning commands must not read it from stdin.
+  "${rsh[@]}" -T "cat >\"\$HOME/.fx-provision.sh\" && rm -rf \"\$HOME/code/ferryx\" && mkdir -p \"\$HOME/code\" && bash \"\$HOME/.fx-provision.sh\" '$repo_url' '$rev' \"\$HOME/code/ferryx\" </dev/null && touch \"\$HOME/.ferryx-build-provisioned\" && echo __FERRYX_PROVISIONED__" \
+    <"$HERE/lib/linux-build-provision.sh" 2>&1 | tee "$out" | grep -v '^__FERRYX_PROVISIONED__$' >&2
+  if grep -qx '__FERRYX_PROVISIONED__' "$out"; then rm -f "$out"; return 0; fi
+  rm -f "$out"
+  echo "build-remote: provisioning $cs_name failed; the next run retries it" >&2
+  return 1
+}
+
 # Runs the setup script on the host over the transport's stdin. Its own lines go to stderr; the
 # marker decides, because Tailscale SSH reports no exit status. A cloud box sets itself up inside
 # its job and a terminal-session relay run inside its run script, so both skip this step.
@@ -204,8 +268,8 @@ sccache_ensure() {
   local out rc=0
   out=$(mktemp) || return 1
   case "$transport" in
-    ssh-unix|ssh-darwin)
-      printf '%s\n' "$scc_script" | ssh -o BatchMode=yes -o ClearAllForwardings=yes -T "$target" 'sh -s' >"$out" 2>&1 || rc=$? ;;
+    ssh-unix|ssh-darwin|codespace)
+      printf '%s\n' "$scc_script" | "${rsh[@]}" -T 'sh -s' >"$out" 2>&1 || rc=$? ;;
     ssh-win32)
       printf '%s\n' "$scc_script" | ssh -o BatchMode=yes -o ClearAllForwardings=yes -T "$target" '"C:/Program Files/Git/bin/bash.exe" -s' 2>&1 | tr -d '\r' >"$out" ;;
     instabox)
@@ -245,11 +309,13 @@ report_status() {
 }
 
 status=0
-if ! sccache_ensure; then
+if [ "$transport" = codespace ] && ! codespace_ready; then
+  status=1
+elif ! sccache_ensure; then
   status=6
 else
 case "$transport" in
-  ssh-unix|ssh-darwin)
+  ssh-unix|ssh-darwin|codespace)
     # Tailscale SSH never sends the channel exit-status request, so ssh itself
     # exits 0 on remote failure; the remote side reports its status on a marker
     # line. The run script travels as one quoted bash -c word on stdin to the login shell
@@ -259,7 +325,7 @@ case "$transport" in
       printf 'bash -c %s\n' "$(fx_shquote "$run")"
       printf 's=$?\n'
       printf 'echo "__FERRYX_EXIT__$s"\n'
-    } | ssh -o BatchMode=yes -o ClearAllForwardings=yes -T "$target" >"$out" 2>&1
+    } | "${rsh[@]}" -T ${rsh_shell:+"$rsh_shell"} >"$out" 2>&1
     marker=$(fx_marker_status "$out")
     LC_ALL=C sed '/^__FERRYX_EXIT__[0-9][0-9]*$/d' "$out"
     rm -f "$out"
@@ -707,6 +773,7 @@ JOB
     ;;
 esac
 fi
+codespace_stop
 release_claim
 trap - EXIT INT TERM HUP
 # A claim this run could not release is not something to swallow: it means the host
