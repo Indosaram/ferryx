@@ -10,7 +10,8 @@
 # Indosaram/ferryx (a personal account: its jobs queue forever).
 #
 # The branch holds one commit on top of <rev> that adds .xenobox-gate/command.sh (the command),
-# overlays this checkout's .github/workflows/xenobox-gate.yml and configure-sccache action, and
+# overlays this checkout's .github/workflows/xenobox-gate.yml, configure-sccache action and
+# scripts/zig-prefetch.sh, and
 # drops every other workflow so the push can start nothing but the gate. The run is watched with
 # `gh run view` every --poll seconds (at least 60), its logs and artifacts are downloaded, and
 # the branch is deleted on every exit path (an interrupted run is cancelled first).
@@ -143,6 +144,7 @@ add_blob() {
 }
 add_blob "$repo_dir/.github/workflows/xenobox-gate.yml" .github/workflows/xenobox-gate.yml 100644
 add_blob "$repo_dir/.github/actions/configure-sccache/action.yml" .github/actions/configure-sccache/action.yml 100644
+add_blob "$repo_dir/scripts/zig-prefetch.sh" scripts/zig-prefetch.sh 100755
 add_blob "$work/command.sh" .xenobox-gate/command.sh 100755
 tree=$(git -C "$repo_dir" write-tree) || die 2 "write-tree failed"
 unset GIT_INDEX_FILE

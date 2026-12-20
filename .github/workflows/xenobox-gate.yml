@@ -68,6 +68,31 @@ jobs:
             xenobox-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('src-tauri/Cargo.lock', 'crates/**/Cargo.lock') }}-
             xenobox-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
+      - name: Ghostty revision
+        id: ghostty
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD:src-tauri/vendor/ghostty)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore zig packages
+        id: zig-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: src-tauri/vendor/ghostty/zig-pkg
+          key: xenobox-zig-pkg-${{ steps.ghostty.outputs.sha }}
+
+      # The runner's egress proxy answers zig's own package fetch with HTTP 501 while curl gets
+      # through, so every package the ghostty build may ask for is put in place beforehand.
+      - name: Prefetch zig packages
+        shell: bash
+        run: bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty
+
+      - name: Save zig packages
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: src-tauri/vendor/ghostty/zig-pkg
+          key: ${{ steps.zig-cache.outputs.cache-primary-key }}
+
       - name: Configure sccache
         uses: ./.github/actions/configure-sccache
         with:
