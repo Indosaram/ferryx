@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -70,6 +70,7 @@ describe("structured chat QA states", () => {
     render(<StructuredChatQaFixture state="structured-rollback" />);
     await waitFor(() => expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument());
     expect(screen.queryByTestId("qa-pending-gaps")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByTestId("structured-session-actions"));
     await waitFor(() => expect(screen.getByTestId("structured-undo-button")).toBeInTheDocument());
     expect(screen.getByTestId("structured-compact-button")).toBeInTheDocument();
     expect(screen.getByTestId("structured-clear-button")).toBeInTheDocument();
