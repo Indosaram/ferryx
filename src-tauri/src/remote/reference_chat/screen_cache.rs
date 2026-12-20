@@ -1407,10 +1407,7 @@ mod tests {
         let cache = ReferenceScreenCache::new();
         let first = cache.read_passive(&backend, SESSION).await.expect("first");
         assert!(first.text.contains("initial prompt $"));
-        assert_eq!(
-            cache.counted(Counter::ScreenDiscontinuous),
-            0
-        );
+        assert_eq!(cache.counted(Counter::ScreenDiscontinuous), 0);
 
         // Simulate 15 rapid polls (e.g. 10-15/sec from reference-chat) while output arrives on
         // a remote/peer session whose daemon returns a whole-history replay tagged with a
@@ -1422,10 +1419,8 @@ mod tests {
             let _ = cache.read_passive(&backend, SESSION).await.expect("poll");
         }
 
-        let discontinuous_delta =
-            cache.counted(Counter::ScreenDiscontinuous);
-        let full_delta =
-            cache.counted(Counter::ScreenFull);
+        let discontinuous_delta = cache.counted(Counter::ScreenDiscontinuous);
+        let full_delta = cache.counted(Counter::ScreenFull);
         assert_eq!(
             discontinuous_delta, 0,
             "synthetic whole-replay gap on a non-gapped remote peer must classify as Whole, not Discontinuous"
@@ -1446,10 +1441,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         let latest = cache.read_passive(&backend, SESSION).await.expect("latest");
         assert!(latest.text.contains("stream line 15"), "{:?}", latest.text);
-        assert_eq!(
-            cache.counted(Counter::ScreenDiscontinuous),
-            0
-        );
+        assert_eq!(cache.counted(Counter::ScreenDiscontinuous), 0);
     }
 
     #[test]

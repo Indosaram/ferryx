@@ -5093,12 +5093,16 @@ mod tests {
                 assert!(reader.read_line(&mut line).await.unwrap() > 0);
                 let request = serde_json::from_str::<crate::daemon::DaemonRequest>(&line).unwrap();
                 line.clear();
-                if !matches!(request, crate::daemon::DaemonRequest::SetSessionVisibility { .. }) {
+                if !matches!(
+                    request,
+                    crate::daemon::DaemonRequest::SetSessionVisibility { .. }
+                ) {
                     break request;
                 }
-                let ok = serde_json::to_string(&crate::daemon::DaemonResponse::SetSessionVisibilityOk)
-                    .unwrap()
-                    + "\n";
+                let ok =
+                    serde_json::to_string(&crate::daemon::DaemonResponse::SetSessionVisibilityOk)
+                        .unwrap()
+                        + "\n";
                 write_half.write_all(ok.as_bytes()).await.unwrap();
                 write_half.flush().await.unwrap();
             };
