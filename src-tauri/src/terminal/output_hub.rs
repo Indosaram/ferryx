@@ -1150,6 +1150,28 @@ async fn drive_screen_compression(
     }
 }
 
+/// Runs a streaming compression pass on `session_hub`'s mirror from the output path, after the
+/// publish released the hub's write lock. Output that never pauses would otherwise have its pass
+/// run by [`drive_screen_compression`], which contends with the publisher for the hub and screen
+/// locks and is woken again after every pass; here the pass starts shortly before the driver's
+/// deadline and re-arms the next window, so the driver stays asleep while output keeps coming.
+/// The preference is read with no hub or screen lock held.
+fn compress_streaming_screen_inline(session_hub: &RwLock<SessionHub>) {
+    let enabled = super::cached_terminal_preferences().scrollback_compression;
+    let hub = session_hub.read();
+    let Some(screen) = hub.screen.as_ref() else {
+        return;
+    };
+    let mut screen = screen.lock();
+    if let Err(error) = screen.run_streaming_inline_compression_batch(
+        std::time::Instant::now(),
+        enabled,
+        SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP,
+    ) {
+        tracing::warn!(%error, "screen mirror inline scrollback compression failed");
+    }
+}
+
 #[derive(Clone)]
 pub struct TerminalOutputHub {
     sessions: Arc<RwLock<HashMap<String, Arc<RwLock<SessionHub>>>>>,
@@ -2060,9 +2082,12 @@ impl TerminalOutputHub {
         let chunk = hub
             .buffer
             .push_with_read_timestamp(chunk_bytes, metrics_read_unix_micros)?;
+        let mut compression_due = false;
         let ingest = hub.screen.as_ref().map(|screen| {
             let mut screen = screen.lock();
             screen.feed(&chunk.bytes);
+            let now = std::time::Instant::now();
+            compression_due = screen.is_streaming_compression_inline_due(now);
             (screen.take_program_status(), screen.take_bell_count())
         });
         hub.replay_gap = None;
@@ -2084,6 +2109,9 @@ impl TerminalOutputHub {
         // number `retained_bytes` would return, without a second map lookup and session lock.
         let retained = hub.buffer.retained.retained_bytes();
         drop(hub);
+        if compression_due {
+            compress_streaming_screen_inline(&session_hub);
+        }
         let (ingest, bells) = ingest.unwrap_or_default();
         if bells > 0 {
             self.bells_published

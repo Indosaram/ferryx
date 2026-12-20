@@ -538,6 +538,26 @@ impl ScreenMirror {
             .run_due_steps(now, enabled, max_steps, &mut self.terminal)
     }
 
+    /// Whether the output path should compress this mirror inline at `now`: output has streamed
+    /// long enough that a pass is about to be due. Cheap; checked once per published chunk.
+    pub fn is_streaming_compression_inline_due(&self, now: Instant) -> bool {
+        self.compression.is_streaming_inline_due(now)
+    }
+
+    /// Runs up to `max_steps` steps of a streaming pass from the output path when one is due
+    /// inline at `now`; a completed pass opens the next streaming window instead of disarming, so
+    /// the compression driver stays asleep while output keeps coming. `enabled` is the
+    /// `scrollback-compression` preference.
+    pub fn run_streaming_inline_compression_batch(
+        &mut self,
+        now: Instant,
+        enabled: bool,
+        max_steps: usize,
+    ) -> Result<Option<CompressionStep>, NativeTerminalError> {
+        self.compression
+            .run_streaming_inline_steps(now, enabled, max_steps, &mut self.terminal)
+    }
+
     /// The title-changed signal: the revision of the last completed title command (0 before
     /// any) and the title it set. A reader that woke on output compares the revision with the
     /// one it last saw; the mirror is fed before a chunk is broadcast, so the revision read after
