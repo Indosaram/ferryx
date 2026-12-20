@@ -44,10 +44,19 @@ import { Toaster, toast } from "./components/ui/sonner";
 import { cn } from "./lib/cn";
 import {
   loadActivityMode,
+  loadCollapsedProjects,
   loadWorktreeOrder,
+  persistCollapsedProjects,
+  persistWorktreeOrder,
   saveActivityMode,
   type ActivityMode,
 } from "./lib/sidebarPersistence";
+import { deduplicateSidebarProjects } from "./components/sidebar/sidebarDedup";
+import {
+  applyProjectPromotion,
+  findPromotableSshProjects,
+  hasLiveWorkspaceSessions,
+} from "./lib/projectPromotion";
 import { Button } from "./components/ui/button";
 import { copyTextToClipboard } from "./lib/clipboard";
 import { cycleAppearanceTheme, openAppearanceSurface } from "./lib/appearanceCommands";
@@ -262,7 +271,7 @@ import {
 import * as tauriApi from "./lib/tauri";
 import { acknowledgeOutcomeOnce, agentOutcomeKey, localOutcomeAckKey } from "./lib/agentOutcomeAck";
 import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLifecycle";
-import { getCachedSshHosts } from "./lib/sshHosts";
+import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { reconnectAgentSession } from "./lib/agentReconnect";
@@ -1525,6 +1534,51 @@ function FocusedTerminalPublisher({
   return null;
 }
 
+function computeLiveSshWorkspaceKey(
+  localProjects: readonly RegisteredProject[],
+  activeWorkspaceId: string,
+  activeState: WorkspaceState | null,
+  parkedSnapshots: ReadonlyArray<readonly [string, WorkspaceState]>,
+): string {
+  const parkedById = new Map<string, WorkspaceState>(parkedSnapshots);
+  const liveIds: string[] = [];
+  for (const project of localProjects) {
+    if (project.target?.kind !== "ssh") continue;
+    const wsState = project.workspaceId === activeWorkspaceId
+      ? activeState
+      : (parkedById.get(project.workspaceId) ?? getWorkspaceSnapshot(project.workspaceId));
+    if (hasLiveWorkspaceSessions(wsState?.sessions)) {
+      liveIds.push(project.workspaceId);
+    }
+  }
+  liveIds.sort();
+  return liveIds.join("\0");
+}
+
+function LiveSshSessionObserver({
+  activity,
+  state,
+  localProjects,
+  activeWorkspaceId,
+  onLiveKeyChange,
+}: {
+  activity: WorkspaceActivitySource;
+  state: WorkspaceState;
+  localProjects: readonly RegisteredProject[];
+  activeWorkspaceId: string;
+  onLiveKeyChange: (key: string) => void;
+}): null {
+  const liveKey = useWorkspaceActivity(
+    activity,
+    (views) => computeLiveSshWorkspaceKey(localProjects, activeWorkspaceId, liveStateOf(views, state), views.parkedSnapshots),
+    Object.is,
+  );
+  useEffect(() => {
+    onLiveKeyChange(liveKey);
+  }, [liveKey, onLiveKeyChange]);
+  return null;
+}
+
 function DesktopSidebarPublisher({
   activity,
   state,
@@ -1541,8 +1595,14 @@ function DesktopSidebarPublisher({
     (views) => emptySidebarWorkspaceIds(input.projects, input.activeProjectId, liveStateOf(views, state), views.parkedSnapshots),
     sameStrings,
   );
+  const { hosts: sshHosts } = useSshHosts();
+  const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
+  const dedupedProjects = useMemo(
+    () => deduplicateSidebarProjects(input.projects, sshHosts, remoteState, input.protectedWorkspaceIds),
+    [input.projects, sshHosts, remoteState, input.protectedWorkspaceIds],
+  );
   // The account's collapsed groups as the Sidebar shows them, so a remote client follows them.
-  const projectGroups = useMemo(() => groupProjects(input.projects), [input.projects]);
+  const projectGroups = useMemo(() => groupProjects(dedupedProjects), [dedupedProjects]);
   const accountCollapsed = useAccountCollapse(projectGroups).collapsed;
   useDesktopSidebarPublisher({
     ...input, emptyWorkspaceIds, ...live,
@@ -1736,7 +1796,25 @@ function WorkspaceApp({
   const closeRemovedAccountProjectSessions = useCallback((entry: SessionsKeptEntry) => {
     if (isPrimary) closeAccountProjectSessions(entry);
   }, [closeAccountProjectSessions, isPrimary]);
-  const accountProjects = useAccountProjects(localProjects, addLocalProject, closeRemovedAccountProjectSessions);
+  const { hosts: sshHosts } = useSshHosts();
+  const sshHostsRef = useRef(sshHosts);
+  sshHostsRef.current = sshHosts;
+  const remoteHostState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
+  const [liveSshKey, setLiveSshKey] = useState<string>(() =>
+    computeLiveSshWorkspaceKey(initialProjects, initialActiveProjectId, null, listWorkspaceSnapshots()),
+  );
+  const liveSshWorkspaceIds = useMemo<ReadonlySet<string>>(
+    () => new Set(liveSshKey ? liveSshKey.split("\0") : []),
+    [liveSshKey],
+  );
+  const liveSshWorkspaceIdsRef = useRef(liveSshWorkspaceIds);
+  liveSshWorkspaceIdsRef.current = liveSshWorkspaceIds;
+  const accountProjects = useAccountProjects(
+    localProjects,
+    addLocalProject,
+    closeRemovedAccountProjectSessions,
+    liveSshWorkspaceIds,
+  );
   const accountProjectsRef = useRef(accountProjects);
   accountProjectsRef.current = accountProjects;
   const projects = accountProjects.projects ?? localProjects;
@@ -1747,6 +1825,50 @@ function WorkspaceApp({
   publishedProjects.current = projects;
   useEffect(() => () => releaseEffectiveProjects(publishedProjects.current), []);
   const [activeProjectId, setActiveProjectId] = useState(initialActiveProjectId);
+
+  // Auto-promote duplicate ssh:* projects to their paired daemon:* once no live PTYs remain.
+  useEffect(() => {
+    const { remaps } = findPromotableSshProjects(
+      localProjects,
+      projects,
+      sshHosts,
+      remoteHostState,
+      liveSshWorkspaceIds,
+    );
+    if (remaps.size === 0) return;
+    const currentCollapsed = loadCollapsedProjects() ?? new Set<string>();
+    const currentWorktreeOrder = loadWorktreeOrder();
+    const promoted = applyProjectPromotion(
+      {
+        localProjects,
+        activeProjectId,
+        worktreeOrder: currentWorktreeOrder,
+        collapsedGroupIds: currentCollapsed,
+      },
+      remaps,
+    );
+    if (!promoted.changed) return;
+    if (promoted.localProjects.length !== localProjects.length) {
+      setLocalProjects(promoted.localProjects);
+      persistProjects(promoted.localProjects);
+    }
+    if (promoted.activeProjectId !== activeProjectId) {
+      setActiveProjectId(promoted.activeProjectId);
+      persistActiveProjectId(promoted.activeProjectId);
+    }
+    if (promoted.worktreeOrder !== currentWorktreeOrder) {
+      persistWorktreeOrder(promoted.worktreeOrder);
+    }
+    const collapsedChanged =
+      promoted.collapsedGroupIds.size !== currentCollapsed.size ||
+      [...promoted.collapsedGroupIds].some((id) => !currentCollapsed.has(id));
+    if (collapsedChanged) {
+      persistCollapsedProjects(promoted.collapsedGroupIds);
+    }
+    for (const sshId of remaps.keys()) {
+      clearWorkspaceSnapshot(sshId);
+    }
+  }, [localProjects, projects, sshHosts, remoteHostState, liveSshWorkspaceIds, activeProjectId]);
   // Daemon membership names only projects resolved on this machine: never a peer's entry or a
   // placeholder, and nothing at all until the document has been resolved once.
   const membershipProjects = accountProjects.active ? accountProjects.ownProjects : localProjects;
@@ -3913,7 +4035,7 @@ function WorkspaceApp({
     if (account.active) {
       // A group moves as a whole: every member's key, contiguous, where the group was dropped, so
       // a member another machine listed earlier cannot hold the group in its old place.
-      const groups = groupProjects(projectsRef.current);
+      const groups = groupProjects(deduplicateSidebarProjects(projectsRef.current, sshHostsRef.current, remoteHostStore.getState(), liveSshWorkspaceIdsRef.current));
       const placed = new Set<string>();
       const members: RegisteredProject[] = [];
       for (const workspaceId of orderedWorkspaceIds) {
@@ -4788,7 +4910,7 @@ function WorkspaceApp({
 
   const revealWorktreeProject = useCallback((owner: RegisteredProject) => {
     if (!loadRevealOnWorktreeCreate()) return;
-    const group = groupProjects(projectsRef.current).find((candidate) =>
+    const group = groupProjects(deduplicateSidebarProjects(projectsRef.current, sshHostsRef.current, remoteHostStore.getState(), liveSshWorkspaceIdsRef.current)).find((candidate) =>
       candidate.memberProjects.some((member) => member.workspaceId === owner.workspaceId),
     );
     setIsSidebarOpen((current) => {
@@ -5246,6 +5368,9 @@ function WorkspaceApp({
         activeWorktrees: stateRef.current.worktrees,
         inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
         worktreeOrder: loadWorktreeOrder(),
+        hosts: sshHostsRef.current,
+        remoteState: remoteHostStore.getState(),
+        protectedWorkspaceIds: liveSshWorkspaceIdsRef.current,
         ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
         ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
       });
@@ -7542,6 +7667,9 @@ function WorkspaceApp({
               activeWorktrees: current.worktrees,
               inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
               worktreeOrder: loadWorktreeOrder(),
+              hosts: sshHostsRef.current,
+              remoteState: remoteHostStore.getState(),
+              protectedWorkspaceIds: liveSshWorkspaceIdsRef.current,
               ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
               ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
             }),
@@ -7566,6 +7694,13 @@ function WorkspaceApp({
         windowStateVersion={windowStateVersion}
         reportRuntimeError={reportRuntimeError}
       />
+      <LiveSshSessionObserver
+        activity={activity}
+        state={state}
+        localProjects={localProjects}
+        activeWorkspaceId={activeProject.workspaceId}
+        onLiveKeyChange={setLiveSshKey}
+      />
       <DesktopSidebarPublisher
         activity={activity}
         state={state}
@@ -7576,6 +7711,7 @@ function WorkspaceApp({
           activeProjectId: activeProject.workspaceId,
           worktrees: state.worktrees,
           inactiveProjectWorktrees,
+          protectedWorkspaceIds: liveSshWorkspaceIds,
           ...(laneOrder ? { laneOrder } : {}),
           ...(laneLifecycles ? { laneLifecycles } : {}),
           ...(laneOwners ? { laneOwners } : {}),
@@ -7629,6 +7765,7 @@ function WorkspaceApp({
               projects={projects}
               activeProjectId={activeProject.workspaceId}
               registeredProjectId={registeredProjectId}
+              protectedWorkspaceIds={liveSshWorkspaceIds}
               worktrees={state.worktrees}
               inactiveProjectWorktrees={inactiveProjectWorktrees}
               activePath={activeWorktree?.path || ""}
