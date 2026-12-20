@@ -7338,6 +7338,8 @@ export const RemoteHostConnection: React.FC<{
   const [newWorktreeOpen, setNewWorktreeOpen] = useState(false);
   const [newWorktreeName, setNewWorktreeName] = useState("");
   const [newWorktreeError, setNewWorktreeError] = useState<string | null>(null);
+  /** Why the open project cannot take a new worktree from here; the sheet shows only this. */
+  const [newWorktreeRefusal, setNewWorktreeRefusal] = useState<string | null>(null);
   const [newWorktreeBusy, setNewWorktreeBusy] = useState(false);
   const [worktreeFilterMachineId, setWorktreeFilterMachineId] = useState<string | "all">("all");
   const [newWorktreeTarget, setNewWorktreeTarget] = useState<{
@@ -7351,12 +7353,39 @@ export const RemoteHostConnection: React.FC<{
     setNewWorktreeTarget(target);
     setNewWorktreeName("");
     setNewWorktreeError(null);
+    setNewWorktreeRefusal(null);
     setNewWorktreeOpen(true);
   }, []);
+  /* An SSH project's worktrees are made on the paired computer that hosts the checkout, the same
+     way New terminal routes there; the computer reaching it over SSH cannot. With no such computer
+     online the sheet says so and why, instead of the action doing nothing. */
   const createWorktree = useCallback(() => {
-    if (!model.context.workspaceId || !token) return;
-    openWorktreeDialogFor({ machineId: activeMachineId, workspaceId: model.context.workspaceId });
-  }, [activeMachineId, model.context.workspaceId, openWorktreeDialogFor, token]);
+    const { workspaceId, worktreeSlug, worktreePath } = model.context;
+    if (!workspaceId || !token) return;
+    if (!workspaceId.startsWith("ssh:")) {
+      openWorktreeDialogFor({ machineId: activeMachineId, workspaceId });
+      return;
+    }
+    const owned = isAccountMode && activeMachineId
+      ? sshOwnerTarget(sidebarSections, activeMachineId, workspaceId, worktreeSlug, worktreePath)
+      : null;
+    if (owned && !owned.node.workspaceId.startsWith("ssh:")) {
+      openWorktreeDialogFor({
+        machineId: owned.machineId,
+        workspaceId: owned.node.workspaceId,
+        machineDisplayName: sidebarSections.find((section) => section.machineId === owned.machineId)?.label,
+      });
+      return;
+    }
+    const via = activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null;
+    setNewWorktreeTarget(null);
+    setNewWorktreeName("");
+    setNewWorktreeError(null);
+    setNewWorktreeRefusal(
+      `${via || "This computer"} reaches this project over SSH and can't add worktrees to it. Open the project under the computer that hosts it, then add the worktree there.`,
+    );
+    setNewWorktreeOpen(true);
+  }, [activeMachineId, activeTunnelConnection, isAccountMode, model.context, openWorktreeDialogFor, sidebarSections, token]);
   /** One request to a worktree route on `machineId`: the active link when it is that machine, then
    * the discovery tunnel the sidebar already reads through, otherwise a fresh account connection
    * that is closed afterwards. Null when it is unreachable. */
@@ -9344,43 +9373,49 @@ export const RemoteHostConnection: React.FC<{
         ariaLabel="New worktree"
         testId="new-worktree-sheet"
       >
-        <form
-          className="space-y-3 px-2 pb-3"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submitNewWorktree();
-          }}
-        >
-          <label htmlFor="new-worktree-name" className="block text-sm font-medium text-chat-foreground">
-            Worktree name
-          </label>
-          <input
-            id="new-worktree-name"
-            type="text"
-            value={newWorktreeName}
-            onChange={(event) => setNewWorktreeName(event.target.value)}
-            autoCapitalize="none"
-            autoComplete="off"
-            spellCheck={false}
-            aria-describedby="new-worktree-hint"
-            aria-invalid={newWorktreeError !== null}
-            disabled={newWorktreeBusy}
-            className="h-11 w-full rounded-lg border border-chat-border bg-chat-surface px-3.5 text-base text-chat-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-          />
-          <p id="new-worktree-hint" className="text-sm text-chat-foreground-secondary">
-            {newWorktreeSlug ? `Will be created as ${newWorktreeSlug}` : "Letters, numbers and dashes."}
+        {newWorktreeRefusal ? (
+          <p role="alert" data-testid="new-worktree-refusal" className="mx-2 mb-3 rounded-lg bg-chat-surface p-3 text-sm text-chat-foreground">
+            {newWorktreeRefusal}
           </p>
-          {newWorktreeError ? (
-            <p role="alert" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">{newWorktreeError}</p>
-          ) : null}
-          <button
-            type="submit"
-            disabled={newWorktreeBusy || !newWorktreeSlug}
-            className="flex h-11 w-full items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+        ) : (
+          <form
+            className="space-y-3 px-2 pb-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitNewWorktree();
+            }}
           >
-            {newWorktreeBusy ? "Creating..." : "Create worktree"}
-          </button>
-        </form>
+            <label htmlFor="new-worktree-name" className="block text-sm font-medium text-chat-foreground">
+              Worktree name
+            </label>
+            <input
+              id="new-worktree-name"
+              type="text"
+              value={newWorktreeName}
+              onChange={(event) => setNewWorktreeName(event.target.value)}
+              autoCapitalize="none"
+              autoComplete="off"
+              spellCheck={false}
+              aria-describedby="new-worktree-hint"
+              aria-invalid={newWorktreeError !== null}
+              disabled={newWorktreeBusy}
+              className="h-11 w-full rounded-lg border border-chat-border bg-chat-surface px-3.5 text-base text-chat-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+            />
+            <p id="new-worktree-hint" className="text-sm text-chat-foreground-secondary">
+              {newWorktreeSlug ? `Will be created as ${newWorktreeSlug}` : "Letters, numbers and dashes."}
+            </p>
+            {newWorktreeError ? (
+              <p role="alert" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">{newWorktreeError}</p>
+            ) : null}
+            <button
+              type="submit"
+              disabled={newWorktreeBusy || !newWorktreeSlug}
+              className="flex h-11 w-full items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+            >
+              {newWorktreeBusy ? "Creating..." : "Create worktree"}
+            </button>
+          </form>
+        )}
       </MobileSheet>
 
       <RemoteWorktreeDeleteSheet

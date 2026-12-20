@@ -156,6 +156,23 @@ describe("RemoteApp shell states", () => {
     expect(promptSpy).not.toHaveBeenCalled();
   });
 
+  it("New worktree in an SSH project says why it can't add one instead of doing nothing", async () => {
+    const ssh = { activeContext: { ...baseState.activeContext, workspaceId: "ssh:4f2a9c", worktreeSlug: null } };
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(ssh));
+    vi.stubGlobal("fetch", ticketed(fetchMock));
+    render(<RemoteApp />);
+
+    await screen.findByTestId("mobile-top-bar");
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    const actions = await screen.findByRole("dialog", { name: "Actions" });
+    fireEvent.click(within(actions).getByTestId("overflow-action-new-worktree"));
+
+    const sheet = await screen.findByRole("dialog", { name: "New worktree" });
+    expect(within(sheet).getByTestId("new-worktree-refusal")).toHaveTextContent("reaches this project over SSH");
+    expect(within(sheet).queryByLabelText("Worktree name")).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/v1/workspace/worktrees"))).toBe(false);
+  });
+
   it("a tapped alert for a session that never appears is cleared and reported", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
