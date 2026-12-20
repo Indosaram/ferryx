@@ -1322,4 +1322,55 @@ describe("TerminalSplitView tab strip leading content", () => {
     expect(leading).toHaveLength(1);
     expect(leading[0]!.closest("[data-tab-group-id]")).toHaveAttribute("data-tab-group-id", "group-a");
   });
+
+  it("renders the command palette trigger strictly once on the primary group when split and invokes onOpenCommandPalette", () => {
+    const onOpenCommandPalette = vi.fn();
+    const layout: LayoutState = {
+      tabs: [tab("tab-a", "session-1"), tab("tab-b", "session-2")],
+      activeTabId: "tab-a",
+      tabGroups: {
+        "group-a": { id: "group-a", tabIds: ["tab-a"], activeTabId: "tab-a" },
+        "group-b": { id: "group-b", tabIds: ["tab-b"], activeTabId: "tab-b" },
+      },
+      tabGroupLayout: {
+        type: "split",
+        direction: "horizontal",
+        first: { type: "group", groupId: "group-a" },
+        second: { type: "group", groupId: "group-b" },
+        ratio: 0.5,
+      },
+      focusedGroupId: "group-a",
+      layoutsByTabId: {
+        "tab-a": {
+          root: { type: "leaf", leafId: "leaf-a" },
+          activeLeafId: "leaf-a",
+          expandedLeafId: null,
+          sessionIdsByLeafId: { "leaf-a": "session-1" },
+        },
+        "tab-b": {
+          root: { type: "leaf", leafId: "leaf-b" },
+          activeLeafId: "leaf-b",
+          expandedLeafId: null,
+          sessionIdsByLeafId: { "leaf-b": "session-2" },
+        },
+      },
+    };
+
+    render(
+      <TerminalSplitView
+        layout={layout}
+        sessions={splitSessions()}
+        onOpenCommandPalette={onOpenCommandPalette}
+      />,
+    );
+
+    const buttons = screen.getAllByTestId("tabbar-command-palette-button");
+    expect(buttons).toHaveLength(1);
+    const button = buttons[0]!;
+    expect(button.closest("[data-tab-group-id]")).toHaveAttribute("data-tab-group-id", "group-a");
+    expect(button).toHaveAttribute("aria-label", "Command palette");
+    expect(button).toHaveAttribute("data-shortcut", "commandPalette.open");
+    fireEvent.click(button);
+    expect(onOpenCommandPalette).toHaveBeenCalledTimes(1);
+  });
 });

@@ -1267,4 +1267,14 @@ describe("Sidebar navigation", () => {
     expect(toastMocks.success).not.toHaveBeenCalled();
     clearWorkspaceSnapshot();
   });
+
+  it("renders FolderPlus icon on the Add project button while keeping its accessible name and shortcut tooltip", () => {
+    renderSidebar({ onAddProject: vi.fn() });
+
+    const button = screen.getByRole("button", { name: /^Add project$/ });
+    expect(button).toHaveAttribute("data-shortcut", "project.add");
+    expect(button.getAttribute("title")).toMatch(/^Add project \(.+\)$/);
+    expect(button.querySelector("svg.lucide-folder-plus")).toBeInTheDocument();
+    expect(button.querySelector("svg.lucide-plus")).not.toBeInTheDocument();
+  });
 });

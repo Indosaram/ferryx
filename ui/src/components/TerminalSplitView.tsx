@@ -18,7 +18,7 @@ import {
 } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { getEventCoordinates } from "@dnd-kit/utilities";
-import { Columns2, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, Radio, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
+import { Columns2, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, Radio, RotateCcw, Rows2, Search, SquareTerminal, X } from "lucide-react";
 import { continuationOutcomeUnknown, continuationUnknownHeld } from "../lib/agentResume";
 import { getContinuationAffordance } from "../lib/agentResumeAffordance";
 import type { AgentContinueMode, SpawnTerminalRequest } from "../lib/tauri";
@@ -46,6 +46,8 @@ import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatBinding } from "../lib/sessionLifecycle";
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import { copyTextToClipboard } from "../lib/clipboard";
+import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
+import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
 import { createFileTabMenuHandlers } from "../lib/fileTabPaths";
 import { getFilePreview } from "../lib/filePreviewTabRegistry";
 import { revealPath, toIpcError } from "../lib/tauri";
@@ -259,6 +261,7 @@ type TerminalSplitViewProps = {
   onAddMarkdown?: () => void;
   onAddMobileEmulator?: () => void;
   onOpenSettings?: () => void;
+  onOpenCommandPalette?: () => void;
   agents?: Array<{ name: string; command: string; args: string }>;
   onLaunchAgent?: (agent: { name: string; command: string; args: string }, accountId?: string | null) => void;
   onNewChat?: (agent: ChatAgent) => void;
@@ -347,6 +350,7 @@ export function TerminalSplitView({
   onAddMarkdown,
   onAddMobileEmulator,
   onOpenSettings,
+  onOpenCommandPalette,
   agents,
   onLaunchAgent,
   onNewChat,
@@ -607,7 +611,32 @@ export function TerminalSplitView({
     clearDragState();
   };
 
-  const sharedGroupProps: Omit<TabGroupViewProps, "groupId" | "leadingSpacer" | "tabStripLeading"> = {
+  const isMac = isMacShortcutPlatform();
+  const { overrides: shortcutOverrides } = useShortcutOverrides();
+  const { preset: shortcutPreset } = useShortcutPreset(isMac);
+  const paletteChord = onOpenCommandPalette
+    ? shortcutLabel("commandPalette.open", isMac, shortcutOverrides, shortcutPreset)
+    : "";
+  const commandPaletteAction = onOpenCommandPalette ? (
+    <button
+      type="button"
+      data-testid="tabbar-command-palette-button"
+      aria-label="Command palette"
+      title={paletteChord ? `Command palette (${paletteChord})` : "Command palette"}
+      data-shortcut="commandPalette.open"
+      onClick={onOpenCommandPalette}
+      className="no-drag inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      <Search className="size-3 shrink-0" aria-hidden="true" />
+      {paletteChord ? (
+        <kbd aria-hidden="true" className="rounded border border-border bg-muted px-1 py-px text-[10px] leading-none text-muted-foreground">
+          {paletteChord}
+        </kbd>
+      ) : null}
+    </button>
+  ) : undefined;
+
+  const sharedGroupProps: Omit<TabGroupViewProps, "groupId" | "leadingSpacer" | "tabStripLeading" | "tabStripActions"> = {
     layout: normalizedLayout,
     groups,
     sessions,
@@ -703,6 +732,7 @@ export function TerminalSplitView({
             firstGroupId={firstGroupId}
             leadingSpacer={leadingSpacer}
             tabStripLeading={tabStripLeading}
+            tabStripActions={commandPaletteAction}
             onSetGroupRatio={onSetGroupRatio}
             onEqualizeGroupRun={onEqualizeGroupRun}
             onResizeStart={handleResizeStart}
@@ -729,6 +759,7 @@ export function TerminalSplitView({
             defaultAgentId={defaultAgentId}
             leadingSpacer={leadingSpacer}
             leading={tabStripLeading}
+            actions={commandPaletteAction}
           />
         )}
       </div>
@@ -774,14 +805,15 @@ type TabGroupLayoutRendererProps = {
   firstGroupId: string | null;
   leadingSpacer: number;
   tabStripLeading: React.ReactNode;
+  tabStripActions?: React.ReactNode;
   onSetGroupRatio: (path: string, ratio: number) => void;
   onEqualizeGroupRun: (path: string) => void;
   onResizeStart: (direction: PaneDirection) => void;
   onResizeEnd: () => void;
-  groupProps: Omit<TabGroupViewProps, "groupId" | "leadingSpacer" | "tabStripLeading">;
+  groupProps: Omit<TabGroupViewProps, "groupId" | "leadingSpacer" | "tabStripLeading" | "tabStripActions">;
 };
 
-function TabGroupLayoutRenderer({ node, path, firstGroupId, leadingSpacer, tabStripLeading, onSetGroupRatio, onEqualizeGroupRun, onResizeStart, onResizeEnd, groupProps }: TabGroupLayoutRendererProps) {
+function TabGroupLayoutRenderer({ node, path, firstGroupId, leadingSpacer, tabStripLeading, tabStripActions, onSetGroupRatio, onEqualizeGroupRun, onResizeStart, onResizeEnd, groupProps }: TabGroupLayoutRendererProps) {
   if (node.type === "group") {
     return (
       <TabGroupView
@@ -789,6 +821,7 @@ function TabGroupLayoutRenderer({ node, path, firstGroupId, leadingSpacer, tabSt
         groupId={node.groupId}
         leadingSpacer={node.groupId === firstGroupId ? leadingSpacer : 0}
         tabStripLeading={node.groupId === firstGroupId ? tabStripLeading : null}
+        tabStripActions={node.groupId === firstGroupId ? tabStripActions : undefined}
       />
     );
   }
@@ -808,6 +841,7 @@ function TabGroupLayoutRenderer({ node, path, firstGroupId, leadingSpacer, tabSt
           firstGroupId={firstGroupId}
           leadingSpacer={leadingSpacer}
           tabStripLeading={tabStripLeading}
+          tabStripActions={tabStripActions}
           onSetGroupRatio={onSetGroupRatio}
           onEqualizeGroupRun={onEqualizeGroupRun}
           onResizeStart={onResizeStart}
@@ -831,6 +865,7 @@ function TabGroupLayoutRenderer({ node, path, firstGroupId, leadingSpacer, tabSt
           firstGroupId={firstGroupId}
           leadingSpacer={leadingSpacer}
           tabStripLeading={tabStripLeading}
+          tabStripActions={tabStripActions}
           onSetGroupRatio={onSetGroupRatio}
           onEqualizeGroupRun={onEqualizeGroupRun}
           onResizeStart={onResizeStart}
@@ -852,6 +887,7 @@ type TabGroupViewProps = {
   targetHostPlatform?: string | null;
   leadingSpacer: number;
   tabStripLeading: React.ReactNode;
+  tabStripActions?: React.ReactNode;
   onActivateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onCloseOtherTabs?: (tabId: string) => void;
@@ -936,6 +972,7 @@ function TabGroupView({
   targetHostPlatform = null,
   leadingSpacer,
   tabStripLeading,
+  tabStripActions,
   onActivateTab,
   onCloseTab,
   onCloseOtherTabs,
@@ -1177,6 +1214,7 @@ function TabGroupView({
         onSplitChat={onSplitChat}
         leadingSpacer={leadingSpacer}
         leading={tabStripLeading}
+        actions={tabStripActions}
       />
 
       <TabGroupDropSurface groupId={groupId}>
