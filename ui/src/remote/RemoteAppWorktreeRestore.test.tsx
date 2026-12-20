@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { RemoteApp } from "./RemoteApp";
 import { openWorkspacePicker } from "./home/phoneHomeTestUtils";
+import { requireSidebarRow } from "./remoteSidebarTestUtils";
 import {
   storeAccountSessionToken,
   getStoredAccountSessionToken,
@@ -362,9 +363,10 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
 
     render(<RemoteApp />);
 
+    // The phone home lists the worktrees and marks the restored one as the open context.
     await waitFor(() => {
       expect(screen.getByTestId("phone-panel-start-session")).toBeInTheDocument();
-      expect(screen.getByText("ws-ferryx / main")).toBeInTheDocument();
+      expect(requireSidebarRow("ws-ferryx", "main")).toHaveAttribute("aria-current", "true");
     });
 
     expect(getAccountLastSelectedTarget(window.location.origin)).toEqual({

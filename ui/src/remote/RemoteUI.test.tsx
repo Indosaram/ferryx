@@ -185,6 +185,11 @@ function chatLaneFixture(url: string): Response | null {
   if (url.includes("/api/v1/sessions")) {
     return jsonResponse({ sessions: [] });
   }
+  // A worktree opening in Chat asks for a running structured chat to attach to; none is running.
+  // Answered by URL so the probe never consumes a response a test queued for its own sequence.
+  if (/\/api\/v1\/structured-chat\/sessions(?:\?|$)/.test(url)) {
+    return jsonResponse({ sessions: [] });
+  }
   if (url.includes("/reference-chat/") && url.includes("/history")) {
     return jsonResponse({
       source: "claude-transcript",

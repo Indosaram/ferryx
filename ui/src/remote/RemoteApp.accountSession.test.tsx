@@ -425,16 +425,17 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     render(<RemoteApp />);
 
     await waitFor(() => screen.getByTestId("phone-panel-start-session"));
-    expect(screen.getByTestId("mobile-home")).toBeDefined();
-    expect(screen.queryByTestId("remote-worktrees-inline")).toBeNull();
+    // The phone home opens on Worktrees: its list is the body, inside the home, before any choice.
+    const home = screen.getByTestId("mobile-home");
+    expect(home.getAttribute("data-destination")).toBe("worktrees");
+    expect(within(home).getByTestId("remote-worktrees-inline")).toBeDefined();
+    expect(within(home).getByRole("heading", { name: "Worktrees" })).toBeDefined();
 
-    // The phone home is the body here, and the session header's status cluster - which owns
-    // the mode switch - is not rendered yet, so no terminal can be mounted whichever mode the app
-    // will end up in.
+    // The session header's status cluster - which owns the mode switch - is not rendered yet, so
+    // no terminal can be mounted whichever mode the app will end up in.
     expect(screen.queryByTestId("remote-terminal-grid")).toBeNull();
     expect(screen.queryByTestId("remote-terminal")).toBeNull();
     expect(screen.queryByTestId("account-worktrees-container")).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Worktrees" })).toBeNull();
 
     expect(
       mockTunnelTransport.fetchLike.mock.calls.some(([path]) =>
