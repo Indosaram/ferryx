@@ -667,9 +667,9 @@ describe("RemoteApp machine inventory selection", () => {
       await openWorkspacePicker();
       const main = await findSidebarRow("ws-ferryx", "main");
       await act(async () => { fireEvent.click(main); });
-      await act(async () => { await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
-    openRemoteTerminalView(); });
-      expect(screen.getByTestId("remote-terminal")).toBeInTheDocument();
+      await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+      openRemoteTerminalView();
+      await screen.findByTestId("remote-terminal");
       return harness;
     }
 
@@ -678,7 +678,10 @@ describe("RemoteApp machine inventory selection", () => {
       await openWorkspacePicker();
       const feature = await findSidebarRow("ws-ferryx", "feature");
       await act(async () => { fireEvent.click(feature); });
-      await waitFor(() => expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "true"));
+      await waitFor(() => {
+        expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
+        expect(screen.queryByTestId("remote-terminal")).toBeNull();
+      });
     });
 
     it("keeps the terminal when the computer refuses the other worktree", async () => {

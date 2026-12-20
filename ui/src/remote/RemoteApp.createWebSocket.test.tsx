@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import React, { useState, useEffect } from "react";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { RemoteApp } from "./RemoteApp";
+import { hasRemoteWorkspaceHeader, openRemoteTerminalView } from "./testOpenTerminal";
 import { openWorkspacePicker } from "./home/phoneHomeTestUtils";
 import { storeAccountSessionToken, clearStoredAccountSessionToken, storeAccountOrigin, clearStoredAccountOrigin } from "./accountSession";
 import { remoteHostStore } from "../state/remoteHostStore";
@@ -301,10 +302,8 @@ describe("RemoteApp createWebSocket factory stability regression", () => {
     });
 
     // The remote client opens in chat view; the terminal mounts once terminal mode is chosen.
-    const terminalMode = await screen.findByTestId("remote-view-mode-terminal");
-    act(() => {
-      terminalMode.click();
-    });
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
 
     await screen.findByTestId("mock-remote-terminal");
 
@@ -344,8 +343,8 @@ describe("RemoteApp createWebSocket factory stability regression", () => {
     const picker = await openWorkspacePicker();
     const option = await within(picker).findByRole("button", { name: /main/i });
     act(() => option.click());
-    const terminalMode = await screen.findByTestId("remote-view-mode-terminal");
-    act(() => terminalMode.click());
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
     await screen.findByTestId("mock-remote-terminal");
 
     const original = capturedProps[capturedProps.length - 1];

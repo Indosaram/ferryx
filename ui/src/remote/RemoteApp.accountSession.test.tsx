@@ -611,8 +611,6 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     expect(screen.getByTestId("remote-context-label").textContent).toBe("wsA / main");
     expect(MockTestWebSocket.instances.some((s) => s.url.includes("sess-new-wsB"))).toBe(false);
 
-    await switchToTerminalMode();
-
     currentHostWorkspace = "wsB";
     currentHostSlug = "feature-b";
     currentHostSessionId = "sess-new-wsB";
@@ -638,7 +636,8 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     // is one explicit switch away and attaches only then.
     await waitFor(() => {
       expect(screen.getByTestId("remote-context-label").textContent).toBe("wsB / feature-b");
-      expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
+      expect(screen.queryByTestId("remote-terminal-grid")).toBeNull();
     });
     await switchToTerminalMode();
     await waitFor(() => {
@@ -1525,10 +1524,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     );
     expect(calledSelect).toBe(false);
 
-    const chatBtn = await waitFor(() => screen.getByTestId("remote-view-mode-terminal"));
-    act(() => {
-      fireEvent.click(chatBtn);
-    });
+    await switchToTerminalMode();
 
     await waitFor(() => {
       const openedTerminal = mockTunnelTransport.openWebSocket.mock.calls.some((call: any[]) =>
@@ -1566,10 +1562,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
       fireEvent.click(remountWorktreeBtn);
     });
 
-    const remountChatBtn = await waitFor(() => screen.getByTestId("remote-view-mode-terminal"));
-    act(() => {
-      fireEvent.click(remountChatBtn);
-    });
+    await switchToTerminalMode();
 
     const freshTerminalPath = await freshRemountDeferred.promise;
     expect(freshTerminalPath).toContain("machine-sess-999");
@@ -2454,10 +2447,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
       fireEvent.click(worktreeOptionBtn);
     });
 
-    const chatBtn = await waitFor(() => screen.getByTestId("remote-view-mode-terminal"));
-    act(() => {
-      fireEvent.click(chatBtn);
-    });
+    await switchToTerminalMode();
 
     await waitFor(() => {
       expect(mockTunnelTransport.openWebSocket).toHaveBeenCalledWith(
