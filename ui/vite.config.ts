@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Rollup } from "vite";
 import react from "@vitejs/plugin-react";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -110,6 +110,103 @@ export function buildStamp(version: string): string {
   return `${version} ${revision} ${builtAt}`;
 }
 
+/**
+ * Heavy optional vendor graphs that the first desktop paint must not load. Each gets a named
+ * chunk so it loads with the feature that needs it, and so `scripts/perf/ui-bundle-budget.mjs`
+ * can see by file name when one leaks into the initial static graph. Mermaid's own lazy
+ * diagram splits under `dist/chunks/` keep Rollup's default chunking; folding them into one
+ * chunk would load every diagram type the first time any diagram renders.
+ */
+function vendorChunk(modulePath: string): string | undefined {
+  const at = modulePath.lastIndexOf("/node_modules/");
+  if (at < 0) return undefined;
+  const rest = modulePath.slice(at + "/node_modules/".length).split("/");
+  const pkg = rest[0].startsWith("@") ? `${rest[0]}/${rest[1]}` : rest[0];
+  if (pkg.startsWith("@tiptap/") || pkg.startsWith("prosemirror-")) return "vendor-tiptap";
+  if (pkg === "react-big-calendar") return "vendor-big-calendar";
+  if (pkg === "recharts") return "vendor-recharts";
+  if (pkg === "mermaid") return modulePath.includes("/mermaid/dist/chunks/") ? undefined : "vendor-mermaid";
+  if (pkg === "katex") return "vendor-katex";
+  if (pkg === "highlight.js") return "vendor-highlight";
+  if (pkg === "react-markdown" || pkg === "unified" || pkg.startsWith("remark-") || pkg.startsWith("rehype-")) {
+    return "vendor-markdown";
+  }
+  return undefined;
+}
+
+/** Every module reachable from `start` by following `next`, `start` included. */
+function closure(start: readonly string[], next: (id: string) => readonly string[]): Set<string> {
+  const seen = new Set<string>();
+  const pending = [...start];
+  for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    pending.push(...next(id));
+  }
+  return seen;
+}
+
+/** Plugin modules (CommonJS proxies and the like) carry a \0 prefix and a ?query on the real path. */
+function modulePathOf(id: string): string {
+  return id.replace(/^\0/, "").split("?")[0].split("\\").join("/");
+}
+
+/** The vendor chunk of every module that gets one, computed once per module graph. */
+const vendorChunkByModuleByGraph = new WeakMap<Rollup.ManualChunkMeta["getModuleInfo"], Map<string, string>>();
+
+/**
+ * A vendor chunk also takes the unnamed modules that sit between two of its own modules, such as
+ * the CommonJS proxies inside highlight.js: left in a chunk of their own they would import from
+ * and be imported by the vendor chunk, a circular chunk whose evaluation order Rollup cannot
+ * guarantee.
+ */
+function vendorChunkByModule(meta: Rollup.ManualChunkMeta): Map<string, string> {
+  const cached = vendorChunkByModuleByGraph.get(meta.getModuleInfo);
+  if (cached) return cached;
+  const membersByChunk = new Map<string, string[]>();
+  for (const id of Array.from(meta.getModuleIds())) {
+    const chunk = vendorChunk(modulePathOf(id));
+    if (chunk) membersByChunk.set(chunk, [...(membersByChunk.get(chunk) ?? []), id]);
+  }
+  const assigned = new Map<string, string>();
+  for (const [chunk, members] of Array.from(membersByChunk)) for (const id of members) assigned.set(id, chunk);
+  for (const [chunk, members] of Array.from(membersByChunk)) {
+    const above = closure(members, (id) => meta.getModuleInfo(id)?.importers ?? []);
+    for (const id of Array.from(closure(members, (id) => meta.getModuleInfo(id)?.importedIds ?? []))) {
+      if (above.has(id) && !assigned.has(id)) assigned.set(id, chunk);
+    }
+  }
+  vendorChunkByModuleByGraph.set(meta.getModuleInfo, assigned);
+  return assigned;
+}
+
+/**
+ * A function, not an object: the mobile config merges this base and builds a graph without the
+ * desktop-only modules, and a function only names the modules that graph actually contains.
+ */
+function manualChunks(id: string, meta: Rollup.ManualChunkMeta): string | undefined {
+  return vendorChunkByModule(meta).get(id);
+}
+
+/**
+ * Mail and remote chat are app code the desktop shell also imports statically in part (unread
+ * counts, transports, chat helpers), so they are not regrouped through manualChunks: a feature
+ * chunk merges modules that different lazy entries load, and Rollup then groups the rest of their
+ * lazy graph next to the modules that import the feature, which builds circular chunks. Their
+ * lazy entry points (the mail app, its settings and popout, the chat workspace, structured chat
+ * and chat math) already get async chunks of their own; this only names those chunks.
+ */
+const FEATURE_CHUNK_DIRS: ReadonlyArray<readonly [dir: string, prefix: string]> = [
+  ["/src/mail/", "feature-mail"],
+  ["/src/remote/chat/", "feature-remote-chat"],
+];
+
+function chunkFileNames(chunk: Rollup.PreRenderedChunk): string {
+  const facade = chunk.facadeModuleId ? modulePathOf(chunk.facadeModuleId) : "";
+  const feature = FEATURE_CHUNK_DIRS.find(([dir]) => facade.includes(dir) && !facade.includes("/node_modules/"));
+  return feature ? `assets/${feature[1]}-[name]-[hash].js` : "assets/[name]-[hash].js";
+}
+
 export default defineConfig({
   plugins: [react()],
   define: {
@@ -122,6 +219,17 @@ export default defineConfig({
     },
   },
   clearScreen: false,
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks,
+        // Only the modules named above go into a vendor chunk; their dependencies keep default
+        // chunking, so a shared module such as react is never pulled into an optional chunk.
+        onlyExplicitManualChunks: true,
+        chunkFileNames,
+      },
+    },
+  },
   server: {
     host: DEV_HOST,
     port: DEV_PORT,
