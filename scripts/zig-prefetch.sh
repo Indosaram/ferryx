@@ -7,7 +7,7 @@
 # The XenoBox runner's egress proxy answers zig's own package fetch with HTTP 501 while curl gets
 # through, so the ghostty build fails there unless its packages are already in place. Zig 0.17
 # keeps fetched packages project-local in <root>/zig-pkg/<hash> and uses a directory that exists
-# under the pinned hash as is. Every build.zig.zon in the project and in each unpacked package is
+# under the pinned hash as is. Those manifests and the root manifest of each unpacked package are
 # read (lazy dependencies included: all of ghostty's come to well under 100 MB), so the set is
 # fixed by the submodule revision and the result can be cached on it.
 set -euo pipefail
@@ -51,7 +51,9 @@ unpack() {
 
 fetched=0
 while :; do
-  zons=$(find "$root" -name build.zig.zon -not -path '*/.git/*')
+  # The project's own manifests, its path packages (pkg/*) and each fetched package's root
+  # manifest; examples and tests inside them pin placeholder URLs nothing builds.
+  zons=$(ls "$root"/build.zig.zon "$root"/pkg/*/build.zig.zon "$pkg"/*/build.zig.zon 2>/dev/null)
   # shellcheck disable=SC2086 # one path per line, none with spaces
   todo=$(pinned $zons | while read -r url hash; do [ -d "$pkg/$hash" ] || echo "$url $hash"; done | sort -u)
   [ -n "$todo" ] || break

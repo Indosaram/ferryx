@@ -26,7 +26,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_TARGET_DIR: ${{ github.workspace }}/../xenobox-target
-      XENOBOX_GATE_OUT: ${{ github.workspace }}/../xenobox-gate-out
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,7 +119,8 @@ jobs:
           set -eu
           git config --global user.name ferryx-ci
           git config --global user.email ferryx-ci@users.noreply.github.com
-          mkdir -p "$XENOBOX_GATE_OUT" "$CARGO_TARGET_DIR"
+          echo "XENOBOX_GATE_OUT=$RUNNER_TEMP/xenobox-gate-out" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/xenobox-gate-out" "$CARGO_TARGET_DIR"
           echo "cpus=$(sysctl -n hw.ncpu) mem=$(( $(sysctl -n hw.memsize) / 1073741824 ))G"; df -h .
           [ ! -f scripts/fetch-ffmpeg.mjs ] || bun scripts/fetch-ffmpeg.mjs
 
@@ -147,6 +147,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: xenobox-gate-out
-          path: ${{ github.workspace }}/../xenobox-gate-out
+          path: ${{ runner.temp }}/xenobox-gate-out
           if-no-files-found: ignore
           retention-days: 7
