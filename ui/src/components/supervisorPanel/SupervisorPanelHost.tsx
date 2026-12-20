@@ -28,6 +28,7 @@ import { useVoiceConversation } from '../../lib/useVoiceConversation';
 import { desktopProjectMemoryActions } from '../../lib/supervisorSetup';
 import type { ProjectMemoryActions } from '../../lib/projectMemory';
 import { ProjectMemorySwitches } from '../supervisor/ProjectMemorySwitches';
+import { usePageHidden } from '../../lib/pageVisibility';
 
 export type SupervisorPanelHostProps = {
   onFocusSession: (sessionRef: SessionRef) => void;
@@ -179,6 +180,7 @@ export function SupervisorPanelHost({
 }: SupervisorPanelHostProps) {
   const sidebarVisible = useContext(SidebarSupervisorVisibilityContext);
   const isVisible = visible ?? sidebarVisible;
+  const pageHidden = usePageHidden();
   const [snapshot, setSnapshot] = useState<PanelSnapshot | null>(null);
   const [prLane, setPrLane] = useState<PrLane | null>(null);
   const [worktrees, setWorktrees] = useState<readonly WorktreeOnBranch[]>([]);
@@ -275,13 +277,14 @@ export function SupervisorPanelHost({
     };
   }, [load, subscribe]);
 
-  // Ages ("waiting 23 min") move without an event; one slow tick keeps them honest while visible.
+  // Ages ("waiting 23 min") move without an event; one slow tick keeps them honest while the
+  // panel is shown in a visible window.
   useEffect(() => {
-    if (!isVisible) return;
+    if (!isVisible || pageHidden) return;
     setTick(now());
     const timer = window.setInterval(() => setTick(now()), 30_000);
     return () => window.clearInterval(timer);
-  }, [isVisible, now]);
+  }, [isVisible, pageHidden, now]);
 
   // The PR lane is its own read and its own frame (`panel.prs`); a build without the route keeps
   // the section hidden instead of showing an empty lane that claims nothing waits on the owner.

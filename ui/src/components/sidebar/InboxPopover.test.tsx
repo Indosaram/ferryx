@@ -247,3 +247,94 @@ describe("InboxPopover", () => {
     expect(screen.getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(1);
   });
 });
+
+describe("InboxPopover age tick while the window is hidden", () => {
+  let visibility: DocumentVisibilityState = "visible";
+
+  /** Flips the page's visibility the way a minimize or restore does, then announces it. */
+  function setVisibility(state: DocumentVisibilityState) {
+    visibility = state;
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => visibility === "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+
+  function resetVisibility() {
+    visibility = "visible";
+    Reflect.deleteProperty(document, "visibilityState");
+    Reflect.deleteProperty(document, "hidden");
+  }
+
+  /** Records `visibilitychange` listeners so a test can prove unmount removed every one it added. */
+  function trackVisibilityListeners() {
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    const listeners = (calls: ReadonlyArray<readonly unknown[]>) =>
+      calls.filter(([type]) => type === "visibilitychange").map(([, listener]) => listener);
+    return {
+      added: () => listeners(add.mock.calls).length,
+      live: () => {
+        const removed = new Set(listeners(remove.mock.calls));
+        return listeners(add.mock.calls).filter((listener) => !removed.has(listener));
+      },
+    };
+  }
+
+  afterEach(() => {
+    resetVisibility();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  async function mountWithClock() {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.UTC(2026, 10, 2, 14, 17, 0));
+    // The popover reads the clock only for its age tick, so the mock counts ticks.
+    const now = vi.fn(() => Date.now());
+    const view = render(
+      <InboxPopover
+        onClose={vi.fn()}
+        onFocusSession={vi.fn()}
+        load={async () => panelSnapshotFixture}
+        subscribe={feed().subscribe}
+        actionsFor={() => actions()}
+        now={now}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    now.mockClear();
+    return { now, ...view };
+  }
+
+  it("does not tick while hidden and refreshes at once on reveal", async () => {
+    const { now } = await mountWithClock();
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(now).toHaveBeenCalledTimes(1);
+
+    act(() => setVisibility("hidden"));
+    expect(document.hidden).toBe(true);
+    now.mockClear();
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(now).not.toHaveBeenCalled();
+
+    act(() => setVisibility("visible"));
+    expect(now).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(now).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops ticking and drops its visibility listener on unmount", async () => {
+    const listeners = trackVisibilityListeners();
+    const { now, unmount } = await mountWithClock();
+    expect(listeners.added()).toBeGreaterThan(0);
+
+    unmount();
+    expect(listeners.live()).toEqual([]);
+    act(() => setVisibility("hidden"));
+    act(() => setVisibility("visible"));
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(now).not.toHaveBeenCalled();
+  });
+});

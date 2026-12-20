@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 
 import { cn } from '../../lib/cn';
+import { usePageHidden } from '../../lib/pageVisibility';
 import type { PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
 import { stoppedNotice, SUPERVISOR_COPY } from './copy';
 
@@ -198,6 +199,7 @@ export function useGraceAction<T>(graceMs: number = ACTION_GRACE_MS) {
   const [queued, setQueued] = useState<{ value: T; deadline: number } | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const runRef = useRef<((value: T) => void) | null>(null);
+  const pageHidden = usePageHidden();
   useEffect(() => {
     if (!queued) return;
     const fire = () => {
@@ -211,13 +213,17 @@ export function useGraceAction<T>(graceMs: number = ACTION_GRACE_MS) {
       fire();
       return;
     }
-    const tick = window.setInterval(() => setNow(Date.now()), 250);
     const done = window.setTimeout(fire, remaining);
-    return () => {
-      window.clearInterval(tick);
-      window.clearTimeout(done);
-    };
+    return () => window.clearTimeout(done);
   }, [queued]);
+  // The countdown is only paint: it stops while the window is hidden (the call above still runs
+  // on its deadline) and catches up on reveal.
+  useEffect(() => {
+    if (!queued || pageHidden) return;
+    setNow(Date.now());
+    const tick = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(tick);
+  }, [queued, pageHidden]);
   const queue = useCallback(
     (value: T, run: (value: T) => void) => {
       runRef.current = run;
