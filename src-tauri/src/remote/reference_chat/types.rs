@@ -213,7 +213,7 @@ impl ReferenceNativeHistoryKind {
             "claude" => Self::Claude,
             "codex" => Self::Codex,
             "omp" => Self::Omp,
-            "omo" => Self::Omo,
+            "omo" | "maho" | "mhc" => Self::Omo,
             "gjc" => Self::Gjc,
             "pi" => Self::Pi,
             "copilot" => Self::Copilot,
@@ -1657,6 +1657,14 @@ mod tests {
         );
         assert_eq!(
             ReferenceNativeHistoryKind::from_registry_id("omo"),
+            ReferenceNativeHistoryKind::Omo
+        );
+        assert_eq!(
+            ReferenceNativeHistoryKind::from_registry_id("maho"),
+            ReferenceNativeHistoryKind::Omo
+        );
+        assert_eq!(
+            ReferenceNativeHistoryKind::from_registry_id("mhc"),
             ReferenceNativeHistoryKind::Omo
         );
         assert_eq!(

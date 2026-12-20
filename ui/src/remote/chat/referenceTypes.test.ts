@@ -294,6 +294,8 @@ describe("reference registry mapping", () => {
     expect(referenceNativeKindFromRegistryId("  Codex ")).toBe("codex");
     expect(referenceNativeKindFromRegistryId("omp")).toBe("omp");
     expect(referenceNativeKindFromRegistryId("omo")).toBe("omo");
+    expect(referenceNativeKindFromRegistryId("maho")).toBe("omo");
+    expect(referenceNativeKindFromRegistryId("mhc")).toBe("omo");
     expect(referenceNativeKindFromRegistryId("gjc")).toBe("gjc");
     expect(referenceNativeKindFromRegistryId("pi")).toBe("pi");
     expect(referenceNativeKindFromRegistryId("copilot")).toBe("copilot");

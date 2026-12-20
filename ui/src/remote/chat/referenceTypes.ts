@@ -656,6 +656,8 @@ export function referenceNativeKindFromRegistryId(registryId: string): Reference
     case "omp":
       return "omp";
     case "omo":
+    case "maho":
+    case "mhc":
       return "omo";
     case "gjc":
       return "gjc";

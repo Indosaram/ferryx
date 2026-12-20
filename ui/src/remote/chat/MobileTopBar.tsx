@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { ChevronLeft, Ellipsis, MessageSquare, Server } from "lucide-react";
+import { ChevronDown, ChevronLeft, Ellipsis, MessageSquare, Server } from "lucide-react";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
 
@@ -47,6 +47,8 @@ export interface MobileTopBarProps {
   readonly viewMode: "chat" | "terminal" | null;
   readonly onViewModeChange: (mode: "chat" | "terminal") => void;
   readonly sessionCount?: number | null;
+  /** When true (and the square count badge is hidden), tapping the header title opens the session switcher. */
+  readonly canSwitchSessions?: boolean;
   readonly switcherOpen?: boolean;
   readonly onOpenSwitcher?: () => void;
   readonly menuOpen?: boolean;
@@ -68,6 +70,7 @@ export function MobileTopBar({
   viewMode,
   onViewModeChange,
   sessionCount = null,
+  canSwitchSessions = false,
   switcherOpen = false,
   onOpenSwitcher,
   menuOpen = false,
@@ -116,6 +119,71 @@ export function MobileTopBar({
           )}
         </div>
 
+        {canSwitchSessions && onOpenSwitcher && !hideControls ? (
+          <button
+            type="button"
+            data-testid="mobile-topbar-session-switcher"
+            aria-label={`Switch session: ${title}`}
+            aria-haspopup="dialog"
+            aria-expanded={switcherOpen}
+            onClick={onOpenSwitcher}
+            className="flex min-w-12 flex-1 flex-col items-start rounded-lg px-1 py-0.5 text-left transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <div className="flex w-full min-w-0 items-center gap-1.5">
+              {logo ? (
+                <img
+                  src={logo}
+                  alt=""
+                  data-agent-type={agentType}
+                  className={cn("size-4 shrink-0", monochrome && "agent-tab-logo--monochrome opacity-80")}
+                />
+              ) : null}
+              <span className="min-w-0 truncate text-base font-medium text-chat-foreground">{title}</span>
+              <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-secondary" />
+              {activityState === "working" ? (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 shrink-0 rounded-full bg-status-working motion-safe:animate-pulse"
+                  />
+                  <span className="sr-only">Working</span>
+                </>
+              ) : activityState === "waiting" ? (
+                <>
+                  <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-warning" />
+                  <span className="sr-only">Needs approval</span>
+                </>
+              ) : null}
+            </div>
+            <div className="flex w-full min-w-0 items-center gap-1.5 text-[0.8125rem] text-chat-foreground-secondary">
+              <span id={contextLabelId} className="sr-only">Current desktop context</span>
+              <span
+                aria-labelledby={contextLabelId}
+                data-testid="remote-context-label"
+                className="min-w-8 shrink truncate"
+              >
+                {contextLabel}
+              </span>
+              {hostBadge ? (
+                <>
+                  <span aria-hidden="true" className="shrink-0 text-chat-foreground-tertiary max-[374px]:hidden">·</span>
+                  {/* Cap the badge via max-w rather than shrinking so the host name stays legible (R1/IS-4). */}
+                  <span
+                    data-testid="remote-connection-badge"
+                    data-connection={hostBadge.transport}
+                    className="flex min-w-12 max-w-[50%] shrink-0 items-center gap-1"
+                  >
+                    <span className="sr-only">{hostBadge.ariaLabel}</span>
+                    <Server aria-hidden="true" className="size-3 shrink-0" />
+                    <span data-testid="remote-connection-badge-label" className="min-w-0 truncate">
+                      {hostBadge.label}
+                    </span>
+                  </span>
+                </>
+              ) : null}
+            </div>
+          </button>
+        ) : (
         <div className="flex-1 min-w-12">
           <div className="flex min-w-0 items-center gap-1.5">
             {logo ? (
@@ -170,6 +238,7 @@ export function MobileTopBar({
             ) : null}
           </div>
         </div>
+        )}
 
         {/* Shrinks with the row: at large text sizes the controls scroll sideways instead of widening the page. */}
         {hideControls ? null : (

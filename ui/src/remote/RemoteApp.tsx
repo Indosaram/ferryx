@@ -6899,13 +6899,22 @@ export const RemoteHostConnection: React.FC<{
     void remoteStructuredChatTransport()({ op: "listSessions", body: {} }, controller.signal)
       .then((listed) => {
         if (controller.signal.aborted || structuredChatContextKeyRef.current !== contextKey || !listed.ok) return;
-        const active = listed.data.find(
-          (row) =>
-            REMOTE_STRUCTURED_PROVIDERS.has(row.provider) &&
-            row.state === "running" &&
-            ((terminalSessionId !== null && row.terminalSessionId === terminalSessionId) ||
-              (row.terminalSessionId === undefined && normalizeRemoteWorktreePath(row.cwd) === targetNorm)),
-        );
+        const active =
+          listed.data.find(
+            (row) =>
+              REMOTE_STRUCTURED_PROVIDERS.has(row.provider) &&
+              row.state === "running" &&
+              terminalSessionId !== null &&
+              row.terminalSessionId === terminalSessionId,
+          ) ??
+          (targetNorm
+            ? listed.data.find(
+                (row) =>
+                  REMOTE_STRUCTURED_PROVIDERS.has(row.provider) &&
+                  row.state === "running" &&
+                  normalizeRemoteWorktreePath(row.cwd) === targetNorm,
+              )
+            : undefined);
         if (active) {
           setChatStructuredProvider(active.provider);
           setChatStructuredSessionId(active.sessionId);
@@ -8376,10 +8385,33 @@ export const RemoteHostConnection: React.FC<{
     && (phoneNav.screen.kind === "home" || (!token && !initialAccountTarget && phoneOpening === null));
   const openPhoneSession = (option: AccountWorktreeOption, createTerminal = false) => {
     if (phoneOpening !== null) return;
-    setPhoneOpening(option.worktreeLabel ?? option.worktreeSlug ?? option.machineDisplayName ?? "your worktree");
+    let resolvedOption = option;
+    // When opening a worktree from phone Home without an explicit sessionId, attach directly
+    // to an existing running agent session in that worktree (waiting > working > idle agent)
+    // instead of landing on an idle zsh tab.
+    if (!option.sessionId && !createTerminal) {
+      const entries = accountDiscoveryRef.current.sessionInventories[option.machineId]?.entries ?? [];
+      const optPath = normalizeRemoteWorktreePath(option.worktreePath ?? null);
+      const matchingAgents = entries.filter((entry) => {
+        if (!entry.running || !entry.agentType || !entry.agentType.trim()) return false;
+        const entryPath = normalizeRemoteWorktreePath(entry.cwd ?? null);
+        if (optPath && entryPath) return entryPath === optPath;
+        return entry.workspaceId === option.workspaceId && entry.worktreeSlug === option.worktreeSlug;
+      });
+      if (matchingAgents.length > 0) {
+        const rank = (state: string | null) => (state === "waiting" ? 0 : state === "working" ? 1 : 2);
+        const best = [...matchingAgents].sort((a, b) => rank(a.activityState) - rank(b.activityState))[0]!;
+        resolvedOption = {
+          ...option,
+          sessionId: best.sessionId,
+          ...(best.daemonEpoch ? { daemonEpoch: best.daemonEpoch } : {}),
+        } as AccountWorktreeOption;
+      }
+    }
+    setPhoneOpening(resolvedOption.worktreeLabel ?? resolvedOption.worktreeSlug ?? resolvedOption.machineDisplayName ?? "your worktree");
     phoneNav.openSession();
     const generationBefore = accountSelectionGenerationRef.current;
-    const attempt = selectAccountOption(option, "explicit", createTerminal);
+    const attempt = selectAccountOption(resolvedOption, "explicit", createTerminal);
     const generation = accountSelectionGenerationRef.current;
     void attempt.then((ok) => {
       setPhoneOpening(null);
@@ -8822,6 +8854,7 @@ export const RemoteHostConnection: React.FC<{
           viewMode={viewMode === "chat" || viewMode === "terminal" ? viewMode : null}
           onViewModeChange={setViewMode}
           sessionCount={phoneHome ? undefined : (sessionSheetTabs.length >= 1 ? sessionSheetTabs.length : undefined)}
+          canSwitchSessions={phoneHome && sessionSheetTabs.length > 1}
           switcherOpen={switcherOpen}
           onOpenSwitcher={() => setSwitcherOpen(true)}
           menuOpen={menuOpen}
