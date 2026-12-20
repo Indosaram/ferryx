@@ -21,7 +21,7 @@ pub const COMPRESSION_STEP_INTERVAL: Duration = Duration::from_millis(8);
 /// Longest a terminal fed by continuous output waits before a pass starts anyway. Each output still
 /// restarts the idle delay, but never past this bound from the first output the last pass did not
 /// see, so a session that never goes quiet for [`COMPRESSION_IDLE_DELAY`] is still compressed.
-pub const STREAMING_COMPRESSION_MAX_DELAY: Duration = Duration::from_secs(30);
+pub const STREAMING_COMPRESSION_MAX_DELAY: Duration = Duration::from_secs(12);
 
 /// Scheduling result of one incremental compression step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
