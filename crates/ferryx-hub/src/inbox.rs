@@ -82,7 +82,10 @@ const TODAY_ENDINGS: &[&str] = &[
     "만",
 ];
 /// Endings that report a deadline or a payment as already settled ("마감됨", "결제되었습니다").
-const SETTLED_ENDINGS: &[&str] = &["되", "됨", "된", "됐", "했", "함", "하였", "완료"];
+/// Only past and completed forms count: a bare "되" also starts the future and ongoing forms
+/// ("결제되며", "결제될", "결제됩니다"), which announce money about to leave. "되었" is the past form,
+/// and "되어" counts too unless it is the obligation "되어야" ("결제되어야 합니다").
+const SETTLED_ENDINGS: &[&str] = &["되었", "되어", "됨", "된", "됐", "했", "함", "하였", "완료"];
 /// Words around "payment" that make it a receipt, not a request.
 const PAYMENT_SETTLED: &[&str] = &[
     "received",
@@ -94,6 +97,9 @@ const PAYMENT_SETTLED: &[&str] = &[
     "completed",
     "processed",
 ];
+/// Words between "payment" and a settled word that make it a coming charge, not a receipt
+/// ("will be processed", "is scheduled to be processed").
+const PAYMENT_PENDING: &[&str] = &["will", "shall", "be", "scheduled", "pending", "upcoming"];
 /// Words that turn a settled word back into a problem ("not received", "could not be processed").
 const NEGATIONS: &[&str] = &[
     "not", "never", "failed", "declined", "unable", "cannot", "unpaid",
@@ -111,7 +117,9 @@ fn names_deadline_or_payment(text: &str) -> bool {
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
-    let is_settled = |word: &str| SETTLED_ENDINGS.iter().any(|done| word.starts_with(done));
+    let is_settled = |word: &str| {
+        !word.starts_with("되어야") && SETTLED_ENDINGS.iter().any(|done| word.starts_with(done))
+    };
     // "couldn't" splits into "couldn" and "t".
     let negated_at = |at: usize| {
         let word = words[at];
@@ -156,13 +164,16 @@ fn names_deadline_or_payment(text: &str) -> bool {
                 let from = at.saturating_sub(4);
                 let before = &words[from..at];
                 // A request to "complete" a payment comes before it; a receipt says so after.
+                let after = &words[at + 1..words.len().min(at + 5)];
+                let settled_after = after.iter().position(|word| PAYMENT_SETTLED.contains(word));
                 let receipt = before
                     .iter()
                     .any(|word| *word != "complete" && PAYMENT_SETTLED.contains(word))
-                    || words[at + 1..]
-                        .iter()
-                        .take(4)
-                        .any(|word| PAYMENT_SETTLED.contains(word))
+                    || settled_after.is_some_and(|end| {
+                        !after[..end]
+                            .iter()
+                            .any(|word| PAYMENT_PENDING.contains(word))
+                    })
                     || before.iter().any(|word| word.starts_with("thank"));
                 !receipt || negated(from, at + 5)
             }
@@ -3083,6 +3094,12 @@ mod urgent {
             "결제가 안 되었습니다",
             "돈 나갑니다",
             "돈이 나가요",
+            "내일 카드로 결제되며 금액은 5만원입니다",
+            "이번 달 요금이 결제될 예정입니다",
+            "12월 21일에 자동 결제됩니다",
+            "이번 주 안에 결제되어야 합니다",
+            "Your payment will be processed on Monday",
+            "Your payment is scheduled to be processed tomorrow",
         ];
         let not_urgent = [
             "오늘날의 기술 동향",
@@ -3098,6 +3115,9 @@ mod urgent {
             "Payment successful",
             "Your payment was received",
             "Thank you for your payment",
+            "Your payment has been processed",
+            "결제된 금액을 확인하세요",
+            "접수가 마감되어 더 이상 신청할 수 없습니다",
             "다음 주 회의 자료 검토 부탁드립니다",
         ];
         for text in urgent {
