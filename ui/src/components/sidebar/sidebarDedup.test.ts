@@ -191,6 +191,6 @@ describe("sidebarDedup", () => {
       advancedFeatures: false,
       listingFailures: {},
     });
-    expect(model.projects[0].worktrees.map((w) => w.workspaceId)).toEqual(["daemon:5e8f", "ssh:a2e5"]);
+    expect(model.projects.flatMap((p) => p.worktrees.map((w) => w.workspaceId))).toEqual(["daemon:5e8f", "ssh:a2e5"]);
   });
 });

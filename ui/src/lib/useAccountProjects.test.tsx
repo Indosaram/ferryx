@@ -96,7 +96,8 @@ vi.mock("./accountProjectIdentity", async (importOriginal) => ({
     subscribe: () => () => undefined,
     serviceTooOld: vi.fn(async () => false),
     accountProjectKey: mocks.accountProjectKey,
-    resolve: mocks.resolveProject,
+    catalogOnce: vi.fn(() => Promise.resolve([])),
+    projectFromAccountEntry: mocks.resolveProject,
   }),
 }));
 

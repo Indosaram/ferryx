@@ -322,9 +322,9 @@ describe("listShortcutWorktrees", () => {
     const dedupedLadder = listShortcutWorktrees({
       projects: [duplicateSsh, daemon, unpairedSsh],
       activeProjectId: "daemon:5e8f",
-      activeWorktrees: [worktree("/Volumes/T9-Mac/project/ferryx", { workspaceId: "daemon:5e8f" })],
+      activeWorktrees: [worktree("/Volumes/T9-Mac/project/ferryx", "daemon:5e8f")],
       inactiveProjectWorktrees: {
-        "ssh:a2e5": [worktree("/Volumes/T9-Mac/project/ferryx", { workspaceId: "ssh:a2e5" })],
+        "ssh:a2e5": [worktree("/Volumes/T9-Mac/project/ferryx", "ssh:a2e5")],
       },
       worktreeOrder: {
         "ssh:a2e5": ["ssh:a2e5:/Volumes/T9-Mac/project/ferryx"],
@@ -338,9 +338,9 @@ describe("listShortcutWorktrees", () => {
     const holdoverLadder = listShortcutWorktrees({
       projects: [daemon, duplicateSsh],
       activeProjectId: "ssh:a2e5",
-      activeWorktrees: [worktree("/Volumes/T9-Mac/project/ferryx", { workspaceId: "ssh:a2e5" })],
+      activeWorktrees: [worktree("/Volumes/T9-Mac/project/ferryx", "ssh:a2e5")],
       inactiveProjectWorktrees: {
-        "daemon:5e8f": [worktree("/Volumes/T9-Mac/project/ferryx", { workspaceId: "daemon:5e8f" })],
+        "daemon:5e8f": [worktree("/Volumes/T9-Mac/project/ferryx", "daemon:5e8f")],
       },
       hosts,
       remoteState,
