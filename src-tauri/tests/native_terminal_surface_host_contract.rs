@@ -498,6 +498,7 @@ async fn native_terminal_daemon_pump_pushes_title_and_bell_and_detach_stops_even
             }
             NativeTerminalEvent::AgentState(_) => {}
             NativeTerminalEvent::Scrollbar(_) => {}
+            NativeTerminalEvent::Hibernated(_) => {}
         }
     }));
 
