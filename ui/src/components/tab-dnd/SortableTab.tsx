@@ -13,6 +13,7 @@ import {
   Loader2,
   Mail,
   Monitor,
+  Moon,
   NotebookPen,
   Pin,
   Sheet,
@@ -190,9 +191,9 @@ export const SortableTab = memo(function SortableTab({
               data-testid="tab-hibernated-indicator"
               aria-label="Hibernated session"
               title="Hibernated"
-              className="shrink-0 text-[11px] leading-none"
+              className="inline-flex size-3 shrink-0 items-center justify-center"
             >
-              💤
+              <Moon className="size-3 text-muted-foreground" aria-hidden="true" />
             </span>
           ) : null}
           {supervisorActing ? (
