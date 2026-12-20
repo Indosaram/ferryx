@@ -7888,6 +7888,7 @@ function WorkspaceApp({
           <EmptyWorkspaceView
             onNewTerminal={handleAddTerminalTab}
             onNewBrowserTab={handleAddBrowserTab}
+            onOpenCommandPalette={handleOpenCommandPalette}
           />
         ) : activeWorktree ? (
           <ActivityTerminalSplitView
@@ -7914,6 +7915,7 @@ function WorkspaceApp({
             onAddTab={handleAddTerminalTab}
             onAddBrowserTab={handleAddBrowserTab}
             onOpenSettings={handleOpenSettings}
+            onOpenCommandPalette={handleOpenCommandPalette}
             agents={launchableAgents}
             onLaunchAgent={handleLaunchAgent}
             onNewChat={chatLaunchAvailable ? handleNewChat : undefined}

@@ -1,7 +1,9 @@
-import { ChevronDown, ChevronRight, Inbox, PanelLeftClose, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, FolderPlus, Inbox, PanelLeftClose } from "lucide-react";
 import { createContext, Fragment, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
+import { useShortcutOverrides, useShortcutPreset } from "../../lib/shortcutOverrides";
+import { isMacShortcutPlatform, shortcutLabel } from "../../lib/shortcuts";
 import { IconButton } from "../ui/IconButton";
 import { SectionHeader } from "../ui/SectionHeader";
 import { SIDEBAR_EMPTY_TEXT } from "./sidebarLabels";
@@ -124,6 +126,12 @@ export function SidebarView({
   hoverCardDisabled = false,
 }: SidebarViewProps) {
   const touch = density === "touch";
+  const isMac = isMacShortcutPlatform();
+  const { overrides: shortcutOverrides } = useShortcutOverrides();
+  const { preset: shortcutPreset } = useShortcutPreset(isMac);
+  const addProjectChord = shortcuts.addProject === "project.add"
+    ? shortcutLabel("project.add", isMac, shortcutOverrides, shortcutPreset)
+    : "";
   // Worktrees stay out of the way until asked for; which machines are open lives with this view.
   const [openMachines, setOpenMachines] = useState<ReadonlySet<string>>(() => new Set());
   const toggleMachine = (id: string) => setOpenMachines((current) => {
@@ -220,8 +228,15 @@ export function SidebarView({
             </IconButton>
           ) : null}
           {actions.addProject ? (
-            <IconButton data-shortcut={shortcuts.addProject} label="Add project" className="no-drag" size="sm" onClick={actions.addProject}>
-              <Plus className="size-3.5" />
+            <IconButton
+              data-shortcut={shortcuts.addProject}
+              label="Add project"
+              title={addProjectChord ? `Add project (${addProjectChord})` : "Add project"}
+              className="no-drag"
+              size="sm"
+              onClick={actions.addProject}
+            >
+              <FolderPlus className="size-3.5" />
             </IconButton>
           ) : null}
           {actions.openInbox ? (

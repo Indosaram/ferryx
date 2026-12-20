@@ -35,10 +35,14 @@ vi.mock("../lib/nativeMenu", () => ({
   ),
 }));
 
-const lifecycle = vi.hoisted(() => ({ request: vi.fn() }));
+const lifecycle = vi.hoisted(() => ({
+  request: vi.fn(),
+  sleepingIds: new Set<string>(),
+}));
 vi.mock("../lib/sessionLifecycle", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/sessionLifecycle")>()),
   requestSessionLifecycleAction: lifecycle.request,
+  useSleepingSessionIds: () => lifecycle.sleepingIds,
 }));
 
 function menuItems() {
@@ -94,6 +98,7 @@ afterEach(() => {
   nativeWindow.startDragging.mockClear();
   nativeMenu.lastCall = null;
   lifecycle.request.mockClear();
+  lifecycle.sleepingIds = new Set<string>();
   localStorage.clear();
 });
 
@@ -137,5 +142,38 @@ describe("TabBar lifecycle actions", () => {
     clickMenuItem("restart-session");
     expect(onActivate).toHaveBeenCalledWith("tab-1");
     expect(lifecycle.request).toHaveBeenCalledWith("restart", "session-tab-1");
+  });
+
+  it("(c) sleeping terminal tab renders tab-hibernated-indicator with an SVG Moon icon and no emoji, while active and browser tabs omit it", () => {
+    const sleepingTab = terminalTab("tab-sleep", "Sleeping Terminal");
+    const awakeTab = terminalTab("tab-awake", "Awake Terminal");
+    const browserTab: WorkspaceTab = {
+      id: "tab-browser",
+      kind: "browser",
+      label: "Browser",
+      url: "https://example.com",
+    };
+    lifecycle.sleepingIds = new Set(["session-tab-sleep"]);
+
+    render(
+      <TabBar
+        tabs={[sleepingTab, awakeTab, browserTab]}
+        activeTabId="tab-awake"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+      />,
+    );
+
+    const sleepingEl = getTab("Sleeping Terminal");
+    const indicator = sleepingEl.querySelector('[data-testid="tab-hibernated-indicator"]') as HTMLElement | null;
+    expect(indicator).not.toBeNull();
+    expect(indicator?.getAttribute("aria-label")).toBe("Hibernated session");
+    expect(indicator?.getAttribute("title")).toBe("Hibernated");
+    expect(indicator?.querySelector("svg")).not.toBeNull();
+    expect(indicator?.textContent).not.toContain("💤");
+
+    expect(getTab("Awake Terminal").querySelector('[data-testid="tab-hibernated-indicator"]')).toBeNull();
+    expect(getTab("Browser").querySelector('[data-testid="tab-hibernated-indicator"]')).toBeNull();
   });
 });
