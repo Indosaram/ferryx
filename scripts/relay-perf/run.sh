@@ -304,7 +304,11 @@ sample_daemon() {
 }
 sample_daemon &
 pids+=($!)
-sleep 2
+# Measure only once both samplers report: the relay sampler starts over ssh and can take longer
+# than any fixed warm-up, and a run without relay samples has nothing to compare.
+if ! timeout 60 bash -c 'until [ -s relay-samples.txt ] && [ -s daemon-samples.txt ]; do sleep 0.1; done'; then
+  log "samplers did not report within 60 s"; cat relay-sampler.err; exit 1
+fi
 
 common=(--relay "$relay" --machine-id "$machine" --token-file token --out client.jsonl)
 log "M1 identity x$runs_m1"
@@ -318,7 +322,6 @@ if [ "$truncated" = 1 ]; then
 fi
 log "M2 x$runs_m2 (${m2_secs}s each)"
 ./relay_perf m2 "${common[@]}" --runs "$runs_m2" --secs "$m2_secs"
-sleep 1
 [ -s relay-samples.txt ] || { log "no relay samples were recorded"; cat relay-sampler.err; exit 1; }
 [ -s socket-samples.txt ] || { log "no daemon socket samples were recorded"; exit 1; }
 
