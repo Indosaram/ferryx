@@ -219,7 +219,7 @@ describe("RemoteApp phone home", () => {
     expect(home).toHaveAttribute("data-destination", "worktrees");
     expect(screen.queryByTestId("mobile-top-bar")).toBeNull();
     expect(screen.getByTestId("phone-home-nav")).toBeInTheDocument();
-    expect(screen.getByTestId("phone-home-nav-worktrees")).toBeInTheDocument();
+    expect(screen.getByTestId("phone-panel-start-session")).toBeInTheDocument();
     expect(screen.getByTestId("phone-home-nav-supervisor")).toBeInTheDocument();
     expect(screen.queryByTestId("phone-home-nav-mail")).toBeNull();
     expect(screen.queryByTestId("phone-home-nav-fleet")).toBeNull();
@@ -288,7 +288,7 @@ describe("RemoteApp phone home", () => {
     expect(start).toHaveAttribute("data-destination", "worktrees");
     act(() => fireEvent.click(screen.getByTestId("phone-home-nav-supervisor")));
     expect(await screen.findByTestId("phone-supervisor-home")).toBeInTheDocument();
-    act(() => fireEvent.click(screen.getByTestId("phone-home-nav-worktrees")));
+    act(() => fireEvent.click(screen.getByTestId("phone-panel-start-session")));
     expect(await screen.findByTestId("remote-worktrees-inline")).toBeInTheDocument();
     act(() => fireEvent.click(screen.getByTestId("phone-home-nav-supervisor")));
     expect(await screen.findByTestId("phone-supervisor-home")).toBeInTheDocument();
@@ -328,7 +328,7 @@ describe("RemoteApp phone home", () => {
         if (url.endsWith("/api/account/v1/machines")) {
           return new Response(
             JSON.stringify([
-              { machineRecordId: "rec-1", machineId: "mach-1", displayName: "Studio", publicKey: "pub1", attachPublicKey: "ap1", relayOrigin: origin, platform: "darwin", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() },
+              { machineRecordId: "rec-1", machineId: "mach-1", displayName: "Studio", publicKey: "pub1", attachPublicKey: "attach-pub", relayOrigin: origin, platform: "darwin", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() },
               { machineRecordId: "rec-2", machineId: "mach-2", displayName: "Linux Box", publicKey: "pub2", attachPublicKey: "ap2", relayOrigin: origin, platform: "linux", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() },
             ]),
             { status: 200 },
