@@ -629,7 +629,15 @@ impl RelayMuxClient {
         drop(state);
         self.queue.mark_dead();
     }
+}
 
+impl Drop for RelayMuxClient {
+    fn drop(&mut self) {
+        self.queue.mark_dead();
+    }
+}
+
+impl RelayMuxClient {
     pub fn open_stream(self: &Arc<Self>) -> io::Result<RelayMuxStream> {
         let mut channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         if channel == 0 {

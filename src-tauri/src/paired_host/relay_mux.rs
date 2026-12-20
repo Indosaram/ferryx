@@ -21,6 +21,17 @@ use tokio::sync::watch;
 /// tunnel before the mux is dialed again.
 const TRANSIENT_LEGACY_PIN: Duration = Duration::from_secs(60);
 
+/// Initial cooldown after a `Relay` mux is established before trying to promote to a faster path.
+pub(crate) const RELAY_PROMOTE_BASE: Duration = Duration::from_secs(30);
+/// Upper bound on the exponential backoff between failed promotion attempts.
+pub(crate) const RELAY_PROMOTE_MAX: Duration = Duration::from_secs(300);
+
+/// Cooldown before the next promotion attempt (`30s, 60s, 120s, 240s, 300s`).
+pub(crate) fn promote_backoff(failures: u32) -> Duration {
+    let shift = failures.min(4);
+    (RELAY_PROMOTE_BASE * (1u32 << shift)).min(RELAY_PROMOTE_MAX)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MuxKey {
     pub host_id: String,
@@ -59,10 +70,25 @@ impl LegacyPin {
     }
 }
 
+#[derive(Clone)]
+struct LiveSlot {
+    entry: MuxEntry,
+    id: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PromoteState {
+    next_promote_at: Instant,
+    failures: u32,
+}
+
 struct Registry {
-    live: HashMap<MuxKey, MuxEntry>,
+    live: HashMap<MuxKey, LiveSlot>,
     dialing: HashMap<MuxKey, watch::Receiver<Option<DialOutcome>>>,
     legacy_no_mux: HashMap<MuxKey, LegacyPin>,
+    promote: HashMap<MuxKey, PromoteState>,
+    promoting: HashMap<MuxKey, u64>,
+    next_slot_id: u64,
 }
 
 impl Registry {
@@ -71,6 +97,136 @@ impl Registry {
             live: HashMap::new(),
             dialing: HashMap::new(),
             legacy_no_mux: HashMap::new(),
+            promote: HashMap::new(),
+            promoting: HashMap::new(),
+            next_slot_id: 0,
+        }
+    }
+
+    fn alloc_slot_id(&mut self) -> u64 {
+        self.next_slot_id = self.next_slot_id.wrapping_add(1);
+        if self.next_slot_id == 0 {
+            self.next_slot_id = 1;
+        }
+        self.next_slot_id
+    }
+}
+
+enum RegistryRef {
+    Global,
+    #[cfg(test)]
+    Local(Arc<Mutex<Registry>>),
+}
+
+impl RegistryRef {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
+        match self {
+            Self::Global => GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner()),
+            #[cfg(test)]
+            Self::Local(reg) => reg.lock().unwrap_or_else(|p| p.into_inner()),
+        }
+    }
+}
+
+/// Exclusive permit for one in-flight background promotion dial of a live `Relay` mux.
+///
+/// Dropping the permit without calling [`Self::finish`] (e.g. task cancellation or panic) clears
+/// the in-flight marker and advances the promotion backoff if the same `Relay` mux is still live.
+pub struct PromotePermit {
+    registry: RegistryRef,
+    key: MuxKey,
+    base_slot_id: u64,
+    active: bool,
+}
+
+impl PromotePermit {
+    /// Completes the promotion attempt with the newly dialed non-relay mux (`Some`) or failure
+    /// (`None`). Returns the promoted [`AttachPath`] only when the registry's live entry was
+    /// actually swapped from the original `Relay` mux to the faster path.
+    pub fn finish(self, outcome: Option<(Arc<RelayMuxClient>, AttachPath)>) -> Option<AttachPath> {
+        self.finish_at(outcome, Instant::now())
+    }
+
+    pub(crate) fn finish_at(
+        mut self,
+        outcome: Option<(Arc<RelayMuxClient>, AttachPath)>,
+        now: Instant,
+    ) -> Option<AttachPath> {
+        self.active = false;
+        let (promoted_path, obsolete_client) = {
+            let mut reg = self.registry.lock();
+            if reg.promoting.get(&self.key) == Some(&self.base_slot_id) {
+                reg.promoting.remove(&self.key);
+            }
+            let still_same_relay = reg.live.get(&self.key).is_some_and(|slot| {
+                slot.id == self.base_slot_id
+                    && slot.entry.path == AttachPath::Relay
+                    && slot.entry.client.is_live()
+            });
+            match (still_same_relay, outcome) {
+                (true, Some((client, path))) if path != AttachPath::Relay && client.is_live() => {
+                    let new_id = reg.alloc_slot_id();
+                    let old = reg.live.insert(
+                        self.key.clone(),
+                        LiveSlot {
+                            entry: MuxEntry { client, path },
+                            id: new_id,
+                        },
+                    );
+                    reg.promote.remove(&self.key);
+                    (Some(path), old.map(|slot| slot.entry.client))
+                }
+                (true, failed) => {
+                    let state = reg.promote.entry(self.key.clone()).or_insert(PromoteState {
+                        next_promote_at: now,
+                        failures: 0,
+                    });
+                    state.failures = state.failures.saturating_add(1);
+                    state.next_promote_at = now + promote_backoff(state.failures);
+                    (None, failed.map(|(client, _)| client))
+                }
+                (false, stale) => (None, stale.map(|(client, _)| client)),
+            }
+        };
+
+        if let Some(client) = obsolete_client {
+            if promoted_path.is_some() {
+                // Dropping the registry's `Arc` keeps open `RelayMuxStream`s running; once the
+                // last stream drops (or immediately if idle), `RelayMuxClient::drop` marks the
+                // writer queue dead so the writer task and socket exit cleanly without leaking.
+                drop(client);
+            } else {
+                // Discarded newly dialed mux (evicted/changed during dial or invalid Relay path).
+                client.mark_dead();
+            }
+        }
+
+        promoted_path
+    }
+}
+
+impl Drop for PromotePermit {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut reg = self.registry.lock();
+        if reg.promoting.get(&self.key) == Some(&self.base_slot_id) {
+            reg.promoting.remove(&self.key);
+            let still_same_relay = reg.live.get(&self.key).is_some_and(|slot| {
+                slot.id == self.base_slot_id
+                    && slot.entry.path == AttachPath::Relay
+                    && slot.entry.client.is_live()
+            });
+            if still_same_relay {
+                let now = Instant::now();
+                let state = reg.promote.entry(self.key.clone()).or_insert(PromoteState {
+                    next_promote_at: now,
+                    failures: 0,
+                });
+                state.failures = state.failures.saturating_add(1);
+                state.next_promote_at = now + promote_backoff(state.failures);
+            }
         }
     }
 }
@@ -89,14 +245,71 @@ pub fn active_path(host_id: &str) -> Option<AttachPath> {
     let reg = GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner());
     reg.live
         .iter()
-        .find(|(k, entry)| k.host_id == host_id && entry.client.is_live())
-        .map(|(_, entry)| entry.path)
+        .find(|(k, slot)| k.host_id == host_id && slot.entry.client.is_live())
+        .map(|(_, slot)| slot.entry.path)
 }
 
-pub fn evict_host(host_id: &str) {
+/// Claims the exclusive background promotion slot for `key` if it currently holds a live `Relay`
+/// mux whose promotion cooldown has elapsed and no promotion dial is already in flight.
+pub fn try_begin_promotion(key: &MuxKey) -> Option<PromotePermit> {
+    try_begin_promotion_at(RegistryRef::Global, key, Instant::now())
+}
+
+#[cfg(test)]
+fn try_begin_promotion_in(
+    registry: &Arc<Mutex<Registry>>,
+    key: &MuxKey,
+    now: Instant,
+) -> Option<PromotePermit> {
+    try_begin_promotion_at(RegistryRef::Local(Arc::clone(registry)), key, now)
+}
+
+fn try_begin_promotion_at(
+    registry: RegistryRef,
+    key: &MuxKey,
+    now: Instant,
+) -> Option<PromotePermit> {
+    let base_slot_id = {
+        let mut reg = registry.lock();
+        let slot = reg.live.get(key)?;
+        if slot.entry.path != AttachPath::Relay || !slot.entry.client.is_live() {
+            return None;
+        }
+        let slot_id = slot.id;
+        if reg.promoting.contains_key(key) {
+            return None;
+        }
+        match reg.promote.get(key).map(|state| state.next_promote_at) {
+            Some(next_at) if now < next_at => return None,
+            Some(_) => {}
+            None => {
+                reg.promote.insert(
+                    key.clone(),
+                    PromoteState {
+                        next_promote_at: now + promote_backoff(0),
+                        failures: 0,
+                    },
+                );
+                return None;
+            }
+        }
+        reg.promoting.insert(key.clone(), slot_id);
+        slot_id
+    };
+    Some(PromotePermit {
+        registry,
+        key: key.clone(),
+        base_slot_id,
+        active: true,
+    })
+}
+
+fn evict_host_in(registry: &Mutex<Registry>, host_id: &str) {
     let removed: Vec<MuxEntry> = {
-        let mut reg = GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner());
+        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
         reg.legacy_no_mux.retain(|k, _| k.host_id != host_id);
+        reg.promote.retain(|k, _| k.host_id != host_id);
+        reg.promoting.retain(|k, _| k.host_id != host_id);
         let keys: Vec<MuxKey> = reg
             .live
             .keys()
@@ -104,7 +317,7 @@ pub fn evict_host(host_id: &str) {
             .cloned()
             .collect();
         keys.into_iter()
-            .filter_map(|k| reg.live.remove(&k))
+            .filter_map(|k| reg.live.remove(&k).map(|slot| slot.entry))
             .collect()
     };
     for entry in removed {
@@ -112,23 +325,47 @@ pub fn evict_host(host_id: &str) {
     }
 }
 
-pub fn evict_generation(host_id: &str, generation: u64) {
+pub fn evict_host(host_id: &str) {
+    evict_host_in(&GLOBAL_RELAY_MUXES, host_id);
+}
+
+fn evict_generation_in(registry: &Mutex<Registry>, host_id: &str, generation: u64) {
     let key = MuxKey {
         host_id: host_id.to_owned(),
         generation,
     };
     let removed = {
-        let mut reg = GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner());
+        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
         // A generation that was pinned to the legacy tunnel because a handshake broke must be
         // allowed to try the mux again once the caller has decided to discard this generation:
         // otherwise one transient transport failure keeps the host off the mux until the daemon
         // restarts or re-pairs.
         reg.legacy_no_mux.remove(&key);
-        reg.live.remove(&key)
+        reg.promote.remove(&key);
+        reg.promoting.remove(&key);
+        reg.live.remove(&key).map(|slot| slot.entry)
     };
     if let Some(entry) = removed {
         entry.client.mark_dead();
     }
+}
+
+pub fn evict_generation(host_id: &str, generation: u64) {
+    evict_generation_in(&GLOBAL_RELAY_MUXES, host_id, generation);
+}
+
+fn clear_promote_backoff_all_in(registry: &Mutex<Registry>, now: Instant) {
+    let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+    for state in reg.promote.values_mut() {
+        state.failures = 0;
+        state.next_promote_at = now;
+    }
+}
+
+/// Resets Relay mux promotion backoff for every live host so a network change can immediately
+/// retry promoting off `AttachPath::Relay` instead of waiting out the previous backoff window.
+pub fn clear_promote_backoff_all() {
+    clear_promote_backoff_all_in(&GLOBAL_RELAY_MUXES, Instant::now());
 }
 
 pub enum OpenChannelOutcome {
@@ -171,36 +408,88 @@ where
         Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
     >,
 {
+    open_channel_in_inner(registry, key, enabled, None, dial).await
+}
+
+#[cfg(test)]
+async fn open_channel_in_at<F, Fut>(
+    registry: &Mutex<Registry>,
+    key: MuxKey,
+    enabled: bool,
+    now: Instant,
+    dial: F,
+) -> Result<OpenChannelOutcome, ClientError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<
+        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+    >,
+{
+    open_channel_in_inner(registry, key, enabled, Some(now), dial).await
+}
+
+async fn open_channel_in_inner<F, Fut>(
+    registry: &Mutex<Registry>,
+    key: MuxKey,
+    enabled: bool,
+    now_override: Option<Instant>,
+    dial: F,
+) -> Result<OpenChannelOutcome, ClientError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<
+        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+    >,
+{
     if !enabled {
         return Ok(OpenChannelOutcome::UseLegacy);
     }
 
     let action = {
-        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
-        reg.live.retain(|k, entry| {
-            k.host_id != key.host_id || (k.generation == key.generation && entry.client.is_live())
+        let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let reg = &mut *guard;
+        reg.live.retain(|k, slot| {
+            k.host_id != key.host_id
+                || (k.generation == key.generation && slot.entry.client.is_live())
         });
-        let now = Instant::now();
+        if !reg.promote.is_empty() {
+            let live = &reg.live;
+            reg.promote.retain(|k, _| {
+                live.get(k).is_some_and(|slot| {
+                    slot.entry.path == AttachPath::Relay && slot.entry.client.is_live()
+                })
+            });
+        }
+        if !reg.promoting.is_empty() {
+            let live = &reg.live;
+            reg.promoting.retain(|k, slot_id| {
+                live.get(k)
+                    .is_some_and(|slot| slot.id == *slot_id && slot.entry.path == AttachPath::Relay)
+            });
+        }
+        let now = now_override.unwrap_or_else(Instant::now);
         reg.legacy_no_mux.retain(|k, pin| {
             (k.host_id != key.host_id || k.generation == key.generation) && pin.holds(now)
         });
 
         if reg.legacy_no_mux.contains_key(&key) {
             OpenAction::Done(OpenChannelOutcome::UseLegacy)
-        } else if let Some(stream) = reg.live.get(&key).and_then(|entry| {
-            entry
+        } else if let Some(stream) = reg.live.get(&key).and_then(|slot| {
+            slot.entry
                 .client
                 .open_stream()
                 .ok()
                 .map(|stream| OpenChannelOutcome::Stream {
                     stream,
-                    path: entry.path,
+                    path: slot.entry.path,
                     reused: true,
                 })
         }) {
             OpenAction::Done(stream)
         } else {
             reg.live.remove(&key);
+            reg.promote.remove(&key);
+            reg.promoting.remove(&key);
             if let Some(rx) = reg.dialing.get(&key) {
                 OpenAction::Wait(rx.clone())
             } else {
@@ -214,7 +503,7 @@ where
     match action {
         OpenAction::Done(outcome) => Ok(outcome),
         OpenAction::Dial(tx) => {
-            let outcome = run_dial(registry, &key, tx, dial).await;
+            let outcome = run_dial(registry, &key, tx, now_override, dial).await;
             finish_dial_outcome(outcome)
         }
         OpenAction::Wait(mut rx) => {
@@ -253,6 +542,7 @@ async fn run_dial<F, Fut>(
     registry: &Mutex<Registry>,
     key: &MuxKey,
     tx: watch::Sender<Option<DialOutcome>>,
+    now_override: Option<Instant>,
     dial: F,
 ) -> DialOutcome
 where
@@ -269,9 +559,29 @@ where
     let outcome = match dial().await {
         Ok((client, path)) => {
             let entry = MuxEntry { client, path };
+            let settled_at = now_override.unwrap_or_else(Instant::now);
             let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
-            reg.live.insert(key.clone(), entry.clone());
+            let slot_id = reg.alloc_slot_id();
+            reg.live.insert(
+                key.clone(),
+                LiveSlot {
+                    entry: entry.clone(),
+                    id: slot_id,
+                },
+            );
             reg.dialing.remove(key);
+            reg.promoting.remove(key);
+            if path == AttachPath::Relay {
+                reg.promote.insert(
+                    key.clone(),
+                    PromoteState {
+                        next_promote_at: settled_at + promote_backoff(0),
+                        failures: 0,
+                    },
+                );
+            } else {
+                reg.promote.remove(key);
+            }
             DialOutcome::Ready(entry)
         }
         Err(Ok(MuxHandshakeError::Unsupported)) => {
@@ -279,6 +589,8 @@ where
             reg.legacy_no_mux
                 .insert(key.clone(), LegacyPin::Unsupported);
             reg.dialing.remove(key);
+            reg.promote.remove(key);
+            reg.promoting.remove(key);
             DialOutcome::Unsupported
         }
         Err(Ok(MuxHandshakeError::Transport(error))) => {
@@ -294,20 +606,22 @@ where
                 error = %error,
                 "relay mux handshake failed; falling back to the legacy per-stream tunnel"
             );
+            let settled_at = now_override.unwrap_or_else(Instant::now);
             let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
             reg.legacy_no_mux.insert(
                 key.clone(),
-                LegacyPin::Until(Instant::now() + TRANSIENT_LEGACY_PIN),
+                LegacyPin::Until(settled_at + TRANSIENT_LEGACY_PIN),
             );
             reg.dialing.remove(key);
+            reg.promote.remove(key);
+            reg.promoting.remove(key);
             DialOutcome::Unsupported
         }
         Err(Err(client_err)) => {
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .dialing
-                .remove(key);
+            let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+            reg.dialing.remove(key);
+            reg.promote.remove(key);
+            reg.promoting.remove(key);
             DialOutcome::Failed(client_err)
         }
     };
@@ -351,4 +665,4 @@ where
 
 #[cfg(test)]
 #[path = "relay_mux_tests.rs"]
-mod tests;
+pub(super) mod tests;

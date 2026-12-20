@@ -13,6 +13,7 @@ use thiserror::Error;
 
 pub const DIRECT_ALPN: &[u8] = b"ferryx-direct-v1";
 pub const DIRECT_DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+pub const DIRECT_MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
 
 /// How often [`spawn_liveness_watch`] sends its probe.
 const LIVENESS_PROBE_INTERVAL: Duration = Duration::from_millis(500);
@@ -49,7 +50,7 @@ pub fn make_transport_config() -> Result<Arc<TransportConfig>, DirectTransportEr
         .try_into()
         .map_err(|e| DirectTransportError::Config(format!("{e}")))?;
     transport.max_idle_timeout(Some(idle_timeout));
-    transport.max_concurrent_bidi_streams(VarInt::from_u32(64));
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(DIRECT_MAX_CONCURRENT_BIDI_STREAMS));
     transport.max_concurrent_uni_streams(VarInt::from_u32(0));
     // Remote-desktop media rides unreliable datagrams. The ALPN stays `ferryx-direct-v1`:
     // an older peer simply advertises no datagram support and senders fall back to streams.
@@ -336,5 +337,11 @@ mod liveness_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn transport_config_uses_256_bidi_streams() {
+        assert_eq!(DIRECT_MAX_CONCURRENT_BIDI_STREAMS, 256);
+        assert!(make_transport_config().is_ok());
     }
 }

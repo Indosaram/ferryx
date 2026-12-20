@@ -16,14 +16,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// Retry backoff after a failed attempt or a lost connection.
-pub const RETRY_BASE: Duration = Duration::from_secs(30);
-pub const RETRY_MAX: Duration = Duration::from_secs(1800);
+pub const RETRY_BASE: Duration = Duration::from_secs(10);
+pub const RETRY_MAX: Duration = Duration::from_secs(300);
 /// A direct route has to stay up this long, counted from the attempt that published it, before
 /// its loss starts a fresh backoff run. A path that dies sooner keeps its streak, so it is
-/// re-punched after 30 s, 60 s, 120 s... instead of every 30 s for as long as it keeps dying.
+/// re-punched after 10 s, 20 s, 40 s... instead of every 10 s for as long as it keeps dying.
 /// Every re-punch moves the open terminals: input sent while they move is refused, and the
 /// host may hand their size back to its own desktop.
-pub const DIRECT_STABLE_HOLD: Duration = Duration::from_secs(300);
+pub const DIRECT_STABLE_HOLD: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteState {
@@ -362,24 +362,39 @@ impl DirectRoutes {
 
     pub fn record_active_transport(&self, host_id: &str, path: super::path_select::AttachPath) {
         use super::path_select::AttachPath;
-        let next = match path {
-            AttachPath::SshForward => RouteState::Ssh,
-            AttachPath::Relay => RouteState::Relay,
-            AttachPath::Lan | AttachPath::Direct | AttachPath::Tailscale => return,
+        let (next, only_from_disconnected) = match path {
+            AttachPath::SshForward => (RouteState::Ssh, false),
+            AttachPath::Relay => (RouteState::Relay, false),
+            // RouteState has no Lan/Tailscale variant (Direct is reserved for a QUIC loopback
+            // route with a live origin and DirectGuard). When a prior QUIC route dropped into
+            // Disconnected and attach recovered over LAN/Tailscale, clear Disconnected back to
+            // the baseline non-direct state so the UI and metrics do not stay stuck on Offline.
+            AttachPath::Lan | AttachPath::Tailscale => (RouteState::Relay, true),
+            AttachPath::Direct => return,
         };
         let emitted = {
             let mut map = self.entries.lock();
-            let entry = map.entry(host_id.to_owned()).or_default();
-            if matches!(
-                entry.state,
-                RouteState::Direct { .. } | RouteState::Attempting
-            ) {
-                None
-            } else if entry.state != next {
-                entry.state = next.clone();
-                Some(entry.epoch)
+            if only_from_disconnected {
+                match map.get_mut(host_id) {
+                    Some(entry) if entry.state == RouteState::Disconnected => {
+                        entry.state = next.clone();
+                        Some(entry.epoch)
+                    }
+                    _ => None,
+                }
             } else {
-                None
+                let entry = map.entry(host_id.to_owned()).or_default();
+                if matches!(
+                    entry.state,
+                    RouteState::Direct { .. } | RouteState::Attempting
+                ) {
+                    None
+                } else if entry.state != next {
+                    entry.state = next.clone();
+                    Some(entry.epoch)
+                } else {
+                    None
+                }
             }
         };
         if let Some(epoch) = emitted {
@@ -399,6 +414,7 @@ impl DirectRoutes {
             }
         }
         NETWORK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::relay_mux::clear_promote_backoff_all();
         // Workers sleeping out a backoff wake and retry now instead of finishing the old wait.
         NETWORK_CHANGED.notify_waiters();
     }

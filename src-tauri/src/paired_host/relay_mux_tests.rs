@@ -16,7 +16,7 @@ fn random_attach_identity() -> AttachIdentity {
     }
 }
 
-async fn make_mux_pair() -> (Arc<RelayMuxClient>, tokio::task::JoinHandle<()>) {
+pub(crate) async fn make_mux_pair() -> (Arc<RelayMuxClient>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -287,4 +287,378 @@ async fn dead_mux_is_evicted_and_redialed_on_next_open() {
         }
     ));
     assert_eq!(dials.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn relay_mux_promotes_after_cooldown_without_dropping_existing_streams() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let key = MuxKey {
+        host_id: "host-promote".into(),
+        generation: 1,
+    };
+    let t0 = Instant::now();
+
+    let (relay_mux, _relay_srv) = make_mux_pair().await;
+    let first = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
+        Ok((relay_mux, AttachPath::Relay))
+    })
+    .await
+    .unwrap();
+    let OpenChannelOutcome::Stream {
+        stream: mut existing_stream,
+        path: AttachPath::Relay,
+        reused: false,
+    } = first
+    else {
+        panic!("expected initial Relay stream");
+    };
+
+    // Inside the initial 30 s cooldown, promotion does not start.
+    let before_cooldown = t0 + RELAY_PROMOTE_BASE - Duration::from_secs(1);
+    assert!(try_begin_promotion_in(&registry, &key, before_cooldown).is_none());
+
+    // Once the cooldown elapses, claim promotion and install a faster SshForward mux.
+    let t1 = t0 + RELAY_PROMOTE_BASE;
+    let permit = try_begin_promotion_in(&registry, &key, t1)
+        .expect("promotion must trigger once cooldown elapses");
+    let (ssh_mux, _ssh_srv) = make_mux_pair().await;
+    let promoted = permit.finish_at(Some((ssh_mux, AttachPath::SshForward)), t1);
+    assert_eq!(promoted, Some(AttachPath::SshForward));
+
+    // The pre-existing stream on the old Relay mux must still finish gracefully.
+    let old_msg = b"existing-relay-stream";
+    existing_stream.write_all(old_msg).await.unwrap();
+    let mut old_buf = vec![0u8; old_msg.len()];
+    existing_stream.read_exact(&mut old_buf).await.unwrap();
+    assert_eq!(old_buf, old_msg);
+
+    // New channel opens must immediately ride the promoted SshForward mux.
+    let next = open_channel_in_at(&registry, key.clone(), true, t1, || async {
+        unreachable!("promoted mux must be reused without redialing")
+    })
+    .await
+    .unwrap();
+    let OpenChannelOutcome::Stream {
+        stream: mut promoted_stream,
+        path: AttachPath::SshForward,
+        reused: true,
+    } = next
+    else {
+        panic!("expected reused SshForward stream after promotion");
+    };
+    let new_msg = b"new-ssh-stream";
+    promoted_stream.write_all(new_msg).await.unwrap();
+    let mut new_buf = vec![0u8; new_msg.len()];
+    promoted_stream.read_exact(&mut new_buf).await.unwrap();
+    assert_eq!(new_buf, new_msg);
+
+    // No further promotion is scheduled once off Relay.
+    assert!(try_begin_promotion_in(&registry, &key, t1 + Duration::from_secs(3600)).is_none());
+}
+
+#[tokio::test]
+async fn concurrent_calls_during_inflight_promotion_launch_only_one_dial_and_serve_relay() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let key = MuxKey {
+        host_id: "host-promote-singleflight".into(),
+        generation: 1,
+    };
+    let t0 = Instant::now();
+
+    let (relay_mux, _relay_srv) = make_mux_pair().await;
+    let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
+        Ok((relay_mux, AttachPath::Relay))
+    })
+    .await
+    .unwrap();
+
+    let t1 = t0 + RELAY_PROMOTE_BASE;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let promote_dials = Arc::new(AtomicUsize::new(0));
+
+    let permit = try_begin_promotion_in(&registry, &key, t1).expect("first promotion wins");
+    let promote_task = tokio::spawn({
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        let promote_dials = Arc::clone(&promote_dials);
+        async move {
+            promote_dials.fetch_add(1, Ordering::SeqCst);
+            started.notify_one();
+            release.notified().await;
+            let (lan_mux, _lan_srv) = make_mux_pair().await;
+            permit.finish_at(Some((lan_mux, AttachPath::Lan)), t1)
+        }
+    });
+
+    started.notified().await;
+
+    // Concurrent promotion attempts while one is in flight must not start a second dial,
+    // and foreground channel opens must serve immediately from the existing Relay mux.
+    for i in 0..4usize {
+        assert!(
+            try_begin_promotion_in(&registry, &key, t1 + Duration::from_secs(60)).is_none(),
+            "only one promotion dial may run per MuxKey"
+        );
+        let outcome = open_channel_in_at(&registry, key.clone(), true, t1, || async {
+            unreachable!("live Relay mux must serve immediately during promotion")
+        })
+        .await
+        .unwrap();
+        let OpenChannelOutcome::Stream {
+            mut stream,
+            path: AttachPath::Relay,
+            reused: true,
+        } = outcome
+        else {
+            panic!("expected immediate reused Relay stream");
+        };
+        let payload = format!("fg-{i}").into_bytes();
+        stream.write_all(&payload).await.unwrap();
+        let mut echoed = vec![0u8; payload.len()];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+    }
+
+    release.notify_one();
+    assert_eq!(promote_task.await.unwrap(), Some(AttachPath::Lan));
+    assert_eq!(promote_dials.load(Ordering::SeqCst), 1);
+
+    let after = open_channel_in_at(&registry, key, true, t1, || async {
+        unreachable!("promoted Lan mux must be reused")
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        after,
+        OpenChannelOutcome::Stream {
+            path: AttachPath::Lan,
+            reused: true,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn failed_promotion_keeps_relay_mux_intact_and_backs_off() {
+    let schedule: Vec<u64> = (0..=5).map(|f| promote_backoff(f).as_secs()).collect();
+    assert_eq!(schedule, vec![30, 60, 120, 240, 300, 300]);
+
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let key = MuxKey {
+        host_id: "host-promote-backoff".into(),
+        generation: 1,
+    };
+    let t0 = Instant::now();
+
+    let (relay_mux, _relay_srv) = make_mux_pair().await;
+    let relay_ref = Arc::clone(&relay_mux);
+    let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
+        Ok((relay_mux, AttachPath::Relay))
+    })
+    .await
+    .unwrap();
+
+    // First failure at t0 + 30s -> next backoff is 60s, then 120s, 240s, 300s, 300s.
+    let mut now = t0 + RELAY_PROMOTE_BASE;
+    for expected_wait in [60u64, 120, 240, 300, 300] {
+        let permit = try_begin_promotion_in(&registry, &key, now)
+            .expect("promotion must be allowed once backoff expires");
+        assert_eq!(permit.finish_at(None, now), None);
+        assert!(
+            relay_ref.is_live(),
+            "failed promotion must leave live Relay mux intact"
+        );
+        let before_retry = now + Duration::from_secs(expected_wait - 1);
+        assert!(
+            try_begin_promotion_in(&registry, &key, before_retry).is_none(),
+            "promotion must stay backed off before {expected_wait}s"
+        );
+        now += Duration::from_secs(expected_wait);
+    }
+
+    // Even if a dialer erroneously yields AttachPath::Relay, finish_at refuses to install it,
+    // closes the unused mux, and keeps the existing Relay mux serving.
+    let permit = try_begin_promotion_in(&registry, &key, now).unwrap();
+    let (unused_relay, _unused_srv) = make_mux_pair().await;
+    let unused_ref = Arc::clone(&unused_relay);
+    assert_eq!(
+        permit.finish_at(Some((unused_relay, AttachPath::Relay)), now),
+        None
+    );
+    assert!(!unused_ref.is_live());
+    assert!(relay_ref.is_live());
+
+    let reused = open_channel_in_at(&registry, key, true, now, || async {
+        unreachable!("existing Relay mux must remain live after failed promotions")
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        reused,
+        OpenChannelOutcome::Stream {
+            path: AttachPath::Relay,
+            reused: true,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn non_relay_live_mux_never_triggers_promotion() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let t0 = Instant::now();
+
+    for (idx, path) in [
+        AttachPath::SshForward,
+        AttachPath::Lan,
+        AttachPath::Tailscale,
+        AttachPath::Direct,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = MuxKey {
+            host_id: format!("host-fast-{idx}"),
+            generation: 1,
+        };
+        let (mux, _srv) = make_mux_pair().await;
+        let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
+            Ok((mux, path))
+        })
+        .await
+        .unwrap();
+        assert!(
+            try_begin_promotion_in(&registry, &key, t0 + Duration::from_secs(3600)).is_none(),
+            "non-relay path {path:?} must never trigger promotion"
+        );
+    }
+}
+
+#[tokio::test]
+async fn eviction_during_inflight_promotion_discards_stale_promoted_mux() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let key = MuxKey {
+        host_id: "host-evict-promote".into(),
+        generation: 1,
+    };
+    let t0 = Instant::now();
+
+    // Case 1: evict_generation while promotion is in flight leaves `live` empty.
+    let (relay1, _srv1) = make_mux_pair().await;
+    let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
+        Ok((relay1, AttachPath::Relay))
+    })
+    .await
+    .unwrap();
+    let t1 = t0 + RELAY_PROMOTE_BASE;
+    let permit1 = try_begin_promotion_in(&registry, &key, t1).unwrap();
+    evict_generation_in(&registry, &key.host_id, key.generation);
+
+    let (stale_ssh, _ssh_srv) = make_mux_pair().await;
+    let stale_ssh_ref = Arc::clone(&stale_ssh);
+    assert_eq!(
+        permit1.finish_at(Some((stale_ssh, AttachPath::SshForward)), t1),
+        None
+    );
+    assert!(!stale_ssh_ref.is_live(), "discarded mux must be closed");
+    assert!(!registry.lock().unwrap().live.contains_key(&key));
+
+    // Case 2: evict + redial a brand-new Relay mux under the SAME MuxKey while promotion is in
+    // flight must still reject the stale promotion dial (slot id guard).
+    let (relay2, _srv2) = make_mux_pair().await;
+    let _ = open_channel_in_at(&registry, key.clone(), true, t1, || async move {
+        Ok((relay2, AttachPath::Relay))
+    })
+    .await
+    .unwrap();
+    let t2 = t1 + RELAY_PROMOTE_BASE;
+    let permit2 = try_begin_promotion_in(&registry, &key, t2).unwrap();
+    evict_host_in(&registry, &key.host_id);
+    let (relay3, _srv3) = make_mux_pair().await;
+    let relay3_ref = Arc::clone(&relay3);
+    let _ = open_channel_in_at(&registry, key.clone(), true, t2, || async move {
+        Ok((relay3, AttachPath::Relay))
+    })
+    .await
+    .unwrap();
+
+    let (stale_lan, _lan_srv) = make_mux_pair().await;
+    let stale_lan_ref = Arc::clone(&stale_lan);
+    assert_eq!(
+        permit2.finish_at(Some((stale_lan, AttachPath::Lan)), t2),
+        None
+    );
+    assert!(!stale_lan_ref.is_live());
+    assert!(relay3_ref.is_live());
+    assert_eq!(
+        registry
+            .lock()
+            .unwrap()
+            .live
+            .get(&key)
+            .map(|s| s.entry.path),
+        Some(AttachPath::Relay)
+    );
+}
+
+#[tokio::test]
+async fn dropped_promotion_permit_clears_inflight_and_backs_off() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let key = MuxKey {
+        host_id: "host-drop-permit".into(),
+        generation: 1,
+    };
+    let t0 = Instant::now();
+
+    let (relay_mux, _relay_srv) = make_mux_pair().await;
+    let relay_ref = Arc::clone(&relay_mux);
+    let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
+        Ok((relay_mux, AttachPath::Relay))
+    })
+    .await
+    .unwrap();
+
+    let t1 = t0 + RELAY_PROMOTE_BASE;
+    let permit = try_begin_promotion_in(&registry, &key, t1).unwrap();
+    assert!(registry.lock().unwrap().promoting.contains_key(&key));
+
+    // Simulate task abort/panic by dropping the permit without calling finish.
+    drop(permit);
+
+    let reg = registry.lock().unwrap();
+    assert!(!reg.promoting.contains_key(&key));
+    assert_eq!(reg.promote.get(&key).map(|p| p.failures), Some(1));
+    assert!(relay_ref.is_live());
+}
+
+#[tokio::test]
+async fn clear_promote_backoff_allows_immediate_retry_after_network_change() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let key = MuxKey {
+        host_id: "host-net-change".into(),
+        generation: 1,
+    };
+    let t0 = Instant::now();
+
+    let (relay_mux, _relay_srv) = make_mux_pair().await;
+    let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
+        Ok((relay_mux, AttachPath::Relay))
+    })
+    .await
+    .unwrap();
+
+    let t1 = t0 + RELAY_PROMOTE_BASE;
+    let permit = try_begin_promotion_in(&registry, &key, t1).unwrap();
+    assert!(permit.finish_at(None, t1).is_none());
+    assert!(
+        try_begin_promotion_in(&registry, &key, t1 + Duration::from_secs(1)).is_none(),
+        "host is parked in promotion backoff before network change"
+    );
+
+    let t2 = t1 + Duration::from_secs(1);
+    clear_promote_backoff_all_in(&registry, t2);
+    let permit = try_begin_promotion_in(&registry, &key, t2)
+        .expect("network change must clear promotion backoff immediately");
+    drop(permit);
 }

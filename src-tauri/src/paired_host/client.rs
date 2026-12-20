@@ -1531,6 +1531,135 @@ pub(crate) fn map_operation_http_error(
     }
 }
 
+/// Projects a raw wire error code through [`project_remote_error`], returning `Some` only when
+/// the code is in the native boundary allowlist (never arbitrary untrusted text).
+fn project_known_wire_code(raw: &str) -> Option<String> {
+    if !is_wire_code(raw) {
+        return None;
+    }
+    let projected = project_remote_error(m::MachineError {
+        code: raw.to_owned(),
+        message: String::new(),
+        retryable: false,
+        request_id: String::new(),
+        details: serde_json::Map::new(),
+    });
+    if projected.code == "PAIRED_HOST_REMOTE_ERROR" {
+        None
+    } else {
+        Some(projected.code)
+    }
+}
+
+/// Extracts an allowlisted wire error code from a compact JSON body (`{"code": "..."}` or
+/// `{"error": {"code": "..."}}`) or a plain-text body emitted by `machine_socket_error`.
+fn extract_websocket_upgrade_wire_code(body: &[u8]) -> Option<String> {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(raw) = value
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                value
+                    .get("error")
+                    .and_then(|err| err.get("code"))
+                    .and_then(serde_json::Value::as_str)
+            })
+        {
+            return project_known_wire_code(raw);
+        }
+        return None;
+    }
+    let text = std::str::from_utf8(body).ok()?.trim();
+    let first_line = text.lines().next()?.trim();
+    project_known_wire_code(first_line)
+}
+
+/// Maps a WebSocket upgrade failure into a [`ClientError`] while preserving the distinction
+/// between host-originated HTTP refusals and transport-level failures.
+///
+/// Over a direct route (`is_relay == false`), every HTTP response comes directly from the host
+/// gateway (the QUIC-to-TCP bridge forwards bytes and never synthesizes HTTP statuses), so any
+/// 4xx/5xx HTTP status (including `502`/`503`/`504` from `tcp_forward` or `machine_socket_error`)
+/// maps to a host error (`machine_error: Some(_)` or `REPAIR_REQUIRED`) that never satisfies
+/// `direct_client::is_transport_failure` and never tears down a healthy direct route. Over a
+/// relay (`is_relay == true`), gateway availability statuses (`502`, `503`, `504`) remain
+/// transport failures (`HOST_UNAVAILABLE` / `TIMEOUT`), while 4xx and other 5xx stay host errors.
+/// Unexpected non-error HTTP responses and non-HTTP transport errors always map to
+/// `HOST_UNAVAILABLE` with `machine_error: None` so direct fallback still engages.
+pub(crate) fn map_websocket_upgrade_error(
+    error: tokio_tungstenite::tungstenite::Error,
+    is_relay: bool,
+) -> ClientError {
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        tracing::error!("Failed to connect to paired host websocket: {error:?}");
+        return ClientError::transport_unavailable(format!(
+            "paired host websocket connect failed: {error}"
+        ));
+    };
+    let status_code = response.status().as_u16();
+    match status_code {
+        502 | 503 if is_relay => ClientError::transport_unavailable(format!(
+            "paired host websocket upgrade failed with HTTP {status_code}"
+        )),
+        504 if is_relay => {
+            tracing::warn!(
+                status = status_code,
+                "paired host websocket upgrade timed out"
+            );
+            ClientError::local("TIMEOUT")
+        }
+        400..=599 => {
+            let Ok(status) = reqwest::StatusCode::from_u16(status_code) else {
+                return ClientError::transport_unavailable(format!(
+                    "paired host websocket upgrade failed with invalid HTTP {status_code}"
+                ));
+            };
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| reqwest::header::HeaderValue::from_bytes(value.as_bytes()).ok());
+            let body = response.body().as_deref().unwrap_or_default();
+            if status_code == 426 {
+                return ClientError::local("REPAIR_REQUIRED");
+            }
+            if serde_json::from_slice::<m::ErrorEnvelope>(body).is_ok()
+                || serde_json::from_slice::<m::MachineError>(body).is_ok()
+            {
+                return map_operation_http_error(status, content_type.as_ref(), None, body);
+            }
+            if let Some(code) = extract_websocket_upgrade_wire_code(body) {
+                let message = format!(
+                    "The paired host websocket upgrade failed with HTTP status {status_code}"
+                );
+                let mut details = serde_json::Map::new();
+                details.insert("status".into(), serde_json::json!(status_code));
+                details.insert("httpStatus".into(), serde_json::json!(status_code));
+                details.insert(
+                    "contentTypeClass".into(),
+                    serde_json::json!(classify_content_type(content_type.as_ref())),
+                );
+                let machine_error = m::MachineError {
+                    code: code.clone(),
+                    message,
+                    retryable: status_code == 429,
+                    request_id: String::new(),
+                    details,
+                };
+                return ClientError {
+                    code,
+                    request_id: None,
+                    machine_error: Some(Box::new(machine_error)),
+                    ambiguous: false,
+                };
+            }
+            map_operation_http_error(status, content_type.as_ref(), None, body)
+        }
+        _ => ClientError::transport_unavailable(format!(
+            "paired host websocket upgrade failed with unexpected HTTP {status_code}"
+        )),
+    }
+}
+
 /// Records a non-revoking probe outcome for one exact generation. Returns the state now
 /// recorded (`Checking` when the generation is no longer current).
 async fn record_outcome(
@@ -1865,7 +1994,7 @@ impl MachineClient {
             ) => {
                 let (socket, response) = result
                     .map_err(|_| ClientError::local("TIMEOUT"))?
-                    .map_err(|e| ClientError::transport_unavailable(format!("desktop websocket connect failed: {e}")))?;
+                    .map_err(|e| map_websocket_upgrade_error(e, is_relay_transport(base)))?;
                 Ok((socket, rd_dgram_channel_id(response.headers())))
             }
         }
@@ -2499,11 +2628,12 @@ impl MachineClient {
             .max_frame_size(Some(max_frame));
         let socket = tokio::select! { biased;
             _ = cancelled.changed() => return Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
-            result = tokio::time::timeout(Duration::from_secs(30), super::secure_http::connect_net_websocket(request, config)) =>
-                result.map_err(|_| ClientError::local("TIMEOUT"))?.map_err(|e| {
-                    tracing::error!("Failed to connect to paired host websocket: {:?}", e);
-                    ClientError::transport_unavailable(format!("paired host websocket connect failed: {e}"))
-                })?,
+            result = tokio::time::timeout(
+                Duration::from_secs(30),
+                super::secure_http::connect_net_websocket(request, config),
+            ) => result
+                .map_err(|_| ClientError::local("TIMEOUT"))?
+                .map_err(|e| map_websocket_upgrade_error(e, is_relay_transport(base)))?,
         };
         Ok(socket)
     }
@@ -4009,5 +4139,414 @@ mod capabilities_cache_tests {
         assert_eq!(cached_capabilities(&key_gen2), None);
         evict_capabilities_for_host(&key_a.1, Epoch(1));
         assert_eq!(cached_capabilities(&key_a), None);
+    }
+}
+
+#[cfg(test)]
+mod websocket_upgrade_error_tests {
+    use super::{map_ticket_error, map_websocket_upgrade_error, MachineClient};
+    use crate::paired_host::{
+        direct_client::is_transport_failure,
+        direct_route::{DirectGuard, GLOBAL_DIRECT_ROUTES},
+        inventory::{GrantScope, Inventory, Pairing},
+        service::PairedHostService,
+    };
+    use tokio_tungstenite::tungstenite;
+
+    fn http_error(
+        status: u16,
+        content_type: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> tungstenite::Error {
+        let mut builder = tungstenite::http::Response::builder().status(status);
+        if let Some(ct) = content_type {
+            builder = builder.header("content-type", ct);
+        }
+        let response = builder.body(body.map(<[u8]>::to_vec)).unwrap();
+        tungstenite::Error::Http(Box::new(response))
+    }
+
+    #[test]
+    fn plain_text_400_capacity_exceeded_preserves_code_and_is_not_transport_failure() {
+        let err = map_websocket_upgrade_error(
+            http_error(
+                400,
+                Some("text/plain; charset=utf-8"),
+                Some(b"CAPACITY_EXCEEDED"),
+            ),
+            false,
+        );
+        assert_eq!(err.code, "CAPACITY_EXCEEDED");
+        let machine = err.machine_error.as_deref().expect("machine_error");
+        assert_eq!(machine.code, "CAPACITY_EXCEEDED");
+        assert_eq!(machine.details["status"], serde_json::json!(400));
+        assert_eq!(machine.details["httpStatus"], serde_json::json!(400));
+        assert_eq!(
+            machine.details["contentTypeClass"],
+            serde_json::json!("text")
+        );
+        assert!(!is_transport_failure(&err));
+    }
+
+    #[test]
+    fn json_400_capacity_exceeded_preserves_machine_error_without_leaking_prose() {
+        let compact = br#"{"code":"CAPACITY_EXCEEDED","message":"secret-prose-compact"}"#;
+        let err = map_websocket_upgrade_error(
+            http_error(400, Some("application/json"), Some(compact)),
+            false,
+        );
+        assert_eq!(err.code, "CAPACITY_EXCEEDED");
+        assert_eq!(
+            err.machine_error.as_deref().map(|m| m.code.as_str()),
+            Some("CAPACITY_EXCEEDED")
+        );
+        assert!(!format!("{err:?}").contains("secret-prose-compact"));
+        assert!(!is_transport_failure(&err));
+
+        let envelope = serde_json::to_vec(&serde_json::json!({
+            "error": {
+                "code": "CAPACITY_EXCEEDED",
+                "message": "secret-prose-envelope",
+                "retryable": false,
+                "requestId": "3941b9de-b16d-4d9a-ae0a-118f90fd91f4",
+                "details": { "secret": "secret-prose-envelope" }
+            }
+        }))
+        .unwrap();
+        let err2 = map_websocket_upgrade_error(
+            http_error(400, Some("application/json"), Some(&envelope)),
+            false,
+        );
+        assert_eq!(err2.code, "CAPACITY_EXCEEDED");
+        assert_eq!(
+            err2.request_id.as_deref(),
+            Some("3941b9de-b16d-4d9a-ae0a-118f90fd91f4")
+        );
+        assert!(err2.machine_error.is_some());
+        assert!(!format!("{err2:?}").contains("secret-prose-envelope"));
+        assert!(!is_transport_failure(&err2));
+    }
+
+    #[test]
+    fn http_4xx_and_500_refusals_keep_typed_codes_and_never_trigger_transport_failure() {
+        for (status, body, expected_code) in [
+            (400u16, Some(&b"INVALID_REQUEST"[..]), "INVALID_REQUEST"),
+            (400, Some(&b"HOST_UNAVAILABLE"[..]), "HOST_UNAVAILABLE"),
+            (400, Some(&b"UNKNOWN_SPOOFED_CODE"[..]), "INVALID_REQUEST"),
+            (401, Some(&b"UNAUTHORIZED"[..]), "UNAUTHORIZED"),
+            (401, Some(&b"Missing auth token"[..]), "UNAUTHORIZED"),
+            (401, None, "UNAUTHORIZED"),
+            (
+                403,
+                Some(&b"MACHINE_ACCESS_REQUIRED"[..]),
+                "MACHINE_ACCESS_REQUIRED",
+            ),
+            (403, None, "PERMISSION_DENIED"),
+            (404, Some(&b"SESSION_NOT_FOUND"[..]), "SESSION_NOT_FOUND"),
+            (404, None, "NOT_FOUND"),
+            (409, Some(&b"CONTROL_CONFLICT"[..]), "CONTROL_CONFLICT"),
+            (
+                409,
+                Some(&b"CONTROL_CONFLICT\nother-desktop"[..]),
+                "CONTROL_CONFLICT",
+            ),
+            (409, Some(&b"STALE_EPOCH"[..]), "STALE_EPOCH"),
+            (409, Some(&b"STALE_GENERATION"[..]), "STALE_GENERATION"),
+            (409, None, "PAIRED_HOST_REMOTE_ERROR"),
+            (
+                422,
+                Some(&b"MACHINE_OWNER_UNSUPPORTED"[..]),
+                "MACHINE_OWNER_UNSUPPORTED",
+            ),
+            (422, None, "UNSUPPORTED"),
+            (429, Some(&b"RATE_LIMITED"[..]), "RATE_LIMITED"),
+            (429, None, "RATE_LIMITED"),
+            (500, None, "PAIRED_HOST_REMOTE_ERROR"),
+        ] {
+            for is_relay in [false, true] {
+                let err = map_websocket_upgrade_error(
+                    http_error(status, Some("text/plain"), body),
+                    is_relay,
+                );
+                assert_eq!(
+                    err.code, expected_code,
+                    "is_relay={is_relay} status={status} body={body:?}"
+                );
+                assert!(
+                    err.machine_error.is_some(),
+                    "is_relay={is_relay} status={status} must carry machine_error"
+                );
+                assert!(
+                    !is_transport_failure(&err),
+                    "is_relay={is_relay} status={status} must not be classified as transport"
+                );
+            }
+        }
+
+        for (status, body, expected_code) in [
+            (502u16, None, "HOST_UNAVAILABLE"),
+            (503, Some(&b"HOST_UNAVAILABLE"[..]), "HOST_UNAVAILABLE"),
+            (504, Some(&b"TIMEOUT"[..]), "TIMEOUT"),
+        ] {
+            let direct_err =
+                map_websocket_upgrade_error(http_error(status, Some("text/plain"), body), false);
+            assert_eq!(direct_err.code, expected_code);
+            assert!(direct_err.machine_error.is_some());
+            assert!(
+                !is_transport_failure(&direct_err),
+                "direct host HTTP {status} must not tear down a healthy direct route"
+            );
+        }
+
+        let upgrade_required = map_websocket_upgrade_error(http_error(426, None, None), false);
+        assert_eq!(upgrade_required.code, "REPAIR_REQUIRED");
+        assert!(!is_transport_failure(&upgrade_required));
+    }
+
+    #[test]
+    fn gateway_5xx_and_non_http_errors_remain_transport_failures() {
+        for (error, is_relay, expected_code) in [
+            (http_error(502, None, None), true, "HOST_UNAVAILABLE"),
+            (
+                http_error(503, Some("text/plain"), Some(b"HOST_UNAVAILABLE")),
+                true,
+                "HOST_UNAVAILABLE",
+            ),
+            (http_error(503, None, None), true, "HOST_UNAVAILABLE"),
+            (
+                http_error(504, Some("text/plain"), Some(b"TIMEOUT")),
+                true,
+                "TIMEOUT",
+            ),
+            (http_error(504, None, None), true, "TIMEOUT"),
+            (
+                tungstenite::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset",
+                )),
+                false,
+                "HOST_UNAVAILABLE",
+            ),
+            (
+                tungstenite::Error::ConnectionClosed,
+                false,
+                "HOST_UNAVAILABLE",
+            ),
+        ] {
+            let err = map_websocket_upgrade_error(error, is_relay);
+            assert_eq!(err.code, expected_code);
+            assert!(err.machine_error.is_none());
+            assert!(is_transport_failure(&err));
+        }
+    }
+
+    #[test]
+    fn socket_ticket_4xx_refusals_never_trigger_transport_failure() {
+        for status in [
+            reqwest::StatusCode::BAD_REQUEST,
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::CONFLICT,
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            reqwest::StatusCode::UPGRADE_REQUIRED,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let err = map_ticket_error(status, b"");
+            assert!(
+                !is_transport_failure(&err),
+                "ticket status {status} must not be classified as a transport failure"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_socket_http_refusals_preserve_direct_route_while_drop_triggers_fallback() {
+        use axum::{
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let relay_refuse_hits = Arc::new(AtomicUsize::new(0));
+        let relay_refuse_counter = Arc::clone(&relay_refuse_hits);
+        let relay_fallback_hits = Arc::new(AtomicUsize::new(0));
+        let relay_fallback_counter = Arc::clone(&relay_fallback_hits);
+
+        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_origin = format!("http://{}", direct_listener.local_addr().unwrap());
+        let direct_router = Router::new()
+            .route(
+                "/api/v1/socket-ticket",
+                post(|| async { Json(serde_json::json!({ "ticket": "direct-ticket" })) }),
+            )
+            .route(
+                "/api/v1/terminal/s-refuse",
+                get(|| async { (StatusCode::BAD_REQUEST, "CAPACITY_EXCEEDED") }),
+            )
+            .route(
+                "/api/v1/terminal/s-503",
+                get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "HOST_UNAVAILABLE") }),
+            );
+        let direct_server =
+            tokio::spawn(async move { axum::serve(direct_listener, direct_router).await.unwrap() });
+
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_origin = format!("http://{}", relay_listener.local_addr().unwrap());
+        let relay_router = Router::new()
+            .route(
+                "/host/ws-direct-host/api/v1/socket-ticket",
+                post(|| async { Json(serde_json::json!({ "ticket": "relay-ticket" })) }),
+            )
+            .route(
+                "/host/ws-direct-host/api/v1/terminal/s-refuse",
+                get(move || {
+                    let counter = Arc::clone(&relay_refuse_counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::NOT_FOUND, "SESSION_NOT_FOUND")
+                    }
+                }),
+            )
+            .route(
+                "/host/ws-direct-host/api/v1/terminal/s-drop",
+                get(move || {
+                    let counter = Arc::clone(&relay_fallback_counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::NOT_FOUND, "SESSION_NOT_FOUND")
+                    }
+                }),
+            );
+        let relay_server =
+            tokio::spawn(async move { axum::serve(relay_listener, relay_router).await.unwrap() });
+
+        let pair_relay_origin = relay_origin.clone();
+        let (root, host) = crate::ipc::run_blocking(move || {
+            let root = tempfile::tempdir().unwrap();
+            let mut inventory =
+                Inventory::open_test_loopback(&root.path().join("inventory")).unwrap();
+            let host = inventory
+                .pair(&Pairing {
+                    relay_origin: pair_relay_origin,
+                    machine_id: "ws-direct-host".into(),
+                    display_label: "ws-direct-host".into(),
+                    grant_scope: GrantScope::Machine,
+                    device_token: "ws-bearer".into(),
+                })
+                .unwrap();
+            Ok((root, host))
+        })
+        .await
+        .unwrap();
+        let service = PairedHostService::open_test_loopback(root.path().join("inventory"));
+        let (host, lease) = service
+            .capture_operation(host.host_id.clone(), host.generation)
+            .await
+            .unwrap();
+
+        GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
+        let epoch = GLOBAL_DIRECT_ROUTES
+            .begin_attempt(&host.host_id, std::time::Instant::now())
+            .expect("fresh route admits attempt");
+        assert!(GLOBAL_DIRECT_ROUTES.publish(
+            &host.host_id,
+            epoch,
+            direct_origin.clone(),
+            DirectGuard::default(),
+        ));
+
+        let client = MachineClient::new();
+        let refuse_segments = ["api", "v1", "terminal", "s-refuse"].map(str::to_owned);
+        let Err(refusal) = client
+            .open_socket(
+                &host,
+                &lease,
+                &refuse_segments,
+                &[],
+                "/api/v1/terminal/s-refuse",
+                64 * 1024,
+            )
+            .await
+        else {
+            panic!("expected 400 CAPACITY_EXCEEDED refusal");
+        };
+        assert!(
+            matches!(
+                refusal.code.as_str(),
+                "CAPACITY_EXCEEDED" | "INVALID_REQUEST"
+            ),
+            "unexpected direct 400 code: {}",
+            refusal.code
+        );
+        assert!(refusal.machine_error.is_some());
+        assert!(!is_transport_failure(&refusal));
+        assert_eq!(
+            GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id),
+            Some((direct_origin.clone(), epoch)),
+            "4xx WS upgrade refusal must not tear down a healthy direct route"
+        );
+        assert_eq!(relay_refuse_hits.load(Ordering::SeqCst), 0);
+
+        let host_503_segments = ["api", "v1", "terminal", "s-503"].map(str::to_owned);
+        let Err(host_503) = client
+            .open_socket(
+                &host,
+                &lease,
+                &host_503_segments,
+                &[],
+                "/api/v1/terminal/s-503",
+                64 * 1024,
+            )
+            .await
+        else {
+            panic!("expected host 503 refusal");
+        };
+        assert!(host_503.machine_error.is_some());
+        assert!(!is_transport_failure(&host_503));
+        assert_eq!(
+            GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id),
+            Some((direct_origin, epoch)),
+            "host-originated 503 over direct must not tear down a healthy direct route"
+        );
+
+        // Shut down the direct loopback listener so the next attempt suffers a real transport drop.
+        direct_server.abort();
+        let _ = direct_server.await;
+
+        let drop_segments = ["api", "v1", "terminal", "s-drop"].map(str::to_owned);
+        let Err(fallback_err) = client
+            .open_socket(
+                &host,
+                &lease,
+                &drop_segments,
+                &[],
+                "/api/v1/terminal/s-drop",
+                64 * 1024,
+            )
+            .await
+        else {
+            panic!("expected relay fallback 404 refusal");
+        };
+        assert!(fallback_err.machine_error.is_some());
+        assert!(
+            GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id).is_none(),
+            "real transport failure must report direct loss"
+        );
+        assert_eq!(relay_fallback_hits.load(Ordering::SeqCst), 1);
+
+        GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
+        relay_server.abort();
+        let _ = relay_server.await;
+        crate::ipc::run_blocking(move || {
+            root.close().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }
