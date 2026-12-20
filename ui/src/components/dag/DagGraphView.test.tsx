@@ -236,7 +236,7 @@ describe("Dag pane tree integration", () => {
     });
   });
 
-  it("mounts DagGraphView in TerminalSplitView when leaf content kind is dag", () => {
+  it("mounts DagGraphView in TerminalSplitView when leaf content kind is dag", async () => {
     dagStore.reset();
     dagStore.applySnapshot("/repo", sampleSnapshot);
 
@@ -276,7 +276,7 @@ describe("Dag pane tree integration", () => {
       />,
     );
 
-    expect(screen.getByTestId("dag-graph-view")).toBeInTheDocument();
+    expect(await screen.findByTestId("dag-graph-view")).toBeInTheDocument();
   });
 
   it("renders unmapped nodes in a fallback wave column so all nodes remain visible", () => {

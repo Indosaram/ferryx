@@ -1,4 +1,4 @@
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { Suspense, useMemo, useState, useSyncExternalStore } from "react";
 import { LayoutGrid, Maximize2, Monitor, PanelRight, PlugZap, ScreenShare, Search, X } from "lucide-react";
 
 import { cn } from "../../lib/cn";
@@ -14,7 +14,7 @@ import {
   type RemoteDesktopSession,
   type RemoteDesktopState,
 } from "../../state/remoteDesktopStore";
-import { RemoteDesktopPane } from "../RemoteDesktopPane";
+import { RemoteDesktopPane } from "../lazyPanes";
 import { remoteHostStore, selectHostList, type HostEndpoint } from "../../state/remoteHostStore";
 import { useSshHosts } from "../../lib/sshHosts";
 import { mergeSshHostsForRemoteDesktop, PairedMachineRow } from "./RemoteDesktopActivitySidebar";
@@ -514,11 +514,13 @@ export function GlobalRemoteDesktopCanvas({
               hidden={!selected}
               className={cn("absolute inset-0", selected ? "block" : "hidden")}
             >
-              <RemoteDesktopPane
-                hostId={session.hostId}
-                label={session.label || session.hostId}
-                visible={selected && active}
-              />
+              <Suspense fallback={null}>
+                <RemoteDesktopPane
+                  hostId={session.hostId}
+                  label={session.label || session.hostId}
+                  visible={selected && active}
+                />
+              </Suspense>
             </div>
           );
         })}
