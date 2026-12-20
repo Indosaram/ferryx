@@ -378,7 +378,7 @@ describe("MobileChatComponents & MobileChatMessage", () => {
     );
     expect(container.textContent).toContain("ts");
     expect(container.textContent).toContain("const x = 1;");
-    expect(container.textContent).toContain("Copy");
+    expect(screen.getByRole("button", { name: "Copy code" })).toBeInTheDocument();
   });
 
   it("wraps long code by default and colours added and removed diff lines", () => {

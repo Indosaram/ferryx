@@ -1,0 +1,216 @@
+import React, { useEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
+import { cn } from "../../lib/cn";
+import { isImeConfirmingKey } from "./imeKeys";
+
+/**
+ * Can a key pressed anywhere on the page be read as this card's? Only while the card is in
+ * the pane the user is looking at: panes stay mounted while hidden (`DesktopChatPane`'s
+ * `hidden={!visible}`, `TerminalSplitView`'s `hidden` tab containers), and a card in a
+ * background pane must not take the digit the user meant for the visible one (t3code:
+ * `!isCollapsed && !backgroundThread`).
+ */
+function cardIsOnScreen(card: HTMLElement | null): boolean {
+  if (card === null || card.closest('[hidden], [inert], [aria-hidden="true"]') !== null) {
+    return false;
+  }
+  const view = card.ownerDocument.defaultView;
+  if (view === null) return true;
+  // `hidden` as a class (`display: none`) and `invisible` (`visibility: hidden`) leave no
+  // ancestor attribute to look for, so ask what the browser actually lays out.
+  for (let node: HTMLElement | null = card; node !== null; node = node.parentElement) {
+    const style = view.getComputedStyle(node);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+  }
+  return true;
+}
+
+/**
+ * The option a digit key picks on a decision card, or null when the key is not the card's: a
+ * modifier chord, an IME-confirming key, a digit typed into any text field (the composer, an
+ * answer input, an editor), a key inside a popup or dialog, or a card the user cannot see.
+ */
+export function decisionShortcutIndex(event: KeyboardEvent, card: HTMLElement | null): number | null {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return null;
+  if (isImeConfirmingKey(event as unknown as React.KeyboardEvent, false)) return null;
+  const digit = Number.parseInt(event.key, 10);
+  if (Number.isNaN(digit) || digit < 1 || digit > 9) return null;
+  const target = event.target;
+  if (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement
+  ) {
+    return null;
+  }
+  if (
+    target instanceof HTMLElement &&
+    target.closest(
+      '[contenteditable]:not([contenteditable="false"]), [role="dialog"], [aria-modal="true"], [role="menu"], [role="combobox"], [data-slot$="popup"]',
+    )
+  ) {
+    return null;
+  }
+  if (!cardIsOnScreen(card)) return null;
+  return digit - 1;
+}
+
+export interface DecisionShelfItem {
+  readonly id: string;
+  /** Names the decision in the shelf header, e.g. "Allow command?". */
+  readonly label: string;
+  readonly tone?: "danger" | "warning";
+  readonly content: React.ReactNode;
+}
+
+/** A decision card drawn inside the shelf: the shelf is its tray, so the card drops its own. */
+export const DOCKED_DECISION_CARD_CLASS = "my-0 rounded-none border-0 bg-transparent shadow-none";
+
+const FOCUSABLE_OPTION = '[role="radio"]:not([disabled]), [role="option"]:not([disabled]), [role="checkbox"]:not([disabled]), button:not([disabled])';
+
+/**
+ * The one place a pending decision is drawn: docked directly above the message box, one at a
+ * time with a "1 of N" pager. `Esc` or Later folds it to a single line so the transcript stays
+ * readable; a decision the shelf has not shown before unfolds it again.
+ */
+export function DockedDecisionShelf({ items, className }: { items: readonly DecisionShelfItem[]; className?: string }) {
+  const [index, setIndex] = useState(0);
+  const [folded, setFolded] = useState(false);
+  const seen = useRef<Set<string>>(new Set());
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const showRef = useRef<HTMLButtonElement | null>(null);
+
+  const ids = items.map((item) => item.id).join("\u0000");
+  useEffect(() => {
+    let fresh: number | null = null;
+    items.forEach((item, at) => {
+      if (!seen.current.has(item.id)) {
+        seen.current.add(item.id);
+        if (fresh === null) fresh = at;
+      }
+    });
+    if (fresh !== null) {
+      setFolded(false);
+      setIndex(fresh);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the id list
+  }, [ids]);
+
+  // Focus follows the fold only when the user moved it: Later or Esc lands on Show, Show lands on
+  // the first option. A fold the shelf made itself never pulls focus out of the composer.
+  const moveFocus = useRef(false);
+  useEffect(() => {
+    if (!moveFocus.current) return;
+    moveFocus.current = false;
+    if (folded) showRef.current?.focus();
+    else bodyRef.current?.querySelector<HTMLElement>(FOCUSABLE_OPTION)?.focus();
+  }, [folded]);
+
+  if (items.length === 0) return null;
+  const at = Math.min(index, items.length - 1);
+  const current = items[at]!;
+  const count = items.length;
+  const tray = "mx-auto mb-2 w-full max-w-[780px] overflow-hidden rounded-2xl border border-chat-border bg-chat-surface-raised shadow-sm";
+  const dot = (
+    <span
+      aria-hidden="true"
+      className={cn("size-1.5 shrink-0 rounded-full", current.tone === "danger" ? "bg-chat-danger" : "bg-status-warning")}
+    />
+  );
+
+  if (folded) {
+    return (
+      <div data-testid="decision-shelf" data-folded="" className={cn(tray, className)}>
+        <div data-testid="decision-shelf-folded" className="flex min-h-10 items-center gap-2 px-3.5 text-[13px] text-chat-foreground-secondary">
+          {dot}
+          <span className="min-w-0 flex-1 truncate">
+            {count} {count === 1 ? "decision" : "decisions"} waiting
+          </span>
+          <button
+            ref={showRef}
+            type="button"
+            data-testid="decision-shelf-show"
+            onClick={() => {
+              moveFocus.current = true;
+              setFolded(false);
+            }}
+            className="flex min-h-9 items-center rounded-full px-3 font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            Show
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const fold = () => {
+    moveFocus.current = true;
+    setFolded(true);
+  };
+
+  return (
+    <section
+      data-testid="decision-shelf"
+      aria-label="Decisions waiting"
+      className={cn(tray, className)}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.defaultPrevented) {
+          event.preventDefault();
+          fold();
+          return;
+        }
+        const editable =
+          event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement;
+        if (editable || count < 2) return;
+        if (event.key === "ArrowLeft") setIndex((value) => (value - 1 + count) % count);
+        if (event.key === "ArrowRight") setIndex((value) => (value + 1) % count);
+      }}
+    >
+      <header className="flex min-h-10 items-center gap-2 border-b border-chat-border px-3.5 text-[13px]">
+        {dot}
+        <span data-testid="decision-shelf-label" className="min-w-0 flex-1 truncate font-medium text-chat-foreground-secondary">
+          {current.label}
+        </span>
+        {count > 1 && (
+          <span className="flex items-center gap-0.5 text-chat-foreground-tertiary">
+            <button
+              type="button"
+              data-testid="decision-shelf-prev"
+              aria-label="Previous decision"
+              aria-keyshortcuts="ArrowLeft"
+              onClick={() => setIndex((at - 1 + count) % count)}
+              className="flex size-8 items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <ChevronLeft aria-hidden="true" className="size-3.5" />
+            </button>
+            <span data-testid="decision-shelf-pager" className="font-mono text-xs tabular-nums">
+              {at + 1} of {count}
+            </span>
+            <button
+              type="button"
+              data-testid="decision-shelf-next"
+              aria-label="Next decision"
+              aria-keyshortcuts="ArrowRight"
+              onClick={() => setIndex((at + 1) % count)}
+              className="flex size-8 items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <ChevronRight aria-hidden="true" className="size-3.5" />
+            </button>
+          </span>
+        )}
+        <button
+          type="button"
+          data-testid="decision-shelf-later"
+          aria-keyshortcuts="Escape"
+          onClick={fold}
+          className="flex min-h-8 items-center rounded-full px-2.5 text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          Later
+        </button>
+      </header>
+      <div ref={bodyRef} key={current.id} data-testid="decision-shelf-body" className="max-h-[50vh] overflow-y-auto scrollbar-sleek">
+        {current.content}
+      </div>
+    </section>
+  );
+}

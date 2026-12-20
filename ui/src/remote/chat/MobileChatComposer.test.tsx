@@ -540,7 +540,7 @@ describe("composer capabilities and dictation", () => {
         composerCapabilities={{ models: null, options: [], slashCommands: [], followUp: { queue: false, steer: false } }}
       />,
     );
-    expect(screen.queryByTestId("composer-controls")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-session-options")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-slash-list")).not.toBeInTheDocument();
   });
 

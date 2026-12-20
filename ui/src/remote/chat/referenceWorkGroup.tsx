@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { useChatDensity } from "./ChatDensityContext";
 import type { ReferencePart, ReferencePayloadRef, ReferenceTaskResult, ReferenceTurnMeta } from "./referenceTypes";
 
 export interface ReferenceWorkMember {
@@ -311,7 +312,9 @@ export function ReferenceTurnUsage({ meta }: { meta?: ReferenceTurnMeta | null }
   const text = referenceTurnUsageText(meta);
   if (text === null) return null;
   return (
-    <p data-testid="reference-turn-usage" className="font-mono text-xs text-chat-foreground-secondary">
+    // Model and token counts are bookkeeping, not conversation: a reader never sees them as a
+    // line in the transcript, and a screen reader still hears them with the turn.
+    <p data-testid="reference-turn-usage" className="sr-only">
       {text}
     </p>
   );
@@ -335,6 +338,7 @@ export function ReferenceWorkGroup({
   status?: string | null;
   children: React.ReactNode;
 }) {
+  const density = useChatDensity();
   const [expanded, setExpanded] = useState(() => running || !completed);
   const wasRunning = useRef(running);
   const bodyId = `${useId()}-work-group`;
@@ -356,7 +360,10 @@ export function ReferenceWorkGroup({
         aria-expanded={expanded}
         aria-controls={bodyId}
         onClick={() => setExpanded((prev) => !prev)}
-        className="flex min-h-11 w-full items-center gap-1.5 px-0 py-1 text-left text-sm text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className={cn(
+          "flex w-full items-center gap-2 px-0 text-left text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          density === "desktop" ? "min-h-8 py-1 text-[13px]" : "min-h-11 py-1 text-sm",
+        )}
       >
         <ChevronRight
           aria-hidden="true"
@@ -365,20 +372,33 @@ export function ReferenceWorkGroup({
             expanded && "rotate-90",
           )}
         />
+        {running && (
+          <>
+            <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-working" />
+            <span aria-hidden="true" className="work-shimmer-text shrink-0 font-medium !text-status-working">
+              Working…
+            </span>
+          </>
+        )}
         <span className="min-w-0 flex-1 truncate">
           {summary ? (
             <>
               <span data-testid="reference-work-group-summary">{summary}</span>
-              <span className="ml-2 text-xs text-chat-foreground-tertiary">{label}</span>
+              <span className="ml-2 text-chat-foreground-tertiary">· {label}</span>
             </>
           ) : (
-            label
+            <span className={cn(running && "text-chat-foreground-tertiary")}>{running ? `· ${label}` : label}</span>
           )}
         </span>
         {running && <span className="sr-only">Running</span>}
         {status ? <ReferenceStatusBadge status={status} /> : null}
       </button>
-      <div id={bodyId} hidden={!expanded} data-testid="reference-work-group-body" className="flex flex-col gap-1.5">
+      <div
+        id={bodyId}
+        hidden={!expanded}
+        data-testid="reference-work-group-body"
+        className={cn("flex flex-col", density === "desktop" ? "gap-0.5" : "gap-1")}
+      >
         {children}
       </div>
     </div>

@@ -42,7 +42,8 @@ import { insertAtCaret } from "./referenceDictation";
 import { useMultiDictation, type DictationSubmit, type HostSttOption } from "./useMultiDictation";
 import { DictionaryHintsPanel, MultiTargetVoiceSheet, type VoiceTargetSession } from "./MultiTargetVoiceSheet";
 import { MobileSheet } from "./MobileSheet";
-import { REFERENCE_CONTROL_EFFORT_ID, REFERENCE_CONTROL_MODEL_ID } from "./referenceControl";
+import { useChatDensity } from "./ChatDensityContext";
+import { ComposerSessionOptions } from "./composer/ComposerSessionOptions";
 import { isImeConfirmingKey } from "./imeKeys";
 import type {
   AdditionalDirsControl,
@@ -54,7 +55,6 @@ import type {
   FastModeControl,
   PermissionControl,
   PermissionMode,
-  QueueDeliveryMode,
   QueueModeControl,
   ThinkingControl,
 } from "./composer/chipTypes";
@@ -188,6 +188,8 @@ export interface MobileChatComposerProps {
   readonly disabled?: boolean;
   readonly placeholder?: string;
   readonly className?: string;
+  /** The repository and branch strip drawn under the message box. */
+  readonly footer?: React.ReactNode;
   /**
    * Controls for this target only. Absent, null, or an empty list hides that control.
    * Nothing here is filled in from the agent name or a previous pane.
@@ -351,6 +353,7 @@ export const MobileChatComposer = React.forwardRef<
   disabled = false,
   placeholder = "Ask the agent…",
   className,
+  footer,
   composerCapabilities = null,
   onApplyControl,
   controlNotice = null,
@@ -388,6 +391,7 @@ export const MobileChatComposer = React.forwardRef<
   const isComposingRef = useRef(false);
   // On a touch screen Stop takes two taps: the first arms it, so a slip never ends a turn.
   const [stopArmed, setStopArmed] = useState(false);
+  const desktop = useChatDensity() === "desktop";
   const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     if (stopTimerRef.current) clearTimeout(stopTimerRef.current);
@@ -456,7 +460,7 @@ export const MobileChatComposer = React.forwardRef<
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    const nextHeight = Math.min(el.scrollHeight, 144);
+    const nextHeight = Math.min(el.scrollHeight, 220);
     el.style.height = `${Math.max(nextHeight, 36)}px`;
   }, []);
 
@@ -536,7 +540,6 @@ export const MobileChatComposer = React.forwardRef<
   } | null>(null);
   const [citationEdit, setCitationEdit] = useState<{ index: number; comment: string } | null>(null);
   /** The directory typed into the `--add-dir` field, before it becomes a pill. */
-  const [newDir, setNewDir] = useState("");
 
   const activeCaret = caretPos;
   const activeCaretRef = useRef(activeCaret);
@@ -1087,15 +1090,17 @@ export const MobileChatComposer = React.forwardRef<
   const showsSend = primaryFollowUp === null && (!isRunning || answersWaitingPrompt);
   const showsInterrupt = !answersWaitingPrompt && isRunning && onInterrupt !== undefined && text.trim().length === 0;
   const textareaLabel = placeholder.replace(/…$/, "");
-  const modelChoices = composerCapabilities?.models?.choices ?? [];
-  const selectedModel = modelChoices.find((choice) => choice.id === composerCapabilities?.models?.current) ?? null;
-  const effortChoices = selectedModel?.efforts.filter((effort) => effort.length > 0) ?? [];
-  const optionControls = (composerCapabilities?.options ?? []).filter(
-    (option) => option.apply !== "start-only" && option.values.length > 0,
+  // Stop takes the primary slot only when nothing else is there; beside a live Send it moves to
+  // the far edge, so a slip never turns an answer into a stop.
+  const stopInPrimarySlot = !showsSend && primaryFollowUp === null;
+  const toolButton = cn(
+    "flex shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+    desktop ? "size-8" : "size-11",
   );
-  const showsModel = composerCapabilities?.models != null && modelChoices.length > 0;
-  const showsEffort = showsModel && effortChoices.length > 0;
-  const showsControls = showsModel || showsEffort || optionControls.length > 0;
+  const roundAction = cn(
+    "flex shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+    desktop ? "size-8" : "size-11",
+  );
   const hasExtras =
     draftUnsaved ||
     warning !== null ||
@@ -1133,15 +1138,35 @@ export const MobileChatComposer = React.forwardRef<
           }
         : {})}
       className={cn(
-        "flex size-11 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-        canSubmit
-          ? "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90"
-          : "bg-chat-surface-raised text-chat-foreground-secondary cursor-not-allowed"
+        roundAction,
+        !canSubmit
+          ? "cursor-not-allowed bg-chat-surface-raised text-chat-foreground-tertiary"
+          : answersWaitingPrompt
+            ? "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90"
+            : "bg-chat-foreground text-chat-screen hover:bg-chat-foreground/90",
       )}
     >
-      <ArrowUp aria-hidden="true" className="size-5 stroke-[2.5]" />
+      <ArrowUp aria-hidden="true" className={cn(desktop ? "size-4" : "size-5", "stroke-[2.5]")} />
     </button>
   );
+  const stopButton = isRunning ? (
+    <button
+      type="button"
+      data-testid="stop-button"
+      data-armed={stopArmed || undefined}
+      aria-label={stopArmed ? "Tap again to stop the running turn" : "Stop the running turn"}
+      title="Stop the running turn"
+      onClick={handleStop}
+      className={cn(
+        roundAction,
+        stopArmed
+          ? "bg-chat-danger text-chat-screen ring-2 ring-chat-danger/40 ring-offset-1 ring-offset-chat-composer-surface"
+          : "bg-chat-foreground text-chat-screen hover:bg-chat-foreground/90",
+      )}
+    >
+      <Square aria-hidden="true" className={cn(desktop ? "size-3" : "size-3.5", "fill-current")} />
+    </button>
+  ) : null;
 
   return (
     <div
@@ -1499,7 +1524,7 @@ export const MobileChatComposer = React.forwardRef<
       )}
 
       {/* One card, text first under it: single-surface wrapper + control row ported from paseo composer/input/input.tsx (Apache-2.0) and t3code ThreadComposer.tsx (MIT). */}
-      <div className="flex flex-col px-3 py-2">
+      <div className={cn("mx-auto flex w-full max-w-[780px] flex-col", desktop ? "px-4 pb-3 pt-1" : "px-3 py-2")}>
         <input
           ref={fileInputRef}
           type="file"
@@ -1510,89 +1535,13 @@ export const MobileChatComposer = React.forwardRef<
           data-testid="file-upload-input"
         />
 
-        <div data-slot="composer-host" className="composer-tiptap rounded-[20px] border border-chat-composer-border bg-chat-composer-surface transition-colors focus-within:border-chat-foreground-secondary/40">
-          {showsControls && (
-            <div data-testid="composer-controls" className="flex flex-wrap items-end gap-2 px-2 pt-2">
-              {showsModel && composerCapabilities?.models && (
-                <label className="flex min-w-0 flex-col gap-0.5 text-xs text-chat-foreground-secondary">
-                  <span id="composer-model-label">Model</span>
-                  <select
-                    data-testid="composer-model-control"
-                    aria-labelledby="composer-model-label"
-                    value={composerCapabilities.models.current ?? ""}
-                    onChange={(event) => {
-                      const choice = modelChoices.find((item) => item.id === event.currentTarget.value);
-                      if (!choice || !composerCapabilities.models) return;
-                      onApplyControl?.({
-                        controlId: REFERENCE_CONTROL_MODEL_ID,
-                        valueId: choice.id,
-                        label: choice.label,
-                        apply: composerCapabilities.models.apply,
-                      });
-                    }}
-                    className="min-h-11 max-w-full rounded-md border border-chat-border bg-chat-surface px-2 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <option value="" disabled>Model</option>
-                    {modelChoices.map((choice) => (
-                      <option key={choice.id} value={choice.id}>{choice.label}</option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {showsEffort && composerCapabilities?.models && (
-                <label className="flex min-w-0 flex-col gap-0.5 text-xs text-chat-foreground-secondary">
-                  <span id="composer-effort-label">Effort</span>
-                  <select
-                    data-testid="composer-effort-control"
-                    aria-labelledby="composer-effort-label"
-                    value=""
-                    onChange={(event) => {
-                      const valueId = event.currentTarget.value;
-                      if (!valueId || !composerCapabilities.models) return;
-                      onApplyControl?.({
-                        controlId: REFERENCE_CONTROL_EFFORT_ID,
-                        valueId,
-                        label: valueId,
-                        apply: composerCapabilities.models.apply,
-                      });
-                    }}
-                    className="min-h-11 max-w-full rounded-md border border-chat-border bg-chat-surface px-2 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <option value="" disabled>Effort</option>
-                    {effortChoices.map((effort) => (
-                      <option key={effort} value={effort}>{effort}</option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {optionControls.map((option) => (
-                <label key={option.id} className="flex min-w-0 flex-col gap-0.5 text-xs text-chat-foreground-secondary">
-                  <span id={`composer-option-label-${option.id}`}>{option.label}</span>
-                  <select
-                    data-testid={`composer-option-${option.id}`}
-                    aria-labelledby={`composer-option-label-${option.id}`}
-                    value={option.current ?? ""}
-                    onChange={(event) => {
-                      const valueId = event.currentTarget.value;
-                      if (!valueId) return;
-                      onApplyControl?.({
-                        controlId: option.id,
-                        valueId,
-                        label: valueId,
-                        apply: option.apply,
-                      });
-                    }}
-                    className="min-h-11 max-w-full rounded-md border border-chat-border bg-chat-surface px-2 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <option value="" disabled>{option.label}</option>
-                    {option.values.map((value) => (
-                      <option key={value} value={value}>{value}</option>
-                    ))}
-                  </select>
-                </label>
-              ))}
-            </div>
+        <div
+          data-slot="composer-host"
+          className={cn(
+            "composer-tiptap border border-chat-composer-border bg-chat-composer-surface shadow-sm transition-colors focus-within:border-chat-foreground-secondary/45",
+            desktop ? "rounded-2xl" : "rounded-[20px]",
           )}
+        >
           {controlNotice !== null && (
             <p
               data-testid="composer-control-notice"
@@ -1693,208 +1642,6 @@ export const MobileChatComposer = React.forwardRef<
               ))}
             </div>
           )}
-          {(permissionControl != null && permissionControl.modes.length > 0) ||
-          executionModeControl !== undefined ||
-          agentControl !== undefined ||
-          thinkingControl !== undefined ||
-          fastModeControl !== undefined ||
-          additionalDirsControl !== undefined ||
-          queueModeControl !== undefined ? (
-            <div
-              data-testid="composer-harness-controls"
-              className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 pt-2 text-xs text-chat-foreground-secondary"
-            >
-              {executionModeControl !== undefined && executionModeControl.modes.length > 0 && (
-                <label className="flex items-center gap-1">
-                  <span id="composer-execution-mode-label">Mode</span>
-                  <select
-                    data-testid="composer-execution-mode-control"
-                    aria-labelledby="composer-execution-mode-label"
-                    value={executionModeControl.current ?? ""}
-                    onChange={(event) => {
-                      if (event.currentTarget.value) executionModeControl.onChange(event.currentTarget.value);
-                    }}
-                    className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    {executionModeControl.current === null && (
-                      <option value="" disabled>Mode</option>
-                    )}
-                    {executionModeControl.modes.map((mode) => (
-                      <option key={mode} value={mode}>{mode}</option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {agentControl !== undefined && agentControl.agents.length > 0 && (
-                <label className="flex items-center gap-1">
-                  <span id="composer-agent-label">Agent</span>
-                  <select
-                    data-testid="composer-agent-control"
-                    aria-labelledby="composer-agent-label"
-                    value={agentControl.current ?? ""}
-                    onChange={(event) => {
-                      if (event.currentTarget.value) agentControl.onChange(event.currentTarget.value);
-                    }}
-                    className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    {agentControl.current === null && (
-                      <option value="" disabled>Agent</option>
-                    )}
-                    {agentControl.agents.map((agent) => (
-                      <option key={agent} value={agent}>{agent}</option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {thinkingControl !== undefined && thinkingControl.levels.length > 0 && (
-                <label className="flex items-center gap-1">
-                  <span id="composer-thinking-label">Thinking</span>
-                  <select
-                    data-testid="composer-thinking-control"
-                    aria-labelledby="composer-thinking-label"
-                    value={thinkingControl.current ?? ""}
-                    onChange={(event) => {
-                      if (event.currentTarget.value) thinkingControl.onChange(event.currentTarget.value);
-                    }}
-                    className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    {thinkingControl.current === null && (
-                      <option value="" disabled>Thinking</option>
-                    )}
-                    {thinkingControl.levels.map((level) => (
-                      <option key={level} value={level}>{level}</option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {fastModeControl !== undefined && (
-                <button
-                  type="button"
-                  data-testid="composer-fast-mode-toggle"
-                  aria-pressed={fastModeControl.enabled}
-                  onClick={() => fastModeControl.onChange(!fastModeControl.enabled)}
-                  className={cn(
-                    "flex min-h-11 items-center rounded-md border px-2 text-base transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                    fastModeControl.enabled
-                      ? "border-chat-primary bg-chat-primary/10 text-chat-foreground"
-                      : "border-chat-border bg-chat-surface text-chat-foreground-secondary hover:bg-chat-surface-hover",
-                  )}
-                >
-                  Fast
-                </button>
-              )}
-              {queueModeControl !== undefined && (
-                <span
-                  data-testid="composer-queue-mode-control"
-                  role="group"
-                  aria-label="Follow-up delivery"
-                  className="flex items-center gap-2"
-                >
-                  <label className="flex items-center gap-1">
-                    <span id="composer-steering-mode-label">Steer</span>
-                    <select
-                      data-testid="composer-steering-mode-control"
-                      aria-labelledby="composer-steering-mode-label"
-                      value={queueModeControl.steeringMode}
-                      onChange={(event) => queueModeControl.onChangeSteering(event.currentTarget.value as QueueDeliveryMode)}
-                      className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      <option value="all">all</option>
-                      <option value="one-at-a-time">one-at-a-time</option>
-                    </select>
-                  </label>
-                  <label className="flex items-center gap-1">
-                    <span id="composer-followup-mode-label">Queue</span>
-                    <select
-                      data-testid="composer-followup-mode-control"
-                      aria-labelledby="composer-followup-mode-label"
-                      value={queueModeControl.followUpMode}
-                      onChange={(event) => queueModeControl.onChangeFollowUp(event.currentTarget.value as QueueDeliveryMode)}
-                      className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      <option value="all">all</option>
-                      <option value="one-at-a-time">one-at-a-time</option>
-                    </select>
-                  </label>
-                </span>
-              )}
-              {permissionControl != null && permissionControl.modes.length > 0 && (
-                <label className="flex items-center gap-1">
-                  <span id="composer-permission-label">Permission</span>
-                  <select
-                    data-testid="composer-permission-control"
-                    aria-labelledby="composer-permission-label"
-                    value={permissionControl.current ?? ""}
-                    onChange={(event) => {
-                      if (event.currentTarget.value) permissionControl.onChange(event.currentTarget.value as PermissionMode);
-                    }}
-                    className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    {permissionControl.modes.map((mode) => (
-                      <option key={mode} value={mode}>{mode}</option>
-                    ))}
-                  </select>
-                </label>
-              )}
-            </div>
-          ) : null}
-          {additionalDirsControl !== undefined && (
-            <div
-              data-testid="composer-additional-dirs"
-              role="group"
-              aria-label="Additional directories"
-              className="flex flex-wrap items-center gap-1 px-3 pt-1 text-xs text-chat-foreground-secondary"
-            >
-              {additionalDirsControl.dirs.map((dir, index) => (
-                <span
-                  key={`${dir}-${index}`}
-                  data-testid={`composer-additional-dir-${index}`}
-                  className="flex items-center gap-1 rounded-full border border-chat-border bg-chat-surface pl-2 pr-1 text-xs text-chat-foreground"
-                >
-                  <span className="max-w-[12rem] truncate font-mono">{dir}</span>
-                  <button
-                    type="button"
-                    data-testid={`composer-additional-dir-remove-${index}`}
-                    aria-label={`Remove additional directory ${dir}`}
-                    onClick={() => additionalDirsControl.onRemove(dir)}
-                    className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <X aria-hidden="true" className="size-3.5" />
-                  </button>
-                </span>
-              ))}
-              <input
-                data-testid="composer-additional-dir-input"
-                aria-label="Add an additional directory"
-                placeholder="Add a directory…"
-                value={newDir}
-                onChange={(event) => setNewDir(event.currentTarget.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !isImeConfirmingKey(event, false)) {
-                    event.preventDefault();
-                    const trimmed = newDir.trim();
-                    if (trimmed.length > 0) additionalDirsControl.onAdd(trimmed);
-                    setNewDir("");
-                  }
-                }}
-                className="min-h-11 min-w-[8rem] flex-1 rounded-md border border-chat-border bg-chat-surface px-1 font-mono text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              />
-              <button
-                type="button"
-                data-testid="composer-additional-dir-add"
-                aria-label="Add directory"
-                onClick={() => {
-                  const trimmed = newDir.trim();
-                  if (trimmed.length === 0) return;
-                  additionalDirsControl.onAdd(trimmed);
-                  setNewDir("");
-                }}
-                className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                <Plus aria-hidden="true" className="size-3.5" />
-              </button>
-            </div>
-          )}
           <textarea
             ref={textareaRef}
             data-testid="chat-composer-textarea"
@@ -1927,7 +1674,10 @@ export const MobileChatComposer = React.forwardRef<
             onDragOver={(event) => event.preventDefault()}
             onCompositionStart={handleCompositionStart}
             onCompositionEnd={handleCompositionEnd}
-            className="min-h-11 w-full resize-none bg-transparent px-3.5 pt-2.5 font-sans text-base text-chat-foreground placeholder:text-chat-foreground-secondary focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-h-36 overflow-y-auto leading-relaxed scrollbar-sleek"
+            className={cn(
+              "w-full resize-none bg-transparent font-sans text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:outline-none max-h-[220px] overflow-y-auto leading-relaxed scrollbar-sleek",
+              desktop ? "min-h-10 px-4 pt-3 text-[13.5px]" : "min-h-11 px-3.5 pt-2.5 text-base",
+            )}
           />
           {citationSpans.length > 0 && (
             <div data-testid="composer-citations" className="flex flex-col gap-1 px-3 pt-1">
@@ -1984,21 +1734,37 @@ export const MobileChatComposer = React.forwardRef<
             </div>
           )}
 
-          {/* Stop sits at the left edge, Send at the right: a slip never turns an answer into a stop */}
-          <div className="flex items-center justify-between gap-3 px-1 pb-1">
-            <div className="flex items-center gap-1">
-              {showAttachments ? <button
-                type="button"
-                data-testid="attach-file-button"
-                aria-label="Attach file"
-                title="Attach file"
-                aria-busy={attaching || undefined}
-                disabled={disabled || attaching}
-                onClick={() => fileInputRef.current?.click()}
-                className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:text-chat-foreground active:bg-chat-surface-raised transition-colors disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                <Plus aria-hidden="true" className="size-5" />
-              </button> : null}
+          <div className={cn("flex items-center justify-between gap-2", desktop ? "px-2 pb-2 pt-1" : "px-1.5 pb-1.5")}>
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+              {!stopInPrimarySlot ? stopButton : null}
+              {showAttachments ? (
+                <button
+                  type="button"
+                  data-testid="attach-file-button"
+                  aria-label="Attach file"
+                  title="Attach file"
+                  aria-busy={attaching || undefined}
+                  disabled={disabled || attaching}
+                  onClick={() => fileInputRef.current?.click()}
+                  className={toolButton}
+                >
+                  <Plus aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
+                </button>
+              ) : null}
+              <ComposerSessionOptions
+                composerCapabilities={composerCapabilities}
+                onApplyControl={onApplyControl}
+                permissionControl={permissionControl}
+                executionModeControl={executionModeControl}
+                agentControl={agentControl}
+                thinkingControl={thinkingControl}
+                fastModeControl={fastModeControl}
+                additionalDirsControl={additionalDirsControl}
+                queueModeControl={queueModeControl}
+              />
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
               {dictation.available && (
                 <button
                   type="button"
@@ -2008,9 +1774,9 @@ export const MobileChatComposer = React.forwardRef<
                   title={dictating ? "Stop dictation" : "Start dictation"}
                   disabled={disabled || dictationSuspended}
                   onClick={toggleDictation}
-                  className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:text-chat-foreground active:bg-chat-surface-raised transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className={toolButton}
                 >
-                  <Mic aria-hidden="true" className="size-5" />
+                  <Mic aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
                 </button>
               )}
               {showDictionaryHints && dictation.available ? (
@@ -2020,9 +1786,9 @@ export const MobileChatComposer = React.forwardRef<
                   aria-label="Dictionary hints"
                   title="Dictionary hints"
                   onClick={() => setHintsSheetOpen(true)}
-                  className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:text-chat-foreground active:bg-chat-surface-raised transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className={toolButton}
                 >
-                  <BookA aria-hidden="true" className="size-5" />
+                  <BookA aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
                 </button>
               ) : null}
               {multiTargetVoice && multiTargetVoice.sessions.length > 0 ? (
@@ -2036,9 +1802,9 @@ export const MobileChatComposer = React.forwardRef<
                     dictation.stop();
                     setVoiceSheetOpen(true);
                   }}
-                  className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:text-chat-foreground active:bg-chat-surface-raised transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className={toolButton}
                 >
-                  <Users aria-hidden="true" className="size-5" />
+                  <Users aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
                 </button>
               ) : null}
               {/* One mic: with dictation on offer, a talk button that cannot run (voice not set up on
@@ -2048,19 +1814,6 @@ export const MobileChatComposer = React.forwardRef<
                 <VoiceConversationButton {...voiceConversation} />
               ) : null}
 
-              {isRunning && (
-                <button
-                  type="button"
-                  data-testid="stop-button"
-                  aria-label={stopArmed ? "Tap again to stop the running turn" : "Stop the running turn"}
-                  title="Stop the running turn"
-                  onClick={handleStop}
-                  className="flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-chat-danger px-4 text-sm font-medium text-chat-screen hover:bg-chat-danger/90 active:bg-chat-danger/80 transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <Square aria-hidden="true" className="size-3.5 fill-current" />
-                  <span aria-hidden="true">{stopArmed ? "Tap to confirm" : "Stop"}</span>
-                </button>
-              )}
               {showsInterrupt && (
                 <button
                   type="button"
@@ -2068,7 +1821,7 @@ export const MobileChatComposer = React.forwardRef<
                   aria-label="Interrupt the running turn"
                   title="Interrupt the running turn"
                   onClick={() => onInterrupt?.()}
-                  className="flex h-11 shrink-0 items-center gap-1.5 rounded-full border border-chat-border px-4 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center gap-1.5 rounded-full border border-chat-border px-4 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
                 >
                   <Square aria-hidden="true" className="size-3.5 fill-current" />
                   <span>Interrupt</span>
@@ -2082,84 +1835,84 @@ export const MobileChatComposer = React.forwardRef<
                   title="Steer the running turn now"
                   disabled={!canSubmit}
                   onClick={handleSteer}
-                  className="flex h-11 shrink-0 items-center rounded-full px-3 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center rounded-full px-3 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
                   Steer
                 </button>
               )}
-            </div>
-
-            {showsSend && !onScheduledSend ? sendButton : null}
-            {showsSend && onScheduledSend ? (
-              <div className="relative flex shrink-0 items-center gap-0.5">
+              {stopInPrimarySlot ? stopButton : null}
+              {showsSend && !onScheduledSend ? sendButton : null}
+              {showsSend && onScheduledSend ? (
+                <div className="relative flex shrink-0 items-center gap-0.5">
+                  <button
+                    type="button"
+                    data-testid="send-mode-menu"
+                    aria-label="Send options"
+                    aria-haspopup="menu"
+                    aria-expanded={sendMenuOpen}
+                    title="Send options"
+                    disabled={!canSubmit}
+                    onClick={() => setSendMenuOpen((open) => !open)}
+                    className={toolButton}
+                  >
+                    <ChevronDown aria-hidden="true" className="size-4" />
+                  </button>
+                  {sendMenuOpen && canSubmit ? (
+                    <div
+                      role="menu"
+                      aria-label="Send options"
+                      data-testid="send-mode-options"
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") setSendMenuOpen(false);
+                      }}
+                      className="absolute bottom-full right-0 z-20 mb-2 flex min-w-44 flex-col rounded-xl border border-chat-border bg-chat-surface-raised p-1 shadow-lg"
+                    >
+                      {DESKTOP_CHAT_SEND_CHOICES.map((choice) => (
+                        <button
+                          key={choice.id}
+                          type="button"
+                          role="menuitem"
+                          data-testid={`send-mode-${choice.id}`}
+                          onClick={() => handleScheduledSend(choice.id)}
+                          className="flex min-h-11 items-center rounded-lg px-3 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        >
+                          {choice.id === "inMinutes" ? `In ${scheduledSendMinutes} min` : choice.label}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  {sendButton}
+                </div>
+              ) : null}
+              {primaryFollowUp === "queue" && (
                 <button
                   type="button"
-                  data-testid="send-mode-menu"
-                  aria-label="Send options"
-                  aria-haspopup="menu"
-                  aria-expanded={sendMenuOpen}
-                  title="Send options"
+                  data-testid="queue-follow-up-button"
+                  aria-label="Queue message to send when the turn ends"
+                  title="Queue message to send when the turn ends"
                   disabled={!canSubmit}
-                  onClick={() => setSendMenuOpen((open) => !open)}
-                  className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:text-chat-foreground active:bg-chat-surface-raised transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  onClick={handleQueue}
+                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
-                  <ChevronDown aria-hidden="true" className="size-4" />
+                  <ListPlus aria-hidden="true" className="size-4" />
+                  <span>Queue</span>
                 </button>
-                {sendMenuOpen && canSubmit ? (
-                  <div
-                    role="menu"
-                    aria-label="Send options"
-                    data-testid="send-mode-options"
-                    onKeyDown={(event) => {
-                      if (event.key === "Escape") setSendMenuOpen(false);
-                    }}
-                    className="absolute bottom-full right-0 z-20 mb-2 flex min-w-44 flex-col rounded-xl border border-chat-border bg-chat-surface-raised p-1 shadow-lg"
-                  >
-                    {DESKTOP_CHAT_SEND_CHOICES.map((choice) => (
-                      <button
-                        key={choice.id}
-                        type="button"
-                        role="menuitem"
-                        data-testid={`send-mode-${choice.id}`}
-                        onClick={() => handleScheduledSend(choice.id)}
-                        className="flex min-h-11 items-center rounded-lg px-3 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      >
-                        {choice.id === "inMinutes" ? `In ${scheduledSendMinutes} min` : choice.label}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-                {sendButton}
-              </div>
-            ) : null}
-            {primaryFollowUp === "queue" && (
-              <button
-                type="button"
-                data-testid="queue-follow-up-button"
-                aria-label="Queue message to send when the turn ends"
-                title="Queue message to send when the turn ends"
-                disabled={!canSubmit}
-                onClick={handleQueue}
-                className="flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
-              >
-                <ListPlus aria-hidden="true" className="size-4" />
-                <span>Queue</span>
-              </button>
-            )}
-            {primaryFollowUp === "steer" && (
-              <button
-                type="button"
-                data-testid="steer-button"
-                aria-label="Steer the running turn now"
-                title="Steer the running turn now"
-                disabled={!canSubmit}
-                onClick={handleSteer}
-                className="flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
-              >
-                <CornerDownRight aria-hidden="true" className="size-4" />
-                <span>Steer</span>
-              </button>
-            )}
+              )}
+              {primaryFollowUp === "steer" && (
+                <button
+                  type="button"
+                  data-testid="steer-button"
+                  aria-label="Steer the running turn now"
+                  title="Steer the running turn now"
+                  disabled={!canSubmit}
+                  onClick={handleSteer}
+                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
+                >
+                  <CornerDownRight aria-hidden="true" className="size-4" />
+                  <span>Steer</span>
+                </button>
+              )}
+            </div>
           </div>
           {dictation.error && dictation.error.code !== "unsupported" ? (
             <p role="status" data-testid="dictation-error" className="px-2 pb-1 text-xs text-chat-foreground-secondary">
@@ -2167,6 +1920,11 @@ export const MobileChatComposer = React.forwardRef<
             </p>
           ) : null}
         </div>
+        {footer ? (
+          <div data-testid="chat-composer-footer" className="flex min-w-0 items-center justify-between gap-3 px-2 pt-1.5 text-xs text-chat-foreground-tertiary">
+            {footer}
+          </div>
+        ) : null}
       </div>
       {multiTargetVoice && voiceSheetOpen ? (
         <MultiTargetVoiceSheet

@@ -29,6 +29,7 @@ import { cn } from "../../lib/cn";
 import { haptic } from "../haptics";
 import { userFacingError } from "../userFacingError";
 import { isImeConfirmingKey } from "./imeKeys";
+import { decisionShortcutIndex } from "./DockedDecisionShelf";
 import { referenceMentionPathIsSafe, referenceMentionPathOf } from "./referenceFiles";
 import type { ReferenceFileReceipt } from "./referenceTypes";
 import { ReferenceAnswerAttachments } from "./promptAttach/ReferenceAnswerAttachments";
@@ -122,27 +123,6 @@ const REMEMBERS_CHOICE = /\b(always|don'?t ask again|for this session|remember)\
 const FALLBACK_HINT =
   "This session is waiting, but Ferryx can't read its question. Answer it in the terminal.";
 
-/**
- * Can a key pressed anywhere on the page be read as this card's? Only while the card is in
- * the pane the user is looking at: panes stay mounted while hidden (`DesktopChatPane`'s
- * `hidden={!visible}`, `TerminalSplitView`'s `hidden` tab containers), and a card in a
- * background pane must not take the digit the user meant for the visible one (t3code:
- * `!isCollapsed && !backgroundThread`).
- */
-function cardIsOnScreen(card: HTMLElement | null): boolean {
-  if (card === null || card.closest('[hidden], [inert], [aria-hidden="true"]') !== null) {
-    return false;
-  }
-  const view = card.ownerDocument.defaultView;
-  if (view === null) return true;
-  // `hidden` as a class (`display: none`) and `invisible` (`visibility: hidden`) leave no
-  // ancestor attribute to look for, so ask what the browser actually lays out.
-  for (let node: HTMLElement | null = card; node !== null; node = node.parentElement) {
-    const style = view.getComputedStyle(node);
-    if (style.display === "none" || style.visibility === "hidden") return false;
-  }
-  return true;
-}
 
 export function ReferencePromptCard({
   prompt,
@@ -403,8 +383,14 @@ export function ReferencePromptCard({
       </span>
     );
   };
-  const optionNumber = (index: number): React.ReactNode => (
-    <span className="shrink-0 pt-0.5 font-mono text-xs text-chat-foreground-secondary">
+  const optionNumber = (index: number, active = false): React.ReactNode => (
+    <span
+      data-slot="decision-key"
+      className={cn(
+        "flex size-6 shrink-0 items-center justify-center rounded-md font-mono text-xs transition-colors",
+        active ? "bg-chat-foreground text-chat-screen" : "bg-chat-surface-hover text-chat-foreground-secondary",
+      )}
+    >
       <span aria-hidden="true">{index + 1}</span>
       <span className="sr-only">{index + 1}.</span>
     </span>
@@ -440,31 +426,8 @@ export function ReferencePromptCard({
       return;
     }
     const handler = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (isImeConfirmingKey(event as unknown as React.KeyboardEvent, false)) return;
-      const digit = Number.parseInt(event.key, 10);
-      if (Number.isNaN(digit) || digit < 1 || digit > 9) return;
-      const index = digit - 1;
-      if (!selectableIndices.includes(index)) return;
-      const target = event.target;
-      if (
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLSelectElement
-      ) {
-        return;
-      }
-      if (
-        target instanceof HTMLElement &&
-        target.closest(
-          '[contenteditable]:not([contenteditable="false"]), [role="dialog"], [aria-modal="true"], [role="menu"], [role="combobox"], [data-slot$="popup"]',
-        )
-      ) {
-        return;
-      }
-      // A pane keeps its card mounted while it is hidden: only the card the user can see
-      // may take a digit, or the background pane answers the question in front of them.
-      if (!cardIsOnScreen(cardRef.current)) return;
+      const index = decisionShortcutIndex(event, cardRef.current);
+      if (index === null || !selectableIndices.includes(index)) return;
       event.preventDefault();
       if (prompt.multiSelect) toggle(index);
       else submitChoice(index);
@@ -485,7 +448,10 @@ export function ReferencePromptCard({
 
   const bodyBlock =
     prompt.body != null && prompt.body.length > 0 ? (
-      <pre className="rounded-lg border border-chat-border bg-chat-screen p-3 font-mono text-[0.8125rem] leading-relaxed text-chat-foreground whitespace-pre-wrap break-words">
+      <pre
+        data-testid="reference-prompt-body"
+        className="max-h-56 overflow-auto rounded-xl border border-chat-border bg-chat-screen px-3 py-2.5 font-mono text-[13px] leading-relaxed text-chat-foreground whitespace-pre-wrap break-words scrollbar-sleek"
+      >
         {prompt.body}
       </pre>
     ) : null;
@@ -498,7 +464,7 @@ export function ReferencePromptCard({
       aria-busy={pending}
       data-testid="reference-prompt-card"
       className={cn(
-        "rounded-xl border border-chat-border bg-chat-surface p-3.5 my-2.5 space-y-3",
+        "my-2.5 space-y-3 rounded-2xl border border-chat-border bg-chat-surface-raised p-3.5 shadow-sm",
         className,
       )}
       onKeyDown={(event) => {
@@ -516,9 +482,16 @@ export function ReferencePromptCard({
         <span className="sr-only">Input needed: </span>
         <h2
           id={titleId}
-          className="flex items-start gap-2 text-base font-semibold text-chat-foreground break-words"
+          data-kind={prompt.kind}
+          className={cn(
+            "flex items-start gap-2 text-[15px] font-semibold leading-snug break-words",
+            prompt.kind === "approval" ? "text-chat-danger" : "text-chat-foreground",
+          )}
         >
-          <AlertCircle aria-hidden="true" className="mt-1 size-4 shrink-0 text-status-warning" />
+          <AlertCircle
+            aria-hidden="true"
+            className={cn("mt-0.5 size-4 shrink-0", prompt.kind === "approval" ? "text-chat-danger" : "text-status-warning")}
+          />
           <span className="min-w-0">{prompt.title}</span>
         </h2>
       </header>
@@ -597,7 +570,7 @@ export function ReferencePromptCard({
       ) : (
         <>
           {hasChoices && prompt.multiSelect && (
-            <div className="flex flex-col gap-2" role="group" aria-label={prompt.question}>
+            <div className="flex flex-col gap-0.5" role="group" aria-label={prompt.question}>
               {prompt.options.map((_, index) => {
                 if (index === customIndex) return null;
                 const checked = selected.includes(index);
@@ -606,10 +579,8 @@ export function ReferencePromptCard({
                     key={index}
                     data-testid={`reference-prompt-multi-${index}`}
                     className={cn(
-                      "flex min-h-11 cursor-pointer items-start gap-2.5 rounded-lg border border-chat-border px-3 py-2.5 text-sm transition-colors has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-ring",
-                      checked
-                        ? "bg-chat-surface-raised text-chat-foreground"
-                        : "bg-chat-surface text-chat-foreground hover:bg-chat-surface-hover",
+                      "flex min-h-11 cursor-pointer items-center gap-3 rounded-xl px-2.5 py-2 text-[14px] text-chat-foreground transition-colors has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-ring",
+                      checked ? "bg-chat-surface-hover" : "hover:bg-chat-surface-hover",
                     )}
                   >
                     <input
@@ -630,7 +601,7 @@ export function ReferencePromptCard({
                     >
                       {checked && <Check className="size-3.5" />}
                     </span>
-                    {optionNumber(index)}
+                    {optionNumber(index, checked)}
                     {optionContent(index)}
                   </label>
                 );
@@ -639,7 +610,7 @@ export function ReferencePromptCard({
           )}
           {hasChoices && !prompt.multiSelect && (
             <div
-              className="flex flex-col gap-2"
+              className="flex flex-col gap-0.5"
               role="radiogroup"
               aria-label={prompt.question}
             >
@@ -655,23 +626,13 @@ export function ReferencePromptCard({
                     data-testid={`reference-prompt-option-${index}`}
                     disabled={pending || prompt.answerStatus === "outcomeUnknown"}
                     className={cn(
-                      "flex w-full min-h-11 items-start gap-2.5 rounded-lg border border-chat-border px-3 py-2.5 text-left text-sm text-chat-foreground transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                      checked ? "bg-chat-surface-raised" : "bg-chat-surface hover:bg-chat-surface-hover",
+                      "flex w-full min-h-11 items-center gap-3 rounded-xl px-2.5 py-2 text-left text-[14px] text-chat-foreground transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      checked ? "bg-chat-surface-hover" : "hover:bg-chat-surface-hover",
                     )}
+                    aria-keyshortcuts={index < 9 ? String(index + 1) : undefined}
                     onClick={() => setPicked(index)}
                   >
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "mt-px flex size-5 shrink-0 items-center justify-center rounded-full border",
-                        checked
-                          ? "border-chat-foreground bg-chat-foreground text-chat-screen"
-                          : "border-chat-foreground-secondary",
-                      )}
-                    >
-                      {checked && <Check className="size-3.5" />}
-                    </span>
-                    {optionNumber(index)}
+                    {optionNumber(index, checked)}
                     {optionContent(index)}
                   </button>
                 );
@@ -685,7 +646,7 @@ export function ReferencePromptCard({
               disabled={
                 pending || prompt.answerStatus === "outcomeUnknown" || answerHeldForUploads || (prompt.multiSelect ? selected.length === 0 : pickedIndex === null)
               }
-              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 disabled:bg-chat-surface-raised disabled:text-chat-foreground-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 disabled:bg-chat-surface-hover disabled:text-chat-foreground-tertiary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               onClick={(event) => {
                 if (prompt.multiSelect) {
                   const indices = [...selected].sort((a, b) => a - b);

@@ -1,15 +1,16 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { usePaneChatPreferences } from "../../lib/usePaneChatPreferences";
 import type * as ChatMathModule from "./chatMath";
 import { chatMathRehypePlugins, remarkMath } from "./chatMath";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import type { PluggableList } from "unified";
 import {
   ArrowUp,
   BookOpen,
   Check,
-  Copy,
   ChevronDown,
+  ChevronRight,
   CircleCheck,
   CircleSlash,
   CircleX,
@@ -20,17 +21,7 @@ import {
   Layers,
   Loader2,
   FileText,
-  Eye,
-  SquarePen,
-  Search,
-  Globe,
-  Users,
-  ListChecks,
-  Wrench,
-  Brain,
-  MessageSquare,
 } from "lucide-react";
-import { copyTextToClipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { handleExternalLinkClick } from "../../lib/externalLinks";
 import { haptic } from "../haptics";
@@ -61,7 +52,9 @@ import {
   type ReferenceWorkMember,
   type ReferenceWorkNesting,
 } from "./referenceWorkGroup";
-import { HighlightedCodeLines } from "./messages/codeHighlight";
+import { ChatCodeBlock } from "./messages/ChatCodeBlock";
+import { useChatDensity } from "./ChatDensityContext";
+import { formatDurationCompact, useLiveStopwatch } from "./useLiveStopwatch";
 import { MermaidCodeBlock } from "./messages/mermaidBlock";
 import { ZoomableImage } from "./messages/imageLightbox";
 import { MarkdownLink } from "./messages/markdownLinks";
@@ -82,6 +75,11 @@ import {
   planPartMarkdown,
   tailLines,
 } from "./messages/partKinds";
+
+// A lone "~" in agent output is a tilde (a home path, "~5 min"), not a strike: GFM's default would
+// strike everything between two of them. Only "~~text~~" strikes.
+const CHAT_REMARK_PLUGINS: PluggableList = [[remarkGfm, { singleTilde: false }]];
+const CHAT_REMARK_PLUGINS_WITH_MATH: PluggableList = [[remarkGfm, { singleTilde: false }], remarkMath];
 
 export type ActivityState = "thinking" | "running_tool" | "waiting_for_input" | "idle";
 
@@ -198,22 +196,6 @@ export interface ToolCallCardProps {
   workKey?: string;
 }
 
-export function getToolIcon(toolName: string) {
-  const lower = (toolName || "").toLowerCase();
-  if (["bash", "cmd", "eval", "shell", "exec"].includes(lower)) return Terminal;
-  if (["read", "view", "cat", "look_at"].includes(lower)) return Eye;
-  if (["edit", "write", "apply_patch", "ast_grep_replace"].includes(lower)) return SquarePen;
-  if (
-    ["grep", "glob", "search", "find", "ast_grep_search"].includes(lower) ||
-    lower.startsWith("lsp_")
-  )
-    return Search;
-  if (lower.startsWith("web") || lower === "fetch" || lower === "browser") return Globe;
-  if (lower === "task" || lower.startsWith("agent") || lower === "workpool") return Users;
-  if (lower === "todo") return ListChecks;
-  return Wrench;
-}
-
 export function getToolVerb(toolName: string): string {
   const lower = (toolName || "").toLowerCase();
   if (["read", "view", "cat", "look_at"].includes(lower)) return "Read";
@@ -229,7 +211,6 @@ export function getToolVerb(toolName: string): string {
 }
 
 export interface WorkRowProps {
-  icon: React.ComponentType<{ className?: string; "aria-hidden"?: boolean | "true" | "false" }>;
   label: React.ReactNode;
   canExpand: boolean;
   expanded: boolean;
@@ -243,8 +224,11 @@ export interface WorkRowProps {
   partKey?: string;
 }
 
+/**
+ * One line of agent work, drawn the way ovis draws it: a disclosure chevron, the verb in the
+ * secondary tone and its target in mono. The body opens by animating the grid track.
+ */
 export const WorkRow: React.FC<WorkRowProps> = ({
-  icon: Icon,
   label,
   canExpand,
   expanded,
@@ -257,18 +241,28 @@ export const WorkRow: React.FC<WorkRowProps> = ({
   trailing,
   partKey,
 }) => {
+  const density = useChatDensity();
+  const rowClass = cn(
+    "group flex w-full items-center gap-2 px-0 text-left transition-colors",
+    density === "desktop" ? "min-h-7 py-0.5" : "min-h-11 py-1",
+    isError ? "text-chat-danger" : "text-chat-foreground-secondary",
+  );
   const rowContent = (
     <>
-      <div className="size-6 shrink-0 flex items-center justify-center self-start mt-0.5">
-        <Icon
-          aria-hidden="true"
-          className={cn("size-3.5", isError ? "text-chat-danger" : "text-chat-foreground-secondary")}
-        />
-      </div>
+      <ChevronRight
+        aria-hidden="true"
+        className={cn(
+          "size-3.5 shrink-0 self-start text-chat-foreground-tertiary transition-transform duration-200",
+          density === "desktop" ? "mt-[3px]" : "mt-1",
+          expanded && "rotate-90",
+          !canExpand && "opacity-40",
+        )}
+      />
       <div
         className={cn(
-          "min-w-0 flex-1 line-clamp-2 break-words text-sm leading-snug",
-          isError ? "text-chat-danger" : isRunning ? "work-shimmer-text" : "text-chat-foreground-secondary"
+          "min-w-0 flex-1 line-clamp-2 break-words leading-snug",
+          density === "desktop" ? "text-[13px]" : "text-sm",
+          isError ? "text-chat-danger" : isRunning ? "work-shimmer-text" : "text-chat-foreground-secondary",
         )}
       >
         {label}
@@ -287,21 +281,12 @@ export const WorkRow: React.FC<WorkRowProps> = ({
           aria-expanded={expanded}
           data-testid="work-row"
           onClick={onToggle}
-          className={cn(
-            "w-full min-h-11 flex items-center gap-1.5 px-0 py-1 text-left transition-colors group focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-            isError ? "text-chat-danger" : "text-chat-foreground-secondary"
-          )}
+          className={cn(rowClass, "hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
         >
           {rowContent}
         </button>
       ) : (
-        <div
-          data-testid="work-row"
-          className={cn(
-            "w-full min-h-11 flex items-center gap-1.5 px-0 py-1 text-left transition-colors group",
-            isError ? "text-chat-danger" : "text-chat-foreground-secondary"
-          )}
-        >
+        <div data-testid="work-row" className={rowClass}>
           {rowContent}
         </div>
       )}
@@ -311,12 +296,26 @@ export const WorkRow: React.FC<WorkRowProps> = ({
   );
 };
 
+/** A running tool's live clock, or a settled call's duration, as a quiet tabular figure. */
+const WorkRowDuration: React.FC<{ durationMs?: number; running: boolean }> = ({ durationMs, running }) => {
+  const [startedAt] = useState(() => (running ? Date.now() - (durationMs ?? 0) : null));
+  const live = useLiveStopwatch(startedAt, running);
+  const ms = running ? live : durationMs;
+  if (ms == null) return null;
+  return (
+    <span data-testid="work-row-duration" className="shrink-0 font-mono text-[11.5px] tabular-nums text-chat-foreground-tertiary">
+      {formatDurationCompact(ms, running)}
+    </span>
+  );
+};
+
 export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   toolName,
   summary,
   command,
   output,
   status = "success",
+  durationMs,
   className,
   workKey: _workKey,
 }) => {
@@ -325,7 +324,6 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   const isError = status === "error";
   const isRunning = status === "running";
 
-  const Icon = getToolIcon(toolName);
   const verb = getToolVerb(toolName);
   const firstLine = command ? command.trim().split("\n")[0] : "";
 
@@ -337,14 +335,14 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
       {firstLine && (
         <>
           {" "}
-          <span className="font-mono">{firstLine}</span>
+          <span className="font-mono text-[0.92em] text-chat-foreground-secondary">{firstLine}</span>
         </>
       )}
     </>
   );
 
   const expandedPanel = (
-    <div className="ml-7 rounded-lg bg-chat-surface px-3 py-2 space-y-1.5">
+    <div className="ml-[1.375rem] mt-1 mb-1.5 max-h-72 space-y-1.5 overflow-y-auto rounded-lg border border-chat-border bg-chat-surface px-3 py-2 scrollbar-sleek">
       {command && (
         <pre
           data-testid="tool-call-input"
@@ -369,7 +367,6 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
 
   return (
     <WorkRow
-      icon={Icon}
       label={labelNode}
       canExpand={canExpand}
       expanded={expanded}
@@ -378,6 +375,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
       isRunning={isRunning}
       className={className}
       expandedContent={expandedPanel}
+      trailing={durationMs != null || isRunning ? <WorkRowDuration durationMs={durationMs} running={isRunning} /> : undefined}
     />
   );
 };
@@ -400,7 +398,6 @@ export const ThinkingBlock: React.FC<{ text: string; source?: "prose" }> = ({
   const firstLine = trimmed ? trimmed.split("\n")[0] : "";
   const canExpand = trimmed.length > 0;
   const isProse = source === "prose";
-  const Icon = isProse ? MessageSquare : Brain;
 
   const labelNode = isProse ? (
     <>
@@ -420,7 +417,7 @@ export const ThinkingBlock: React.FC<{ text: string; source?: "prose" }> = ({
   );
 
   const expandedPanel = (
-    <div className="remote-panel-reveal ml-7 rounded-lg bg-chat-surface px-3 py-2">
+    <div className="remote-panel-reveal ml-[1.375rem] mt-1 mb-1.5 border-l-2 border-chat-border pl-3">
       <p
         tabIndex={0}
         className="font-sans text-sm text-chat-foreground-secondary whitespace-pre-wrap break-words select-text"
@@ -433,7 +430,6 @@ export const ThinkingBlock: React.FC<{ text: string; source?: "prose" }> = ({
   return (
     <WorkRow
       containerTestId="thinking-block"
-      icon={Icon}
       label={labelNode}
       canExpand={canExpand}
       expanded={expanded}
@@ -837,127 +833,11 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ className, children, ...props }) 
     return (
       <MermaidCodeBlock
         code={codeText}
-        fallback={<PlainCodeBlock codeText={codeText} language={language} className={className} {...props} />}
+        fallback={<ChatCodeBlock codeText={codeText} language={language} className={className} {...props} />}
       />
     );
   }
-  return <PlainCodeBlock codeText={codeText} language={language} className={className} {...props} />;
-};
-
-/** The chat's one code block: a language chip, copy, wrap, and the highlighted body. */
-const PlainCodeBlock: React.FC<CodeBlockProps & { codeText: string; language: string }> = ({
-  className,
-  codeText,
-  language,
-  ...props
-}) => {
-  const [copied, setCopied] = useState(false);
-  const [copyFailed, setCopyFailed] = useState(false);
-  // long lines wrap by default: a phone has no room for a sideways scroller inside the stream
-  const [wrap, setWrap] = useState(true);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-      }
-    };
-  }, []);
-
-  const handleCopy = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-    }
-    const ok = await copyTextToClipboard(codeText);
-    setCopied(ok);
-    setCopyFailed(!ok);
-    timerRef.current = setTimeout(() => {
-      setCopied(false);
-      setCopyFailed(false);
-    }, 2000);
-  };
-
-  const isDiff = language === "diff" || language === "patch";
-  const codeBody = isDiff
-    ? codeText.split("\n").map((line, index) => (
-        <span
-          key={index}
-          className={cn(
-            "block",
-            line.startsWith("+") && !line.startsWith("+++") && "bg-status-success/15",
-            line.startsWith("-") && !line.startsWith("---") && "bg-chat-danger/15",
-          )}
-        >
-          {line.length > 0 ? line : " "}
-        </span>
-      ))
-    : (
-      <HighlightedCodeLines code={codeText} fenceLanguage={language} className="chat-markdown-codeblock w-full" />
-    );
-
-  return (
-    <div
-      dir="ltr"
-      className="chat-markdown-codeblock my-2.5 rounded-xl border border-chat-border bg-chat-screen overflow-hidden"
-    >
-      <div className="flex items-center justify-between gap-2 bg-chat-surface pl-3 text-xs text-chat-foreground-secondary">
-        <span className="font-mono">{language || "code"}</span>
-        <span className="flex items-center">
-          <button
-            type="button"
-            aria-pressed={wrap}
-            onClick={() => setWrap((prev) => !prev)}
-            className="flex min-h-11 items-center px-3 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            Wrap
-          </button>
-          <button
-            type="button"
-            onClick={handleCopy}
-            aria-label={copied ? "Copied" : copyFailed ? "Copy failed" : "Copy code"}
-            className="flex min-h-11 items-center gap-1.5 px-3 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            {copied ? (
-              <>
-                <Check aria-hidden="true" className="size-3.5 text-status-success" />
-                <span>Copied</span>
-              </>
-            ) : copyFailed ? (
-              <>
-                <AlertCircle aria-hidden="true" className="size-3.5 text-chat-danger" />
-                <span className="text-chat-danger">Failed</span>
-              </>
-            ) : (
-              <>
-                <Copy aria-hidden="true" className="size-3.5" />
-                <span>Copy</span>
-              </>
-            )}
-          </button>
-        </span>
-        <span role="status" className="sr-only">
-          {copied ? "Code copied" : copyFailed ? "Couldn't copy the code" : ""}
-        </span>
-      </div>
-      <div
-        className={cn(
-          "p-3 text-[0.8125rem] font-mono text-chat-foreground leading-relaxed",
-          wrap ? "whitespace-pre-wrap break-words" : "overflow-x-auto scrollbar-sleek",
-        )}
-      >
-        <pre
-          dir="ltr"
-          className={cn("!bg-transparent !p-0 !m-0", wrap && "whitespace-pre-wrap break-words")}
-        >
-          <code className={className} {...props}>
-            {codeBody}
-          </code>
-        </pre>
-      </div>
-    </div>
-  );
+  return <ChatCodeBlock codeText={codeText} language={language} className={className} {...props} />;
 };
 
 /**
@@ -1097,7 +977,7 @@ export function ChatProseMarkdown({ text, assistant = false }: { text: string; a
   // to plain text.
   const markdown = <>
     {loadError && <span role="status">Math renderer unavailable; showing source.</span>}
-    <ReactMarkdown remarkPlugins={enabled && math ? [remarkGfm, remarkMath] : [remarkGfm]} rehypePlugins={enabled && math ? chatMathRehypePlugins : []} components={components} urlTransform={chatMarkdownUrlTransform}>
+    <ReactMarkdown remarkPlugins={enabled && math ? CHAT_REMARK_PLUGINS_WITH_MATH : CHAT_REMARK_PLUGINS} rehypePlugins={enabled && math ? chatMathRehypePlugins : []} components={components} urlTransform={chatMarkdownUrlTransform}>
       {text}
     </ReactMarkdown>
   </>;
@@ -1516,7 +1396,6 @@ export const ReferenceToolPartCard: React.FC<{
   return (
     <WorkRow
       containerTestId="reference-tool-part"
-      icon={getToolIcon(part.name)}
       label={
         <>
           {labelNode}

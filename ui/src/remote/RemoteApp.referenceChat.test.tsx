@@ -4431,9 +4431,12 @@ describe("reference chat lane review fixes", () => {
     });
     render(<RemoteApp />);
     await laneReady();
-    const select = await screen.findByTestId("composer-model-control");
+    const pickModel = async (valueId: string) => {
+      fireEvent.click(await screen.findByTestId("composer-model-pill"));
+      fireEvent.click(await screen.findByTestId(`composer-model-control-option-${valueId}`));
+    };
     const seen = posted.promise;
-    fireEvent.change(select, { target: { value: "opus" } });
+    await pickModel("opus");
     const call = await seen;
     expect(call.body).toMatchObject({
       controlId: "model",
@@ -4442,7 +4445,7 @@ describe("reference chat lane review fixes", () => {
       target: { backendSessionId: SESSION_ID, ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH },
     });
     expect(await screen.findByTestId("composer-control-notice")).toHaveAttribute("data-status", "unknown");
-    fireEvent.change(select, { target: { value: "opus" } });
+    await pickModel("opus");
     await drainSettledResponses();
     expect(controlPosts).toBe(1);
   });
@@ -4465,7 +4468,8 @@ describe("reference chat lane review fixes", () => {
     render(<RemoteApp />);
     await laneReady();
     const seen = posted.promise;
-    fireEvent.change(await screen.findByTestId("composer-model-control"), { target: { value: "opus" } });
+    fireEvent.click(await screen.findByTestId("composer-model-pill"));
+    fireEvent.click(await screen.findByTestId("composer-model-control-option-opus"));
     await seen;
     expect(await screen.findByTestId("composer-control-notice")).toHaveAttribute("data-status", status);
     expect(calls.filter((call) => call.method === "POST" && call.url.includes("/submit"))).toHaveLength(0);

@@ -10,9 +10,10 @@
  * (`structuredEditorPrefill`) and answered at once. A method this client does not know is drawn
  * as a dismissal only - the card never guesses an answer shape it cannot fill.
  */
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, X } from "lucide-react";
 import { cn } from "../../../lib/cn";
+import { decisionShortcutIndex } from "../DockedDecisionShelf";
 import type {
   StructuredExtensionUiRequest,
   StructuredExtensionUiResponse,
@@ -81,8 +82,8 @@ function heading(request: StructuredExtensionUiRequest): string {
 }
 
 const BUTTON =
-  "flex min-h-11 items-center gap-1 rounded-md px-3 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40";
-const PRIMARY = cn(BUTTON, "bg-chat-surface-hover text-chat-foreground hover:bg-chat-border");
+  "flex min-h-11 items-center gap-1.5 rounded-xl px-3.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40";
+const PRIMARY = cn(BUTTON, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90");
 const SECONDARY = cn(BUTTON, "text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground");
 
 export interface ExtensionUiCardProps {
@@ -91,6 +92,7 @@ export interface ExtensionUiCardProps {
   readonly onAnswer: (requestId: string, response: StructuredExtensionUiResponse) => Promise<boolean>;
   /** A stop is settling the turn, so the answer would race it. */
   readonly disabled?: boolean;
+  readonly className?: string;
 }
 
 /**
@@ -98,7 +100,8 @@ export interface ExtensionUiCardProps {
  * answer never goes out: a `select` with nothing picked and a `question` with an unanswered row
  * both leave the submit button disabled rather than sending a value the reader never chose.
  */
-export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAnswer, disabled = false }) => {
+export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAnswer, disabled = false, className }) => {
+  const cardRef = useRef<HTMLElement | null>(null);
   const [pending, setPending] = useState(false);
   const [value, setValue] = useState(request.prefill ?? "");
   const [selected, setSelected] = useState<string | null>(null);
@@ -121,14 +124,30 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
   const cancel = useCallback(() => void answer({ cancelled: true }), [answer]);
   const busy = pending || disabled;
 
+  // A select answers on its option's number, as the prompt card does; never from a text field.
+  const selectOptions = request.method === "select" ? request.options : null;
+  useEffect(() => {
+    if (selectOptions === null || busy) return;
+    const handler = (event: KeyboardEvent): void => {
+      const index = decisionShortcutIndex(event, cardRef.current);
+      const option = index === null ? undefined : selectOptions[index];
+      if (option === undefined) return;
+      event.preventDefault();
+      setSelected(option);
+      void answer({ value: option });
+    };
+    document.addEventListener("keydown", handler);
+    return () => document.removeEventListener("keydown", handler);
+  }, [answer, busy, selectOptions]);
+
   const header = (
     <div className="flex items-start justify-between gap-2">
       <div className="min-w-0 flex flex-col gap-0.5">
-        <p data-testid="extension-ui-title" className="text-sm font-medium text-chat-foreground">
+        <p data-testid="extension-ui-title" className="text-[15px] font-semibold leading-snug text-chat-foreground">
           {heading(request)}
         </p>
         {request.message !== undefined && request.message !== request.title ? (
-          <p data-testid="extension-ui-message" className="whitespace-pre-wrap text-xs text-chat-foreground-secondary">
+          <p data-testid="extension-ui-message" className="whitespace-pre-wrap text-[13px] text-chat-foreground-secondary">
             {request.message}
           </p>
         ) : null}
@@ -169,7 +188,7 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
       case "select":
         return (
           <>
-            <ul data-testid="extension-ui-options" className="flex flex-col gap-1">
+            <ul data-testid="extension-ui-options" className="flex flex-col gap-0.5">
               {request.options.map((option, index) => (
                 <li key={option}>
                   <button
@@ -178,15 +197,24 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
                     aria-checked={selected === option}
                     data-testid={`extension-ui-option-${index}`}
                     disabled={busy}
+                    aria-keyshortcuts={index < 9 ? String(index + 1) : undefined}
                     onClick={() => setSelected(option)}
                     className={cn(
-                      "flex w-full min-h-11 items-center rounded-md px-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                      selected === option
-                        ? "bg-chat-surface-hover text-chat-foreground"
-                        : "text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground",
+                      "flex w-full min-h-11 items-center gap-3 rounded-xl px-2.5 text-left text-[14px] text-chat-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      selected === option ? "bg-chat-surface-hover" : "hover:bg-chat-surface-hover",
                     )}
                   >
-                    {option}
+                    <span
+                      aria-hidden="true"
+                      data-slot="decision-key"
+                      className={cn(
+                        "flex size-6 shrink-0 items-center justify-center rounded-md font-mono text-xs",
+                        selected === option ? "bg-chat-foreground text-chat-screen" : "bg-chat-surface-hover text-chat-foreground-secondary",
+                      )}
+                    >
+                      {index + 1}
+                    </span>
+                    <span className="min-w-0 flex-1 break-words">{option}</span>
                   </button>
                 </li>
               ))}
@@ -222,7 +250,7 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
               disabled={busy}
               placeholder={request.placeholder ?? ""}
               onChange={(event) => setValue(event.currentTarget.value)}
-              className="min-h-11 w-full rounded-md border border-chat-border bg-chat-surface px-2 text-phone-input text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="min-h-11 w-full rounded-xl border border-chat-border bg-chat-screen px-3 text-phone-input text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             />
             {footer(value.trim().length > 0, () => void answer({ value }))}
           </>
@@ -238,7 +266,7 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
               disabled={busy}
               placeholder={request.placeholder ?? ""}
               onChange={(event) => setValue(event.currentTarget.value)}
-              className="w-full resize-y rounded-md border border-chat-border bg-chat-surface px-2 py-1.5 text-phone-input text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="w-full resize-y rounded-xl border border-chat-border bg-chat-screen px-3 py-1.5 text-phone-input text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             />
             {footer(true, () => void answer({ value }))}
           </>
@@ -336,10 +364,11 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
 
   return (
     <section
+      ref={cardRef}
       data-testid="extension-ui-card"
       data-method={request.method}
       aria-label={heading(request)}
-      className="mx-3 mt-2 flex flex-col gap-2 rounded-lg border border-chat-border bg-chat-surface-raised p-3"
+      className={cn("flex flex-col gap-3 rounded-2xl border border-chat-border bg-chat-surface-raised p-3.5 shadow-sm", className)}
     >
       {header}
       {body}

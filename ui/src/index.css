@@ -670,6 +670,49 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"][d
   50% { opacity: 0.75; }
 }
 
+/* Chat disclosures (tool rows, work groups, thinking, the decision shelf) open by animating the
+   grid track, so the body keeps its natural height and nothing is measured in script. */
+:root {
+  --chat-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.chat-accordion-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 280ms var(--chat-ease), opacity 180ms ease;
+}
+
+.chat-accordion-body[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.chat-accordion-clip {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* A capped code or output block fades into its surface instead of being cut mid-line. */
+.chat-code-capped {
+  position: relative;
+}
+
+.chat-code-capped::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 2.5rem;
+  pointer-events: none;
+  background: linear-gradient(to bottom, rgb(var(--chat-surface-rgb) / 0), rgb(var(--chat-surface-rgb) / 1));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-accordion-body {
+    transition: none;
+  }
+}
+
 .work-shimmer-text {
   color: rgb(var(--chat-foreground-secondary-rgb));
 }
