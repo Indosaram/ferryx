@@ -1,6 +1,6 @@
 import { openRemoteTerminalView } from "./testOpenTerminal";
 // Permanent security regressions derived from the 2026-09-10 final audit probes.
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, onTestFailed, vi } from "vitest";
 
 /**

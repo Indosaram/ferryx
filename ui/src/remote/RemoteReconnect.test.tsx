@@ -1,5 +1,5 @@
 import { openRemoteTerminalView } from "./testOpenTerminal";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { RemoteApp } from "./RemoteApp";
