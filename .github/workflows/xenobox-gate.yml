@@ -98,6 +98,7 @@ jobs:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
           endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+          probe-timeout: '30'
 
       # The action falls back to a local disk cache when the bucket is unreachable; with
       # credentials present that would silently turn every warm run into a cold one.
