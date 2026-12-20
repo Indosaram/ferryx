@@ -26,6 +26,9 @@ import {
 } from "./accountSidebarSync";
 import { releaseAccountSidebarView, setAccountSidebarView, type AccountSidebarView } from "./accountSidebarView";
 import { ACCOUNT_PLACEHOLDER_PREFIX, isAccountPlaceholderWorkspaceId } from "./effectiveProjects";
+import { resolveSshHostToPairedHost } from "./machineGroups";
+import { normalizePromotionRoot } from "./projectPromotion";
+import { useSshHosts } from "./sshHosts";
 import {
   parseSessionsKeptOnRemove,
   pruneSessionsKeptOnRemove,
@@ -167,7 +170,10 @@ export function useAccountProjects(
   addLocalProject: (project: RegisteredProject) => void,
   /** Ends this machine's sessions of one of its own projects that left the document. */
   closeSessions: (entry: SessionsKeptEntry) => void,
+  /** Local SSH workspace IDs with live PTYs that must stay visible during holdover. */
+  liveSshWorkspaceIds?: ReadonlySet<string>,
 ): AccountProjects {
+  const { hosts: sshHosts } = useSshHosts();
   const localRef = useRef(localProjects);
   localRef.current = localProjects;
   const addRef = useRef(addLocalProject);
@@ -346,8 +352,21 @@ export function useAccountProjects(
     // for a key, and an SSH row whose mapping is not known yet. A paired row whose key is not
     // decided is not shown: its host is not listed, and it may have been removed elsewhere.
     const waiting = new Set(unkeyed);
+    const sshToPaired = resolveSshHostToPairedHost(sshHosts, remoteState);
+    const pairedRoots = new Set<string>();
+    for (const project of projects) {
+      if (project.target?.kind === "pairedDaemon") {
+        pairedRoots.add(`${project.target.hostId}\0${normalizePromotionRoot(project.repoRoot)}`);
+      }
+    }
     for (const project of localProjects) {
       if (keyByWorkspaceId.has(project.workspaceId)) continue;
+      if (project.target?.kind === "ssh" && !liveSshWorkspaceIds?.has(project.workspaceId)) {
+        const pairedHostId = sshToPaired.get(project.target.hostId);
+        if (pairedHostId && pairedRoots.has(`${pairedHostId}\0${normalizePromotionRoot(project.repoRoot)}`)) {
+          continue;
+        }
+      }
       const key = localKeyOf(project);
       const shown = key === null || waiting.has(project.workspaceId) ||
         (key === undefined && project.target?.kind !== "pairedDaemon");
@@ -363,7 +382,7 @@ export function useAccountProjects(
     };
     // identityVersion and remoteState change what localKeyOf answers for SSH and paired rows.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountId, document, identityVersion, imported, localKeyOf, localProjects, remoteState, resolved, self, unkeyed]);
+  }, [accountId, document, identityVersion, imported, liveSshWorkspaceIds, localKeyOf, localProjects, remoteState, resolved, self, sshHosts, unkeyed]);
 
   const failures = source?.failures ?? NO_FAILURES;
   useEffect(() => {
