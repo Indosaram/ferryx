@@ -1,6 +1,7 @@
 import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { DesktopChatPane } from "../components/DesktopChatPane";
+import { ChatDensityProvider } from "../remote/chat/ChatDensityContext";
 import { desktopChatTransportFrom } from "../lib/desktopChat";
 import type { ReferenceTurn } from "../remote/chat/referenceTypes";
 import type { TerminalSession } from "../lib/types";
@@ -38,4 +39,4 @@ function Harness() {
 }
 
 const root = document.getElementById("root");
-if (root) createRoot(root).render(<StrictMode><Harness /></StrictMode>);
+if (root) createRoot(root).render(<StrictMode><ChatDensityProvider value="desktop"><Harness /></ChatDensityProvider></StrictMode>);

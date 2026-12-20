@@ -199,6 +199,15 @@ const LAYOUT_PROBE = (expectedWidth) => {
     sendOrStopBottomWithinViewport,
     textareaScrollable,
     toolbarVisible,
+    selectCount: document.querySelectorAll("select").length,
+    textareaFontSize: textareaEl ? parseFloat(window.getComputedStyle(textareaEl).fontSize) : null,
+    chatHeaderCount: document.querySelectorAll("[data-chat-header]").length,
+    smallComposerTargets: composerEl
+      ? Array.from(composerEl.querySelectorAll("button"))
+          .map((el) => ({ testid: el.getAttribute("data-testid"), r: el.getBoundingClientRect() }))
+          .filter(({ r }) => r.width > 0 && r.height > 0 && (r.width < 43.5 || r.height < 43.5))
+          .map(({ testid, r }) => ({ testid, width: r.width, height: r.height }))
+      : [],
     viewport: { width: window.innerWidth, height: window.innerHeight },
   };
 };
@@ -674,6 +683,14 @@ async function run() {
       if (value?.pillOverlapsComposer === true) fail(`${key}: the scroll pill overlaps the composer`);
       if (value?.drawerOverlapsComposer === true) fail(`${key}: the open terminal drawer overlaps the composer`);
       if (value?.documentHorizontalOverflow === true) fail(`${key}: the document scrolls horizontally`);
+      if (value?.selectCount > 0) fail(`${key}: ${value.selectCount} native select(s) rendered`);
+      if (typeof value?.textareaFontSize === "number" && value.viewport?.width < 768 && value.textareaFontSize < 16) {
+        fail(`${key}: composer font is ${value.textareaFontSize}px (iOS zooms below 16px)`);
+      }
+      if (value?.viewport?.width < 768 && value?.smallComposerTargets?.length > 0) {
+        fail(`${key}: composer touch targets under 44px ${JSON.stringify(value.smallComposerTargets)}`);
+      }
+      if (value?.chatHeaderCount > 1) fail(`${key}: ${value.chatHeaderCount} chat headers stacked`);
       const isExpandedState = key.startsWith("layout-long-") || key.startsWith("layout-scrolled-");
       if (!isExpandedState && typeof value?.composer?.height === "number" && value.composer.height > 112) {
         fail(`${key}: the composer is ${Math.round(value.composer.height)}px tall (expected <= 112px)`);

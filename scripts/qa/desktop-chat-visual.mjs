@@ -1,10 +1,31 @@
 import { mkdir } from "node:fs/promises";
 
-const output = process.argv[2];
-if (!output) throw new Error("Pass an isolated evidence directory");
+const outFlag = process.argv.indexOf("--out");
+const output = outFlag >= 0 ? process.argv[outFlag + 1] : process.argv[2];
+if (!output) throw new Error("Pass an isolated evidence directory: --out <dir>");
+const chrome = process.env.CHROME_PATH ?? {
+  win32: "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  darwin: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  linux: "google-chrome",
+}[process.platform];
+// The geometry the ovis-matched chat must hold at every captured size.
+const GEOMETRY = `(() => {
+  const failures = [];
+  const width = window.innerWidth;
+  if (document.documentElement.scrollWidth > width) failures.push("horizontal overflow " + document.documentElement.scrollWidth + " > " + width);
+  if (document.querySelectorAll("select").length > 0) failures.push("native select rendered");
+  const headers = document.querySelectorAll("[data-chat-header]");
+  if (headers.length !== 1) failures.push("chat headers: " + headers.length);
+  const header = headers[0];
+  if (header && header.getBoundingClientRect().height > 48) failures.push("header height " + header.getBoundingClientRect().height);
+  const textarea = document.querySelector('[data-testid="chat-composer-textarea"]');
+  const size = textarea ? parseFloat(getComputedStyle(textarea).fontSize) : 0;
+  if (size < 13 || size > 14) failures.push("desktop composer font " + size);
+  return failures;
+})()`;
 await mkdir(output, { recursive: true });
 const browser = Bun.spawn([
-  "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  chrome,
   "--headless=new", "--disable-gpu", "--no-first-run", "--remote-debugging-port=0",
   `--user-data-dir=${output}/cdp-profile`, "about:blank",
 ], { stdout: "pipe", stderr: "pipe" });
@@ -64,16 +85,24 @@ try {
     awaitPromise: true, returnByValue: true,
   }, sessionId);
   if (interaction.exceptionDetails) throw new Error(JSON.stringify(interaction.exceptionDetails));
+  const report = { failures: [], captures: [] };
   for (const [name, width, height, theme] of [
-    ["desktop-dark", 1280, 800, "dark"], ["desktop-light", 1280, 800, "light"],
-    ["narrow-dark", 390, 844, "dark"], ["narrow-light", 390, 844, "light"],
+    ["desktop-dark", 1440, 900, "dark"], ["desktop-light", 1440, 900, "light"],
+    ["desktop-1280-dark", 1280, 800, "dark"],
+    ["narrow-dark", 390, 844, "dark"], ["narrow-light", 390, 844, "light"], ["narrow-360-dark", 360, 820, "dark"],
   ]) {
     await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
     await send("Runtime.evaluate", { expression: `document.documentElement.classList.toggle('dark', ${theme === "dark"});document.documentElement.dataset.theme=${JSON.stringify(theme)}` }, sessionId);
     const { data } = await send("Page.captureScreenshot", { format: "png" }, sessionId);
     await Bun.write(`${output}/${name}.png`, Buffer.from(data, "base64"));
-    console.log(`CAPTURED ${name}`);
+    const geometry = await send("Runtime.evaluate", { expression: GEOMETRY, returnByValue: true }, sessionId);
+    const failures = geometry.result?.value ?? ["geometry probe failed"];
+    report.captures.push({ name, width, height, theme });
+    for (const failure of failures) report.failures.push(`${name}: ${failure}`);
+    console.log(`CAPTURED ${name}${failures.length ? ` FAIL ${failures.join("; ")}` : ""}`);
   }
+  await Bun.write(`${output}/report.json`, JSON.stringify(report, null, 2));
+  if (report.failures.length > 0) process.exitCode = 1;
   await send("Browser.close");
   socket.close();
 } finally {
