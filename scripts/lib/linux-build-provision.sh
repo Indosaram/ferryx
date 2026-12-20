@@ -68,3 +68,7 @@ bun run --cwd ui build || echo 'warning: ui build failed; tauri bundles need ui/
 # Default features link LGPL FFmpeg via .cargo/config.toml's relative FFMPEG_DIR, so a
 # default-features cargo build needs this SDK. --no-default-features builds do not.
 bun scripts/fetch-ffmpeg.mjs || echo 'warning: no FFmpeg SDK; default-features cargo builds will fail'
+# Every Ferryx build compiles through sccache (AGENTS.md). A box has no S3 credentials unless
+# its caller ships them (build-remote.sh does, through scripts/sccache/ensure-host.sh), so this
+# alone gives it the local disk cache. A setup failure fails the provisioning.
+FERRYX_SCCACHE_PROBE=0 sh scripts/sccache/install-host.sh

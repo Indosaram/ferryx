@@ -13,6 +13,12 @@
 #   - FERRYX_SCCACHE_DISABLE=1 bypasses sccache completely.
 #   - Missing sccache binary or server startup failure falls back to `exec "$@"` for
 #     compiler invocations (management flags like --show-stats still report the error).
+#
+# `sccache-wrap --fx-env` prints the shell exports a build needs to compile through this cache
+# (`eval "$(sh sccache-wrap --fx-env)"`). On Linux and macOS that is RUSTC_WRAPPER=<this file>,
+# so every rustc call still goes through the fail-open logic below. Windows cargo cannot run a
+# shell script as its rustc wrapper, so under Git Bash it names sccache.exe itself and exports
+# the cache settings this script chose, with Windows paths and a TCP port instead of a UDS.
 
 if [ "${FERRYX_SCCACHE_DISABLE:-0}" = "1" ]; then
   exec "$@"
@@ -23,11 +29,20 @@ case "${1:-}" in
   --*|-V|-h) is_mgmt=1 ;;
 esac
 
+win=0
+case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) win=1 ;; esac
+# A path a native Windows program (sccache.exe, rustc) can open; unchanged elsewhere.
+native_path() {
+  if [ "$win" = 1 ] && command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi
+}
+
 # Locate sccache binary.
 SCCACHE_BIN="${FERRYX_SCCACHE_BIN:-}"
 if [ -z "$SCCACHE_BIN" ]; then
   if [ -x "$HOME/.local/share/sccache/0.21.0/sccache" ]; then
     SCCACHE_BIN="$HOME/.local/share/sccache/0.21.0/sccache"
+  elif [ "$win" = 1 ] && [ -x "$HOME/.local/share/sccache/0.21.0/sccache.exe" ]; then
+    SCCACHE_BIN="$HOME/.local/share/sccache/0.21.0/sccache.exe"
   else
     SCCACHE_BIN=$(command -v sccache 2>/dev/null || true)
   fi
@@ -118,11 +133,27 @@ if [ "$use_s3" = 1 ]; then
   export SCCACHE_SERVER_UDS="${FERRYX_SCCACHE_UDS:-$tmp_base/fx-sccache-$uid-s3.sock}"
 else
   unset SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX \
-        SCCACHE_S3_USE_SSL SCCACHE_S3_NO_CREDENTIALS AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+        SCCACHE_S3_USE_SSL SCCACHE_S3_NO_CREDENTIALS AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+        AWS_SHARED_CREDENTIALS_FILE
   export SCCACHE_DIR="${FERRYX_SCCACHE_LOCAL_DIR:-$HOME/.cache/sccache}"
   export SCCACHE_CACHE_SIZE="${FERRYX_SCCACHE_CACHE_SIZE:-30G}"
   export SCCACHE_CONF=/dev/null
   export SCCACHE_SERVER_UDS="${FERRYX_SCCACHE_UDS:-$tmp_base/fx-sccache-$uid-local.sock}"
+fi
+if [ "$win" = 1 ]; then
+  # sccache on Windows listens on TCP. Each mode gets its own port so a server started with the
+  # other mode's settings (or a bare sccache.exe on the default 4226) is never reused, and every
+  # path is handed over in a form sccache.exe can open (/dev/null has none: s3.toml is empty).
+  unset SCCACHE_SERVER_UDS
+  if [ "$use_s3" = 1 ]; then
+    export SCCACHE_SERVER_PORT="${FERRYX_SCCACHE_S3_PORT:-4227}"
+    [ -z "${AWS_SHARED_CREDENTIALS_FILE:-}" ] || export AWS_SHARED_CREDENTIALS_FILE="$(native_path "$AWS_SHARED_CREDENTIALS_FILE")"
+  else
+    export SCCACHE_SERVER_PORT="${FERRYX_SCCACHE_LOCAL_PORT:-4228}"
+    export SCCACHE_CONF="$s3_toml"
+    export SCCACHE_DIR="$(native_path "$SCCACHE_DIR")"
+  fi
+  export SCCACHE_CONF="$(native_path "$SCCACHE_CONF")"
 fi
 
 # Set SCCACHE_BASEDIRS to checkout root, CARGO_HOME, and $HOME so worktrees/slots share keys.
@@ -132,8 +163,30 @@ while [ -n "$d" ] && [ "$d" != / ]; do
   d=${d%/*}
 done
 ch=${CARGO_HOME:-$HOME/.cargo}
-export SCCACHE_BASEDIRS="${root:+$root:}$ch:$HOME"
+if [ "$win" = 1 ]; then
+  export SCCACHE_BASEDIRS="${root:+$(native_path "$root");}$(native_path "$ch");$(native_path "$HOME")"
+else
+  export SCCACHE_BASEDIRS="${root:+$root:}$ch:$HOME"
+fi
 export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS="${SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS:-CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH}"
+
+if [ "${1:-}" = "--fx-env" ]; then
+  shq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+  if [ "$win" = 0 ]; then
+    self=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
+    printf 'export RUSTC_WRAPPER=%s\n' "$(shq "$self")"
+    exit 0
+  fi
+  printf 'export RUSTC_WRAPPER=%s\n' "$(shq "$(native_path "$SCCACHE_BIN")")"
+  for k in SCCACHE_CONF SCCACHE_DIR SCCACHE_CACHE_SIZE SCCACHE_SERVER_UDS SCCACHE_SERVER_PORT \
+           SCCACHE_IDLE_TIMEOUT SCCACHE_BASEDIRS SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS SCCACHE_ALLOW_INCREMENTAL \
+           SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_S3_USE_SSL \
+           SCCACHE_S3_NO_CREDENTIALS AWS_SHARED_CREDENTIALS_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+    eval "set_=\${$k+x} v_=\${$k-}"
+    if [ -n "$set_" ]; then printf 'export %s=%s\n' "$k" "$(shq "$v_")"; else printf 'unset %s\n' "$k"; fi
+  done
+  exit 0
+fi
 
 if [ "$is_mgmt" = 1 ]; then
   exec "$SCCACHE_BIN" "$@"

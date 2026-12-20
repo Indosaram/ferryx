@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -119,4 +119,27 @@ test("FERRYX_SCCACHE_DISABLE=1 bypasses sccache unconditionally", t => {
   });
   assert.equal(res.status, 0, res.stderr);
   assert.equal(res.stdout.trim(), "FAKE_RUSTC:-vV");
+});
+
+test("--fx-env names the wrapper itself as RUSTC_WRAPPER on Linux and macOS", t => {
+  const { root } = makeSandbox(t);
+  const stub = join(root, "stub-sccache");
+  writeFileSync(stub, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  const res = spawnSync("sh", [WRAP, "--fx-env"], {
+    env: { ...process.env, FERRYX_SCCACHE_MODE: "local", FERRYX_SCCACHE_BIN: stub },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout, `export RUSTC_WRAPPER='${realpathSync(WRAP)}'\n`);
+});
+
+test("--fx-env fails when no sccache binary exists", t => {
+  const { root } = makeSandbox(t);
+  const res = spawnSync("sh", [WRAP, "--fx-env"], {
+    env: { ...process.env, HOME: root, PATH: "/usr/bin:/bin", FERRYX_SCCACHE_BIN: join(root, "missing") },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /sccache binary not found/);
 });
