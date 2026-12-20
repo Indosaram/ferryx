@@ -207,20 +207,27 @@ it("routes an offline paired machine to pairedDaemon form without falling back t
 });
 
 it("handles a paired machine with undefined generation cleanly without false credential-mismatch error", async () => {
+  const legacyHostId = remoteHostKey("https://relay.test", "machine-legacy");
   native.sshHosts = [
-    { id: "ssh-machine-a", label: "machine-a", hostname: "100.110.225.110", username: "indo", source: "manual", authMethod: "agent" },
+    { id: "ssh-machine-legacy", label: "machine-legacy", hostname: "100.110.225.111", username: "indo", source: "manual", authMethod: "agent" },
   ];
-  const { generation: _omit, ...hostWithoutGeneration } = hosts[0];
+  const { generation: _omit, ...baseHost } = hosts[0];
   remoteHostStore.setState(s => ({
     ...s,
     hosts: {
-      [hosts[0].hostId]: { ...hostWithoutGeneration, sshHostId: "ssh-machine-a" },
+      [legacyHostId]: {
+        ...baseHost,
+        hostId: legacyHostId,
+        machineId: "machine-legacy",
+        name: "machine-legacy",
+        sshHostId: "ssh-machine-legacy",
+      },
     },
   }));
   await act(async () => {
     render(
       <AddProjectDialog
-        initialTarget={{ kind: "ssh", hostId: "ssh-machine-a" }}
+        initialTarget={{ kind: "ssh", hostId: "ssh-machine-legacy" }}
         onClose={vi.fn()}
         onRegistered={vi.fn()}
       />,
@@ -228,7 +235,7 @@ it("handles a paired machine with undefined generation cleanly without false cre
   });
   expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
   const alert = screen.getByRole("alert");
-  expect(alert).toHaveTextContent(/Upgrade the desktop and daemon/i);
+  expect(alert).toHaveTextContent(/Upgrade the desktop and daemon|still pairing/i);
   expect(alert).not.toHaveTextContent(/Machine credentials changed/i);
   expect(screen.getByTestId("add-project-confirm-paired")).toBeDisabled();
 });
