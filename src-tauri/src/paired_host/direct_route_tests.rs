@@ -8,10 +8,10 @@ fn next(rx: &mut broadcast::Receiver<RouteEvent>) -> RouteEvent {
 fn retry_schedule_is_per_host_capped_and_resets_on_success() {
     let routes = DirectRoutes::new();
     let mut now = Instant::now();
-    for (index, seconds) in [30, 60, 120, 240, 480, 960, 1800, 1800]
-        .into_iter()
-        .enumerate()
-    {
+    assert_eq!(RETRY_BASE, Duration::from_secs(10));
+    assert_eq!(RETRY_MAX, Duration::from_secs(300));
+    assert_eq!(DIRECT_STABLE_HOLD, Duration::from_secs(120));
+    for (index, seconds) in [10, 20, 40, 80, 160, 300, 300].into_iter().enumerate() {
         let epoch = routes.begin_attempt("blocked", now).unwrap();
         routes.fail("blocked", epoch, now);
         let delay = Duration::from_secs(seconds);
@@ -40,12 +40,16 @@ fn retry_schedule_is_per_host_capped_and_resets_on_success() {
     let lost = now + DIRECT_STABLE_HOLD;
     routes.mark_disconnected("blocked", epoch, lost);
     assert!(routes
-        .begin_attempt("blocked", lost + Duration::from_secs(29))
+        .begin_attempt("blocked", lost + Duration::from_secs(9))
         .is_none());
     assert!(routes
-        .begin_attempt("blocked", lost + Duration::from_secs(30))
+        .begin_attempt("blocked", lost + Duration::from_secs(10))
         .is_some());
-    assert_eq!(backoff(u32::MAX), Duration::from_secs(1800));
+    assert_eq!(backoff(u32::MAX), Duration::from_secs(300));
+    assert_eq!(
+        super::super::direct_connect::worker_backoff(u32::MAX),
+        Duration::from_secs(300)
+    );
 }
 
 /// A path that dies shortly after every punch (measured: up 40 s, then silent) used to be
@@ -55,7 +59,7 @@ fn retry_schedule_is_per_host_capped_and_resets_on_success() {
 fn a_route_that_keeps_dying_young_backs_off_until_one_holds() {
     let routes = DirectRoutes::new();
     let mut now = Instant::now();
-    for seconds in [30, 60, 120, 240, 480, 960, 1800, 1800] {
+    for seconds in [10, 20, 40, 80, 160, 300, 300] {
         let epoch = routes.begin_attempt("flapping", now).unwrap();
         assert!(routes.publish(
             "flapping",
@@ -325,4 +329,223 @@ fn clearing_one_hosts_backoff_leaves_the_others() {
     routes.clear_backoff("missed");
     assert!(routes.begin_attempt("missed", now).is_some());
     assert!(routes.begin_attempt("other", now).is_none());
+}
+
+#[test]
+fn direct_stable_hold_boundary_resets_only_at_120s() {
+    let routes = DirectRoutes::new();
+    let now = Instant::now();
+    assert_eq!(DIRECT_STABLE_HOLD, Duration::from_secs(120));
+
+    // Seed one failure so a young drop escalates to 20 s while a stable drop resets to 10 s.
+    let e1 = routes.begin_attempt("edge", now).unwrap();
+    routes.fail("edge", e1, now);
+    let t1 = now + RETRY_BASE;
+
+    let e2 = routes.begin_attempt("edge", t1).unwrap();
+    assert!(routes.publish(
+        "edge",
+        e2,
+        "http://127.0.0.1:10".into(),
+        DirectGuard::default()
+    ));
+    let young_drop = t1 + DIRECT_STABLE_HOLD - Duration::from_nanos(1);
+    routes.mark_disconnected("edge", e2, young_drop);
+    assert!(routes
+        .begin_attempt("edge", young_drop + Duration::from_secs(19))
+        .is_none());
+    let t2 = young_drop + Duration::from_secs(20);
+
+    let e3 = routes.begin_attempt("edge", t2).unwrap();
+    assert!(routes.publish(
+        "edge",
+        e3,
+        "http://127.0.0.1:11".into(),
+        DirectGuard::default()
+    ));
+    let stable_drop = t2 + DIRECT_STABLE_HOLD;
+    routes.mark_disconnected("edge", e3, stable_drop);
+    assert!(routes
+        .begin_attempt("edge", stable_drop + Duration::from_secs(9))
+        .is_none());
+    assert!(routes
+        .begin_attempt("edge", stable_drop + Duration::from_secs(10))
+        .is_some());
+}
+
+#[test]
+fn record_active_transport_transitions_disconnected_to_ssh_and_relay() {
+    use super::super::direct_metrics::DirectSide;
+    use super::super::path_select::AttachPath;
+    use super::super::route_view::HostRouteState;
+
+    let routes = DirectRoutes::new();
+    let mut rx = routes.subscribe();
+    let now = Instant::now();
+
+    let ssh_epoch = routes.begin_attempt("h-ssh", now).unwrap();
+    assert_eq!(next(&mut rx).state, RouteState::Attempting);
+    assert!(routes.publish(
+        "h-ssh",
+        ssh_epoch,
+        "http://127.0.0.1:21".into(),
+        DirectGuard::default()
+    ));
+    assert!(matches!(next(&mut rx).state, RouteState::Direct { .. }));
+    routes.mark_disconnected("h-ssh", ssh_epoch, now);
+    assert_eq!(next(&mut rx).state, RouteState::Disconnected);
+
+    routes.record_active_transport("h-ssh", AttachPath::SshForward);
+    let ssh_event = next(&mut rx);
+    assert_eq!(ssh_event.host_id, "h-ssh");
+    assert_eq!(ssh_event.epoch, ssh_epoch);
+    assert_eq!(ssh_event.state, RouteState::Ssh);
+    assert_eq!(routes.state("h-ssh"), RouteState::Ssh);
+    assert!(routes.in_backoff("h-ssh", now));
+    routes.record_active_transport("h-ssh", AttachPath::SshForward);
+    assert!(rx.try_recv().is_err(), "duplicate transport emits no event");
+
+    let relay_epoch = routes.begin_attempt("h-relay", now).unwrap();
+    assert_eq!(next(&mut rx).state, RouteState::Attempting);
+    assert!(routes.publish(
+        "h-relay",
+        relay_epoch,
+        "http://127.0.0.1:22".into(),
+        DirectGuard::default()
+    ));
+    assert!(matches!(next(&mut rx).state, RouteState::Direct { .. }));
+    routes.mark_disconnected("h-relay", relay_epoch, now);
+    assert_eq!(next(&mut rx).state, RouteState::Disconnected);
+
+    routes.record_active_transport("h-relay", AttachPath::Relay);
+    let relay_event = next(&mut rx);
+    assert_eq!(relay_event.host_id, "h-relay");
+    assert_eq!(relay_event.epoch, relay_epoch);
+    assert_eq!(relay_event.state, RouteState::Relay);
+    assert_eq!(routes.state("h-relay"), RouteState::Relay);
+    assert!(routes.in_backoff("h-relay", now));
+    routes.record_active_transport("h-relay", AttachPath::Relay);
+    assert!(rx.try_recv().is_err(), "duplicate transport emits no event");
+
+    let snapshot = routes.metrics().snapshot();
+    let route_of = |id: &str| {
+        snapshot
+            .peers
+            .iter()
+            .find(|peer| peer.side == DirectSide::Client && peer.peer_id == id)
+            .and_then(|peer| peer.route)
+    };
+    assert_eq!(route_of("h-ssh"), Some(HostRouteState::Ssh));
+    assert_eq!(route_of("h-relay"), Some(HostRouteState::Relay));
+}
+
+#[test]
+fn record_active_transport_preserves_direct_and_attempting() {
+    use super::super::path_select::AttachPath;
+
+    let routes = DirectRoutes::new();
+    let mut rx = routes.subscribe();
+    let now = Instant::now();
+
+    let attempt_epoch = routes.begin_attempt("h-att", now).unwrap();
+    assert_eq!(next(&mut rx).state, RouteState::Attempting);
+    for path in [
+        AttachPath::SshForward,
+        AttachPath::Relay,
+        AttachPath::Lan,
+        AttachPath::Tailscale,
+        AttachPath::Direct,
+    ] {
+        routes.record_active_transport("h-att", path);
+    }
+    assert_eq!(routes.state("h-att"), RouteState::Attempting);
+    assert!(rx.try_recv().is_err());
+
+    assert!(routes.publish(
+        "h-att",
+        attempt_epoch,
+        "http://127.0.0.1:23".into(),
+        DirectGuard::default()
+    ));
+    assert!(matches!(next(&mut rx).state, RouteState::Direct { .. }));
+    for path in [
+        AttachPath::SshForward,
+        AttachPath::Relay,
+        AttachPath::Lan,
+        AttachPath::Tailscale,
+        AttachPath::Direct,
+    ] {
+        routes.record_active_transport("h-att", path);
+    }
+    assert_eq!(
+        routes.state("h-att"),
+        RouteState::Direct {
+            origin: "http://127.0.0.1:23".into()
+        }
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn record_active_transport_lan_and_tailscale_clear_disconnected_only() {
+    use super::super::path_select::AttachPath;
+
+    let routes = DirectRoutes::new();
+    let mut rx = routes.subscribe();
+    let now = Instant::now();
+
+    // Unknown or non-disconnected hosts are left untouched.
+    routes.record_active_transport("cold", AttachPath::Lan);
+    routes.record_active_transport("cold", AttachPath::Tailscale);
+    assert_eq!(routes.state("cold"), RouteState::Relay);
+    assert!(rx.try_recv().is_err());
+
+    routes.record_active_transport("ssh-host", AttachPath::SshForward);
+    assert_eq!(next(&mut rx).state, RouteState::Ssh);
+    routes.record_active_transport("ssh-host", AttachPath::Lan);
+    routes.record_active_transport("ssh-host", AttachPath::Tailscale);
+    assert_eq!(routes.state("ssh-host"), RouteState::Ssh);
+    assert!(rx.try_recv().is_err());
+
+    // Disconnected hosts recovering over LAN or Tailscale clear Disconnected -> Relay.
+    for (host, path) in [
+        ("lan-host", AttachPath::Lan),
+        ("ts-host", AttachPath::Tailscale),
+    ] {
+        let epoch = routes.begin_attempt(host, now).unwrap();
+        next(&mut rx);
+        assert!(routes.publish(
+            host,
+            epoch,
+            "http://127.0.0.1:24".into(),
+            DirectGuard::default()
+        ));
+        next(&mut rx);
+        routes.mark_disconnected(host, epoch, now);
+        assert_eq!(next(&mut rx).state, RouteState::Disconnected);
+
+        routes.record_active_transport(host, path);
+        let event = next(&mut rx);
+        assert_eq!(event.host_id, host);
+        assert_eq!(event.epoch, epoch);
+        assert_eq!(event.state, RouteState::Relay);
+        assert_eq!(routes.state(host), RouteState::Relay);
+        assert!(routes.in_backoff(host, now));
+    }
+
+    // AttachPath::Direct never synthesizes or clears state outside publish/mark_disconnected.
+    let direct_epoch = routes.begin_attempt("direct-host", now).unwrap();
+    next(&mut rx);
+    assert!(routes.publish(
+        "direct-host",
+        direct_epoch,
+        "http://127.0.0.1:25".into(),
+        DirectGuard::default()
+    ));
+    next(&mut rx);
+    routes.mark_disconnected("direct-host", direct_epoch, now);
+    assert_eq!(next(&mut rx).state, RouteState::Disconnected);
+    routes.record_active_transport("direct-host", AttachPath::Direct);
+    assert_eq!(routes.state("direct-host"), RouteState::Disconnected);
+    assert!(rx.try_recv().is_err());
 }

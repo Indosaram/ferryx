@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
-pub const MAX_CONCURRENT_BRIDGE_STREAMS: usize = 128;
+pub const MAX_CONCURRENT_BRIDGE_STREAMS: usize = 512;
 /// How long a closed connection's TCP bridge waits for its streams to reset their peers before
 /// aborting the ones still stuck on a local write.
 const STREAM_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
@@ -269,4 +269,20 @@ async fn pump_tcp_over_quic(
 
     tokio::try_join!(tcp_to_quic, quic_to_tcp)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_stream_cap_aligns_with_quic_bidi_limit() {
+        let quic_cap = super::super::quic::DIRECT_MAX_CONCURRENT_BIDI_STREAMS as usize;
+        assert_eq!(quic_cap, 256);
+        assert_eq!(MAX_CONCURRENT_BRIDGE_STREAMS, 512);
+        assert!(
+            MAX_CONCURRENT_BRIDGE_STREAMS >= quic_cap * 2,
+            "bridge permits must keep headroom above QUIC bidi stream limit"
+        );
+    }
 }

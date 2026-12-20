@@ -900,4 +900,155 @@ mod tests {
         state.remove(&(host.to_owned(), 1));
         state.remove(&(host.to_owned(), 2));
     }
+
+    #[test]
+    fn is_transport_failure_distinguishes_transport_errors_from_host_answers() {
+        assert!(is_transport_failure(&ClientError::local(
+            "HOST_UNAVAILABLE"
+        )));
+        assert!(is_transport_failure(&ClientError::local("TIMEOUT")));
+        assert!(!is_transport_failure(&ClientError::local(
+            "REPAIR_REQUIRED"
+        )));
+        assert!(!is_transport_failure(&ClientError::local(
+            "INVALID_REQUEST"
+        )));
+        assert!(!is_transport_failure(&ClientError::local(
+            "PAIRED_HOST_STALE_GENERATION"
+        )));
+
+        for code in ["HOST_UNAVAILABLE", "TIMEOUT", "CAPACITY_EXCEEDED"] {
+            let host_answer = ClientError {
+                code: code.to_owned(),
+                machine_error: Some(Box::new(crate::remote::machine_protocol::MachineError {
+                    code: code.to_owned(),
+                    message: "host refused".to_owned(),
+                    retryable: false,
+                    request_id: String::new(),
+                    details: serde_json::Map::new(),
+                })),
+                request_id: None,
+                ambiguous: false,
+            };
+            assert!(
+                !is_transport_failure(&host_answer),
+                "host-originated {code} must never trigger direct-route loss"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_desktop_stream_4xx_refusal_preserves_live_direct_route() {
+        use crate::paired_host::{
+            client::MachineClient,
+            direct_route::DirectGuard,
+            inventory::{Inventory, Pairing},
+        };
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let relay_hits = Arc::new(AtomicUsize::new(0));
+        let relay_counter = Arc::clone(&relay_hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route(
+                "/api/v1/remote-desktop/stream",
+                get(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "code": "MACHINE_ACCESS_REQUIRED",
+                            "message": "denied"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/host/rd-refuse-host/api/v1/remote-desktop/stream",
+                get(move || {
+                    let counter = Arc::clone(&relay_counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let relay_origin = origin.clone();
+        let (root, host) = crate::ipc::run_blocking(move || {
+            let root = tempfile::tempdir().unwrap();
+            let mut inventory =
+                Inventory::open_test_loopback(&root.path().join("inventory")).unwrap();
+            let host = inventory
+                .pair(&Pairing {
+                    relay_origin,
+                    machine_id: "rd-refuse-host".into(),
+                    display_label: "rd-refuse-host".into(),
+                    grant_scope: GrantScope::Machine,
+                    device_token: "rd-bearer".into(),
+                })
+                .unwrap();
+            Ok((root, host))
+        })
+        .await
+        .unwrap();
+        let service = crate::paired_host::service::PairedHostService::open_test_loopback(
+            root.path().join("inventory"),
+        );
+
+        GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
+        let epoch = GLOBAL_DIRECT_ROUTES
+            .begin_attempt(&host.host_id, std::time::Instant::now())
+            .expect("fresh route admits attempt");
+        assert!(GLOBAL_DIRECT_ROUTES.publish(
+            &host.host_id,
+            epoch,
+            origin.clone(),
+            DirectGuard::default(),
+        ));
+
+        let Err(err) = tokio::time::timeout(
+            LIMIT,
+            MachineClient::new().remote_desktop_stream(
+                &service,
+                host.host_id.clone(),
+                host.generation,
+            ),
+        )
+        .await
+        .expect("bounded direct stream refusal") else {
+            panic!("expected 403 MACHINE_ACCESS_REQUIRED refusal");
+        };
+        assert!(
+            matches!(
+                err.code.as_str(),
+                "MACHINE_ACCESS_REQUIRED" | "PERMISSION_DENIED"
+            ),
+            "unexpected direct 403 code: {}",
+            err.code
+        );
+        assert!(err.machine_error.is_some());
+        assert!(!is_transport_failure(&err));
+        assert_eq!(
+            GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id),
+            Some((origin, epoch)),
+            "4xx remote-desktop stream refusal must preserve the live direct route"
+        );
+        assert_eq!(relay_hits.load(Ordering::SeqCst), 0);
+
+        GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
+        server.abort();
+        let _ = server.await;
+        crate::ipc::run_blocking(move || {
+            root.close().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }
