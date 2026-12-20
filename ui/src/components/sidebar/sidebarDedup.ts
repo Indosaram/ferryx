@@ -13,6 +13,7 @@ export function deduplicateSidebarProjects(
   projects: RegisteredProject[],
   hosts: readonly SidebarHost[],
   remoteState: RemoteHostState,
+  protectedWorkspaceIds?: ReadonlySet<string>,
 ): RegisteredProject[] {
   const sshToPaired = resolveSshHostToPairedHost(hosts, remoteState);
   if (sshToPaired.size === 0) return projects;
@@ -27,6 +28,7 @@ export function deduplicateSidebarProjects(
 
   return projects.filter((project) => {
     if (project.target?.kind !== "ssh") return true;
+    if (protectedWorkspaceIds?.has(project.workspaceId)) return true;
     const pairedHostId = sshToPaired.get(project.target.hostId);
     if (!pairedHostId) return true;
     return !pairedRoots.has(`${pairedHostId}\0${normalizeRoot(project.repoRoot)}`);

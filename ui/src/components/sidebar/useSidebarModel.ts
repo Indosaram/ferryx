@@ -31,6 +31,8 @@ export type DesktopSidebarSource = {
   readonly inactiveProjectWorktrees: Readonly<Record<string, Worktree[]>> | undefined;
   /** Why the sidebar is not synced (`sidebarSyncStatus`); absent when it is. */
   readonly syncStatus?: SidebarSyncStatus;
+  /** SSH workspace IDs with live PTYs that must stay visible during holdover. */
+  readonly protectedWorkspaceIds?: ReadonlySet<string>;
 };
 
 export type DesktopSidebarPersisted = {
@@ -51,7 +53,7 @@ export type DesktopSidebarPersisted = {
 
 /** Rows input (for drag-and-drop grouping) and the model, from the live desktop stores. */
 export function useSidebarModel(source: DesktopSidebarSource, persisted: DesktopSidebarPersisted) {
-  const { projects, activeProjectId, worktrees, inactiveProjectWorktrees, syncStatus } = source;
+  const { projects, activeProjectId, worktrees, inactiveProjectWorktrees, syncStatus, protectedWorkspaceIds } = source;
   const { hosts } = useSshHosts();
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const listingFailures = useSyncExternalStore(worktreeListingFailureStore.subscribe, worktreeListingFailureStore.getState);
@@ -69,6 +71,7 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
   }, []);
   const rowsInput = useMemo(
     () => ({ worktrees, projects, activeProjectId, inactiveProjectWorktrees, hosts, remoteState, reachability: getPairedHostReachability, route: getPairedHostRoute,
+      ...(protectedWorkspaceIds ? { protectedWorkspaceIds } : {}),
       hostPlatformFor: (target: ProjectTarget) => {
         if (target.kind === "ssh") return resolveSshHostPlatform(target.hostId, tailscaleTargets.get(target.hostId), hosts);
         if (target.kind === "pairedDaemon") {
@@ -78,7 +81,7 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reachabilityVersion invalidates the store reads inside
-    [activeProjectId, hosts, inactiveProjectWorktrees, projects, worktrees, remoteState, reachabilityVersion, platforms, tailscaleTargets],
+    [activeProjectId, hosts, inactiveProjectWorktrees, projects, worktrees, remoteState, reachabilityVersion, platforms, tailscaleTargets, protectedWorkspaceIds],
   );
   const { worktreeOrder, collapsedGroupIds, laneOrder, laneLifecycles, laneOwners } = persisted;
   const model = useMemo(() => buildSidebarModel({

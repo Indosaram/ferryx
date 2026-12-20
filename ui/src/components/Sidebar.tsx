@@ -21,6 +21,7 @@ import type { ActivitySummary } from "../lib/activity";
 import type { UnifiedInboxItem } from "../lib/attentionProjection";
 import { projectRootWorktree } from "../lib/projectIdentity";
 import { groupProjects } from "../lib/projectGrouping";
+import { deduplicateSidebarProjects } from "./sidebar/sidebarDedup";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { useSshHosts } from "../lib/sshHosts";
 import type { RemoteContext } from "../lib/machineNavigation";
@@ -130,6 +131,7 @@ type SidebarProps = {
   worktrees: Worktree[];
   inactiveProjectWorktrees?: Record<string, Worktree[]>;
   emptyWorkspaceIds?: readonly string[];
+  protectedWorkspaceIds?: ReadonlySet<string>;
   agents: ActiveAgent[];
   activePath: string;
   statuses?: Record<string, DirtyState | undefined>;
@@ -235,6 +237,7 @@ export function Sidebar({
   worktrees,
   inactiveProjectWorktrees,
   emptyWorkspaceIds,
+  protectedWorkspaceIds,
   agents,
   activePath,
   statuses = {},
@@ -333,7 +336,13 @@ export function Sidebar({
     useSensor(KeyboardSensor, SIDEBAR_KEYBOARD_SENSOR_OPTIONS),
   );
 
-  const projectGroups = useMemo(() => groupProjects(projects), [projects]);
+  const { hosts } = useSshHosts();
+  const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
+  const dedupedProjects = useMemo(
+    () => deduplicateSidebarProjects(projects, hosts, remoteState, protectedWorkspaceIds),
+    [projects, hosts, remoteState, protectedWorkspaceIds],
+  );
+  const projectGroups = useMemo(() => groupProjects(dedupedProjects), [dedupedProjects]);
   const emptyGroupIds = useMemo(
     () => emptyProjectGroupIds(projectGroups, emptyWorkspaceIds),
     [emptyWorkspaceIds, projectGroups],
@@ -345,7 +354,7 @@ export function Sidebar({
   // source, the account's set is shown instead: an explicit toggle writes the document, and the
   // automatic changes below stay on this desktop as overrides of it (`useAccountCollapse`).
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() =>
-    initialCollapsedProjects({ stored: loadCollapsedProjects(), projects, activeProjectId, emptyGroupIds }));
+    initialCollapsedProjects({ stored: loadCollapsedProjects(), projects: dedupedProjects, activeProjectId, emptyGroupIds }));
   const accountCollapse = useAccountCollapse(projectGroups);
   const shownCollapsed = accountCollapse.collapsed ?? collapsedProjects;
   const projectGroupsRef = useRef(projectGroups);
@@ -459,14 +468,12 @@ export function Sidebar({
     updateCollapsed(toggle);
   }, [updateCollapsed]);
 
-  const { hosts } = useSshHosts();
-  const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const renderedLaneOrder = useMemo(
     () => (Object.keys(optimisticLaneOrder).length === 0 ? laneOrder : { ...laneOrder, ...optimisticLaneOrder }),
     [laneOrder, optimisticLaneOrder],
   );
   const { model, rowsInput } = useSidebarModel(
-    { projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}) },
+    { projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}), ...(protectedWorkspaceIds ? { protectedWorkspaceIds } : {}) },
     {
       worktreeOrder: renderedLaneOrder
         ? Object.fromEntries(Object.entries(worktreeOrder).filter(([workspaceId]) => !renderedLaneOrder[workspaceId]))

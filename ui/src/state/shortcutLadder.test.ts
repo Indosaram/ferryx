@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import type { RegisteredProject, Worktree } from "../lib/types";
 import { listShortcutWorktrees } from "./shortcutLadder";
+import type { SshHost } from "../lib/sshHosts";
+import type { RemoteHostState } from "./remoteHostStore";
 
 function project(workspaceId: string, repoRoot: string, gitRoot: string | null = null): RegisteredProject {
   return { workspaceId, repoRoot, gitRoot, gitRemote: null, gitBranch: null, gitHead: null };
@@ -261,5 +263,89 @@ describe("listShortcutWorktrees", () => {
       "/Users/me/ferryx",
       "/Users/me/ferryx-wt/a",
     ]);
+  });
+
+  it("deduplicates paired SSH projects so Cmd+1 lands on canonical daemon:* instead of hidden ssh:*", () => {
+    const proHostId = "79b83fa8-1111-2222-3333-444455556666";
+    const remoteState: RemoteHostState = {
+      hosts: {
+        [proHostId]: {
+          hostId: proHostId,
+          name: "Indoui-MacBookPro-3",
+          displayName: "Indoui-MacBookPro-3",
+          address: "https://relay.ferryx.dev",
+          relayOrigin: "https://relay.ferryx.dev",
+          machineId: "machine-pro",
+          transport: "relay",
+          authStatus: "paired",
+          grantScope: "machine",
+          generation: "1",
+          online: true,
+          sshHostId: "ssh-macbook-pro",
+        },
+      },
+      activeHostId: proHostId,
+      discovering: false,
+      nativeStatus: "ready",
+      machineFeaturesEnabled: true,
+    };
+    const hosts: SshHost[] = [
+      { id: "ssh-macbook-pro", label: "macbook-pro", hostname: "100.110.225.110", username: "indo", source: "manual", authMethod: "agent" },
+      { id: "ssh-omarchy", label: "omarchy", hostname: "100.91.254.71", username: "indo", source: "manual", authMethod: "agent" },
+    ];
+    const daemon: RegisteredProject = {
+      workspaceId: "daemon:5e8f",
+      repoRoot: "/Volumes/T9-Mac/project/ferryx",
+      gitRoot: "/Volumes/T9-Mac/project/ferryx",
+      gitCommonDir: "/Volumes/T9-Mac/project/ferryx/.git",
+      gitRemote: "git@github.com:Indosaram/ferryx.git",
+      target: { kind: "pairedDaemon", hostId: proHostId },
+      remoteWorkspaceId: "remote-ferryx",
+    };
+    const duplicateSsh: RegisteredProject = {
+      workspaceId: "ssh:a2e5",
+      repoRoot: "/Volumes/T9-Mac/project/ferryx",
+      gitRoot: "/Volumes/T9-Mac/project/ferryx",
+      gitCommonDir: "/Volumes/T9-Mac/project/ferryx/.git",
+      gitRemote: "git@github.com:Indosaram/ferryx.git",
+      target: { kind: "ssh", hostId: "ssh-macbook-pro" },
+    };
+    const unpairedSsh: RegisteredProject = {
+      workspaceId: "ssh:omarchy",
+      repoRoot: "/home/indo/other",
+      gitRoot: "/home/indo/other",
+      gitCommonDir: "/home/indo/other/.git",
+      target: { kind: "ssh", hostId: "ssh-omarchy" },
+    };
+
+    // Without protectedWorkspaceIds: Cmd+1 selects daemon:5e8f (not hidden ssh:a2e5), unpaired SSH kept
+    const dedupedLadder = listShortcutWorktrees({
+      projects: [duplicateSsh, daemon, unpairedSsh],
+      activeProjectId: "daemon:5e8f",
+      activeWorktrees: [worktree("/Volumes/T9-Mac/project/ferryx", { workspaceId: "daemon:5e8f" })],
+      inactiveProjectWorktrees: {
+        "ssh:a2e5": [worktree("/Volumes/T9-Mac/project/ferryx", { workspaceId: "ssh:a2e5" })],
+      },
+      worktreeOrder: {
+        "ssh:a2e5": ["ssh:a2e5:/Volumes/T9-Mac/project/ferryx"],
+      },
+      hosts,
+      remoteState,
+    });
+    expect(dedupedLadder.map((r) => r.workspaceId)).toEqual(["daemon:5e8f", "ssh:omarchy"]);
+
+    // With protectedWorkspaceIds (live SSH PTY holdover): ssh:a2e5 remains reachable consistently
+    const holdoverLadder = listShortcutWorktrees({
+      projects: [daemon, duplicateSsh],
+      activeProjectId: "ssh:a2e5",
+      activeWorktrees: [worktree("/Volumes/T9-Mac/project/ferryx", { workspaceId: "ssh:a2e5" })],
+      inactiveProjectWorktrees: {
+        "daemon:5e8f": [worktree("/Volumes/T9-Mac/project/ferryx", { workspaceId: "daemon:5e8f" })],
+      },
+      hosts,
+      remoteState,
+      protectedWorkspaceIds: new Set(["ssh:a2e5"]),
+    });
+    expect(holdoverLadder.map((r) => r.workspaceId)).toEqual(["daemon:5e8f", "ssh:a2e5"]);
   });
 });

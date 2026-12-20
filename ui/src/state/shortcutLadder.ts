@@ -5,7 +5,10 @@ import type { LaneOwner, WorktreeOrder } from "../lib/sidebarPersistence";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import type { RegisteredProject, Worktree } from "../lib/types";
 import { resolveWorktreeOwnerId } from "../lib/worktreeOwnership";
+import { deduplicateSidebarProjects } from "../components/sidebar/sidebarDedup";
+import type { SidebarHost } from "../components/sidebar/sidebarLabels";
 import { laneOrderScope, orderSidebarRows } from "../components/sidebar/sidebarModel";
+import { remoteHostStore, type RemoteHostState } from "./remoteHostStore";
 
 export type ShortcutLadderInput = {
   projects: RegisteredProject[];
@@ -18,6 +21,9 @@ export type ShortcutLadderInput = {
   laneOrder?: Readonly<Record<string, readonly string[]>>;
   /** Each project's lane owner once the holder answered with key format 2, as the sidebar keys its rows. */
   laneOwners?: Readonly<Record<string, LaneOwner>>;
+  hosts?: readonly SidebarHost[];
+  remoteState?: RemoteHostState;
+  protectedWorkspaceIds?: ReadonlySet<string>;
 };
 
 const LADDER_SIZE = 9;
@@ -61,14 +67,23 @@ function isRemoteProject(project: RegisteredProject): boolean {
  * listing arrives, and dropping it left remote worktrees unreachable while local ones stayed.
  */
 export function listShortcutWorktrees({
-  projects,
+  projects: rawProjects,
   activeProjectId,
   activeWorktrees,
   inactiveProjectWorktrees = {},
   worktreeOrder,
   laneOrder,
   laneOwners,
+  hosts,
+  remoteState,
+  protectedWorkspaceIds,
 }: ShortcutLadderInput): Worktree[] {
+  const projects = deduplicateSidebarProjects(
+    rawProjects,
+    hosts ?? getCachedSshHosts() ?? [],
+    remoteState ?? remoteHostStore.getState(),
+    protectedWorkspaceIds,
+  );
   const ownerOf = laneOwnerLookup(laneOwners);
   const selected: Array<{ row: Worktree; pinned: boolean }> = [];
   const groups = groupProjects(projects);

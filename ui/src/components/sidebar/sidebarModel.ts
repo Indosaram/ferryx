@@ -360,7 +360,7 @@ export function orderSidebarRows(
 
 /** The sidebar as the desktop renders it: groups, order, labels, rows and static states. */
 export function buildSidebarModel(input: SidebarModelInput): SidebarModel {
-  const dedupedProjects = deduplicateSidebarProjects(input.projects, input.hosts, input.remoteState);
+  const dedupedProjects = deduplicateSidebarProjects(input.projects, input.hosts, input.remoteState, input.protectedWorkspaceIds);
   const groups = groupProjects(dedupedProjects);
   const rowsByProject = applyWorktreeOrder(groupWorktreesByProject({ ...input, projects: dedupedProjects }), input.worktreeOrder);
   const ownerOf = laneOwnerLookup(input.laneOwners);

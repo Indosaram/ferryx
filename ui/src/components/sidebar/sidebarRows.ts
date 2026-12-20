@@ -21,6 +21,7 @@ export type SidebarRowsInput = SidebarLabelContext & {
   readonly reachability: (hostId: string) => PairedHostReachabilityView;
   readonly route?: (hostId: string) => PairedHostRouteView;
   readonly hostPlatformFor?: (target: ProjectTarget) => HostPlatform | null;
+  readonly protectedWorkspaceIds?: ReadonlySet<string>;
 };
 
 export function worktreeSortableId(workspaceId: string, worktreePath: string, rowWorkspaceId?: string) {
@@ -186,7 +187,7 @@ const sameRoot = (a: string, b: string) =>
  */
 export function groupWorktreesByProject(input: SidebarRowsInput) {
   const { worktrees, activeProjectId, inactiveProjectWorktrees, hosts, remoteState } = input;
-  const projects = deduplicateSidebarProjects(input.projects, hosts, remoteState);
+  const projects = deduplicateSidebarProjects(input.projects, hosts, remoteState, input.protectedWorkspaceIds);
   const rowSummary = (hostId: string) => pairedSlotStatus(hostId, remoteState, input.reachability(hostId), input.route?.(hostId)).label;
   const groups = groupProjects(projects);
   const grouped = new Map<string, Worktree[]>();

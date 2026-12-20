@@ -1,12 +1,15 @@
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useMemo, useReducer, useRef } from "react";
+import { useEffect, useMemo, useReducer, useRef, useSyncExternalStore } from "react";
 
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
 import { emptyProjectGroupIds, initialCollapsedProjects } from "../components/sidebar/sidebarRows";
 import { sidebarSessionSignals } from "../components/sidebar/sidebarSessionSignals";
 import { agentStatesByPath, useSidebarModel } from "../components/sidebar/useSidebarModel";
 import type { SidebarSyncStatus } from "../components/sidebar/sidebarSyncStatus";
+import { deduplicateSidebarProjects } from "../components/sidebar/sidebarDedup";
 import { groupProjects } from "./projectGrouping";
+import { useSshHosts } from "./sshHosts";
+import { remoteHostStore } from "../state/remoteHostStore";
 import { loadCollapsedProjects, loadWorktreeOrder, subscribeSidebarPersistence, type LaneOwner, type SidebarLaneLifecycle } from "./sidebarPersistence";
 import { syncDesktopSidebar, toIpcError, type RegisteredProject } from "./tauri";
 import type { ActiveAgent, Worktree } from "./types";
@@ -99,6 +102,7 @@ export type DesktopSidebarInput = {
   readonly worktrees: readonly Worktree[];
   readonly inactiveProjectWorktrees: Readonly<Record<string, Worktree[]>>;
   readonly emptyWorkspaceIds: readonly string[];
+  readonly protectedWorkspaceIds?: ReadonlySet<string>;
   /**
    * The server-owned order and lifecycle state. Published so a remote reader sees the same rows
    * in the same order the desktop does; absent before the owner's first lifecycle read.
@@ -127,7 +131,13 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
   const publish = (model: SidebarModel, resend = false) => {
     void send(model, resend).catch((error) => console.error("Desktop sidebar publish failed:", error));
   };
-  const { enabled, projects, activeProjectId, worktrees, inactiveProjectWorktrees, laneOrder, laneLifecycles, laneOwners, syncStatus, collapsedGroupIds } = input;
+  const { enabled, projects, activeProjectId, worktrees, inactiveProjectWorktrees, laneOrder, laneLifecycles, laneOwners, syncStatus, collapsedGroupIds, protectedWorkspaceIds } = input;
+  const { hosts } = useSshHosts();
+  const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
+  const dedupedProjects = useMemo(
+    () => deduplicateSidebarProjects(projects, hosts, remoteState, protectedWorkspaceIds),
+    [projects, hosts, remoteState, protectedWorkspaceIds],
+  );
   const [persistenceVersion, bumpPersistence] = useReducer((version: number) => version + 1, 0);
   useEffect(() => {
     const unsubscribe = subscribeSidebarPersistence(bumpPersistence);
@@ -143,18 +153,18 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
   // The server-owned order comes from the caller (`input.laneOrder`), because it is not in storage
   // at all once the one-time import landed, and so does the account's collapsed set.
   const persisted = useMemo(() => {
-    const emptyGroupIds = emptyProjectGroupIds(groupProjects(projects), emptyKey === "" ? [] : emptyKey.split("\n"));
+    const emptyGroupIds = emptyProjectGroupIds(groupProjects(dedupedProjects), emptyKey === "" ? [] : emptyKey.split("\n"));
     return {
       worktreeOrder: loadWorktreeOrder(),
       collapsedGroupIds: collapsedGroupIds ??
-        initialCollapsedProjects({ stored: loadCollapsedProjects(), projects, activeProjectId, emptyGroupIds }),
+        initialCollapsedProjects({ stored: loadCollapsedProjects(), projects: dedupedProjects, activeProjectId, emptyGroupIds }),
       ...(laneOrder ? { laneOrder } : {}),
       ...(laneLifecycles ? { laneLifecycles } : {}),
       ...(laneOwners ? { laneOwners } : {}),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- persistenceVersion invalidates the storage reads inside
-  }, [projects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners, collapsedGroupIds]);
-  const built = useSidebarModel({ projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}) }, persisted).model;
+  }, [dedupedProjects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners, collapsedGroupIds]);
+  const built = useSidebarModel({ projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}), ...(protectedWorkspaceIds ? { protectedWorkspaceIds } : {}) }, persisted).model;
   const { activityByWorktreePath, activityByWorktreeKey, unreadWorktreePaths, agents } = input;
   const model = useMemo(() => enabled
     ? {

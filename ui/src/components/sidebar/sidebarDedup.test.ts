@@ -4,6 +4,7 @@ import type { SshHost } from "../../lib/sshHosts";
 import type { RemoteHostState } from "../../state/remoteHostStore";
 import { deduplicateSidebarProjects, normalizeMachineToken, resolveSshHostToPairedHost } from "./sidebarDedup";
 import { buildSidebarModel } from "./sidebarModel";
+import { groupWorktreesByProject } from "./sidebarRows";
 
 const proHostId = "https://relay.ferryx.dev/host/machine-pro";
 
@@ -151,5 +152,45 @@ describe("sidebarDedup", () => {
     expect(model.projects[0].primaryWorkspaceId).toBe("daemon:ferryx");
     expect(model.projects[0].status?.label).toBe("SSH");
     expect(model.projects[0].worktrees).toHaveLength(1);
+  });
+
+  it("preserves protectedWorkspaceIds (live SSH PTY holdover) consistently across dedup, buildSidebarModel, and groupWorktreesByProject", () => {
+    const projects: RegisteredProject[] = [
+      pairedProject("daemon:5e8f", "/Volumes/T9-Mac/project/ferryx", "w2"),
+      project("ssh:a2e5", "/Volumes/T9-Mac/project/ferryx", { kind: "ssh", hostId: "ssh-macbook-pro" }),
+    ];
+    const protectedIds = new Set(["ssh:a2e5"]);
+
+    expect(
+      deduplicateSidebarProjects(projects, sshHosts, remoteState, protectedIds).map((p) => p.workspaceId),
+    ).toEqual(["daemon:5e8f", "ssh:a2e5"]);
+
+    const rowsInput = {
+      projects,
+      activeProjectId: "ssh:a2e5",
+      worktrees: [],
+      inactiveProjectWorktrees: {
+        "daemon:5e8f": [{ path: "/Volumes/T9-Mac/project/ferryx", branch: "main", isMain: true, workspaceId: "daemon:5e8f" }],
+        "ssh:a2e5": [{ path: "/Volumes/T9-Mac/project/ferryx", branch: "main", isMain: true, workspaceId: "ssh:a2e5" }],
+      },
+      hosts: sshHosts,
+      remoteState,
+      reachability: () => ({ supported: true, entry: { hostId: proHostId, generation: "1", state: "online" as const, checkedAtMs: 1, lastError: null } }),
+      protectedWorkspaceIds: protectedIds,
+    };
+
+    const grouped = groupWorktreesByProject(rowsInput);
+    expect([...grouped.values()].flat().map((w) => w.workspaceId)).toEqual(["daemon:5e8f", "ssh:a2e5"]);
+
+    const model = buildSidebarModel({
+      ...rowsInput,
+      source: "desktop",
+      generatedAt: "",
+      worktreeOrder: {},
+      collapsedGroupIds: new Set(),
+      advancedFeatures: false,
+      listingFailures: {},
+    });
+    expect(model.projects[0].worktrees.map((w) => w.workspaceId)).toEqual(["daemon:5e8f", "ssh:a2e5"]);
   });
 });
