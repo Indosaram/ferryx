@@ -48,11 +48,11 @@ describe("MobileChatComposer touch safety", () => {
     );
     const stop = screen.getByTestId("stop-button");
     const send = screen.getByTestId("send-button");
-    expect(stop).toHaveClass("h-11");
-    expect(stop).toHaveTextContent("Stop");
+    expect(stop).toHaveClass("size-11");
+    expect(stop).toHaveAccessibleName("Stop the running turn");
     // different flex groups at either end of a justify-between row
     expect(stop.parentElement).not.toBe(send.parentElement);
-    expect(send.parentElement).toHaveClass("justify-between", "gap-3");
+    expect(stop.parentElement?.parentElement).toHaveClass("justify-between");
   });
 
   it("needs a second tap to stop on a touch screen", () => {
