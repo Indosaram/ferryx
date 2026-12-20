@@ -5583,11 +5583,14 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         if (session.backendSessionId !== action.status.sessionId || !isRemoteWorkspaceId(session.workspaceId)) continue;
         // Only an expired target failure confirms process loss. Retry exhaustion also emits an
         // expired state, but its transport failure leaves process ownership uncertain.
-        // `missing` only says the daemon we queried does not know this session, which is transient
-        // (a draining predecessor daemon may still own it, or restore has not completed), so it must
-        // not be read as process death. `disconnected`/`reconnecting` is only the control channel
-        // dropping: in all three cases the remote agent keeps working and its activity must survive.
-        const lost = action.status.state === "expired" && action.status.failure?.kind === "expired";
+        // A raw `missing` only says the daemon we queried does not know this session, which can be
+        // transient, so it must not be read as process death. Recovery confirms it across attempts
+        // (`SSH_MISSING_CONFIRMATIONS`) and then reports `expired` with a `missing` failure: the
+        // daemon can never reattach that id, so the pane resumes like any other lost remote pane.
+        // `disconnected`/`reconnecting` is only the control channel dropping: the remote agent
+        // keeps working and its activity must survive.
+        const failureKind = action.status.failure?.kind;
+        const lost = action.status.state === "expired" && (failureKind === "expired" || failureKind === "missing");
         if (lost) {
           // Process death is not pane death: like a local pane whose PTY is gone, the pane keeps
           // its identity and agent on a standby backend and is resumed on the same remote host.

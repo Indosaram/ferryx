@@ -18,6 +18,16 @@ import { noteRecovery } from "./recoveryPerf";
  */
 export const SSH_AUTO_RETRY_LIMIT = 12;
 
+/**
+ * Consecutive attempts that must each find the session `missing` before the pane is treated as
+ * gone. `missing` is the daemon's answer after it checked its own runtime, its settled exits and
+ * every handover route (serialized against retained-session drain), and each attempt already
+ * re-probes after a retry. A daemon that forgot the session (closed elsewhere, lost record) can
+ * never reattach it, so waiting on it only leaves the pane dead; once confirmed, the pane takes the
+ * same standby path as a remote exit and its agent resumes on the same host.
+ */
+export const SSH_MISSING_CONFIRMATIONS = 2;
+
 /** Subscribe first; status snapshots may never overwrite a newer stream observation. */
 export function startSshRecovery(options: {
   sessions: TerminalSession[];
@@ -46,6 +56,7 @@ export function startSshRecovery(options: {
   const latestVersions = new Map<string, number>();
   const maxObservedGenerations = new Map<string, number>();
   const terminalFences = new Set<string>();
+  const missingStreaks = new Map<string, number>();
 
   const setLatest = (sessionId: string, status: SshRecoveryStatus) => {
     latest.set(sessionId, status);
@@ -341,7 +352,27 @@ export function startSshRecovery(options: {
             return { kind: "retryable", reason: "transport" };
           }
 
-          return { kind: "retryable", reason: probedStatus.state === "missing" ? "owner_unknown" : "transport" };
+          if (probedStatus.state !== "missing") {
+            missingStreaks.delete(backendId);
+            return { kind: "retryable", reason: "transport" };
+          }
+          const streak = (missingStreaks.get(backendId) ?? 0) + 1;
+          missingStreaks.set(backendId, streak);
+          if (streak < SSH_MISSING_CONFIRMATIONS) {
+            return { kind: "retryable", reason: "owner_unknown" };
+          }
+          missingStreaks.delete(backendId);
+          const gone: SshRecoveryStatus = {
+            sessionId: backendId,
+            state: "expired",
+            generation: probedStatus.generation,
+            failure: { kind: "missing", message: "This machine no longer has the session" },
+            replayGap: null,
+          };
+          terminalFences.add(backendId);
+          setLatest(backendId, gone);
+          apply(gone);
+          return { kind: "exited" };
         } catch (error) {
           if (!stopped && !attemptSignal.isCancelled()) {
             options.onError(error);
@@ -391,6 +422,8 @@ export function startSshRecovery(options: {
       return;
     }
     maxObservedGenerations.set(status.sessionId, Math.max(maxObserved ?? 0, status.generation));
+    // A stream event proves the daemon still knows the session.
+    missingStreaks.delete(status.sessionId);
 
     const previousStatus = latest.get(status.sessionId);
     const previous = previousStatus?.state;

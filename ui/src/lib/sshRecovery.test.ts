@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { coalesceListCalls, SSH_AUTO_RETRY_LIMIT, startSshRecovery } from "./sshRecovery";
+import { coalesceListCalls, SSH_AUTO_RETRY_LIMIT, SSH_MISSING_CONFIRMATIONS, startSshRecovery } from "./sshRecovery";
 import { deserializeWorkspaceState, serializeWorkspaceState } from "./sessionPersistence";
 import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { createLayoutState } from "../state/layout";
@@ -129,6 +129,17 @@ describe("SSH recovery", () => {
     const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {}, sessions: { pane: session } };
     const next = workspaceReducer(state, { type: "SESSION_REMOTE_STATUS", status: { ...sshAuthority, sessionId: "stable", state: "missing", generation: 3, failure: null, replayGap: null } });
     expect(next.sessions.pane).toMatchObject({ backendSessionId: "stable", lifecycle: session.lifecycle, remoteConnectionState: "missing", agentSessionId: "agent-owned" });
+  });
+
+  it("turns a confirmed missing session into a standby pane that resumes on the same host", () => {
+    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {}, sessions: { pane: session } };
+    const failure = { kind: "missing" as const, message: "This machine no longer has the session" };
+    const next = workspaceReducer(state, { type: "SESSION_REMOTE_STATUS", status: { ...sshAuthority, sessionId: "stable", state: "expired", generation: 0, failure, replayGap: null } });
+    expect(next.sessions.pane).toMatchObject({
+      backendSessionId: "standby:pane", lifecycle: "exited", processState: "standby",
+      backendUnavailableReason: REMOTE_SESSION_GONE_REASON, remoteFailure: failure,
+      agentSessionId: "agent-owned", providerSession: session.providerSession,
+    });
   });
 
   it("does not preserve agent references when an arbitrary different SSH backend is assigned", () => {
@@ -1661,7 +1672,7 @@ describe("SSH recovery auto-retry limit", () => {
     };
   }
 
-  function harness() {
+  function harness(status?: () => Promise<RemoteSessionStatusResponse>) {
     let probeGeneration = 100;
     let virtualTime = 0;
     let timerSeq = 0;
@@ -1694,7 +1705,7 @@ describe("SSH recovery auto-retry limit", () => {
       dispatch,
       onError: error => { throw error; },
       subscribe: async handler => { emit = handler; return () => {}; },
-      status: async () => parked(probeGeneration),
+      status: status ?? (async () => parked(probeGeneration)),
       retry,
       list: async () => [{ sessionId: "stable", daemonEpoch: "new" }],
       clock,
@@ -1731,11 +1742,59 @@ describe("SSH recovery auto-retry limit", () => {
       await pausedSignal;
     };
     return {
-      recovery, retry, dispatch, timers, retries, pauses, advance, driveToPause, pausedDispatches,
+      recovery, retry, dispatch, timers, retries, pauses, outcomes, advance, driveToPause, pausedDispatches,
       emit: (status: TerminalRemoteStatus) => emit(status),
       setProbeGeneration: (generation: number) => { probeGeneration = generation; },
     };
   }
+
+  const unknownToDaemon: RemoteSessionStatusResponse = { type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false };
+  const goneDispatches = (h: ReturnType<typeof harness>) => h.dispatch.mock.calls.filter(([action]) =>
+    action.type === "SESSION_REMOTE_STATUS" && action.status.state === "expired" && action.status.failure?.kind === "missing").length;
+
+  it("settles a session the daemon confirms missing as gone instead of pausing on it", async () => {
+    const h = harness(async () => unknownToDaemon);
+    try {
+      const first = h.outcomes.next(o => o.backendSessionId === "stable" && o.phase === "retryable" && o.attempt === 1, "attempt 1");
+      const exited = h.outcomes.next(o => o.backendSessionId === "stable" && o.phase === "exited", "exit");
+      await h.recovery.subscribed;
+      expect(await first).toMatchObject({ reason: "owner_unknown" });
+      expect(goneDispatches(h)).toBe(0);
+      expect(h.timers.size).toBe(1);
+      h.advance(4000);
+      await exited;
+      expect(goneDispatches(h)).toBe(1);
+      expect(h.retry).toHaveBeenCalledTimes(SSH_MISSING_CONFIRMATIONS);
+      expect(h.pausedDispatches(true)).toBe(0);
+      expect(h.timers.size).toBe(0);
+    } finally {
+      h.recovery.stop();
+    }
+  });
+
+  it("restarts the missing confirmation after any observation that the daemon knows the session", async () => {
+    // Each attempt probes, re-arms and probes again: attempts 1 and 3 see `missing`, attempt 2 a
+    // parked transport. Two non-consecutive misses must not settle the pane.
+    let probes = 0;
+    const h = harness(async () => {
+      probes += 1;
+      return probes <= 2 || (probes > 4 && probes <= 6) ? unknownToDaemon : parked(100);
+    });
+    try {
+      let next = h.outcomes.next(o => o.backendSessionId === "stable" && o.phase === "retryable" && o.attempt === 1, "attempt 1");
+      await h.recovery.subscribed;
+      for (let attempt = 1; attempt < 3; attempt++) {
+        await next;
+        next = h.outcomes.next(o => o.backendSessionId === "stable" && o.phase === "retryable" && o.attempt === attempt + 1, `attempt ${attempt + 1}`);
+        h.advance(4000);
+      }
+      expect(await next).toMatchObject({ reason: "owner_unknown" });
+      expect(probes).toBe(6);
+      expect(goneDispatches(h)).toBe(0);
+    } finally {
+      h.recovery.stop();
+    }
+  });
 
   it("stops dialing after the limit and stays stopped as time passes", async () => {
     const h = harness();
