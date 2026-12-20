@@ -3,7 +3,7 @@ import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { RegisteredProject } from "./lib/tauri";
 import type { SshHost } from "./lib/sshHosts";
-import type { TerminalLifecycle, TerminalSession } from "./lib/types";
+import type { TerminalLifecycle, TerminalSession, Worktree } from "./lib/types";
 import type { RemoteHostState } from "./state/remoteHostStore";
 import type { WorkspaceState } from "./state/workspaceStore";
 import {
@@ -183,12 +183,22 @@ describe("App reactive SSH-to-paired promotion & Air/Pro end-to-end parity", () 
     expect([...(loadCollapsedProjects() ?? new Set())]).toEqual(["daemon:5e8f"]);
 
     // Verify 1:1 parity between buildSidebarModel and Cmd+1 (listShortcutWorktrees)
+    const mainWorktree: Worktree = {
+      path: "/Volumes/T9-Mac/project/ferryx",
+      head: "abc123",
+      branch: "main",
+      bare: false,
+      detached: false,
+      locked: null,
+      prunable: null,
+      workspaceId: "daemon:5e8f",
+    };
     const model = buildSidebarModel({
       source: "desktop",
       generatedAt: "",
       projects: state.effectiveProjects,
       activeProjectId: state.activeProjectId,
-      worktrees: [{ path: "/Volumes/T9-Mac/project/ferryx", branch: "main", isMain: true, workspaceId: "daemon:5e8f" }],
+      worktrees: [mainWorktree],
       inactiveProjectWorktrees: {},
       hosts: sshHosts,
       remoteState,
@@ -202,7 +212,7 @@ describe("App reactive SSH-to-paired promotion & Air/Pro end-to-end parity", () 
     const ladder = listShortcutWorktrees({
       projects: state.effectiveProjects,
       activeProjectId: state.activeProjectId,
-      activeWorktrees: [{ path: "/Volumes/T9-Mac/project/ferryx", branch: "main", isMain: true, workspaceId: "daemon:5e8f" }],
+      activeWorktrees: [mainWorktree],
       worktreeOrder: loadWorktreeOrder(),
       hosts: sshHosts,
       remoteState,

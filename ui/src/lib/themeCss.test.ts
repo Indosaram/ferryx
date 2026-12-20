@@ -29,8 +29,9 @@ describe("theme CSS source checks", () => {
     const source = sourceFiles(root).map((path) => readFileSync(path, "utf8")).join("\n");
     expect(THEME_CSS_HOOKS).toHaveLength(24);
     expect(new Set(THEME_CSS_HOOKS.map(({ selector }) => selector)).size).toBe(24);
-    const classValues = [...source.matchAll(/className="([^"]*)"/g)]
-      .flatMap((match) => (match[1] ?? "").split(/\s+/));
+    // Static `className="..."` values plus the leading literal of a `className={cn("...", ...)}`.
+    const classValues = [...source.matchAll(/className="([^"]*)"|className=\{cn\(\s*"([^"]*)"/g)]
+      .flatMap((match) => (match[1] ?? match[2] ?? "").split(/\s+/));
     for (const { selector } of THEME_CSS_HOOKS) {
       if (selector.startsWith(".")) {
         expect(classValues, selector).toContain(selector.slice(1));

@@ -32,7 +32,6 @@ function loadBroker(): void {
     channel: () => (channelPresent ? (body: string) => posts.push(body) : null),
     isTrusted: () => trusted,
   };
-  // eslint-disable-next-line @typescript-eslint/no-implied-eval
   const run = new Function('globalThis', 'window', 'document', '__hooks', instrumented);
   run(fakeGlobal, fakeWindow, doc, hooks);
 }
@@ -352,7 +351,6 @@ describe('isolated-world broker', () => {
     const dom = new JSDOM('<!doctype html><html><body></body></html>');
     const realPosts: string[] = [];
     const source = readFileSync(BROKER_PATH, 'utf8').replace(HOOK_DECL, 'const hooks = __hooks;');
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
     new Function('globalThis', 'window', 'document', '__hooks', 'CustomEvent', source)(
       {}, dom.window, dom.window.document,
       { channel: () => (body: string) => realPosts.push(body), isTrusted: () => true },
@@ -520,7 +518,6 @@ describe('isolated-world broker channel detection (no hooks)', () => {
 
   function loadRealBroker(world: World): NonNullable<World['__ferryxWorld']> {
     const source = readFileSync(BROKER_PATH, 'utf8');
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
     const run = new Function('globalThis', 'window', 'document', source);
     const topWindow = new EventTarget() as EventTarget & { top?: unknown };
     topWindow.top = topWindow;

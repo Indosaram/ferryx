@@ -10,7 +10,6 @@ import {
 } from "./appearanceSettings";
 import { cycleAppearanceTheme } from "./appearanceCommands";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "./storageKeys";
-import type { ThemeDocumentV1 } from "./themeDocument";
 import { CURATED_THEMES, parseT3ThemeFile, themeDefinitionToDocument } from "./themePalettes";
 
 function memoryStorage(): Storage {

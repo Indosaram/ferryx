@@ -179,14 +179,18 @@ describe("MobileChatComponents & MobileChatMessage", () => {
     expect(container.textContent).toContain("Decline");
   });
 
-  it("stacks Approve and Decline as separate full-width 44px buttons with the safe choice emphasised", () => {
+  // ovis approval grammar: numbered rows of equal weight, each answerable with its digit.
+  it("stacks Approve and Decline as separate full-width 44px numbered rows", () => {
     render(<ApprovalActionCard description="Run rm -rf dist?" onAccept={() => {}} onDecline={() => {}} />);
     const approve = screen.getByTestId("approval-accept");
     const decline = screen.getByTestId("approval-decline");
     for (const button of [approve, decline]) expect(button).toHaveClass("min-h-11", "w-full");
-    expect(approve.parentElement).toHaveClass("flex-col", "gap-3");
-    expect(decline).toHaveClass("bg-chat-primary");
-    expect(approve).not.toHaveClass("bg-chat-primary");
+    expect(approve.parentElement).toHaveClass("flex-col");
+    expect(decline.parentElement).toBe(approve.parentElement);
+    expect(approve).toHaveAttribute("aria-keyshortcuts", "1");
+    expect(decline).toHaveAttribute("aria-keyshortcuts", "2");
+    expect(approve).toHaveTextContent(/^1Approve$/);
+    expect(decline).toHaveTextContent(/^2Decline$/);
     expect(screen.getByText("Needs your approval")).toBeInTheDocument();
   });
 
@@ -387,7 +391,9 @@ describe("MobileChatComponents & MobileChatMessage", () => {
     );
     const wrap = screen.getByRole("button", { name: "Wrap" });
     expect(wrap).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: "Copy code" })).toHaveClass("min-h-11");
+    // Icon-only 44px controls on a phone.
+    expect(screen.getByRole("button", { name: "Copy code" })).toHaveClass("size-11");
+    expect(wrap).toHaveClass("size-11");
     const lines = Array.from(container.querySelectorAll("code span.block"));
     expect(lines.map((line) => line.textContent)).toEqual(["+added", "-removed", " context"]);
     expect(lines[0]).toHaveClass("bg-status-success/15");
@@ -656,8 +662,11 @@ describe("MobileChatComponents & MobileChatMessage", () => {
     const codeCopyBtn = screen.getByRole("button", { name: "Copy code" });
     fireEvent.click(codeCopyBtn);
 
-    const failedLabel = await screen.findByText("Failed");
-    expect(failedLabel).toBeInTheDocument();
+    // The copy control is icon-only: the failure is read from the live status line and the
+    // button's name and tooltip, never left saying "Copy code".
+    const failedLabel = await screen.findByText("Couldn't copy the code");
+    expect(failedLabel).toHaveAttribute("role", "status");
     expect(codeCopyBtn).toHaveAttribute("aria-label", "Copy failed");
+    expect(codeCopyBtn).toHaveAttribute("title", "Copy failed");
   });
 });

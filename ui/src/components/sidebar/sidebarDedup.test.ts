@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RegisteredProject } from "../../lib/tauri";
 import type { SshHost } from "../../lib/sshHosts";
+import type { Worktree } from "../../lib/types";
 import type { RemoteHostState } from "../../state/remoteHostStore";
 import { deduplicateSidebarProjects, normalizeMachineToken, resolveSshHostToPairedHost } from "./sidebarDedup";
 import { buildSidebarModel } from "./sidebarModel";
@@ -46,6 +47,17 @@ const project = (workspaceId: string, repoRoot: string, target: StandaloneTarget
   gitRoot: repoRoot,
   gitCommonDir: `${repoRoot}/.git`,
   target,
+});
+
+const mainWorktree = (path: string, workspaceId: string): Worktree => ({
+  workspaceId,
+  path,
+  head: "abc123",
+  branch: "main",
+  bare: false,
+  detached: false,
+  locked: null,
+  prunable: null,
 });
 
 describe("sidebarDedup", () => {
@@ -170,8 +182,8 @@ describe("sidebarDedup", () => {
       activeProjectId: "ssh:a2e5",
       worktrees: [],
       inactiveProjectWorktrees: {
-        "daemon:5e8f": [{ path: "/Volumes/T9-Mac/project/ferryx", branch: "main", isMain: true, workspaceId: "daemon:5e8f" }],
-        "ssh:a2e5": [{ path: "/Volumes/T9-Mac/project/ferryx", branch: "main", isMain: true, workspaceId: "ssh:a2e5" }],
+        "daemon:5e8f": [mainWorktree("/Volumes/T9-Mac/project/ferryx", "daemon:5e8f")],
+        "ssh:a2e5": [mainWorktree("/Volumes/T9-Mac/project/ferryx", "ssh:a2e5")],
       },
       hosts: sshHosts,
       remoteState,

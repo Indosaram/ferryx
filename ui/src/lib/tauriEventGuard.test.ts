@@ -39,7 +39,7 @@ describe("installTauriEventUnlistenGuard", () => {
   it("handles WebKit TypeError wording without swallowing unrelated errors", () => {
     const fakeWindow = {
       __TAURI_EVENT_PLUGIN_INTERNALS__: {
-        unregisterListener(event: string) {
+        unregisterListener(event: string, _eventId: number) {
           if (event === "webkit") {
             throw new TypeError("undefined is not an object (evaluating 'listeners[eventId].handlerId')");
           }
