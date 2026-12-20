@@ -4,7 +4,6 @@ use ferryx_ptykeeper::rawlog::{
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use thiserror::Error;
@@ -736,26 +735,32 @@ impl BoundedBuffer {
         // Full reconstruction uses retained VT units; contiguous deltas and the
         // separately budgeted machine transport continue to use exact ring bytes.
         let retained_pending;
-        let (items, prefix): (Vec<(u64, Cow<'_, [u8]>)>, Vec<u8>) = if from_retained && full {
-            retained_pending = self.retained.pending();
-            let items = self.retained.records_with_pending(&retained_pending);
-            (items, self.retained.state_prelude())
-        } else {
-            (
-                self.records()
-                    .filter(|record| full || Some(record.seq) > after_sequence)
-                    .map(|record| (record.seq, Cow::Borrowed(record.bytes)))
-                    .collect(),
-                if full
-                    && self.bracketed_paste_enabled
-                    && !self.buffer_contains_active_bracketed_paste()
-                {
-                    b"\x1b[?2004h".to_vec()
-                } else {
-                    Vec::new()
-                },
-            )
-        };
+        let (items, prefix): (Vec<(u64, retained_history::RetainedPiece<'_>)>, Vec<u8>) =
+            if from_retained && full {
+                retained_pending = self.retained.pending();
+                let items = self.retained.records_with_pending(&retained_pending);
+                (items, self.retained.state_prelude())
+            } else {
+                (
+                    self.records()
+                        .filter(|record| full || Some(record.seq) > after_sequence)
+                        .map(|record| {
+                            (
+                                record.seq,
+                                retained_history::RetainedPiece::borrowed(record.bytes),
+                            )
+                        })
+                        .collect(),
+                    if full
+                        && self.bracketed_paste_enabled
+                        && !self.buffer_contains_active_bracketed_paste()
+                    {
+                        b"\x1b[?2004h".to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            };
 
         if items.is_empty() && prefix.is_empty() {
             let ranges = ledger
@@ -806,7 +811,9 @@ impl BoundedBuffer {
                     size = next_size;
                 }
             }
-            history.extend_from_slice(bytes);
+            // Decoded one piece at a time, so a full replay never holds every decompressed
+            // record beside the history it is building.
+            history.extend_from_slice(&bytes.bytes());
         }
         ranges.push(HistoryRange {
             cols: size.0,
@@ -4468,9 +4475,14 @@ mod tests {
 
         // 1 MiB of 8 KiB lines per publish: long lines, so the 64 MiB byte cap binds before the
         // retained line limit does. Each session publishes from its own thread, as live PTYs do.
-        let mut line = vec![b'x'; 8 * 1024 - 2];
-        line.extend_from_slice(b"\r\n");
-        let chunk = Bytes::from(line.repeat(MIB / line.len()));
+        // The lines are incompressible, so retained compression keeps them raw and the cap is
+        // charged byte for byte.
+        let mut lines = Vec::with_capacity(MIB);
+        for index in 0..MIB / (8 * 1024) {
+            lines.extend_from_slice(&incompressible_text(8 * 1024 - 2, index as u64 + 1));
+            lines.extend_from_slice(b"\r\n");
+        }
+        let chunk = Bytes::from(lines);
         std::thread::scope(|scope| {
             for id in &ids {
                 let (hub, chunk) = (&hub, chunk.clone());
@@ -4714,14 +4726,28 @@ mod tests {
         )
     }
 
+    /// Printable bytes with no repeats LZ4 can use, so retained compression keeps them raw and a
+    /// test that fills a budget is charged byte for byte, exactly as before compression.
+    fn incompressible_text(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b'!' + (state % 94) as u8
+            })
+            .collect()
+    }
+
     /// Publishes 64 KiB chunks until the session's retained history reaches its ceiling.
     fn fill_to_ceiling(hub: &TerminalOutputHub, session_id: &str) {
         let ceiling = hub.session_ceiling_bytes();
-        let payload = vec![b'h'; 64 * 1024];
         let mut written = 0;
-        while written + payload.len() <= ceiling {
-            hub.publish(session_id, payload.clone());
-            written += payload.len();
+        while written + 64 * 1024 <= ceiling {
+            let payload = incompressible_text(64 * 1024, written as u64);
+            hub.publish(session_id, payload);
+            written += 64 * 1024;
         }
     }
 

@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 
 use super::vt_state::TerminalStateRecorder;
 use super::vt_stream::{Pending, Unit, UnitKind, VtUnitSplitter};
@@ -20,6 +21,35 @@ pub const IMAGE_RETENTION_RATIO: usize = 16;
 /// Ceiling for one retained transmission. A larger image is never partially retained:
 /// the splitter discards the whole chain and resyncs at its terminator.
 pub const MAX_RETAINED_GROUP_BYTES: usize = 8 * 1024 * 1024;
+/// Finalized text records at least this long are LZ4-compressed; shorter ones cost more in
+/// codec framing than they save.
+pub const MIN_COMPRESS_RECORD_BYTES: usize = 512;
+/// Uncompressed text may stay resident up to this multiple of the (compressed) text budget, so a
+/// highly compressible flood cannot make `replay()` or a handover export materialize an unbounded
+/// buffer.
+pub const UNCOMPRESSED_TEXT_RATIO: usize = 4;
+/// `FERRYX_RETAINED_COMPRESSION=0` (or `false`) keeps every record raw, for rollback and A/B runs.
+pub const RETAINED_COMPRESSION_ENV: &str = "FERRYX_RETAINED_COMPRESSION";
+/// Smallest coalescing block once the text budget is large enough to afford it: under budget
+/// pressure `text_bytes / 64` shrinks toward records too small for LZ4 to find matches in.
+const MIN_SEALABLE_BLOCK_BYTES: usize = 2 * 1024;
+const MIN_SEALABLE_BLOCK_BUDGET: usize = 8 * 1024;
+
+/// Whether an environment value leaves retained compression on: only `0` and `false` disable it.
+pub fn retained_compression_from_env_value(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|value| value == "0" || value.eq_ignore_ascii_case("false"))
+}
+
+/// [`RETAINED_COMPRESSION_ENV`], read once per process.
+pub fn retained_compression_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var(RETAINED_COMPRESSION_ENV).ok();
+        retained_compression_from_env_value(value.as_deref())
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionBudget {
@@ -55,7 +85,12 @@ impl RetentionBudget {
     }
 
     fn text_block_bytes(&self) -> usize {
-        (self.text_bytes / 64).max(1)
+        let block = (self.text_bytes / 64).max(1);
+        if self.text_bytes >= MIN_SEALABLE_BLOCK_BUDGET {
+            block.max(MIN_SEALABLE_BLOCK_BYTES)
+        } else {
+            block
+        }
     }
 }
 
@@ -71,8 +106,12 @@ struct Record {
     /// Order of the last unit coalesced into this record; equal to `order` until one is.
     last_order: u64,
     sequence: u64,
+    /// The record's bytes: raw, or the LZ4 block (size-prepended) when `compressed`.
     bytes: Vec<u8>,
-    /// Newlines in `bytes`, so the line budget is evicted without rescanning. Images never
+    /// Length of the record's raw bytes, whichever form `bytes` holds.
+    raw_len: usize,
+    compressed: bool,
+    /// Newlines in the raw bytes, so the line budget is evicted without rescanning. Images never
     /// carry lines: their own budget bounds them.
     lines: usize,
     open: bool,
@@ -85,8 +124,12 @@ pub struct RetainedHistory {
     evicted_state: TerminalStateRecorder,
     text: VecDeque<Record>,
     images: VecDeque<Record>,
+    /// Resident text bytes (compressed where a record is), the figure the budget charges.
     text_bytes: usize,
+    /// Raw length of the retained text, bounded by [`UNCOMPRESSED_TEXT_RATIO`].
+    uncompressed_text_bytes: usize,
     text_lines: usize,
+    compress: bool,
     head_evicted: bool,
     image_bytes: usize,
     units: Vec<Unit>,
@@ -100,6 +143,12 @@ impl RetainedHistory {
     /// [`Self::new`] with the line cap chosen by the caller, so retention is bounded by the
     /// newest `text_lines` lines as well as by the byte budgets.
     pub fn with_text_line_cap(budget: RetentionBudget, text_lines: usize) -> Self {
+        Self::with_compression(budget, text_lines, retained_compression_enabled())
+    }
+
+    /// [`Self::with_text_line_cap`] with compression chosen by the caller instead of
+    /// [`RETAINED_COMPRESSION_ENV`], so raw-byte budget tests stay deterministic.
+    pub fn with_compression(budget: RetentionBudget, text_lines: usize, compress: bool) -> Self {
         Self {
             splitter: VtUnitSplitter::new(budget.max_unit_bytes(), budget.text_block_bytes()),
             budget,
@@ -108,7 +157,9 @@ impl RetainedHistory {
             text: VecDeque::new(),
             images: VecDeque::new(),
             text_bytes: 0,
+            uncompressed_text_bytes: 0,
             text_lines: 0,
+            compress,
             head_evicted: false,
             image_bytes: 0,
             units: Vec::new(),
@@ -172,9 +223,11 @@ impl RetainedHistory {
     pub fn replay(&self) -> Vec<u8> {
         let prelude = self.state_prelude();
         let pending = self.pending();
-        let mut body = Vec::with_capacity(self.len() + pending.bytes.len());
-        for (_, bytes) in self.records_with_pending(&pending) {
-            body.extend_from_slice(&bytes);
+        let mut body = Vec::with_capacity(
+            self.uncompressed_text_bytes + self.image_bytes + pending.bytes.len(),
+        );
+        for (_, piece) in self.records_with_pending(&pending) {
+            body.extend_from_slice(&piece.bytes());
         }
         // The prelude re-establishes attributes and is never a query, so cleaning runs on the
         // body alone and cannot disturb it. Cleaning here - at the replay boundary - leaves the
@@ -194,7 +247,12 @@ impl RetainedHistory {
         out
     }
 
-    pub fn records_with_pending<'a>(&'a self, pending: &'a Pending) -> Vec<(u64, Cow<'a, [u8]>)> {
+    /// Records and the in-flight prefix in stream order, as pieces decoded only when read, so a
+    /// caller that copies them out one at a time never holds every decompressed record at once.
+    pub fn records_with_pending<'a>(
+        &'a self,
+        pending: &'a Pending,
+    ) -> Vec<(u64, RetainedPiece<'a>)> {
         let mut records: Vec<_> = self
             .text
             .iter()
@@ -203,7 +261,7 @@ impl RetainedHistory {
                 (
                     record.order,
                     record.sequence,
-                    Cow::Borrowed(record.bytes.as_slice()),
+                    RetainedPiece(PieceSource::Record(record)),
                 )
             })
             .collect();
@@ -212,7 +270,7 @@ impl RetainedHistory {
             records.push((
                 next_order,
                 pending.sequence.unwrap_or(0),
-                Cow::Borrowed(&pending.bytes[..]),
+                RetainedPiece::borrowed(&pending.bytes),
             ));
         } else {
             for (index, &(start, order, sequence)) in pending.parts.iter().enumerate() {
@@ -221,7 +279,11 @@ impl RetainedHistory {
                     .get(index + 1)
                     .map_or(pending.bytes.len(), |part| part.0);
                 if start < end {
-                    records.push((order, sequence, Cow::Borrowed(&pending.bytes[start..end])));
+                    records.push((
+                        order,
+                        sequence,
+                        RetainedPiece::borrowed(&pending.bytes[start..end]),
+                    ));
                 }
             }
         }
@@ -247,12 +309,30 @@ impl RetainedHistory {
 
     /// Prevents text coalescing across a boundary whose sequence must stay addressable,
     /// which is what keeps resize segmentation exact after retention.
+    ///
+    /// Sealing finalizes the tail record: it never grows again, so it is compressed here (when
+    /// enabled and worth it) and its spare capacity released.
     pub fn seal(&mut self) {
-        if let Some(record) = self.text.back_mut() {
-            record.open = false;
-            // A closed record never grows again; see `retain_unit`.
-            record.bytes.shrink_to_fit();
+        let Some(record) = self.text.back_mut() else {
+            return;
+        };
+        let was_open = std::mem::replace(&mut record.open, false);
+        if was_open
+            && self.compress
+            && !record.compressed
+            && record.bytes.len() >= MIN_COMPRESS_RECORD_BYTES
+        {
+            let packed = lz4_flex::compress_prepend_size(&record.bytes);
+            // Incompressible output stays raw: the codec framing would only add bytes.
+            if packed.len() < record.bytes.len() {
+                self.text_bytes = self.text_bytes - record.bytes.len() + packed.len();
+                record.bytes = packed;
+                record.compressed = true;
+            }
         }
+        // The buffer was grown byte by byte by the splitter and by coalescing, which can leave up
+        // to its own length again as spare capacity; the budget charges `len`, so release it.
+        record.bytes.shrink_to_fit();
     }
 
     pub fn clear(&mut self) {
@@ -261,6 +341,7 @@ impl RetainedHistory {
         self.text.clear();
         self.images.clear();
         self.text_bytes = 0;
+        self.uncompressed_text_bytes = 0;
         self.text_lines = 0;
         self.head_evicted = false;
         self.image_bytes = 0;
@@ -293,8 +374,14 @@ impl RetainedHistory {
         self.len() + self.splitter.pending_len()
     }
 
+    /// Resident text bytes, compressed where a record is: what the scrollback budget charges.
     pub fn text_bytes(&self) -> usize {
         self.text_bytes
+    }
+
+    /// Raw length of the retained text, what a full replay materializes.
+    pub fn uncompressed_text_bytes(&self) -> usize {
+        self.uncompressed_text_bytes
     }
 
     /// Newlines currently retained in the text timeline.
@@ -343,7 +430,7 @@ impl RetainedHistory {
                 text.next()
             };
             if let Some(record) = record {
-                merged.push((record.sequence, Cow::Borrowed(record.bytes.as_slice())));
+                merged.push((record.sequence, record_bytes(record)));
             }
         }
         merged
@@ -360,11 +447,15 @@ impl RetainedHistory {
                 };
                 for (index, &(start, order, sequence)) in parts.iter().enumerate() {
                     let end = parts.get(index + 1).map_or(unit.bytes.len(), |part| part.0);
+                    // Image payloads are already compressed (PNG, base64 Kitty data), so they
+                    // are always kept raw.
                     self.images.push_back(Record {
                         order,
                         last_order: order,
                         sequence,
                         bytes: unit.bytes[start..end].to_vec(),
+                        raw_len: end - start,
+                        compressed: false,
                         lines: 0,
                         open: false,
                         image_group: Some(unit.order),
@@ -375,6 +466,7 @@ impl RetainedHistory {
             UnitKind::Text => {
                 let lines = unit.bytes.iter().filter(|byte| **byte == b'\n').count();
                 self.text_bytes += unit.bytes.len();
+                self.uncompressed_text_bytes += unit.bytes.len();
                 self.text_lines += lines;
                 let block_bytes = self.budget.text_block_bytes();
                 // Eviction drops whole records, so a record also stops growing at 1/64 of the
@@ -394,23 +486,24 @@ impl RetainedHistory {
                 if coalesce {
                     if let Some(record) = self.text.back_mut() {
                         record.bytes.extend_from_slice(&unit.bytes);
+                        record.raw_len += unit.bytes.len();
                         record.lines += lines;
                         record.last_order = unit.order;
                         return;
                     }
                 }
-                // Only the back record can still coalesce, so the one this unit follows is final.
-                // Its buffer was grown byte by byte by the splitter and by coalescing, which can
-                // leave up to its own length again as spare capacity; the budget charges `len`,
-                // so release the spare now or a full session holds up to twice its ceiling.
-                if let Some(previous) = self.text.back_mut() {
-                    previous.bytes.shrink_to_fit();
-                }
+                // Only the back record can still coalesce, so the one this unit follows is final:
+                // seal it, which compresses it and releases its spare capacity. Without this a
+                // continuous stream would leave every rolled-over block open and raw.
+                self.seal();
+                let raw_len = unit.bytes.len();
                 self.text.push_back(Record {
                     order: unit.order,
                     last_order: unit.order,
                     sequence: unit.sequence,
                     bytes: unit.bytes,
+                    raw_len,
+                    compressed: false,
                     lines,
                     open: true,
                     image_group: None,
@@ -420,29 +513,28 @@ impl RetainedHistory {
     }
 
     fn evict(&mut self) {
-        while self.text_bytes > self.budget.text_bytes {
-            match self.text.pop_front() {
-                Some(record) => {
-                    self.text_bytes -= record.bytes.len();
-                    self.text_lines -= record.lines;
-                    self.evicted_state.observe(&record.bytes);
-                    self.head_evicted = true;
-                }
-                None => break,
-            }
-        }
-        // Line budget beside the byte budgets: whole front records leave, the same shape the
-        // byte loop uses, so a short-line flood cannot pin an unbounded number of lines.
-        while self.text_lines > self.max_text_lines {
-            match self.text.pop_front() {
-                Some(record) => {
-                    self.text_bytes -= record.bytes.len();
-                    self.text_lines -= record.lines;
-                    self.evicted_state.observe(&record.bytes);
-                    self.head_evicted = true;
-                }
-                None => break,
-            }
+        // Three independent caps, each in its own unit, and whole front records leave until all
+        // hold: resident (compressed) bytes against the budget, lines against the line cap, so a
+        // short-line flood cannot pin an unbounded number of lines, and raw bytes against
+        // `UNCOMPRESSED_TEXT_RATIO` times the budget, so a compressible flood cannot make a
+        // replay or export materialize an unbounded buffer.
+        let uncompressed_cap = self
+            .budget
+            .text_bytes
+            .saturating_mul(UNCOMPRESSED_TEXT_RATIO);
+        while self.text_bytes > self.budget.text_bytes
+            || self.text_lines > self.max_text_lines
+            || self.uncompressed_text_bytes > uncompressed_cap
+        {
+            let Some(record) = self.text.pop_front() else {
+                break;
+            };
+            self.text_bytes -= record.bytes.len();
+            self.uncompressed_text_bytes -= record.raw_len;
+            self.text_lines -= record.lines;
+            // The prelude must see the bytes the terminal saw, never the codec's block.
+            self.evicted_state.observe(&record_bytes(&record));
+            self.head_evicted = true;
         }
         while self.image_bytes > self.budget.image_bytes {
             match self.images.pop_front() {
@@ -463,6 +555,77 @@ impl RetainedHistory {
                 }
                 None => break,
             }
+        }
+    }
+}
+
+/// One piece of a reconstruction: a retained record, read (and decompressed) only on demand, or a
+/// borrowed slice.
+pub struct RetainedPiece<'a>(PieceSource<'a>);
+
+enum PieceSource<'a> {
+    Record(&'a Record),
+    Slice(&'a [u8]),
+}
+
+impl<'a> RetainedPiece<'a> {
+    pub fn borrowed(bytes: &'a [u8]) -> Self {
+        Self(PieceSource::Slice(bytes))
+    }
+
+    /// Raw length, known without decoding.
+    pub fn len(&self) -> usize {
+        match self.0 {
+            PieceSource::Record(record) => record.raw_len,
+            PieceSource::Slice(bytes) => bytes.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The raw bytes, decompressed here when the record is stored compressed.
+    pub fn bytes(&self) -> Cow<'a, [u8]> {
+        match self.0 {
+            PieceSource::Record(record) => record_bytes(record),
+            PieceSource::Slice(bytes) => Cow::Borrowed(bytes),
+        }
+    }
+}
+
+/// A record's raw bytes: borrowed when stored raw (open tail, incompressible text, images),
+/// decompressed when stored compressed.
+///
+/// A payload that does not decode to its recorded length reads as empty rather than panicking or
+/// emitting garbage into a terminal; the declared size is checked first so a damaged prefix cannot
+/// drive a huge allocation.
+fn record_bytes(record: &Record) -> Cow<'_, [u8]> {
+    if !record.compressed {
+        return Cow::Borrowed(record.bytes.as_slice());
+    }
+    let declared = record
+        .bytes
+        .get(..4)
+        .and_then(|prefix| <[u8; 4]>::try_from(prefix).ok())
+        .map(|prefix| u32::from_le_bytes(prefix) as usize);
+    let decoded = if declared == Some(record.raw_len) {
+        lz4_flex::decompress_size_prepended(&record.bytes)
+            .ok()
+            .filter(|bytes| bytes.len() == record.raw_len)
+    } else {
+        None
+    };
+    match decoded {
+        Some(bytes) => Cow::Owned(bytes),
+        None => {
+            tracing::error!(
+                sequence = record.sequence,
+                raw_len = record.raw_len,
+                stored_len = record.bytes.len(),
+                "retained history record failed to decompress; dropping it from the reconstruction"
+            );
+            Cow::Owned(Vec::new())
         }
     }
 }
@@ -697,7 +860,13 @@ mod tests {
 
     #[test]
     fn closed_text_records_keep_no_spare_capacity() {
-        let mut retained = RetainedHistory::new(RetentionBudget::from_text_capacity(1024 * 1024));
+        // Compression off: this pins raw record lengths and capacities, which a compressed record
+        // would replace with its codec block.
+        let mut retained = RetainedHistory::with_compression(
+            RetentionBudget::from_text_capacity(1024 * 1024),
+            DEFAULT_TEXT_RETENTION_LINES,
+            false,
+        );
         // Runs and control sequences are appended a slice and a byte at a time, so each unit's
         // buffer grows past its length. Published chunks coalesce into one record until it
         // reaches the 16 KiB text block: six 3,000-byte chunks fill the first record.
@@ -1433,5 +1602,324 @@ mod tests {
         let replayed = retained.replay();
         assert!(replayed.windows(4).any(|w| w == b"\x1b[6n"));
         assert!(replayed.windows(7).any(|w| w == b"newest\r"));
+    }
+
+    /// Deterministic cargo/rustc-shaped output: coloured status lines, multi-line diagnostics,
+    /// test results and progress redraws, with varying crate names, versions and locations.
+    fn cargo_build_log(target: usize) -> Vec<u8> {
+        const CRATES: [&str; 16] = [
+            "serde",
+            "tokio",
+            "syn",
+            "quote",
+            "proc-macro2",
+            "libc",
+            "bytes",
+            "futures-util",
+            "hyper",
+            "axum",
+            "tracing",
+            "regex",
+            "memchr",
+            "parking_lot",
+            "smallvec",
+            "tauri",
+        ];
+        const FILES: [&str; 6] = [
+            "daemon/server",
+            "terminal/output_hub",
+            "ipc/stream",
+            "remote/gateway",
+            "worktree/naming",
+            "native_terminal/surface",
+        ];
+        let mut state: u32 = 0x9e37_79b9;
+        let mut next = |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % bound
+        };
+        let mut out = Vec::with_capacity(target + 1024);
+        let mut index = 0usize;
+        while out.len() < target {
+            let name = CRATES[next(16) as usize];
+            let line = match index % 8 {
+                0..=4 => format!(
+                    "\x1b[0m\x1b[1m\x1b[32m   Compiling\x1b[0m {name} v{}.{}.{}\r\n",
+                    next(3),
+                    next(40),
+                    next(20)
+                ),
+                5 => format!(
+                    "\x1b[0m\x1b[1m\x1b[33mwarning\x1b[0m\x1b[0m\x1b[1m: unused variable: \
+                     `{name}_{}`\x1b[0m\r\n\x1b[0m  \x1b[0m\x1b[0m\x1b[1m\x1b[38;5;12m--> \
+                     \x1b[0m\x1b[0msrc/{}.rs:{}:{}\x1b[0m\r\n\x1b[0m   \x1b[0m\x1b[0m\x1b[1m\
+                     \x1b[38;5;12m|\x1b[0m\r\n",
+                    next(100),
+                    FILES[next(6) as usize],
+                    next(2000),
+                    next(80)
+                ),
+                6 => format!(
+                    "test {}::tests::{name}_round_trips_case_{} ... \x1b[32mok\x1b[0m\r\n",
+                    FILES[next(6) as usize].replace('/', "::"),
+                    next(500)
+                ),
+                _ => format!(
+                    "\x1b[1m\x1b[36m    Building\x1b[0m [=======>     ] {}/{}: {name}\r",
+                    next(900),
+                    900
+                ),
+            };
+            out.extend_from_slice(line.as_bytes());
+            index += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn sealed_build_log_records_compress_at_least_three_times() {
+        // Given: 4 MiB of realistic coloured build output, all of it inside every cap.
+        let log = cargo_build_log(4 * 1024 * 1024);
+        let mut retained = RetainedHistory::with_compression(
+            RetentionBudget {
+                text_bytes: 8 * 1024 * 1024,
+                image_bytes: 4096,
+            },
+            usize::MAX,
+            true,
+        );
+        for (index, chunk) in log.chunks(4096).enumerate() {
+            retained.push(index as u64 + 1, chunk);
+        }
+
+        // Then: continuous output rolls over into sealed, compressed blocks without any explicit
+        // seal, and only the open tail stays raw.
+        let records: Vec<&Record> = retained.text.iter().collect();
+        let (tail, finalized) = records.split_last().expect("retained records");
+        assert!(tail.open && !tail.compressed, "the active tail stays raw");
+        assert!(
+            finalized.len() > 8,
+            "rollover produced {} blocks",
+            finalized.len()
+        );
+        assert!(finalized
+            .iter()
+            .all(|record| !record.open && record.compressed));
+
+        retained.seal();
+        assert_eq!(retained.uncompressed_text_bytes(), log.len());
+        assert!(!retained.head_evicted, "nothing may be evicted here");
+        assert!(
+            retained.text_bytes() * 3 <= log.len(),
+            "{} raw bytes stayed resident as {} bytes, under a 3x reduction",
+            log.len(),
+            retained.text_bytes()
+        );
+        assert!(retained
+            .records()
+            .iter()
+            .all(|(_, bytes)| matches!(bytes, Cow::Owned(_))));
+        assert_eq!(history(&retained), log);
+        assert_eq!(retained.replay(), log);
+    }
+
+    #[test]
+    fn evicting_compressed_records_keeps_replay_and_prelude_byte_exact() {
+        // Given: the same stream into a compressing and a raw history. The line cap binds and the
+        // byte budget never does, so both evict at exactly the same record boundaries.
+        let budget = RetentionBudget {
+            text_bytes: 64 * 1024 * 1024,
+            image_bytes: 4096,
+        };
+        let mut packed = RetainedHistory::with_compression(budget, 6400, true);
+        let mut raw = RetainedHistory::with_compression(budget, 6400, false);
+        let mut stream =
+            vec![b"\x1b[?2004h\x1b[?1h\x1b(0\x1b[1;4;38;5;196;48;2;10;20;30mstart\r\n".to_vec()];
+        for line in 0..20_000u32 {
+            let mut chunk = format!(
+                "line-{line:05} \x1b[3{}m{}\x1b[39m compiled ok\r\n",
+                line % 8,
+                "=".repeat((line % 40) as usize)
+            )
+            .into_bytes();
+            if line % 997 == 0 {
+                chunk.extend_from_slice(b"\x1b[1;38;5;45m\x1b)0\x1b[?7l\x1b[?25l");
+            }
+            stream.push(chunk);
+        }
+        for (index, chunk) in stream.iter().enumerate() {
+            packed.push(index as u64 + 1, chunk);
+            raw.push(index as u64 + 1, chunk);
+        }
+
+        // Then: compressed records were evicted, and the reconstruction is byte-identical.
+        assert!(packed.head_evicted && raw.head_evicted);
+        assert!(packed.text_lines() <= 6400);
+        assert!(packed.text.iter().any(|record| record.compressed));
+        assert!(packed.text_bytes() < raw.text_bytes());
+        assert_eq!(packed.text.len(), raw.text.len());
+        assert_eq!(packed.text_lines(), raw.text_lines());
+        assert_eq!(packed.uncompressed_text_bytes(), raw.text_bytes());
+        let prelude = packed.state_prelude();
+        assert_eq!(prelude, raw.state_prelude());
+        assert!(
+            prelude.windows(8).any(|w| w == b"\x1b[?2004h"),
+            "evicted modes must survive in the prelude: {:?}",
+            String::from_utf8_lossy(&prelude)
+        );
+        assert_eq!(packed.replay(), raw.replay());
+        assert_eq!(history(&packed), history(&raw));
+    }
+
+    #[test]
+    fn compressible_flood_is_bounded_by_all_three_caps() {
+        // Given: a tight budget and output that compresses to almost nothing.
+        let budget = RetentionBudget {
+            text_bytes: 64 * 1024,
+            image_bytes: 4096,
+        };
+        let mut retained =
+            RetainedHistory::with_compression(budget, DEFAULT_TEXT_RETENTION_LINES, true);
+        let chunk = "a".repeat(4096);
+        for sequence in 1..=1024u64 {
+            retained.push(sequence, chunk.as_bytes());
+        }
+
+        // Then: resident bytes, lines and raw bytes are each held to their own cap, and the raw
+        // cap is the one that binds, so a replay stays bounded.
+        let uncompressed_cap = UNCOMPRESSED_TEXT_RATIO * budget.text_bytes;
+        assert!(retained.head_evicted);
+        assert!(retained.text_bytes() <= budget.text_bytes);
+        assert!(retained.text_lines() <= retained.max_text_lines());
+        assert!(
+            retained.uncompressed_text_bytes() <= uncompressed_cap,
+            "{} raw bytes resident past the {uncompressed_cap}-byte cap",
+            retained.uncompressed_text_bytes()
+        );
+        assert!(
+            retained.uncompressed_text_bytes() > budget.text_bytes,
+            "compression must keep more raw history than the resident budget"
+        );
+        assert!(retained.text_bytes() * 8 < retained.uncompressed_text_bytes());
+        let replayed = retained.replay();
+        assert!(replayed.len() <= uncompressed_cap);
+        assert!(replayed.iter().all(|byte| *byte == b'a'));
+    }
+
+    #[test]
+    fn the_coalescing_block_keeps_a_sealable_floor_under_budget_pressure() {
+        assert_eq!(
+            RetentionBudget::from_text_capacity(4 * 1024).text_block_bytes(),
+            64
+        );
+        assert_eq!(
+            RetentionBudget::from_text_capacity(8 * 1024).text_block_bytes(),
+            2 * 1024
+        );
+        assert_eq!(
+            RetentionBudget::from_text_capacity(64 * 1024).text_block_bytes(),
+            2 * 1024
+        );
+        assert_eq!(
+            RetentionBudget::from_text_capacity(1024 * 1024).text_block_bytes(),
+            16 * 1024
+        );
+    }
+
+    #[test]
+    fn image_records_stay_raw_and_borrowed() {
+        let mut retained = RetainedHistory::with_compression(
+            RetentionBudget {
+                text_bytes: 256 * 1024,
+                image_bytes: 256 * 1024,
+            },
+            DEFAULT_TEXT_RETENTION_LINES,
+            true,
+        );
+        let text = "build output line\r\n".repeat(64);
+        let image = kitty(8192);
+        retained.push(1, text.as_bytes());
+        retained.push(2, &image);
+        retained.push(3, text.as_bytes());
+        retained.seal();
+
+        let records = retained.records();
+        assert_eq!(records.len(), 3);
+        assert!(
+            matches!(records[0].1, Cow::Owned(_)),
+            "sealed text is compressed"
+        );
+        match &records[1].1 {
+            Cow::Borrowed(bytes) => assert_eq!(*bytes, image.as_slice()),
+            Cow::Owned(_) => panic!("an image record must be stored raw"),
+        }
+        assert!(matches!(records[2].1, Cow::Owned(_)));
+        assert!(retained
+            .images
+            .iter()
+            .all(|record| !record.compressed && record.bytes.len() == record.raw_len));
+        assert_eq!(retained.image_bytes(), image.len());
+        assert_eq!(
+            history(&retained),
+            [text.as_bytes(), image.as_slice(), text.as_bytes()].concat()
+        );
+    }
+
+    #[test]
+    fn disabled_compression_stores_raw_borrowed_records() {
+        assert!(retained_compression_from_env_value(None));
+        assert!(retained_compression_from_env_value(Some("1")));
+        assert!(retained_compression_from_env_value(Some("true")));
+        assert!(!retained_compression_from_env_value(Some("0")));
+        assert!(!retained_compression_from_env_value(Some("false")));
+        assert!(!retained_compression_from_env_value(Some(" FALSE ")));
+
+        let mut retained = RetainedHistory::with_compression(
+            RetentionBudget::from_text_capacity(256 * 1024),
+            DEFAULT_TEXT_RETENTION_LINES,
+            false,
+        );
+        let chunk = "a".repeat(4096);
+        for sequence in 1..=16u64 {
+            retained.push(sequence, chunk.as_bytes());
+        }
+        retained.seal();
+
+        assert!(retained.text.len() > 1, "blocks rolled over");
+        assert!(retained.text.iter().all(|record| !record.compressed));
+        assert_eq!(retained.text_bytes(), 16 * chunk.len());
+        assert_eq!(retained.uncompressed_text_bytes(), retained.text_bytes());
+        assert!(retained
+            .records()
+            .iter()
+            .all(|(_, bytes)| matches!(bytes, Cow::Borrowed(_))));
+        assert_eq!(history(&retained), chunk.repeat(16).into_bytes());
+    }
+
+    #[test]
+    fn a_corrupted_compressed_record_reads_as_empty_without_panicking() {
+        let mut retained = RetainedHistory::with_compression(
+            RetentionBudget::from_text_capacity(256 * 1024),
+            DEFAULT_TEXT_RETENTION_LINES,
+            true,
+        );
+        retained.push(1, "x".repeat(4096).as_bytes());
+        retained.seal();
+        assert!(retained.text[0].compressed);
+
+        // A damaged size prefix is refused before any allocation it names.
+        retained.text[0].bytes[3] ^= 0xff;
+        let records = retained.records();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].1.is_empty());
+        assert!(retained.replay().is_empty());
+
+        // Evicting it observes nothing rather than panicking, and the accounting still drains.
+        retained.set_text_budget(0);
+        assert!(retained.text.is_empty());
+        assert_eq!(retained.text_bytes(), 0);
+        assert_eq!(retained.uncompressed_text_bytes(), 0);
     }
 }
