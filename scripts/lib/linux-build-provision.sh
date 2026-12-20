@@ -13,7 +13,7 @@ if [ -s /etc/resolv.conf ] && [ -n "$(tail -c 1 /etc/resolv.conf)" ]; then
   echo | $SUDO tee -a /etc/resolv.conf >/dev/null
 fi
 $SUDO apt-get update -qq
-$SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl git unzip xz-utils \
+$SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl git unzip xz-utils zstd \
   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
   libxdo-dev libasound2-dev protobuf-compiler clang libclang-dev \
   libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libva-dev libdrm-dev \
@@ -60,6 +60,11 @@ git clone --quiet "$1" "$work" && cd "$work"
 # (Do not rely on a branch name: the revision may be a raw SHA with no branch.)
 git checkout --quiet "$2" 2>/dev/null || { git fetch --quiet origin && git checkout --quiet "$2"; }
 git submodule update --init --recursive --quiet
+# Ghostty's zig packages, fetched up front so a Codeberg-hosted one comes from its GitHub mirror
+# where Codeberg refuses the box (Daytona's egress IPs get HTTP 429). Not fatal: zig fetches
+# whatever is missing itself and reports what it cannot reach.
+bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty ||
+  echo 'warning: zig package prefetch failed; the ghostty build will fetch them itself'
 bun install --frozen-lockfile
 bun install --cwd ui --frozen-lockfile
 # ui/dist is needed by tauri builds, not by cargo check/test. Keep a failure here

@@ -10,6 +10,10 @@
 # under the pinned hash as is. Those manifests and the root manifest of each unpacked package are
 # read (lazy dependencies included: all of ghostty's come to well under 100 MB), so the set is
 # fixed by the submodule revision and the result can be cached on it.
+#
+# Codeberg refuses some networks outright (Daytona's egress IPs get HTTP 429), so a package whose
+# Codeberg repository has a GitHub copy is fetched from that copy when Codeberg fails. A git
+# package is pinned by commit id, so the copy yields the same tree.
 set -euo pipefail
 
 root=${1:-src-tauri/vendor/ghostty}
@@ -26,23 +30,50 @@ pinned() {
     /^\.hash/ { if (url != "") print url, $2; url = "" }'
 }
 
-unpack() {
-  local url=$1 hash=$2 dl="$tmp/dl" x="$tmp/x" src
-  rm -rf "$dl" "$x"; mkdir -p "$x"
+# <Codeberg repository> <GitHub copy holding the same commits>, one per line.
+# Vexu/arocc is aro's home before it moved to ziglang/arocc on Codeberg.
+mirrors='https://codeberg.org/ziglang/arocc https://github.com/Vexu/arocc'
+
+# Prints the URL with its Codeberg repository replaced by the GitHub copy; fails without one.
+mirror_of() {
+  local url=$1 from to
+  while read -r from to; do
+    case "$url" in
+      *"$from" | *"$from"[#?/.]*) printf '%s%s%s\n' "${url%%"$from"*}" "$to" "${url#*"$from"}"; return 0 ;;
+    esac
+  done <<<"$mirrors"
+  return 1
+}
+
+# Downloads one package into the empty directory $x. Every step returns on failure: callers run
+# it as a condition, where set -e does not apply.
+fetch() {
+  local url=$1 x=$2 dl="$tmp/dl"
   case "$url" in
     git+*)
       local repo=${url#git+} commit
       commit=${repo##*#}; repo=${repo%%#*}; repo=${repo%%\?*}
-      git -C "$x" init -q
-      git -C "$x" fetch -q --depth 1 "$repo" "$commit"
-      git -C "$x" checkout -q FETCH_HEAD
-      rm -rf "$x/.git"
+      git -C "$x" init -q &&
+        git -C "$x" fetch -q --depth 1 "$repo" "$commit" &&
+        git -C "$x" checkout -q FETCH_HEAD &&
+        rm -rf "$x/.git"
       ;;
     *)
-      curl -fsSL --retry 3 --retry-all-errors -o "$dl" "$url"
-      tar -xf "$dl" -C "$x"
+      curl -fsSL --retry 3 --retry-all-errors -o "$dl" "$url" &&
+        tar -xf "$dl" -C "$x"
       ;;
   esac
+}
+
+unpack() {
+  local url=$1 hash=$2 x="$tmp/x" mirror src
+  rm -rf "$tmp/dl" "$x"; mkdir -p "$x"
+  if ! fetch "$url" "$x"; then
+    mirror=$(mirror_of "$url") || { echo "zig-prefetch: cannot fetch $url" >&2; return 1; }
+    echo "zig-prefetch: $url failed; fetching $mirror"
+    rm -rf "$tmp/dl" "$x"; mkdir -p "$x"
+    fetch "$mirror" "$x" || { echo "zig-prefetch: cannot fetch $mirror" >&2; return 1; }
+  fi
   # Zig strips a single top-level directory, as its own fetch does.
   src=$x
   if [ "$(ls -A "$x" | wc -l | tr -d ' ')" = 1 ] && [ -d "$x/$(ls -A "$x")" ]; then src="$x/$(ls -A "$x")"; fi
