@@ -44,19 +44,12 @@ import { Toaster, toast } from "./components/ui/sonner";
 import { cn } from "./lib/cn";
 import {
   loadActivityMode,
-  loadCollapsedProjects,
   loadWorktreeOrder,
-  persistCollapsedProjects,
-  persistWorktreeOrder,
   saveActivityMode,
   type ActivityMode,
 } from "./lib/sidebarPersistence";
 import { deduplicateSidebarProjects } from "./components/sidebar/sidebarDedup";
-import {
-  applyProjectPromotion,
-  findPromotableSshProjects,
-  hasLiveWorkspaceSessions,
-} from "./lib/projectPromotion";
+import { liveSshWorkspaceKey, useSshProjectPromotion } from "./state/sshProjectPromotion";
 import { Button } from "./components/ui/button";
 import { copyTextToClipboard } from "./lib/clipboard";
 import { cycleAppearanceTheme, openAppearanceSurface } from "./lib/appearanceCommands";
@@ -1534,43 +1527,23 @@ function FocusedTerminalPublisher({
   return null;
 }
 
-function computeLiveSshWorkspaceKey(
-  localProjects: readonly RegisteredProject[],
-  activeWorkspaceId: string,
-  activeState: WorkspaceState | null,
-  parkedSnapshots: ReadonlyArray<readonly [string, WorkspaceState]>,
-): string {
-  const parkedById = new Map<string, WorkspaceState>(parkedSnapshots);
-  const liveIds: string[] = [];
-  for (const project of localProjects) {
-    if (project.target?.kind !== "ssh") continue;
-    const wsState = project.workspaceId === activeWorkspaceId
-      ? activeState
-      : (parkedById.get(project.workspaceId) ?? getWorkspaceSnapshot(project.workspaceId));
-    if (hasLiveWorkspaceSessions(wsState?.sessions)) {
-      liveIds.push(project.workspaceId);
-    }
-  }
-  liveIds.sort();
-  return liveIds.join("\0");
-}
-
 function LiveSshSessionObserver({
   activity,
   state,
   localProjects,
-  activeWorkspaceId,
   onLiveKeyChange,
 }: {
   activity: WorkspaceActivitySource;
   state: WorkspaceState;
   localProjects: readonly RegisteredProject[];
-  activeWorkspaceId: string;
   onLiveKeyChange: (key: string) => void;
 }): null {
   const liveKey = useWorkspaceActivity(
     activity,
-    (views) => computeLiveSshWorkspaceKey(localProjects, activeWorkspaceId, liveStateOf(views, state), views.parkedSnapshots),
+    (views) => {
+      const live = liveStateOf(views, state);
+      return liveSshWorkspaceKey(localProjects, live.workspaceId, live, views.parkedSnapshots);
+    },
     Object.is,
   );
   useEffect(() => {
@@ -1801,7 +1774,7 @@ function WorkspaceApp({
   sshHostsRef.current = sshHosts;
   const remoteHostState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const [liveSshKey, setLiveSshKey] = useState<string>(() =>
-    computeLiveSshWorkspaceKey(initialProjects, initialActiveProjectId, null, listWorkspaceSnapshots()),
+    liveSshWorkspaceKey(initialProjects, initialActiveProjectId, null, listWorkspaceSnapshots()),
   );
   const liveSshWorkspaceIds = useMemo<ReadonlySet<string>>(
     () => new Set(liveSshKey ? liveSshKey.split("\0") : []),
@@ -1825,50 +1798,6 @@ function WorkspaceApp({
   publishedProjects.current = projects;
   useEffect(() => () => releaseEffectiveProjects(publishedProjects.current), []);
   const [activeProjectId, setActiveProjectId] = useState(initialActiveProjectId);
-
-  // Auto-promote duplicate ssh:* projects to their paired daemon:* once no live PTYs remain.
-  useEffect(() => {
-    const { remaps } = findPromotableSshProjects(
-      localProjects,
-      projects,
-      sshHosts,
-      remoteHostState,
-      liveSshWorkspaceIds,
-    );
-    if (remaps.size === 0) return;
-    const currentCollapsed = loadCollapsedProjects() ?? new Set<string>();
-    const currentWorktreeOrder = loadWorktreeOrder();
-    const promoted = applyProjectPromotion(
-      {
-        localProjects,
-        activeProjectId,
-        worktreeOrder: currentWorktreeOrder,
-        collapsedGroupIds: currentCollapsed,
-      },
-      remaps,
-    );
-    if (!promoted.changed) return;
-    if (promoted.localProjects.length !== localProjects.length) {
-      setLocalProjects(promoted.localProjects);
-      persistProjects(promoted.localProjects);
-    }
-    if (promoted.activeProjectId !== activeProjectId) {
-      setActiveProjectId(promoted.activeProjectId);
-      persistActiveProjectId(promoted.activeProjectId);
-    }
-    if (promoted.worktreeOrder !== currentWorktreeOrder) {
-      persistWorktreeOrder(promoted.worktreeOrder);
-    }
-    const collapsedChanged =
-      promoted.collapsedGroupIds.size !== currentCollapsed.size ||
-      [...promoted.collapsedGroupIds].some((id) => !currentCollapsed.has(id));
-    if (collapsedChanged) {
-      persistCollapsedProjects(promoted.collapsedGroupIds);
-    }
-    for (const sshId of remaps.keys()) {
-      clearWorkspaceSnapshot(sshId);
-    }
-  }, [localProjects, projects, sshHosts, remoteHostState, liveSshWorkspaceIds, activeProjectId]);
   // Daemon membership names only projects resolved on this machine: never a peer's entry or a
   // placeholder, and nothing at all until the document has been resolved once.
   const membershipProjects = accountProjects.active ? accountProjects.ownProjects : localProjects;
@@ -2123,6 +2052,17 @@ function WorkspaceApp({
       return live.workspaceId === renderedStateRef.current.workspaceId ? live : renderedStateRef.current;
     },
   }), [activity]);
+  useSshProjectPromotion({
+    localProjects,
+    projects,
+    sshHosts,
+    remoteState: remoteHostState,
+    liveSshWorkspaceIds,
+    activeProjectId,
+    currentState: () => stateRef.current,
+    setLocalProjects,
+    setActiveProjectId,
+  });
 
   const markTabUnreadRef = useRef(markTabUnread);
   markTabUnreadRef.current = markTabUnread;
@@ -7698,7 +7638,6 @@ function WorkspaceApp({
         activity={activity}
         state={state}
         localProjects={localProjects}
-        activeWorkspaceId={activeProject.workspaceId}
         onLiveKeyChange={setLiveSshKey}
       />
       <DesktopSidebarPublisher

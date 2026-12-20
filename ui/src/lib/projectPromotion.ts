@@ -12,8 +12,33 @@ const LIVE_TERMINAL_LIFECYCLES: ReadonlySet<TerminalLifecycle> = new Set([
   "running",
 ]);
 
-export function normalizePromotionRoot(path: string): string {
-  return path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+const pairedRootKey = (hostId: string, repoRoot: string) =>
+  `${hostId}\0${repoRoot.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()}`;
+
+/**
+ * The one rule every consumer shares: the `daemon:*` project in `projects` that an `ssh:*`
+ * project duplicates, meaning its SSH host resolves to that paired machine and both name the same
+ * root. Undefined for every other project.
+ */
+export function pairedDuplicateMatcher(
+  projects: readonly RegisteredProject[],
+  hosts: readonly SidebarHost[],
+  remoteState: RemoteHostState,
+): (project: RegisteredProject) => string | undefined {
+  const sshToPaired = resolveSshHostToPairedHost(hosts, remoteState);
+  const pairedByRoot = new Map<string, string>();
+  if (sshToPaired.size > 0) {
+    for (const project of projects) {
+      if (project.target?.kind !== "pairedDaemon") continue;
+      const key = pairedRootKey(project.target.hostId, project.repoRoot);
+      if (!pairedByRoot.has(key)) pairedByRoot.set(key, project.workspaceId);
+    }
+  }
+  return (project) => {
+    if (project.target?.kind !== "ssh" || pairedByRoot.size === 0) return undefined;
+    const pairedHostId = sshToPaired.get(project.target.hostId);
+    return pairedHostId ? pairedByRoot.get(pairedRootKey(pairedHostId, project.repoRoot)) : undefined;
+  };
 }
 
 /**
@@ -53,33 +78,10 @@ export function findPromotableSshProjects(
 ): PromotionPlan {
   const remaps = new Map<string, string>();
   const holdoverSshIds = new Set<string>();
-
-  const sshToPaired = resolveSshHostToPairedHost(hosts, remoteState);
-  if (sshToPaired.size === 0) {
-    return { remaps, holdoverSshIds };
-  }
-
-  const pairedByRoot = new Map<string, string>();
-  for (const project of targetProjects) {
-    if (project.target?.kind !== "pairedDaemon") continue;
-    const key = `${project.target.hostId}\0${normalizePromotionRoot(project.repoRoot)}`;
-    if (!pairedByRoot.has(key)) {
-      pairedByRoot.set(key, project.workspaceId);
-    }
-  }
-  if (pairedByRoot.size === 0) {
-    return { remaps, holdoverSshIds };
-  }
-
+  const duplicateOf = pairedDuplicateMatcher(targetProjects, hosts, remoteState);
   for (const project of localProjects) {
-    if (project.target?.kind !== "ssh") continue;
-    const pairedHostId = sshToPaired.get(project.target.hostId);
-    if (!pairedHostId) continue;
-    const daemonWorkspaceId = pairedByRoot.get(
-      `${pairedHostId}\0${normalizePromotionRoot(project.repoRoot)}`,
-    );
-    if (!daemonWorkspaceId || daemonWorkspaceId === project.workspaceId) continue;
-
+    const daemonWorkspaceId = duplicateOf(project);
+    if (!daemonWorkspaceId) continue;
     if (liveSshWorkspaceIds.has(project.workspaceId)) {
       holdoverSshIds.add(project.workspaceId);
     } else {
@@ -102,7 +104,7 @@ export type ProjectPromotionResult = {
   readonly localProjects: RegisteredProject[];
   readonly activeProjectId: string;
   readonly worktreeOrder: WorktreeOrder;
-  readonly collapsedGroupIds: Set<string>;
+  readonly collapsedGroupIds: ReadonlySet<string>;
 };
 
 function remapEntryId(entry: string, remaps: ReadonlyMap<string, string>): string {
@@ -165,7 +167,7 @@ export function applyProjectPromotion(
       localProjects: [...state.localProjects],
       activeProjectId: state.activeProjectId,
       worktreeOrder: state.worktreeOrder,
-      collapsedGroupIds: new Set(state.collapsedGroupIds),
+      collapsedGroupIds: state.collapsedGroupIds,
     };
   }
 
@@ -212,6 +214,6 @@ export function applyProjectPromotion(
     localProjects: nextLocalProjects,
     activeProjectId: nextActiveProjectId,
     worktreeOrder: worktreeOrderChanged ? nextWorktreeOrder : state.worktreeOrder,
-    collapsedGroupIds: nextCollapsed,
+    collapsedGroupIds: collapsedChanged ? nextCollapsed : state.collapsedGroupIds,
   };
 }

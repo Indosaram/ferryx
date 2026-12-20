@@ -26,8 +26,7 @@ import {
 } from "./accountSidebarSync";
 import { releaseAccountSidebarView, setAccountSidebarView, type AccountSidebarView } from "./accountSidebarView";
 import { ACCOUNT_PLACEHOLDER_PREFIX, isAccountPlaceholderWorkspaceId } from "./effectiveProjects";
-import { resolveSshHostToPairedHost } from "./machineGroups";
-import { normalizePromotionRoot } from "./projectPromotion";
+import { pairedDuplicateMatcher } from "./projectPromotion";
 import { useSshHosts } from "./sshHosts";
 import {
   parseSessionsKeptOnRemove,
@@ -352,21 +351,12 @@ export function useAccountProjects(
     // for a key, and an SSH row whose mapping is not known yet. A paired row whose key is not
     // decided is not shown: its host is not listed, and it may have been removed elsewhere.
     const waiting = new Set(unkeyed);
-    const sshToPaired = resolveSshHostToPairedHost(sshHosts, remoteState);
-    const pairedRoots = new Set<string>();
-    for (const project of projects) {
-      if (project.target?.kind === "pairedDaemon") {
-        pairedRoots.add(`${project.target.hostId}\0${normalizePromotionRoot(project.repoRoot)}`);
-      }
-    }
+    const duplicateOf = pairedDuplicateMatcher(projects, sshHosts, remoteState);
     for (const project of localProjects) {
       if (keyByWorkspaceId.has(project.workspaceId)) continue;
-      if (project.target?.kind === "ssh" && !liveSshWorkspaceIds?.has(project.workspaceId)) {
-        const pairedHostId = sshToPaired.get(project.target.hostId);
-        if (pairedHostId && pairedRoots.has(`${pairedHostId}\0${normalizePromotionRoot(project.repoRoot)}`)) {
-          continue;
-        }
-      }
+      // An SSH row of a paired machine whose project is listed above folds into it
+      // (`useSshProjectPromotion`); only a live PTY keeps it shown until that session ends.
+      if (!liveSshWorkspaceIds?.has(project.workspaceId) && duplicateOf(project) !== undefined) continue;
       const key = localKeyOf(project);
       const shown = key === null || waiting.has(project.workspaceId) ||
         (key === undefined && project.target?.kind !== "pairedDaemon");

@@ -1,5 +1,5 @@
 import { act, cleanup, render } from "@testing-library/react";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { RegisteredProject } from "./lib/tauri";
 import type { SshHost } from "./lib/sshHosts";
@@ -8,16 +8,11 @@ import type { RemoteHostState } from "./state/remoteHostStore";
 import type { WorkspaceState } from "./state/workspaceStore";
 import {
   clearWorkspaceSnapshot,
-  getWorkspaceSnapshot,
   listWorkspaceSnapshots,
   setWorkspaceSnapshot,
   subscribeWorkspaceSnapshots,
 } from "./state/workspaceSnapshotCache";
-import {
-  applyProjectPromotion,
-  findPromotableSshProjects,
-  hasLiveWorkspaceSessions,
-} from "./lib/projectPromotion";
+import { liveSshWorkspaceKey, useSshProjectPromotion } from "./state/sshProjectPromotion";
 import { buildSidebarModel } from "./components/sidebar/sidebarModel";
 import { listShortcutWorktrees } from "./state/shortcutLadder";
 import {
@@ -94,8 +89,7 @@ function makeSnapshot(workspaceId: string, lifecycle?: TerminalLifecycle): Works
 }
 
 /**
- * Exercises the exact reactive promotion + snapshot-subscription + stable-key memoization
- * contract wired in App.tsx without mounting full native Tauri shells.
+ * Mounts the promotion hook App.tsx uses, fed by the same live-PTY key, without the native shell.
  */
 function PromotionHarness({
   initialLocalProjects,
@@ -114,24 +108,17 @@ function PromotionHarness({
     promotionRuns: number;
   }) => void;
 }) {
-  const [localProjects, setLocalProjects] = useState(initialLocalProjects);
+  const [localProjects, setLocalProjectsState] = useState(initialLocalProjects);
   const [activeProjectId, setActiveProjectId] = useState(initialActiveProjectId);
   const [promotionRuns, setPromotionRuns] = useState(0);
+  const setLocalProjects = useCallback((next: RegisteredProject[]) => {
+    setPromotionRuns((n) => n + 1);
+    setLocalProjectsState(next);
+  }, []);
 
   const liveSshKey = useSyncExternalStore(
     subscribeWorkspaceSnapshots,
-    () => {
-      const ids: string[] = [];
-      for (const project of localProjects) {
-        if (project.target?.kind !== "ssh") continue;
-        const snap = getWorkspaceSnapshot(project.workspaceId);
-        if (hasLiveWorkspaceSessions(snap?.sessions)) {
-          ids.push(project.workspaceId);
-        }
-      }
-      ids.sort();
-      return ids.join("\0");
-    },
+    () => liveSshWorkspaceKey(localProjects, undefined, null, listWorkspaceSnapshots()),
   );
   const liveSshWorkspaceIds = useMemo<ReadonlySet<string>>(
     () => new Set(liveSshKey ? liveSshKey.split("\0") : []),
@@ -139,49 +126,17 @@ function PromotionHarness({
   );
   const effectiveProjects = accountProjectsOverride ?? localProjects;
 
-  useEffect(() => {
-    const { remaps } = findPromotableSshProjects(
-      localProjects,
-      effectiveProjects,
-      sshHosts,
-      remoteState,
-      liveSshWorkspaceIds,
-    );
-    if (remaps.size === 0) return;
-    const currentCollapsed = loadCollapsedProjects() ?? new Set<string>();
-    const currentWorktreeOrder = loadWorktreeOrder();
-    const promoted = applyProjectPromotion(
-      {
-        localProjects,
-        activeProjectId,
-        worktreeOrder: currentWorktreeOrder,
-        collapsedGroupIds: currentCollapsed,
-      },
-      remaps,
-    );
-    if (!promoted.changed) return;
-    setPromotionRuns((n) => n + 1);
-    if (promoted.localProjects.length !== localProjects.length) {
-      setLocalProjects(promoted.localProjects);
-      persistProjects(promoted.localProjects);
-    }
-    if (promoted.activeProjectId !== activeProjectId) {
-      setActiveProjectId(promoted.activeProjectId);
-      persistActiveProjectId(promoted.activeProjectId);
-    }
-    if (promoted.worktreeOrder !== currentWorktreeOrder) {
-      persistWorktreeOrder(promoted.worktreeOrder);
-    }
-    const collapsedChanged =
-      promoted.collapsedGroupIds.size !== currentCollapsed.size ||
-      [...promoted.collapsedGroupIds].some((id) => !currentCollapsed.has(id));
-    if (collapsedChanged) {
-      persistCollapsedProjects(promoted.collapsedGroupIds);
-    }
-    for (const sshId of remaps.keys()) {
-      clearWorkspaceSnapshot(sshId);
-    }
-  }, [localProjects, effectiveProjects, liveSshWorkspaceIds, activeProjectId]);
+  useSshProjectPromotion({
+    localProjects,
+    projects: effectiveProjects,
+    sshHosts,
+    remoteState,
+    liveSshWorkspaceIds,
+    activeProjectId,
+    currentState: () => null,
+    setLocalProjects,
+    setActiveProjectId,
+  });
 
   onState({ localProjects, effectiveProjects, activeProjectId, liveSshWorkspaceIds, promotionRuns });
   return null;

@@ -234,8 +234,10 @@ it("handles a paired machine with undefined generation cleanly without false cre
     );
   });
   expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
+  // The desktop store marks a host without a generation as not yet paired, so the form reports
+  // the pairing state rather than a credential change.
   const alert = screen.getByRole("alert");
-  expect(alert).toHaveTextContent(/Upgrade the desktop and daemon|still pairing/i);
+  expect(alert).toHaveTextContent(/still pairing/i);
   expect(alert).not.toHaveTextContent(/Machine credentials changed/i);
   expect(screen.getByTestId("add-project-confirm-paired")).toBeDisabled();
 });

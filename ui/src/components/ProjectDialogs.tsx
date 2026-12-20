@@ -199,10 +199,11 @@ export function AddProjectDialog({
         // Previously selected host was deleted or disabled: clear selection and require explicit choice.
         return "";
       }
-      // Initial auto-selection: prefer unpaired SSH hosts so paired machines are not auto-hijacked
+      // Initial auto-selection picks only an unpaired machine: a paired one is chosen explicitly,
+      // and choosing it opens the paired form.
       if (!hasHadSelectionRef.current) {
         hasHadSelectionRef.current = true;
-        return (unpairedEnabledHosts[0] ?? enabledHosts[0]).id;
+        return unpairedEnabledHosts[0]?.id ?? "";
       }
       return "";
     });
@@ -399,6 +400,7 @@ export function AddProjectDialog({
             ? handleDismiss
             : () => {
                 setRedirectedPairedHostId(null);
+                setSelectedHostId((current) => (sshToPaired.has(current) ? "" : current));
                 setStep("choose-location");
               }
         }
