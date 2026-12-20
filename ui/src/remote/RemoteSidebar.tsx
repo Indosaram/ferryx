@@ -2,7 +2,7 @@
 // model that machine's desktop published. The remote adds only what the desktop cannot know:
 // which groups this browser folded and which row is being attached right now.
 import { isTauri } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle, Trash2 } from "lucide-react";
+import { ChevronRight, Eye, GitBranch, LoaderCircle } from "lucide-react";
 import { useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
 import { SidebarHoverCardProvider, sidebarActivityLabel, useSidebarHoverCardTrigger } from "../components/sidebar/SidebarHoverCard";
 
