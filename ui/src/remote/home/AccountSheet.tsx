@@ -1,6 +1,6 @@
 // The Account sheet: who is signed in, Sign out, and permanent account deletion behind a
 // typed-email confirmation. The server compares the email; this screen only reports its answer.
-import { LogOut, Trash2, UserRound } from "lucide-react";
+import { LogOut, Palette, Trash2, UserRound } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import { AccountSessionError } from "../accountSession";
@@ -44,6 +44,7 @@ export type AccountSheetProps = {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly email: string | null;
+  readonly onOpenAppearance?: () => void;
   readonly onSignOut: () => void;
   /** Calls deleteAccount; resolves on success and throws the structured error otherwise. */
   readonly onDelete: (confirmEmail: string) => Promise<void>;
@@ -53,7 +54,7 @@ export type AccountSheetProps = {
   readonly initialStep?: "summary" | "confirm";
 };
 
-export function AccountSheet({ open, onOpenChange, email, onSignOut, onDelete, onDeleted, initialStep = "summary" }: AccountSheetProps) {
+export function AccountSheet({ open, onOpenChange, email, onOpenAppearance, onSignOut, onDelete, onDeleted, initialStep = "summary" }: AccountSheetProps) {
   const [step, setStep] = useState<"summary" | "confirm">(initialStep);
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
@@ -118,6 +119,17 @@ export function AccountSheet({ open, onOpenChange, email, onSignOut, onDelete, o
               <span data-testid="account-email" className="block break-all text-base text-chat-foreground">{email ?? "Email unavailable on this device"}</span>
             </span>
           </div>
+          {onOpenAppearance ? (
+            <MobileSheetItem
+              icon={Palette}
+              label="Theme"
+              testId="account-open-appearance"
+              onSelect={() => {
+                onOpenChange(false);
+                onOpenAppearance();
+              }}
+            />
+          ) : null}
           <MobileSheetItem
             icon={LogOut}
             label="Sign out"

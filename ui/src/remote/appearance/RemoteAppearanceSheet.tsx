@@ -32,7 +32,7 @@ export function RemoteAppearanceButton({ open, onOpen }: { open: boolean; onOpen
   );
 }
 
-function AppearanceControls({ importOpen, setImportOpen }: { importOpen: boolean; setImportOpen: (open: boolean) => void }) {
+function AppearanceControls({ importOpen, setImportOpen, compact = false }: { importOpen: boolean; setImportOpen: (open: boolean) => void; compact?: boolean }) {
   const { settings, invalidThemes, updateSettings, resetSettings } = useAppearanceSettings();
   const publishedThemes = usePublishedEnvironmentThemes();
 
@@ -74,8 +74,12 @@ function AppearanceControls({ importOpen, setImportOpen }: { importOpen: boolean
         </select>
       </label>
 
-      <button type="button" className={CONTROL} onClick={() => cycleAppearanceTheme(settings, updateSettings)}>Cycle theme</button>
-      <button type="button" className={CONTROL} onClick={() => { clearThemeDraftPreview(); resetSettings(); }}>Reset to default theme</button>
+      {compact ? null : (
+        <>
+          <button type="button" className={CONTROL} onClick={() => cycleAppearanceTheme(settings, updateSettings)}>Cycle theme</button>
+          <button type="button" className={CONTROL} onClick={() => { clearThemeDraftPreview(); resetSettings(); }}>Reset to default theme</button>
+        </>
+      )}
 
       <section aria-label="Curated T3 Code themes" className="space-y-1.5">
         <h3 className="text-sm text-chat-foreground">Curated T3 Code themes</h3>
@@ -100,9 +104,13 @@ function AppearanceControls({ importOpen, setImportOpen }: { importOpen: boolean
         </section>
       ) : null}
 
-      <T3ThemeStoreSection activeThemeId={settings.activeCustomThemeId} installedIds={existingIds} onInstallThemes={installThemes} />
-      <button type="button" className={CONTROL} aria-haspopup="dialog" onClick={() => setImportOpen(true)}>Import T3 / VS Code</button>
-      <ThemeImportDialog open={importOpen} onOpenChange={setImportOpen} existingIds={existingIds} onImport={(doc) => installThemes([doc])} />
+      {compact ? null : (
+        <>
+          <T3ThemeStoreSection activeThemeId={settings.activeCustomThemeId} installedIds={existingIds} onInstallThemes={installThemes} />
+          <button type="button" className={CONTROL} aria-haspopup="dialog" onClick={() => setImportOpen(true)}>Import T3 / VS Code</button>
+          <ThemeImportDialog open={importOpen} onOpenChange={setImportOpen} existingIds={existingIds} onImport={(doc) => installThemes([doc])} />
+        </>
+      )}
 
       {settings.legacyCssDropped ? (
         <div role="status" className="space-y-2 text-sm text-chat-foreground">
@@ -120,14 +128,14 @@ function AppearanceControls({ importOpen, setImportOpen }: { importOpen: boolean
   );
 }
 
-export function RemoteAppearanceSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+export function RemoteAppearanceSheet({ open, onOpenChange, compact = false }: { open: boolean; onOpenChange: (open: boolean) => void; compact?: boolean }) {
   const [importOpen, setImportOpen] = useState(false);
   return (
     <MobileSheet open={open} onOpenChange={(next) => {
       // The portalled import dialog owns Escape while it is open.
       if (!importOpen) onOpenChange(next);
     }} title="Appearance" ariaLabel="Appearance" testId="remote-appearance-sheet">
-      {open ? <AppearanceControls importOpen={importOpen} setImportOpen={setImportOpen} /> : null}
+      {open ? <AppearanceControls importOpen={importOpen} setImportOpen={setImportOpen} compact={compact} /> : null}
     </MobileSheet>
   );
 }

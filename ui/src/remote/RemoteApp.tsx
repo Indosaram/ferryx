@@ -8694,7 +8694,6 @@ export const RemoteHostConnection: React.FC<{
                 ...accountDiscovery.machines.map((machine) => accountDiscovery.retryMachine(machine.machineId)),
               ]),
             onOpenAccount: () => setAccountSheetOpen(true),
-            onOpenAppearance: () => setAppearanceOpen(true),
             resume: phoneResume,
             notices: phoneLeaseNotices,
             suppressSetupCard: panelHostId === null && setupHost.kind === "none" && phoneLeaseNotices.length > 0,
@@ -8866,7 +8865,7 @@ export const RemoteHostConnection: React.FC<{
           {/* The phone row has no room beside the top bar's own actions (at 390px they pushed the view
               switch and More actions out of reach); these live in the overflow sheet instead, and stay
               here only while the top bar hides its controls. */}
-          {accountPreselection ? (
+          {accountPreselection && desktopSidebar ? (
             <>
               <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
               <button type="button" onClick={() => setChatPreferencesOpen(true)} className="min-h-11 shrink-0 rounded px-2 text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">Chat preferences</button>
@@ -9131,7 +9130,7 @@ export const RemoteHostConnection: React.FC<{
               {/* On phones, empty-state agent launchers live inside MobileChatWorkspace's hero
                   instead of stacking a second top bar; keep this strip on desktop, on structured
                   errors, or when a plain shell already has chat messages. */}
-              {supportsRemoteStructured && (desktopSidebar || chatStructuredError !== null || (chatTranscript.length > 0 && !normalizedChatProvider && !chatStructuredMode)) ? (
+              {supportsRemoteStructured && desktopSidebar ? (
                 <div className="flex min-h-11 items-center justify-between gap-2 border-b border-chat-border bg-chat-surface px-3 py-1.5 text-xs text-chat-foreground-secondary">
                   <span className="min-w-0 truncate">
                     {chatStructuredMode && chatStructuredSessionId
@@ -9180,6 +9179,11 @@ export const RemoteHostConnection: React.FC<{
                       </button>
                     )}
                   </div>
+                </div>
+              ) : null}
+              {!desktopSidebar && chatStructuredError ? (
+                <div role="alert" className="mx-3 mt-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-xs text-chat-foreground-secondary">
+                  {chatStructuredError}
                 </div>
               ) : null}
               <ChatDensityProvider value={desktopSidebar ? "desktop" : "mobile"}>
@@ -9493,15 +9497,16 @@ export const RemoteHostConnection: React.FC<{
         open={menuOpen}
         onOpenChange={setMenuOpen}
         onOpenSearch={historySearchAvailable ? () => setSearchOpen(true) : undefined}
+        onOpenSwitcher={phoneHome && sessionSheetTabs.length > 1 ? () => setSwitcherOpen(true) : undefined}
         onOpenChat={viewMode !== "chat" ? () => setViewMode("chat") : undefined}
         onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
         onNewTerminal={phoneHome ? undefined : createTerminalHere}
         onNewWorktree={phoneHome ? undefined : createWorktree}
         onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}
-        onOpenBrowser={canOpenBrowser ? () => setViewMode("browser") : undefined}
+        onOpenBrowser={phoneHome ? undefined : (canOpenBrowser ? () => setViewMode("browser") : undefined)}
         onOpenPhoneAlerts={phoneHome ? undefined : token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
-        onOpenPreview={token ? () => setPreviewOpen(true) : undefined}
-        onOpenAppearance={() => setAppearanceOpen(true)}
+        onOpenPreview={phoneHome ? undefined : (token ? () => setPreviewOpen(true) : undefined)}
+        onOpenAppearance={phoneHome ? undefined : () => setAppearanceOpen(true)}
         onOpenChatPreferences={phoneHome ? undefined : () => setChatPreferencesOpen(true)}
         structuredChat={
           !phoneHome && !desktopSidebar && viewMode === "chat" && supportsRemoteStructured && (Boolean(normalizedChatProvider) || chatStructuredMode)
@@ -9513,19 +9518,19 @@ export const RemoteHostConnection: React.FC<{
             : undefined
         }
         onGitAction={phoneHome ? undefined : canRunGitActions ? setGitAction : undefined}
-        onSignOut={isAccountMode ? handleSignOut : undefined}
+        onSignOut={phoneHome ? undefined : (isAccountMode ? handleSignOut : undefined)}
         connectionLabel={
-          accountPreselection
+          phoneHome || accountPreselection
             ? undefined
             : (activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null) ||
               CONNECTION_SHORT[transport.type] ||
               transport.type
         }
-        buildStamp={BUILD_STAMP}
+        buildStamp={phoneHome ? undefined : BUILD_STAMP}
         disabled={pending !== null || !model.context.workspaceId}
       />
 
-      <RemoteAppearanceSheet open={appearanceOpen} onOpenChange={setAppearanceOpen} />
+      <RemoteAppearanceSheet open={appearanceOpen} onOpenChange={setAppearanceOpen} compact={phoneHome} />
 
       <MobileDevPreviewSheet
         open={previewOpen}
@@ -9690,6 +9695,7 @@ export const RemoteHostConnection: React.FC<{
           open={accountSheetOpen}
           onOpenChange={setAccountSheetOpen}
           email={accountEmail}
+          onOpenAppearance={() => setAppearanceOpen(true)}
           onSignOut={handleSignOut}
           onDelete={(confirmEmail) =>
             deleteAccount(getStoredAccountTokenOrigin() || relayUrl, accountSessionToken ?? "", confirmEmail)

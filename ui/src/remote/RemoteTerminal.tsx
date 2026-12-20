@@ -3092,9 +3092,7 @@ export function RemoteTerminal({
             >
               <EllipsisVertical className="size-4" aria-hidden="true" />
             </button>
-          ) : (
-            <span data-testid="remote-terminal-build-stamp" className="font-mono text-xs text-chat-foreground-secondary">{BUILD_STAMP}</span>
-          )}
+          ) : null}
         </span>
       </div>
       {heldUnknownInput !== null ? (

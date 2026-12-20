@@ -266,7 +266,7 @@ describe("RemoteApp phone home", () => {
     expect(screen.getByTestId("phone-home-nav")).toBeInTheDocument();
   });
 
-  it("opens the dev-server preview from the session's actions, showing the companion card on the web", async () => {
+  it("keeps the phone chat overflow menu focused on session actions without global settings, preview, sign out, or build stamp", async () => {
     render(<RemoteApp />);
     const inline = await screen.findByTestId("remote-worktrees-inline");
     const mainRow = await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
@@ -275,11 +275,12 @@ describe("RemoteApp phone home", () => {
     });
     await screen.findByTestId("phone-session-screen");
     act(() => fireEvent.click(screen.getByRole("button", { name: "More actions" })));
-    const previewAction = await screen.findByTestId("overflow-action-preview");
-    act(() => fireEvent.click(previewAction));
-    const sheet = await screen.findByTestId("mobile-dev-preview-sheet");
-    expect(within(sheet).getByTestId("preview-requires-native")).toHaveAttribute("data-code", "PREVIEW_REQUIRES_NATIVE_COMPANION");
-    expect(await within(sheet).findByTestId("preview-cli-command")).toHaveTextContent("ferryx-cli tunnel --host mach-1");
+    const sheet = await screen.findByTestId("mobile-overflow-sheet");
+    expect(within(sheet).getByTestId("overflow-action-open-terminal")).toBeInTheDocument();
+    expect(within(sheet).queryByTestId("overflow-action-preview")).toBeNull();
+    expect(within(sheet).queryByTestId("overflow-action-appearance")).toBeNull();
+    expect(within(sheet).queryByTestId("overflow-action-sign-out")).toBeNull();
+    expect(within(sheet).queryByTestId("overflow-action-open-browser")).toBeNull();
   });
 
   it("switches between Worktrees and Supervisor via the bottom tab bar and opens profile account sheet", async () => {

@@ -40,6 +40,7 @@ export interface MobileOverflowSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onOpenSearch?: () => void;
+  onOpenSwitcher?: () => void;
   onOpenChat?: () => void;
   onOpenTerminal?: () => void;
   onNewTerminal?: () => void;
@@ -71,6 +72,7 @@ export function MobileOverflowSheet({
   open,
   onOpenChange,
   onOpenSearch,
+  onOpenSwitcher,
   onOpenChat,
   onOpenTerminal,
   onNewTerminal,
@@ -116,6 +118,18 @@ export function MobileOverflowSheet({
             changeOpen(false);
           }}
           testId="overflow-action-search"
+        />
+      ) : null}
+
+      {onOpenSwitcher ? (
+        <MobileSheetItem
+          icon={ArrowLeftRight}
+          label="Switch session"
+          onSelect={() => {
+            onOpenSwitcher();
+            changeOpen(false);
+          }}
+          testId="overflow-action-switch-session"
         />
       ) : null}
 
