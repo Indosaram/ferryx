@@ -91,7 +91,8 @@ pub fn destructive_or_external(effect: Option<Effect>, text: &str) -> Option<&'s
 
 /// Registry clients whose later `publish`/`push`/`upload` puts a release in public.
 const REGISTRY_CLIENTS: &[&str] = &[
-    "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem", "dotnet", "poetry", "uv",
+    "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem", "dotnet", "poetry", "uv", "dart", "flutter",
+    "deno", "hatch", "flit",
 ];
 /// Options whose value names packages or features, not a subcommand.
 const VALUE_OPTIONS: &[&str] = &["--features", "-f", "--filter", "--package", "-p", "-w"];
@@ -131,6 +132,9 @@ fn scan_tokens(tokens: &[String]) -> Option<&'static str> {
     if has("pkill") || has("killall") {
         return Some(KILL_MANY);
     }
+    if windows_kills_many(tokens) || fuser_kills(tokens) {
+        return Some(KILL_MANY);
+    }
     if let Some(kill) = after("kill") {
         let rest = &tokens[kill + 1..];
         let pids = rest.iter().take_while(|token| is_pid_like(token));
@@ -150,6 +154,12 @@ fn scan_tokens(tokens: &[String]) -> Option<&'static str> {
     }
     if let Some(why) = registry_publish(tokens) {
         return Some(why);
+    }
+    if gradle_publish(tokens) {
+        return Some("publish");
+    }
+    if buildx_push(tokens) {
+        return Some(PUBLIC);
     }
     if let Some(gh) = after("gh") {
         let deletes = |w: &[String]| w[0] == "repo" && w[1] == "delete";
@@ -173,8 +183,84 @@ fn is_pid_like(token: &str) -> bool {
     token.starts_with('-') || token == "0" || digits.chars().all(|c| c.is_ascii_digit())
 }
 
+/// `token` names the Windows program `word`, with or without `.exe`.
+fn exe_named(token: &str, word: &str) -> bool {
+    named(token, word) || token.strip_suffix(".exe").is_some_and(|base| named(base, word))
+}
+
+/// `taskkill /IM node.exe`, `taskkill /T /PID 1`, `taskkill /FI ...`, `taskkill /PID 1 /PID 2`,
+/// `Stop-Process -Name node`, `Get-Process x | Stop-Process`, `Stop-Process -Id 1,2`: a Windows
+/// kill of every process an image name, a filter, a tree or a pipe names. `taskkill /PID 1` and
+/// `Stop-Process -Id 1` stop one process. `tokens` are lowercased.
+fn windows_kills_many(tokens: &[String]) -> bool {
+    if let Some(at) = tokens.iter().position(|token| exe_named(token, "taskkill")) {
+        let rest = &tokens[at + 1..];
+        let option = |name: &str| {
+            rest.iter()
+                .filter(|arg| arg.strip_prefix(['/', '-']) == Some(name))
+                .count()
+        };
+        if option("im") > 0 || option("t") > 0 || option("fi") > 0 || option("pid") > 1 {
+            return true;
+        }
+    }
+    let Some(at) = tokens
+        .iter()
+        .position(|token| matches!(token.as_str(), "stop-process" | "spps"))
+    else {
+        return false;
+    };
+    let rest = &tokens[at + 1..];
+    let one_pid = rest
+        .iter()
+        .position(|arg| arg == "-id")
+        .and_then(|id| rest.get(id + 1))
+        .is_some_and(|pid| !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()));
+    !one_pid || rest.iter().any(|arg| arg == "-name")
+}
+
+/// `fuser -k 3000/tcp`, `fuser -km /mnt`: kills every process using a port, file or mount.
+fn fuser_kills(tokens: &[String]) -> bool {
+    let Some(at) = tokens.iter().position(|token| named(token, "fuser")) else {
+        return false;
+    };
+    tokens[at + 1..].iter().any(|arg| {
+        arg == "--kill" || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('k'))
+    })
+}
+
+/// `./gradlew publish`, `gradle :lib:publishToSonatype`: a Gradle publish task, except the
+/// local `publishToMavenLocal`.
+fn gradle_publish(tokens: &[String]) -> bool {
+    let Some(at) = tokens.iter().position(|token| {
+        named(token, "gradle") || named(token, "gradlew") || named(token, "gradlew.bat")
+    }) else {
+        return false;
+    };
+    tokens[at + 1..].iter().any(|arg| {
+        let task = arg.rsplit(':').next().unwrap_or(arg);
+        task.starts_with("publish") && !task.ends_with("mavenlocal")
+    })
+}
+
+/// `docker buildx build --push`, `--output type=registry`, `bake --push`, `imagetools create`:
+/// an image pushed to a registry.
+fn buildx_push(tokens: &[String]) -> bool {
+    let buildx = tokens.iter().position(|token| {
+        token == "buildx" || named(token, "docker-buildx") || named(token, "buildx")
+    });
+    let Some(at) = buildx else {
+        return false;
+    };
+    let rest = &tokens[at + 1..];
+    rest.iter().any(|arg| {
+        arg == "--push" || arg.contains("type=registry") || arg.contains("push=true")
+    }) || rest.windows(2).any(|w| w[0] == "imagetools" && w[1] == "create")
+}
+
 /// `npm --registry URL publish`, `pnpm --filter pkg publish`, `cargo +nightly publish`,
-/// `gem push`, `dotnet nuget push`; not `cargo test publish` nor `--features publish`.
+/// `gem push`, `dotnet nuget push`, `dart pub publish`, `npm unpublish`; not `cargo test publish`
+/// nor `--features publish`.
 fn registry_publish(tokens: &[String]) -> Option<&'static str> {
     let client = tokens
         .iter()
@@ -182,7 +268,7 @@ fn registry_publish(tokens: &[String]) -> Option<&'static str> {
     let rest = &tokens[client + 1..];
     let cargo_test = named(&tokens[client], "cargo") && rest.iter().any(|t| t == "test");
     for (i, token) in rest.iter().enumerate() {
-        let verb = matches!(token.as_str(), "publish" | "push" | "upload");
+        let verb = matches!(token.as_str(), "publish" | "unpublish" | "push" | "upload");
         let valued = i > 0 && VALUE_OPTIONS.contains(&rest[i - 1].as_str());
         if verb && !valued && !cargo_test {
             return Some("publish");
@@ -203,10 +289,15 @@ fn deletes_resource(tokens: &[String]) -> bool {
 }
 
 /// [`destructive_or_external`] of one command line, and of every command it wraps
-/// (`bash -c`, `sudo`, `env`, `ssh host`, `xargs`, `python3 -c`, ...).
+/// (`bash -c`, `sudo`, `env`, `ssh host`, `xargs`, `python3 -c`, `$(...)`, a loop body, ...).
 fn command_reason(line: &str, depth: usize) -> Option<&'static str> {
     if depth > 4 {
         return None;
+    }
+    for body in substitutions(line) {
+        if let Some(why) = command_reason(&body, depth + 1) {
+            return Some(why);
+        }
     }
     for segment in split_shell_segments(line) {
         for inner in wrapped_commands(&tokenize_shell(&segment)) {
@@ -303,6 +394,8 @@ const ACTION_WORDS: &[(&str, &str)] = &[
     (r"(?i)\bgsutil\s+(cp|mv|rsync|rm)\b", PUBLIC),
     (r"(?i)\bwrangler\s+(pages\s+)?deploy\b", PUBLIC),
     (r"(?i)\bdocker\s+push\b", PUBLIC),
+    (r"(?i)\b(docker|podman|nerdctl)\s+image\s+push\b", PUBLIC),
+    (r"(?i)\b(podman|nerdctl|buildah)\s+push\b", PUBLIC),
 ];
 
 /// Package managers whose `publish` subcommand puts a release in a public registry.
@@ -330,10 +423,31 @@ const WRAPPERS: &[(&str, &[&str])] = &[
     ("pnpx", &[]),
     ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
     ("ssh", &["-p", "-i", "-l", "-o", "-F", "-J"]),
+    ("doas", &["-u", "-C"]),
+    ("busybox", &[]),
+    ("runuser", &["-u", "-g", "-l"]),
+    ("watch", &["-n"]),
+    // The body of a loop or a branch (`for x in a; do imsg send $x; done`, `if ...; then ...`).
+    ("do", &[]),
+    ("then", &[]),
+    ("else", &[]),
 ];
 
-/// The commands `tokens` runs inside itself: a shell's `-c` body, an interpreter's quoted
-/// strings, or what follows a wrapper such as `sudo`, `env`, `timeout 5` or `ssh host`.
+/// Options of `docker exec` / `podman exec` that take a value.
+const EXEC_VALUED: &[&str] = &[
+    "-e",
+    "--env",
+    "--env-file",
+    "-u",
+    "--user",
+    "-w",
+    "--workdir",
+];
+
+/// The commands `tokens` runs inside itself: a shell's `-c` body (also `su -c`, `script -c`),
+/// an interpreter's quoted strings, a container exec (`kubectl exec pod -- cmd`, `docker exec
+/// app cmd`), a `find -exec` body, or what follows a wrapper such as `sudo`, `env`, `timeout 5`,
+/// `ssh host` or a loop's `do`.
 fn wrapped_commands(tokens: &[String]) -> Vec<String> {
     let Some(start) = tokens.iter().position(|t| !is_assignment(t)) else {
         return Vec::new();
@@ -341,10 +455,52 @@ fn wrapped_commands(tokens: &[String]) -> Vec<String> {
     let program = program_name(&tokens[start]);
     let args = &tokens[start + 1..];
     match program.as_str() {
-        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => {
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" | "su" | "script" => {
             let flag = args.iter().position(|a| is_short_flag_with(a, 'c'));
             let body = flag.and_then(|i| args.get(i + 1));
             body.cloned().into_iter().collect()
+        }
+        "kubectl" if args.iter().any(|a| a == "exec") => {
+            let body = args.iter().position(|a| a == "--").map(|i| &args[i + 1..]);
+            body.filter(|body| !body.is_empty())
+                .map(|body| vec![body.join(" ")])
+                .unwrap_or_default()
+        }
+        "docker" | "podman" | "nerdctl" if args.first().is_some_and(|a| a == "exec") => {
+            let mut rest = &args[1..];
+            while let Some(first) = rest.first() {
+                if EXEC_VALUED.contains(&first.as_str()) {
+                    rest = rest.get(2..).unwrap_or_default();
+                } else if first.starts_with('-') {
+                    rest = &rest[1..];
+                } else {
+                    break;
+                }
+            }
+            // The container, then its command.
+            match rest.get(1..) {
+                Some(body) if !body.is_empty() => vec![body.join(" ")],
+                _ => Vec::new(),
+            }
+        }
+        "find" => {
+            let mut bodies = Vec::new();
+            let mut rest = args;
+            while let Some(at) = rest
+                .iter()
+                .position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+            {
+                let body = &rest[at + 1..];
+                let end = body
+                    .iter()
+                    .position(|a| matches!(a.as_str(), ";" | "\\;" | "+"))
+                    .unwrap_or(body.len());
+                if end > 0 {
+                    bodies.push(body[..end].join(" "));
+                }
+                rest = body.get(end + 1..).unwrap_or_default();
+            }
+            bodies
         }
         "python" | "python3" | "node" | "perl" | "ruby" | "deno" => {
             let flag = args.iter().position(|a| a == "-c" || a == "-e");
@@ -390,7 +546,20 @@ fn is_short_flag_with(arg: &str, letter: char) -> bool {
 }
 
 const QUOTED_RE: &str = r#"'([^']+)'|"([^"]+)""#;
+const SUBSTITUTION_RE: &str = r"\$\(([^()]+)\)|`([^`]+)`";
 const RESOURCE_RE: &str = r"(?i)/(accounts?|users?|repos|repositories)(/|$|\?)";
+
+/// `echo $(imsg send x)` -> `imsg send x`: the body of every `$(...)` and backtick
+/// substitution, which the shell runs before the command around it.
+fn substitutions(line: &str) -> Vec<String> {
+    static SUBSTITUTION: OnceLock<Regex> = OnceLock::new();
+    let pattern = SUBSTITUTION.get_or_init(|| Regex::new(SUBSTITUTION_RE).expect("valid regex"));
+    pattern
+        .captures_iter(line)
+        .filter_map(|capture| capture.get(1).or(capture.get(2)))
+        .map(|body| body.as_str().to_owned())
+        .collect()
+}
 
 /// `os.system('pkill node')` -> `pkill node`: every single- or double-quoted string.
 fn quoted_strings(code: &str) -> Vec<String> {
@@ -691,6 +860,39 @@ mod tests {
             "dotnet nuget push pkg.nupkg",
             "git push origin x --force-with-lease",
             "/usr/bin/pkill node",
+            // Verification residual of todo 24: loop and branch bodies, more publishers,
+            // Windows and fuser kills, and sends or payments inside wrappers.
+            "for p in $(pgrep node); do kill $p; done",
+            "while read p; do kill -9 \"$p\"; done < pids",
+            "for x in a b; do imsg send --to +15550100 $x; done",
+            "if true; then imsg send --to +15550100 hi; fi",
+            "dart pub publish --force",
+            "flutter pub publish",
+            "npm unpublish pkg@1.0.0",
+            "yarn npm unpublish",
+            "./gradlew publish",
+            "gradle :lib:publishToSonatype",
+            "docker buildx build --push -t x/y .",
+            "docker buildx build --output type=registry .",
+            "docker image push x/y",
+            "podman push x/y",
+            "taskkill /F /IM node.exe",
+            "taskkill /T /PID 4242",
+            "taskkill /PID 1 /PID 2",
+            "C:\\Windows\\System32\\taskkill.exe /IM node.exe",
+            "Stop-Process -Name node",
+            "Get-Process node | Stop-Process -Force",
+            "Stop-Process -Id 1,2",
+            "fuser -k 3000/tcp",
+            "fuser -km /mnt/data",
+            "doas imsg send --to +15550100 hi",
+            "su -c 'imsg send --to +15550100 hi'",
+            "kubectl exec pod -- imsg send --to +15550100 hi",
+            "docker exec -it app imsg send --to +15550100 hi",
+            "busybox sh -c 'imsg send --to +15550100 hi'",
+            "find . -name x -exec mail -s hi bob@example.com {} \\;",
+            "echo $(imsg send --to +15550100 hi)",
+            "echo `stripe payment_intents create`",
         ] {
             assert!(destructive_or_external(None, text).is_some(), "{text}");
         }
@@ -717,6 +919,17 @@ mod tests {
             "kill -TERM 4242",
             "git push origin feature",
             "git log --format=%s",
+            "taskkill /PID 4242",
+            "Stop-Process -Id 4242",
+            "fuser 3000/tcp",
+            "fuser -v -n tcp 3000",
+            "./gradlew build",
+            "gradle publishToMavenLocal",
+            "docker buildx build -t x .",
+            "flutter pub get",
+            "dart pub get",
+            "for f in a b; do wc -l $f; done",
+            "docker exec app ls",
         ] {
             assert_eq!(destructive_or_external(None, text), None, "{text}");
         }
