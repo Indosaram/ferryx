@@ -352,7 +352,6 @@ import type { PhoneChatInputs } from "./supervisorChat/PhoneChatPanel";
 import { supervisorLeaseCards } from "./supervisorPanel/leaseCards";
 import { supervisorLeaseNotices } from "./supervisorPanel/leaseFeed";
 import { WorktreesHome } from "./home/WorktreesHome";
-import { PhoneFleetView, type PhoneFleetHost } from "./home/PhoneFleetView";
 import {
   detectPreviewRuntime,
   MobileDevPreviewSheet,
@@ -363,9 +362,6 @@ import {
   createSessionTriagePort,
   mintPreviewSocketTicket,
   PhoneGitActionSheet,
-  phoneAccountToggle,
-  phoneFleetInvoke,
-  usePhoneFleetAccounts,
 } from "./phoneMachineTools";
 import { COMMIT_STAGE_ALL_CAPABILITY } from "./RemoteGitConfirmSheet";
 import type { GitLandingAction } from "../lib/gitWriteTypes";
@@ -4515,7 +4511,13 @@ export const RemoteHostConnection: React.FC<{
   // The panel is the home with or without a hub: no pinned host is the setup card, not a fallback.
   const panelState = effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading);
   const setupHost = pickSetupHost(panelHostId, phoneSupervisor.machines);
-  const panelComputerLabel = setupHost.kind === "host" ? setupHost.label : undefined;
+  const onlineAccountMachines = accountDiscovery.machines.filter((m) => m.online);
+  const panelComputerLabel =
+    setupHost.kind === "host"
+      ? setupHost.label
+      : onlineAccountMachines.length === 1
+        ? onlineAccountMachines[0].displayName
+        : undefined;
   // "Turn on" starts the hub through the real route (`POST /api/v1/supervisor/start`) on the
   // host that would run it; with no single candidate it says so instead of pretending.
   const panelTurnOn = async (): Promise<PanelActionResult> => {
@@ -6617,6 +6619,7 @@ export const RemoteHostConnection: React.FC<{
   const [chatStructuredProvider, setChatStructuredProvider] = useState<string | null>(null);
   const [chatStructuredError, setChatStructuredError] = useState<string | null>(null);
   const [chatStructuredOpening, setChatStructuredOpening] = useState(false);
+  const [preferredNewChatProvider, setPreferredNewChatProvider] = useState<"claude" | "codex">("claude");
 
   const structuredChatTransport = useCallback<ReturnType<typeof remoteStructuredChatTransport>>(
     (request, signal) => remoteStructuredChatTransport()(request, signal),
@@ -6757,7 +6760,7 @@ export const RemoteHostConnection: React.FC<{
     REMOTE_STRUCTURED_PROVIDERS.has(normalizedChatProvider) ||
     (!chatAgentType && resolvedWorktreeCwd !== null);
 
-  const openRemoteStructuredChat = useCallback(async (providerOverride?: string) => {
+  const openRemoteStructuredChat = useCallback(async (providerOverride?: string, initialPrompt?: string) => {
     const provider = (providerOverride ?? (REMOTE_STRUCTURED_PROVIDERS.has(normalizedChatProvider) ? normalizedChatProvider : "claude"))
       .trim()
       .toLowerCase();
@@ -6808,6 +6811,9 @@ export const RemoteHostConnection: React.FC<{
           setChatStructuredProvider(provider);
           setChatStructuredSessionId(active.sessionId);
           setChatStructuredMode(true);
+          if (initialPrompt?.trim()) {
+            await transport({ op: "turn", sessionId: active.sessionId, body: { text: initialPrompt.trim() } }, controller.signal);
+          }
           return;
         }
       }
@@ -6823,6 +6829,9 @@ export const RemoteHostConnection: React.FC<{
         setChatStructuredProvider(provider);
         setChatStructuredSessionId(created.data.sessionId);
         setChatStructuredMode(true);
+        if (initialPrompt?.trim()) {
+          await transport({ op: "turn", sessionId: created.data.sessionId, body: { text: initialPrompt.trim() } }, controller.signal);
+        }
       } else {
         setChatStructuredError(created.message);
         setChatStructuredMode(false);
@@ -6843,6 +6852,50 @@ export const RemoteHostConnection: React.FC<{
     normalizedChatProvider,
     resolvedWorktreeCwd,
     token,
+  ]);
+
+  // On mobile, when entering a plain-shell worktree in chat view, auto-attach any already-running
+  // structured chat session for this worktree/terminal so the user lands directly in their conversation.
+  const autoCheckedStructuredKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (desktopSidebar || viewMode !== "chat" || !supportsRemoteStructured || normalizedChatProvider || chatStructuredMode || chatStructuredOpening || !token) {
+      return;
+    }
+    const terminalSessionId = effectiveSessionId;
+    const targetNorm = normalizeRemoteWorktreePath(resolvedWorktreeCwd);
+    if (!terminalSessionId && !targetNorm) return;
+    const contextKey = structuredChatContextKeyRef.current;
+    if (autoCheckedStructuredKeyRef.current === contextKey) return;
+    autoCheckedStructuredKeyRef.current = contextKey;
+    const controller = new AbortController();
+    void remoteStructuredChatTransport()({ op: "listSessions", body: {} }, controller.signal)
+      .then((listed) => {
+        if (controller.signal.aborted || structuredChatContextKeyRef.current !== contextKey || !listed.ok) return;
+        const active = listed.data.find(
+          (row) =>
+            REMOTE_STRUCTURED_PROVIDERS.has(row.provider) &&
+            row.state === "running" &&
+            ((terminalSessionId !== null && row.terminalSessionId === terminalSessionId) ||
+              (row.terminalSessionId === undefined && normalizeRemoteWorktreePath(row.cwd) === targetNorm)),
+        );
+        if (active) {
+          setChatStructuredProvider(active.provider);
+          setChatStructuredSessionId(active.sessionId);
+          setChatStructuredMode(true);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [
+    chatStructuredMode,
+    chatStructuredOpening,
+    desktopSidebar,
+    effectiveSessionId,
+    normalizedChatProvider,
+    resolvedWorktreeCwd,
+    supportsRemoteStructured,
+    token,
+    viewMode,
   ]);
 
   useEffect(() => referenceFollowUps.subscribe(() => {
@@ -7802,16 +7855,6 @@ export const RemoteHostConnection: React.FC<{
     if (chatStructuredMode) setChatStructuredMode(false);
     else void openRemoteStructuredChat();
   };
-  // The Fleet destination: every account computer's resources and account switches, each over
-  // that computer's own authenticated fetch.
-  const fleetHosts = useMemo<PhoneFleetHost[]>(
-    () => accountDiscovery.machines.map((machine) => ({ hostId: machine.machineId, name: machineDisplayLabel(machine), displayName: machineDisplayLabel(machine) })),
-    [accountDiscovery.machines],
-  );
-  const fleetInvoke = useMemo(() => phoneFleetInvoke(phoneSupervisor.fetchFor), [phoneSupervisor.fetchFor]);
-  const fleetAccountToggle = useMemo(() => phoneAccountToggle(phoneSupervisor.fetchFor), [phoneSupervisor.fetchFor]);
-  const fleetHostIds = useMemo(() => fleetHosts.map((host) => host.hostId), [fleetHosts]);
-  const fleetAccounts = usePhoneFleetAccounts(phoneSupervisor.fetchFor, fleetHostIds);
   /* The route this page's traffic takes right now. A browser page served by the computer itself
      has no route to name; a browser page through the relay is locked there. */
   const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin) || pageIsRelay;
@@ -8569,18 +8612,6 @@ export const RemoteHostConnection: React.FC<{
           destination={phoneNav.destination}
           onSelectTab={phoneNav.selectTab}
           worktrees={phoneWorktrees}
-          fleet={<PhoneFleetView hosts={fleetHosts} call={fleetInvoke} accounts={fleetAccounts} toggleAccountOnHost={fleetAccountToggle} />}
-          mail={
-            mailSupported ? (
-              <RemoteMailSurface
-                host="remote-phone"
-                visible={phoneNav.destination === "mail"}
-                reconnecting={mailReconnecting}
-              />
-            ) : undefined
-          }
-          mailUnreadCount={mailUnreadCount}
-          mailReconnecting={mailReconnecting}
           onRefresh={() =>
             // The Worktrees list reads account discovery, so a pull re-probes each computer.
             Promise.allSettled(accountDiscovery.machines.map((machine) => accountDiscovery.retryMachine(machine.machineId)))
@@ -9094,7 +9125,15 @@ export const RemoteHostConnection: React.FC<{
                 warnings={chatTranscript.some((message) => !message.id.startsWith("pending-")) ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING) : chatWarnings}
                 isRunning={chatIsRunning}
                 activityState={chatActivity === "working" ? "thinking" : "idle"}
-                onSendMessage={handleChatComposerSend}
+                onSendMessage={(text) => {
+                  if (!desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode) {
+                    const trimmed = text.trim();
+                    if (!trimmed || chatStructuredOpening) return false;
+                    void openRemoteStructuredChat(preferredNewChatProvider, trimmed);
+                    return true;
+                  }
+                  return handleChatComposerSend(text);
+                }}
                 voiceConversation={chatVoiceConversation}
                 onStopExecution={() => void stopChatExecution()}
                 onInterrupt={() => void stopChatExecution()}
@@ -9147,7 +9186,11 @@ export const RemoteHostConnection: React.FC<{
                     : chatComposerNotice
                 }
                 composerWarningAction={chatComposerNotice === CHAT_HELD_REMOVED_NOTICE ? chatComposerNoticeAction : null}
-                composerPlaceholder={chatComposerPlaceholder}
+                composerPlaceholder={
+                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
+                    ? `Message ${preferredNewChatProvider === "codex" ? "Codex" : "Claude"}...`
+                    : chatComposerPlaceholder
+                }
                 composerCapabilities={chatDerivedControls.capabilities}
                 chipSources={chatDerivedControls.chipSources}
                 permissionControl={chatDerivedControls.permissionControl}
@@ -9166,20 +9209,38 @@ export const RemoteHostConnection: React.FC<{
                       <button
                         type="button"
                         data-testid="remote-chat-structured-open-claude"
+                        aria-pressed={preferredNewChatProvider === "claude"}
                         disabled={chatStructuredOpening}
-                        onClick={() => void openRemoteStructuredChat("claude")}
-                        className="min-h-10 rounded-full border border-chat-border bg-chat-surface-raised px-4 py-1.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                        onClick={() => {
+                          setPreferredNewChatProvider("claude");
+                          void openRemoteStructuredChat("claude");
+                        }}
+                        className={cn(
+                          "min-h-10 rounded-full border px-4 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                          preferredNewChatProvider === "claude"
+                            ? "border-chat-primary bg-chat-primary text-chat-primary-foreground"
+                            : "border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-surface-hover",
+                        )}
                       >
-                        {chatStructuredOpening ? "Opening…" : "Start Claude"}
+                        {chatStructuredOpening && preferredNewChatProvider === "claude" ? "Starting…" : "Claude"}
                       </button>
                       <button
                         type="button"
                         data-testid="remote-chat-structured-open-codex"
+                        aria-pressed={preferredNewChatProvider === "codex"}
                         disabled={chatStructuredOpening}
-                        onClick={() => void openRemoteStructuredChat("codex")}
-                        className="min-h-10 rounded-full border border-chat-border bg-chat-surface-raised px-4 py-1.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                        onClick={() => {
+                          setPreferredNewChatProvider("codex");
+                          void openRemoteStructuredChat("codex");
+                        }}
+                        className={cn(
+                          "min-h-10 rounded-full border px-4 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                          preferredNewChatProvider === "codex"
+                            ? "border-chat-primary bg-chat-primary text-chat-primary-foreground"
+                            : "border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-surface-hover",
+                        )}
                       >
-                        {chatStructuredOpening ? "Opening…" : "Start Codex"}
+                        {chatStructuredOpening && preferredNewChatProvider === "codex" ? "Starting…" : "Codex"}
                       </button>
                     </>
                   ) : undefined

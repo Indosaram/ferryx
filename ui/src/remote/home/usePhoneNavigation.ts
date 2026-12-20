@@ -18,7 +18,7 @@ export type PhoneScreen =
 /** The key this hook owns inside `history.state`; other keys there are left untouched. */
 export const PHONE_HISTORY_KEY = "ferryxPhone";
 
-const HOME_DEFAULT: PhoneScreen = { kind: "home", destination: "supervisor" };
+const HOME_DEFAULT: PhoneScreen = { kind: "home", destination: "worktrees" };
 
 function isDestination(value: unknown): value is PhoneDestination {
   return value === "supervisor" || value === "worktrees" || value === "fleet" || value === "mail";

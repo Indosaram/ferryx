@@ -39,11 +39,19 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
     panel.state.kind === "ready" && !panel.state.snapshot.setupRequired
       ? needsYouCount(buildPanelView(panel.state.snapshot, { nowMs: panel.now }))
       : 0;
-  const tabs: PhoneDestination[] = ["supervisor", "worktrees"];
+  const tabs: PhoneDestination[] = ["worktrees", "supervisor"];
   if (mail !== undefined) tabs.push("mail");
+  const effectiveDestination: PhoneDestination =
+    destination === "supervisor"
+      ? "supervisor"
+      : showMail
+        ? "mail"
+        : showFleet
+          ? "fleet"
+          : "worktrees";
   const currentTab: PhoneDestination | null =
-    destination === "supervisor" || destination === "worktrees"
-      ? destination
+    effectiveDestination === "supervisor" || effectiveDestination === "worktrees"
+      ? effectiveDestination
       : showMail
         ? "mail"
         : null;
@@ -52,8 +60,8 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
   return (
     <div
       data-testid="mobile-home"
-      data-destination={destination}
-      data-home={destination === "worktrees" ? "panel-start" : showFleet ? "fleet" : showMail ? "mail" : "panel"}
+      data-destination={effectiveDestination}
+      data-home={effectiveDestination === "worktrees" ? "panel-start" : showFleet ? "fleet" : showMail ? "mail" : "panel"}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen pt-[env(safe-area-inset-top)] px-safe"
     >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -62,7 +70,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
             {mail}
           </div>
         ) : null}
-        {destination === "worktrees" ? (
+        {effectiveDestination === "worktrees" ? (
           <PullToRefreshContext.Provider value={refresh}>{worktrees}</PullToRefreshContext.Provider>
         ) : showMail ? null : showFleet ? (
           fleet
@@ -89,12 +97,25 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
         ) : null}
         <button
           type="button"
+          data-testid="phone-panel-start-session"
+          aria-current={effectiveDestination === "worktrees" ? "page" : undefined}
+          onClick={() => onSelectTab("worktrees")}
+          className={cn(
+            "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-phone-meta font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            effectiveDestination === "worktrees" ? "text-chat-link" : "text-chat-foreground-tertiary",
+          )}
+        >
+          <FolderGit2 aria-hidden className="size-6" />
+          <span>Worktrees</span>
+        </button>
+        <button
+          type="button"
           data-testid="phone-home-nav-supervisor"
-          aria-current={destination === "supervisor" ? "page" : undefined}
+          aria-current={effectiveDestination === "supervisor" ? "page" : undefined}
           onClick={() => onSelectTab("supervisor")}
           className={cn(
             "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-phone-meta font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-            destination === "supervisor" ? "text-chat-link" : "text-chat-foreground-tertiary",
+            effectiveDestination === "supervisor" ? "text-chat-link" : "text-chat-foreground-tertiary",
           )}
         >
           <Bot aria-hidden className="size-6" />
@@ -107,19 +128,6 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
               {badgeCount}
             </span>
           ) : null}
-        </button>
-        <button
-          type="button"
-          data-testid="phone-panel-start-session"
-          aria-current={destination === "worktrees" ? "page" : undefined}
-          onClick={() => onSelectTab("worktrees")}
-          className={cn(
-            "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-phone-meta font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-            destination === "worktrees" ? "text-chat-link" : "text-chat-foreground-tertiary",
-          )}
-        >
-          <FolderGit2 aria-hidden className="size-6" />
-          <span>Worktrees</span>
         </button>
         {mail !== undefined ? (
           <button

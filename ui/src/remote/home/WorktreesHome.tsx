@@ -21,14 +21,13 @@ export type WorktreesHomeProps = {
   readonly loading?: boolean;
 };
 
-export function WorktreesHome({ children, headerAction, contextTitle, onOpenAccount, onRefresh, loading = false }: WorktreesHomeProps) {
+export function WorktreesHome({ children, headerAction, onOpenAccount, onRefresh, loading = false }: WorktreesHomeProps) {
   const trailing = headerAction ?? (onOpenAccount ? <AccountButton onOpen={onOpenAccount} /> : undefined);
   const contextRefresh = useContext(PullToRefreshContext);
   const refresh = onRefresh ?? contextRefresh;
   const scrollRef = useRef<HTMLDivElement>(null);
   const pull = usePullToRefresh(scrollRef, refresh);
   const pullContent = pullContentProps(pull);
-  const context = contextTitle?.trim();
   const wasLoadingRef = useRef(loading);
   const [arriving, setArriving] = useState(false);
   useEffect(() => {
@@ -46,11 +45,7 @@ export function WorktreesHome({ children, headerAction, contextTitle, onOpenAcco
           </h1>
           {trailing ? <div className="-mr-1 flex shrink-0 items-center gap-0.5">{trailing}</div> : null}
         </div>
-        {context ? (
-          <p data-testid="phone-home-context" className="truncate pl-1 text-phone-label leading-snug text-chat-foreground-secondary">
-            {context}
-          </p>
-        ) : null}
+
       </header>
       <div ref={scrollRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {refresh ? <PullToRefreshIndicator {...pull} /> : null}

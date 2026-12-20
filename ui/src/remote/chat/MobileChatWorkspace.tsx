@@ -976,7 +976,11 @@ const MobileChatWorkspaceBody: React.FC<
                   {[workspaceLabel, worktreeLabel].filter(Boolean).join(" · ")}
                 </div>
               ) : null}
-              {warnings && warnings.some((w) => /no chat to show/i.test(w)) ? (
+              {emptyStateActions ? (
+                <p className="mx-auto mt-2 max-w-xs text-xs leading-relaxed text-chat-foreground-secondary">
+                  Type a message below to start chatting, or pick an agent.
+                </p>
+              ) : warnings && warnings.some((w) => /no chat to show/i.test(w)) ? (
                 <p
                   data-testid="chat-history-warning"
                   role="status"

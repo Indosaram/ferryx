@@ -440,7 +440,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           className="flex flex-col gap-3 rounded-xl bg-status-warning-container px-4 py-3 text-sm text-status-warning-on"
         >
           <p>
-            {state.kind === "error" ? state.message : "The supervisor is not available on this computer yet."} You can also
+            {state.kind === "error" ? state.message : "The supervisor is not available on your computer yet."} You can also
             pull down to refresh.
           </p>
           <button
@@ -458,7 +458,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       return props.suppressSetupCard ? null : (
         <SetupCard
           touch
-          computer={props.computerLabel ?? "this computer"}
+          computer={props.computerLabel ?? "your computer"}
           onTurnOn={() => void controls.turnOn()}
           pending={controls.setupPending}
           error={controls.setupError}
@@ -779,7 +779,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       "inline-flex min-h-11 items-center justify-center gap-2 self-start rounded-lg bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50";
     const notices: ChatFeedEntry[] = (props.notices ?? []).map((item) => notice(item.key, item.body, item.tone));
     if (state.kind === "error" || (state.kind !== "loading" && !view)) {
-      const message = state.kind === "error" ? state.message : "The supervisor is not available on this computer yet.";
+      const message = state.kind === "error" ? state.message : "The supervisor is not available on your computer yet.";
       notices.push(
         notice(
           "panel-error:" + message,
@@ -800,7 +800,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           "setup",
           <SetupCard
             touch
-            computer={props.computerLabel ?? "this computer"}
+            computer={props.computerLabel ?? "your computer"}
             onTurnOn={() => void controls.turnOn()}
             pending={controls.setupPending}
             error={controls.setupError}

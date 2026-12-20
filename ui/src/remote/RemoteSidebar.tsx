@@ -579,7 +579,13 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
   const allSections = sidebar.view === "worktrees" ? sidebar.sections : sidebar.sections.slice(0, 1);
   const touch = sidebar.density === "touch";
   const groupedTouch = touch && sidebar.groupedTouch === true;
-  const showHostChips = touch && sidebar.view === "worktrees" && allSections.length > 1;
+  const onlineSectionCount = allSections.filter((section) => section.state !== "offline").length;
+  const showHostChips = touch && sidebar.view === "worktrees" && onlineSectionCount > 1;
+  const totalTouchWorktrees = allSections.reduce(
+    (sum, section) => sum + (section.model?.projects.reduce((pSum, proj) => pSum + proj.worktrees.length, 0) ?? 0),
+    0,
+  );
+  const showTouchSearch = sidebar.view === "worktrees" && (totalTouchWorktrees > 5 || query.trim().length > 0);
   const activeMachineFilter =
     showHostChips && selectedMachineId !== "all" && allSections.some((s) => s.machineId === selectedMachineId)
       ? selectedMachineId
@@ -617,7 +623,7 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
   if (!touch) return <SidebarHoverCardProvider>{list}</SidebarHoverCardProvider>;
   return (
     <SidebarHoverCardProvider>
-      {sidebar.view === "worktrees" ? <SidebarFilter value={query} onChange={setQuery} density="touch" /> : null}
+      {showTouchSearch ? <SidebarFilter value={query} onChange={setQuery} density="touch" /> : null}
       {showHostChips ? (
         <div
           data-testid="remote-worktrees-host-filter"
