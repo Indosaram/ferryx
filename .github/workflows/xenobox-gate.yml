@@ -26,7 +26,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_TARGET_DIR: ${{ github.workspace }}/../xenobox-target
-      XENOBOX_GATE_OUT: ${{ github.workspace }}/../xenobox-gate-out
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,12 +67,38 @@ jobs:
             xenobox-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('src-tauri/Cargo.lock', 'crates/**/Cargo.lock') }}-
             xenobox-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
+      - name: Ghostty revision
+        id: ghostty
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD:src-tauri/vendor/ghostty)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore zig packages
+        id: zig-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: src-tauri/vendor/ghostty/zig-pkg
+          key: xenobox-zig-pkg-${{ steps.ghostty.outputs.sha }}
+
+      # The runner's egress proxy answers zig's own package fetch with HTTP 501 while curl gets
+      # through, so every package the ghostty build may ask for is put in place beforehand.
+      - name: Prefetch zig packages
+        shell: bash
+        run: bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty
+
+      - name: Save zig packages
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: src-tauri/vendor/ghostty/zig-pkg
+          key: ${{ steps.zig-cache.outputs.cache-primary-key }}
+
       - name: Configure sccache
         uses: ./.github/actions/configure-sccache
         with:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
           endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+          probe-timeout: '30'
 
       # The action falls back to a local disk cache when the bucket is unreachable; with
       # credentials present that would silently turn every warm run into a cold one.
@@ -95,7 +120,8 @@ jobs:
           set -eu
           git config --global user.name ferryx-ci
           git config --global user.email ferryx-ci@users.noreply.github.com
-          mkdir -p "$XENOBOX_GATE_OUT" "$CARGO_TARGET_DIR"
+          echo "XENOBOX_GATE_OUT=$RUNNER_TEMP/xenobox-gate-out" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/xenobox-gate-out" "$CARGO_TARGET_DIR"
           echo "cpus=$(sysctl -n hw.ncpu) mem=$(( $(sysctl -n hw.memsize) / 1073741824 ))G"; df -h .
           [ ! -f scripts/fetch-ffmpeg.mjs ] || bun scripts/fetch-ffmpeg.mjs
 
@@ -122,6 +148,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: xenobox-gate-out
-          path: ${{ github.workspace }}/../xenobox-gate-out
+          path: ${{ runner.temp }}/xenobox-gate-out
           if-no-files-found: ignore
           retention-days: 7
