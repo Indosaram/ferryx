@@ -183,7 +183,7 @@ export function ComposerSessionOptions({
   const rowHeight = desktop ? "min-h-8" : "min-h-11";
 
   return (
-    <div data-testid="composer-session-options" className="flex min-w-0 flex-wrap items-center gap-1.5">
+    <div data-testid="composer-session-options" className={cn("flex items-center", desktop ? "min-w-0 flex-wrap gap-1.5" : "shrink-0 flex-nowrap gap-1")}>
       {modelSections.length > 0 && (
         <ComposerControlPill testId="composer-model-pill" label="Model" sections={modelSections} />
       )}

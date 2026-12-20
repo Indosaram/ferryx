@@ -493,7 +493,7 @@ export const MobileChatComposer = React.forwardRef<
           <ComposerCitationChips text={text} onReplace={replaceCitation} />
 
           <div className={cn("flex items-center justify-between gap-2", desktop ? "px-2 pb-2 pt-1" : "px-1.5 pb-1.5")}>
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            <div className={cn("flex min-w-0 flex-1 items-center", desktop ? "flex-wrap gap-1.5" : "flex-nowrap gap-1 overflow-x-auto scrollbar-none")}>
               {!stopInPrimarySlot ? stopButton : null}
               {showAttachments ? (
                 <button

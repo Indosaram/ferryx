@@ -355,7 +355,7 @@ function TouchWorktreeSection({
                       aria-expanded={!isCollapsed}
                       data-testid="remote-sidebar-group-toggle"
                       onClick={() => toggleGroup(project.groupId)}
-                      className="flex min-w-0 items-center gap-2 py-1 text-left transition-colors hover:opacity-90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="flex min-h-10 min-w-0 items-center gap-2 py-1 text-left transition-colors hover:opacity-90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
                       <span
                         aria-hidden="true"
