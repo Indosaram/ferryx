@@ -46,7 +46,7 @@ jobs:
         with:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
-          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT || 'http://64.176.237.155:3900' }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
       - name: Install build and virtual display dependencies
         run: |
           sudo apt-get update

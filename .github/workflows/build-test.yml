@@ -94,7 +94,7 @@ jobs:
         with:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
-          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT || 'http://64.176.237.155:3900' }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
       - name: Report disk space before compilation
         run: df -h . "$RUNNER_TEMP"
@@ -269,7 +269,7 @@ jobs:
         with:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
-          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT || 'http://64.176.237.155:3900' }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
       # ferryx-rd-app's default features use the pinned SDK at .cargo/config.toml's FFMPEG_DIR.
       - name: Fetch FFmpeg SDK (remote-desktop)
@@ -498,7 +498,7 @@ jobs:
         with:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
-          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT || 'http://64.176.237.155:3900' }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
       # Fixture suites commit through git. Hosted runners ship no global identity, so
       # `git commit` inside a fixture repository fails before the assertion under test runs.
