@@ -13,7 +13,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, X } from "lucide-react";
 import { cn } from "../../../lib/cn";
-import { decisionShortcutIndex } from "../DockedDecisionShelf";
+import { decisionShortcutIndex, useDecisionCardChrome } from "../DockedDecisionShelf";
 import type {
   StructuredExtensionUiRequest,
   StructuredExtensionUiResponse,
@@ -102,6 +102,7 @@ export interface ExtensionUiCardProps {
  */
 export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAnswer, disabled = false, className }) => {
   const cardRef = useRef<HTMLElement | null>(null);
+  const dockedChrome = useDecisionCardChrome();
   const [pending, setPending] = useState(false);
   const [value, setValue] = useState(request.prefill ?? "");
   const [selected, setSelected] = useState<string | null>(null);
@@ -368,7 +369,7 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
       data-testid="extension-ui-card"
       data-method={request.method}
       aria-label={heading(request)}
-      className={cn("flex flex-col gap-3 rounded-2xl border border-chat-border bg-chat-surface-raised p-3.5 shadow-sm", className)}
+      className={cn("flex flex-col gap-3 rounded-2xl border border-chat-border bg-chat-surface-raised p-3.5 shadow-sm", dockedChrome, className)}
     >
       {header}
       {body}

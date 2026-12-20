@@ -29,7 +29,7 @@ import { cn } from "../../lib/cn";
 import { haptic } from "../haptics";
 import { userFacingError } from "../userFacingError";
 import { isImeConfirmingKey } from "./imeKeys";
-import { decisionShortcutIndex } from "./DockedDecisionShelf";
+import { decisionShortcutIndex, useDecisionCardChrome } from "./DockedDecisionShelf";
 import { referenceMentionPathIsSafe, referenceMentionPathOf } from "./referenceFiles";
 import type { ReferenceFileReceipt } from "./referenceTypes";
 import { ReferenceAnswerAttachments } from "./promptAttach/ReferenceAnswerAttachments";
@@ -138,6 +138,7 @@ export function ReferencePromptCard({
   error = null,
   className,
 }: ReferencePromptCardProps) {
+  const dockedChrome = useDecisionCardChrome();
   const [selected, setSelected] = useState<readonly number[]>([]);
   const [custom, setCustom] = useState("");
   const [pending, setPending] = useState(false);
@@ -465,6 +466,7 @@ export function ReferencePromptCard({
       data-testid="reference-prompt-card"
       className={cn(
         "my-2.5 space-y-3 rounded-2xl border border-chat-border bg-chat-surface-raised p-3.5 shadow-sm",
+        dockedChrome,
         className,
       )}
       onKeyDown={(event) => {

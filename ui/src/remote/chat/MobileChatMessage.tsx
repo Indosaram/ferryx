@@ -3,6 +3,7 @@ import { AlertCircle, Check, ChevronRight, Copy, Loader2 } from "lucide-react";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { formatWorkedDuration } from "../agentConversation";
 import { cn } from "../../lib/cn";
+import { useChatDensity } from "./ChatDensityContext";
 import { ImageActionsProvider, type ImageActions } from "./messages/imageLightbox";
 import { MarkdownLinkActionsProvider, type MarkdownLinkActions } from "./messages/markdownLinks";
 import { AssistantSelectionToolbar, type CiteSelection } from "./messages/AssistantSelectionToolbar";
@@ -187,6 +188,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   announceLevel,
   className,
 }) => {
+  const desktopDensity = useChatDensity() === "desktop";
   const isUser = role === "user";
   const hasDuration = durationStartedAt !== undefined || Boolean(settledDurationLabel);
   // A native turn's start is an ISO instant; it prints as a local time like every other turn.
@@ -428,7 +430,10 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
             <div
               data-testid="user-message-bubble"
               data-user-message-bubble=""
-              className="min-w-0 gap-2 rounded-2xl border border-chat-border px-3.5 py-2.5 bg-chat-user-bubble text-chat-foreground leading-relaxed text-base break-words select-text"
+              className={cn(
+                "min-w-0 gap-2 bg-chat-user-bubble text-chat-foreground leading-relaxed break-words select-text",
+                desktopDensity ? "rounded-xl px-3.5 py-2 text-[15px]" : "rounded-2xl px-3.5 py-2.5 text-base",
+              )}
             >
               <p className="whitespace-pre-wrap">{findMessage.highlight(copyText, 0)}</p>
               {pending && (

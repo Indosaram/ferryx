@@ -23,9 +23,9 @@ describe("mobile chat QA states", () => {
     window.localStorage.removeItem(APPEARANCE_SETTINGS_STORAGE_KEY);
   });
 
-  it("seeds the production ReferencePromptCard in the message stream for a two-option approval", () => {
+  it("seeds the production ReferencePromptCard in the decision dock for a two-option approval", () => {
     renderState("prompt-approval");
-    expect(screen.getByTestId("chat-stream-prompt")).toContainElement(screen.getByTestId("reference-prompt-card"));
+    expect(screen.getByTestId("chat-decision-dock")).toContainElement(screen.getByTestId("reference-prompt-card"));
     // A two-option approval is the card's own Approve / Decline pair, not the option list.
     const card = screen.getByTestId("reference-prompt-card");
     expect(within(card).getByTestId("approval-accept")).toHaveTextContent("Yes, run it");

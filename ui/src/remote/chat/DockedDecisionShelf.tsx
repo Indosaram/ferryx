@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { isImeConfirmingKey } from "./imeKeys";
@@ -63,8 +63,12 @@ export interface DecisionShelfItem {
   readonly content: React.ReactNode;
 }
 
-/** A decision card drawn inside the shelf: the shelf is its tray, so the card drops its own. */
-export const DOCKED_DECISION_CARD_CLASS = "my-0 rounded-none border-0 bg-transparent shadow-none";
+const InDecisionShelf = createContext(false);
+
+/** A decision card drawn inside the shelf drops its own tray: the shelf is the tray. */
+export function useDecisionCardChrome(): string | null {
+  return useContext(InDecisionShelf) ? "my-0 rounded-none border-0 bg-transparent shadow-none" : null;
+}
 
 const FOCUSABLE_OPTION = '[role="radio"]:not([disabled]), [role="option"]:not([disabled]), [role="checkbox"]:not([disabled]), button:not([disabled])';
 
@@ -209,7 +213,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
         </button>
       </header>
       <div ref={bodyRef} key={current.id} data-testid="decision-shelf-body" className="max-h-[50vh] overflow-y-auto scrollbar-sleek">
-        {current.content}
+        <InDecisionShelf.Provider value={true}>{current.content}</InDecisionShelf.Provider>
       </div>
     </section>
   );

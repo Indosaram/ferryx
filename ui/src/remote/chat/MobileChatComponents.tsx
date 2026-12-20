@@ -8,7 +8,6 @@ import type { PluggableList } from "unified";
 import {
   ArrowUp,
   BookOpen,
-  Check,
   ChevronDown,
   ChevronRight,
   CircleCheck,
@@ -461,6 +460,11 @@ export interface ApprovalActionCardProps {
   className?: string;
 }
 
+const APPROVAL_ROW_CLASS =
+  "flex min-h-11 w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left text-[14px] text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+const APPROVAL_KEY_CLASS =
+  "flex size-6 shrink-0 items-center justify-center rounded-md bg-chat-surface-hover font-mono text-xs text-chat-foreground-secondary";
+
 export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
   title = "Needs your approval",
   bare = false,
@@ -503,38 +507,39 @@ export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
         />
       )}
 
-      {/* stacked, full width and 12px apart: a slip off one never lands on the other; the safe
-          choice (decline) carries the primary emphasis */}
-      <div className="flex flex-col gap-3">
+      {/* numbered rows, one per answer, each answerable with its digit; full-width rows keep a
+          slip on one from landing on the other */}
+      <div className="flex flex-col gap-0.5">
         <button
           type="button"
           data-testid="approval-accept"
           onClick={handleConfirm}
           disabled={isSubmitting}
           aria-busy={isSubmitting || undefined}
-          className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg border border-chat-border bg-chat-surface-raised px-4 py-2 text-left text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          aria-keyshortcuts="1"
+          className={APPROVAL_ROW_CLASS}
         >
-          {isSubmitting ? (
-            <Loader2 aria-hidden="true" className="size-4 shrink-0 animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Check aria-hidden="true" className="size-4 shrink-0" />
-          )}
-          <span className="min-w-0 break-words">{confirmLabel}</span>
+          <span aria-hidden="true" className={APPROVAL_KEY_CLASS}>
+            {isSubmitting ? <Loader2 className="size-3 animate-spin motion-reduce:animate-none" /> : "1"}
+          </span>
+          <span className="min-w-0 flex-1 break-words">{confirmLabel}</span>
         </button>
         <button
           type="button"
           data-testid="approval-decline"
           onClick={handleDecline}
           disabled={isSubmitting}
-          className="flex min-h-11 w-full items-center justify-center rounded-lg bg-chat-primary px-4 py-2 text-sm font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          aria-keyshortcuts="2"
+          className={APPROVAL_ROW_CLASS}
         >
-          <span className="min-w-0 break-words">{declineLabel}</span>
+          <span aria-hidden="true" className={APPROVAL_KEY_CLASS}>2</span>
+          <span className="min-w-0 flex-1 break-words">{declineLabel}</span>
         </button>
         {allowCustomFeedback && !showFeedbackInput && (
           <button
             type="button"
             onClick={() => setShowFeedbackInput(true)}
-            className="flex min-h-11 w-full items-center justify-center rounded-lg px-4 text-sm text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="flex min-h-11 w-full items-center rounded-xl px-2.5 text-left text-[13px] text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             Add a note
           </button>
@@ -560,13 +565,13 @@ export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
   return (
     <div
       className={cn(
-        "rounded-xl border border-chat-border bg-chat-surface p-3.5 my-2.5 space-y-3",
+        "my-2.5 space-y-3 rounded-2xl border border-chat-border bg-chat-surface-raised p-3.5 shadow-sm",
         className
       )}
     >
       <div className="space-y-1 min-w-0">
-        <h4 className="flex items-start gap-2 text-base font-semibold text-chat-foreground">
-          <AlertCircle aria-hidden="true" className="mt-1 size-4 shrink-0 text-status-warning" />
+        <h4 className="flex items-start gap-2 text-[15px] font-semibold leading-snug text-chat-danger">
+          <AlertCircle aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-chat-danger" />
           <span className="min-w-0 break-words">{title}</span>
         </h4>
         <p className="text-[0.9375rem] text-chat-foreground leading-relaxed break-words">
