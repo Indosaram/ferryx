@@ -1,323 +1,51 @@
-import React, {
-  useCallback,
-  useEffect,
-  useImperativeHandle,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import {
-  AlertCircle,
-  ArrowUp,
-  BookA,
-  Check,
-  ChevronDown,
-  CornerDownRight,
-  FileText,
-  ListPlus,
-  Loader2,
-  Pencil,
-  Mic,
-  Plus,
-  Quote,
-  Square,
-  Trash2,
-  Users,
-  X,
-} from "lucide-react";
+import React, { useCallback, useImperativeHandle, useState } from "react";
+import { Plus } from "lucide-react";
 import { cn } from "../../lib/cn";
-import { DESKTOP_CHAT_SEND_CHOICES, desktopChatSendMode, type DesktopChatSendChoice } from "../../lib/desktopChat";
-import type { SendMode } from "../../lib/scopedContracts";
+import { desktopChatSendMode, type DesktopChatSendChoice } from "../../lib/desktopChat";
 import type { ChatAttachment } from "./MobileChatComponents";
-import type { HeldMessage } from "./referenceQueue";
-import type { FollowUpMessage } from "./referenceFollowUp";
-import type {
-  ReferenceComposerCapabilities,
-  ReferenceComposerModelApply,
-  ReferenceComposerOptionApply,
-  ReferenceFileReceipt,
-} from "./referenceTypes";
-import { insertAtCaret } from "./referenceDictation";
-import { useMultiDictation, type DictationSubmit, type HostSttOption } from "./useMultiDictation";
-import { DictionaryHintsPanel, MultiTargetVoiceSheet, type VoiceTargetSession } from "./MultiTargetVoiceSheet";
+import { DictionaryHintsPanel, MultiTargetVoiceSheet } from "./MultiTargetVoiceSheet";
 import { MobileSheet } from "./MobileSheet";
 import { useChatDensity } from "./ChatDensityContext";
-import { ComposerSessionOptions } from "./composer/ComposerSessionOptions";
 import { isImeConfirmingKey } from "./imeKeys";
-import type {
-  AdditionalDirsControl,
-  AgentControl,
-  ChipItem,
-  ChipSources,
-  CitationInsert,
-  ExecutionModeControl,
-  FastModeControl,
-  PermissionControl,
-  PermissionMode,
-  QueueModeControl,
-  ThinkingControl,
-} from "./composer/chipTypes";
+import { ComposerSessionOptions } from "./composer/ComposerSessionOptions";
+import { ComposerCitationChips, ComposerQueueTray, ComposerStashMenu } from "./composer/ComposerQueueTray";
+import { ComposerSuggestionMenus } from "./composer/ComposerSuggestionMenus";
 import {
-  chipMarkdown,
-  chipTriggerAt,
-  citationMarkdown,
-  staticChipCandidates,
-  type ChipTrigger,
-} from "./composer/chips";
-import {
-  decideTextPaste,
-  isImageFile,
-  isPromptTooLong,
-  pasteTextFile,
-  promptLengthMessage,
-} from "./composer/composerLimits";
+  ComposerPrimaryControls,
+  ComposerStopButton,
+  composerToolButtonClass,
+  useArmedStop,
+} from "./composer/ComposerPrimaryControls";
+import type { CitationInsert, PermissionMode } from "./composer/chipTypes";
+import { citationMarkdown } from "./composer/chips";
+import { isPromptTooLong } from "./composer/composerLimits";
 import { INITIAL_RECALL, stepRecall, type RecallState } from "./composer/recallHistory";
+import { coarsePointer, type SurfaceKeyEvent } from "./composer/composerText";
+import type { MobileChatComposerHandle, MobileChatComposerProps } from "./composer/composerTypes";
+import { useComposerDraft } from "./composer/useComposerDraft";
 import {
-  readStashes,
-  removeStash,
-  saveStash,
-  stashableDraft,
-  type StashedPrompt,
-} from "./composer/promptStash";
-import { unescapeMarkdownText } from "./composer/markdown";
-import { VoiceConversationButton, type VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
-import { conversationAvailability } from "../../lib/voiceConversation";
+  useComposerAttach,
+  useComposerChips,
+  useComposerDictation,
+  useComposerSlash,
+  useComposerStash,
+  useQueuedEdit,
+} from "./composer/useComposerAssists";
 
 export type { ChatAttachment };
-
-export interface MobileChatComposerHandle {
-  clearDraft: () => void;
-  focus: () => void;
-  /** Insert a quote citation chip with an editable comment at the caret (composer.md). */
-  insertCitation: (citation: CitationInsert) => void;
-}
-
-/** Where a queued follow-up goes when the send button is pressed mid-turn. */
-export type FollowUpDefault = "queue" | "steer";
-
-/** Dictate once and send to several sessions; absent hides the multi-target button. */
-export interface ComposerMultiTargetVoice {
-  readonly sessions: readonly VoiceTargetSession[];
-  /** The session this composer belongs to, pre-selected in the picker. */
-  readonly currentSessionId?: string | null;
-  readonly submit: DictationSubmit;
-}
-
-export interface ComposerControlChange {
-  readonly controlId: string;
-  readonly valueId: string;
-  readonly label: string;
-  readonly apply: ReferenceComposerModelApply | ReferenceComposerOptionApply;
-}
-
-export interface ComposerControlNotice {
-  readonly status: "applied" | "rejected" | "unknown" | "pending" | "picker";
-  readonly message: string;
-}
+export type {
+  ComposerControlChange,
+  ComposerControlNotice,
+  ComposerMultiTargetVoice,
+  FollowUpDefault,
+  MobileChatComposerHandle,
+  MobileChatComposerProps,
+} from "./composer/composerTypes";
 
 /**
- * The message box of the reference chat (plan task 12).
- *
- * The draft belongs to the target (owning host + backend session + daemon incarnation), so the
- * owner passes the text in and takes every edit back out; the composer keeps its own copy only
- * when it is used standalone. A file is staged on the owning host by the owner and comes back as
- * an editable mention inside the draft, never as an opaque attachment this component would have
- * to upload.
- *
- * Held rows are messages the reference chat could not deliver when the user asked; nothing here
- * sends one on its own.
+ * The message box of the reference chat. The draft, its assists and the toolbar parts live in
+ * `./composer/`; this component wires them to one textarea and one keydown pipeline.
  */
-export interface MobileChatComposerProps {
-  /** The owner-scoped draft. Absent means the composer keeps its own text. */
-  readonly value?: string;
-  readonly onValueChange?: (text: string) => void;
-  /** The owning host refused to persist the draft; the draft is still here and the user is told. */
-  readonly draftUnsaved?: boolean;
-  /** Files already staged on the owning host for this target; the draft holds their mentions. */
-  readonly attachments?: readonly ReferenceFileReceipt[];
-  /** Stage files on the owning host; caret is where the mention is inserted. */
-  readonly onAttachFiles?: (files: readonly File[], caret: number) => void;
-  readonly showAttachments?: boolean;
-  /**
-   * Where a staged image's bytes can be shown. The host owns the file, so this client never
-   * builds a blob URL itself: without a URL the tile falls back to the file name, like t3code.
-   */
-  readonly attachmentPreviewUrl?: (receipt: ReferenceFileReceipt) => string | null;
-  readonly onRemoveAttachment?: (attachmentId: string) => void;
-  readonly attaching?: boolean;
-  readonly attachError?: string | null;
-  /** Held messages for this target, in the order the user wrote them. */
-  readonly heldMessages?: readonly HeldMessage[];
-  /** Held rows whose send is still on its way; each stays disabled until its own answer lands. */
-  readonly heldSendingIds?: readonly string[];
-  readonly heldUnsaved?: boolean;
-  readonly onEditHeld?: (id: string, text: string) => void;
-  readonly onSendHeld?: (id: string) => void;
-  readonly onRemoveHeld?: (id: string) => void;
-  /**
-   * Follow-ups admitted while the agent is working. Shown whenever present.
-   * Cancel is only offered before delivery.
-   */
-  readonly queuedMessages?: readonly FollowUpMessage[];
-  readonly onCancelQueued?: (id: string) => void;
-  /** Admit the draft to the target queue. `false` keeps the text in the box. */
-  readonly onQueue?: (text: string) => boolean | void;
-  /** Deliver now on the advertised steer path. `false` keeps the text in the box. */
-  readonly onSteer?: (text: string) => boolean | void;
-  /**
-   * A prompt is waiting on the original pane. The card itself is drawn in the message stream by
-   * the owner, never here, so the message box stays reachable with the keyboard open; this box
-   * only keeps Send beside Stop while the prompt is up.
-   */
-  readonly promptOpen?: boolean;
-  /** Something the user must know about this lane (a refused Stop, a held send, a lost host). */
-  readonly warning?: string | null;
-  /** One thing the user can do about the warning (retry, reconnect), drawn beside it. */
-  readonly warningAction?: { readonly label: string; readonly onAction: () => void } | null;
-  /** Send the draft. `false` means the owner kept it (held, refused) and the box must not clear. */
-  readonly onSend: (text: string) => boolean | void;
-  /**
-   * Free-form voice for this conversation. Present, the composer draws a talk button beside
-   * dictation and sends what was said through this same `onSend`, so a voice turn is a normal turn.
-   */
-  readonly voiceConversation?: VoiceConversationProps;
-  readonly onStop?: () => void;
-  readonly onClearDraft?: () => void;
-  readonly isRunning?: boolean;
-  readonly disabled?: boolean;
-  readonly placeholder?: string;
-  readonly className?: string;
-  /** The repository and branch strip drawn under the message box. */
-  readonly footer?: React.ReactNode;
-  /**
-   * Controls for this target only. Absent, null, or an empty list hides that control.
-   * Nothing here is filled in from the agent name or a previous pane.
-   */
-  readonly composerCapabilities?: ReferenceComposerCapabilities | null;
-  readonly onApplyControl?: (change: ComposerControlChange) => void;
-  readonly controlNotice?: ComposerControlNotice | null;
-  /** A change discards dictation and drops a late result. Absent is one unnamed fence. */
-  readonly dictationFence?: string;
-  /** Terminal mode, or any other surface that must not keep the microphone open. */
-  readonly dictationSuspended?: boolean;
-  /** Prompts already sent in this thread, oldest first, for ArrowUp recall. */
-  readonly sentPrompts?: readonly string[];
-  /** Inline chip sources for @ threads/models, # pull requests and $ skills. */
-  readonly chipSources?: ChipSources;
-  /** Permission mode control; absent hides it. mod+shift+a cycles the modes. */
-  readonly permissionControl?: PermissionControl;
-  /** Execution mode (Plan / Act / Auto / Accept-Edits); absent hides it. */
-  readonly executionModeControl?: ExecutionModeControl;
-  /** Custom `--agent` selector; absent hides it. */
-  readonly agentControl?: AgentControl;
-  /** Thinking level (off..max); absent hides it. */
-  readonly thinkingControl?: ThinkingControl;
-  /** Fast mode toggle; absent hides it. */
-  readonly fastModeControl?: FastModeControl;
-  /** `--add-dir` pills; absent hides it. */
-  readonly additionalDirsControl?: AdditionalDirsControl;
-  /** Steering / follow-up delivery mode; absent hides it. */
-  readonly queueModeControl?: QueueModeControl;
-  /** Which action the send button takes mid-turn; mod+enter does the opposite. */
-  readonly followUpDefault?: FollowUpDefault;
-  /** Save a queued message in place after an in-composer edit. */
-  readonly onEditQueued?: (id: string, text: string) => void;
-  /** Remove one queued message. */
-  readonly onRemoveQueued?: (id: string) => void;
-  /** Send a queued message now, into the running turn when there is one. */
-  readonly onSendQueuedNow?: (id: string) => void;
-  /** Interrupt the active turn and run this queued message immediately. */
-  readonly onInterruptQueued?: (id: string) => void;
-  /** Stop the running turn from the composer when the draft is empty. */
-  readonly onInterrupt?: () => void;
-  /**
-   * Scheduled send (Interrupt now, After this turn, Next wake, In N min). Present, the send button
-   * gains an options menu, also opened by a long press. `false` keeps the text in the box.
-   */
-  readonly onScheduledSend?: (text: string, mode: SendMode, choice: DesktopChatSendChoice) => boolean | void;
-  /** The N of "In N min"; defaults to 10. */
-  readonly scheduledSendMinutes?: number;
-  /** Host-side transcription on the paired computer; used when the person turned it on. */
-  readonly hostStt?: HostSttOption | null;
-  readonly multiTargetVoice?: ComposerMultiTargetVoice;
-  /** Shows the dictionary hints button next to the microphone. */
-  readonly showDictionaryHints?: boolean;
-}
-
-/** How long the send button must be held before the scheduled-send menu opens. */
-const SEND_LONG_PRESS_MS = 500;
-
-/** How long a first tap on Stop stays armed on a touch screen before it needs arming again. */
-const STOP_ARM_MS = 3000;
-
-interface SlashSpan {
-  readonly start: number;
-  readonly token: string;
-}
-
-function slashTokenAt(value: string, caret: number): SlashSpan | null {
-  const at = Number.isFinite(caret) ? Math.min(Math.max(0, Math.trunc(caret)), value.length) : value.length;
-  const match = /(?:^|\s)(\/[^\s]*)$/.exec(value.slice(0, at));
-  if (!match?.[1]) return null;
-  return { start: at - match[1].length, token: match[1] };
-}
-
-function slashCommandText(name: string): string {
-  const bare = name.replace(/^\/+/, "").trim();
-  return bare.length === 0 ? "/" : `/${bare} `;
-}
-
-function slashNameMatches(name: string, token: string): boolean {
-  const bare = name.replace(/^\/+/, "").toLowerCase();
-  const typed = token.replace(/^\/+/, "").toLowerCase();
-  return bare.startsWith(typed);
-}
-
-/** A held message named in a button's label: enough to tell rows apart, never a whole paragraph. */
-function heldName(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > 40 ? `${flat.slice(0, 39)}…` : flat;
-}
-
-function coarsePointer(): boolean {
-  return typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches === true;
-}
-
-/** The keyboard shape the textarea produces; React events satisfy it structurally. */
-type SurfaceKeyEvent = {
-  readonly key: string;
-  readonly shiftKey: boolean;
-  readonly ctrlKey: boolean;
-  readonly metaKey: boolean;
-  readonly altKey: boolean;
-  readonly keyCode?: number;
-  readonly isComposing?: boolean;
-  readonly preventDefault: () => void;
-};
-
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-/**
- * Cmd/Ctrl+Shift+V keeps a large paste editable instead of attaching it. A browser's paste
- * event carries no modifier keys and React's synthetic event drops them too, so the chord is
- * read from the keydown that always precedes the paste (and from the event itself when a test
- * or a future browser does report it).
- */
-function keepsPasteEditable(event: unknown, chordFromKeydown: boolean): boolean {
-  if (chordFromKeydown) return true;
-  const parts = [event, (event as { nativeEvent?: unknown } | null)?.nativeEvent];
-  for (const part of parts) {
-    const chord = part as { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean } | null | undefined;
-    if (chord && (chord.metaKey === true || chord.ctrlKey === true) && chord.shiftKey === true) return true;
-  }
-  return false;
-}
-
 export const MobileChatComposer = React.forwardRef<
   MobileChatComposerHandle,
   MobileChatComposerProps
@@ -380,105 +108,29 @@ export const MobileChatComposer = React.forwardRef<
   multiTargetVoice,
   showDictionaryHints = false,
 }, ref) => {
-  const isControlled = value !== undefined;
-  const [internalText, setInternalText] = useState("");
-  const text = isControlled ? value : internalText;
-  const [editingHeldId, setEditingHeldId] = useState<string | null>(null);
-  const [editingHeldText, setEditingHeldText] = useState("");
-  // Staged files and held rows fold behind count chips so they never push the box off screen.
-  const [filesOpen, setFilesOpen] = useState(false);
-  const [heldOpen, setHeldOpen] = useState(false);
-  const isComposingRef = useRef(false);
-  // On a touch screen Stop takes two taps: the first arms it, so a slip never ends a turn.
-  const [stopArmed, setStopArmed] = useState(false);
+  const draft = useComposerDraft({ value, onValueChange, onClearDraft });
+  const {
+    text,
+    setText,
+    textareaRef,
+    textRef,
+    isComposingRef,
+    partialSpanRef,
+    pendingCaretRef,
+    recallRef,
+    caretPos,
+    activeCaret,
+    rememberCaret,
+    writeAt,
+    clearDraft,
+    focus,
+    caretAtStart,
+    clearSentField,
+  } = draft;
   const desktop = useChatDensity() === "desktop";
-  const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (stopTimerRef.current) clearTimeout(stopTimerRef.current);
-  }, []);
-  useEffect(() => {
-    if (!isRunning) setStopArmed(false);
-  }, [isRunning]);
-  const handleStop = useCallback(() => {
-    if (stopTimerRef.current) clearTimeout(stopTimerRef.current);
-    if (!coarsePointer() || stopArmed) {
-      setStopArmed(false);
-      onStop?.();
-      return;
-    }
-    setStopArmed(true);
-    stopTimerRef.current = setTimeout(() => setStopArmed(false), STOP_ARM_MS);
-  }, [onStop, stopArmed]);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const textRef = useRef(text);
-  textRef.current = text;
-  const primaryFollowUpRef = useRef<"queue" | "steer" | null>(null);
-  const fenceRef = useRef(dictationFence);
-  fenceRef.current = dictationFence;
-  const partialSpanRef = useRef<{ start: number; end: number } | null>(null);
-  const pendingCaretRef = useRef<number | null>(null);
-  /** Whether the keydown right before a paste held the keep-it-editable chord. */
-  const pasteChordRef = useRef(false);
-  const [caretPos, setCaretPos] = useState(0);
-  const [slashIndex, setSlashIndex] = useState(0);
-  const [slashDismissed, setSlashDismissed] = useState(false);
-
-  useLayoutEffect(() => {
-    const next = pendingCaretRef.current;
-    if (next === null) return;
-    pendingCaretRef.current = null;
-    const el = textareaRef.current;
-    if (!el) return;
-    el.setSelectionRange(Math.min(Math.max(0, next), el.value.length), Math.min(Math.max(0, next), el.value.length));
-  }, [text]);
-
-  const rememberCaret = useCallback((node: HTMLTextAreaElement | null = textareaRef.current) => {
-    if (node === null || typeof node.selectionStart !== "number") return;
-    setCaretPos(node.selectionStart);
-  }, []);
-
-  const setText = useCallback(
-    (next: string) => {
-      if (!isControlled) setInternalText(next);
-      onValueChange?.(next);
-    },
-    [isControlled, onValueChange],
-  );
-
-  const writeAt = useCallback((start: number, end: number, insertion: string) => {
-    if (isComposingRef.current) return;
-    const current = textRef.current;
-    const next = insertAtCaret(current, start, end, insertion);
-    pendingCaretRef.current = next.caret;
-    partialSpanRef.current = insertion.length === 0 ? null : { start: Math.min(start, end), end: next.caret };
-    setText(next.value);
-    setCaretPos(next.caret);
-  }, [setText]);
-
-  const adjustHeight = useCallback(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    const nextHeight = Math.min(el.scrollHeight, 220);
-    el.style.height = `${Math.max(nextHeight, 36)}px`;
-  }, []);
-
-  useEffect(() => {
-    adjustHeight();
-  }, [text, adjustHeight]);
-
-  const clearDraft = useCallback(() => {
-    setText("");
-    if (textareaRef.current) {
-      textareaRef.current.style.height = "36px";
-    }
-    onClearDraft?.();
-  }, [setText, onClearDraft]);
-
-  const focus = useCallback(() => {
-    textareaRef.current?.focus();
-  }, []);
+  const { stopArmed, handleStop } = useArmedStop(isRunning, onStop);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const primaryFollowUpRef = React.useRef<"queue" | "steer" | null>(null);
 
   useImperativeHandle(ref, () => ({
     clearDraft,
@@ -489,22 +141,7 @@ export const MobileChatComposer = React.forwardRef<
       writeAt(Math.min(at, textRef.current.length), Math.min(at, textRef.current.length), citationMarkdown(citation, ""));
       focus();
     },
-  }), [clearDraft, focus, writeAt]);
-
-  /** Where a mention goes: the caret the single input surface reports. */
-  const caret = useCallback((): number => {
-    const el = textareaRef.current;
-    // The element's own selection is authoritative; the tracked position is the fallback for
-    // a textarea that is not in the DOM yet.
-    return el !== null && typeof el.selectionStart === "number" ? el.selectionStart : caretPos;
-  }, [caretPos]);
-
-  const clearSentField = useCallback(() => {
-    setText("");
-    if (textareaRef.current) {
-      textareaRef.current.style.height = "36px";
-    }
-  }, [setText]);
+  }), [clearDraft, focus, partialSpanRef, textRef, textareaRef, writeAt]);
 
   const handleQueue = useCallback(() => {
     if (disabled || attaching || isPromptTooLong(textRef.current)) return;
@@ -513,7 +150,7 @@ export const MobileChatComposer = React.forwardRef<
     const consumed = onQueue?.(trimmed);
     if (consumed === false) return;
     clearSentField();
-  }, [attaching, clearSentField, disabled, onQueue, text]);
+  }, [attaching, clearSentField, disabled, onQueue, text, textRef]);
 
   const handleSteer = useCallback(() => {
     if (disabled || attaching || isPromptTooLong(textRef.current)) return;
@@ -522,178 +159,27 @@ export const MobileChatComposer = React.forwardRef<
     const consumed = onSteer?.(trimmed);
     if (consumed === false) return;
     clearSentField();
-  }, [attaching, clearSentField, disabled, onSteer, text]);
+  }, [attaching, clearSentField, disabled, onSteer, text, textRef]);
 
-  // --- G3 parity: limits, recall, stash, chips, queued edit, permission ---
-  const storageRef = useRef<Storage | null>(typeof window === "undefined" ? null : window.localStorage);
-  const [stashes, setStashes] = useState<readonly StashedPrompt[]>(() => readStashes(storageRef.current));
-  const [stashMenuOpen, setStashMenuOpen] = useState(false);
-  const recallRef = useRef<RecallState>(INITIAL_RECALL);
-  const editingQueuedRef = useRef<string | null>(null);
-  const [editingQueuedId, setEditingQueuedId] = useState<string | null>(null);
-  const savedDraftRef = useRef("");
-  const [chipMenu, setChipMenu] = useState<{
-    trigger: ChipTrigger;
-    query: string;
-    items: readonly ChipItem[];
-    index: number;
-  } | null>(null);
-  const [citationEdit, setCitationEdit] = useState<{ index: number; comment: string } | null>(null);
-  /** The directory typed into the `--add-dir` field, before it becomes a pill. */
+  const { editingQueuedId, editingQueuedRef, beginQueuedEdit, endQueuedEdit, commitQueuedEdit } =
+    useQueuedEdit(draft, queuedMessages, onEditQueued);
+  const { stashes, stashMenuOpen, restoreStash, toggleStash, forgetStash } = useComposerStash(draft, attachments);
+  const { chipMenu, insertChip, chipKey } = useComposerChips(draft, chipSources);
+  const { slashOptions, slashIndex, slashVisible, insertSlash, slashKey, resetSlashDismissed } =
+    useComposerSlash(draft, composerCapabilities);
+  const { pasteChordRef, handlePaste, handleDrop, handleFileChange } = useComposerAttach(draft, {
+    disabled,
+    onAttachFiles,
+    fileInputRef,
+  });
+  const { dictation, toggleDictation } = useComposerDictation(draft, { dictationFence, dictationSuspended, hostStt });
+  const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
+  const [hintsSheetOpen, setHintsSheetOpen] = useState(false);
 
-  const activeCaret = caretPos;
-  const activeCaretRef = useRef(activeCaret);
-  activeCaretRef.current = activeCaret;
-
-  const beginQueuedEdit = useCallback((messageId: string, messageText: string) => {
-    savedDraftRef.current = textRef.current;
-    editingQueuedRef.current = messageId;
-    setEditingQueuedId(messageId);
-    recallRef.current = INITIAL_RECALL;
-    setText(messageText);
-    pendingCaretRef.current = messageText.length;
-  }, [setText]);
-
-  const endQueuedEdit = useCallback((restoreDraft: boolean) => {
-    const saved = savedDraftRef.current;
-    savedDraftRef.current = "";
-    editingQueuedRef.current = null;
-    setEditingQueuedId(null);
-    // While editing, the composer holds the queued text; the previous draft returns after.
-    setText(restoreDraft ? saved : textRef.current);
-  }, [setText]);
-
-  const commitQueuedEdit = useCallback(() => {
-    const id = editingQueuedRef.current;
-    if (id === null) return;
-    const current = textRef.current;
-    const trimmed = current.trim();
-    if (trimmed.length > 0) onEditQueued?.(id, trimmed);
-    endQueuedEdit(true);
-  }, [endQueuedEdit, onEditQueued]);
-
-  // If the queued message being edited starts or is removed, the edit ends: changed content
-  // moves into the composer when the previous draft was empty, and is discarded otherwise.
-  useEffect(() => {
-    const id = editingQueuedRef.current;
-    if (id === null) return;
-    if (queuedMessages.some((message) => message.id === id)) return;
-    const previousEmpty = savedDraftRef.current.trim().length === 0;
-    endQueuedEdit(!previousEmpty);
-  }, [queuedMessages, endQueuedEdit]);
-
-  const restoreStash = useCallback((entry: StashedPrompt) => {
-    recallRef.current = INITIAL_RECALL;
-    setText(entry.text);
-    pendingCaretRef.current = entry.text.length;
-    setStashMenuOpen(false);
-    // The stash keeps the draft's attachment NAMES (composer.md:210-212 says a stash holds "the
-    // current prompt and its attachments"), but neither surface has a name-to-file route: the host
-    // stages bytes the picker handed it, so re-attaching by name would have to guess a path. The
-    // text comes back, and the card below reports the files the owner could not restore instead of
-    // pretending it did. See the lane's CLAIM for this as a stated non-parity.
-  }, [setText]);
-
-  const toggleStash = useCallback(() => {
-    const current = textRef.current;
-    const names = attachments.map((att) => att.displayName);
-    const stashable = stashableDraft(current, names);
-    if (stashable !== null) {
-      setStashes(saveStash(storageRef.current, stashable));
-      clearDraft();
-      setStashMenuOpen(false);
-      return;
-    }
-    const existing = readStashes(storageRef.current);
-    setStashes(existing);
-    if (existing.length === 1) restoreStash(existing[0]);
-    else if (existing.length > 1) setStashMenuOpen((open) => !open);
-  }, [attachments, clearDraft, restoreStash]);
-
-  const chipTrigger = useMemo(() => {
-    if (!chipSources) return null;
-    for (const trigger of ["@", "#", "$"] as const) {
-      const hit = chipTriggerAt(text, activeCaret, trigger);
-      if (hit) return hit;
-    }
-    return null;
-  }, [text, activeCaret, chipSources]);
-
-  useEffect(() => {
-    if (chipTrigger === null || !chipSources) {
-      setChipMenu(null);
-      return;
-    }
-    const { trigger, query } = chipTrigger;
-    let cancelled = false;
-    const needle = query.toLowerCase();
-    const apply = (items: readonly ChipItem[]) => {
-      if (cancelled) return;
-      const filtered = items.filter((item) => item.label.toLowerCase().includes(needle));
-      setChipMenu({ trigger, query, items: filtered, index: 0 });
-    };
-    const source =
-      trigger === "@" ? chipSources.threads : trigger === "#" ? chipSources.pullRequests : null;
-    if (source) {
-      setChipMenu({ trigger, query, items: [], index: 0 });
-      source(query)
-        .then(apply)
-        .catch(() => apply([]));
-    } else {
-      apply(staticChipCandidates(trigger, chipSources));
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [chipTrigger, chipSources]);
-
-  const insertChip = useCallback((item: ChipItem) => {
-    const menu = chipMenu;
-    if (menu === null) return;
-    const span = chipTriggerAt(textRef.current, activeCaretRef.current, menu.trigger);
-    if (span === null) return;
+  const replaceCitation = useCallback((start: number, end: number, insertion: string) => {
     partialSpanRef.current = null;
-    writeAt(span.start, span.end, `${chipMarkdown(item)} `);
-    setChipMenu(null);
-  }, [chipMenu, writeAt]);
-
-  /** Citation chips in the draft: readable markdown with the comment as the link title. */
-  const citationSpans = useMemo(() => {
-    const spans: { start: number; end: number; label: string; preview: string; text: string; messageId: string; comment: string }[] = [];
-    // The label is escape-aware: a quote holding `]` or an encoded line break is still one label.
-    const pattern = /\[((?:\\.|[^\\\]\n])*)\]\(ferryx:\/\/cite\/([^)\s]+)(?:\s+"([^"]*)")?\)/g;
-    let match = pattern.exec(text);
-    while (match !== null) {
-      // The whole quote is in the label; the chip row shows its first line only.
-      const quoted = unescapeMarkdownText(match[1]);
-      spans.push({
-        start: match.index,
-        end: match.index + match[0].length,
-        label: match[1],
-        preview: quoted.split("\n")[0] ?? "",
-        text: quoted,
-        messageId: decodeURIComponent(match[2]),
-        comment: match[3] ?? "",
-      });
-      match = pattern.exec(text);
-    }
-    return spans;
-  }, [text]);
-
-  const saveCitationComment = useCallback(() => {
-    if (citationEdit === null) return;
-    const span = citationSpans[citationEdit.index];
-    if (span) {
-      const comment = citationEdit.comment.trim();
-      const next = citationMarkdown(
-        { messageId: span.messageId, text: span.text },
-        comment,
-      );
-      partialSpanRef.current = null;
-      writeAt(span.start, span.end, next);
-    }
-    setCitationEdit(null);
-  }, [citationEdit, citationSpans, writeAt]);
+    writeAt(start, end, insertion);
+  }, [partialSpanRef, writeAt]);
 
   const cyclePermission = useCallback(() => {
     if (!permissionControl || permissionControl.modes.length === 0) return;
@@ -701,7 +187,6 @@ export const MobileChatComposer = React.forwardRef<
     const current = modes.indexOf(permissionControl.current ?? modes[0]);
     permissionControl.onChange(modes[(current + 1) % modes.length] as PermissionMode);
   }, [permissionControl]);
-
 
   const handleSend = useCallback(() => {
     // A running pane still takes typed text (that is how a TUI is driven), and a prompt waiting
@@ -724,28 +209,9 @@ export const MobileChatComposer = React.forwardRef<
     if (textareaRef.current) {
       textareaRef.current.style.height = "36px";
     }
-  }, [commitQueuedEdit, disabled, attaching, text, onSend, setText]);
-
-  const [sendMenuOpen, setSendMenuOpen] = useState(false);
-  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const longPressFiredRef = useRef(false);
-  const cancelLongPress = useCallback(() => {
-    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
-    longPressTimerRef.current = null;
-  }, []);
-  useEffect(() => cancelLongPress, [cancelLongPress]);
-  const beginLongPress = useCallback(() => {
-    longPressFiredRef.current = false;
-    cancelLongPress();
-    longPressTimerRef.current = setTimeout(() => {
-      longPressTimerRef.current = null;
-      longPressFiredRef.current = true;
-      setSendMenuOpen(true);
-    }, SEND_LONG_PRESS_MS);
-  }, [cancelLongPress]);
+  }, [commitQueuedEdit, disabled, attaching, editingQueuedRef, recallRef, text, textRef, textareaRef, onSend, setText]);
 
   const handleScheduledSend = useCallback((choice: DesktopChatSendChoice) => {
-    setSendMenuOpen(false);
     if (!onScheduledSend || disabled || attaching || isPromptTooLong(textRef.current)) return;
     const trimmed = textRef.current.trim();
     if (!trimmed) return;
@@ -753,180 +219,13 @@ export const MobileChatComposer = React.forwardRef<
     if (consumed === false) return;
     recallRef.current = INITIAL_RECALL;
     clearSentField();
-  }, [attaching, clearSentField, disabled, onScheduledSend, scheduledSendMinutes]);
-
-  const slashSpan = composerCapabilities && composerCapabilities.slashCommands.length > 0
-    ? slashTokenAt(text, activeCaret)
-    : null;
-  const slashOptions = slashSpan === null || composerCapabilities === null
-    ? []
-    : composerCapabilities.slashCommands.filter((command) => slashNameMatches(command.name, slashSpan.token));
-  const slashOpen = slashOptions.length > 0;
-  const slashVisible = slashOpen && !slashDismissed;
-
-  const insertSlash = useCallback((name: string) => {
-    const span = slashTokenAt(textRef.current, activeCaret);
-    if (span === null) return;
-    const insertion = slashCommandText(name);
-    partialSpanRef.current = null;
-    writeAt(span.start, span.start + span.token.length, insertion);
-    setSlashIndex(0);
-  }, [activeCaret, writeAt]);
-
-  const slashKey = useCallback((event: SurfaceKeyEvent): boolean => {
-    if (!slashVisible) return false;
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      setSlashIndex((index) => (index + 1) % slashOptions.length);
-      return true;
-    }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setSlashIndex((index) => (index - 1 + slashOptions.length) % slashOptions.length);
-      return true;
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      setSlashDismissed(true);
-      return true;
-    }
-    if (event.key === "Enter" && !event.shiftKey) {
-      if (isImeConfirmingKey(event as never, isComposingRef.current)) return false;
-      event.preventDefault();
-      const chosen = slashOptions[slashIndex] ?? slashOptions[0];
-      if (chosen) insertSlash(chosen.name);
-      return true;
-    }
-    return false;
-  }, [insertSlash, slashIndex, slashOptions, slashVisible]);
-
-  const applyDictation = useCallback((transcript: string, fence: string) => {
-    if (fenceRef.current !== fence || isComposingRef.current) return;
-    const current = textRef.current;
-    const el = textareaRef.current;
-    const span = partialSpanRef.current;
-    const start = span ? span.start : (el?.selectionStart ?? current.length);
-    const end = span ? span.end : (el?.selectionEnd ?? start);
-    writeAt(start, end, transcript);
-  }, [writeAt]);
-
-  const dictation = useMultiDictation({
-    fence: dictationFence,
-    suspended: dictationSuspended,
-    hostStt,
-    onPartial: applyDictation,
-    onFinal: (transcript, fence) => {
-      applyDictation(transcript, fence);
-      partialSpanRef.current = null;
-    },
-    onSettled: () => {
-      partialSpanRef.current = null;
-    },
-  });
-  const dictating = dictation.dictating;
-  const dictationToggle = dictation.toggle;
-  const dictationAvailable = dictation.available;
-  const toggleDictation = useCallback(() => {
-    if (!dictationAvailable || dictationSuspended) return;
-    dictationToggle();
-  }, [dictationAvailable, dictationSuspended, dictationToggle]);
-  const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
-  const [hintsSheetOpen, setHintsSheetOpen] = useState(false);
-
-  const chipKey = useCallback((event: SurfaceKeyEvent): boolean => {
-    const menu = chipMenu;
-    if (menu === null || menu.items.length === 0) return false;
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      setChipMenu((current) => current === null ? null : { ...current, index: (current.index + 1) % current.items.length });
-      return true;
-    }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setChipMenu((current) => current === null ? null : { ...current, index: (current.index - 1 + current.items.length) % current.items.length });
-      return true;
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      setChipMenu(null);
-      return true;
-    }
-    if (event.key === "Enter" && !event.shiftKey) {
-      if (isImeConfirmingKey(event as never, Boolean(event.isComposing))) return false;
-      event.preventDefault();
-      const chosen = menu.items[menu.index] ?? menu.items[0];
-      if (chosen) insertChip(chosen);
-      return true;
-    }
-    return false;
-  }, [chipMenu, insertChip]);
-
-  const attachFilesAt = useCallback((files: readonly File[]) => {
-    if (files.length === 0 || onAttachFiles === undefined) return false;
-    const at = activeCaret;
-    onAttachFiles(files, at);
-    return true;
-  }, [activeCaret, onAttachFiles]);
-
-  const handlePaste = useCallback(
-    (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      if (disabled) return;
-      // The keep-editable chord belongs to this one paste: it is spent here whether the paste
-      // becomes an attachment, an image, or nothing at all.
-      const keepShortcut = keepsPasteEditable(event, pasteChordRef.current);
-      pasteChordRef.current = false;
-      const data = event.clipboardData;
-      const images = Array.from(data?.files ?? []).filter(isImageFile);
-      if (images.length > 0) {
-        event.preventDefault();
-        attachFilesAt(images);
-        return;
-      }
-      const pasted = data?.getData("text/plain") ?? "";
-      if (pasted.length === 0) return;
-      const at = caret();
-      // A paste over a selection replaces it: the draft it leaves is smaller than the sum, so the
-      // limit check must count only the text the selection gave back (composer.md:8-13).
-      const selection = textareaRef.current;
-      const replaced =
-        selection !== null && selection.selectionEnd > selection.selectionStart
-          ? selection.selectionEnd - selection.selectionStart
-          : 0;
-      if (decideTextPaste(pasted, textRef.current.length, at, keepShortcut, replaced).attach) {
-        event.preventDefault();
-        onAttachFiles?.([pasteTextFile(pasted)], at);
-        return;
-      }
-      if (keepShortcut) {
-        // Pasting a large text as text: the controlled draft takes it in here, so the box holds
-        // exactly the same text whether or not the browser inserts into a mirrored value.
-        event.preventDefault();
-        writeAt(at, at, pasted);
-      }
-    },
-    [attachFilesAt, caret, disabled, onAttachFiles, writeAt],
-  );
-
-  const handleDrop = useCallback(
-    (event: React.DragEvent<HTMLTextAreaElement>) => {
-      const images = Array.from(event.dataTransfer?.files ?? []).filter(isImageFile);
-      if (images.length === 0) return;
-      event.preventDefault();
-      attachFilesAt(images);
-    },
-    [attachFilesAt],
-  );
-
-  const caretAtStart = useCallback((): boolean => {
-    const el = textareaRef.current;
-    return (el !== null && typeof el.selectionStart === "number" ? el.selectionStart : caretPos) === 0;
-  }, [caretPos]);
+  }, [attaching, clearSentField, disabled, onScheduledSend, recallRef, scheduledSendMinutes, textRef]);
 
   const applyRecall = useCallback((next: RecallState, direction: "up" | "down") => {
     recallRef.current = next;
     setText(next.recalled);
     pendingCaretRef.current = direction === "up" ? 0 : next.recalled.length;
-  }, [setText]);
+  }, [pendingCaretRef, recallRef, setText]);
 
   /** The composer's one keydown pipeline, on the single textarea surface. */
   const surfaceKeyDown = useCallback(
@@ -1009,6 +308,7 @@ export const MobileChatComposer = React.forwardRef<
       return false;
     },
     [
+      activeCaret,
       applyRecall,
       attachments.length,
       beginQueuedEdit,
@@ -1021,9 +321,12 @@ export const MobileChatComposer = React.forwardRef<
       handleSteer,
       onEditQueued,
       onSendQueuedNow,
+      pasteChordRef,
       queuedMessages,
+      recallRef,
       sentPrompts,
       slashKey,
+      textRef,
       toggleDictation,
       toggleStash,
     ],
@@ -1035,44 +338,16 @@ export const MobileChatComposer = React.forwardRef<
       if (isComposingRef.current) return;
       surfaceKeyDown(e);
     },
-    [surfaceKeyDown],
+    [isComposingRef, surfaceKeyDown],
   );
 
   const handleCompositionStart = useCallback(() => {
     isComposingRef.current = true;
-  }, []);
+  }, [isComposingRef]);
 
   const handleCompositionEnd = useCallback(() => {
     isComposingRef.current = false;
-  }, []);
-
-  const handleFileChange = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const files = e.target.files;
-      if (!files || files.length === 0) return;
-      const chosen = Array.from(files);
-      // read the caret before the input takes the focus
-      const at = caret();
-      if (fileInputRef.current) {
-        fileInputRef.current.value = "";
-      }
-      onAttachFiles?.(chosen, at);
-    },
-    [caret, onAttachFiles],
-  );
-
-  const beginHeldEdit = useCallback((message: HeldMessage) => {
-    setEditingHeldId(message.id);
-    setEditingHeldText(message.text);
-  }, []);
-
-  const commitHeldEdit = useCallback(() => {
-    if (editingHeldId === null) return;
-    const trimmed = editingHeldText.trim();
-    if (trimmed.length > 0) onEditHeld?.(editingHeldId, trimmed);
-    setEditingHeldId(null);
-    setEditingHeldText("");
-  }, [editingHeldId, editingHeldText, onEditHeld]);
+  }, [isComposingRef]);
 
   const canSubmit = text.trim().length > 0 && !disabled && !attaching && !isPromptTooLong(text);
   // A prompt waiting on the original pane is a question this box answers, so the box keeps Send
@@ -1093,80 +368,9 @@ export const MobileChatComposer = React.forwardRef<
   // Stop takes the primary slot only when nothing else is there; beside a live Send it moves to
   // the far edge, so a slip never turns an answer into a stop.
   const stopInPrimarySlot = !showsSend && primaryFollowUp === null;
-  const toolButton = cn(
-    "flex shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-    desktop ? "size-8" : "size-11",
-  );
-  const roundAction = cn(
-    "flex shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-    desktop ? "size-8" : "size-11",
-  );
-  const hasExtras =
-    draftUnsaved ||
-    warning !== null ||
-    attachError !== null ||
-    isPromptTooLong(text) ||
-    stashMenuOpen ||
-    attachments.length > 0 ||
-    heldMessages.length > 0 ||
-    queuedMessages.length > 0;
-  const fileCountLabel = `${attachments.length} ${attachments.length === 1 ? "file" : "files"}`;
-  const heldCountLabel = `${heldMessages.length} held`;
-  // Without a scheduled-send menu, Send sits directly in the justify-between row, at the edge
-  // opposite Stop.
-  const sendButton = (
-    <button
-      type="button"
-      data-testid="send-button"
-      aria-label="Send message"
-      title="Send message"
-      disabled={!canSubmit}
-      onClick={() => {
-        if (longPressFiredRef.current) {
-          longPressFiredRef.current = false;
-          return;
-        }
-        handleSend();
-      }}
-      {...(onScheduledSend
-        ? {
-            onPointerDown: beginLongPress,
-            onPointerUp: cancelLongPress,
-            onPointerLeave: cancelLongPress,
-            onPointerCancel: cancelLongPress,
-            onContextMenu: (event: React.MouseEvent) => event.preventDefault(),
-          }
-        : {})}
-      className={cn(
-        roundAction,
-        !canSubmit
-          ? "cursor-not-allowed bg-chat-surface-raised text-chat-foreground-tertiary"
-          : answersWaitingPrompt
-            ? "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90"
-            : "bg-chat-foreground text-chat-screen hover:bg-chat-foreground/90",
-      )}
-    >
-      <ArrowUp aria-hidden="true" className={cn(desktop ? "size-4" : "size-5", "stroke-[2.5]")} />
-    </button>
-  );
-  const stopButton = isRunning ? (
-    <button
-      type="button"
-      data-testid="stop-button"
-      data-armed={stopArmed || undefined}
-      aria-label={stopArmed ? "Tap again to stop the running turn" : "Stop the running turn"}
-      title="Stop the running turn"
-      onClick={handleStop}
-      className={cn(
-        roundAction,
-        stopArmed
-          ? "bg-chat-danger text-chat-screen ring-2 ring-chat-danger/40 ring-offset-1 ring-offset-chat-composer-surface"
-          : "bg-chat-foreground text-chat-screen hover:bg-chat-foreground/90",
-      )}
-    >
-      <Square aria-hidden="true" className={cn(desktop ? "size-3" : "size-3.5", "fill-current")} />
-    </button>
-  ) : null;
+
+  const toolButton = composerToolButtonClass(desktop);
+  const stopButton = isRunning ? <ComposerStopButton stopArmed={stopArmed} handleStop={handleStop} desktop={desktop} /> : null;
 
   return (
     <div
@@ -1179,349 +383,33 @@ export const MobileChatComposer = React.forwardRef<
         className
       )}
     >
-      {hasExtras && (
-      // Banners, files and held rows scroll on their own, so the message box always stays on
-      // screen above the keyboard.
-      <div
-        data-testid="chat-composer-extras"
-        className="max-h-[45dvh] overflow-y-auto overscroll-contain scrollbar-sleek"
-      >
-      {draftUnsaved && (
-        <div
-          data-testid="chat-composer-draft-unsaved"
-          role="status"
-          className="flex items-center gap-2 px-3 pt-2 pb-1 text-xs text-chat-danger"
-        >
-          <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
-          <span>This draft could not be saved on this device. It stays here until you send it.</span>
-        </div>
-      )}
-      {warning !== null && (
-        <div
-          data-testid="chat-composer-warning"
-          role="status"
-          aria-live="polite"
-          className="flex items-center gap-2 px-3 pt-2 pb-1 text-xs text-chat-foreground-secondary"
-        >
-          <span className="min-w-0 flex-1">{warning}</span>
-          {warningAction !== null && (
-            <button
-              type="button"
-              data-testid="chat-composer-warning-action"
-              onClick={warningAction.onAction}
-              className="flex min-h-11 shrink-0 items-center rounded-md px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              {warningAction.label}
-            </button>
-          )}
-        </div>
-      )}
-      {attachError !== null && (
-        <div
-          data-testid="chat-composer-attach-error"
-          role="alert"
-          className="flex items-center gap-2 px-3 pt-2 pb-1 text-xs text-chat-danger"
-        >
-          <span>{attachError}</span>
-        </div>
-      )}
-      {isPromptTooLong(text) && (
-        <p
-          data-testid="chat-composer-length-error"
-          role="alert"
-          className="px-3 pt-2 pb-1 text-xs text-chat-danger"
-        >
-          {promptLengthMessage(text)}
-        </p>
-      )}
-      {(attachments.length > 0 || heldMessages.length > 0) && (
-        <div className="flex items-center gap-2 px-3 pt-2 pb-1">
-          {attachments.length > 0 && (
-            <button
-              type="button"
-              data-testid="chat-composer-files-toggle"
-              aria-expanded={filesOpen}
-              aria-controls="chat-composer-attachments"
-              onClick={() => setFilesOpen((open) => !open)}
-              className="flex min-h-11 items-center gap-1.5 rounded-full border border-chat-border bg-chat-surface px-3 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <FileText aria-hidden="true" className="size-4" />
-              <span>{fileCountLabel}</span>
-              <ChevronDown aria-hidden="true" className={cn("size-4 transition-transform motion-reduce:transition-none", filesOpen && "rotate-180")} />
-            </button>
-          )}
-          {heldMessages.length > 0 && (
-            <button
-              type="button"
-              data-testid="chat-composer-held-toggle"
-              aria-expanded={heldOpen || editingHeldId !== null}
-              aria-controls="chat-composer-held"
-              onClick={() => setHeldOpen((open) => !open)}
-              className={cn(
-                "flex min-h-11 items-center gap-1.5 rounded-full border border-chat-border bg-chat-surface px-3 text-sm transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                heldUnsaved ? "text-chat-danger" : "text-chat-foreground",
-              )}
-            >
-              <span>{heldCountLabel}</span>
-              <ChevronDown aria-hidden="true" className={cn("size-4 transition-transform motion-reduce:transition-none", (heldOpen || editingHeldId !== null) && "rotate-180")} />
-            </button>
-          )}
-        </div>
-      )}
-      {attachments.length > 0 && (
-        <div
-          id="chat-composer-attachments"
-          data-testid="chat-composer-attachments"
-          hidden={!filesOpen}
-          className={cn("flex items-center gap-2 px-3 pt-2 pb-1 overflow-x-auto scrollbar-none", !filesOpen && "hidden")}
-        >
-          {attachments.map((att) => {
-            const id = att.receipt.attachmentId;
-            const url = att.receipt.mediaType.startsWith("image/") ? (attachmentPreviewUrl?.(att) ?? null) : null;
-            const isImage = att.receipt.mediaType.startsWith("image/");
-            return (
-              <div
-                key={id}
-                data-testid={`attachment-preview-${id}`}
-                className={cn(
-                  "group relative flex shrink-0",
-                  isImage
-                    ? "size-16 overflow-hidden rounded-lg border border-chat-border bg-chat-surface"
-                    : "max-w-[15rem] items-center gap-2 rounded-lg border border-chat-border bg-chat-surface p-1.5 pr-1",
-                )}
-              >
-                {isImage && url !== null ? (
-                  <img
-                    data-testid={`attachment-thumbnail-${id}`}
-                    src={url}
-                    alt={att.displayName}
-                    loading="lazy"
-                    className="size-full object-cover"
-                  />
-                ) : isImage ? (
-                  <div className="flex size-full items-center justify-center px-1 text-center text-xs text-chat-foreground-secondary">
-                    {att.displayName}
-                  </div>
-                ) : (
-                  <>
-                    <div className="flex size-8 items-center justify-center rounded bg-chat-surface-raised text-chat-foreground-secondary">
-                      <FileText className="size-4" aria-hidden="true" />
-                    </div>
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate text-xs font-mono font-medium text-chat-foreground">
-                        {att.displayName}
-                      </span>
-                      <span className="truncate text-xs font-mono text-chat-foreground-secondary">
-                        {formatFileSize(att.receipt.sizeBytes)} · {att.mentionText.trim()}
-                      </span>
-                    </div>
-                  </>
-                )}
-                <button
-                  type="button"
-                  data-testid={`remove-attachment-${id}`}
-                  aria-label={"Remove staged file " + att.displayName}
-                  onClick={() => onRemoveAttachment?.(id)}
-                  className={cn(
-                    "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                    isImage ? "absolute right-1 top-1 size-11 bg-chat-screen/80" : "size-11",
-                  )}
-                >
-                  <X className="size-4" aria-hidden="true" />
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
-      {queuedMessages.length > 0 && (
-        <div data-testid="queued-follow-up-list" className="flex flex-col gap-1 px-3 pt-2 pb-1 border-b border-chat-border">
-          {queuedMessages.map((message) => {
-            const waiting = message.phase === "queued";
-            const editingThis = editingQueuedId === message.id;
-            const rowLabel = heldName(message.text);
-            return (
-              <div
-                key={message.id}
-                data-testid={`queued-follow-up-${message.id}`}
-                className={cn("flex items-center gap-2 rounded-lg border py-0.5 pl-2 pr-0.5", editingThis ? "border-chat-foreground-secondary" : "border-transparent")}
-              >
-                <span className="min-w-0 flex-1 truncate text-xs text-chat-foreground">{message.text}</span>
-                <span className="shrink-0 text-xs text-chat-foreground-secondary">
-                  {message.phase === "unknown" ? "Not confirmed" : message.phase === "delivering" ? "Sending" : "Queued"}
-                </span>
-                <span className="flex shrink-0 items-center gap-0.5">
-                  {editingThis ? (
-                    <>
-                      <button
-                        type="button"
-                        data-testid={`queued-follow-up-save-${message.id}`}
-                        aria-label={"Save queued message " + rowLabel}
-                        disabled={!waiting}
-                        onClick={commitQueuedEdit}
-                        className="flex size-11 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      >
-                        <Check aria-hidden="true" className="size-4" />
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`queued-follow-up-cancel-edit-${message.id}`}
-                        aria-label={"Cancel editing queued message " + rowLabel}
-                        onClick={() => endQueuedEdit(true)}
-                        className="flex size-11 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      >
-                        <X aria-hidden="true" className="size-4" />
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      {waiting && onSendQueuedNow && (
-                        <button
-                          type="button"
-                          data-testid={`queued-follow-up-send-now-${message.id}`}
-                          aria-label={"Send queued message now " + rowLabel}
-                          onClick={() => onSendQueuedNow(message.id)}
-                          className="flex size-11 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        >
-                          <CornerDownRight aria-hidden="true" className="size-4" />
-                        </button>
-                      )}
-                      {waiting && onInterruptQueued && (
-                        <button
-                          type="button"
-                          data-testid={`queued-follow-up-interrupt-${message.id}`}
-                          aria-label={"Interrupt for queued message " + rowLabel}
-                          onClick={() => onInterruptQueued(message.id)}
-                          className="flex size-11 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        >
-                          <Square aria-hidden="true" className="size-3.5" />
-                        </button>
-                      )}
-                      {waiting && onEditQueued && (
-                        <button
-                          type="button"
-                          data-testid={`queued-follow-up-edit-${message.id}`}
-                          aria-label={"Edit queued message " + rowLabel}
-                          onClick={() => beginQueuedEdit(message.id, message.text)}
-                          className="flex size-11 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        >
-                          <Pencil aria-hidden="true" className="size-4" />
-                        </button>
-                      )}
-                      {waiting && onRemoveQueued && (
-                        <button
-                          type="button"
-                          data-testid={`queued-follow-up-remove-${message.id}`}
-                          aria-label={"Remove queued message " + rowLabel}
-                          onClick={() => onRemoveQueued(message.id)}
-                          className="flex size-11 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        >
-                          <Trash2 aria-hidden="true" className="size-4" />
-                        </button>
-                      )}
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    data-testid={`queued-follow-up-cancel-${message.id}`}
-                    aria-label={"Cancel queued message " + rowLabel}
-                    disabled={!waiting}
-                    onClick={() => onCancelQueued?.(message.id)}
-                    className="ml-2 flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-danger disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <X aria-hidden="true" className="size-4" />
-                  </button>
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      )}
-      {heldMessages.length > 0 && (
-        <div
-          id="chat-composer-held"
-          data-testid="chat-composer-held"
-          hidden={!heldOpen && editingHeldId === null}
-          role="group"
-          aria-label="Held messages"
-          className={cn("flex flex-col gap-1 px-3 pt-2 pb-1 border-b border-chat-border", !heldOpen && editingHeldId === null && "hidden")}
-        >
-          <span className="text-xs text-chat-foreground-secondary">
-            {heldUnsaved
-              ? "Held here — this device could not save them. Send or remove one yourself."
-              : "Held until you send them. Nothing is sent on its own."}
-          </span>
-          {heldMessages.map((message) => {
-            const sending = heldSendingIds.includes(message.id);
-            return (
-              <div
-                key={message.id}
-                data-testid={`held-message-${message.id}`}
-                className="flex items-center gap-2 rounded-lg border border-chat-border bg-chat-surface py-0.5 pl-3 pr-0.5"
-              >
-                {editingHeldId === message.id ? (
-                  <input
-                    data-testid={`held-message-input-${message.id}`}
-                    aria-label={"Edit held message " + heldName(message.text)}
-                    className="min-h-11 min-w-0 flex-1 rounded-md border border-chat-border bg-chat-screen px-2 py-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    value={editingHeldText}
-                    disabled={sending}
-                    onChange={(event) => setEditingHeldText(event.currentTarget.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && !isImeConfirmingKey(event, false)) {
-                        event.preventDefault();
-                        commitHeldEdit();
-                      }
-                    }}
-                  />
-                ) : (
-                  <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-sm text-chat-foreground">
-                    {message.text}
-                  </span>
-                )}
-                <span className="flex shrink-0 items-center gap-0.5">
-                  <button
-                    type="button"
-                    data-testid={`held-message-send-${message.id}`}
-                    aria-label={"Send held message " + heldName(message.text)}
-                    disabled={sending || editingHeldId === message.id}
-                    onClick={() => onSendHeld?.(message.id)}
-                    className="flex size-11 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    {sending ? (
-                      <Loader2 aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
-                    ) : (
-                      <ArrowUp aria-hidden="true" className="size-4" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid={`held-message-edit-${message.id}`}
-                    aria-label={"Edit held message " + heldName(message.text)}
-                    disabled={sending}
-                    onClick={() => (editingHeldId === message.id ? commitHeldEdit() : beginHeldEdit(message))}
-                    className="flex size-11 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <Pencil aria-hidden="true" className="size-4" />
-                  </button>
-                  <button
-                    type="button"
-                    data-testid={`held-message-remove-${message.id}`}
-                    aria-label={"Remove held message " + heldName(message.text)}
-                    disabled={sending}
-                    onClick={() => onRemoveHeld?.(message.id)}
-                    className="ml-2 flex size-11 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-danger disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <Trash2 aria-hidden="true" className="size-4" />
-                  </button>
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      )}
-      </div>
-      )}
+      <ComposerQueueTray
+        text={text}
+        draftUnsaved={draftUnsaved}
+        warning={warning}
+        warningAction={warningAction}
+        attachError={attachError}
+        attachments={attachments}
+        attachmentPreviewUrl={attachmentPreviewUrl}
+        onRemoveAttachment={onRemoveAttachment}
+        heldMessages={heldMessages}
+        heldSendingIds={heldSendingIds}
+        heldUnsaved={heldUnsaved}
+        onEditHeld={onEditHeld}
+        onSendHeld={onSendHeld}
+        onRemoveHeld={onRemoveHeld}
+        queuedMessages={queuedMessages}
+        editingQueuedId={editingQueuedId}
+        beginQueuedEdit={beginQueuedEdit}
+        endQueuedEdit={endQueuedEdit}
+        commitQueuedEdit={commitQueuedEdit}
+        onCancelQueued={onCancelQueued}
+        onEditQueued={onEditQueued}
+        onRemoveQueued={onRemoveQueued}
+        onSendQueuedNow={onSendQueuedNow}
+        onInterruptQueued={onInterruptQueued}
+        stashMenuOpen={stashMenuOpen}
+      />
 
       {/* One card, text first under it: single-surface wrapper + control row ported from paseo composer/input/input.tsx (Apache-2.0) and t3code ThreadComposer.tsx (MIT). */}
       <div className={cn("mx-auto flex w-full max-w-[780px] flex-col", desktop ? "px-4 pb-3 pt-1" : "px-3 py-2")}>
@@ -1553,95 +441,15 @@ export const MobileChatComposer = React.forwardRef<
               {controlNotice.message}
             </p>
           )}
-          {slashVisible && (
-            <div
-              id="composer-slash-list"
-              data-testid="composer-slash-list"
-              role="listbox"
-              aria-label="Slash commands"
-              className="flex flex-col gap-1 px-2 pt-2"
-            >
-              {slashOptions.map((command, index) => (
-                <button
-                  key={command.name}
-                  type="button"
-                  role="option"
-                  data-testid={`composer-slash-option-${command.name.replace(/^\/+/, "")}`}
-                  aria-selected={index === slashIndex}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => insertSlash(command.name)}
-                  className="flex min-h-11 items-center gap-2 rounded-md px-2 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <span className="font-medium">{slashCommandText(command.name).trim()}</span>
-                  {command.description ? (
-                    <span className="truncate text-chat-foreground-secondary">{command.description}</span>
-                  ) : null}
-                </button>
-              ))}
-            </div>
-          )}
-          {chipMenu !== null && chipMenu.items.length > 0 && (
-            <div
-              id="composer-chip-menu"
-              data-testid="composer-chip-menu"
-              role="listbox"
-              aria-label="Context to attach"
-              className="flex flex-col gap-1 px-2 pt-2"
-            >
-              {chipMenu.items.map((item, index) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="option"
-                  data-testid={`composer-chip-option-${chipMenu.trigger}-${index}`}
-                  aria-selected={index === chipMenu.index}
-                  aria-label={item.detail ? `${item.label}, ${item.detail}` : item.label}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => insertChip(item)}
-                  className="flex min-h-11 items-center gap-2 rounded-md px-2 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <span className="font-medium">{item.label}</span>
-                  {item.detail ? <span className="truncate text-chat-foreground-secondary">{item.detail}</span> : null}
-                </button>
-              ))}
-            </div>
-          )}
-          {stashMenuOpen && stashes.length > 0 && (
-            <div
-              data-testid="composer-stash-menu"
-              role="menu"
-              aria-label="Stashed prompts"
-              className="flex flex-col gap-1 px-2 pt-2"
-            >
-              {stashes.map((entry) => (
-                <div key={entry.id} role="none" className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid={`composer-stash-restore-${entry.id}`}
-                    onClick={() => restoreStash(entry)}
-                    className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <span className="min-w-0 flex-1 truncate">{heldName(entry.text)}</span>
-                    {entry.attachmentNames.length > 0 && (
-                      <span className="shrink-0 text-xs text-chat-foreground-secondary">
-                        {entry.attachmentNames.length} {entry.attachmentNames.length === 1 ? "file" : "files"}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid={`composer-stash-remove-${entry.id}`}
-                    aria-label={"Remove stashed prompt " + heldName(entry.text)}
-                    onClick={() => setStashes(removeStash(storageRef.current, entry.id))}
-                    className="flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <Trash2 aria-hidden="true" className="size-4" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
+          <ComposerSuggestionMenus
+            slashVisible={slashVisible}
+            slashOptions={slashOptions}
+            slashIndex={slashIndex}
+            insertSlash={insertSlash}
+            chipMenu={chipMenu}
+            insertChip={insertChip}
+          />
+          <ComposerStashMenu open={stashMenuOpen} stashes={stashes} onRestore={restoreStash} onForget={forgetStash} />
           <textarea
             ref={textareaRef}
             data-testid="chat-composer-textarea"
@@ -1658,7 +466,7 @@ export const MobileChatComposer = React.forwardRef<
             inputMode="text"
             onChange={(event) => {
               partialSpanRef.current = null;
-              setSlashDismissed(false);
+              resetSlashDismissed();
               recallRef.current = recallRef.current.index >= 0 && event.target.value === recallRef.current.recalled
                 ? recallRef.current
                 : INITIAL_RECALL;
@@ -1679,60 +487,7 @@ export const MobileChatComposer = React.forwardRef<
               desktop ? "min-h-10 px-4 pt-3 text-[13.5px]" : "min-h-11 px-3.5 pt-2.5 text-base",
             )}
           />
-          {citationSpans.length > 0 && (
-            <div data-testid="composer-citations" className="flex flex-col gap-1 px-3 pt-1">
-              {citationSpans.map((span, index) => (
-                <div
-                  key={`${span.start}-${span.messageId}`}
-                  data-testid={`composer-citation-${index}`}
-                  className="flex items-center gap-1 rounded-lg border border-chat-border bg-chat-surface px-2 py-0.5"
-                >
-                  <Quote aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-secondary" />
-                  <span className="min-w-0 flex-1 truncate text-xs text-chat-foreground">
-                    {citationEdit !== null && citationEdit.index === index ? citationEdit.comment : span.comment.length > 0 ? span.comment : span.preview}
-                  </span>
-                  {citationEdit !== null && citationEdit.index === index ? (
-                    <input
-                      data-testid={`citation-comment-input-${index}`}
-                      aria-label="Citation comment"
-                      autoFocus
-                      value={citationEdit.comment}
-                      onChange={(event) => setCitationEdit({ index, comment: event.currentTarget.value })}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" && !isImeConfirmingKey(event, false)) {
-                          event.preventDefault();
-                          saveCitationComment();
-                        }
-                        if (event.key === "Escape") setCitationEdit(null);
-                      }}
-                      className="min-h-11 min-w-0 flex-1 rounded-md border border-chat-border bg-chat-screen px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    />
-                  ) : null}
-                  {citationEdit !== null && citationEdit.index === index ? (
-                    <button
-                      type="button"
-                      data-testid={`citation-comment-save-${index}`}
-                      aria-label="Save citation comment"
-                      onClick={saveCitationComment}
-                      className="flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      <Check aria-hidden="true" className="size-3.5" />
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      data-testid={`citation-comment-edit-${index}`}
-                      aria-label={span.comment.length > 0 ? "Edit citation comment" : "Add citation comment"}
-                      onClick={() => setCitationEdit({ index, comment: span.comment })}
-                      className="flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      <Pencil aria-hidden="true" className="size-3.5" />
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
+          <ComposerCitationChips text={text} onReplace={replaceCitation} />
 
           <div className={cn("flex items-center justify-between gap-2", desktop ? "px-2 pb-2 pt-1" : "px-1.5 pb-1.5")}>
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
@@ -1764,155 +519,38 @@ export const MobileChatComposer = React.forwardRef<
               />
             </div>
 
-            <div className="flex shrink-0 items-center gap-1">
-              {dictation.available && (
-                <button
-                  type="button"
-                  data-testid="dictation-mic-button"
-                  aria-label={dictating ? "Stop dictation" : "Start dictation"}
-                  aria-pressed={dictating}
-                  title={dictating ? "Stop dictation" : "Start dictation"}
-                  disabled={disabled || dictationSuspended}
-                  onClick={toggleDictation}
-                  className={toolButton}
-                >
-                  <Mic aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
-                </button>
-              )}
-              {showDictionaryHints && dictation.available ? (
-                <button
-                  type="button"
-                  data-testid="dictionary-hints-button"
-                  aria-label="Dictionary hints"
-                  title="Dictionary hints"
-                  onClick={() => setHintsSheetOpen(true)}
-                  className={toolButton}
-                >
-                  <BookA aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
-                </button>
-              ) : null}
-              {multiTargetVoice && multiTargetVoice.sessions.length > 0 ? (
-                <button
-                  type="button"
-                  data-testid="multi-target-voice-button"
-                  aria-label="Dictate to several sessions"
-                  title="Dictate to several sessions"
-                  disabled={disabled || dictationSuspended}
-                  onClick={() => {
-                    dictation.stop();
-                    setVoiceSheetOpen(true);
-                  }}
-                  className={toolButton}
-                >
-                  <Users aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
-                </button>
-              ) : null}
-              {/* One mic: with dictation on offer, a talk button that cannot run (voice not set up on
-                  the hub, or its status still unknown) would only sit beside it as a second, dead one. */}
-              {voiceConversation &&
-              (!dictation.available || conversationAvailability(voiceConversation.status) === null) ? (
-                <VoiceConversationButton {...voiceConversation} />
-              ) : null}
-
-              {showsInterrupt && (
-                <button
-                  type="button"
-                  data-testid="interrupt-button"
-                  aria-label="Interrupt the running turn"
-                  title="Interrupt the running turn"
-                  onClick={() => onInterrupt?.()}
-                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center gap-1.5 rounded-full border border-chat-border px-4 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
-                >
-                  <Square aria-hidden="true" className="size-3.5 fill-current" />
-                  <span>Interrupt</span>
-                </button>
-              )}
-              {offersQueue && offersSteer && primaryFollowUp === "queue" && (
-                <button
-                  type="button"
-                  data-testid="steer-button"
-                  aria-label="Steer the running turn now"
-                  title="Steer the running turn now"
-                  disabled={!canSubmit}
-                  onClick={handleSteer}
-                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center rounded-full px-3 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
-                >
-                  Steer
-                </button>
-              )}
-              {stopInPrimarySlot ? stopButton : null}
-              {showsSend && !onScheduledSend ? sendButton : null}
-              {showsSend && onScheduledSend ? (
-                <div className="relative flex shrink-0 items-center gap-0.5">
-                  <button
-                    type="button"
-                    data-testid="send-mode-menu"
-                    aria-label="Send options"
-                    aria-haspopup="menu"
-                    aria-expanded={sendMenuOpen}
-                    title="Send options"
-                    disabled={!canSubmit}
-                    onClick={() => setSendMenuOpen((open) => !open)}
-                    className={toolButton}
-                  >
-                    <ChevronDown aria-hidden="true" className="size-4" />
-                  </button>
-                  {sendMenuOpen && canSubmit ? (
-                    <div
-                      role="menu"
-                      aria-label="Send options"
-                      data-testid="send-mode-options"
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape") setSendMenuOpen(false);
-                      }}
-                      className="absolute bottom-full right-0 z-20 mb-2 flex min-w-44 flex-col rounded-xl border border-chat-border bg-chat-surface-raised p-1 shadow-lg"
-                    >
-                      {DESKTOP_CHAT_SEND_CHOICES.map((choice) => (
-                        <button
-                          key={choice.id}
-                          type="button"
-                          role="menuitem"
-                          data-testid={`send-mode-${choice.id}`}
-                          onClick={() => handleScheduledSend(choice.id)}
-                          className="flex min-h-11 items-center rounded-lg px-3 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        >
-                          {choice.id === "inMinutes" ? `In ${scheduledSendMinutes} min` : choice.label}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-                  {sendButton}
-                </div>
-              ) : null}
-              {primaryFollowUp === "queue" && (
-                <button
-                  type="button"
-                  data-testid="queue-follow-up-button"
-                  aria-label="Queue message to send when the turn ends"
-                  title="Queue message to send when the turn ends"
-                  disabled={!canSubmit}
-                  onClick={handleQueue}
-                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
-                >
-                  <ListPlus aria-hidden="true" className="size-4" />
-                  <span>Queue</span>
-                </button>
-              )}
-              {primaryFollowUp === "steer" && (
-                <button
-                  type="button"
-                  data-testid="steer-button"
-                  aria-label="Steer the running turn now"
-                  title="Steer the running turn now"
-                  disabled={!canSubmit}
-                  onClick={handleSteer}
-                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
-                >
-                  <CornerDownRight aria-hidden="true" className="size-4" />
-                  <span>Steer</span>
-                </button>
-              )}
-            </div>
+            <ComposerPrimaryControls
+              desktop={desktop}
+              disabled={disabled}
+              canSubmit={canSubmit}
+              answersWaitingPrompt={answersWaitingPrompt}
+              showsSend={showsSend}
+              showsInterrupt={showsInterrupt}
+              offersQueue={offersQueue}
+              offersSteer={offersSteer}
+              primaryFollowUp={primaryFollowUp}
+              stopInPrimarySlot={stopInPrimarySlot}
+              stopButton={stopButton}
+              handleSend={handleSend}
+              handleQueue={handleQueue}
+              handleSteer={handleSteer}
+              onInterrupt={onInterrupt}
+              scheduledSend={onScheduledSend !== undefined}
+              scheduledSendMinutes={scheduledSendMinutes}
+              onScheduledChoice={handleScheduledSend}
+              dictationAvailable={dictation.available}
+              dictating={dictation.dictating}
+              dictationSuspended={dictationSuspended}
+              toggleDictation={toggleDictation}
+              showDictionaryHints={showDictionaryHints}
+              onOpenHints={() => setHintsSheetOpen(true)}
+              multiTargetVoice={multiTargetVoice}
+              onOpenVoiceSheet={() => {
+                dictation.stop();
+                setVoiceSheetOpen(true);
+              }}
+              voiceConversation={voiceConversation}
+            />
           </div>
           {dictation.error && dictation.error.code !== "unsupported" ? (
             <p role="status" data-testid="dictation-error" className="px-2 pb-1 text-xs text-chat-foreground-secondary">
@@ -1953,3 +591,4 @@ export const MobileChatComposer = React.forwardRef<
 });
 
 MobileChatComposer.displayName = "MobileChatComposer";
+
