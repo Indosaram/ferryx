@@ -97,9 +97,11 @@ relay_probe_line() {
   echo "$pc $pl $pm $pd $(relay_builds "$1" "$2" "$pp") $pr"
 }
 
+# A temp dir with under 256 MB free (a full tmpfs /tmp) fails every mktemp, the sccache setup
+# included, so the probe reports such a host as having no free disk.
 PROBE_UNIX='c=$(nproc 2>/dev/null || sysctl -n hw.ncpu); l=$(uptime | sed "s/.*load average[s]*: *//; s/[ ,].*//"); 
 if [ "$(uname)" = Darwin ]; then m=$(vm_stat | awk "/page size/{p=\$8} /Pages free|Pages inactive/{s+=\$NF} END{printf \"%d\", s*p/1073741824}"); else m=$(awk "/MemAvailable/{printf \"%d\", \$2/1048576}" /proc/meminfo); fi;
-d=$(df -k ~ | awk "NR==2{printf \"%d\", \$4/1048576}"); b=$(pgrep -x -c "cargo|rustc|zig" 2>/dev/null) || b=$(pgrep -x "cargo|rustc|zig" | wc -l | tr -d " ");
+d=$(df -k ~ | awk "NR==2{printf \"%d\", \$4/1048576}"); tf=$(df -k "${TMPDIR:-/tmp}" 2>/dev/null | awk "NR==2{printf \"%d\", \$4/1024}"); [ "${tf:-0}" -ge 256 ] || d=0; b=$(pgrep -x -c "cargo|rustc|zig" 2>/dev/null) || b=$(pgrep -x "cargo|rustc|zig" | wc -l | tr -d " ");
 n=$(date +%s); r=; for f in $(ls '"$FX_RUN_DIR"' 2>/dev/null); do t=$(cat '"$FX_RUN_DIR"'/$f 2>/dev/null); case "$t" in ""|*[!0-9]*) continue ;; esac; if [ $((n - t)) -lt '"$FX_RUN_FRESH"' ]; then r="$r$f,"; else rm -f '"$FX_RUN_DIR"'/$f; fi; done;
 echo "$c $l $m $d $b ${r:--}"'
 
