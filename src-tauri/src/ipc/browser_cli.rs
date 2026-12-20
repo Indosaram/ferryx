@@ -4427,17 +4427,35 @@ fn presence_retry_pause() -> std::time::Duration {
 /// todo 76). An app that does not know presence (older build) or is not running is retried the
 /// same way; the delay keeps that idle.
 pub async fn hold_agent_presence(auth: ControllerAuth) {
-    hold_agent_presence_at(browser_cli_socket_path(), auth).await
+    // The path travels by value so the hold can outlive the frame that spawned it.
+    let socket_path = browser_cli_socket_path();
+    hold_agent_presence_with(
+        move || {
+            let socket_path = socket_path.clone();
+            async move {
+                connect_browser_endpoint_at(&socket_path)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        },
+        auth,
+    )
+    .await
 }
 
-/// [`hold_agent_presence`] against the endpoint at `socket_path`. The path travels by value
-/// so the hold can outlive the frame that spawned it.
-async fn hold_agent_presence_at(socket_path: PathBuf, auth: ControllerAuth) {
+/// [`hold_agent_presence`] over the connections `connect` opens to the app's endpoint (one per
+/// registration attempt, with the endpoint's transport token).
+async fn hold_agent_presence_with<C, F, S>(mut connect: C, auth: ControllerAuth)
+where
+    C: FnMut() -> F,
+    F: std::future::Future<Output = Result<(S, String), String>>,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let mut retry = PresenceRetry::new();
     loop {
-        let held = match connect_browser_endpoint_at(&socket_path).await {
+        let held = match connect().await {
             Ok((stream, token)) => open_agent_presence(stream, &token, auth.clone()).await,
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(error),
         };
         match held {
             Ok((mut reader, _writer)) => peer_gone(&mut reader).await,
@@ -8863,16 +8881,22 @@ mod tests {
     }
 
     /// F3 r3b todo 76: the app must not learn "the controller is gone" while its adapter
-    /// process is still alive. `hold_agent_presence` registers presence once and then keeps
-    /// registering it: a held connection the server dropped (or a registration that failed
-    /// while the app restarted) is followed by another registration, not by silence for the
-    /// rest of the adapter's lifetime. Before, one lost registration departed the controller
-    /// and freed the leases its requests kept renewing.
+    /// process is still alive. `hold_agent_presence` registers presence and keeps registering
+    /// it: a held connection that drops (the app restarted, its accept loop died) and a
+    /// registration that fails while the app is down are each followed by another
+    /// registration, not by silence for the rest of the adapter's lifetime. Before, one lost
+    /// registration departed the controller and freed the leases its requests kept renewing.
+    ///
+    /// The holder runs against the real endpoint, but each of its registration attempts goes
+    /// through a connector the test answers: the test decides whether the attempt reaches the
+    /// app or fails, and can sever a connection it let through. A holder that gives up after a
+    /// lost registration never asks for another connection, which fails the test at once.
     #[cfg(feature = "desktop")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lost_presence_reregisters_while_the_adapter_lives() {
         use crate::browser::agent::service::with_state_for_test;
         use crate::browser::agent::{ApprovalResolution, ControllerId};
+        use tokio::sync::{mpsc, oneshot};
 
         const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
         let app = tauri::test::mock_builder()
@@ -8902,8 +8926,8 @@ mod tests {
             secret: SECRET.into(),
         };
         // Waits (bounded) until the controller's live flag becomes `want`; polls the flag
-        // itself so no fixed sleep stands in for the event, and the deadline fails the test
-        // when the holder never re-registers.
+        // itself so no fixed sleep stands in for the event. Every flip below happens while the
+        // holder is parked in the connector, so the awaited state cannot be overtaken.
         async fn until_live(auth: &ControllerAuth, want: bool) {
             let live = || async {
                 crate::browser::agent::service::controller_summary(auth)
@@ -8920,33 +8944,81 @@ mod tests {
             .unwrap_or_else(|_| panic!("the live flag never became {want}"));
         }
 
-        // The holder runs as the adapter would run it, against an app that answers.
-        let holder = tokio::spawn(hold_agent_presence_at(endpoint.clone(), auth.clone()));
+        // How the test answers one registration attempt.
+        enum Attempt {
+            /// Nothing listens (the app is down or restarting).
+            Fail,
+            /// Reach the app through a relay that drops both sides when `sever` fires.
+            Connect { sever: oneshot::Receiver<()> },
+        }
+        // One registration attempt: asks the test how to answer it, then fails or connects.
+        async fn attempt(
+            attempts: mpsc::UnboundedSender<oneshot::Sender<Attempt>>,
+            endpoint: std::path::PathBuf,
+        ) -> Result<(tokio::io::DuplexStream, String), String> {
+            let (decide, decision) = oneshot::channel();
+            if attempts.send(decide).is_err() {
+                return Err("the test is over".into());
+            }
+            let sever = match decision.await {
+                Ok(Attempt::Connect { sever }) => sever,
+                Ok(Attempt::Fail) => return Err("the Ferryx app is not running".into()),
+                Err(_) => return Err("the test is over".into()),
+            };
+            let (mut app_side, token) = connect_browser_endpoint_at(&endpoint)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (holder_side, mut relay_side) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut app_side, &mut relay_side) => {}
+                    _ = sever => {}
+                }
+            });
+            Ok((holder_side, token))
+        }
+        let (attempts_tx, mut attempts) = mpsc::unbounded_channel();
+        let connect = {
+            let endpoint = endpoint.clone();
+            move || attempt(attempts_tx.clone(), endpoint.clone())
+        };
+        // The next registration attempt the holder makes; a holder that stopped registering
+        // drops the connector, which ends the stream of attempts.
+        async fn next_attempt(
+            attempts: &mut mpsc::UnboundedReceiver<oneshot::Sender<Attempt>>,
+        ) -> oneshot::Sender<Attempt> {
+            tokio::time::timeout(std::time::Duration::from_secs(10), attempts.recv())
+                .await
+                .expect("the holder asked for a connection in time")
+                .expect("the holder stopped registering while the adapter lives")
+        }
+
+        // The holder runs as the adapter runs it and registers with the app.
+        let holder = tokio::spawn(hold_agent_presence_with(connect, auth.clone()));
+        let (sever_first, severed_first) = oneshot::channel();
+        let first = next_attempt(&mut attempts).await;
+        let sent = first.send(Attempt::Connect {
+            sever: severed_first,
+        });
+        assert!(sent.is_ok(), "the holder waits for the first answer");
         until_live(&auth, true).await;
 
-        // The app takes its endpoint down (a restart, a crashed accept loop): the held
-        // connection closes and the app departs the controller. The adapter process is still
-        // alive, so presence must come back: a holder whose registrations fail because
-        // nothing listens yet keeps trying and registers with the server that starts later.
+        // The held connection drops while the adapter lives: the app departs the controller.
+        sever_first.send(()).expect("the relay is running");
+        until_live(&auth, false).await;
+
+        // The holder registers again. The app is still down for that attempt, so the
+        // registration fails; the holder keeps trying and the next attempt reaches the app.
+        let failed = next_attempt(&mut attempts).await;
+        assert!(failed.send(Attempt::Fail).is_ok(), "the holder waits");
+        let (_sever_last, severed_last) = oneshot::channel();
+        let last = next_attempt(&mut attempts).await;
+        let sent = last.send(Attempt::Connect {
+            sever: severed_last,
+        });
+        assert!(sent.is_ok(), "the holder waits for the last answer");
+        until_live(&auth, true).await;
         holder.abort();
         let _ = holder.await;
-        until_live(&auth, false).await;
-
-        let late_dir = tempfile::tempdir().expect("late tempdir");
-        let late_endpoint = late_dir.path().join("browser.sock");
-        let late = tokio::spawn(hold_agent_presence_at(late_endpoint.clone(), auth.clone()));
-        // Nothing listens yet: the first registrations fail, and the holder must not die of
-        // it. It has not marked the controller live either (no server, no attend).
-        tokio::task::yield_now().await;
-        until_live(&auth, false).await;
-        start_browser_cli_server_for_test(
-            app.handle().clone(),
-            Arc::new(BrowserManager::new()),
-            &late_endpoint,
-        )
-        .expect("start the late server");
-        until_live(&auth, true).await;
-        late.abort();
-        let _ = late.await;
     }
 }
