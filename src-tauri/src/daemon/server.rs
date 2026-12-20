@@ -2699,6 +2699,10 @@ fn discovered_machine_report(
 type ProcessSnapshotCapture =
     Arc<dyn Fn() -> std::io::Result<crate::terminal::foreground::ProcessSnapshot> + Send + Sync>;
 
+/// Reads one pane's cheap foreground marker ([`foreground_marker`] outside tests).
+type ForegroundMarkerRead =
+    Arc<dyn Fn(&str, &crate::terminal::session::PtySession) -> Option<u32> + Send + Sync>;
+
 /// How often the foreground marker of a pane with recent activity is re-read.
 const FOREGROUND_POLL: Duration = Duration::from_millis(250);
 /// How long after a pane's last input or output its marker keeps being re-read: a program the
@@ -8253,6 +8257,17 @@ impl DaemonServer {
 
     /// The observer with its full process listing injected, so a test can count how often
     /// the expensive capture runs.
+    fn spawn_foreground_observer_with(self: &Arc<Self>, capture: ProcessSnapshotCapture) {
+        self.spawn_foreground_observer_hooked(
+            capture,
+            Arc::new(|_: &str, session: &crate::terminal::session::PtySession| {
+                foreground_marker(session)
+            }),
+        );
+    }
+
+    /// The observer with its full process listing and its marker read injected, so a test can
+    /// also script the marker each pane shows.
     ///
     /// The observer is event driven: it sleeps until a pane produces output or receives input
     /// ([`TerminalOutputHub::touch_activity`]). A touched pane has its cheap marker re-read for
@@ -8261,7 +8276,11 @@ impl DaemonServer {
     /// pane (the only listings ConPTY gets). A Unix pane already streaming with the marker the last
     /// listing saw waits the longer unchanged-marker interval instead, and its touches wake no
     /// pass of their own. A pane that does nothing costs nothing.
-    fn spawn_foreground_observer_with(self: &Arc<Self>, capture: ProcessSnapshotCapture) {
+    fn spawn_foreground_observer_hooked(
+        self: &Arc<Self>,
+        capture: ProcessSnapshotCapture,
+        read_marker: ForegroundMarkerRead,
+    ) {
         let server = Arc::downgrade(self);
         let mut activity = self.terminal_service.output_hub().subscribe_activity();
         tokio::spawn(async move {
@@ -8431,7 +8450,7 @@ impl DaemonServer {
                     if !watches.get(id).is_some_and(|watch| watch.trailing(now)) {
                         continue;
                     }
-                    let marker = foreground_marker(session);
+                    let marker = read_marker(id, session);
                     // A child group sampled before an OSC 7501 report attributed to the shell's
                     // group marks that report as the child's.
                     server.protocol_reporters.sampled(id, marker);
@@ -8489,7 +8508,7 @@ impl DaemonServer {
                 // it was last active.
                 for (id, session) in &sessions {
                     if !watches.get(id).is_some_and(|watch| watch.trailing(now)) {
-                        let marker = foreground_marker(session);
+                        let marker = read_marker(id, session);
                         server.protocol_reporters.sampled(id, marker);
                         markers.insert(id.clone(), marker);
                     }
@@ -8624,7 +8643,7 @@ impl DaemonServer {
                                             server
                                                 .terminal_service
                                                 .get_session(&id)
-                                                .and_then(|session| foreground_marker(&session))
+                                                .and_then(|session| read_marker(&id, &session))
                                         },
                                     );
                                     if server.terminal_service.get_session(&id).is_some() {
@@ -16732,7 +16751,10 @@ mod idle_cost_tests {
     use super::*;
 
     /// Waits for a marker the pane itself prints: a protocol handshake, not a delay.
-    async fn output_until(output: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, marker: &str) {
+    pub(super) async fn output_until(
+        output: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        marker: &str,
+    ) {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut seen = Vec::new();
             while let Some(chunk) = output.recv().await {
@@ -17517,6 +17539,268 @@ mod tests {
             ),
             Some(at(5_100))
         );
+    }
+
+    /// How often a streaming pane touches the hub in the observer-loop tests below.
+    const STREAM_STEP: Duration = Duration::from_millis(100);
+
+    /// A foreground observer whose panes' markers the test scripts and whose full listings it
+    /// records by the paused clock: none of the observer-loop tests rests on real time.
+    struct ScriptedObserver {
+        markers: Arc<Mutex<HashMap<String, Option<u32>>>>,
+        listed: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl ScriptedObserver {
+        fn spawn(
+            server: &Arc<DaemonServer>,
+            markers: &[(&str, Option<u32>)],
+            listing: fn() -> std::io::Result<crate::terminal::foreground::ProcessSnapshot>,
+        ) -> Self {
+            let markers: HashMap<_, _> = markers
+                .iter()
+                .map(|(id, marker)| (id.to_string(), *marker))
+                .collect();
+            let markers = Arc::new(Mutex::new(markers));
+            let listed = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&listed);
+            let scripted = Arc::clone(&markers);
+            server.spawn_foreground_observer_hooked(
+                Arc::new(move || {
+                    recorded.lock().push(tokio::time::Instant::now());
+                    listing()
+                }),
+                Arc::new(move |id: &str, _: &crate::terminal::session::PtySession| {
+                    scripted.lock().get(id).copied().flatten()
+                }),
+            );
+            Self { markers, listed }
+        }
+
+        fn set_marker(&self, id: &str, marker: Option<u32>) {
+            self.markers.lock().insert(id.to_string(), marker);
+        }
+
+        /// Every full listing so far, as the time since `start`.
+        fn listed_since(&self, start: tokio::time::Instant) -> Vec<Duration> {
+            self.listed
+                .lock()
+                .iter()
+                .map(|at| at.duration_since(start))
+                .collect()
+        }
+    }
+
+    /// A listing that fails: unknown ownership, which the observer holds on. Only how often it
+    /// is taken matters to these tests.
+    fn unknown_listing() -> std::io::Result<crate::terminal::foreground::ProcessSnapshot> {
+        Err(std::io::Error::other("scripted listing"))
+    }
+
+    /// A pane whose program waits on its input and writes nothing. Its output does not pass
+    /// through the hub, so the test's touches are its only activity.
+    fn spawn_quiet_pane(server: &DaemonServer) -> (String, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+        server
+            .terminal_service
+            .pty_manager()
+            .spawn(portable_pty::CommandBuilder::new("/bin/cat"), 80, 24)
+            .unwrap()
+    }
+
+    /// Touches `panes` every [`STREAM_STEP`] until `until`, the way streaming output does.
+    async fn stream_until(server: &DaemonServer, panes: &[&str], until: tokio::time::Instant) {
+        while tokio::time::Instant::now() < until {
+            for pane in panes {
+                server.terminal_service.output_hub().touch_activity(pane);
+            }
+            tokio::time::sleep(STREAM_STEP).await;
+        }
+    }
+
+    /// Closes the panes on the real clock again.
+    async fn close_panes(server: &DaemonServer, panes: &[&str]) {
+        tokio::time::resume();
+        for pane in panes {
+            server
+                .terminal_service
+                .pty_manager()
+                .close_session(pane)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A Unix pane streaming output with the foreground group the last listing saw is listed on
+    /// sight and then waits the unchanged-marker interval: 12 s of continuous output takes at
+    /// most one listing after the first, not one every 2 s, and the stream still gets its
+    /// listing once that interval has passed.
+    #[tokio::test(start_paused = true)]
+    async fn foreground_unchanged_group_stream_backs_off_to_the_unchanged_interval() {
+        let server = Arc::new(DaemonServer::new());
+        let (pane, _output) = spawn_quiet_pane(&server);
+        let start = tokio::time::Instant::now();
+        let observer = ScriptedObserver::spawn(&server, &[(&pane, Some(4_242))], unknown_listing);
+
+        stream_until(&server, &[&pane], start + Duration::from_secs(12)).await;
+        let listed = observer.listed_since(start);
+        assert!(
+            listed.first().is_some_and(|at| *at < FOREGROUND_POLL),
+            "the pane is listed on sight: {listed:?}"
+        );
+        assert!(
+            listed.len() <= 2,
+            "12 s of output with an unchanged group took {} listings: {listed:?}",
+            listed.len()
+        );
+
+        stream_until(
+            &server,
+            &[&pane],
+            start + FOREGROUND_UNCHANGED_MARKER_INTERVAL + Duration::from_secs(1),
+        )
+        .await;
+        let listed = observer.listed_since(start);
+        assert!(
+            listed
+                .iter()
+                .any(|at| *at >= FOREGROUND_UNCHANGED_MARKER_INTERVAL),
+            "the stream is listed again once the unchanged-marker interval passed: {listed:?}"
+        );
+        close_panes(&server, &[&pane]).await;
+    }
+
+    /// While pane A streams with an unchanged group (and so waits its 15 s interval), pane B's
+    /// foreground group changes: B is listed within one poll period, not after A's backoff.
+    #[tokio::test(start_paused = true)]
+    async fn foreground_group_change_in_another_pane_is_listed_within_one_poll() {
+        let server = Arc::new(DaemonServer::new());
+        let (streaming, _streaming_output) = spawn_quiet_pane(&server);
+        let (changing, _changing_output) = spawn_quiet_pane(&server);
+        let start = tokio::time::Instant::now();
+        let observer = ScriptedObserver::spawn(
+            &server,
+            &[(&streaming, Some(100)), (&changing, Some(200))],
+            unknown_listing,
+        );
+
+        let changed_at = start + Duration::from_secs(5);
+        stream_until(&server, &[&streaming], changed_at).await;
+        assert_eq!(
+            observer.listed_since(start).len(),
+            1,
+            "only the first sighting is listed before the change"
+        );
+        // A program takes B's foreground; its first output touches the hub.
+        observer.set_marker(&changing, Some(201));
+        server
+            .terminal_service
+            .output_hub()
+            .touch_activity(&changing);
+        stream_until(&server, &[&streaming], changed_at + Duration::from_secs(1)).await;
+
+        let change = changed_at.duration_since(start);
+        let listed = observer.listed_since(start);
+        assert!(
+            listed
+                .iter()
+                .any(|at| *at >= change && *at <= change + FOREGROUND_POLL),
+            "B's group change at {change:?} is listed within {FOREGROUND_POLL:?}: {listed:?}"
+        );
+        close_panes(&server, &[&streaming, &changing]).await;
+    }
+
+    /// A pane streams for 90 s with an unchanged foreground group, well past the 60 s safety
+    /// window. A writer outside that group then reports `working` over OSC 7501 and exits,
+    /// leaving the shell alone with the group still unchanged. The unchanged-marker listing still
+    /// comes and releases the report within that interval: the expired safety window does not
+    /// starve an active pane of listings.
+    #[tokio::test]
+    async fn foreground_reporter_exit_past_the_safety_window_is_still_released() {
+        let server = Arc::new(DaemonServer::new());
+        let mut command = portable_pty::CommandBuilder::new("/bin/bash");
+        command.args(["--noprofile", "--norc", "-i"]);
+        let (pane, mut output) = server
+            .terminal_service
+            .pty_manager()
+            .spawn(command, 80, 24)
+            .unwrap();
+        let session = server.terminal_service.get_session(&pane).unwrap();
+        // The quotes keep the echoed command line from containing the marker itself.
+        session
+            .write_input(b"stty -echo; PS1='SHELL_''READY>'\n")
+            .unwrap();
+        super::idle_cost_tests::output_until(&mut output, "SHELL_READY>").await;
+        let shell_group = foreground_marker(&session).expect("shell group");
+        let reporter_group = u32::MAX;
+        assert_ne!(shell_group, reporter_group);
+
+        // The shell sits at its prompt; from here on the clock is paused.
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let observer = ScriptedObserver::spawn(
+            &server,
+            &[(&pane, Some(shell_group))],
+            crate::terminal::foreground::capture_process_snapshot,
+        );
+        let reported_at = start + Duration::from_secs(90);
+        stream_until(&server, &[&pane], reported_at).await;
+        let listed = observer.listed_since(start);
+        assert!(
+            listed.iter().any(|at| *at > FOREGROUND_SAFETY_WINDOW),
+            "an active pane is still listed after the safety window: {listed:?}"
+        );
+
+        server
+            .protocol_reporters
+            .reported(&pane, 1, true, Some(reporter_group));
+        assert!(server.protocol_reporters.pending(&pane));
+        let deadline = reported_at + FOREGROUND_UNCHANGED_MARKER_INTERVAL + Duration::from_secs(1);
+        let mut released_at = None;
+        while tokio::time::Instant::now() < deadline {
+            server.terminal_service.output_hub().touch_activity(&pane);
+            tokio::time::sleep(STREAM_STEP).await;
+            if !server.protocol_reporters.pending(&pane) {
+                released_at = Some(tokio::time::Instant::now().duration_since(start));
+                break;
+            }
+        }
+        let released_at = released_at.expect("the report is released by 106 s");
+        let listed = observer.listed_since(start);
+        assert!(
+            listed
+                .iter()
+                .any(|at| *at >= Duration::from_secs(90) && *at <= released_at),
+            "a listing taken after the report released it at {released_at:?}: {listed:?}"
+        );
+
+        session.write_input(b"exit\n").unwrap();
+        close_panes(&server, &[&pane]).await;
+        drop(output);
+    }
+
+    /// ConPTY has no foreground marker: a pane whose marker reads `None` keeps the 2 s
+    /// activity listings however long it streams, and never waits the unchanged-marker interval.
+    #[tokio::test(start_paused = true)]
+    async fn foreground_stream_without_a_marker_keeps_the_two_second_listings() {
+        let server = Arc::new(DaemonServer::new());
+        let (pane, _output) = spawn_quiet_pane(&server);
+        let start = tokio::time::Instant::now();
+        let observer = ScriptedObserver::spawn(&server, &[(&pane, None)], unknown_listing);
+
+        stream_until(&server, &[&pane], start + Duration::from_secs(12)).await;
+        let listed = observer.listed_since(start);
+        assert!(
+            listed.len() >= 5,
+            "12 s of output without a marker took only {} listings: {listed:?}",
+            listed.len()
+        );
+        assert!(
+            listed
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] >= FOREGROUND_LISTING_INTERVAL),
+            "never more than one listing per {FOREGROUND_LISTING_INTERVAL:?}: {listed:?}"
+        );
+        close_panes(&server, &[&pane]).await;
     }
 
     /// A live handover on 2026-09-26 lost 35 of 55 sessions: the successor's receive loop stopped
