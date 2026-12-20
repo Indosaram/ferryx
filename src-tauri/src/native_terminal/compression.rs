@@ -408,7 +408,10 @@ mod tests {
             scheduler.mark_streaming_activity(at);
         }
         let mut now = start + STREAMING_COMPRESSION_MAX_DELAY;
-        assert!(scheduler.is_due(now), "1 Hz output must not postpone the pass forever");
+        assert!(
+            scheduler.is_due(now),
+            "1 Hz output must not postpone the pass forever"
+        );
         assert!(!scheduler.is_due(now - Duration::from_millis(1)));
 
         // The pass starts, and output keeps arriving between its steps with a new token each

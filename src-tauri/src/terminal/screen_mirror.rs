@@ -1168,7 +1168,10 @@ mod tests {
             let at = start + Duration::from_secs(second);
             if second > 0 && at < start + STREAMING_COMPRESSION_MAX_DELAY {
                 assert!(mirror.compression_wakeup(at).unwrap() > Duration::ZERO);
-                assert_eq!(mirror.run_due_compression_batch(at, true, 16).unwrap(), None);
+                assert_eq!(
+                    mirror.run_due_compression_batch(at, true, 16).unwrap(),
+                    None
+                );
             }
             mirror.mark_activity_at(at);
         }

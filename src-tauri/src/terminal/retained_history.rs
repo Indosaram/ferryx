@@ -493,8 +493,7 @@ impl RetainedHistory {
                         record.raw_len += unit.bytes.len();
                         record.lines += lines;
                         record.last_order = unit.order;
-                        let full =
-                            record.bytes.len() >= block_bytes || record.lines >= block_lines;
+                        let full = record.bytes.len() >= block_bytes || record.lines >= block_lines;
                         // A full block can never coalesce again: seal it now so it is compressed
                         // and shrunk at once instead of staying raw until the next unit arrives.
                         if full {
