@@ -14,10 +14,10 @@ afterEach(() => {
 });
 
 describe("usePhoneNavigation", () => {
-  it("starts on the Supervisor home and anchors that entry in history", () => {
+  it("starts on the Worktrees home and anchors that entry in history", () => {
     const { result } = renderHook(() => usePhoneNavigation(true));
-    expect(result.current.screen).toEqual({ kind: "home", destination: "supervisor" });
-    expect(window.history.state?.[PHONE_HISTORY_KEY]).toEqual({ kind: "home", destination: "supervisor" });
+    expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
+    expect(window.history.state?.[PHONE_HISTORY_KEY]).toEqual({ kind: "home", destination: "worktrees" });
   });
 
   it("replaces the entry on a tab switch and pushes one per opened session", () => {
@@ -71,12 +71,12 @@ describe("usePhoneNavigation", () => {
     expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
   });
 
-  it("resets to the Supervisor default on reset (sign-out)", () => {
+  it("resets to the Worktrees default on reset (sign-out)", () => {
     const { result } = renderHook(() => usePhoneNavigation(true));
-    act(() => result.current.selectTab("worktrees"));
+    act(() => result.current.selectTab("supervisor"));
     act(() => result.current.reset());
-    expect(result.current.screen).toEqual({ kind: "home", destination: "supervisor" });
-    expect(window.history.state?.[PHONE_HISTORY_KEY]).toEqual({ kind: "home", destination: "supervisor" });
+    expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
+    expect(window.history.state?.[PHONE_HISTORY_KEY]).toEqual({ kind: "home", destination: "worktrees" });
   });
 });
 

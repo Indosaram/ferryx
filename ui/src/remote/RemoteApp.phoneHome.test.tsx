@@ -1,5 +1,5 @@
-// The signed-in phone opens on the Supervisor panel (the setup card while no hub runs); "+" opens
-// the Worktrees screen. Account transport is faked at the tunnel.
+// The signed-in phone opens on the Worktrees home with only Worktrees | Supervisor bottom tabs.
+// Account transport is faked at the tunnel.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -212,45 +212,49 @@ afterEach(async () => {
 });
 
 describe("RemoteApp phone home", () => {
-  it("opens on the Supervisor tab with the bottom Supervisor | Worktrees tab bar and no retired Inbox", async () => {
+  it("opens on the Worktrees tab with only the Worktrees | Supervisor bottom tab bar and no Mail, Fleet, or Inbox", async () => {
     render(<RemoteApp />);
     const home = await screen.findByTestId("mobile-home");
-    expect(home).toHaveAttribute("data-home", "panel");
+    expect(home).toHaveAttribute("data-home", "panel-start");
+    expect(home).toHaveAttribute("data-destination", "worktrees");
     expect(screen.queryByTestId("mobile-top-bar")).toBeNull();
     expect(screen.getByTestId("phone-home-nav")).toBeInTheDocument();
+    expect(screen.getByTestId("phone-home-nav-worktrees")).toBeInTheDocument();
+    expect(screen.getByTestId("phone-home-nav-supervisor")).toBeInTheDocument();
+    expect(screen.queryByTestId("phone-home-nav-mail")).toBeNull();
+    expect(screen.queryByTestId("phone-home-nav-fleet")).toBeNull();
     expect(screen.queryByTestId("inbox-home")).toBeNull();
     expect(screen.queryByTestId("supervisor-lane-card")).toBeNull();
     expect(screen.queryByTestId("supervisor-home")).toBeNull();
   });
 
-  it("shows the one setup card, not the previous home, while no computer runs the supervisor", async () => {
+  it("shows the setup card with the online computer name (never 'this computer') when switching to Supervisor", async () => {
     render(<RemoteApp />);
-    // This machine's snapshot names no supervisor identity and serves no panel route (404).
+    const supTab = await screen.findByTestId("phone-home-nav-supervisor");
+    act(() => fireEvent.click(supTab));
     const card = await screen.findByTestId("setup-card", undefined, { timeout: 3000 });
-    expect(card).toHaveTextContent(/Turn on the supervisor on /);
+    expect(card).toHaveTextContent(/Turn on the supervisor on Studio/);
+    expect(card).not.toHaveTextContent(/this computer/i);
     for (const section of ["Needs you", "Handling", "Sessions"]) expect(screen.queryByRole("region", { name: section })).toBeNull();
-    // The setup card can render from the machine snapshot before the panel fetch is recorded,
-    // so this waits for the call instead of asserting on whatever the first paint captured.
     await waitFor(() => expect(supervisorCalls).toContain("GET /api/v1/supervisor"));
   });
 
   it("turns the supervisor on through the hub start route on the one computer that can run it", async () => {
-    // The machine reports a hub that is available but not running.
     hubRunning = false;
     render(<RemoteApp />);
+    const supTab = await screen.findByTestId("phone-home-nav-supervisor");
+    act(() => fireEvent.click(supTab));
     const card = await screen.findByTestId("setup-card", undefined, { timeout: 3000 });
     await waitFor(() => expect(supervisorCalls).toContain("GET /api/v1/supervisor"));
     await act(async () => fireEvent.click(within(card).getByRole("button", { name: "Turn on" })));
     await waitFor(() => expect(supervisorCalls).toContain("POST /api/v1/supervisor/start"));
   });
 
-  it("opens a discovered worktree from the Worktrees tab into the existing session screen and navigates back", async () => {
+  it("opens a discovered worktree from the Worktrees tab into the session screen without a bottom New terminal bar and navigates back", async () => {
     render(<RemoteApp />);
-    const wtTab = await screen.findByTestId("phone-panel-start-session");
-    act(() => fireEvent.click(wtTab));
     const inline = await screen.findByTestId("remote-worktrees-inline");
     const mainRow = await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
-    expect(within(inline).getByRole("button", { name: "New terminal" })).toBeInTheDocument();
+    expect(within(inline).queryByRole("button", { name: "New terminal" })).toBeNull();
     await act(async () => {
       fireEvent.click(mainRow);
     });
@@ -262,24 +266,8 @@ describe("RemoteApp phone home", () => {
     expect(screen.getByTestId("phone-home-nav")).toBeInTheDocument();
   });
 
-  it("opens the Fleet tab and reads every account computer over its own tunnel", async () => {
-    render(<RemoteApp />);
-    const fleetTab = await screen.findByTestId("phone-home-nav-fleet");
-    act(() => fireEvent.click(fleetTab));
-    const home = await screen.findByTestId("mobile-home");
-    expect(home).toHaveAttribute("data-destination", "fleet");
-    expect(home).toHaveAttribute("data-home", "fleet");
-    const host = await screen.findByRole("region", { name: "Studio" });
-    // The tunnel serves no resources route here: the computer is never shown as idle.
-    await waitFor(() => expect(["update-required", "offline"]).toContain(host.getAttribute("data-host-state")), { timeout: 3000 });
-    act(() => fireEvent.click(screen.getByTestId("phone-home-nav-supervisor")));
-    expect(await screen.findByTestId("phone-supervisor-home")).toBeInTheDocument();
-  });
-
   it("opens the dev-server preview from the session's actions, showing the companion card on the web", async () => {
     render(<RemoteApp />);
-    const wtTab = await screen.findByTestId("phone-panel-start-session");
-    act(() => fireEvent.click(wtTab));
     const inline = await screen.findByTestId("remote-worktrees-inline");
     const mainRow = await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
     await act(async () => {
@@ -294,12 +282,14 @@ describe("RemoteApp phone home", () => {
     expect(await within(sheet).findByTestId("preview-cli-command")).toHaveTextContent("ferryx-cli tunnel --host mach-1");
   });
 
-  it("switches to the Worktrees tab and back to Supervisor via the bottom tab bar", async () => {
+  it("switches between Worktrees and Supervisor via the bottom tab bar and opens profile account sheet", async () => {
     render(<RemoteApp />);
-    const wtTab = await screen.findByTestId("phone-panel-start-session");
-    act(() => fireEvent.click(wtTab));
     const start = await screen.findByTestId("mobile-home");
     expect(start).toHaveAttribute("data-destination", "worktrees");
+    act(() => fireEvent.click(screen.getByTestId("phone-home-nav-supervisor")));
+    expect(await screen.findByTestId("phone-supervisor-home")).toBeInTheDocument();
+    act(() => fireEvent.click(screen.getByTestId("phone-home-nav-worktrees")));
+    expect(await screen.findByTestId("remote-worktrees-inline")).toBeInTheDocument();
     act(() => fireEvent.click(screen.getByTestId("phone-home-nav-supervisor")));
     expect(await screen.findByTestId("phone-supervisor-home")).toBeInTheDocument();
     act(() => fireEvent.click(screen.getByTestId("phone-profile-menu")));
@@ -307,17 +297,14 @@ describe("RemoteApp phone home", () => {
     expect(await screen.findByTestId("account-delete-open")).toBeInTheDocument();
   });
 
-  it("enables New terminal and New worktree on Worktrees home before opening a session", async () => {
+  it("enables New worktree on Worktrees home before opening a session", async () => {
     render(<RemoteApp />);
-    const wtTab = await screen.findByTestId("phone-panel-start-session");
-    act(() => fireEvent.click(wtTab));
     const inline = await screen.findByTestId("remote-worktrees-inline");
     await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
 
     const newWorktreeBtn = screen.getByRole("button", { name: "New worktree" });
-    const newTerminalBtn = within(inline).getByRole("button", { name: "New terminal" });
     expect(newWorktreeBtn).not.toBeDisabled();
-    expect(newTerminalBtn).not.toBeDisabled();
+    expect(within(inline).queryByRole("button", { name: "New terminal" })).toBeNull();
 
     await act(async () => {
       fireEvent.click(newWorktreeBtn);
@@ -329,20 +316,11 @@ describe("RemoteApp phone home", () => {
     });
     await waitFor(() => expect(worktreeCreateCalls).toHaveLength(1));
     expect(worktreeCreateCalls[0]).toMatchObject({ workspaceId: "ws-1", worktree: { wsId: "ws-1", slug: "feat-remote" } });
-
-    const backBtn = await screen.findByTestId("mobile-session-back");
-    act(() => fireEvent.click(backBtn));
-    const returnedInline = await screen.findByTestId("remote-worktrees-inline");
-    await act(async () => {
-      fireEvent.click(within(returnedInline).getByRole("button", { name: "New terminal" }));
-    });
-    await waitFor(() => expect(sessionCreateBodies.some((b) => b.workspaceId === "ws-1")).toBe(true));
   });
 
-  it("targets the filtered second computer when creating a worktree or terminal", async () => {
+  it("targets the filtered second computer when creating a worktree", async () => {
     const origin = window.location.origin;
     const mach2Worktrees: Array<Record<string, unknown>> = [];
-    const mach2Sessions: Array<Record<string, unknown>> = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
@@ -387,7 +365,6 @@ describe("RemoteApp phone home", () => {
         if (path.startsWith("/api/v1/sessions")) {
           if ((init?.method ?? "GET").toUpperCase() === "POST") {
             const parsed = typeof init?.body === "string" ? JSON.parse(init.body) : {};
-            if (machineId === "mach-2") mach2Sessions.push(parsed);
             return json({ ...SESSION, sessionId: `new-${machineId}`, workspaceId: parsed.workspaceId ?? wsId, worktree: parsed.worktree ?? { wsId, slug: "main" }, target: { machineId, sessionId: `new-${machineId}`, daemonEpoch: "1" } });
           }
           return json({ revision: "1", completeness: "complete", sessions: [{ ...SESSION, sessionId: `term-${machineId}`, workspaceId: wsId, target: { machineId, sessionId: `term-${machineId}`, daemonEpoch: "1" } }] });
@@ -404,8 +381,6 @@ describe("RemoteApp phone home", () => {
     });
 
     render(<RemoteApp />);
-    const wtTab = await screen.findByTestId("phone-panel-start-session");
-    act(() => fireEvent.click(wtTab));
     const inline = await screen.findByTestId("remote-worktrees-inline");
     await waitFor(() => requireSidebarRow("ws-2", "main", inline), { timeout: 3000 });
 
@@ -422,15 +397,5 @@ describe("RemoteApp phone home", () => {
     });
     await waitFor(() => expect(mach2Worktrees).toHaveLength(1));
     expect(mach2Worktrees[0]).toMatchObject({ workspaceId: "ws-2", worktree: { wsId: "ws-2", slug: "feat-linux" } });
-
-    const backBtn = await screen.findByTestId("mobile-session-back");
-    act(() => fireEvent.click(backBtn));
-    const returnedInline = await screen.findByTestId("remote-worktrees-inline");
-    const linuxChip2 = await within(returnedInline).findByRole("tab", { name: /Linux Box/ });
-    act(() => fireEvent.click(linuxChip2));
-    await act(async () => {
-      fireEvent.click(within(returnedInline).getByRole("button", { name: "New terminal" }));
-    });
-    await waitFor(() => expect(mach2Sessions.some((b) => b.workspaceId === "ws-2")).toBe(true));
   });
 });
