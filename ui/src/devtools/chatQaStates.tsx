@@ -10,6 +10,8 @@ import { RemoteAppearanceSheet } from "../remote/appearance/RemoteAppearanceShee
 
 import { userFacingError } from "../remote/userFacingError";
 import { ReferencePromptCard } from "../remote/chat/ReferencePromptCard";
+import type { DecisionShelfItem } from "../remote/chat/DockedDecisionShelf";
+import type { ActivityState } from "../remote/chat/MobileChatComponents";
 import type { HeldMessage } from "../remote/chat/referenceQueue";
 import type { FollowUpMessage } from "../remote/chat/referenceFollowUp";
 import type { MobileChatMessageProps } from "../remote/chat/MobileChatMessage";
@@ -55,6 +57,9 @@ export const CHAT_QA_STATES = [
   "appearance-preview",
   "theme-import-error",
   "remote-appearance-sheet",
+  "calm-thread",
+  "docked-decisions",
+  "thinking-live",
 ] as const;
 
 export const APPEARANCE_QA_STATES = [
@@ -215,6 +220,9 @@ export interface ChatQaComposerProps {
   readonly permissionControl?: PermissionControl;
   readonly onCiteSelection?: (citation: CitationInsert) => void;
   readonly toolCallVisibility?: ToolCallVisibility;
+  readonly decisionCards?: readonly DecisionShelfItem[];
+  readonly isRunning?: boolean;
+  readonly activityState?: ActivityState;
 }
 
 export function chatQaComposerProps(state: string): ChatQaComposerProps {
@@ -280,6 +288,37 @@ export function chatQaComposerProps(state: string): ChatQaComposerProps {
       return { toolCallVisibility: "hide-all" };
     case "tool-groups-zen":
       return { toolCallVisibility: "zen" };
+    case "docked-decisions":
+      // Two decisions at once: the shelf pages them ("1 of 2") above the message box.
+      return {
+        promptCard: (
+          <ReferencePromptCard
+            key={APPROVAL_PROMPT.id}
+            prompt={APPROVAL_PROMPT}
+            screenRevision={`${APPROVAL_PROMPT.id}-r1`}
+            onAnswer={() => Promise.resolve(true)}
+          />
+        ),
+        decisionCards: [
+          {
+            id: `qa:${CUSTOM_PROMPT.id}`,
+            label: "The agent needs an answer",
+            tone: "warning",
+            content: (
+              <ReferencePromptCard
+                key={CUSTOM_PROMPT.id}
+                prompt={CUSTOM_PROMPT}
+                screenRevision={`${CUSTOM_PROMPT.id}-r1`}
+                onAnswer={() => Promise.resolve(true)}
+              />
+            ),
+          },
+        ],
+      };
+    case "thinking-live":
+      return { isRunning: true, activityState: "thinking" };
+    case "calm-thread":
+      return {};
     // t3code items whose renderer belongs to the composer/messages lanes (G3/G4): the state
     // and its seed content exist here so the QA lane screenshots the same URL once those land.
     case "mermaid":
@@ -477,9 +516,51 @@ const FIND_BAR_MESSAGES: readonly MobileChatMessageProps[] = [
   },
 ];
 
+/** A settled exchange: the editorial transcript at rest, with a code block and quiet work. */
+const CALM_THREAD_MESSAGES: readonly MobileChatMessageProps[] = [
+  { id: "qa-user-calm", role: "user", content: "Why does the composer keep its draft when I switch to the terminal?", timestamp: 1_700_000_000_000 },
+  {
+    id: "qa-assistant-calm",
+    role: "assistant",
+    timestamp: 1_700_000_060_000,
+    content: "",
+    referenceParts: [
+      { kind: "thinking", text: "The draft is owner-scoped, so the pane keeps it across view switches.\nCheck where it is stored." },
+      { kind: "text", text: [
+        "The draft belongs to the target, not to the view: the pane owns it and hands it back to the composer.",
+        "",
+        "```ts",
+        "const [draft, setDraft] = useState(() => readDraft(target));",
+        "```",
+        "",
+        "Switching to the terminal unmounts nothing that holds it, so the text is still there when you come back.",
+      ].join("\n") },
+    ],
+  },
+];
+
+/** A turn whose reasoning is still arriving: the live thinking row and the working indicator. */
+const THINKING_LIVE_MESSAGES: readonly MobileChatMessageProps[] = [
+  { id: "qa-user-thinking", role: "user", content: "Plan the composer split.", timestamp: 1_700_000_000_000 },
+  {
+    id: "qa-assistant-thinking",
+    role: "assistant",
+    timestamp: 1_700_000_060_000,
+    content: "",
+    activityState: "thinking",
+    referenceParts: [
+      { kind: "thinking", text: "The queue tray and the primary controls are the two seams with their own state." },
+    ],
+  },
+];
+
 /** Message-stream seeds for the QA states that show timeline content. */
 export function chatQaMessages(state: string): readonly MobileChatMessageProps[] | null {
   switch (state) {
+    case "calm-thread":
+      return CALM_THREAD_MESSAGES;
+    case "thinking-live":
+      return THINKING_LIVE_MESSAGES;
     case "tool-groups-all":
     case "tool-groups-hide-successful":
     case "tool-groups-hide-all":

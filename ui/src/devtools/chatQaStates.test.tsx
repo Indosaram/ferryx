@@ -230,6 +230,32 @@ describe("mobile chat QA states", () => {
     expect(screen.getByAltText("screenshot-390x844.png")).toBeInTheDocument();
   });
 
+  it("seeds two docked decisions that page one at a time above the composer", () => {
+    renderState("docked-decisions");
+    const dock = screen.getByTestId("chat-decision-dock");
+    expect(within(dock).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
+    expect(within(dock).getByTestId("reference-prompt-card")).toBeInTheDocument();
+  });
+
+  it("seeds a calm settled thread whose reasoning reads as a past thought", () => {
+    render(
+      <MobileChatWorkspace showHeader={false} messages={chatQaMessages("calm-thread") ?? []}
+        onSendMessage={() => true} {...chatQaComposerProps("calm-thread")} />,
+    );
+    expect(screen.getByTestId("thinking-block")).toHaveTextContent(/^Thought/);
+    expect(screen.queryByTestId("thinking-loader")).not.toBeInTheDocument();
+  });
+
+  it("seeds a turn that is still thinking: a live reasoning row and the working loader", () => {
+    render(
+      <MobileChatWorkspace showHeader={false} messages={chatQaMessages("thinking-live") ?? []}
+        onSendMessage={() => true} {...chatQaComposerProps("thinking-live")} />,
+    );
+    expect(screen.getByTestId("thinking-block")).toHaveTextContent("Thinking…");
+    expect(screen.getByTestId("thinking-block").querySelector('[data-slot="thinking-rays"]')).not.toBeNull();
+    expect(screen.getAllByTestId("thinking-loader").length).toBeGreaterThan(0);
+  });
+
   it("renders the terminal stand-in as a neutral surface with no text", () => {
     render(<QaTerminalSurface />);
     const surface = screen.getByTestId("qa-terminal-placeholder");
