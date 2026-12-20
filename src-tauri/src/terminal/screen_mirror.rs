@@ -491,11 +491,15 @@ impl ScreenMirror {
     }
 
     fn mark_activity_at(&mut self, now: Instant) {
-        self.compression.mark_streaming_activity(now);
-        self.activity.notify_one();
+        // Only a change that arms an unscheduled pass wakes the driver: an armed driver is
+        // already asleep on its deadline, and waking it per chunk is pure overhead.
+        if self.compression.mark_streaming_activity(now) {
+            self.activity.notify_one();
+        }
     }
 
-    /// Signalled whenever the mirror changes and when it is dropped.
+    /// Signalled when a change arms idle compression that had nothing scheduled, and when the
+    /// mirror is dropped.
     pub fn activity_signal(&self) -> Arc<Notify> {
         Arc::clone(&self.activity)
     }
@@ -1164,7 +1168,7 @@ mod tests {
         // Output every second never leaves the idle delay quiet, yet the pass is due once the
         // streaming bound since the first output has passed.
         let start = Instant::now();
-        for second in 0..=10u64 {
+        for second in 0..=STREAMING_COMPRESSION_MAX_DELAY.as_secs() {
             let at = start + Duration::from_secs(second);
             if second > 0 && at < start + STREAMING_COMPRESSION_MAX_DELAY {
                 assert!(mirror.compression_wakeup(at).unwrap() > Duration::ZERO);
