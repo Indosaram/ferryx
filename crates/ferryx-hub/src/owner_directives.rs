@@ -1106,7 +1106,10 @@ fn is_report_word(token: &str) -> bool {
 }
 
 fn is_stop_word(token: &str) -> bool {
-    if CONDITIONAL_ENDINGS.iter().any(|ending| token.ends_with(ending)) {
+    if CONDITIONAL_ENDINGS
+        .iter()
+        .any(|ending| token.ends_with(ending))
+    {
         return false;
     }
     STOP_WORDS.contains(&token) || KOREAN_STOP_STEMS.iter().any(|stem| token.starts_with(stem))
@@ -1140,7 +1143,9 @@ pub fn source_mutes(text: &str) -> Vec<&'static str> {
     } else {
         lower
     };
-    let lower = stop_send().replace_all(&lower, " stopsending ").into_owned();
+    let lower = stop_send()
+        .replace_all(&lower, " stopsending ")
+        .into_owned();
     if lower.contains('?') {
         return Vec::new();
     }

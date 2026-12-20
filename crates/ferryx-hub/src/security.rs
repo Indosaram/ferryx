@@ -91,8 +91,8 @@ pub fn destructive_or_external(effect: Option<Effect>, text: &str) -> Option<&'s
 
 /// Registry clients whose later `publish`/`push`/`upload` puts a release in public.
 const REGISTRY_CLIENTS: &[&str] = &[
-    "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem", "dotnet", "poetry", "uv", "dart", "flutter",
-    "deno", "hatch", "flit",
+    "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem", "dotnet", "poetry", "uv", "dart",
+    "flutter", "deno", "hatch", "flit",
 ];
 /// Options whose value names packages or features, not a subcommand.
 const VALUE_OPTIONS: &[&str] = &["--features", "-f", "--filter", "--package", "-p", "-w"];
@@ -185,7 +185,10 @@ fn is_pid_like(token: &str) -> bool {
 
 /// `token` names the Windows program `word`, with or without `.exe`.
 fn exe_named(token: &str, word: &str) -> bool {
-    named(token, word) || token.strip_suffix(".exe").is_some_and(|base| named(base, word))
+    named(token, word)
+        || token
+            .strip_suffix(".exe")
+            .is_some_and(|base| named(base, word))
 }
 
 /// `taskkill /IM node.exe`, `taskkill /T /PID 1`, `taskkill /FI ...`, `taskkill /PID 1 /PID 2`,
@@ -253,9 +256,11 @@ fn buildx_push(tokens: &[String]) -> bool {
         return false;
     };
     let rest = &tokens[at + 1..];
-    rest.iter().any(|arg| {
-        arg == "--push" || arg.contains("type=registry") || arg.contains("push=true")
-    }) || rest.windows(2).any(|w| w[0] == "imagetools" && w[1] == "create")
+    rest.iter()
+        .any(|arg| arg == "--push" || arg.contains("type=registry") || arg.contains("push=true"))
+        || rest
+            .windows(2)
+            .any(|w| w[0] == "imagetools" && w[1] == "create")
 }
 
 /// `npm --registry URL publish`, `pnpm --filter pkg publish`, `cargo +nightly publish`,
