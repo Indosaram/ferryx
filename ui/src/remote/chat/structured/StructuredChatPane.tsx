@@ -16,6 +16,7 @@ import { MobileChatWorkspace } from "../MobileChatWorkspace";
 import { ReferencePromptCard } from "../ReferencePromptCard";
 import { ExtensionUiCard } from "./ExtensionUiCard";
 import { StructuredSessionActionsMenu } from "./StructuredSessionActionsMenu";
+import { StructuredContextUsagePill } from "./StructuredContextUsagePill";
 import type { DecisionShelfItem } from "../DockedDecisionShelf";
 import { ExtensionStatusStrip } from "./ExtensionStatusStrip";
 import { MediaPartView } from "./MediaPartView";
@@ -25,6 +26,7 @@ import type { FollowUpMessage } from "../referenceFollowUp";
 import type { AnnounceLevel } from "../messages/announcer";
 import type { ToolCallVisibility } from "../../../lib/paneChatPreferences";
 import { useStructuredChat, type UseStructuredChatArgs } from "../../../lib/structuredChat";
+import { structuredChatUsage } from "../../../lib/structuredChatParts";
 import { chatHostRefusalOf } from "../../../lib/chatHostRefusal";
 import { ChatHostRefusalBanner } from "../ChatHostRefusalBanner";
 
@@ -139,6 +141,27 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
       })),
     [chat.answerExtensionUi, chat.extensionUiRequests, chat.sessionId],
   );
+
+  // The workspace has no seam for a per-tool picture, so media the stream refers to is drawn in
+  // one strip above the transcript: each item is its own lazy read of `media`, and the strip
+  // draws nothing when the stream refers to none.
+  const mediaStrip = useMemo(() => {
+    if (chat.mediaRefs.length === 0) return null;
+    return (
+      <div data-testid="structured-media-strip" className="flex flex-wrap items-start gap-2 px-3 pt-2">
+        {chat.mediaRefs.map((ref) => (
+          <MediaPartView
+            key={`${ref.toolCallId}:${ref.contentIndex}`}
+            mediaRef={ref}
+            blob={chat.media[`${ref.toolCallId}:${ref.contentIndex}`]}
+            fetchMedia={chat.fetchMedia}
+          />
+        ))}
+      </div>
+    );
+  }, [chat.fetchMedia, chat.media, chat.mediaRefs]);
+
+  const usage = useMemo(() => structuredChatUsage(chat.parts), [chat.parts]);
 
   const sessionActions =
     chat.sessionId === null ? null : (
@@ -282,6 +305,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
               showHeader === false ? undefined : (
                 <>
                   {headerAccessories}
+                  <StructuredContextUsagePill usage={usage} />
                   {sessionActions}
                 </>
               )
