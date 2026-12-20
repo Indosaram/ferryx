@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertCircle, Check, ChevronRight, Copy, Loader2 } from "lucide-react";
-import { copyTextToClipboard } from "../../lib/clipboard";
+import { ChevronRight, Loader2 } from "lucide-react";
 import { formatWorkedDuration } from "../agentConversation";
 import { cn } from "../../lib/cn";
+import { useChatDensity } from "./ChatDensityContext";
 import { ImageActionsProvider, type ImageActions } from "./messages/imageLightbox";
 import { MarkdownLinkActionsProvider, type MarkdownLinkActions } from "./messages/markdownLinks";
 import { AssistantSelectionToolbar, type CiteSelection } from "./messages/AssistantSelectionToolbar";
+import { MessageActionsBar } from "./messages/MessageActionsBar";
 import {
   ThreadActivityAnnouncer,
   type AnnounceLevel,
@@ -187,13 +188,11 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   announceLevel,
   className,
 }) => {
+  const desktopDensity = useChatDensity() === "desktop";
   const isUser = role === "user";
   const hasDuration = durationStartedAt !== undefined || Boolean(settledDurationLabel);
   // A native turn's start is an ISO instant; it prints as a local time like every other turn.
   const formattedTime = formatReferenceTimestamp(timestamp);
-  const [copied, setCopied] = useState(false);
-  const [copyFailed, setCopyFailed] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [workExpanded, setWorkExpanded] = useState(false);
   // A rich turn's prose lives in its `text` parts; the legacy path keeps it in `content`.
   const richParts = referenceParts ?? [];
@@ -250,55 +249,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     : legacyToolCalls.length > 0;
   const workFolded = hasDuration && hasWork && !workExpanded;
 
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-      }
-    };
-  }, []);
-
-  const handleCopy = async () => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-    }
-    const ok = await copyTextToClipboard(copyText);
-    setCopied(ok);
-    setCopyFailed(!ok);
-    timerRef.current = setTimeout(() => {
-      setCopied(false);
-      setCopyFailed(false);
-    }, 2000);
-  };
-
-  const metaRow = (
-    <div className="flex items-center gap-1">
-      {formattedTime && (
-        <span className="font-mono text-xs text-chat-foreground-secondary select-none">
-          {formattedTime}
-        </span>
-      )}
-      <button
-        type="button"
-        data-testid="message-copy-button"
-        onClick={handleCopy}
-        title={copyFailed ? "Copy unavailable" : "Copy message"}
-        aria-label={copyFailed ? "Copy failed" : "Copy message"}
-        className="-my-2.5 flex size-11 items-center justify-center rounded text-chat-foreground-secondary hover:text-chat-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      >
-        {copied ? (
-          <Check aria-hidden="true" className="size-3.5 text-status-success" />
-        ) : copyFailed ? (
-          <AlertCircle aria-hidden="true" className="size-3.5 text-chat-danger" />
-        ) : (
-          <Copy aria-hidden="true" className="size-3.5" />
-        )}
-      </button>
-      <span role="status" className="sr-only">
-        {copied ? "Message copied" : copyFailed ? "Couldn't copy the message" : ""}
-      </span>
-    </div>
-  );
+  const metaRow = <MessageActionsBar copyText={copyText} formattedTime={formattedTime} />;
 
   const turnLabel = [
     isRuntime ? "Runtime message" : isUser ? "You" : role === "system" ? "System" : "Assistant",
@@ -395,7 +346,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     return (
       <MarkdownLinkActionsProvider actions={linkActions}>
         <ImageActionsProvider actions={imageActions}>
-          <article aria-label={turnLabel} className={cn("mb-5 flex flex-col items-start gap-1 w-full", className)}>
+          <article aria-label={turnLabel} className={cn("group/message mb-5 flex flex-col items-start gap-1 w-full", className)}>
             <ReferenceTurnUsage meta={referenceMeta} />
             <ReferencePartList
               parts={filteredParts}
@@ -420,7 +371,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
             aria-label={turnLabel}
             data-message-role="user"
             className={cn(
-              "mb-5 flex flex-col items-end gap-1 max-w-[88%] ml-auto",
+              "group/message mb-5 flex flex-col items-end gap-1 max-w-[88%] ml-auto",
               className
             )}
           >
@@ -428,7 +379,10 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
             <div
               data-testid="user-message-bubble"
               data-user-message-bubble=""
-              className="min-w-0 gap-2 rounded-2xl border border-chat-border px-3.5 py-2.5 bg-chat-user-bubble text-chat-foreground leading-relaxed text-base break-words select-text"
+              className={cn(
+                "min-w-0 gap-2 bg-chat-user-bubble text-chat-foreground leading-relaxed break-words select-text",
+                desktopDensity ? "rounded-xl px-3.5 py-2 text-[15px]" : "rounded-2xl px-3.5 py-2.5 text-base",
+              )}
             >
               <p className="whitespace-pre-wrap">{findMessage.highlight(copyText, 0)}</p>
               {pending && (
@@ -502,7 +456,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
           ref={articleRef}
           data-message-role="assistant"
           aria-label={turnLabel}
-          className={cn("flex flex-col items-start gap-1 my-2 w-full", className)}
+          className={cn("group/message flex flex-col items-start gap-1 my-2 w-full", className)}
         >
           {referenceAbandoned && (
             <ReferenceAbandonedBranchDisclosure abandoned={referenceAbandoned} />
@@ -561,6 +515,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               <ReferencePartList
                 parts={filteredParts}
                 hideWork={workFolded}
+                liveThinking={activityState === "thinking"}
                 mathInProse={role === "assistant"}
                 context={referenceContext}
                 timestamp={timestamp}

@@ -61,6 +61,7 @@ import { stripTabs } from "./RemoteTerminalTabStrip";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
 import { isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
+import { ChatDensityProvider } from "./chat/ChatDensityContext";
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
 import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
@@ -9056,6 +9057,7 @@ export const RemoteHostConnection: React.FC<{
                   </div>
                 </div>
               ) : null}
+              <ChatDensityProvider value={desktopSidebar ? "desktop" : "mobile"}>
               {chatStructuredMode && chatStructuredSessionId ? (
                 <div className="flex-1 min-h-0 flex flex-col" data-testid="remote-structured-chat-pane">
                   <StructuredChatPane
@@ -9169,6 +9171,7 @@ export const RemoteHostConnection: React.FC<{
                 }
               />
               )}
+              </ChatDensityProvider>
             </div>
           ) : viewMode === "browser" ? renderLazy(
             <div className="flex-1 flex flex-col min-h-0 bg-chat-screen overflow-hidden">

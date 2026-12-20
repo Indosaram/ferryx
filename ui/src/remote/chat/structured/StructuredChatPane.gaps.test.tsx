@@ -141,13 +141,18 @@ afterEach(() => {
   cleanup();
 });
 
+/** The session's actions live behind the chat header's ⋯ menu. */
+async function openSessionActions(): Promise<void> {
+  fireEvent.click(await screen.findByTestId("structured-session-actions"));
+}
+
 describe("structured lane rewind", () => {
   it("offers Undo, and reverts the conversation without touching files by default", async () => {
     const fake = fakeTransport({ parts: SETTLED });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("structured-undo-button")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("structured-undo-button"));
+    await openSessionActions();
+    fireEvent.click(await screen.findByTestId("structured-undo-button"));
     fireEvent.click(screen.getByTestId("structured-undo-keep-changes"));
 
     // composer.md:192: "Revert and keep changes" leaves workspace files as they are, so no
@@ -166,8 +171,8 @@ describe("structured lane rewind", () => {
     });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("structured-undo-button")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("structured-undo-button"));
+    await openSessionActions();
+    fireEvent.click(await screen.findByTestId("structured-undo-button"));
     await waitFor(() => expect(screen.getByTestId("structured-undo-revert-files")).toBeInTheDocument());
     fireEvent.click(screen.getByTestId("structured-undo-revert-files"));
 
@@ -182,8 +187,8 @@ describe("structured lane rewind", () => {
     const fake = fakeTransport({ parts: SETTLED });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("structured-undo-button")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("structured-undo-button"));
+    await openSessionActions();
+    fireEvent.click(await screen.findByTestId("structured-undo-button"));
     await waitFor(() => expect(screen.getByTestId("structured-undo-keep-changes")).toBeInTheDocument());
     expect(screen.queryByTestId("structured-undo-revert-files")).toBeNull();
   });
@@ -195,7 +200,8 @@ describe("structured lane rewind", () => {
     });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("chat-composer-textarea")).toBeInTheDocument());
+    await openSessionActions();
+    expect(await screen.findByTestId("structured-clear-button")).toBeInTheDocument();
     expect(screen.queryByTestId("structured-undo-button")).toBeNull();
     // The message's own "Edit from here" is a rewind too, so it goes with the capability.
     expect(screen.queryByTestId("message-edit-from-here")).toBeNull();
@@ -220,11 +226,12 @@ describe("structured lane commands", () => {
     const fake = fakeTransport({ parts: SETTLED });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("structured-clear-button")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("structured-clear-button"));
+    await openSessionActions();
+    fireEvent.click(await screen.findByTestId("structured-clear-button"));
     await waitFor(() => expect(fake.calls.some((call) => call.op === "clear")).toBe(true));
 
-    fireEvent.click(screen.getByTestId("structured-compact-button"));
+    await openSessionActions();
+    fireEvent.click(await screen.findByTestId("structured-compact-button"));
     await waitFor(() => expect(fake.calls.some((call) => call.op === "compact")).toBe(true));
   });
 
@@ -235,7 +242,8 @@ describe("structured lane commands", () => {
     });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("structured-clear-button")).toBeInTheDocument());
+    await openSessionActions();
+    expect(await screen.findByTestId("structured-clear-button")).toBeInTheDocument();
     expect(screen.queryByTestId("structured-compact-button")).toBeNull();
   });
 });
@@ -529,9 +537,9 @@ describe("structured lane branch drawer", () => {
     });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("structured-tree-button")).toBeInTheDocument());
+    await openSessionActions();
     expect(screen.queryByTestId("session-tree-drawer")).toBeNull();
-    fireEvent.click(screen.getByTestId("structured-tree-button"));
+    fireEvent.click(await screen.findByTestId("structured-tree-button"));
     await waitFor(() => expect(screen.getByTestId("session-tree-drawer")).toBeInTheDocument());
     await waitFor(() => expect(fake.calls.some((call) => call.op === "tree")).toBe(true));
   });
@@ -540,7 +548,8 @@ describe("structured lane branch drawer", () => {
     const fake = fakeTransport({ parts: SETTLED });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("structured-clear-button")).toBeInTheDocument());
+    await openSessionActions();
+    expect(await screen.findByTestId("structured-clear-button")).toBeInTheDocument();
     expect(screen.queryByTestId("structured-tree-button")).toBeNull();
   });
 
@@ -552,8 +561,8 @@ describe("structured lane branch drawer", () => {
     });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("structured-tree-button")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("structured-tree-button"));
+    await openSessionActions();
+    fireEvent.click(await screen.findByTestId("structured-tree-button"));
     await waitFor(() => expect(screen.getByTestId("session-tree-node-n1")).toBeInTheDocument());
     fireEvent.click(screen.getByTestId("session-tree-go-n1"));
 
@@ -565,7 +574,7 @@ describe("structured lane branch drawer", () => {
   });
 });
 
-describe("structured lane pickers the composer contract has no seam for", () => {
+describe("structured lane pickers drawn as composer pills", () => {
   const RICH: StructuredCapabilities = {
     ...CAPABILITIES,
     executionModes: ["read-only", "workspace-write"],
@@ -580,40 +589,39 @@ describe("structured lane pickers the composer contract has no seam for", () => 
     const fake = fakeTransport({ parts: SETTLED, capabilities: RICH });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("structured-extra-controls")).toBeInTheDocument());
-    fireEvent.change(screen.getByTestId("structured-control-executionMode"), {
-      target: { value: "workspace-write" },
-    });
+    fireEvent.click(await screen.findByTestId("composer-mode-pill"));
+    fireEvent.click(await screen.findByTestId("composer-execution-mode-control-option-workspace-write"));
     await waitFor(() =>
       expect(
         fake.calls.filter((call) => call.op === "settings").map((call) => call.body),
       ).toContainEqual({ executionMode: "workspace-write" }),
     );
 
-    fireEvent.change(screen.getByTestId("structured-control-agentName"), { target: { value: "reviewer" } });
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
+    fireEvent.click(await screen.findByTestId("composer-agent-control-option-reviewer"));
     await waitFor(() =>
       expect(fake.calls.filter((call) => call.op === "settings").map((call) => call.body)).toContainEqual({
         agentName: "reviewer",
       }),
     );
 
-    fireEvent.change(screen.getByTestId("structured-control-effort"), { target: { value: "high" } });
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
+    fireEvent.click(await screen.findByTestId("composer-thinking-control-option-high"));
     await waitFor(() =>
       expect(fake.calls.filter((call) => call.op === "settings").map((call) => call.body)).toContainEqual({
         effort: "high",
       }),
     );
 
-    fireEvent.click(screen.getByTestId("structured-control-fastMode"));
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
+    fireEvent.click(await screen.findByTestId("composer-fast-mode-toggle"));
     await waitFor(() =>
       expect(fake.calls.filter((call) => call.op === "settings").map((call) => call.body)).toContainEqual({
         fastMode: true,
       }),
     );
 
-    fireEvent.change(screen.getByTestId("structured-control-steeringMode"), {
-      target: { value: "one-at-a-time" },
-    });
+    fireEvent.click(screen.getByTestId("composer-steering-mode-control-option-one-at-a-time"));
     await waitFor(() =>
       expect(fake.calls.filter((call) => call.op === "settings").map((call) => call.body)).toContainEqual({
         steeringMode: "one-at-a-time",
@@ -625,9 +633,10 @@ describe("structured lane pickers the composer contract has no seam for", () => 
     const fake = fakeTransport({ parts: SETTLED, capabilities: RICH });
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
-    await waitFor(() => expect(screen.getByTestId("structured-dirs-editor")).toBeInTheDocument());
-    fireEvent.change(screen.getByTestId("structured-dir-input"), { target: { value: "/extra/root" } });
-    fireEvent.submit(screen.getByTestId("structured-dirs-form"));
+    fireEvent.click(await screen.findByTestId("composer-tune-pill"));
+    const input = await screen.findByTestId("composer-additional-dir-input");
+    fireEvent.change(input, { target: { value: "/extra/root" } });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
 
     await waitFor(() =>
       expect(
@@ -635,7 +644,7 @@ describe("structured lane pickers the composer contract has no seam for", () => 
       ).toContainEqual({ additionalDirs: ["/extra/root"] }),
     );
     // The input clears so the next root is a fresh entry, not an edit of the last one.
-    expect(screen.getByTestId("structured-dir-input")).toHaveValue("");
+    expect(screen.getByTestId("composer-additional-dir-input")).toHaveValue("");
   });
 
   it("draws no picker at all for an agent that advertises none of them", async () => {
@@ -649,7 +658,7 @@ describe("structured lane pickers the composer contract has no seam for", () => 
     render(<StructuredChatPane transport={fake.transport} sessionId="s1" pollMs={0} />);
 
     await waitFor(() => expect(screen.getByTestId("chat-composer-textarea")).toBeInTheDocument());
-    expect(screen.queryByTestId("structured-extra-controls")).toBeNull();
-    expect(screen.queryByTestId("structured-dirs-editor")).toBeNull();
+    expect(screen.queryByTestId("composer-tune-pill")).toBeNull();
+    expect(document.querySelectorAll("select")).toHaveLength(0);
   });
 });

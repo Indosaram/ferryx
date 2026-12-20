@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { MobileChatWorkspace, type ToolCallVisibility } from "../remote/chat/MobileChatWorkspace";
 import type { MobileChatComposerHandle } from "../remote/chat/MobileChatComposer";
 import { ReferencePromptCard } from "../remote/chat/ReferencePromptCard";
@@ -40,6 +40,8 @@ export interface DesktopChatPaneProps {
   /** Save/copy image bytes from the lightbox; without these it falls back to a download anchor. */
   readonly onSaveImage?: (src: string, name?: string) => void;
   readonly onCopyImage?: (src: string) => void;
+  /** Pane-level controls drawn in the chat header beside its own (the owner's mode toggle). */
+  readonly headerActions?: ReactNode;
 }
 
 export function DesktopChatPane({
@@ -59,6 +61,7 @@ export function DesktopChatPane({
   announceLevel: propsAnnounceLevel,
   onSaveImage,
   onCopyImage,
+  headerActions,
 }: DesktopChatPaneProps) {
   const lane = useDesktopChat({ session, identity, transport, visible, pollMs, fileStaging });
   // A pane nobody pointed at is not the active one; a caller that says nothing gets the
@@ -172,6 +175,7 @@ export function DesktopChatPane({
             attaching={lane.attaching}
             attachError={attachError}
             headerTitle={title ?? "Chat"}
+            headerActions={headerActions}
             headerSubtitle={session.cwd}
             worktreeLabel={worktreeLabel}
             agentType={session.agentType ?? null}

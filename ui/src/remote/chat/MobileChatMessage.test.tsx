@@ -317,7 +317,7 @@ describe("MobileChatComponents & MobileChatMessage", () => {
     const block = screen.getByTestId("thinking-block");
     expect(block).toHaveTextContent("First idea");
     expect(block).not.toHaveTextContent("second line");
-    fireEvent.click(screen.getByRole("button", { name: /Thinking/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Thought/ }));
     expect(block).toHaveTextContent("second line");
   });
 
@@ -378,7 +378,7 @@ describe("MobileChatComponents & MobileChatMessage", () => {
     );
     expect(container.textContent).toContain("ts");
     expect(container.textContent).toContain("const x = 1;");
-    expect(container.textContent).toContain("Copy");
+    expect(screen.getByRole("button", { name: "Copy code" })).toBeInTheDocument();
   });
 
   it("wraps long code by default and colours added and removed diff lines", () => {
@@ -501,7 +501,7 @@ describe("MobileChatComponents & MobileChatMessage", () => {
 
     const multilineText = "First line of thought\nSecond line of thought";
     rerender(<ThinkingBlock text={multilineText} />);
-    const button = screen.getByRole("button", { name: /Thinking/ });
+    const button = screen.getByRole("button", { name: /Thought/ });
     expect(button).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByTestId("thinking-block").querySelector("p")).not.toBeInTheDocument();
 
@@ -545,7 +545,7 @@ describe("MobileChatComponents & MobileChatMessage", () => {
     expect(body.compareDocumentPosition(approval) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("renders prose thinking item without Thinking prefix and plain thinking item with Thinking", () => {
+  it("renders prose thinking item without a prefix and a settled plain thinking item as a Thought", () => {
     render(
       <MobileChatMessage
         id="msg-think-source"
@@ -567,9 +567,10 @@ describe("MobileChatComponents & MobileChatMessage", () => {
 
     const rows = screen.getAllByTestId("work-row");
     expect(rows).toHaveLength(2);
-    expect(rows[0].textContent).not.toContain("Thinking");
+    expect(rows[0].textContent).not.toContain("Thought");
     expect(rows[0].textContent).toContain("Checked the file.");
-    expect(rows[1].textContent).toContain("Thinking");
+    expect(rows[1].textContent).toContain("Thought");
+    expect(rows[1].textContent).not.toContain("Thinking");
   });
 
   it("prose row exposes its preview text as the accessible name instead of an aria-label", () => {

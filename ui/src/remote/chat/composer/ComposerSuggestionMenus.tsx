@@ -1,0 +1,73 @@
+import React from "react";
+import type { ReferenceComposerCapabilities } from "../referenceTypes";
+import type { ChipItem } from "./chipTypes";
+import type { ChipTrigger } from "./chips";
+import { slashCommandText } from "./composerText";
+
+type SlashCommand = ReferenceComposerCapabilities["slashCommands"][number];
+
+/** The `/command` list and the `@` / `#` / `$` chip list, drawn at the top of the message card. */
+export const ComposerSuggestionMenus: React.FC<{
+  readonly slashVisible: boolean;
+  readonly slashOptions: readonly SlashCommand[];
+  readonly slashIndex: number;
+  readonly insertSlash: (name: string) => void;
+  readonly chipMenu: { readonly trigger: ChipTrigger; readonly items: readonly ChipItem[]; readonly index: number } | null;
+  readonly insertChip: (item: ChipItem) => void;
+}> = ({ slashVisible, slashOptions, slashIndex, insertSlash, chipMenu, insertChip }) => (
+  <>
+          {slashVisible && (
+            <div
+              id="composer-slash-list"
+              data-testid="composer-slash-list"
+              role="listbox"
+              aria-label="Slash commands"
+              className="flex flex-col gap-1 px-2 pt-2"
+            >
+              {slashOptions.map((command, index) => (
+                <button
+                  key={command.name}
+                  type="button"
+                  role="option"
+                  data-testid={`composer-slash-option-${command.name.replace(/^\/+/, "")}`}
+                  aria-selected={index === slashIndex}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => insertSlash(command.name)}
+                  className="flex min-h-11 items-center gap-2 rounded-md px-2 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <span className="font-medium">{slashCommandText(command.name).trim()}</span>
+                  {command.description ? (
+                    <span className="truncate text-chat-foreground-secondary">{command.description}</span>
+                  ) : null}
+                </button>
+              ))}
+            </div>
+          )}
+          {chipMenu !== null && chipMenu.items.length > 0 && (
+            <div
+              id="composer-chip-menu"
+              data-testid="composer-chip-menu"
+              role="listbox"
+              aria-label="Context to attach"
+              className="flex flex-col gap-1 px-2 pt-2"
+            >
+              {chipMenu.items.map((item, index) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  data-testid={`composer-chip-option-${chipMenu.trigger}-${index}`}
+                  aria-selected={index === chipMenu.index}
+                  aria-label={item.detail ? `${item.label}, ${item.detail}` : item.label}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => insertChip(item)}
+                  className="flex min-h-11 items-center gap-2 rounded-md px-2 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <span className="font-medium">{item.label}</span>
+                  {item.detail ? <span className="truncate text-chat-foreground-secondary">{item.detail}</span> : null}
+                </button>
+              ))}
+            </div>
+          )}
+  </>
+);

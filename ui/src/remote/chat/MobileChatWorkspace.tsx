@@ -12,6 +12,8 @@ import {
 } from "./MobileChatComponents";
 import { MobileChatMessage, MobileChatMessageProps } from "./MobileChatMessage";
 import { MobileChatComposer, MobileChatComposerHandle } from "./MobileChatComposer";
+import { DockedDecisionShelf, type DecisionShelfItem } from "./DockedDecisionShelf";
+import { useChatDensity } from "./ChatDensityContext";
 import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
 import type { ComposerControlChange, ComposerControlNotice } from "./MobileChatComposer";
 import type { HeldMessage } from "./referenceQueue";
@@ -145,10 +147,12 @@ export interface MobileChatWorkspaceProps {
   readonly onSteerMessage?: (text: string) => boolean | void;
 
   /**
-   * A prompt waiting on the original pane. It is drawn at the end of the message stream, not in
-   * the composer footer, so the message box stays reachable with the keyboard open.
+   * A prompt waiting on the original pane. It is docked in the decision shelf directly above the
+   * message box, with any `decisionCards`, so every pending decision has one place on screen.
    */
   readonly promptCard?: React.ReactNode;
+  /** Other pending decisions for this lane (a structured agent's extension requests). */
+  readonly decisionCards?: readonly DecisionShelfItem[];
   /** The owner's handle on the message box, so an answered prompt can pass the focus on to it. */
   readonly composerHandleRef?: React.MutableRefObject<MobileChatComposerHandle | null>;
   /** Something the user must know about this lane. */
@@ -493,6 +497,7 @@ const MobileChatWorkspaceBody: React.FC<
   onQueueMessage,
   onSteerMessage,
   promptCard,
+  decisionCards,
   composerHandleRef,
   composerWarning = null,
   composerWarningAction = null,
@@ -534,6 +539,7 @@ const MobileChatWorkspaceBody: React.FC<
   composerToolbar,
   paneClaim,
 }) => {
+  const density = useChatDensity();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<MobileChatComposerHandle | null>(null);
@@ -736,6 +742,15 @@ const MobileChatWorkspaceBody: React.FC<
     citeIntoComposer(composerRef.current, citation, onCiteSelection);
   }, [onCiteSelection]);
 
+  const decisionItems = useMemo((): DecisionShelfItem[] => {
+    const items: DecisionShelfItem[] = [];
+    if (promptCard !== undefined && promptCard !== null) {
+      const key = React.isValidElement(promptCard) && promptCard.key !== null ? String(promptCard.key) : "prompt";
+      items.push({ id: `prompt:${key}`, label: "Needs your answer", tone: "danger", content: promptCard });
+    }
+    return decisionCards === undefined ? items : [...items, ...decisionCards];
+  }, [decisionCards, promptCard]);
+
   const composerParity = composerSeams({
     chipSources,
     permissionControl,
@@ -791,6 +806,8 @@ const MobileChatWorkspaceBody: React.FC<
     <div
       data-testid="mobile-chat-workspace"
       data-workspace-area="conversation"
+      data-chat-density={density}
+      data-chat-scope=""
       {...paneClaim.claimProps}
       className={cn(
         "relative flex flex-col w-full h-full min-h-0 bg-chat-screen text-chat-foreground overflow-hidden",
@@ -801,9 +818,12 @@ const MobileChatWorkspaceBody: React.FC<
       <header
         data-testid="mobile-chat-header"
         data-chat-header=""
-        className="flex items-center justify-between px-1 py-1 bg-chat-screen border-b border-chat-border shrink-0 z-10 select-none"
+        className={cn(
+          "z-10 flex shrink-0 select-none items-center justify-between gap-2 border-b border-chat-border bg-chat-screen",
+          density === "desktop" ? "h-11 px-3" : "px-1 py-1",
+        )}
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex min-w-0 items-center gap-2">
           {onBack && (
             <button
               type="button"
@@ -815,45 +835,72 @@ const MobileChatWorkspaceBody: React.FC<
               <ChevronLeft className="size-4" aria-hidden="true" />
             </button>
           )}
-          <div className="flex flex-col min-w-0">
-            <span className="text-sm font-semibold tracking-tight text-chat-foreground">
+          {density === "desktop" && heroProject ? (
+            <span
+              aria-hidden="true"
+              data-slot="project-monogram"
+              className="flex size-5 shrink-0 items-center justify-center rounded-md bg-chat-surface-hover text-[11px] font-semibold uppercase text-chat-foreground-secondary"
+            >
+              {heroProject.slice(0, 1)}
+            </span>
+          ) : null}
+          <div className={cn("flex min-w-0", density === "desktop" ? "items-baseline gap-2" : "flex-col")}>
+            <span
+              className={cn(
+                "truncate font-semibold tracking-tight text-chat-foreground",
+                density === "desktop" ? "text-[13.5px]" : "text-sm",
+              )}
+            >
               {headerTitle ?? "Chat"}
             </span>
-            {headerSubtitle ? (
+            {headerSubtitle || workspaceLabel ? (
               <span
                 data-testid="chat-header-subtitle"
-                className="font-mono text-xs text-chat-foreground-secondary truncate"
+                className={cn(
+                  "truncate",
+                  density === "desktop"
+                    ? "text-[12.5px] text-chat-foreground-tertiary"
+                    : "font-mono text-xs text-chat-foreground-secondary",
+                )}
               >
-                {headerSubtitle}
-              </span>
-            ) : workspaceLabel ? (
-              <span
-                data-testid="chat-header-subtitle"
-                className="font-mono text-xs text-chat-foreground-secondary truncate"
-              >
-                {workspaceLabel}
-                {worktreeLabel ? ` · ${worktreeLabel}` : ""}
+                {headerSubtitle ? headerSubtitle : `${workspaceLabel}${worktreeLabel ? ` · ${worktreeLabel}` : ""}`}
               </span>
             ) : null}
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
           {activityState !== "idle" && (
             <ActivityIndicator state={activityState} label={activityLabel} />
           )}
 
           {onOpenTerminal && (
-            <button
-              type="button"
-              data-testid="open-terminal-button"
-              aria-label="Open the terminal for this session"
-              title="Open the terminal for this session"
-              onClick={onOpenTerminal}
-              className="flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            <span
+              role="group"
+              aria-label="View"
+              className={cn(
+                "flex items-center rounded-lg bg-chat-surface-hover p-0.5",
+                density === "desktop" ? "h-7 text-[12px]" : "h-11 text-[13px]",
+              )}
             >
-              <TerminalIcon className="size-4" aria-hidden="true" />
-            </button>
+              <span
+                aria-current="page"
+                className="flex h-full items-center rounded-md bg-chat-screen px-2.5 font-medium text-chat-foreground shadow-sm"
+              >
+                Chat
+              </span>
+              <button
+                type="button"
+                data-testid="open-terminal-button"
+                aria-label="Open the terminal for this session"
+                title="Open the terminal for this session"
+                onClick={onOpenTerminal}
+                className="flex h-full items-center gap-1 rounded-md px-2.5 text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <TerminalIcon className="size-3.5" aria-hidden="true" />
+                <span>Terminal</span>
+              </button>
+            </span>
           )}
 
           {headerActions}
@@ -873,7 +920,7 @@ const MobileChatWorkspaceBody: React.FC<
         aria-busy={isRunning}
         className="messages-timeline-scroll flex-1 min-h-0 overflow-y-auto px-3 pt-4 pb-14 overscroll-contain select-text sm:px-5"
       >
-        <div className="mx-auto flex min-h-full w-full max-w-[60rem] flex-col space-y-3.5">
+        <div className="mx-auto flex min-h-full w-full max-w-[780px] flex-col space-y-3.5">
         {warnings && warnings.length > 0 ? (
           <div
             data-testid="chat-history-warning"
@@ -986,12 +1033,6 @@ const MobileChatWorkspaceBody: React.FC<
           </>
         )}
 
-        {promptCard !== undefined && promptCard !== null ? (
-          <div data-testid="chat-stream-prompt" className="w-full">
-            {promptCard}
-          </div>
-        ) : null}
-
         <div ref={messagesEndRef} className="h-2 w-full" />
         </div>
       </div>
@@ -1034,6 +1075,11 @@ const MobileChatWorkspaceBody: React.FC<
             held={continuationHeld}
             onContinue={onContinueInNewPane}
           />
+          {decisionItems.length > 0 ? (
+            <div data-testid="chat-decision-dock" className="px-3 sm:px-5">
+              <DockedDecisionShelf items={decisionItems} />
+            </div>
+          ) : null}
           {composerToolbar}
           <MobileChatComposer
             ref={bindComposer}

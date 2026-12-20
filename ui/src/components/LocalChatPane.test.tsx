@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { LocalChatPane, STRUCTURED_CHAT_PROVIDERS } from "./LocalChatPane";
@@ -27,14 +28,24 @@ vi.mock("../lib/structuredChatIpc", async (importOriginal) => ({
   desktopStructuredChat: api.structuredTransport,
 }));
 vi.mock("../remote/chat/structured/StructuredChatPane", () => ({
-  StructuredChatPane: (props: { sessionId: string; headerTitle?: string }) => {
+  StructuredChatPane: (props: { sessionId: string; headerTitle?: string; headerAccessories?: ReactNode }) => {
     api.structuredPane(props);
-    return <div data-testid="mock-structured-chat-pane">{props.sessionId}</div>;
+    return (
+      <div>
+        {props.headerAccessories}
+        <div data-testid="mock-structured-chat-pane">{props.sessionId}</div>
+      </div>
+    );
   },
 }));
-vi.mock("./DesktopChatPane", () => ({ DesktopChatPane: (props: { session: { agentType?: string } }) => {
+vi.mock("./DesktopChatPane", () => ({ DesktopChatPane: (props: { session: { agentType?: string }; headerActions?: ReactNode }) => {
   api.pane(props);
-  return <div>{props.session.agentType}</div>;
+  return (
+    <div>
+      {props.headerActions}
+      <div>{props.session.agentType}</div>
+    </div>
+  );
 } }));
 
 beforeEach(() => {

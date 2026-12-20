@@ -439,3 +439,17 @@ describe("F11 announcements", () => {
     expect(screen.getByTestId("thread-announcer")).toHaveTextContent("Working");
   });
 });
+
+describe("chat markdown tildes", () => {
+  afterEach(cleanup);
+
+  it("strikes only a double tilde, never text between two lone tildes", () => {
+    const { container } = render(
+      <ChatProseMarkdown text={"Saved to ~/notes in ~5 min, then ~~dropped~~ the draft."} />,
+    );
+    const struck = container.querySelectorAll("del");
+    expect(struck).toHaveLength(1);
+    expect(struck[0]).toHaveTextContent("dropped");
+    expect(container).toHaveTextContent("Saved to ~/notes in ~5 min, then dropped the draft.");
+  });
+});

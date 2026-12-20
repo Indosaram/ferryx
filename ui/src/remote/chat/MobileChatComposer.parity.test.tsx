@@ -425,7 +425,7 @@ describe("MobileChatComposer parity (G3)", () => {
         }}
       />,
     );
-    expect(screen.getByTestId("composer-permission-control")).toHaveValue("supervised");
+    expect(screen.getByTestId("composer-permission-control")).toHaveAttribute("data-value", "supervised");
     fireEvent.keyDown(screen.getByTestId("chat-composer-textarea"), {
       key: "A",
       keyCode: 65,
@@ -457,17 +457,18 @@ describe("MobileChatComposer parity (G3)", () => {
         thinkingControl={{ levels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], current: "medium", onChange: onThinking }}
       />,
     );
-    const mode = screen.getByTestId("composer-execution-mode-control");
-    const agent = screen.getByTestId("composer-agent-control");
-    const thinking = screen.getByTestId("composer-thinking-control");
-    expect(mode).toHaveValue("act");
-    expect(agent).toHaveValue("codex");
-    expect(thinking).toHaveValue("medium");
+    expect(document.querySelectorAll("select")).toHaveLength(0);
+    expect(screen.getByTestId("composer-execution-mode-control")).toHaveAttribute("data-value", "act");
+    fireEvent.click(screen.getByTestId("composer-mode-pill"));
     expect(screen.getByRole("option", { name: "accept-edits" })).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("composer-execution-mode-control-option-plan"));
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
+    expect(screen.getByTestId("composer-agent-control")).toHaveAttribute("data-value", "codex");
+    expect(screen.getByTestId("composer-thinking-control")).toHaveAttribute("data-value", "medium");
     expect(screen.getByRole("option", { name: "max" })).toBeInTheDocument();
-    fireEvent.change(mode, { target: { value: "plan" } });
-    fireEvent.change(agent, { target: { value: "gemini" } });
-    fireEvent.change(thinking, { target: { value: "xhigh" } });
+    fireEvent.click(screen.getByTestId("composer-agent-control-option-gemini"));
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
+    fireEvent.click(screen.getByTestId("composer-thinking-control-option-xhigh"));
     expect(onExecutionMode).toHaveBeenCalledWith("plan");
     expect(onAgent).toHaveBeenCalledWith("gemini");
     expect(onThinking).toHaveBeenCalledWith("xhigh");
@@ -478,6 +479,8 @@ describe("MobileChatComposer parity (G3)", () => {
     const { rerender } = render(
       <MobileChatComposer onSend={vi.fn()} fastModeControl={{ enabled: false, onChange }} />,
     );
+    expect(screen.queryByTestId("composer-tune-pill-badge")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
     const toggle = screen.getByTestId("composer-fast-mode-toggle");
     expect(toggle).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(toggle);
@@ -497,6 +500,8 @@ describe("MobileChatComposer parity (G3)", () => {
         additionalDirsControl={{ dirs: ["/repo/one", "/repo/two"], onAdd, onRemove }}
       />,
     );
+    expect(screen.getByTestId("composer-tune-pill-badge")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
     const group = screen.getByTestId("composer-additional-dirs");
     expect(group).toHaveTextContent("/repo/one");
     expect(group).toHaveTextContent("/repo/two");
@@ -515,6 +520,7 @@ describe("MobileChatComposer parity (G3)", () => {
   it("never adds an empty additional directory", () => {
     const onAdd = vi.fn();
     render(<MobileChatComposer onSend={vi.fn()} additionalDirsControl={{ dirs: [], onAdd, onRemove: vi.fn() }} />);
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
     const input = screen.getByTestId("composer-additional-dir-input");
     fireEvent.change(input, { target: { value: "   " } });
     fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
@@ -536,29 +542,27 @@ describe("MobileChatComposer parity (G3)", () => {
         }}
       />,
     );
-    const group = screen.getByTestId("composer-queue-mode-control");
-    expect(group).toBeInTheDocument();
-    const steering = screen.getByTestId("composer-steering-mode-control");
-    const followUp = screen.getByTestId("composer-followup-mode-control");
-    expect(steering).toHaveValue("all");
-    expect(followUp).toHaveValue("one-at-a-time");
-    fireEvent.change(steering, { target: { value: "one-at-a-time" } });
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
+    expect(screen.getByTestId("composer-steering-mode-control")).toHaveAttribute("data-value", "all");
+    expect(screen.getByTestId("composer-followup-mode-control")).toHaveAttribute("data-value", "one-at-a-time");
+    fireEvent.click(screen.getByTestId("composer-steering-mode-control-option-one-at-a-time"));
     expect(onChangeSteering).toHaveBeenCalledWith("one-at-a-time");
     expect(onChangeFollowUp).not.toHaveBeenCalled();
-    fireEvent.change(followUp, { target: { value: "all" } });
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
+    fireEvent.click(screen.getByTestId("composer-followup-mode-control-option-all"));
     expect(onChangeFollowUp).toHaveBeenCalledWith("all");
     expect(onChangeSteering).toHaveBeenCalledTimes(1);
   });
 
   it("hides every harness control when none is supplied", () => {
     render(<MobileChatComposer onSend={vi.fn()} value="x" />);
-    expect(screen.queryByTestId("composer-harness-controls")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-session-options")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-execution-mode-control")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-agent-control")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-thinking-control")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-fast-mode-toggle")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-additional-dirs")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("composer-queue-mode-control")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-tune-pill")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-permission-control")).not.toBeInTheDocument();
   });
 

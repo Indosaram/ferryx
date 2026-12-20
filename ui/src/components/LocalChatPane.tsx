@@ -11,6 +11,10 @@ import { toIpcError } from "../lib/tauri";
 import { chatHostRefusalOf, type ChatHostRefusal } from "../lib/chatHostRefusal";
 import { isPairedProxySessionId } from "../lib/remoteProject";
 import { ChatHostRefusalBanner } from "../remote/chat/ChatHostRefusalBanner";
+import { ChatDensityProvider } from "../remote/chat/ChatDensityContext";
+
+const MODE_TOGGLE_CLASS =
+  "flex h-7 items-center rounded-md px-2 text-[12px] font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 export const STRUCTURED_CHAT_PROVIDERS = new Set([
   "codex",
@@ -121,27 +125,8 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
 
   if (structuredMode && structuredSessionId) {
     return (
+      <ChatDensityProvider value="desktop">
       <div className="flex h-full min-h-0 w-full flex-col" data-testid="local-structured-chat-pane">
-        <div className="flex items-center justify-between border-b border-chat-border bg-chat-surface px-3 py-1 text-xs text-chat-foreground-secondary">
-          <span>Structured chat · {normalizedProvider}</span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              data-testid="local-chat-structured-toggle"
-              onClick={() => setStructuredMode(false)}
-              className="rounded border border-chat-border px-2 py-0.5 text-chat-foreground hover:bg-chat-surface-hover"
-            >
-              PTY Chat
-            </button>
-            <button
-              type="button"
-              onClick={onShowTerminal}
-              className="rounded border border-chat-border px-2 py-0.5 text-chat-foreground hover:bg-chat-surface-hover"
-            >
-              Terminal
-            </button>
-          </div>
-        </div>
         <div className="min-h-0 flex-1">
           <StructuredChatPane
             transport={structuredTransport}
@@ -154,9 +139,21 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
             active={active}
             visible={visible}
             onShowTerminal={onShowTerminal}
+            headerAccessories={
+              <button
+                type="button"
+                data-testid="local-chat-structured-toggle"
+                title="Switch back to the terminal-backed chat"
+                onClick={() => setStructuredMode(false)}
+                className={MODE_TOGGLE_CLASS}
+              >
+                PTY chat
+              </button>
+            }
           />
         </div>
       </div>
+      </ChatDensityProvider>
     );
   }
 
@@ -168,20 +165,12 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
     </section>
   );
   return (
+    <ChatDensityProvider value="desktop">
     <div className="flex h-full min-h-0 w-full flex-col">
-      {supportsStructured ? (
-        <div className="flex items-center justify-between border-b border-chat-border bg-chat-surface px-3 py-1 text-xs text-chat-foreground-secondary">
-          <span>{structuredError ? `Structured unavailable: ${structuredError}` : `PTY Chat · ${normalizedProvider}`}</span>
-          <button
-            type="button"
-            data-testid="local-chat-structured-toggle"
-            disabled={structuredOpening}
-            onClick={() => void openStructured()}
-            className="rounded border border-chat-border px-2 py-0.5 text-chat-foreground hover:bg-chat-surface-hover disabled:opacity-50"
-          >
-            {structuredOpening ? "Opening structured…" : "Structured Chat"}
-          </button>
-        </div>
+      {structuredError ? (
+        <p role="status" className="border-b border-chat-border bg-chat-screen px-4 py-1.5 text-xs text-chat-foreground-secondary">
+          {`Structured unavailable: ${structuredError}`}
+        </p>
       ) : null}
       {structuredRefusal !== null ? (
         <ChatHostRefusalBanner
@@ -193,8 +182,23 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
       <div className="min-h-0 flex-1">
         <DesktopChatPane session={chatSession} visible={visible} active={active} onViewTerminal={onShowTerminal}
           identity={identity} transport={desktopChatIpcTransport} fileStaging={fileStaging}
-          toolCallVisibility={toolCallVisibility} announceLevel={announceLevel} />
+          toolCallVisibility={toolCallVisibility} announceLevel={announceLevel}
+          headerActions={
+            supportsStructured ? (
+              <button
+                type="button"
+                data-testid="local-chat-structured-toggle"
+                title={`Open ${normalizedProvider} as a structured chat`}
+                disabled={structuredOpening}
+                onClick={() => void openStructured()}
+                className={MODE_TOGGLE_CLASS}
+              >
+                {structuredOpening ? "Opening…" : "Structured"}
+              </button>
+            ) : undefined
+          } />
       </div>
     </div>
+    </ChatDensityProvider>
   );
 }

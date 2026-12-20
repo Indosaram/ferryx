@@ -9,6 +9,7 @@ import { ArrowLeft, Brain, Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
+import { ChatProseMarkdown } from "../../remote/chat/MobileChatComponents";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
 import {
   CHAT_ATTACHMENTS_NOT_QUEUEABLE,
@@ -719,7 +720,12 @@ export function SupervisorChatSurface({
             ) : null}
           </div>
           {turn.content ? (
-            <p className={cn("whitespace-pre-wrap break-words text-chat-foreground", mobile ? "text-phone-body" : "text-[13.5px] leading-relaxed")}>{turn.content}</p>
+            <div
+              data-testid="chat-turn-markdown"
+              className={cn("min-w-0 break-words text-chat-foreground", mobile ? "text-phone-body" : "text-[13.5px] leading-relaxed")}
+            >
+              <ChatProseMarkdown text={turn.content} assistant />
+            </div>
           ) : null}
           {turn.status === "error" && turn.error ? (
             <p role="alert" className={cn("text-chat-danger", textSm)}>
