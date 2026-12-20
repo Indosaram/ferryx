@@ -5087,10 +5087,23 @@ mod tests {
             write_half.flush().await.unwrap();
             line.clear();
 
-            // 2. Attach -> return SessionNotFound error
-            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            // 2. Attach -> return SessionNotFound error. The reservation's visibility report is
+            // spawned beside the attach on the same connection, so it may arrive first.
+            let attach = loop {
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                let request = serde_json::from_str::<crate::daemon::DaemonRequest>(&line).unwrap();
+                line.clear();
+                if !matches!(request, crate::daemon::DaemonRequest::SetSessionVisibility { .. }) {
+                    break request;
+                }
+                let ok = serde_json::to_string(&crate::daemon::DaemonResponse::SetSessionVisibilityOk)
+                    .unwrap()
+                    + "\n";
+                write_half.write_all(ok.as_bytes()).await.unwrap();
+                write_half.flush().await.unwrap();
+            };
             assert!(matches!(
-                serde_json::from_str::<crate::daemon::DaemonRequest>(&line).unwrap(),
+                attach,
                 crate::daemon::DaemonRequest::Attach { session_id: id, after_sequence: None, .. }
                     if id == session_id
             ));

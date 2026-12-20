@@ -436,7 +436,7 @@ ferryx-browser-import = { path = "../crates/ferryx-browser-import", features = [
 ferryx-rd-host = { path = "../crates/ferryx-rd/ferryx-rd-host", features = ["testing"] }
 # The hub runtime's Telegram test polls a Bot API stand-in through the hub crate's
 # `telegram-stub-api` seam; like the two above it only exists for `cargo test`.
-ferryx-hub = { path = "../crates/ferryx-hub", features = ["telegram-stub-api"] }
+ferryx-hub = { path = "../crates/ferryx-hub", features = ["telegram-stub-api", "test-env-isolation"] }
 
 # tests/wry_delegate_classes_macos.rs builds a wry webview directly; the same wry tauri runs on.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
