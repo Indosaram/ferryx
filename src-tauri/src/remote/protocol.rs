@@ -24,6 +24,10 @@ pub enum MachineTerminalControl {
         generation: crate::scoped_contracts::Epoch,
         rows: i16,
     },
+    /// Asks for the deferred history an `attached` boundary offered (`deferredHistory`).
+    HistoryBackfill {
+        generation: crate::scoped_contracts::Epoch,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

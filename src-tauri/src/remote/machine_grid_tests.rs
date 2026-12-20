@@ -431,6 +431,98 @@ async fn machine_socket_delta_replay_preserves_split_utf8_and_device_queries() {
     fixture.stop().await;
 }
 
+#[tokio::test]
+async fn machine_socket_sends_the_newest_tail_first_and_the_full_history_on_request() {
+    use crate::remote::terminal_wire::{decode_frame, Metadata, HARD_RESET};
+    let fixture = MachineTestFixture::new().await;
+    let hub = fixture.owner.terminal_service().output_hub();
+    let line = |index: usize| format!("T9_LINE_{index:05}_{}\r\n", "z".repeat(290));
+    for index in 0..4000 {
+        hub.publish(&fixture.session_id, line(index).into_bytes())
+            .expect("publish line");
+    }
+    let contains = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    let mut socket = open_ws(
+        fixture.server.addr,
+        &format!(
+            "/api/v1/terminal/{}?daemonEpoch={}",
+            fixture.session_id, fixture.epoch
+        ),
+        Some(&fixture.token),
+    )
+    .await;
+    // Over 1 MiB of history is admitted, not refused with CAPACITY_EXCEEDED.
+    let Attached::Attached {
+        generation,
+        deferred_history,
+        ..
+    } = read_attached_frame(&mut socket).await;
+    assert!(deferred_history, "the full history is offered for later");
+    let replay = read_binary_frame_matching(&mut socket, |bytes| {
+        decode_frame(bytes).is_ok_and(|frame| matches!(frame.metadata, Metadata::Replay { .. }))
+    })
+    .await;
+    let replay = decode_frame(&replay).expect("replay frame");
+    let Metadata::Replay { gap, .. } = replay.metadata else {
+        unreachable!("matched a replay frame");
+    };
+    assert!(gap.is_some(), "the tail is marked as partial");
+    assert!(replay.terminal_bytes.starts_with(HARD_RESET));
+    assert!(contains(replay.terminal_bytes, line(3999).as_bytes()));
+    assert!(!contains(replay.terminal_bytes, line(0).as_bytes()));
+
+    // A client that never asks gets nothing more: a ping is answered with no history first.
+    socket
+        .send(Message::Text(serde_json::json!({"type": "ping"}).to_string().into()))
+        .await
+        .expect("send ping");
+    tokio::time::timeout(DEADLINE, async {
+        while let Some(message) = socket.next().await {
+            match message.expect("ws stream message") {
+                Message::Text(text) if text.contains("\"pong\"") => return,
+                Message::Binary(bytes) => assert!(
+                    !decode_frame(&bytes)
+                        .is_ok_and(|frame| matches!(frame.metadata, Metadata::History { .. })),
+                    "history sent before it was asked for"
+                ),
+                _ => {}
+            }
+        }
+        panic!("stream ended before pong");
+    })
+    .await
+    .expect("bounded pong wait");
+
+    socket
+        .send(Message::Text(
+            serde_json::json!({"type": "historyBackfill", "generation": generation})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("request history");
+    let mut history = Vec::new();
+    loop {
+        let frame = read_binary_frame_matching(&mut socket, |bytes| {
+            decode_frame(bytes)
+                .is_ok_and(|frame| matches!(frame.metadata, Metadata::History { .. }))
+        })
+        .await;
+        let frame = decode_frame(&frame).expect("history frame");
+        history.extend_from_slice(frame.terminal_bytes);
+        if matches!(frame.metadata, Metadata::History { last: true, .. }) {
+            break;
+        }
+    }
+    assert!(history.len() > crate::terminal::machine_output::MACHINE_OUTPUT_BYTES);
+    assert!(!history.starts_with(HARD_RESET));
+    for index in [0, 1999, 3999] {
+        assert!(contains(&history, line(index).as_bytes()), "line {index} missing");
+    }
+    socket.close(None).await.expect("close socket");
+    fixture.stop().await;
+}
+
 fn frame_contains_text(frame: &RemoteGridFrame, expected: &str) -> bool {
     let lines = match frame {
         RemoteGridFrame::Grid { lines, .. } | RemoteGridFrame::GridDiff { lines, .. } => lines,

@@ -9,7 +9,7 @@ use crate::{
     },
     remote::{
         machine_protocol as m,
-        terminal_wire::{decode_frame, Metadata},
+        terminal_wire::{decode_frame, Metadata, HARD_RESET},
     },
     scoped_contracts::Epoch,
 };
@@ -30,6 +30,12 @@ const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACK_REPLY_WINDOW: Duration = Duration::from_secs(30);
 /// The `op` an owner puts on the error frame answering an outcome acknowledgement.
 const ACK_OP: &str = "acknowledgeAgentOutcome";
+/// Ceiling on a deferred history plus the live output buffered beside it: twice the
+/// largest history one session may retain. Past it the rebuild is abandoned and the pane
+/// keeps the tail it already shows.
+const BACKFILL_MAX_BYTES: usize = 2 * super::preferences::MAX_SESSION_HISTORY_BYTES;
+/// Slice size for republishing a rebuilt history into the local hub.
+const BACKFILL_PUBLISH_BYTES: usize = 64 * 1024;
 /// The codes an owner without operation-tagged error frames answers a rejected
 /// acknowledgement with while its session lives. Such an owner admits its machine
 /// socket only for a local PTY (`machine_pty`), so its router takes the local
@@ -119,6 +125,40 @@ pub struct Proxy {
     exit_code: Option<i32>,
     /// Send instants of outcome acknowledgements whose rejection may still arrive.
     pending_acks: VecDeque<tokio::time::Instant>,
+    /// The full history the host is sending after an over-budget replay, if one was offered.
+    backfill: Option<Backfill>,
+}
+
+/// A host sent only the newest tail of an over-budget replay and now sends the whole
+/// history in chunks. Live output keeps rendering meanwhile; once the last chunk lands the
+/// pane is rebuilt from the history plus the live output that followed it.
+#[derive(Default)]
+struct Backfill {
+    history: Vec<u8>,
+    live: Vec<u8>,
+    /// Over [`BACKFILL_MAX_BYTES`]: the remaining chunks are drained and dropped.
+    abandoned: bool,
+}
+
+impl Backfill {
+    fn append(&mut self, to_live: bool, bytes: &[u8]) {
+        if self.abandoned {
+            return;
+        }
+        if self.history.len() + self.live.len() + bytes.len() > BACKFILL_MAX_BYTES {
+            *self = Self {
+                abandoned: true,
+                ..Self::default()
+            };
+            return;
+        }
+        let target = if to_live {
+            &mut self.live
+        } else {
+            &mut self.history
+        };
+        target.extend_from_slice(bytes);
+    }
 }
 #[cfg(feature = "local-split-qa")]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -164,6 +204,7 @@ impl Proxy {
             blocked: None,
             exit_code: None,
             pending_acks: VecDeque::new(),
+            backfill: None,
         })
     }
     pub(crate) fn set_agent_sink(
@@ -348,6 +389,7 @@ impl Proxy {
             cols,
             rows,
             host_answers_vt_queries,
+            deferred_history,
             ..
         } = serde_json::from_str(&text).map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
         if target != self.descriptor.target {
@@ -363,6 +405,18 @@ impl Proxy {
         }
         if let Some((cols, rows)) = self.desired_geometry {
             transport.send(Message::Text(serde_json::json!({"type":"resize","generation":generation,"cols":cols,"rows":rows}).to_string().into())).await?;
+        }
+        // A rebuild from an earlier socket cannot continue on this one.
+        self.backfill = None;
+        if deferred_history {
+            transport
+                .send(Message::Text(
+                    serde_json::json!({"type":"historyBackfill","generation":generation})
+                        .to_string()
+                        .into(),
+                ))
+                .await?;
+            self.backfill = Some(Backfill::default());
         }
         self.hub.record_initial_size(&self.id, cols, rows);
         self.hub
@@ -396,6 +450,7 @@ impl Proxy {
     pub(crate) fn mark_disconnected(&mut self) {
         self.transport = None;
         self.controller = None;
+        self.backfill = None;
         if let Some(sink) = &self.agent_sink {
             sink.release(&self.id);
         }
@@ -507,6 +562,7 @@ impl Proxy {
     }
     pub async fn detach(&mut self) -> Result<()> {
         self.controller = None;
+        self.backfill = None;
         // Dropping the exact socket preempts IO; no remote close command is sent.
         self.transport = None;
         Ok(())
@@ -669,6 +725,23 @@ impl Proxy {
             result => result,
         }
     }
+    /// Replaces the tail on screen with the whole history: a gap seam (so a later full replay
+    /// starts here), then a reset, the history, and the live output that followed it, all
+    /// cleaned like any replay. Sliced so no single hub record outgrows the recovery ring.
+    fn rebuild_from_backfill(&self, backfill: Backfill) {
+        self.hub.publish_gap(&self.id);
+        let mut bytes = Vec::with_capacity(
+            HARD_RESET.len() + backfill.history.len() + backfill.live.len(),
+        );
+        bytes.extend_from_slice(HARD_RESET);
+        bytes.extend_from_slice(&backfill.history);
+        bytes.extend_from_slice(&backfill.live);
+        // The live part was answered and rendered once already: replay it without its queries.
+        super::output_hub::retained_history::strip_replay_queries(&mut bytes);
+        for slice in bytes.chunks(BACKFILL_PUBLISH_BYTES) {
+            self.hub.publish(&self.id, slice.to_vec());
+        }
+    }
     /// One bounded message at a time; consumers subscribe to the native hub.
     /// Lifecycle JSON is returned to the owner and never rendered as PTY bytes.
     pub async fn receive(&mut self) -> Result<Option<serde_json::Value>> {
@@ -692,11 +765,24 @@ impl Proxy {
             Message::Binary(bytes) => {
                 let frame =
                     decode_frame(&bytes).map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+                if let Metadata::History { last, .. } = frame.metadata {
+                    let Some(backfill) = self.backfill.as_mut() else {
+                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+                    };
+                    backfill.append(false, frame.terminal_bytes);
+                    if last {
+                        if let Some(backfill) = self.backfill.take().filter(|b| !b.abandoned) {
+                            self.rebuild_from_backfill(backfill);
+                        }
+                    }
+                    return Ok(None);
+                }
                 let (end, gap) = match frame.metadata {
                     Metadata::Replay { end, gap, .. } if self.replay_pending => (end, gap),
                     Metadata::Output { sequence, gap } => (Some(sequence), gap),
                     _ => return Err(error("PAIRED_HOST_INVALID_RESPONSE")),
                 };
+                let live = matches!(frame.metadata, Metadata::Output { .. });
                 self.replay_pending = false;
                 if gap.is_none()
                     && end.is_some_and(|end| {
@@ -711,6 +797,11 @@ impl Proxy {
                     self.hub.publish_gap(&self.id);
                 }
                 self.hub.publish(&self.id, frame.terminal_bytes.to_vec());
+                if live {
+                    if let Some(backfill) = self.backfill.as_mut() {
+                        backfill.append(true, frame.terminal_bytes);
+                    }
+                }
                 if let Some(end) = end {
                     self.descriptor.after_sequence = Some(Epoch(end));
                 }

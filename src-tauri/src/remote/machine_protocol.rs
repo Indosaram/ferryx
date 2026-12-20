@@ -520,6 +520,11 @@ pub enum Attached {
         /// native surface or daemon screen mirror), so remote viewers must not emit duplicates.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         host_answers_vt_queries: bool,
+        /// True when the replay was over budget: the replay frame carries only its newest tail
+        /// behind a gap, and the whole history follows as `history` frames once the client
+        /// sends `historyBackfill`. A client that never asks keeps the tail.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deferred_history: bool,
     },
 }
 

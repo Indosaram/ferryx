@@ -28,6 +28,13 @@ pub enum Metadata {
         end: Option<u64>,
         gap: Option<ReplayGap>,
     },
+    /// One chunk of an attach's deferred full history (`history`, or `historyEnd` for the
+    /// last). Sent only to a client that asked for it; never carries a gap or a reset.
+    History {
+        start: Option<u64>,
+        end: Option<u64>,
+        last: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +130,15 @@ fn parse_metadata(w: WireMetadata) -> Result<Metadata, ParseError> {
         {
             Ok(Metadata::Replay { start, end, gap })
         }
+        "history" | "historyEnd"
+            if gap.is_none() && start.is_some() == end.is_some() && seq == end && start <= end =>
+        {
+            Ok(Metadata::History {
+                start,
+                end,
+                last: w.kind == "historyEnd",
+            })
+        }
         _ => Err(ParseError::InvalidMetadata),
     }
 }
@@ -137,6 +153,13 @@ pub fn encode_frame(
     let (kind, seq, start, end, gap) = match metadata {
         Metadata::Output { sequence, gap } => ("output", Some(sequence), None, None, gap),
         Metadata::Replay { start, end, gap } => ("replay", end, start, end, gap),
+        Metadata::History { start, end, last } => (
+            if last { "historyEnd" } else { "history" },
+            end,
+            start,
+            end,
+            None,
+        ),
     };
     let wire = WireMetadata {
         kind: if gap.is_some() { "replayGap" } else { kind }.into(),
@@ -193,6 +216,7 @@ pub fn decode_frame(frame: &[u8]) -> Result<DecodedFrame<'_>, ParseError> {
     let terminal_bytes = &body[end + 1..];
     let gap = match metadata {
         Metadata::Output { gap, .. } | Metadata::Replay { gap, .. } => gap,
+        Metadata::History { .. } => None,
     };
     if gap.is_some() && !terminal_bytes.starts_with(HARD_RESET) {
         return Err(ParseError::MissingGapReset);
@@ -220,4 +244,37 @@ pub fn decode_fragments<'a>(
         metadata: decoded.metadata,
         terminal_bytes: decoded.terminal_bytes.to_vec(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_chunks_round_trip_without_a_reset() {
+        for last in [false, true] {
+            let metadata = Metadata::History {
+                start: Some(3),
+                end: Some(9),
+                last,
+            };
+            let frame = encode_frame(metadata, b"older", false).expect("encodes");
+            let decoded = decode_frame(&frame).expect("decodes");
+            assert_eq!(decoded.metadata, metadata);
+            assert_eq!(decoded.terminal_bytes, b"older");
+        }
+    }
+
+    #[test]
+    fn history_kind_rejects_a_gap_or_a_mismatched_sequence() {
+        for json in [
+            r#"{"kind":"history","sequence":"9","requestedAfterSequence":"1","availableFromSequence":"2","startSequence":"3","endSequence":"9"}"#,
+            r#"{"kind":"historyEnd","sequence":"8","startSequence":"3","endSequence":"9"}"#,
+        ] {
+            let mut frame = METADATA_PREFIX.to_vec();
+            frame.extend_from_slice(json.as_bytes());
+            frame.push(7);
+            assert_eq!(decode_frame(&frame), Err(ParseError::InvalidMetadata));
+        }
+    }
 }

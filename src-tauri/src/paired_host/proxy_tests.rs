@@ -573,3 +573,103 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
     drop(service);
     root.close().unwrap();
 }
+
+#[tokio::test]
+async fn deferred_history_is_requested_and_rebuilds_the_pane_after_live_output() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route("/api/v1/pair/exchange", post(|| async { Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}})) }))
+        .route("/host/a/api/v1/capabilities", get(|| async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) }))
+        .route("/host/a/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"1","endSequence":"10"}})) }))
+        .route("/host/a/api/v1/socket-ticket", post(|| async { Json(json!({"ticket":"fixture-ticket"})) }))
+        .route("/host/a/api/v1/terminal/s", get(|ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(|mut socket| async move {
+                socket.send(Message::Text(json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":80,"rows":24,"startSequence":"1","endSequence":"10","replayGap":{"requestedAfterSequence":"0","availableFromSequence":"10"},"deferredHistory":true}).to_string().into())).await.unwrap();
+                let Some(Ok(Message::Text(request))) = socket.recv().await else {
+                    panic!("expected the history request");
+                };
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&request).unwrap(),
+                    json!({"type":"historyBackfill","generation":"7"})
+                );
+                let gap = crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 0, available_from_sequence: 10 };
+                for (metadata, bytes) in [
+                    (Metadata::Replay { start: Some(1), end: Some(10), gap: Some(gap) }, b"TAIL".as_slice()),
+                    (Metadata::Output { sequence: 11, gap: None }, b"live\x1b[6n"),
+                    (Metadata::History { start: Some(1), end: Some(10), last: false }, b"older-"),
+                    (Metadata::History { start: Some(1), end: Some(10), last: true }, b"rest"),
+                ] {
+                    socket.send(Message::Binary(encode_frame(metadata, bytes, false).unwrap().into())).await.unwrap();
+                }
+                while let Some(message) = socket.recv().await { if matches!(message, Ok(Message::Close(_)) | Err(_)) { break; } }
+            })
+        }));
+    let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = service
+        .pair(super::service::PairRequest {
+            relay_origin: format!("http://{address}"),
+            pin: super::service::Secret("fixture".into()),
+            display_label: "fixture".into(),
+        })
+        .await
+        .unwrap();
+    let hub = Arc::new(TerminalOutputHub::new(4096));
+    let mut proxy = Proxy::new(
+        Descriptor {
+            host_id: host.host_id.clone(),
+            generation: host.generation,
+            target: m::RemoteTerminalTarget {
+                machine_id: "a".into(),
+                daemon_epoch: Epoch(1),
+                session_id: "s".into(),
+            },
+            after_sequence: None,
+        },
+        hub.clone(),
+    )
+    .unwrap();
+    let mut output = hub
+        .subscribe_with_sequence(proxy.id(), None)
+        .unwrap()
+        .receiver;
+    proxy
+        .reattach(&MachineClient::new(), &service)
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        tokio::time::timeout(Duration::from_secs(5), proxy.receive())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let mut published = Vec::new();
+    while let Ok(chunk) = output.try_recv() {
+        published.extend_from_slice(&chunk.bytes);
+    }
+    let find = |needle: &[u8]| {
+        published
+            .windows(needle.len())
+            .position(|window| window == needle)
+    };
+    let tail = find(b"\x1bcTAIL").expect("the tail renders first, after a reset");
+    let live = find(b"live\x1b[6n").expect("live output renders as it arrives");
+    // The rebuild resets again and replays history then live output, without the live query.
+    let rebuild = find(b"\x1bcolder-restlive").expect("the pane is rebuilt from the history");
+    assert!(tail < live && live < rebuild);
+    assert!(published.ends_with(b"\x1bcolder-restlive"));
+    assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(11)));
+    drop(proxy);
+    let _ = shutdown.send(());
+    server.await.unwrap();
+}

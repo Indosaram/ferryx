@@ -9,6 +9,8 @@ pub const MACHINE_FRAME_OVERHEAD: usize = 512;
 /// Reserved for the initial attached JSON and other serialized socket controls.
 pub const MACHINE_CONTROL_BYTES: usize = 16 * 1024;
 const MAX_ENTRIES: usize = 1024;
+/// Room kept in a truncated replay for the terminal state its dropped prefix established.
+const TAIL_PRELUDE_RESERVE: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MachineOutputError {
@@ -31,6 +33,19 @@ pub struct MachineAttachment {
     pub snapshot: ChargedOutput<AttachmentSnapshot>,
     pub receiver: MachineReceiver,
     pub history_ranges: Vec<HistoryRange>,
+    /// The whole replay, held back when it did not fit the budget. `snapshot` then carries
+    /// only its newest tail behind a gap, and this is delivered later in budgeted chunks to a
+    /// client that asks for it. It is never charged: it is not queued output.
+    pub deferred: Option<DeferredHistory>,
+}
+
+/// The full cleaned replay of an attach whose replay was over budget. It ends at the same
+/// sequence as the tail sent in its place, so live output after it continues both.
+#[derive(Debug)]
+pub struct DeferredHistory {
+    pub history: Vec<u8>,
+    pub start_sequence: Option<u64>,
+    pub end_sequence: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -152,8 +167,10 @@ impl Drop for MachineSender {
 }
 
 impl TerminalOutputHub {
-    /// Atomic machine subscription plus replay. Missing session is `None`;
-    /// over-budget replay is `Some(Err(Overflow))`, never truncated silently.
+    /// Atomic machine subscription plus replay. Missing session is `None`.
+    /// A replay over the byte budget is never refused and never truncated silently: the
+    /// snapshot carries its newest tail behind a replay gap, and the whole replay comes back
+    /// in [`MachineAttachment::deferred`].
     /// Machine wire uses flat history; segmented Local/SSH snapshots are unchanged.
     pub fn subscribe_machine(
         &self,
@@ -175,14 +192,17 @@ impl TerminalOutputHub {
         });
         // One slice for the range walk; resizes keep their O(1) ring eviction.
         hub.resize_ledger.make_contiguous();
-        let build = || {
-            let controls = charge(&budget, MACHINE_CONTROL_BYTES)?;
+        let range_count = hub.resize_ledger.len().saturating_add(1);
+        let range_capacity = range_count.next_power_of_two().max(4);
+        let max_range_bytes = range_capacity.saturating_mul(std::mem::size_of::<HistoryRange>());
+        let replay_overhead = 8 + MACHINE_FRAME_OVERHEAD + max_range_bytes;
+        let replay = |after: Option<u64>| {
             let (history, history_ranges, history_start_sequence, history_end_sequence, gap) = hub
                 .buffer
-                .snapshot_after_ranges(after_sequence, hub.resize_ledger.as_slices().0);
+                .snapshot_after_ranges(after, hub.resize_ledger.as_slices().0);
             let gap = gap.or_else(|| {
                 hub.replay_gap.clone().filter(|gap| {
-                    after_sequence.is_none_or(|after| after < gap.available_from_sequence - 1)
+                    after.is_none_or(|after| after < gap.available_from_sequence - 1)
                 })
             });
             let mut replay = SessionAttachment {
@@ -200,24 +220,45 @@ impl TerminalOutputHub {
                 receiver: hub.sender.subscribe(),
             };
             let history_ranges =
-                super::super::remote::clean_replay(&mut replay, history_ranges, after_sequence);
+                super::super::remote::clean_replay(&mut replay, history_ranges, after);
+            (replay.snapshot, history_ranges)
+        };
+        let build = || {
+            let controls = charge(&budget, MACHINE_CONTROL_BYTES)?;
+            let payload = MACHINE_OUTPUT_BYTES
+                .saturating_sub(MACHINE_CONTROL_BYTES)
+                .saturating_sub(replay_overhead);
+            let (mut snapshot, mut history_ranges) = replay(after_sequence);
+            let mut deferred = None;
+            if snapshot.history.len() > payload {
+                // A delta this large is no cheaper than a rebuild: hold back the full replay.
+                if after_sequence.is_some() {
+                    (snapshot, history_ranges) = replay(None);
+                }
+                let (tail, tail_ranges) = newest_tail(&snapshot.history, &history_ranges, payload);
+                history_ranges = tail_ranges;
+                deferred = Some(DeferredHistory {
+                    history: std::mem::replace(&mut snapshot.history, tail),
+                    start_sequence: snapshot.history_start_sequence,
+                    end_sequence: snapshot.history_end_sequence,
+                });
+                // The gap makes every client reset before the tail instead of appending it.
+                snapshot.gap = Some(super::ReplayGap {
+                    requested_after_sequence: after_sequence.unwrap_or(0),
+                    available_from_sequence: snapshot
+                        .history_end_sequence
+                        .unwrap_or_else(|| hub.buffer.next_sequence()),
+                });
+            }
             // Charge the actual outgoing history, including retained prelude bytes,
             // after cleanup has remapped the ranges. Never estimate from raw ring chunks.
-            let range_count = hub.resize_ledger.len().saturating_add(1);
-            let range_capacity = range_count.next_power_of_two().max(4);
-            let max_range_bytes =
-                range_capacity.saturating_mul(std::mem::size_of::<HistoryRange>());
             let permit = charge(
                 &budget,
-                replay
-                    .snapshot
-                    .history
-                    .len()
-                    .saturating_add(8 + MACHINE_FRAME_OVERHEAD + max_range_bytes),
+                snapshot.history.len().saturating_add(replay_overhead),
             )?;
             Ok(MachineAttachment {
                 snapshot: ChargedOutput {
-                    value: replay.snapshot,
+                    value: snapshot,
                     _charge: permit,
                 },
                 receiver: MachineReceiver {
@@ -227,6 +268,7 @@ impl TerminalOutputHub {
                     _controls: controls,
                 },
                 history_ranges,
+                deferred,
             })
         };
         let result = build();
@@ -241,6 +283,57 @@ impl TerminalOutputHub {
         }
         Some(result)
     }
+}
+
+/// The newest part of a full replay that fits `payload` bytes, led by the terminal state the
+/// dropped prefix established, with `ranges` remapped onto it.
+///
+/// The cut lands just after a line feed or just before an escape, so it never splits a UTF-8
+/// character or starts inside a control sequence. A prelude too large for its reserve is
+/// dropped: the client resets before the tail and the deferred history restores the state.
+fn newest_tail(
+    history: &[u8],
+    ranges: &[HistoryRange],
+    payload: usize,
+) -> (Vec<u8>, Vec<HistoryRange>) {
+    let earliest = history
+        .len()
+        .saturating_sub(payload.saturating_sub(TAIL_PRELUDE_RESERVE));
+    let cut = history[earliest..]
+        .iter()
+        .position(|&byte| byte == b'\n' || byte == 0x1b)
+        .map_or_else(
+            // No line or sequence boundary: settle for a character boundary.
+            || {
+                earliest
+                    + history[earliest..]
+                        .iter()
+                        .position(|&byte| byte & 0xc0 != 0x80)
+                        .unwrap_or(history.len() - earliest)
+            },
+            |at| earliest + at + usize::from(history[earliest + at] == b'\n'),
+        );
+    let mut recorder = super::vt_state::TerminalStateRecorder::new();
+    recorder.observe(&history[..cut]);
+    let mut tail = recorder.prelude().encode();
+    if tail.len() > TAIL_PRELUDE_RESERVE {
+        tail.clear();
+    }
+    let prelude = tail.len();
+    tail.extend_from_slice(&history[cut..]);
+    let mut tail_ranges: Vec<HistoryRange> = ranges
+        .iter()
+        .filter(|range| range.end > cut)
+        .map(|range| HistoryRange {
+            start: range.start.max(cut) - cut + prelude,
+            end: range.end - cut + prelude,
+            ..*range
+        })
+        .collect();
+    if let Some(first) = tail_ranges.first_mut() {
+        first.start = 0;
+    }
+    (tail, tail_ranges)
 }
 
 #[cfg(test)]
@@ -371,14 +464,38 @@ mod tests {
         assert_eq!(attachment.receiver.pending_bytes(), MACHINE_CONTROL_BYTES);
 
         hub.register_session("oversize");
-        let mut raw = vec![b'x'; payload_limit + 1];
-        raw.extend_from_slice(b"\x1b[5n");
-        hub.publish("oversize", raw);
+        // Bracketed paste and red text are set once, in the first line, long before the tail.
+        hub.publish("oversize", b"\x1b[?2004h\x1b[31mfirst\r\n".to_vec());
+        let line = |index: usize| format!("line-{index:05}-{}\r\n", "y".repeat(290));
+        for index in 0..4000 {
+            hub.publish("oversize", line(index).into_bytes());
+        }
+        let attachment = hub
+            .subscribe_machine("oversize", None)
+            .expect("session exists")
+            .expect("an over-budget replay is admitted, never refused");
+        let deferred = attachment.deferred.as_ref().expect("full replay held back");
+        assert!(deferred.history.len() > payload_limit);
+        assert!(deferred.history.starts_with(b"\x1b[?2004h\x1b[31mfirst\r\n"));
+        assert!(deferred.history.ends_with(line(3999).as_bytes()));
+        let tail = &attachment.snapshot.value;
+        assert!(tail.gap.is_some(), "the client must reset before the tail");
+        assert_eq!(deferred.end_sequence, tail.history_end_sequence);
+        assert!(tail.history.len() <= payload_limit);
+        assert!(tail.history.ends_with(line(3999).as_bytes()));
+        // The dropped prefix's modes lead the tail, which starts on a whole line.
+        let body = tail
+            .history
+            .windows(5)
+            .position(|window| window == b"line-")
+            .expect("tail carries lines");
+        let prelude = &tail.history[..body];
+        assert!(prelude.windows(8).any(|window| window == b"\x1b[?2004h"));
+        assert!(prelude.windows(5).any(|window| window == b"\x1b[31m"));
+        assert!(deferred.history.ends_with(&tail.history[body..]));
         assert_eq!(
-            hub.subscribe_machine("oversize", None)
-                .expect("session exists")
-                .expect_err("cleaned replay exceeds cap"),
-            MachineOutputError::Overflow
+            attachment.receiver.pending_bytes(),
+            tail.history.len() + overhead
         );
         let session = hub
             .sessions
@@ -386,14 +503,21 @@ mod tests {
             .get("oversize")
             .cloned()
             .expect("session exists");
-        assert!(
-            session.read().machine_senders.is_empty(),
-            "refused subscription is removed"
-        );
+        assert_eq!(session.read().machine_senders.len(), 1);
+
+        // A cursor whose delta is itself over budget gets the same rebuild, not a refusal.
+        let delta = hub
+            .subscribe_machine("oversize", Some(1))
+            .expect("session exists")
+            .expect("an over-budget delta is admitted");
+        let rebuilt = delta.deferred.expect("full replay held back");
+        assert!(rebuilt.history.starts_with(b"\x1b[?2004h\x1b[31mfirst\r\n"));
+        let gap = delta.snapshot.value.gap.expect("reset before the tail");
+        assert_eq!(gap.requested_after_sequence, 1);
     }
 
     #[test]
-    fn machine_replay_cap_cannot_be_bypassed_by_a_smaller_recovery_ring() {
+    fn machine_replay_over_budget_from_retained_history_defers_it() {
         let hub = TerminalOutputHub::new_with_retention(
             1024,
             super::super::retained_history::RetentionBudget::from_text_capacity(
@@ -403,11 +527,18 @@ mod tests {
         hub.register_session("retained");
         hub.publish("retained", vec![b'x'; MACHINE_OUTPUT_BYTES]);
         hub.publish("retained", b"tail\x1b[5n".to_vec());
-        assert_eq!(
-            hub.subscribe_machine("retained", None)
-                .expect("session exists")
-                .expect_err("retained replay exceeds cap after cleaning"),
-            MachineOutputError::Overflow
-        );
+        let attachment = hub
+            .subscribe_machine("retained", None)
+            .expect("session exists")
+            .expect("retained replay over the cap is admitted");
+        let deferred = attachment.deferred.expect("full replay held back");
+        let mut expected = vec![b'x'; MACHINE_OUTPUT_BYTES];
+        expected.extend_from_slice(b"tail");
+        assert_eq!(deferred.history, expected, "queries are cleaned from it");
+        let tail = attachment.snapshot.value;
+        assert!(tail.gap.is_some());
+        assert!(!tail.history.is_empty());
+        assert!(tail.history.len() < MACHINE_OUTPUT_BYTES - MACHINE_CONTROL_BYTES);
+        assert!(tail.history.ends_with(b"xtail"));
     }
 }

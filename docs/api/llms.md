@@ -157,7 +157,8 @@ ESC ] 777 ; ferryx ; <metadata JSON> BEL [ESC c] <terminal bytes>
 
 Metadata is `{ "kind", "sequence"?, "requestedAfterSequence"?, "availableFromSequence"?,
 "startSequence"?, "endSequence"? }`; sequence numbers are decimal strings. `kind` is
-`output`, `replay` or `replayGap`. Metadata is at most 16 KiB and a frame at most 1 MiB.
+`output`, `replay`, `replayGap`, `history` or `historyEnd`. Metadata is at most 16 KiB and a
+frame at most 1 MiB.
 
 ReplayGap: each session's output lives in a 512 KiB ring buffer with monotonic sequence
 numbers. When `afterSequence` names output the buffer no longer holds, the frame is
@@ -166,10 +167,19 @@ numbers. When `afterSequence` names output the buffer no longer holds, the frame
 last `sequence` you received and pass it as `afterSequence` on reconnect, together with the
 `daemonEpoch` from `GET /api/v1/capabilities`.
 
+Deferred history: a replay larger than the socket's 1 MiB output budget is never refused.
+The replay frame carries only its newest part as a `replayGap`, led by the terminal modes
+the dropped part set, and the `attached` message says `"deferredHistory": true`. A client
+that sends `{ "type": "historyBackfill", "generation" }` then receives the whole history in
+frames of kind `history`, the last one `historyEnd`, each with `startSequence` and
+`endSequence` and no `ESC c`. They go out only while no live output is waiting, so live
+`output` frames keep arriving between them. To rebuild, reset and replay the history, then
+the output received after the replay. A client that never asks keeps the tail.
+
 Text messages are JSON control messages tagged by `type`:
 
 - Client: `remoteWrite`, `remoteResize`, `resize`, `signal`, `ping`, `scroll`,
-  `acknowledgeAgentOutcome`.
+  `acknowledgeAgentOutcome`, `historyBackfill`.
 - Server: `remoteStatus`, `pong`, `error`, `inputAck`, `inputReset`.
 
 ## Errors

@@ -64,6 +64,9 @@ const REMOTE_GRID_MAX_COLS: u16 = 512;
 const REMOTE_GRID_MAX_ROWS: u16 = 256;
 pub(crate) const MACHINE_GRID_FRAME_MAX_BYTES: usize = 128 * 1024;
 const WS_HEADER_BYTES: usize = 10;
+/// One deferred-history frame. Well under a frame's 1 MiB cap and the output budget, so a
+/// chunk never crowds live output out: it is sent only while no live output is queued.
+const MACHINE_HISTORY_CHUNK_BYTES: usize = 256 * 1024;
 
 // Wire budget and resident memory invariant:
 // 1. Wire transmission: Each serialized grid frame is bounded by 128 KiB
@@ -3459,7 +3462,11 @@ async fn handle_machine_terminal_socket(
         snapshot: charged_snapshot,
         receiver: mut output,
         history_ranges,
+        deferred,
     } = attachment;
+    // A grid viewer is sent screens, never history; only a byte-stream viewer can use it.
+    let mut deferred = deferred.filter(|_| !render_grid);
+    let deferred_offered = deferred.is_some();
     let mut termination = output.termination();
     let snapshot = &charged_snapshot.value;
     let gap = snapshot
@@ -3481,6 +3488,7 @@ async fn handle_machine_terminal_socket(
             .terminal_service
             .output_hub()
             .daemon_query_replies_enabled(&target.session_id),
+        deferred_history: deferred_offered,
     };
     let Ok(boundary) = serde_json::to_string(&boundary) else {
         return;
@@ -3534,6 +3542,8 @@ async fn handle_machine_terminal_socket(
         }
     }
     let grid_notify = Arc::new(tokio::sync::Notify::new());
+    // Set by the reader when the client asks for the deferred history.
+    let backfill_requested = tokio::sync::Notify::new();
     let mirror: Option<Arc<parking_lot::Mutex<SharedGridMirror>>> = if render_grid {
         if session.cols == 0
             || session.rows == 0
@@ -3626,6 +3636,8 @@ async fn handle_machine_terminal_socket(
     let (controls, mut control_rx) = mpsc::channel::<Message>(8);
     let send_mirror = mirror.clone();
     let send_grid_notify = Arc::clone(&grid_notify);
+    // Where the next deferred-history chunk starts; `None` until the client asks for it.
+    let mut backfill_offset: Option<usize> = None;
     let send = async {
         // Output drained in one go; emptied before the next wait.
         let mut batch = Vec::new();
@@ -3686,6 +3698,55 @@ async fn handle_machine_terminal_socket(
                     continue;
                 }
                 next = output.recv() => next,
+                _ = backfill_requested.notified(), if deferred.is_some() && backfill_offset.is_none() => {
+                    backfill_offset = Some(0);
+                    continue;
+                }
+                // Last in the biased order: older history goes out only while no live
+                // output, control or screen is waiting, so it never delays what is current.
+                _ = std::future::ready(()), if backfill_offset.is_some() => {
+                    let (Some(history), Some(offset)) = (&deferred, backfill_offset) else {
+                        continue;
+                    };
+                    let end = (offset + MACHINE_HISTORY_CHUNK_BYTES).min(history.history.len());
+                    let chunk = &history.history[offset..end];
+                    // Live output published since the last poll holds the budget; it goes first.
+                    let Ok(_permit) = output.try_charge(
+                        chunk.len()
+                            + crate::terminal::output_hub::machine_output::MACHINE_FRAME_OVERHEAD,
+                    ) else {
+                        tokio::task::yield_now().await;
+                        continue;
+                    };
+                    if services.sessions.validate_machine_target(target).await.is_err() {
+                        return;
+                    }
+                    let last = end == history.history.len();
+                    let Ok(frame) = encode_frame(
+                        Metadata::History {
+                            start: history.start_sequence,
+                            end: history.end_sequence,
+                            last,
+                        },
+                        chunk,
+                        false,
+                    ) else {
+                        return;
+                    };
+                    let Ok(frame) = machine_frame(frame, chunk.len()) else {
+                        return;
+                    };
+                    if machine_send(&mut sender, frame, &mut termination).await.is_err() {
+                        return;
+                    }
+                    if last {
+                        deferred = None;
+                        backfill_offset = None;
+                    } else {
+                        backfill_offset = Some(end);
+                    }
+                    continue;
+                }
             };
             match next {
                 Ok(charged) => {
@@ -4047,6 +4108,12 @@ async fn handle_machine_terminal_socket(
                                     res.as_ref().err().cloned(),
                                 );
                                 res
+                            }
+                            Ok(MachineTerminalControl::HistoryBackfill {
+                                generation: supplied,
+                            }) if supplied.0 == generation && deferred_offered => {
+                                backfill_requested.notify_one();
+                                Ok(())
                             }
                             Ok(MachineTerminalControl::Ping) => {
                                 let control = machine_control(machine_control_message(
