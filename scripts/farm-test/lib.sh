@@ -47,7 +47,7 @@ need_tools() {
 ensure_rustup() {
   export PATH="$HOME/.cargo/bin:$PATH"
   if ! command -v rustup >/dev/null; then
-    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable >/dev/null
+    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 >/dev/null
     export PATH="$HOME/.cargo/bin:$PATH"
   fi
   command -v cc >/dev/null || [ "$(os)" != linux ] || apt_install build-essential pkg-config

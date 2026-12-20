@@ -20,10 +20,10 @@ $SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl gi
   libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
   libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev \
   libxrandr-dev libxfixes-dev libxtst-dev libxi-dev
-# stable matches CI (dtolnay/rust-toolchain@stable); clippy/rustfmt are what the gate
-# commands need, and --profile minimal excludes them.
+# The rustc rust-toolchain.toml pins (CI and every host use it, so they share sccache
+# entries); clippy/rustfmt are what the gate commands need, and --profile minimal excludes them.
 if ! command -v cargo >/dev/null 2>&1; then
-  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --component clippy --component rustfmt
+  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --component clippy --component rustfmt
 fi
 # Present only when rustup installed into $HOME; images with a system Rust (instabox: /opt/rust
 # behind /usr/local/bin/cargo) have none and already put cargo on PATH.

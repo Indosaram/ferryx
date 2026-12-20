@@ -76,8 +76,10 @@ jobs:
           bun-version: latest
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1 # rust-toolchain.toml
+          components: clippy, rustfmt
           targets: aarch64-apple-darwin
 
       - name: Cache Rust dependencies
@@ -249,8 +251,10 @@ jobs:
           bun-version: latest
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1 # rust-toolchain.toml
+          components: clippy, rustfmt
           targets: aarch64-apple-darwin
 
       - name: Cache Rust dependencies
@@ -481,8 +485,10 @@ jobs:
           bun-version: latest
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1 # rust-toolchain.toml
+          components: clippy, rustfmt
           targets: ${{ matrix.target }}
 
       - name: Cache Rust dependencies

@@ -138,17 +138,17 @@ if [ -d "${CARGO_TARGET_DIR:-$HOME/code/ferryx-wt/.target}" ]; then
          "${CARGO_TARGET_DIR:-$HOME/code/ferryx-wt/.target}"/debug/.fingerprint/libspa-sys-* 2>/dev/null || true
 fi
 
-# 2. Rust toolchain (rustup, matching the revision other Ferryx hosts build with).
+# 2. Rust toolchain (rustup): the rustc rust-toolchain.toml pins, so every host shares sccache entries.
 if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
   log "installing rustup"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-    sh -s -- -y --default-toolchain 1.98.0 --component clippy --component rustfmt --no-modify-path
+    sh -s -- -y --default-toolchain 1.100.1 --component clippy --component rustfmt --no-modify-path
 fi
-if ! "$HOME/.cargo/bin/rustup" toolchain list | grep -q '^1\.98\.0'; then
-  log "installing rust 1.98.0"
-  "$HOME/.cargo/bin/rustup" toolchain install 1.98.0 --component clippy --component rustfmt
+if ! "$HOME/.cargo/bin/rustup" toolchain list | grep -q '^1\.100\.1'; then
+  log "installing rust 1.100.1"
+  "$HOME/.cargo/bin/rustup" toolchain install 1.100.1 --component clippy --component rustfmt
 fi
-"$HOME/.cargo/bin/rustup" default 1.98.0 >/dev/null
+"$HOME/.cargo/bin/rustup" default 1.100.1 >/dev/null
 # The installers only edit shell rc files, which a non-interactive SSH session never
 # sources; put the toolchains on this script's PATH explicitly.
 export PATH="$HOME/.cargo/bin:$PATH"
