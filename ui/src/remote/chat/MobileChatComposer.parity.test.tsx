@@ -212,6 +212,7 @@ describe("MobileChatComposer parity (G3)", () => {
     );
     fireEvent.click(screen.getByTestId("interrupt-button"));
     expect(onInterrupt).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("stop-button")).not.toBeInTheDocument();
     fireEvent.keyDown(screen.getByTestId("chat-composer-textarea"), {
       key: "Enter",
       keyCode: 13,
@@ -219,6 +220,21 @@ describe("MobileChatComposer parity (G3)", () => {
       shiftKey: true,
     });
     expect(onSendQueuedNow).toHaveBeenCalledWith("q1");
+  });
+
+  it("never renders Interrupt beside Stop when onStop is also provided", () => {
+    const onStop = vi.fn();
+    const onInterrupt = vi.fn();
+    render(
+      <MobileChatComposer
+        onSend={vi.fn()}
+        isRunning
+        onStop={onStop}
+        onInterrupt={onInterrupt}
+      />,
+    );
+    expect(screen.getByTestId("stop-button")).toBeInTheDocument();
+    expect(screen.queryByTestId("interrupt-button")).not.toBeInTheDocument();
   });
 
   it("does the opposite follow-up action on mod+Enter and follows the default on the button", () => {

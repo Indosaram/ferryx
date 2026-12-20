@@ -63,12 +63,17 @@ import { isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
 import {
   harnessDescriptor,
+  HarnessIcon,
   ModelReasoningSheet,
   REASONING_EFFORTS,
   type HarnessId,
   type ReasoningEffortId,
 } from "./chat/ModelReasoningSheet";
-import type { StructuredPermissionMode } from "../lib/structuredChatTypes";
+import {
+  decodeStructuredCapabilities,
+  type StructuredModelInfo,
+  type StructuredPermissionMode,
+} from "../lib/structuredChatTypes";
 import { ChatDensityProvider } from "./chat/ChatDensityContext";
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
 import { machineDisplayLabel } from "../lib/machineLabel";
@@ -6641,6 +6646,34 @@ export const RemoteHostConnection: React.FC<{
   const [preferredEffort, setPreferredEffort] = useState<ReasoningEffortId>("standard");
   const [preferredPermissionMode, setPreferredPermissionMode] = useState<StructuredPermissionMode>("full-access");
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
+  const [structuredLiveModels, setStructuredLiveModels] = useState<readonly StructuredModelInfo[]>([]);
+  const [structuredModelsLoading, setStructuredModelsLoading] = useState(false);
+
+  useEffect(() => {
+    if (!chatStructuredMode || !chatStructuredSessionId) {
+      setStructuredLiveModels([]);
+      setStructuredModelsLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setStructuredModelsLoading(true);
+    void remoteStructuredChatTransport()(
+      { op: "capabilities", sessionId: chatStructuredSessionId, body: {} },
+      controller.signal,
+    )
+      .then((raw) => {
+        if (controller.signal.aborted) return;
+        const caps = decodeStructuredCapabilities(raw);
+        setStructuredLiveModels(caps?.models ?? []);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setStructuredLiveModels([]);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setStructuredModelsLoading(false);
+      });
+    return () => controller.abort();
+  }, [chatStructuredMode, chatStructuredSessionId]);
 
   const structuredChatTransport = useCallback<ReturnType<typeof remoteStructuredChatTransport>>(
     (request, signal) => remoteStructuredChatTransport()(request, signal),
@@ -9198,12 +9231,15 @@ export const RemoteHostConnection: React.FC<{
                     data-testid="composer-harness-trigger"
                     aria-label={`Model and reasoning (${activeHarness.label})`}
                     title={`${activeHarness.label} · ${effortLabel}`}
-                    onClick={() => setModelSheetOpen(true)}
+                    onClick={() => {
+                      if (!chatStructuredMode && normalizedChatProvider) {
+                        setPreferredNewChatProvider(harnessDescriptor(normalizedChatProvider).id);
+                      }
+                      setModelSheetOpen(true);
+                    }}
                     className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
-                    <span aria-hidden="true" className="font-mono text-[13px] font-semibold text-chat-foreground">
-                      {activeHarness.glyph}
-                    </span>
+                    <HarnessIcon id={activeHarness.id} className="size-4" />
                     <ChevronDown aria-hidden="true" className="size-3.5 opacity-80" />
                   </button>
                 ) : undefined;
@@ -9361,9 +9397,7 @@ export const RemoteHostConnection: React.FC<{
                       onClick={() => setModelSheetOpen(true)}
                       className="inline-flex min-h-10 items-center gap-2 rounded-full border border-chat-border bg-chat-surface-raised px-4 py-1.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
                     >
-                      <span aria-hidden="true" className="font-mono text-sm">
-                        {activeHarness.glyph}
-                      </span>
+                      <HarnessIcon id={activeHarness.id} className="size-4" />
                       <span>
                         {chatStructuredOpening
                           ? `Starting ${activeHarness.label}…`
@@ -9571,9 +9605,26 @@ export const RemoteHostConnection: React.FC<{
             ? activeStructuredProvider
             : preferredNewChatProvider) as HarnessId
         }
-        selectedModelId={preferredModelId}
+        selectedModelId={preferredModelId ?? (!chatStructuredMode ? (chatPage?.composer?.models?.current ?? null) : null)}
         selectedEffort={preferredEffort}
         selectedPermissionMode={preferredPermissionMode}
+        liveModels={
+          chatStructuredMode && chatStructuredSessionId
+            ? structuredLiveModels
+            : (chatPage?.composer?.models?.choices ?? []).map((choice) => ({
+                id: choice.id,
+                label: choice.label || choice.id,
+                efforts: [],
+              }))
+        }
+        liveHarnessId={
+          chatStructuredMode && chatStructuredSessionId
+            ? harnessDescriptor(activeStructuredProvider).id
+            : normalizedChatProvider
+              ? harnessDescriptor(normalizedChatProvider).id
+              : null
+        }
+        loadingModels={chatStructuredMode ? structuredModelsLoading : false}
         onSelectHarness={(nextHarness) => {
           setPreferredNewChatProvider(nextHarness);
           setPreferredModelId(null);
@@ -9596,6 +9647,13 @@ export const RemoteHostConnection: React.FC<{
           }
           if (chatStructuredMode && nextHarness !== activeStructuredProvider) {
             void openRemoteStructuredChat(nextHarness);
+          } else if (!chatStructuredMode && nextModelId && chatPage?.composer?.models) {
+            applyChatControl({
+              controlId: "model",
+              valueId: nextModelId,
+              label: nextModelId,
+              apply: chatPage.composer.models.apply,
+            });
           }
         }}
         onSelectEffort={setPreferredEffort}

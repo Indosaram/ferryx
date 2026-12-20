@@ -364,14 +364,16 @@ export const MobileChatComposer = React.forwardRef<
     : offersQueue ? "queue" : offersSteer ? "steer" : null;
   primaryFollowUpRef.current = primaryFollowUp;
   const showsSend = primaryFollowUp === null && (!isRunning || answersWaitingPrompt);
-  const showsInterrupt = !answersWaitingPrompt && isRunning && onInterrupt !== undefined && text.trim().length === 0;
+  // Never render both Interrupt and Stop side-by-side: when onStop is wired, the primary Stop
+  // button owns stopping the running turn; Interrupt only appears when onStop is absent.
+  const showsInterrupt = !answersWaitingPrompt && isRunning && onStop === undefined && onInterrupt !== undefined && text.trim().length === 0;
   const textareaLabel = placeholder.replace(/…$/, "");
   // Stop takes the primary slot only when nothing else is there; beside a live Send it moves to
   // the far edge, so a slip never turns an answer into a stop.
   const stopInPrimarySlot = !showsSend && primaryFollowUp === null;
 
   const toolButton = composerToolButtonClass(desktop);
-  const stopButton = isRunning ? <ComposerStopButton stopArmed={stopArmed} handleStop={handleStop} desktop={desktop} /> : null;
+  const stopButton = isRunning && !showsInterrupt ? <ComposerStopButton stopArmed={stopArmed} handleStop={handleStop} desktop={desktop} /> : null;
 
   return (
     <div

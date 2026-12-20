@@ -1,6 +1,7 @@
 import { Check, ChevronDown, Search, ShieldCheck, Star, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
+import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
 import type { StructuredModelInfo, StructuredPermissionMode } from "../../lib/structuredChatTypes";
 
@@ -9,79 +10,46 @@ export type HarnessId = "omo" | "maho" | "claude" | "codex" | "opencode" | "clin
 export type HarnessDescriptor = {
   readonly id: HarnessId;
   readonly label: string;
-  readonly glyph: string;
-  readonly defaultModels: readonly { readonly id: string; readonly name: string; readonly provider: string }[];
 };
 
 export const HARNESS_CATALOG: readonly HarnessDescriptor[] = [
-  {
-    id: "omo",
-    label: "OmO",
-    glyph: "∞",
-    defaultModels: [
-      { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" },
-      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
-      { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic" },
-      { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", provider: "openai" },
-      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: "google" },
-    ],
-  },
-  {
-    id: "maho",
-    label: "mhc",
-    glyph: "m",
-    defaultModels: [
-      { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" },
-      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
-      { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", provider: "openai" },
-    ],
-  },
-  {
-    id: "claude",
-    label: "Claude",
-    glyph: "C",
-    defaultModels: [
-      { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" },
-      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
-      { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic" },
-    ],
-  },
-  {
-    id: "codex",
-    label: "Codex",
-    glyph: "◈",
-    defaultModels: [
-      { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", provider: "openai" },
-      { id: "gpt-5.2-codex", name: "GPT-5.2 Codex", provider: "openai" },
-      { id: "o3", name: "o3", provider: "openai" },
-    ],
-  },
-  {
-    id: "opencode",
-    label: "OpenCode",
-    glyph: "O",
-    defaultModels: [
-      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
-      { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", provider: "openai" },
-    ],
-  },
-  {
-    id: "cline",
-    label: "Cline",
-    glyph: "CL",
-    defaultModels: [
-      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
-    ],
-  },
-  {
-    id: "antigravity",
-    label: "Antigravity",
-    glyph: "A",
-    defaultModels: [
-      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: "google" },
-    ],
-  },
+  { id: "omo", label: "OmO" },
+  { id: "maho", label: "mhc" },
+  { id: "claude", label: "Claude" },
+  { id: "codex", label: "Codex" },
+  { id: "opencode", label: "OpenCode" },
+  { id: "cline", label: "Cline" },
+  { id: "antigravity", label: "Antigravity" },
 ];
+
+export function HarnessIcon({
+  id,
+  className = "size-4",
+}: {
+  readonly id: string;
+  readonly className?: string;
+}) {
+  const logo = resolveAgentLogo(id);
+  if (!logo) {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn("inline-grid place-items-center font-mono text-[11px] font-semibold", className)}
+      >
+        {id.slice(0, 1).toUpperCase()}
+      </span>
+    );
+  }
+  const monochrome = isMonochromeAgentLogo(id);
+  return (
+    <img
+      src={logo}
+      alt=""
+      aria-hidden="true"
+      className={cn("shrink-0 object-contain", className, monochrome && "agent-tab-logo--monochrome opacity-90")}
+    />
+  );
+}
 
 export function harnessDescriptor(provider: string | null | undefined): HarnessDescriptor {
   const norm = (provider ?? "").trim().toLowerCase();
@@ -135,6 +103,8 @@ export type ModelReasoningSheetProps = {
   readonly selectedEffort: ReasoningEffortId;
   readonly selectedPermissionMode: StructuredPermissionMode;
   readonly liveModels?: readonly StructuredModelInfo[];
+  readonly liveHarnessId?: HarnessId | null;
+  readonly loadingModels?: boolean;
   readonly onSelectHarness: (harness: HarnessId) => void;
   readonly onSelectModel: (harness: HarnessId, modelId: string | null) => void;
   readonly onSelectEffort: (effort: ReasoningEffortId) => void;
@@ -150,6 +120,8 @@ export function ModelReasoningSheet({
   selectedEffort,
   selectedPermissionMode,
   liveModels = [],
+  liveHarnessId = null,
+  loadingModels = false,
   onSelectHarness,
   onSelectModel,
   onSelectEffort,
@@ -189,22 +161,21 @@ export function ModelReasoningSheet({
     });
   };
 
+  const activeLiveModels = useMemo(() => {
+    if (liveHarnessId && liveHarnessId !== activeHarness.id) return [];
+    return liveModels;
+  }, [activeHarness.id, liveHarnessId, liveModels]);
+
   const modelRows = useMemo(() => {
     const base: { readonly id: string | null; readonly name: string; readonly provider: string | null }[] = [
       { id: null, name: `${activeHarness.label} default`, provider: null },
     ];
-    if (liveModels.length > 0) {
-      for (const m of liveModels) {
-        base.push({
-          id: m.id,
-          name: m.label || m.id,
-          provider: activeHarness.label,
-        });
-      }
-    } else {
-      for (const m of activeHarness.defaultModels) {
-        base.push(m);
-      }
+    for (const m of activeLiveModels) {
+      base.push({
+        id: m.id,
+        name: m.label || m.id,
+        provider: activeHarness.label,
+      });
     }
     const q = search.trim().toLowerCase();
     return base.filter((row) => {
@@ -217,7 +188,7 @@ export function ModelReasoningSheet({
         (row.id?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [activeHarness, favorites, favoritesOnly, liveModels, search]);
+  }, [activeHarness, activeLiveModels, favorites, favoritesOnly, search]);
 
   const selectedModelLabel = useMemo(() => {
     if (!selectedModelId) return `${activeHarness.label} default`;
@@ -315,9 +286,7 @@ export function ModelReasoningSheet({
                     : "border-transparent text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground",
                 )}
               >
-                <span aria-hidden="true" className="font-mono text-xs opacity-90">
-                  {harness.glyph}
-                </span>
+                <HarnessIcon id={harness.id} className="size-4" />
                 <span>{harness.label}</span>
               </button>
             );
@@ -399,6 +368,16 @@ export function ModelReasoningSheet({
                 );
               })
             )}
+            {activeLiveModels.length === 0 && search.trim().length === 0 && !favoritesOnly ? (
+              <div
+                data-testid="model-sheet-live-empty"
+                className="px-4 py-3.5 text-xs text-chat-foreground-tertiary"
+              >
+                {loadingModels
+                  ? `Loading ${activeHarness.label} models from host…`
+                  : `Open a ${activeHarness.label} session to load live models from the host.`}
+              </div>
+            ) : null}
           </div>
         </div>
 
