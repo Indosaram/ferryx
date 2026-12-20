@@ -6,8 +6,11 @@
 //! ring produced, so a full attach can ship that screen instead of the bytes that built it.
 //!
 //! The mirror's scrollback is compressed once the session goes quiet, through the same
-//! [`CompressionScheduler`] the desktop pump and the remote grid mirror use. The owner runs each
-//! step while it holds the mirror's mutex, so steps are serialized with feeds and seeds.
+//! [`CompressionScheduler`] the desktop pump and the remote grid mirror use. Nobody watches the
+//! mirror, so output that never pauses does not postpone a pass past
+//! `STREAMING_COMPRESSION_MAX_DELAY`.
+//! The owner runs each step while it holds the mirror's mutex, so steps are serialized with feeds
+//! and seeds.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -484,7 +487,11 @@ impl ScreenMirror {
     }
 
     fn mark_activity(&mut self) {
-        self.compression.mark_activity(Instant::now());
+        self.mark_activity_at(Instant::now());
+    }
+
+    fn mark_activity_at(&mut self, now: Instant) {
+        self.compression.mark_streaming_activity(now);
         self.activity.notify_one();
     }
 
@@ -513,6 +520,18 @@ impl ScreenMirror {
     ) -> Result<Option<CompressionStep>, NativeTerminalError> {
         self.compression
             .run_due_step(now, enabled, &mut self.terminal)
+    }
+
+    /// [`Self::run_due_compression`], continuing for up to `max_steps` steps while the pass stays
+    /// pending, so a pass needs a few wakeups instead of one per page.
+    pub fn run_due_compression_batch(
+        &mut self,
+        now: Instant,
+        enabled: bool,
+        max_steps: usize,
+    ) -> Result<Option<CompressionStep>, NativeTerminalError> {
+        self.compression
+            .run_due_steps(now, enabled, max_steps, &mut self.terminal)
     }
 
     /// The title-changed signal: the revision of the last completed title command (0 before
@@ -632,7 +651,9 @@ impl Drop for ScreenMirror {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::compression::COMPRESSION_IDLE_DELAY;
+    use crate::native_terminal::compression::{
+        COMPRESSION_IDLE_DELAY, STREAMING_COMPRESSION_MAX_DELAY,
+    };
 
     #[test]
     fn grid_export_copies_only_changed_rows() {
@@ -1122,6 +1143,68 @@ mod tests {
             assert_eq!(first, Some(CompressionStep::Unsupported));
             assert_eq!(mirror.compression_wakeup(Instant::now()), None);
         }
+    }
+
+    #[test]
+    fn screen_mirror_continuous_output_is_compressed_at_the_streaming_max_delay() {
+        let mut mirror = full_mirror();
+        let before = mirror.serialize().unwrap();
+        // End the pass the feed armed, then read every page back without marking activity, so
+        // the timeline below starts from an unarmed scheduler and uncompressed scrollback.
+        let first = drain_compression(&mut mirror);
+        assert_eq!(mirror.serialize().unwrap(), before);
+        if first == Some(CompressionStep::Unsupported) {
+            mirror.mark_activity_at(Instant::now());
+            assert_eq!(mirror.compression_wakeup(Instant::now()), None);
+            return;
+        }
+        assert_eq!(first, Some(CompressionStep::Complete));
+        let usage_before = mirror.terminal.memory_usage().unwrap();
+
+        // Output every second never leaves the idle delay quiet, yet the pass is due once the
+        // streaming bound since the first output has passed.
+        let start = Instant::now();
+        for second in 0..=10u64 {
+            let at = start + Duration::from_secs(second);
+            if second > 0 && at < start + STREAMING_COMPRESSION_MAX_DELAY {
+                assert!(mirror.compression_wakeup(at).unwrap() > Duration::ZERO);
+                assert_eq!(
+                    mirror.run_due_compression_batch(at, true, 16).unwrap(),
+                    None
+                );
+            }
+            mirror.mark_activity_at(at);
+        }
+        let mut now = start + STREAMING_COMPRESSION_MAX_DELAY;
+        assert_eq!(mirror.compression_wakeup(now), Some(Duration::ZERO));
+
+        // Output keeps arriving between batches; the pass still runs to completion.
+        let mut last = None;
+        for _ in 0..100_000 {
+            let Some(wait) = mirror.compression_wakeup(now) else {
+                break;
+            };
+            now += wait;
+            last = mirror.run_due_compression_batch(now, true, 16).unwrap();
+            if last == Some(CompressionStep::Pending) {
+                now += Duration::from_millis(1);
+                mirror.mark_activity_at(now);
+            }
+        }
+        assert_eq!(last, Some(CompressionStep::Complete));
+        assert_eq!(mirror.compression_wakeup(now), None, "the pass must end");
+
+        let usage_after = mirror.terminal.memory_usage().unwrap();
+        assert!(usage_after.primary_compressed_pages > 0, "{usage_after:?}");
+        assert!(
+            usage_after.primary_resident_bytes < usage_before.primary_resident_bytes,
+            "before {usage_before:?} after {usage_after:?}"
+        );
+        assert_eq!(
+            mirror.seed().unwrap(),
+            before,
+            "compression must not change the seed"
+        );
     }
 
     #[test]

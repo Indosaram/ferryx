@@ -1090,6 +1090,11 @@ fn spawn_screen_compression(hub: &Arc<RwLock<SessionHub>>) -> Option<tokio::task
     Some(runtime.spawn(drive_screen_compression(Arc::downgrade(hub), activity)))
 }
 
+/// Compression steps one wakeup of the mirror's driver runs while the pass stays pending. A step
+/// compresses at most one page, so a batch holds the mirror's lock for well under a millisecond,
+/// and a pass over a busy session's scrollback costs a few wakeups instead of one per page.
+const SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP: usize = 16;
+
 async fn drive_screen_compression(
     hub: Weak<RwLock<SessionHub>>,
     activity: Arc<tokio::sync::Notify>,
@@ -1107,7 +1112,11 @@ async fn drive_screen_compression(
                 return;
             };
             let mut screen = screen.lock();
-            if let Err(error) = screen.run_due_compression(now, enabled) {
+            if let Err(error) = screen.run_due_compression_batch(
+                now,
+                enabled,
+                SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP,
+            ) {
                 tracing::warn!(%error, "screen mirror scrollback compression step failed");
             }
             if !screen.compression_supported() {

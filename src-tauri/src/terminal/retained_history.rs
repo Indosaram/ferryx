@@ -34,6 +34,10 @@ pub const RETAINED_COMPRESSION_ENV: &str = "FERRYX_RETAINED_COMPRESSION";
 /// pressure `text_bytes / 64` shrinks toward records too small for LZ4 to find matches in.
 const MIN_SEALABLE_BLOCK_BYTES: usize = 2 * 1024;
 const MIN_SEALABLE_BLOCK_BUDGET: usize = 8 * 1024;
+/// Largest coalescing block. A block stays raw until it is sealed, so on a large budget
+/// `text_bytes / 64` would leave hundreds of KiB uncompressed in every session's open tail;
+/// LZ4 gains little past this size anyway.
+const MAX_SEALABLE_BLOCK_BYTES: usize = 16 * 1024;
 
 /// Whether an environment value leaves retained compression on: only `0` and `false` disable it.
 pub fn retained_compression_from_env_value(value: Option<&str>) -> bool {
@@ -87,7 +91,7 @@ impl RetentionBudget {
     fn text_block_bytes(&self) -> usize {
         let block = (self.text_bytes / 64).max(1);
         if self.text_bytes >= MIN_SEALABLE_BLOCK_BUDGET {
-            block.max(MIN_SEALABLE_BLOCK_BYTES)
+            block.clamp(MIN_SEALABLE_BLOCK_BYTES, MAX_SEALABLE_BLOCK_BYTES)
         } else {
             block
         }
@@ -489,6 +493,12 @@ impl RetainedHistory {
                         record.raw_len += unit.bytes.len();
                         record.lines += lines;
                         record.last_order = unit.order;
+                        let full = record.bytes.len() >= block_bytes || record.lines >= block_lines;
+                        // A full block can never coalesce again: seal it now so it is compressed
+                        // and shrunk at once instead of staying raw until the next unit arrives.
+                        if full {
+                            self.seal();
+                        }
                         return;
                     }
                 }
@@ -508,6 +518,9 @@ impl RetainedHistory {
                     open: true,
                     image_group: None,
                 });
+                if raw_len >= block_bytes || lines >= block_lines {
+                    self.seal();
+                }
             }
         }
     }
@@ -1826,6 +1839,74 @@ mod tests {
             RetentionBudget::from_text_capacity(1024 * 1024).text_block_bytes(),
             16 * 1024
         );
+        assert_eq!(
+            RetentionBudget::from_text_capacity(30 * 1024 * 1024).text_block_bytes(),
+            16 * 1024
+        );
+    }
+
+    #[test]
+    fn a_large_budget_clamps_the_coalescing_block() {
+        // A 64 GiB host shares 1.5 GiB across 50 sessions: ~30 MiB of text each, whose 1/64 slice
+        // would leave ~480 KiB raw in every open tail.
+        let budget = RetentionBudget {
+            text_bytes: 30 * 1024 * 1024,
+            image_bytes: 4096,
+        };
+        assert_eq!(budget.text_block_bytes(), MAX_SEALABLE_BLOCK_BYTES);
+        assert_eq!(MAX_SEALABLE_BLOCK_BYTES, 16 * 1024);
+    }
+
+    #[test]
+    fn a_full_text_block_is_sealed_and_compressed_without_a_second_push() {
+        let mut retained = RetainedHistory::with_compression(
+            RetentionBudget {
+                text_bytes: 30 * 1024 * 1024,
+                image_bytes: 4096,
+            },
+            usize::MAX,
+            true,
+        );
+        let chunk = "compiled ok\r\n".repeat(2048);
+        assert!(chunk.len() >= MAX_SEALABLE_BLOCK_BYTES);
+        retained.push(1, chunk.as_bytes());
+
+        assert!(retained.text.iter().all(|record| !record.open));
+        assert!(retained.text.iter().any(|record| record.compressed));
+        assert_eq!(retained.uncompressed_text_bytes(), chunk.len());
+        assert!(
+            retained.text_bytes() < retained.uncompressed_text_bytes(),
+            "{} resident bytes for {} raw",
+            retained.text_bytes(),
+            retained.uncompressed_text_bytes()
+        );
+        assert_eq!(retained.replay(), chunk.as_bytes());
+    }
+
+    #[test]
+    fn a_full_text_block_is_sealed_raw_when_compression_is_off() {
+        let mut retained = RetainedHistory::with_compression(
+            RetentionBudget {
+                text_bytes: 30 * 1024 * 1024,
+                image_bytes: 4096,
+            },
+            usize::MAX,
+            false,
+        );
+        let chunk = "compiled ok\r\n".repeat(2048);
+        retained.push(1, chunk.as_bytes());
+
+        assert!(retained
+            .text
+            .iter()
+            .all(|record| !record.open && !record.compressed));
+        assert!(retained
+            .text
+            .iter()
+            .all(|record| record.bytes.capacity() < 2 * record.bytes.len()));
+        assert_eq!(retained.text_bytes(), chunk.len());
+        assert_eq!(retained.text_bytes(), retained.uncompressed_text_bytes());
+        assert_eq!(history(&retained), chunk.as_bytes());
     }
 
     #[test]
