@@ -6,11 +6,16 @@
 // Reads <dist>/index.html, takes every `<script type="module" src>` and
 // `<link rel="modulepreload" href>` as an initial chunk, and walks the static
 // `import` / `export ... from` graph of those chunks inside the dist. Dynamic
-// `import()` edges are lazy and are not followed. It prints the raw and gzip
-// bytes of the entry chunk(s) and of the whole initial static graph, and fails
-// when an optional vendor graph is part of it. Exit codes: 0 within budget (or
-// --report-only), 1 an optional vendor is loaded at startup, 2 usage error or an
-// unreadable dist.
+// `import()` edges are lazy and are not followed, with one exception: the desktop
+// boot chunk. ui/src/main.tsx loads App.tsx with `import("./App")` on every
+// desktop start, so an `App-<hash>.js` chunk that the initial graph imports
+// dynamically is walked too, as the desktop App boot graph. It prints the raw and
+// gzip bytes of the entry chunk(s), the initial static graph and the App boot
+// graph, and fails when an optional vendor graph is part of either. The mobile
+// build keeps main.tsx's desktop branch, so it reports an App boot graph too; a
+// dist with no App boot chunk is checked on its initial graph alone. Exit codes:
+// 0 within budget (or --report-only), 1 an optional vendor is loaded at startup,
+// 2 usage error or an unreadable dist.
 
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -31,6 +36,9 @@ export const EXCLUDED_VENDORS = [
 ];
 
 const USAGE = 'usage: bun scripts/perf/ui-bundle-budget.mjs [--dist <dir>] [--report-only]';
+
+/** The chunk Rollup emits for ui/src/App.tsx, which ui/src/main.tsx imports dynamically at desktop boot. */
+const APP_BOOT_CHUNK = /^App-[A-Za-z0-9_-]+\.js$/;
 
 export class BudgetError extends Error {}
 
@@ -73,12 +81,21 @@ export function initialChunks(html) {
 
 const transpiler = new Bun.Transpiler({ loader: 'js' });
 
-/** Static import / re-export specifiers of an ES module; dynamic import() is excluded. */
-export function staticImports(code) {
+function importsOfKind(code, kind) {
   return transpiler
     .scanImports(code)
-    .filter((record) => record.kind === 'import-statement')
+    .filter((record) => record.kind === kind)
     .map((record) => record.path);
+}
+
+/** Static import / re-export specifiers of an ES module; dynamic import() is excluded. */
+export function staticImports(code) {
+  return importsOfKind(code, 'import-statement');
+}
+
+/** Specifiers of the dynamic `import()` calls of an ES module. */
+export function dynamicImports(code) {
+  return importsOfKind(code, 'dynamic-import');
 }
 
 function isUrl(specifier) {
@@ -109,7 +126,30 @@ function gzipBytes(data) {
   return Bun.gzipSync(data, { level: 9 }).length;
 }
 
-/** Walk the initial static graph of a built dist. Throws BudgetError when the dist cannot be read. */
+/** Every non-bare node reachable from `start` along static imports, `start` included. */
+function staticClosure(nodes, start) {
+  const seen = new Set();
+  const pending = [...start];
+  while (pending.length > 0) {
+    const id = pending.pop();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    pending.push(...nodes.get(id).imports);
+  }
+  return [...seen].map((id) => nodes.get(id)).filter((node) => !node.bare);
+}
+
+function totalOf(files) {
+  return {
+    raw: files.reduce((sum, node) => sum + node.raw, 0),
+    gzip: files.reduce((sum, node) => sum + node.gzip, 0),
+  };
+}
+
+/**
+ * Walk the initial static graph of a built dist and the static graph of the desktop App boot
+ * chunk. Throws BudgetError when the dist cannot be read.
+ */
 export function analyzeDist(distDir) {
   const dist = path.resolve(distDir);
   const htmlPath = path.join(dist, 'index.html');
@@ -119,40 +159,61 @@ export function analyzeDist(distDir) {
 
   const nodes = new Map();
   const queue = [];
-  const visit = (id, parent, bare = false) => {
+  const visit = (id, parent, { bare = false, dynamic = false } = {}) => {
     if (nodes.has(id)) return;
-    const node = { id, parent, bare, raw: 0, gzip: 0 };
+    const node = { id, parent, bare, dynamic, raw: 0, gzip: 0, imports: [], lazy: [] };
     nodes.set(id, node);
     if (!bare) queue.push(node);
   };
+  const drain = () => {
+    while (queue.length > 0) {
+      const node = queue.shift();
+      const file = path.join(dist, node.id);
+      if (!existsSync(file)) throw new BudgetError(`${node.id} is referenced by ${node.parent} but missing from ${dist}`);
+      const data = readFileSync(file);
+      node.raw = data.length;
+      node.gzip = gzipBytes(data);
+      if (!node.id.endsWith('.js') && !node.id.endsWith('.mjs')) continue;
+      const code = data.toString('utf8');
+      for (const specifier of staticImports(code)) {
+        if (isUrl(specifier)) continue;
+        const id = isBare(specifier) ? specifier : resolveRef(specifier, node.id);
+        visit(id, node.id, { bare: isBare(specifier) });
+        node.imports.push(id);
+      }
+      for (const specifier of dynamicImports(code)) {
+        if (!isUrl(specifier) && !isBare(specifier)) node.lazy.push(resolveRef(specifier, node.id));
+      }
+    }
+  };
   for (const src of entries) if (!isUrl(src)) visit(resolveRef(src), 'index.html');
   for (const href of preloads) if (!isUrl(href)) visit(resolveRef(href), 'index.html (modulepreload)');
+  drain();
+  const initialIds = [...nodes.keys()];
 
-  while (queue.length > 0) {
-    const node = queue.shift();
-    const file = path.join(dist, node.id);
-    if (!existsSync(file)) throw new BudgetError(`${node.id} is referenced by ${node.parent} but missing from ${dist}`);
-    const data = readFileSync(file);
-    node.raw = data.length;
-    node.gzip = gzipBytes(data);
-    if (!node.id.endsWith('.js') && !node.id.endsWith('.mjs')) continue;
-    for (const specifier of staticImports(data.toString('utf8'))) {
-      if (isUrl(specifier)) continue;
-      if (isBare(specifier)) visit(specifier, node.id, true);
-      else visit(resolveRef(specifier, node.id), node.id);
+  const appBootIds = [];
+  for (const id of initialIds) {
+    for (const lazy of nodes.get(id).lazy) {
+      if (!APP_BOOT_CHUNK.test(path.posix.basename(lazy)) || appBootIds.includes(lazy)) continue;
+      appBootIds.push(lazy);
+      visit(lazy, id, { dynamic: true });
     }
   }
+  drain();
 
   // Parents form the BFS tree, so this always ends at the index.html reference that started it.
+  const label = (node) => (node.dynamic ? `import() ${node.id}` : node.id);
   const chainOf = (node) => {
     const chain = [];
     let at = node;
-    for (; nodes.has(at.parent); at = nodes.get(at.parent)) chain.unshift(at.id);
-    chain.unshift(at.parent, at.id);
+    for (; nodes.has(at.parent); at = nodes.get(at.parent)) chain.unshift(label(at));
+    chain.unshift(at.parent, label(at));
     return chain;
   };
 
-  const files = [...nodes.values()].filter((node) => !node.bare);
+  const files = initialIds.map((id) => nodes.get(id)).filter((node) => !node.bare);
+  const appFiles = staticClosure(nodes, appBootIds);
+  const bootFiles = [...nodes.values()].filter((node) => !node.bare);
   const entryNodes = entries.filter((src) => !isUrl(src)).map((src) => nodes.get(resolveRef(src)));
   const violations = [];
   for (const node of nodes.values()) {
@@ -163,10 +224,12 @@ export function analyzeDist(distDir) {
     dist,
     entries: entryNodes,
     files,
-    total: {
-      raw: files.reduce((sum, node) => sum + node.raw, 0),
-      gzip: files.reduce((sum, node) => sum + node.gzip, 0),
-    },
+    total: totalOf(files),
+    appBoot: appBootIds.map((id) => nodes.get(id)),
+    appFiles,
+    appTotal: totalOf(appFiles),
+    bootFiles,
+    bootTotal: totalOf(bootFiles),
     violations,
   };
 }
@@ -189,16 +252,25 @@ export function formatReport(result) {
   const lines = [`ui-bundle-budget: dist ${result.dist}`];
   for (const node of result.entries) lines.push(`entry ${node.id} raw=${node.raw} gzip=${node.gzip}`);
   lines.push(`initial static JS graph: ${result.files.length} files raw=${result.total.raw} gzip=${result.total.gzip}`);
-  for (const node of [...result.files].sort((a, b) => b.raw - a.raw)) {
-    lines.push(`  ${node.id} raw=${node.raw} gzip=${node.gzip}`);
+  const listFiles = (files) => {
+    for (const node of [...files].sort((a, b) => b.raw - a.raw)) lines.push(`  ${node.id} raw=${node.raw} gzip=${node.gzip}`);
+  };
+  listFiles(result.files);
+  if (result.appBoot.length === 0) {
+    lines.push('desktop App boot chunk: none (the initial graph has no import() of an App-*.js chunk)');
+  } else {
+    for (const node of result.appBoot) lines.push(`desktop App boot chunk ${node.id} raw=${node.raw} gzip=${node.gzip}`);
+    lines.push(`desktop App static boot graph: ${result.appFiles.length} files raw=${result.appTotal.raw} gzip=${result.appTotal.gzip}`);
+    listFiles(result.appFiles);
   }
+  lines.push(`desktop boot graph (initial + App): ${result.bootFiles.length} files raw=${result.bootTotal.raw} gzip=${result.bootTotal.gzip}`);
   const optional = optionalVendorChunks(result.dist);
   lines.push(`optional vendor chunks in dist: ${optional.length}`);
   for (const chunk of optional) lines.push(`  ${chunk.name} raw=${chunk.raw} gzip=${chunk.gzip}`);
   if (result.violations.length === 0) {
-    lines.push('optional vendors in initial graph: none');
+    lines.push('optional vendors in boot graph: none');
   } else {
-    lines.push(`optional vendors in initial graph: ${result.violations.length}`);
+    lines.push(`optional vendors in boot graph: ${result.violations.length}`);
     for (const violation of result.violations) {
       lines.push(`  ${violation.pkg} (${violation.id}): ${violation.chain.join(' -> ')}`);
     }
@@ -223,7 +295,7 @@ export function main(argv, out = console) {
     out.log('ui-bundle-budget: --report-only, not failing');
     return 0;
   }
-  out.error(`ui-bundle-budget: FAIL ${result.violations.length} optional vendor(s) load with the desktop entry`);
+  out.error(`ui-bundle-budget: FAIL ${result.violations.length} optional vendor(s) load with the desktop entry or App boot graph`);
   return 1;
 }
 
