@@ -26,6 +26,7 @@ import {
   isBrowserModeBlockedByModal,
   isMacShortcutPlatform,
   isRemoteDesktopCapturingKeys,
+  isShortcutEnabled,
   resolveBinding,
   routeNativeBrowserModeShortcut,
   NATIVE_BROWSER_MODE_SWALLOW,
@@ -115,6 +116,16 @@ describe("command registry projections", () => {
     expect(resolved.find((s) => s.id === "tab.select1")?.binding).toEqual({ key: "1", alt: true });
     expect(resolved.find((s) => s.id === "workspace.select1")?.binding).toEqual({ key: "1", alt: true, shift: true });
     expect(resolved.find((s) => s.id === "tab.next")?.aliases).toEqual([{ key: "]", mod: true, shift: true }]);
+  });
+
+  // Todo 71: browser chords follow the tab they act on, so an empty worktree layout (no active tab)
+  // must not disable them while Browser mode shows a tab.
+  it("gates browser chords on a browser target and tab.close on an active tab", () => {
+    const pick = SHORTCUTS.find((s) => s.id === "browser.pickElement")!;
+    const close = SHORTCUTS.find((s) => s.id === "tab.close")!;
+    expect(isShortcutEnabled(pick, { hasActiveTab: false, hasBrowserTarget: true })).toBe(true);
+    expect(isShortcutEnabled(pick, { hasActiveTab: true, hasBrowserTarget: false })).toBe(false);
+    expect(isShortcutEnabled(close, { hasActiveTab: true, hasBrowserTarget: false })).toBe(true);
   });
 
   it.each([false, true])("shares enabled state with executable palette commands when active=%s", (hasActiveTab) => {
@@ -337,7 +348,11 @@ describe("shortcut registry", () => {
       "browser.forward",
       "browser.find",
       "browser.bookmarkPage",
+      "browser.showHistory",
+      "browser.pickElement",
+      "browser.searchSuggestions",
       "browser.print",
+      "browser.readerMode",
       "browser.zoomIn",
       "browser.zoomOut",
       "browser.zoomReset",

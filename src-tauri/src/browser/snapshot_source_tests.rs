@@ -397,3 +397,75 @@ async fn test_default_coordinated_snapshot_completes_coordinator_with_error() {
         "default coordinated path must release the permit"
     );
 }
+
+/// Todo 75 / r9 CHECK 69: the approval card hides the browser pane while it is up (a viewport
+/// occluder drives `set_visible(browser_id, false)`), and the requester hears the answer before
+/// the closing card shows the pane again. A screenshot right after Approve must wait for the tab
+/// to come back before the capture is issued, on the system engine exactly like CEF. This drives
+/// the production dispatch: the source's `wait_post_approval_reshow` is what `take_snapshot`
+/// calls before `capture_snapshot`, and it must park on the hidden webview tab and wake the
+/// moment `set_visible(true)` notifies - never on a fixed sleep. Without the tab named
+/// (`with_reshow_tab`, the wiring the mutant drops) the wait returns at once and the hidden tab
+/// is refused `tab_hidden` again.
+#[tokio::test]
+async fn a_screenshot_right_after_an_approval_waits_for_a_hidden_webview_tab() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let app = tauri::test::mock_app();
+    let manager = std::sync::Arc::new(crate::browser::BrowserManager::new());
+    // A webview tab the approval card hid (`visible: false`, engine = System).
+    let state = manager
+        .register_session(crate::browser::model::CreateBrowserRequest {
+            browser_id: None,
+            workspace_id: None,
+            worktree_path: None,
+            url: "https://example.com".into(),
+            profile: None,
+            zoom_factor: None,
+            bounds: None,
+            visible: Some(false),
+        })
+        .unwrap();
+    assert!(manager.is_hidden(&state.browser_id));
+    crate::browser::agent::service::note_approval_answered(std::time::Instant::now());
+
+    let source = TauriBrowserSnapshotSource::new(app.handle().clone())
+        .with_reshow_tab(manager.clone(), &state.browser_id);
+
+    let mut waiting = Box::pin(source.wait_post_approval_reshow());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        matches!(waiting.as_mut().poll(&mut cx), Poll::Pending),
+        "the screenshot waits while the card still hides the tab"
+    );
+
+    // The card closed: the frontend shows the pane again, and the wait resolves.
+    manager.set_visible(&state.browser_id, true).unwrap();
+    waiting.await;
+    assert!(!manager.is_hidden(&state.browser_id));
+}
+
+/// A visible tab is never parked by the post-approval grace: the wait returns at once.
+#[tokio::test]
+async fn a_visible_tab_is_not_parked_by_the_post_approval_grace() {
+    let app = tauri::test::mock_app();
+    let manager = std::sync::Arc::new(crate::browser::BrowserManager::new());
+    let state = manager
+        .register_session(crate::browser::model::CreateBrowserRequest {
+            browser_id: None,
+            workspace_id: None,
+            worktree_path: None,
+            url: "https://example.com".into(),
+            profile: None,
+            zoom_factor: None,
+            bounds: None,
+            visible: Some(true),
+        })
+        .unwrap();
+    crate::browser::agent::service::note_approval_answered(std::time::Instant::now());
+    let source = TauriBrowserSnapshotSource::new(app.handle().clone())
+        .with_reshow_tab(manager.clone(), &state.browser_id);
+    // Resolves at once: the tab is on screen.
+    source.wait_post_approval_reshow().await;
+}

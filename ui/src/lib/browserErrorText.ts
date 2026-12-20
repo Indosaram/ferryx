@@ -12,6 +12,8 @@ const READABLE: Record<string, string> = {
   BROWSER_NOT_FOUND: "This tab is no longer open.",
   BROWSER_CREATE_FAILED: "This tab's page could not be started.",
   BROWSER_HOST_UNAVAILABLE: "The browser engine for this tab stopped.",
+  BROWSER_PROFILE_ENGINE_UNAVAILABLE:
+    "This site is set to open in the system engine, which can't use this browser profile here. Open it in the Default profile, or let the site use Chromium.",
   BROWSER_DOWNLOAD_FAILED: "The download failed.",
   BROWSER_DOWNLOAD_CANCELLED: "The download was cancelled.",
   [VAULT_UNAVAILABLE_CODE]: VAULT_UNAVAILABLE_TEXT,

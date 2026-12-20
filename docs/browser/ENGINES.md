@@ -21,8 +21,8 @@ Download it from Settings > Browser > Chromium Engine. The button reads Download
 
 | Item | Value |
 | --- | --- |
-| Engine version | `156.2.0-ferryx.2` (`ENGINE_VERSION` in `src-tauri/src/browser/engine_install.rs`); an installed `156.2.0-ferryx.1` still runs (`SUPPORTED_ENGINE_VERSIONS`) |
-| Install dir | `<app data>/browser-engine/156.2.0-ferryx.2` |
+| Engine version | `156.2.0-ferryx.3` (`ENGINE_VERSION` in `src-tauri/src/browser/engine_install.rs`); an installed `156.2.0-ferryx.2` or `156.2.0-ferryx.1` still runs (`SUPPORTED_ENGINE_VERSIONS`) |
+| Install dir | `<app data>/browser-engine/156.2.0-ferryx.3_<sha12>` |
 | Profile data | `<app data>/browser-cef/<profile>` |
 | Private tabs | In memory, no profile dir |
 | Data root override | `FERRYX_DATA_DIR` replaces `<app data>` for the install dir and the profile dirs |
@@ -130,7 +130,9 @@ The `.deb` declares `libxtst6`, which the engine needs for input.
 
 ### macOS signing
 
-The published macOS engines (`156.2.0-ferryx.1` and `156.2.0-ferryx.2`, built 2026-12-09) are signed with `Developer ID Application: Indo Yoon (5DUM8WPB4C)` under the hardened runtime, notarized, and stapled. `spctl --assess --type execute` on the app unpacked from the published zip reports `accepted, source=Notarized Developer ID`. The outer app carries `scripts/browser-engine/entitlements/engine.plist` (allow-jit, allow-unsigned-executable-memory, audio-input, camera) and each helper app carries `helper.plist` (allow-jit, allow-unsigned-executable-memory).
+The published macOS engines (`156.2.0-ferryx.1` and `156.2.0-ferryx.2`, built 2026-12-09; `156.2.0-ferryx.3`, built and signed on maho-mac and notarized on the owner's Mac 2026-12-18) are signed with `Developer ID Application: Indo Yoon (5DUM8WPB4C)` under the hardened runtime, notarized, and stapled. `spctl --assess --type execute` on the app unpacked from the published zip reports `accepted, source=Notarized Developer ID`. The outer app carries `scripts/browser-engine/entitlements/engine.plist` (allow-jit, allow-unsigned-executable-memory, audio-input, camera) and each helper app carries `helper.plist` (allow-jit, allow-unsigned-executable-memory).
+
+From `156.2.0-ferryx.3` on, the base helper (`ferryx_engine Helper.app`) carries `utility-helper.plist` instead: `helper.plist` plus `disable-library-validation`. That helper hosts Chromium's utility services, including the on-device translation service behind the page Translator API. The service loads TranslateKit (`libtranslatekit.so`), which Chromium's component updater downloads into the profile's `TranslateKit/` folder. Google signs that library with its own team ID (`EQHXZ8M8AV`). Under library validation the load fails with "mapping process and mapped file (non-platform) have different Team IDs", so `Translator.availability` reports `downloadable` and the model downloads, but every `Translator.create` rejects with "Unable to create translator". This was measured on the `156.2.0-ferryx.2` engine. The renderer, GPU, plugin and alerts helpers keep library validation on. The model is fetched once by the engine, not by the page; inference runs locally, and no page text leaves the machine. The published `156.2.0-ferryx.1` and `156.2.0-ferryx.2` engines predate this change and cannot translate on macOS.
 
 ### Windows and Linux signing
 
@@ -142,8 +144,9 @@ The published Windows engines are not Authenticode-signed: the build host has no
 | --- | --- | --- |
 | [`browser-engine-156.2.0-ferryx.1`](https://github.com/Indosaram/ferryx/releases/tag/browser-engine-156.2.0-ferryx.1) | `156.2.0-ferryx.1` (v2026.1203.1 and earlier); engine built from the `v2026.1203.1` source | macos-aarch64, windows-x86_64, linux-x86_64 |
 | [`browser-engine-156.2.0-ferryx.2`](https://github.com/Indosaram/ferryx/releases/tag/browser-engine-156.2.0-ferryx.2) | `156.2.0-ferryx.2` (main after v2026.1203.1) | macos-aarch64, windows-x86_64, linux-x86_64 |
+| [`browser-engine-156.2.0-ferryx.3`](https://github.com/Indosaram/ferryx/releases/tag/browser-engine-156.2.0-ferryx.3) | `156.2.0-ferryx.3`: off-screen tabs on macOS and Windows, and the macOS utility helper that can load TranslateKit | macos-aarch64, windows-x86_64, linux-x86_64 |
 
-Both manifests are signed with the release key created on 2026-11-02, the one already in `TRUSTED_MANIFEST_KEYS` (`E4hDSjwJ9pydchacNAataX+j2/nWHaZ3csiXV7VrTKs=`), so shipped apps accept them without a key change. No `linux-aarch64` engine is published (there is no aarch64 Linux build host). On that platform Settings still offers the download, and the install stops with `Unsupported { platform: "linux-aarch64" }` because the manifest has no entry for it; tabs keep using WebKitGTK.
+The `ferryx.1` and `ferryx.2` manifests are signed with the release key created on 2026-11-02 (`E4hDSjwJ9pydchacNAataX+j2/nWHaZ3csiXV7VrTKs=`). Its private half was lost, so `ferryx.3` is signed with the key created on 2026-12-18 (`jz0m4medX7T8ZT1GUl9Un/jZDhvuRkPogbHeeV4m56M=`). `TRUSTED_MANIFEST_KEYS` lists both; shipped apps pin their own manifest URL, so none of them ever reads a manifest the new key signed. No `linux-aarch64` engine is published (there is no aarch64 Linux build host). On that platform Settings still offers the download, and the install stops with `Unsupported { platform: "linux-aarch64" }` because the manifest has no entry for it; tabs keep using WebKitGTK.
 
 ## Extensions
 

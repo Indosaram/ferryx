@@ -211,6 +211,20 @@ pub struct ControllerSummary {
     pub label: String,
     pub revoked: bool,
     pub grants: Vec<OriginGrantEntry>,
+    /// A process of this controller (`ferryx browser mcp|pipe|repl`) holds its presence with the
+    /// app now. Filled in by the service, which owns the presence connections.
+    pub live: bool,
+}
+
+/// A tab a controller is acting on: its live lease, for the app chrome. Leases live in memory
+/// only and lapse [`TAB_LEASE_TTL`] after the controller's last act, so a controller that went
+/// away stops showing as acting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabLeaseSummary {
+    pub browser_id: String,
+    pub controller_id: ControllerId,
+    pub expires_in_ms: u64,
 }
 
 /// A kept grant as written to disk. The target stays a string here so one entry that no
@@ -259,6 +273,16 @@ pub struct AuthorityState {
     /// Tabs the desktop user took back; an agent cannot lease them until the user resumes.
     reclaimed: HashSet<String>,
     next_lease_epoch: u64,
+}
+
+/// A one-shot capability an admitted request used up: [`AuthorityState::enforce`] hands it to the
+/// dispatcher, which gives it back through [`AuthorityState::refund_capability`] when the tab
+/// refused the call before it did anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpentCapability {
+    controller: ControllerId,
+    tool: ToolId,
+    path: Option<String>,
 }
 
 impl ControllerDirectory for AuthorityState {
@@ -525,10 +549,7 @@ impl AuthorityState {
         now: Instant,
     ) -> Result<ApprovalKind, AuthorityError> {
         self.expire(now);
-        let not_open = AuthorityError::Forbidden {
-            tool: None,
-            reason: "this approval request is no longer open",
-        };
+        let not_open = AuthorityError::ApprovalClosed;
         let pending = self
             .pending
             .get_mut(&approval)
@@ -629,6 +650,39 @@ impl AuthorityState {
     /// Forgets a resolved approval once its requester has read the outcome.
     pub fn forget_approval(&mut self, approval: ApprovalId) {
         self.pending.remove(&approval);
+    }
+
+    /// The requester of `approval` went away while waiting: a request nobody will read the
+    /// answer to ends as expired, so its card closes. False when it was already settled.
+    pub fn withdraw_approval(&mut self, approval: ApprovalId, now: Instant) -> bool {
+        self.expire(now);
+        match self.pending.get_mut(&approval) {
+            Some(pending) if pending.resolution.is_none() => {
+                pending.resolution = Some(ApprovalResolution::Expired);
+                pending.settled_at = Some(now);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The last process of `controller` ended: its unanswered requests end as expired and the
+    /// tabs it was acting on are free again. Its pairing and grants stay. True when anything
+    /// the app chrome shows changed.
+    pub fn controller_departed(&mut self, controller: ControllerId, now: Instant) -> bool {
+        self.expire(now);
+        let mut changed = false;
+        for pending in self.pending.values_mut() {
+            if pending.resolution.is_none() && *approval_controller(&pending.kind) == controller {
+                pending.resolution = Some(ApprovalResolution::Expired);
+                pending.settled_at = Some(now);
+                changed = true;
+            }
+        }
+        let leased = self.leases.len();
+        self.leases
+            .retain(|_, lease| lease.controller != controller);
+        changed || self.leases.len() != leased
     }
 
     pub fn pending_approvals(&mut self, now: Instant) -> Vec<PendingApproval> {
@@ -790,6 +844,7 @@ impl AuthorityState {
                         entries
                     })
                     .unwrap_or_default(),
+                live: false,
             })
             .collect();
         list.sort_by(|a, b| {
@@ -852,6 +907,72 @@ impl AuthorityState {
         }
     }
 
+    /// An explicit `browser lease` claim: the same state transition as the implicit
+    /// [`Obligation::TabLease`](super::policy::Obligation) path, with the typed refusals the
+    /// remote driver lease reports (busy / reclaimed). Returns the claimed epoch and the
+    /// lease's remaining life.
+    pub fn claim_tab_lease(
+        &mut self,
+        controller: ControllerId,
+        browser_id: &str,
+        now: Instant,
+    ) -> Result<(u64, Duration), AuthorityError> {
+        if self.reclaimed.contains(browser_id) {
+            return Err(AuthorityError::TabLeaseReclaimed);
+        }
+        if self
+            .leases
+            .get(browser_id)
+            .is_some_and(|lease| lease.controller != controller)
+        {
+            return Err(AuthorityError::TabLeaseBusy {
+                lease_epoch: self.next_lease_epoch,
+            });
+        }
+        self.take_lease(controller, browser_id, now)?;
+        let lease = self
+            .leases
+            .get(browser_id)
+            .expect("take_lease just held or created it");
+        Ok((lease.epoch, lease.expires.saturating_duration_since(now)))
+    }
+
+    /// An explicit `browser lease release`. `expected_epoch` fences the release against a
+    /// stale handle: releasing with an epoch that is no longer the tab's is a `StaleTabLease`,
+    /// and a controller holding no lease on the tab is told the current epoch instead of a
+    /// silent success. The desktop user (`None`) releases unconditionally.
+    pub fn release_tab_lease(
+        &mut self,
+        controller: Option<ControllerId>,
+        browser_id: &str,
+        expected_epoch: Option<u64>,
+        now: Instant,
+    ) -> Result<(), AuthorityError> {
+        let Some(controller) = controller else {
+            self.release_tab(browser_id);
+            return Ok(());
+        };
+        self.expire(now);
+        match self.lease_holder(browser_id, now) {
+            Some((holder, epoch)) if holder == controller => {
+                if let Some(expected) = expected_epoch {
+                    if expected != epoch {
+                        return Err(AuthorityError::StaleTabLease {
+                            presented: expected,
+                            current: epoch,
+                        });
+                    }
+                }
+                self.leases.remove(browser_id);
+                Ok(())
+            }
+            Some((_, epoch)) => Err(AuthorityError::TabLeaseNotHeld { lease_epoch: epoch }),
+            None => Err(AuthorityError::TabLeaseNotHeld {
+                lease_epoch: self.next_lease_epoch,
+            }),
+        }
+    }
+
     /// Lease epoch of the current holder of a tab, for a recheck just before a side effect.
     pub fn lease_epoch(&self, browser_id: &str) -> Option<u64> {
         self.leases.get(browser_id).map(|lease| lease.epoch)
@@ -872,6 +993,31 @@ impl AuthorityState {
             .get(browser_id)
             .filter(|lease| now < lease.expires)
             .map(|lease| (lease.controller, lease.epoch))
+    }
+
+    /// Every tab a controller is acting on now (its unexpired lease), by browser id.
+    pub fn active_leases(&self, now: Instant) -> Vec<TabLeaseSummary> {
+        let mut leases: Vec<_> = self
+            .leases
+            .iter()
+            .filter(|(_, lease)| now < lease.expires)
+            .map(|(browser_id, lease)| TabLeaseSummary {
+                browser_id: browser_id.clone(),
+                controller_id: lease.controller,
+                expires_in_ms: lease.expires.saturating_duration_since(now).as_millis() as u64,
+            })
+            .collect();
+        leases.sort_by(|a, b| a.browser_id.cmp(&b.browser_id));
+        leases
+    }
+
+    /// When the first unexpired lease runs out, if any tab is leased.
+    pub fn next_lease_expiry(&self, now: Instant) -> Option<Instant> {
+        self.leases
+            .values()
+            .map(|lease| lease.expires)
+            .filter(|expires| now < *expires)
+            .min()
     }
 
     /// Pairs a controller the desktop user created themselves ("Attach agent to this tab"). The
@@ -934,13 +1080,14 @@ impl AuthorityState {
 
     /// Enforces the obligations of an allowed request for a local controller. Desktop and
     /// remote principals are enforced by their own paths (implicit reclaim, driver broker).
+    /// Returns the one-shot capability the request used up, if it used one.
     pub fn enforce(
         &mut self,
         principal: &Principal,
         authorization: &Authorization,
         tab: Option<TabFacts<'_>>,
         now: Instant,
-    ) -> Result<(), AuthorityError> {
+    ) -> Result<Option<SpentCapability>, AuthorityError> {
         self.expire(now);
         let Principal::LocalController { id, session_epoch } = principal else {
             if let (Principal::DesktopUser, Some(tab)) = (principal, tab) {
@@ -948,8 +1095,9 @@ impl AuthorityState {
                     self.reclaim(tab.browser_id);
                 }
             }
-            return Ok(());
+            return Ok(None);
         };
+        let mut spent = None;
         match self.standing(id) {
             ControllerStanding::Active {
                 session_epoch: current,
@@ -1017,6 +1165,11 @@ impl AuthorityState {
                             "this tool needs a one-time approval from the desktop user for this exact path",
                         ));
                     }
+                    spent = Some(SpentCapability {
+                        controller: *id,
+                        tool,
+                        path: Some(path.clone()),
+                    });
                 }
                 Obligation::NativeCapability => {
                     if self
@@ -1035,6 +1188,11 @@ impl AuthorityState {
                             "this tool needs a one-time approval from the desktop user",
                         ));
                     }
+                    spent = Some(SpentCapability {
+                        controller: *id,
+                        tool,
+                        path: None,
+                    });
                 }
                 // Listing filters and the remaining kinds are applied by the dispatcher.
                 Obligation::VaultGrant { .. }
@@ -1044,7 +1202,23 @@ impl AuthorityState {
                 | Obligation::NonBrowserPolicy => {}
             }
         }
-        Ok(())
+        Ok(spent)
+    }
+
+    /// Gives a one-shot capability back to its controller. The approval covers one call that
+    /// does what was approved; a call the tab refused before it did anything (a hidden tab while
+    /// the approval card was on screen) must not use it up. A revoked controller gets nothing.
+    pub fn refund_capability(&mut self, spent: SpentCapability) {
+        if !matches!(
+            self.standing(&spent.controller),
+            ControllerStanding::Active { .. }
+        ) {
+            return;
+        }
+        self.one_shot
+            .entry(spent.controller)
+            .or_default()
+            .insert((spent.tool, spent.path));
     }
 
     /// Whether a controller may see a tab in listings (granted origin, blank, or its lease).
@@ -1095,7 +1269,8 @@ mod tests {
     use super::super::catalog::Platform;
     use super::super::policy::{authorize_cli, Caller, PolicyContext};
     use super::super::protocol::{
-        BROWSER_CONTROLLER_PAIRING_REQUIRED, BROWSER_CONTROLLER_REVOKED, BROWSER_FORBIDDEN,
+        BROWSER_CONTROLLER_PAIRING_REQUIRED, BROWSER_CONTROLLER_REVOKED, BROWSER_DRIVER_BUSY,
+        BROWSER_FORBIDDEN, BROWSER_STALE_LEASE,
     };
     use super::*;
     use crate::browser::model::{BrowserAutomationAction, BrowserAutomationRequest};
@@ -1148,15 +1323,17 @@ mod tests {
             };
             authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx)?
         };
-        state.enforce(
-            principal,
-            &authorization,
-            Some(TabFacts {
-                browser_id: "b1",
-                url,
-            }),
-            now,
-        )
+        state
+            .enforce(
+                principal,
+                &authorization,
+                Some(TabFacts {
+                    browser_id: "b1",
+                    url,
+                }),
+                now,
+            )
+            .map(|_| ())
     }
 
     #[test]
@@ -1357,6 +1534,66 @@ mod tests {
         assert!(act(&mut state, &second, page, expired).is_err());
         state.resume("b1");
         act(&mut state, &second, page, expired).unwrap();
+    }
+
+    #[test]
+    fn a_refunded_capability_admits_the_next_call_once_and_never_after_revoke() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, principal) = paired(&mut state, now);
+        grant(&mut state, id, &[GrantScope::Read], now);
+        let request = BrowserCliRequest::Screenshot {
+            browser_id: "b1".into(),
+            out_path: "/tmp/refund.png".into(),
+        };
+        let authorization = {
+            let ctx = PolicyContext {
+                controllers: &state,
+                platform: Platform::MacOs,
+            };
+            authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx).unwrap()
+        };
+        let tab = Some(TabFacts {
+            browser_id: "b1",
+            url: ORIGIN,
+        });
+        let approve = |state: &mut AuthorityState| {
+            let approval = state
+                .request_capability(id, ToolId::Screenshot, Some("/tmp/refund.png"), now)
+                .unwrap();
+            state
+                .resolve(approval, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+        };
+        approve(&mut state);
+        let spent = state
+            .enforce(&principal, &authorization, tab, now)
+            .unwrap()
+            .expect("the approved call spends the capability");
+        assert_eq!(
+            spent,
+            SpentCapability {
+                controller: id,
+                tool: ToolId::Screenshot,
+                path: Some("/tmp/refund.png".into()),
+            }
+        );
+        assert!(state.enforce(&principal, &authorization, tab, now).is_err());
+        state.refund_capability(spent);
+        let again = state
+            .enforce(&principal, &authorization, tab, now)
+            .unwrap()
+            .expect("the refunded capability admits the retry");
+        assert!(
+            state.enforce(&principal, &authorization, tab, now).is_err(),
+            "a refund restores one call, not a standing grant"
+        );
+        state.revoke(&id, now);
+        state.refund_capability(again);
+        assert!(
+            !state.one_shot.contains_key(&id),
+            "a revoked controller gets nothing back"
+        );
     }
 
     #[test]
@@ -1807,15 +2044,17 @@ mod tests {
             };
             authorize_cli(&Caller::Principal(principal.clone()), request, &ctx)?
         };
-        state.enforce(
-            principal,
-            &authorization,
-            Some(TabFacts {
-                browser_id: "b1",
-                url,
-            }),
-            now,
-        )
+        state
+            .enforce(
+                principal,
+                &authorization,
+                Some(TabFacts {
+                    browser_id: "b1",
+                    url,
+                }),
+                now,
+            )
+            .map(|_| ())
     }
 
     #[test]
@@ -2147,5 +2386,174 @@ mod tests {
             state.hand_lease(ControllerId::generate(), "b1", now),
             Err(AuthorityError::PairingRequired)
         ));
+    }
+
+    #[test]
+    fn claim_tab_lease_reports_busy_reclaimed_and_renews_for_the_holder() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (a, _) = paired(&mut state, now);
+        let (b, _) = paired(&mut state, now);
+        // First claim mints an epoch; the holder's re-claim renews and keeps it.
+        let (epoch, ttl) = state.claim_tab_lease(a, "b1", now).unwrap();
+        assert!(ttl <= TAB_LEASE_TTL && ttl > Duration::ZERO);
+        let (again, _) = state.claim_tab_lease(a, "b1", now).unwrap();
+        assert_eq!(again, epoch);
+        // Another controller gets the typed busy error, not a generic forbidden.
+        let busy = state.claim_tab_lease(b, "b1", now).expect_err("held by a");
+        assert!(matches!(
+            busy,
+            AuthorityError::TabLeaseBusy { lease_epoch } if lease_epoch == epoch
+        ));
+        assert_eq!(busy.code(), BROWSER_DRIVER_BUSY);
+        // A reclaimed tab refuses until the user resumes; the typed error carries that.
+        state.reclaim("b2");
+        let reclaimed = state.claim_tab_lease(a, "b2", now).expect_err("reclaimed");
+        assert_eq!(reclaimed, AuthorityError::TabLeaseReclaimed);
+        state.resume("b2");
+        state.claim_tab_lease(a, "b2", now).unwrap();
+        // Release by the holder, then a re-claim mints a fresh (higher) epoch.
+        state
+            .release_tab_lease(Some(a), "b1", Some(epoch), now)
+            .unwrap();
+        assert_eq!(state.lease_holder("b1", now), None);
+        let (fresh, _) = state.claim_tab_lease(b, "b1", now).unwrap();
+        assert!(fresh > epoch);
+    }
+
+    #[test]
+    fn release_tab_lease_fences_the_epoch_and_refuses_a_non_holder() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (a, _) = paired(&mut state, now);
+        let (b, _) = paired(&mut state, now);
+        let (epoch, _) = state.claim_tab_lease(a, "b1", now).unwrap();
+        // A stale epoch never releases and the lease survives.
+        let stale = state
+            .release_tab_lease(Some(a), "b1", Some(epoch + 7), now)
+            .expect_err("stale epoch");
+        assert!(matches!(
+            stale,
+            AuthorityError::StaleTabLease { presented, current }
+                if presented == epoch + 7 && current == epoch
+        ));
+        assert_eq!(stale.code(), BROWSER_STALE_LEASE);
+        assert!(state.lease_holder("b1", now).is_some());
+        // A non-holder learns the current epoch instead of a silent success.
+        let not_held = state
+            .release_tab_lease(Some(b), "b1", None, now)
+            .expect_err("b holds nothing");
+        assert!(matches!(
+            not_held,
+            AuthorityError::TabLeaseNotHeld { lease_epoch } if lease_epoch == epoch
+        ));
+        // The holder releases with its epoch.
+        state
+            .release_tab_lease(Some(a), "b1", Some(epoch), now)
+            .unwrap();
+        // Releasing an unleased tab reports the floor epoch; the desktop user releases anyway.
+        assert!(matches!(
+            state.release_tab_lease(Some(a), "b1", None, now),
+            Err(AuthorityError::TabLeaseNotHeld { .. })
+        ));
+        state.claim_tab_lease(a, "b1", now).unwrap();
+        state.release_tab_lease(None, "b1", None, now).unwrap();
+        assert_eq!(state.lease_holder("b1", now), None);
+    }
+
+    /// F3 r2 todo 68: when a controller's last process ends, its open approval cards close
+    /// (as expired) and the tabs it was acting on are free; another controller's card and lease
+    /// stay, and the departed controller keeps its pairing and grants.
+    #[test]
+    fn a_departed_controller_closes_its_cards_and_frees_its_tabs_only() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (gone, _) = paired(&mut state, now);
+        let (stays, _) = paired(&mut state, now);
+        grant(&mut state, gone, &[GrantScope::Interact], now);
+        let gone_card = state
+            .request_origin_grant(gone, "https://gone.test", &[GrantScope::Read], now)
+            .unwrap();
+        let stays_card = state
+            .request_origin_grant(stays, "https://stays.test", &[GrantScope::Read], now)
+            .unwrap();
+        state.claim_tab_lease(gone, "b1", now).unwrap();
+        state.claim_tab_lease(stays, "b2", now).unwrap();
+
+        assert!(state.controller_departed(gone, now));
+
+        let open: Vec<_> = state
+            .pending_approvals(now)
+            .into_iter()
+            .map(|approval| approval.id)
+            .collect();
+        assert_eq!(open, vec![stays_card]);
+        assert_eq!(
+            state.resolution(gone_card, now),
+            Some(ApprovalResolution::Expired)
+        );
+        assert_eq!(state.lease_holder("b1", now), None);
+        assert_eq!(state.lease_holder("b2", now).map(|(id, _)| id), Some(stays));
+        let leased: Vec<_> = state
+            .active_leases(now)
+            .into_iter()
+            .map(|lease| (lease.browser_id, lease.controller_id))
+            .collect();
+        assert_eq!(leased, vec![("b2".to_string(), stays)]);
+        let record = state
+            .controllers()
+            .into_iter()
+            .find(|record| record.id == gone)
+            .expect("the departed controller stays paired");
+        assert!(!record.revoked);
+        assert_eq!(record.grants.len(), 1);
+        // Nothing left to close: a second departure changes nothing.
+        assert!(!state.controller_departed(gone, now));
+    }
+
+    /// F3 r2 todo 68: a requester that stops waiting withdraws exactly its own card; a card the
+    /// user already answered keeps that answer.
+    #[test]
+    fn withdrawing_an_approval_closes_only_an_unanswered_card() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, _) = paired(&mut state, now);
+        let waiting = state
+            .request_origin_grant(id, ORIGIN, &[GrantScope::Read], now)
+            .unwrap();
+        let answered = state
+            .request_origin_grant(id, "https://answered.test", &[GrantScope::Read], now)
+            .unwrap();
+        state
+            .resolve(answered, ApprovalResolution::Deny, now)
+            .unwrap();
+
+        assert!(state.withdraw_approval(waiting, now));
+        assert!(!state.withdraw_approval(answered, now));
+
+        assert!(state.pending_approvals(now).is_empty());
+        assert_eq!(
+            state.resolution(waiting, now),
+            Some(ApprovalResolution::Expired)
+        );
+        assert_eq!(
+            state.resolution(answered, now),
+            Some(ApprovalResolution::Deny)
+        );
+    }
+
+    /// The app chrome shows a tab as controlled only while a lease is live: a lease lapses
+    /// [`TAB_LEASE_TTL`] after the last act, and the next expiry is what the chrome wakes for.
+    #[test]
+    fn active_leases_lapse_with_their_ttl() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, _) = paired(&mut state, now);
+        state.claim_tab_lease(id, "b1", now).unwrap();
+        assert_eq!(state.active_leases(now).len(), 1);
+        assert_eq!(state.next_lease_expiry(now), Some(now + TAB_LEASE_TTL));
+        let later = now + TAB_LEASE_TTL;
+        assert!(state.active_leases(later).is_empty());
+        assert_eq!(state.next_lease_expiry(later), None);
     }
 }

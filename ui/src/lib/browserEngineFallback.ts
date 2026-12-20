@@ -35,3 +35,59 @@ export function onBrowserMediaUnsupported(
 export async function openInSystemEngine(browserId: string): Promise<string> {
   return invoke<string>("cmd_browser_open_in_system_engine", { browserId });
 }
+
+/** Which engine a pinned site opens on; mirrors the backend `BrowserEngine` (camelCase). */
+export type SiteEngine = "system" | "chromium";
+
+/** A site's pinned engine: the host and the engine its tabs open on. */
+export type SiteEnginePin = { host: string; engine: SiteEngine };
+
+export const BROWSER_SITE_ENGINES_CHANGED_EVENT = "browser_site_engines_changed";
+
+/** Every site with a kept engine (codec pins and manual choices), for Settings to list. */
+export function listSiteEnginePins(): Promise<SiteEnginePin[]> {
+  return invoke<Array<[string, SiteEngine]>>("cmd_browser_site_engines_list").then((pairs) =>
+    pairs.map(([host, engine]) => ({ host, engine })),
+  );
+}
+
+/** Forgets a site's pinned engine; the next tab for it opens on the default engine (Chromium). */
+export function forgetSiteEnginePin(host: string): Promise<void> {
+  return invoke<void>("cmd_browser_site_engine_forget", { url: `https://${host}/` });
+}
+
+/** Fires when a pin is kept or forgotten, so the Settings list re-reads. */
+export function onSiteEnginePinsChanged(listener: () => void): Promise<UnlistenFn> {
+  return listen(BROWSER_SITE_ENGINES_CHANGED_EVENT, () => listener());
+}
+
+/** Keeps `engine` for a site (Settings add/change); `site` is a host or an http(s) address. */
+export function setSiteEnginePin(site: string, engine: SiteEngine): Promise<void> {
+  const url = site.includes("://") ? site : `https://${site}/`;
+  return invoke<void>("cmd_browser_site_engine_set", { url, engine });
+}
+
+/** What the pane's engine menu offers for a tab; mirrors the backend `TabEngineChoice`. */
+export type TabEngineChoice = {
+  engine: SiteEngine;
+  /** Popups always stay on the system engine. */
+  popup: boolean;
+  site: string | null;
+  siteEngine: SiteEngine | null;
+  tabEngine: SiteEngine | null;
+};
+
+export function getTabEngineChoice(browserId: string): Promise<TabEngineChoice> {
+  return invoke<TabEngineChoice>("cmd_browser_tab_engine_choice", { browserId });
+}
+
+/** `tab`: this tab only, for the run. `site`: every tab of the page's site, kept on disk. */
+export type EngineSwitchScope = "tab" | "site";
+
+/**
+ * Moves a tab (or its whole site) to `engine` and closes its session; resolves to the page URL.
+ * The caller opens the same tab id again, which the host now puts on `engine`.
+ */
+export function switchTabEngine(browserId: string, engine: SiteEngine, scope: EngineSwitchScope): Promise<string> {
+  return invoke<string>("cmd_browser_switch_engine", { browserId, engine, scope });
+}

@@ -25,6 +25,7 @@ import {
 } from "react";
 
 import { cycleAppearanceTheme, openAppearanceSurface } from "../lib/appearanceCommands";
+import { focusAppWebview } from "../lib/browserTauri";
 import {
   clearThemeDraftPreview,
   setThemeDraftPreview,
@@ -388,7 +389,16 @@ export function CommandPalette({
     if (!open) return;
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     inputRef.current?.focus();
+    // Opened by a chord a page view forwarded (a Chromium engine window or a child webview holds
+    // OS keyboard focus), the field gets no key until the app webview takes the keyboard back.
+    let closed = false;
+    void focusAppWebview()
+      .catch(() => undefined)
+      .then(() => {
+        if (!closed) inputRef.current?.focus();
+      });
     return () => {
+      closed = true;
       clearThemeDraftPreview();
       const opener = openerRef.current;
       openerRef.current = null;

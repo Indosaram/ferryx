@@ -116,6 +116,17 @@ pub enum BrowserCliRequest {
         browser_id: String,
     },
     Identify,
+    /// Extracts the page's content (rendered text, markdown, or serialized DOM), bounded by
+    /// `max_chars`. Sensitive page data: admitted only with a read grant on the tab's origin.
+    #[serde(rename_all = "camelCase")]
+    Read {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        #[serde(default)]
+        format: Option<BrowserReadFormat>,
+        #[serde(default, alias = "max_chars")]
+        max_chars: Option<u32>,
+    },
     #[serde(rename_all = "camelCase")]
     Eval {
         #[serde(alias = "browser_id")]
@@ -345,6 +356,16 @@ pub enum BrowserCliRequest {
         browser_id: String,
         #[serde(default)]
         reason: Option<String>,
+    },
+    /// Explicitly claims or releases the tab's agent lease (the local twin of the remote driver
+    /// lease): acquire returns the lease epoch and TTL; release may fence on that epoch.
+    #[serde(rename_all = "camelCase")]
+    TabLease {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        action: String,
+        #[serde(default, alias = "lease_epoch")]
+        lease_epoch: Option<u64>,
     },
 }
 
@@ -1785,6 +1806,18 @@ fn read_token_file(path: &Path) -> Result<String, BrowserError> {
     Ok(token)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BrowserReadFormat {
+    /// The page's main content distilled to plain text (headings, paragraphs, lists).
+    Text,
+    /// The page's main content distilled to markdown (title, byline, headings, links, lists,
+    /// code, tables).
+    Markdown,
+    /// The serialized DOM (`document.documentElement.outerHTML`).
+    Dom,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum BrowserCliResponse {
@@ -1829,6 +1862,25 @@ pub enum BrowserCliResponse {
     Closed,
     Identified {
         browser: Option<BrowserSessionSummary>,
+    },
+    /// `browser read`: extracted page content in the requested format.
+    #[serde(rename_all = "camelCase")]
+    ReadContent {
+        browser_id: String,
+        url: String,
+        title: String,
+        format: BrowserReadFormat,
+        content: String,
+        truncated: bool,
+        /// The article's author line, when the distiller found one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byline: Option<String>,
+        /// Whether a main article was found (always false for the DOM format).
+        #[serde(default)]
+        distilled: bool,
+        /// Why the content is best-effort (the page has no article); absent for an article.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     Evaluated {
         result: Option<String>,
@@ -1922,6 +1974,18 @@ pub enum BrowserCliResponse {
         browser_id: String,
         handed_off: bool,
         reason: Option<String>,
+    },
+    /// `browser lease acquire`: the claimed lease epoch and its remaining life in milliseconds.
+    #[serde(rename_all = "camelCase")]
+    TabLeaseAcquired {
+        browser_id: String,
+        lease_epoch: u64,
+        expires_in_ms: u64,
+    },
+    /// `browser lease release`: the tab's agent lease ended.
+    #[serde(rename_all = "camelCase")]
+    TabLeaseReleased {
+        browser_id: String,
     },
     Error {
         code: String,
@@ -2556,6 +2620,68 @@ async fn daemon_peer_verified(_stream: &tokio::net::TcpStream) -> bool {
     false
 }
 
+/// Resolves once the peer has closed its side of the connection (or it failed). Bytes it sends
+/// meanwhile are discarded: a held connection carries nothing after its request line.
+async fn peer_gone<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
+    use tokio::io::AsyncBufReadExt;
+    loop {
+        match reader.fill_buf().await {
+            Ok([]) | Err(_) => return,
+            Ok(bytes) => {
+                let read = bytes.len();
+                reader.consume(read);
+            }
+        }
+    }
+}
+
+/// Holds an adapter's presence connection ([`AgentRequest::Presence`]): registers the
+/// controller, answers `present`, and when the adapter's process ends (the connection closes)
+/// tells the authority it departed.
+///
+/// [`AgentRequest::Presence`]: crate::browser::agent::wire::AgentRequest::Presence
+#[cfg(feature = "desktop")]
+async fn serve_agent_presence<R, W, Rt>(
+    app: &AppHandle<Rt>,
+    auth: Option<&ControllerAuth>,
+    reader: &mut R,
+    mut writer: W,
+) -> Result<(), BrowserError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+    Rt: tauri::Runtime,
+{
+    use crate::browser::agent::wire::AgentResponse;
+    use tokio::io::AsyncWriteExt;
+
+    let attended = match auth {
+        Some(auth) => crate::browser::agent::service::attend(auth).await,
+        None => Err(IpcError::from(
+            crate::browser::agent::AuthorityError::PairingRequired,
+        )),
+    };
+    let response = match &attended {
+        Ok(_) => AgentResponse::Present,
+        Err(error) => crate::browser::agent::wire::error(error.clone()),
+    };
+    let mut text = serde_json::to_string(&response)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    text.push('\n');
+    let written = async {
+        writer.write_all(text.as_bytes()).await?;
+        writer.flush().await
+    }
+    .await;
+    if let Ok(controller) = attended {
+        if written.is_ok() {
+            peer_gone(reader).await;
+        }
+        crate::browser::agent::service::depart(app, controller);
+    }
+    written.map_err(|error| BrowserError::Internal(error.to_string()))
+}
+
 /// Serves one accepted browser CLI connection. `daemon_peer` is the accept path's verdict from
 /// [`daemon_peer_verified`]; only a connection it verified may reach the daemon-internal requests.
 #[cfg(feature = "desktop")]
@@ -2621,8 +2747,28 @@ where
                 let auth = extras
                     .as_ref()
                     .and_then(|extras| extras.controller_auth.clone());
-                let response =
-                    crate::browser::agent::wire::execute(&app, auth.as_ref(), agent).await;
+                use crate::browser::agent::wire::AgentRequest;
+                let response = match agent {
+                    AgentRequest::Presence => {
+                        return serve_agent_presence(&app, auth.as_ref(), &mut reader, writer)
+                            .await;
+                    }
+                    // A requester that disconnects while waiting will never read the answer:
+                    // its request ends so the approval card closes (F3 r2, todo 68).
+                    AgentRequest::Await { approval_id } => {
+                        let request = AgentRequest::Await {
+                            approval_id: approval_id.clone(),
+                        };
+                        tokio::select! {
+                            response = crate::browser::agent::wire::execute(&app, auth.as_ref(), request) => response,
+                            () = peer_gone(&mut reader) => {
+                                crate::browser::agent::service::withdraw_approval(&app, &approval_id);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    other => crate::browser::agent::wire::execute(&app, auth.as_ref(), other).await,
+                };
                 let mut text = serde_json::to_string(&response)
                     .map_err(|error| BrowserError::Internal(error.to_string()))?;
                 text.push('\n');
@@ -2664,6 +2810,13 @@ where
                             }
                             let request =
                                 agent::with_resolved_tab(envelope.request, admitted.resolved_tab);
+                            // Admission takes or renews the controller's tab lease and a release
+                            // ends one: the app chrome shows which tabs are being acted on.
+                            let acting = admitted.controller.is_some();
+                            if acting {
+                                agent::announce_lease_changes(&app);
+                            }
+                            let spent = admitted.spent;
                             let execute = async {
                                 match admitted.fence {
                                     Some(fence) => {
@@ -2682,6 +2835,10 @@ where
                                 }
                                 None => execute.await,
                             };
+                            agent::settle_spent_capability(spent, &response);
+                            if acting {
+                                agent::announce_lease_changes(&app);
+                            }
                             agent::filter_response(admitted.listing, &manager, response)
                         }
                     }
@@ -2985,6 +3142,141 @@ pub(crate) async fn browser_text_snapshot<R: tauri::Runtime>(
     })
 }
 
+/// `browser read`: extracts the page's content in the requested format. Text and markdown are
+/// the distilled main content (observe.js `read`), DOM is the serialized document. Runs
+/// on-device in the agent's isolated world on engine tabs and in its own clean realm on webview
+/// tabs, without focusing or showing the tab; admission already required a read grant on the
+/// tab's origin, so this only shapes and bounds the result.
+#[cfg(feature = "desktop")]
+pub(crate) async fn browser_read_content<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    format: Option<BrowserReadFormat>,
+    max_chars: Option<u32>,
+) -> Result<BrowserCliResponse, IpcError> {
+    use crate::browser::agent::{observe, page};
+    let format = format.unwrap_or(BrowserReadFormat::Text);
+    let isolated = page::agent_world_isolated(browser_id);
+    let script = match format {
+        BrowserReadFormat::Text => {
+            observe::read_script(isolated, observe::DistillFormat::Text, max_chars)
+        }
+        BrowserReadFormat::Markdown => {
+            observe::read_script(isolated, observe::DistillFormat::Markdown, max_chars)
+        }
+        BrowserReadFormat::Dom => observe::read_dom_script(max_chars),
+    };
+    let parsed = read_page(app, manager, browser_id, script).await?;
+    Ok(BrowserCliResponse::ReadContent {
+        browser_id: browser_id.to_string(),
+        url: parsed.url,
+        title: parsed.title,
+        format,
+        content: parsed.content,
+        truncated: parsed.truncated,
+        byline: parsed.byline,
+        distilled: parsed.distilled,
+        note: parsed.note,
+    })
+}
+
+/// Runs a read script on the tab and redacts what it returns: credentials the page shows or the
+/// URL holds never leave this function.
+#[cfg(feature = "desktop")]
+async fn read_page<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    script: String,
+) -> Result<crate::browser::agent::observe::ReadResult, IpcError> {
+    use crate::browser::agent::{observe, page, redact};
+    let raw = page::eval_agent(app, manager, browser_id, script).await?;
+    let parsed = observe::parse_read_result(&raw)?;
+    Ok(observe::ReadResult {
+        url: redact::redact_url(&parsed.url),
+        title: redact::redact_text(&parsed.title).into_owned(),
+        content: redact::redact_text(&parsed.content).into_owned(),
+        truncated: parsed.truncated,
+        byline: parsed
+            .byline
+            .map(|byline| redact::redact_text(&byline).into_owned()),
+        distilled: parsed.distilled,
+        note: parsed.note,
+    })
+}
+
+/// The reader view: the tab's main content distilled to markdown on-device by the same observe.js
+/// `read` the agent uses (nothing leaves the machine). It is the user's own action on their own
+/// tab, so no agent grant applies; like every read it runs without focusing or showing the tab
+/// and never changes the page. A page with no article comes back with `distilled: false`.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_browser_reader_read<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: tauri::State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<crate::browser::agent::observe::ReadResult, IpcError> {
+    use crate::browser::agent::{observe, page};
+    let script = observe::read_script(
+        page::agent_world_isolated(&browser_id),
+        observe::DistillFormat::Markdown,
+        Some(observe::MAX_TEXT_CHARS),
+    );
+    read_page(&app, manager.inner(), &browser_id, script).await
+}
+
+/// A lease on a tab the UI holds without a session (restored off screen, or unloaded). The lease
+/// is claimed first, so the session that appears is the caller's to drive; then the tab is
+/// created hidden on its own id with its URL, profile and zoom, as the UI's restore would, and
+/// the UI is told it is live. A create that fails gives the lease back. `create` is
+/// [`create_browser_session`] in the app.
+#[cfg(feature = "desktop")]
+pub(crate) async fn lease_suspended_tab<R, F, Fut>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+    lease_epoch: Option<u64>,
+    create: F,
+) -> BrowserCliResponse
+where
+    R: tauri::Runtime,
+    F: FnOnce(CreateBrowserRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::browser::BrowserState, IpcError>>,
+{
+    use crate::browser::agent::service::execute_tab_lease;
+
+    let acquired = match execute_tab_lease(browser_id, "acquire", lease_epoch) {
+        Ok(response) => response,
+        Err(error) => return error_response(error),
+    };
+    let Some(tab) = manager.suspended_tab(browser_id) else {
+        // It came back on its own meanwhile (the UI showed it).
+        return acquired;
+    };
+    if let Err(error) = create(tab.create_request()).await {
+        // A concurrent restore of the same id (the UI showing the tab) may have won the create.
+        if manager.get_state(browser_id).is_err() {
+            let epoch = match &acquired {
+                BrowserCliResponse::TabLeaseAcquired { lease_epoch, .. } => Some(*lease_epoch),
+                _ => None,
+            };
+            if let Err(release) = execute_tab_lease(browser_id, "release", epoch) {
+                tracing::warn!(browser_id, error = %release.message, "could not give back the lease of a tab that failed to restore");
+            }
+            return error_response(error);
+        }
+    }
+    if let Err(error) = app.emit(
+        crate::browser::guest::BROWSER_SESSION_RESUMED_EVENT,
+        serde_json::json!({ "browserId": browser_id }),
+    ) {
+        // The session is live either way; the UI adopts it when it shows the tab.
+        tracing::warn!(browser_id, error = %error, "could not tell the UI a suspended tab resumed");
+    }
+    acquired
+}
+
 #[cfg(feature = "desktop")]
 async fn execute_request<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -3041,7 +3333,7 @@ async fn execute_request<R: tauri::Runtime>(
             }
         }
         BrowserCliRequest::List => BrowserCliResponse::List {
-            sessions: manager.list_sessions(),
+            sessions: crate::ipc::browser::list_tabs(app, manager).await,
         },
         BrowserCliRequest::Snapshot { browser_id } => {
             match browser_automation_snapshot(app.clone(), manager, browser_id).await {
@@ -3154,6 +3446,22 @@ async fn execute_request<R: tauri::Runtime>(
         }
         BrowserCliRequest::Identify => BrowserCliResponse::Identified {
             browser: identify_browser_session(manager),
+        },
+        BrowserCliRequest::Read {
+            browser_id,
+            format,
+            max_chars,
+        } => match crate::browser::agent::service::execute_read(
+            app,
+            manager,
+            &browser_id,
+            format,
+            max_chars,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => error_response(error),
         },
         BrowserCliRequest::Eval { browser_id, script } => {
             match crate::ipc::browser::eval_browser_session(app, manager, &browser_id, &script)
@@ -3821,6 +4129,31 @@ async fn execute_request<R: tauri::Runtime>(
                 Err(error) => error_response(error.into()),
             }
         }
+        BrowserCliRequest::TabLease {
+            browser_id,
+            action,
+            lease_epoch,
+        } if action == "acquire" && manager.suspended_tab(&browser_id).is_some() => {
+            lease_suspended_tab(app, manager, &browser_id, lease_epoch, |request| {
+                create_browser_session(app, manager, request)
+            })
+            .await
+        }
+        BrowserCliRequest::TabLease {
+            browser_id,
+            action,
+            lease_epoch,
+        } => match manager.get_state(&browser_id) {
+            Ok(_) => match crate::browser::agent::service::execute_tab_lease(
+                &browser_id,
+                &action,
+                lease_epoch,
+            ) {
+                Ok(response) => response,
+                Err(error) => error_response(error),
+            },
+            Err(error) => error_response(error.into()),
+        },
         BrowserCliRequest::OpenFile { path, line, col } => {
             let path_clone = path.clone();
             let validation = crate::ipc::run_blocking(move || {
@@ -3993,10 +4326,161 @@ pub async fn send_agent_request(
     serde_json::from_str(response.trim()).map_err(|error| error.to_string())
 }
 
-#[cfg(unix)]
-async fn connect_browser_endpoint() -> Result<(tokio::net::UnixStream, String), BrowserError> {
+/// The two halves of a registered presence connection; dropping them is the adapter leaving.
+pub(crate) type AgentPresence<S> = (BufReader<tokio::io::ReadHalf<S>>, tokio::io::WriteHalf<S>);
+
+/// Registers `auth`'s process with the app over `stream` ([`AgentRequest::Presence`]) and hands
+/// back the open connection once the app answered `present`.
+///
+/// [`AgentRequest::Presence`]: crate::browser::agent::wire::AgentRequest::Presence
+pub(crate) async fn open_agent_presence<S>(
+    stream: S,
+    token: &str,
+    auth: ControllerAuth,
+) -> Result<AgentPresence<S>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use crate::browser::agent::wire::{AgentRequest, AgentResponse};
+    use tokio::io::AsyncWriteExt;
+
+    let envelope = serde_json::json!({
+        "token": token,
+        "agent": AgentRequest::Presence,
+        "controllerAuth": auth,
+    });
+    let mut line = envelope.to_string();
+    line.push('\n');
+    let (reader, mut writer) = tokio::io::split(stream);
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    writer.flush().await.map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(reader);
+    let answer = match read_limited_line(&mut reader, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        RequestLine::Line(answer) => answer,
+        RequestLine::Eof | RequestLine::TooLarge => {
+            return Err("the app closed the presence connection".into())
+        }
+    };
+    match serde_json::from_str::<AgentResponse>(answer.trim()) {
+        Ok(AgentResponse::Present) => Ok((reader, writer)),
+        Ok(other) => Err(format!("presence was not registered: {other:?}")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// After a failed presence registration or a dropped held connection, the next registration
+/// attempt waits out the [`PresenceRetry`] backoff (its current `delay`). The adapter's own
+/// requests re-arm sooner (see `browser::agent::pipe::SocketTransport`); this bounds how long
+/// a connection dropped with no traffic leaves the app thinking the controller is gone.
+#[derive(Debug)]
+struct PresenceRetry {
+    delay: std::time::Duration,
+}
+
+impl PresenceRetry {
+    /// The test seam can pin the pause; production waits a beat between attempts.
+    fn new() -> Self {
+        Self {
+            delay: presence_retry_pause(),
+        }
+    }
+
+    /// Waits out the current pause, then grows it towards the ceiling so an app that is down
+    /// for a while is retried at a steady, idle rate instead of in a hot loop.
+    async fn wait(&mut self) {
+        let pause = self.delay;
+        tokio::time::sleep(pause).await;
+        self.delay = (self.delay * 2).min(std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(not(test))]
+fn presence_retry_pause() -> std::time::Duration {
+    std::time::Duration::from_secs(5)
+}
+
+/// Tests pin the retry pause per case, so "the adapter registers again" is observed as an
+/// event, not after a fixed production-length sleep.
+#[cfg(test)]
+static PRESENCE_RETRY_TEST_PAUSE: std::sync::Mutex<std::time::Duration> =
+    std::sync::Mutex::new(std::time::Duration::from_millis(50));
+
+#[cfg(test)]
+fn presence_retry_pause() -> std::time::Duration {
+    *PRESENCE_RETRY_TEST_PAUSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Holds this adapter process's presence with the running app until the process ends, so the
+/// app closes the controller's approval requests and frees its tabs when the process ends.
+/// Registration is retried for as long as the adapter lives: a one-shot failure (the app
+/// mid-restart, the endpoint replacing, the listener accepting and dropping) or a held
+/// connection that drops while the adapter keeps running would otherwise depart a controller
+/// that is still here, and the app would clear the leases its requests keep renewing (F3 r3b,
+/// todo 76). An app that does not know presence (older build) or is not running is retried the
+/// same way; the delay keeps that idle.
+pub async fn hold_agent_presence(auth: ControllerAuth) {
+    // The path travels by value so the hold can outlive the frame that spawned it.
     let socket_path = browser_cli_socket_path();
-    let token_path = token_path_for(&socket_path);
+    hold_agent_presence_with(
+        move || {
+            let socket_path = socket_path.clone();
+            async move {
+                connect_browser_endpoint_at(&socket_path)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        },
+        auth,
+    )
+    .await
+}
+
+/// [`hold_agent_presence`] over the connections `connect` opens to the app's endpoint (one per
+/// registration attempt, with the endpoint's transport token).
+async fn hold_agent_presence_with<C, F, S>(mut connect: C, auth: ControllerAuth)
+where
+    C: FnMut() -> F,
+    F: std::future::Future<Output = Result<(S, String), String>>,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut retry = PresenceRetry::new();
+    loop {
+        let held = match connect().await {
+            Ok((stream, token)) => open_agent_presence(stream, &token, auth.clone()).await,
+            Err(error) => Err(error),
+        };
+        match held {
+            Ok((mut reader, _writer)) => peer_gone(&mut reader).await,
+            Err(error) => tracing::debug!(%error, "no presence held with the Ferryx app"),
+        }
+        retry.wait().await;
+    }
+}
+
+async fn connect_browser_endpoint() -> Result<(BrowserEndpointStream, String), BrowserError> {
+    connect_browser_endpoint_at(&browser_cli_socket_path()).await
+}
+
+#[cfg(unix)]
+type BrowserEndpointStream = tokio::net::UnixStream;
+#[cfg(not(unix))]
+type BrowserEndpointStream = tokio::net::TcpStream;
+
+/// Connects to the endpoint served at `socket_path` (a socket on Unix, a port file elsewhere)
+/// and reads its transport token.
+#[cfg(unix)]
+async fn connect_browser_endpoint_at(
+    socket_path: &Path,
+) -> Result<(tokio::net::UnixStream, String), BrowserError> {
+    let token_path = token_path_for(socket_path);
     let token = crate::ipc::run_blocking(move || Ok::<_, IpcError>(read_token_file(&token_path)))
         .await
         .map_err(|e| BrowserError::Internal(e.to_string()))??;
@@ -4009,8 +4493,10 @@ async fn connect_browser_endpoint() -> Result<(tokio::net::UnixStream, String), 
 }
 
 #[cfg(not(unix))]
-async fn connect_browser_endpoint() -> Result<(tokio::net::TcpStream, String), BrowserError> {
-    let port_path = browser_cli_socket_path();
+async fn connect_browser_endpoint_at(
+    port_path: &Path,
+) -> Result<(tokio::net::TcpStream, String), BrowserError> {
+    let port_path = port_path.to_path_buf();
     let token_path = token_path_for(&port_path);
     let port = crate::ipc::run_blocking(move || Ok::<_, IpcError>(read_port_from_file(&port_path)))
         .await
@@ -4567,6 +5053,7 @@ mod tests {
                 visible: true,
                 engine: crate::browser::BrowserEngine::Chromium,
                 zoom_factor: 1.0,
+                suspended: false,
             }],
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -4816,6 +5303,7 @@ mod tests {
             visible: true,
             engine: crate::browser::BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         };
 
         assert_eq!(
@@ -4995,6 +5483,7 @@ mod tests {
             visible: true,
             engine: crate::browser::BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         };
 
         assert_eq!(
@@ -5398,6 +5887,7 @@ mod tests {
             visible: true,
             engine: crate::browser::BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         };
 
         assert_eq!(
@@ -6308,6 +6798,7 @@ mod tests {
             visible: true,
             engine: crate::browser::BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         };
         let summary_json = serde_json::to_string(&summary).unwrap();
         assert!(!summary_json.contains(token));
@@ -8169,5 +8660,365 @@ mod tests {
             panic!("a token holder must not reach the broker fill path: {response:?}");
         };
         assert_eq!(code, "BROWSER_FORBIDDEN", "admission must refuse it");
+    }
+
+    #[test]
+    fn browser_cli_read_request_and_response_serialization() {
+        // The pipe's `read` frame and the CLI's `browser read` command share this wire shape.
+        let request = serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
+            "command": "read",
+            "browserId": "b1",
+            "format": "markdown",
+            "maxChars": 4000,
+        }))
+        .expect("a read request parses");
+        assert_eq!(
+            request,
+            BrowserCliRequest::Read {
+                browser_id: "b1".into(),
+                format: Some(BrowserReadFormat::Markdown),
+                max_chars: Some(4000),
+            }
+        );
+        // Defaults: no format means text, no bound means the observe default.
+        let request = serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
+            "command": "read",
+            "browserId": "b1",
+        }))
+        .expect("a bare read request parses");
+        assert_eq!(
+            request,
+            BrowserCliRequest::Read {
+                browser_id: "b1".into(),
+                format: None,
+                max_chars: None,
+            }
+        );
+        // Malformed: an unknown format never reaches admission.
+        assert!(
+            serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
+                "command": "read",
+                "browserId": "b1",
+                "format": "pdf",
+            }))
+            .is_err()
+        );
+        let response = serde_json::to_value(BrowserCliResponse::ReadContent {
+            browser_id: "b1".into(),
+            url: "https://example.test/article".into(),
+            title: "Example".into(),
+            format: BrowserReadFormat::Markdown,
+            content: "# Example".into(),
+            truncated: false,
+            byline: Some("By Ada".into()),
+            distilled: true,
+            note: None,
+        })
+        .expect("response serializes");
+        assert_eq!(response["type"], "readContent");
+        assert_eq!(response["format"], "markdown");
+        assert_eq!(response["content"], "# Example");
+        assert_eq!(response["byline"], "By Ada");
+        assert_eq!(response["distilled"], true);
+        assert!(response.get("note").is_none(), "an article carries no note");
+        // A page with no article is content plus a note, never an error response.
+        let best_effort = serde_json::to_value(BrowserCliResponse::ReadContent {
+            browser_id: "b1".into(),
+            url: "https://example.test/app".into(),
+            title: "App".into(),
+            format: BrowserReadFormat::Text,
+            content: "Dashboard".into(),
+            truncated: false,
+            byline: None,
+            distilled: false,
+            note: Some("no main article was found".into()),
+        })
+        .expect("response serializes");
+        assert_eq!(best_effort["type"], "readContent");
+        assert_eq!(best_effort["distilled"], false);
+        assert_eq!(best_effort["note"], "no main article was found");
+        // An older reply without the distiller fields still parses.
+        let old: BrowserCliResponse = serde_json::from_value(serde_json::json!({
+            "type": "readContent", "browserId": "b1", "url": "u", "title": "t",
+            "format": "dom", "content": "<html></html>", "truncated": false,
+        }))
+        .expect("an older read reply parses");
+        assert!(matches!(
+            old,
+            BrowserCliResponse::ReadContent {
+                distilled: false,
+                note: None,
+                ..
+            }
+        ));
+    }
+
+    /// F3 r2 todo 68: a controller's approval card closes when its requester goes away. An
+    /// `await` connection that closes withdraws the card it was waiting on, and when the
+    /// controller's last presence connection (held by `ferryx browser mcp|pipe|repl` for its
+    /// lifetime) closes, its remaining cards close too. Before, both stayed until the 60 s TTL.
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn a_requester_that_goes_away_closes_its_approval_cards() {
+        use crate::browser::agent::service::{with_state_for_test, BROWSER_AGENT_APPROVALS_EVENT};
+        use crate::browser::agent::{ApprovalId, ApprovalResolution, ControllerId, GrantScope};
+        use tauri::Listener;
+        use tokio::io::AsyncWriteExt;
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+        app.listen_any(BROWSER_AGENT_APPROVALS_EVENT, move |_| {
+            let _ = changed.send(());
+        });
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = temp_dir.path().join("browser.sock");
+        start_browser_cli_server_for_test(
+            app.handle().clone(),
+            Arc::new(BrowserManager::new()),
+            &endpoint,
+        )
+        .expect("start browser CLI server");
+
+        let now = std::time::Instant::now();
+        let id = ControllerId::generate();
+        let (awaited, held) = with_state_for_test(|state| {
+            let pairing = state
+                .request_pairing(id, "requester-gone", SECRET, now)
+                .expect("pairing request");
+            state
+                .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                .expect("pairing approved");
+            let card = |state: &mut crate::browser::agent::authority::AuthorityState,
+                        origin: &str| {
+                state
+                    .request_origin_grant(id, origin, &[GrantScope::Read], now)
+                    .expect("grant request")
+            };
+            (
+                card(state, "https://awaited.test"),
+                card(state, "https://held.test"),
+            )
+        });
+        let open = |card: ApprovalId| {
+            with_state_for_test(|state| {
+                state
+                    .pending_approvals(std::time::Instant::now())
+                    .iter()
+                    .any(|pending| pending.id == card)
+            })
+        };
+        let auth = ControllerAuth {
+            id: id.to_string(),
+            secret: SECRET.into(),
+        };
+        // Waits (bounded) for approval-list changes until `closed` holds; events of other
+        // tests' leases may arrive too, so each one only prompts a re-check.
+        async fn until(
+            changes: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+            closed: impl Fn() -> bool,
+        ) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !closed() {
+                    changes.recv().await.expect("approval events flow");
+                }
+            })
+            .await
+            .expect("the card closed without waiting for its TTL");
+        }
+
+        // The presence connection of a running adapter.
+        let (stream, token) = connect_browser_endpoint_at(&endpoint)
+            .await
+            .expect("connect presence");
+        let presence = open_agent_presence(stream, &token, auth.clone())
+            .await
+            .expect("presence registered");
+        let live = || async {
+            crate::browser::agent::service::controller_summary(&auth)
+                .await
+                .expect("own summary")[0]
+                .live
+        };
+        assert!(live().await, "a controller holding presence is live");
+
+        // A requester sends `await` and goes away before the user answers.
+        let (mut stream, token) = connect_browser_endpoint_at(&endpoint)
+            .await
+            .expect("connect await");
+        let mut line = serde_json::json!({
+            "token": token,
+            "agent": { "op": "await", "approvalId": awaited.to_string() },
+            "controllerAuth": auth,
+        })
+        .to_string();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).await.expect("send await");
+        stream.flush().await.expect("flush await");
+        drop(stream);
+        until(&mut changes, || !open(awaited)).await;
+        assert!(
+            open(held),
+            "only the awaited card closes while the adapter runs"
+        );
+
+        // The adapter process ends: its other card closes too.
+        drop(presence);
+        until(&mut changes, || !open(held)).await;
+        assert!(
+            !live().await,
+            "a controller whose process ended is not live"
+        );
+        let paired = with_state_for_test(|state| {
+            state
+                .controllers()
+                .into_iter()
+                .any(|record| record.id == id && !record.revoked)
+        });
+        assert!(paired, "leaving keeps the pairing");
+    }
+
+    /// F3 r3b todo 76: the app must not learn "the controller is gone" while its adapter
+    /// process is still alive. `hold_agent_presence` registers presence and keeps registering
+    /// it: a held connection that drops (the app restarted, its accept loop died) and a
+    /// registration that fails while the app is down are each followed by another
+    /// registration, not by silence for the rest of the adapter's lifetime. Before, one lost
+    /// registration departed the controller and freed the leases its requests kept renewing.
+    ///
+    /// The holder runs against the real endpoint, but each of its registration attempts goes
+    /// through a connector the test answers: the test decides whether the attempt reaches the
+    /// app or fails, and can sever a connection it let through. A holder that gives up after a
+    /// lost registration never asks for another connection, which fails the test at once.
+    #[cfg(feature = "desktop")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_presence_reregisters_while_the_adapter_lives() {
+        use crate::browser::agent::service::with_state_for_test;
+        use crate::browser::agent::{ApprovalResolution, ControllerId};
+        use tokio::sync::{mpsc, oneshot};
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = temp_dir.path().join("browser.sock");
+        start_browser_cli_server_for_test(
+            app.handle().clone(),
+            Arc::new(BrowserManager::new()),
+            &endpoint,
+        )
+        .expect("start browser CLI server");
+
+        let now = std::time::Instant::now();
+        let id = ControllerId::generate();
+        with_state_for_test(|state| {
+            let pairing = state
+                .request_pairing(id, "presence-retry", SECRET, now)
+                .expect("pairing request");
+            state
+                .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                .expect("pairing approved");
+        });
+        let auth = ControllerAuth {
+            id: id.to_string(),
+            secret: SECRET.into(),
+        };
+        // Waits (bounded) until the controller's live flag becomes `want`; polls the flag
+        // itself so no fixed sleep stands in for the event. Every flip below happens while the
+        // holder is parked in the connector, so the awaited state cannot be overtaken.
+        async fn until_live(auth: &ControllerAuth, want: bool) {
+            let live = || async {
+                crate::browser::agent::service::controller_summary(auth)
+                    .await
+                    .expect("own summary")[0]
+                    .live
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while live().await != want {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the live flag never became {want}"));
+        }
+
+        // How the test answers one registration attempt.
+        enum Attempt {
+            /// Nothing listens (the app is down or restarting).
+            Fail,
+            /// Reach the app through a relay that drops both sides when `sever` fires.
+            Connect { sever: oneshot::Receiver<()> },
+        }
+        // One registration attempt: asks the test how to answer it, then fails or connects.
+        async fn attempt(
+            attempts: mpsc::UnboundedSender<oneshot::Sender<Attempt>>,
+            endpoint: std::path::PathBuf,
+        ) -> Result<(tokio::io::DuplexStream, String), String> {
+            let (decide, decision) = oneshot::channel();
+            if attempts.send(decide).is_err() {
+                return Err("the test is over".into());
+            }
+            let sever = match decision.await {
+                Ok(Attempt::Connect { sever }) => sever,
+                Ok(Attempt::Fail) => return Err("the Ferryx app is not running".into()),
+                Err(_) => return Err("the test is over".into()),
+            };
+            let (mut app_side, token) = connect_browser_endpoint_at(&endpoint)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (holder_side, mut relay_side) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut app_side, &mut relay_side) => {}
+                    _ = sever => {}
+                }
+            });
+            Ok((holder_side, token))
+        }
+        let (attempts_tx, mut attempts) = mpsc::unbounded_channel();
+        let connect = {
+            let endpoint = endpoint.clone();
+            move || attempt(attempts_tx.clone(), endpoint.clone())
+        };
+        // The next registration attempt the holder makes; a holder that stopped registering
+        // drops the connector, which ends the stream of attempts.
+        async fn next_attempt(
+            attempts: &mut mpsc::UnboundedReceiver<oneshot::Sender<Attempt>>,
+        ) -> oneshot::Sender<Attempt> {
+            tokio::time::timeout(std::time::Duration::from_secs(10), attempts.recv())
+                .await
+                .expect("the holder asked for a connection in time")
+                .expect("the holder stopped registering while the adapter lives")
+        }
+
+        // The holder runs as the adapter runs it and registers with the app.
+        let holder = tokio::spawn(hold_agent_presence_with(connect, auth.clone()));
+        let (sever_first, severed_first) = oneshot::channel();
+        let first = next_attempt(&mut attempts).await;
+        let sent = first.send(Attempt::Connect {
+            sever: severed_first,
+        });
+        assert!(sent.is_ok(), "the holder waits for the first answer");
+        until_live(&auth, true).await;
+
+        // The held connection drops while the adapter lives: the app departs the controller.
+        sever_first.send(()).expect("the relay is running");
+        until_live(&auth, false).await;
+
+        // The holder registers again. The app is still down for that attempt, so the
+        // registration fails; the holder keeps trying and the next attempt reaches the app.
+        let failed = next_attempt(&mut attempts).await;
+        assert!(failed.send(Attempt::Fail).is_ok(), "the holder waits");
+        let (_sever_last, severed_last) = oneshot::channel();
+        let last = next_attempt(&mut attempts).await;
+        let sent = last.send(Attempt::Connect {
+            sever: severed_last,
+        });
+        assert!(sent.is_ok(), "the holder waits for the last answer");
+        until_live(&auth, true).await;
+        holder.abort();
+        let _ = holder.await;
     }
 }

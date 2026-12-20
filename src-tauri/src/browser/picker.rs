@@ -92,6 +92,7 @@ pub fn element_pick_to_design_snapshot(pick: &ElementPick, png: &[u8]) -> Design
         screenshot_png_base64: base64::engine::general_purpose::STANDARD.encode(png),
         outer_html: pick.outer_html.clone(),
         css: pick.css.clone(),
+        element_ref: None,
         dom_elements: vec![DomElementBox {
             id: String::new(),
             tag,

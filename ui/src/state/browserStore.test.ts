@@ -355,6 +355,22 @@ describe("browserStore", () => {
       expect(Object.keys(fromTampered.getState().tabs)).toEqual(["public"]);
     });
 
+    // F3 r2 todo 68: the mark says an agent is acting on the tab now; whoever acted before a
+    // restart is gone, so neither this build's blob nor an older build's restores it.
+    it("never persists or restores the agent-controlled mark", () => {
+      store.upsertTab({ browserId: "acted", url: "https://acted.test", agentControlled: true });
+      expect(store.getState().tabs.acted.agentControlled).toBe(true);
+
+      const raw = storage.getItem(BROWSER_STORE_STORAGE_KEY) ?? "";
+      expect(raw).not.toContain("agentControlled");
+      expect(createTestStore(storage).getState().tabs.acted.agentControlled).toBe(false);
+
+      const older = JSON.parse(raw) as { tabs: Array<Record<string, unknown>> };
+      for (const tab of older.tabs) tab.agentControlled = true;
+      storage.setItem(BROWSER_STORE_STORAGE_KEY, JSON.stringify(older));
+      expect(createTestStore(storage).getState().tabs.acted.agentControlled).toBe(false);
+    });
+
     it("restores persisted Spaces, folders, MRU and splits across a reload", () => {
       const space = store.createSpace({ name: "Work", color: "#334455" });
       if (!space.ok) throw new Error("space create failed");

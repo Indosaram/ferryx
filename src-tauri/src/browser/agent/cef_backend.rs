@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+use ferryx_browser_engine_protocol::ELEMENT_PICK_BINDING;
 use serde_json::{json, Value};
 
 use super::service::recheck_act;
@@ -95,6 +96,67 @@ pub async fn eval_isolated(browser_id: &str, script: &str) -> Result<String, Bro
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Gives the element picker's `pickReady` post a channel in the agent's isolated world: the
+/// [`ELEMENT_PICK_BINDING`] Ferryx added to that world only, so page script can neither call it
+/// nor forge a pick. Runs before [`crate::browser::bridge::picker_arm_script`], which posts
+/// through `__ferryxWorld`.
+fn pick_channel_script() -> String {
+    format!(
+        r#"(() => {{
+  const bind = globalThis.{ELEMENT_PICK_BINDING};
+  if (typeof bind !== 'function') throw new Error('the element pick binding is not installed in this world');
+  const api = globalThis.__ferryxWorld || (globalThis.__ferryxWorld = {{}});
+  api.post = (message) => {{
+    if (!message || message.kind !== 'pickReady') return false;
+    bind(String(message.token));
+    return true;
+  }};
+}})();"#
+    )
+}
+
+/// Arms Ferryx's element picker in the tab: the user's next click on the page picks an element,
+/// and the engine reports it as a call of [`ELEMENT_PICK_BINDING`] carrying `token`. The picker
+/// runs in the agent's isolated world, so the picked element gets a ref from the same store an
+/// observe uses ([`read_element_pick`]).
+pub async fn arm_element_pick(browser_id: &str, token: &str) -> Result<(), BrowserError> {
+    call(
+        browser_id,
+        "Runtime.addBinding",
+        json!({ "name": ELEMENT_PICK_BINDING, "executionContextName": WORLD_NAME }),
+    )
+    .await?;
+    let script = format!(
+        "{}\n{}",
+        pick_channel_script(),
+        crate::browser::bridge::picker_arm_script(token)
+    );
+    eval_isolated(browser_id, &script).await.map(|_| ())
+}
+
+/// Removes the picker's listeners and outline and drops its pick.
+pub async fn disarm_element_pick(browser_id: &str) -> Result<(), BrowserError> {
+    eval_isolated(browser_id, crate::browser::bridge::PICKER_DISARM_SCRIPT)
+        .await
+        .map(|_| ())
+}
+
+/// The armed picker's pick (the JSON `PICKER_READ_SCRIPT` reads) and the picked element's ref.
+pub async fn read_element_pick(browser_id: &str) -> Result<(String, String), BrowserError> {
+    let pick = eval_isolated(browser_id, crate::browser::bridge::PICKER_READ_SCRIPT).await?;
+    let reference =
+        observe::parse_pick_ref(&eval_isolated(browser_id, &observe::pick_ref_script()).await?)?;
+    Ok((pick, reference))
+}
+
+/// The token of a pick call: the payload of the engine's forwarded `Runtime.bindingCalled` for
+/// [`ELEMENT_PICK_BINDING`], or `None` for any other binding.
+pub fn picked_token(params: &Value) -> Option<&str> {
+    (params.get("name")?.as_str()? == ELEMENT_PICK_BINDING)
+        .then(|| params.get("payload")?.as_str())
+        .flatten()
 }
 
 /// A CDP event the tab's engine forwarded (child sessions, network log, drag data).
@@ -401,6 +463,38 @@ async fn arm_dialogs_for_agent_at(
     armed
 }
 
+/// Whether the tab is on screen for an act. The approval card hides the engine tabs while it is
+/// up, and a requester hears the answer before the closing card has shown them again: within
+/// [`service::APPROVAL_RESHOW_GRACE`] of an answer, an act on a hidden tab waits for it to come
+/// back (F3 r2, todo 69: the screenshot right after Approve answered `tab_hidden` on a tab the
+/// user saw). Otherwise a hidden tab is hidden at once.
+///
+/// [`service::APPROVAL_RESHOW_GRACE`]: super::service::APPROVAL_RESHOW_GRACE
+async fn on_screen(browser_id: &str) -> bool {
+    if !cef_engine::is_hidden(browser_id) {
+        return true;
+    }
+    match super::service::approval_reshow_left(std::time::Instant::now()) {
+        Some(left) => cef_engine::wait_shown(browser_id, left).await,
+        None => false,
+    }
+}
+
+/// Whether the tab is hidden, checked before a trusted click or key: on a hidden tab whose
+/// current document never painted (loaded or navigated while hidden) Chromium drops the input
+/// while answering every `Input.dispatch*` call, so that act is the typed `tab_hidden` refusal
+/// before any input is sent (Windows GUI QA r5, todo 35; the WebView2 dispatch applies the
+/// same [`cdp::paint_gate`]). A painted hidden tab and a visible tab take the input; a visible
+/// tab is not probed. A probe call that fails returns its own error, and no input is sent.
+pub(super) async fn trusted_input_gate(browser_id: &str) -> Result<bool, BrowserError> {
+    let hidden = !on_screen(browser_id).await;
+    if hidden {
+        let answer = call(browser_id, "Runtime.evaluate", cdp::paint_probe_params()).await?;
+        cdp::paint_gate(cdp::painted(&answer))?;
+    }
+    Ok(hidden)
+}
+
 /// Runs an element action addressed by ref. Clicks are trusted mouse input at the element's
 /// center when nothing covers it; typing focuses the element and inserts the text as trusted
 /// input; everything else (and a covered click) runs the page-side action.
@@ -428,7 +522,9 @@ pub async fn act_element(
         let raw =
             eval_isolated(browser_id, &observe::point_script(reference, expect, true)).await?;
         if let Some((x, y)) = observe::parse_point(&raw)? {
-            for event in cdp::mouse_click_events(x, y, clicks) {
+            recheck_act(browser_id)?;
+            let hidden = trusted_input_gate(browser_id).await?;
+            for event in cdp::click_events(x, y, clicks, hidden) {
                 recheck_act(browser_id)?;
                 call(browser_id, "Input.dispatchMouseEvent", event).await?;
             }
@@ -469,6 +565,8 @@ pub async fn act(browser_id: &str, action: &BrowserAutomationAction) -> Result<b
     match action {
         BrowserAutomationAction::Keypress { key } => {
             let keypress = crate::ipc::browser::parse_keypress(key)?;
+            recheck_act(browser_id)?;
+            trusted_input_gate(browser_id).await?;
             for event in cdp::key_events(&keypress) {
                 recheck_act(browser_id)?;
                 call(browser_id, "Input.dispatchKeyEvent", event).await?;
@@ -493,8 +591,17 @@ pub async fn act(browser_id: &str, action: &BrowserAutomationAction) -> Result<b
     }
 }
 
-/// A PNG of the tab's visible page.
+/// A PNG of the tab's visible page. A hidden tab is the typed `tab_hidden` refusal at once, on
+/// every OS: Chromium paints nothing for it (windowed or off screen), so `Page.captureScreenshot`
+/// would wait out the full timeout and fail untyped (task-30, Windows GUI QA r3), and showing
+/// the tab to capture it would put it over the one the user sees. The WebView2 capture refuses
+/// a hidden controller the same way (`agent::platform::windows::capture_gate`).
 pub async fn capture(browser_id: &str) -> Result<BrowserSnapshot, BrowserError> {
+    if !on_screen(browser_id).await {
+        return Err(BrowserError::AutomationUnsupported(
+            super::limits::AutomationLimit::TabHidden,
+        ));
+    }
     let result = cef_engine::devtools(
         browser_id,
         "Page.captureScreenshot",
@@ -598,6 +705,7 @@ pub async fn native_input(
         N::Key { key } => {
             let parsed = crate::ipc::browser::parse_keypress(key)?;
             recheck_act(browser_id)?;
+            trusted_input_gate(browser_id).await?;
             for event in cdp::key_events(&parsed) {
                 call(browser_id, "Input.dispatchKeyEvent", event).await?;
             }
@@ -625,7 +733,8 @@ pub async fn native_input(
             }
             let count = click_count.unwrap_or(1).clamp(1, 3);
             recheck_act(browser_id)?;
-            for event in cdp::mouse_click_events(x, y, count) {
+            let hidden = trusted_input_gate(browser_id).await?;
+            for event in cdp::click_events(x, y, count, hidden) {
                 call(browser_id, "Input.dispatchMouseEvent", event).await?;
             }
             Ok(())
@@ -660,7 +769,7 @@ mod tests {
 
     use serde_json::{json, Value};
 
-    use super::super::fake_cdp::{evaluated, op_of, world, FakeCdp, Reply};
+    use super::super::fake_cdp::{evaluated, op_of, paint_probe, world, FakeCdp, Reply};
     use super::*;
 
     const SAVE: &str = "button\nbutton\nSave";
@@ -865,6 +974,8 @@ mod tests {
                 }
             })
         });
+        // A tab on screen keeps the hover move (the stand-in registers its tabs hidden).
+        assert!(cef_engine::set_visible(&cdp.tab, true));
         act_element(&cdp.tab, &click("d1.1"), SAVE).await.unwrap();
         let expressions = cdp.expressions();
         assert_eq!(
@@ -889,6 +1000,7 @@ mod tests {
                 evaluated(json!({ "ok": true, "point": { "x": 1.0, "y": 2.0 } }))
             })
         });
+        assert!(cef_engine::set_visible(&double.tab, true));
         act_element(
             &double.tab,
             &BrowserAutomationAction::Dblclick {
@@ -905,6 +1017,186 @@ mod tests {
             .map(|(_, params)| params)
             .collect();
         assert_eq!(mouse, cdp::mouse_click_events(1.0, 2.0, 2));
+    }
+
+    #[tokio::test]
+    async fn a_hidden_tab_click_commits_as_press_and_release_without_the_stalling_hover_move() {
+        // Windows GUI QA r4 (todo 33): a hidden engine tab answered the hover move only after
+        // Chromium's ~5 s input-ack timeout, so every hidden click failed untyped after 5 s and
+        // never pressed. The stand-in never answers a move; the click must still commit. Its
+        // document has painted (todo 35's gate admits it), so the input goes out.
+        use crate::ipc::browser_cli::BrowserNativeInputAction as N;
+        let cdp = FakeCdp::start("click-hidden", |method, params| {
+            world(method, 3)
+                .or_else(|| paint_probe(params, 2))
+                .unwrap_or_else(|| match method {
+                    "Runtime.evaluate" => {
+                        evaluated(json!({ "ok": true, "point": { "x": 40.5, "y": 12.0 } }))
+                    }
+                    "Input.dispatchMouseEvent" if params["type"] == "mouseMoved" => Reply::Silent,
+                    _ => Reply::Ok(json!({})),
+                })
+        });
+        assert!(cef_engine::set_visible(&cdp.tab, false));
+        act_element(&cdp.tab, &click("d1.1"), SAVE)
+            .await
+            .expect("a hidden tab's click commits");
+        native_input(
+            &cdp.tab,
+            &N::Click {
+                x: serde_json::Number::from(40),
+                y: serde_json::Number::from(60),
+                click_count: Some(2),
+            },
+        )
+        .await
+        .expect("a hidden tab's native click commits");
+        assert!(act(
+            &cdp.tab,
+            &BrowserAutomationAction::Keypress {
+                key: "Enter".into()
+            }
+        )
+        .await
+        .expect("a painted hidden tab's key commits"));
+        let kinds: Vec<String> = cdp
+            .calls()
+            .into_iter()
+            .filter(|(method, _)| method == "Input.dispatchMouseEvent")
+            .map(|(_, params)| params["type"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "mousePressed",
+                "mouseReleased",
+                "mousePressed",
+                "mouseReleased",
+                "mousePressed",
+                "mouseReleased"
+            ]
+        );
+        assert_eq!(
+            cdp.methods()
+                .iter()
+                .filter(|method| *method == "Input.dispatchKeyEvent")
+                .count(),
+            2
+        );
+        // Each act read the paint timing once, before its first input.
+        let probes: Vec<usize> = cdp
+            .calls()
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, params))| params["expression"] == cdp::PAINT_PROBE)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(probes.len(), 3);
+        let first_input = cdp
+            .methods()
+            .iter()
+            .position(|method| method.starts_with("Input."))
+            .expect("input sent");
+        assert!(probes[0] < first_input);
+    }
+
+    #[tokio::test]
+    async fn a_hidden_tab_that_never_painted_refuses_clicks_and_keys_typed_before_any_input() {
+        // Windows GUI QA r5 (todo 35): on a hidden engine tab whose document loaded while hidden
+        // (no paint entries) every Input call was answered, the act reported `dispatched:true`
+        // and Chromium dropped the click or key. The stand-in reports zero paint entries: every
+        // trusted click and key is the typed `tab_hidden` refusal and no Input call goes out.
+        use super::super::limits::AutomationLimit;
+        use crate::ipc::browser_cli::BrowserNativeInputAction as N;
+        let cdp = FakeCdp::start("never-painted", |method, params| {
+            world(method, 5)
+                .or_else(|| paint_probe(params, 0))
+                .unwrap_or_else(|| match (method, op_of(params)) {
+                    ("Runtime.evaluate", "point") => {
+                        evaluated(json!({ "ok": true, "point": { "x": 40.5, "y": 12.0 } }))
+                    }
+                    ("Runtime.evaluate", _) => evaluated(json!({ "ok": true })),
+                    _ => Reply::Ok(json!({})),
+                })
+        });
+        assert!(cef_engine::set_visible(&cdp.tab, false));
+        let refused = || BrowserError::AutomationUnsupported(AutomationLimit::TabHidden);
+        let enter = || BrowserAutomationAction::Keypress {
+            key: "Enter".into(),
+        };
+        let native_click = N::Click {
+            x: serde_json::Number::from(40),
+            y: serde_json::Number::from(60),
+            click_count: Some(1),
+        };
+
+        assert_eq!(
+            act_element(&cdp.tab, &click("d1.1"), SAVE).await,
+            Err(refused())
+        );
+        assert_eq!(native_input(&cdp.tab, &native_click).await, Err(refused()));
+        assert_eq!(act(&cdp.tab, &enter()).await, Err(refused()));
+        assert_eq!(
+            native_input(&cdp.tab, &N::Key { key: "Tab".into() }).await,
+            Err(refused())
+        );
+        let ipc = IpcError::from(refused());
+        assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+        assert_eq!(ipc.details, Some(json!({ "reason": "tab_hidden" })));
+        assert_eq!(
+            cdp.expressions()
+                .iter()
+                .filter(|expression| *expression == cdp::PAINT_PROBE)
+                .count(),
+            4,
+            "each act read the paint timing"
+        );
+        assert!(
+            !cdp.methods()
+                .iter()
+                .any(|method| method.starts_with("Input.")),
+            "no input reaches a document that would drop it: {:?}",
+            cdp.methods()
+        );
+
+        // Text insertion is not suppressed on an unpainted document (measured), so it still
+        // lands, without a paint probe.
+        assert!(act(
+            &cdp.tab,
+            &BrowserAutomationAction::Type {
+                reference: None,
+                text: "typed".into()
+            }
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            cdp.calls()
+                .into_iter()
+                .filter(|(method, _)| method.starts_with("Input."))
+                .collect::<Vec<_>>(),
+            [("Input.insertText".to_string(), json!({ "text": "typed" }))]
+        );
+
+        // A visible tab is never probed: its click goes out as move, press and release.
+        assert!(cef_engine::set_visible(&cdp.tab, true));
+        native_input(&cdp.tab, &native_click)
+            .await
+            .expect("a visible tab's click commits");
+        assert_eq!(
+            cdp.expressions()
+                .iter()
+                .filter(|expression| *expression == cdp::PAINT_PROBE)
+                .count(),
+            4
+        );
+        assert_eq!(
+            cdp.methods()
+                .iter()
+                .filter(|method| *method == "Input.dispatchMouseEvent")
+                .count(),
+            3
+        );
     }
 
     #[tokio::test]
@@ -1139,6 +1431,7 @@ mod tests {
                 _ => Reply::Ok(json!({})),
             })
         });
+        assert!(cef_engine::set_visible(&cdp.tab, true));
         assert!(act(
             &cdp.tab,
             &BrowserAutomationAction::Keypress {
@@ -1210,6 +1503,9 @@ mod tests {
             );
             Reply::Ok(json!({ "data": data }))
         });
+        // A tab on screen (the stand-in registers its tabs hidden, as an open of a background
+        // tab does).
+        assert!(cef_engine::set_visible(&cdp.tab, true));
         let source = EngineSnapshotSource {
             browser_id: &cdp.tab,
         };
@@ -1227,6 +1523,7 @@ mod tests {
         let broken = FakeCdp::start("capture-broken", |_, _| {
             Reply::Ok(json!({ "data": "aGVsbG8=" }))
         });
+        assert!(cef_engine::set_visible(&broken.tab, true));
         let error = EngineSnapshotSource {
             browser_id: &broken.tab,
         }
@@ -1237,6 +1534,58 @@ mod tests {
             error.code,
             crate::ipc::error::IpcErrorCode::BrowserAutomationFailed
         );
+    }
+
+    #[tokio::test]
+    async fn a_hidden_tab_capture_is_the_typed_tab_hidden_refusal_and_sends_nothing() {
+        // Chromium paints nothing for a hidden tab, so the engine never answers
+        // Page.captureScreenshot (Windows GUI QA r3: 15 s, then an untyped failure). The
+        // capture is refused with the same typed code as a hidden WebView2, before any call.
+        let cdp = FakeCdp::start("capture-hidden", |_, _| Reply::Silent);
+        assert!(cef_engine::set_visible(&cdp.tab, false));
+        let error = capture(&cdp.tab).await.expect_err("hidden tab");
+        assert_eq!(
+            error,
+            BrowserError::AutomationUnsupported(super::super::limits::AutomationLimit::TabHidden)
+        );
+        let ipc = IpcError::from(error);
+        assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+        assert_eq!(ipc.details, Some(json!({ "reason": "tab_hidden" })));
+        assert!(cdp.methods().is_empty(), "no CDP call for a hidden tab");
+
+        // A tab on screen is captured: the call goes out.
+        let shown = FakeCdp::start("capture-shown", |_, _| Reply::Ok(json!({ "data": "" })));
+        assert!(cef_engine::set_visible(&shown.tab, true));
+        let _ = capture(&shown.tab).await;
+        assert_eq!(shown.methods(), ["Page.captureScreenshot"]);
+    }
+
+    /// F3 r2 todo 69: the approval card hides the engine tabs while it is up, and the requester
+    /// hears Approve before the closing card shows them again. A capture right after an answer
+    /// waits for the tab to come back instead of answering `tab_hidden`.
+    #[tokio::test]
+    async fn a_capture_right_after_an_approval_waits_for_the_tab_the_card_hid() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let cdp = FakeCdp::start("capture-after-approval", |_, _| {
+            Reply::Ok(json!({ "data": "" }))
+        });
+        assert!(cef_engine::set_visible(&cdp.tab, false));
+        super::super::service::note_approval_answered(std::time::Instant::now());
+
+        let mut capturing = Box::pin(capture(&cdp.tab));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(capturing.as_mut().poll(&mut cx), Poll::Pending),
+            "the capture waits while the card still hides the tab"
+        );
+        assert!(cdp.methods().is_empty(), "nothing is sent to a hidden tab");
+
+        // The card closed: the pane shows the tab again, and the capture goes out.
+        assert!(cef_engine::set_visible(&cdp.tab, true));
+        let _ = capturing.await;
+        assert_eq!(cdp.methods(), ["Page.captureScreenshot"]);
     }
 
     #[tokio::test]
@@ -1372,6 +1721,7 @@ mod tests {
                 _ => Reply::Ok(json!({})),
             })
         });
+        assert!(cef_engine::set_visible(&cdp.tab, true));
         native_input(&cdp.tab, &N::Key { key: "Tab".into() })
             .await
             .expect("key");

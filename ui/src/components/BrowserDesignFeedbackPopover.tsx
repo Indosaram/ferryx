@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import type { BrowserDesignSnapshot, DesignFeedbackTarget } from "../lib/browserTauri";
+import { useEffect, useRef, useState } from "react";
+import { focusAppWebview, type BrowserDesignSnapshot, type DesignFeedbackTarget } from "../lib/browserTauri";
 
 export interface BrowserDesignFeedbackPopoverProps {
   snapshot: BrowserDesignSnapshot;
@@ -20,6 +20,31 @@ export function BrowserDesignFeedbackPopover({
 }: BrowserDesignFeedbackPopoverProps) {
   const [memo, setMemo] = useState("");
   const [targetSessionId, setTargetSessionId] = useState(targets[0]?.sessionId ?? "");
+  const memoRef = useRef<HTMLTextAreaElement>(null);
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
+  // The pick that opened the panel was a click in the page view, which keeps OS keyboard focus
+  // (a Chromium engine window is another app's window on macOS): the note takes no typing until
+  // the app webview takes the keyboard back. Escape cancels, as on the history popover.
+  useEffect(() => {
+    memoRef.current?.focus();
+    let open = true;
+    void focusAppWebview()
+      .catch(() => undefined)
+      .then(() => {
+        if (open) memoRef.current?.focus();
+      });
+    const cancelOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      onCancelRef.current();
+    };
+    document.addEventListener("keydown", cancelOnEscape);
+    return () => {
+      open = false;
+      document.removeEventListener("keydown", cancelOnEscape);
+    };
+  }, []);
   // Targets follow the workspace's live sessions; a selection that left the list must not keep
   // addressing a session that can no longer receive the feedback.
   useEffect(() => {
@@ -28,13 +53,23 @@ export function BrowserDesignFeedbackPopover({
     }
   }, [targets, targetSessionId]);
   const first = snapshot.dom_elements[0];
-  const summary = first
+  const element = first
     ? `${first.tag}#${first.id} ${first.bounds[2]}x${first.bounds[3]} at (${first.bounds[0]}, ${first.bounds[1]})`
     : "capture only";
+  const summary = snapshot.element_ref ? `${element} ref=${snapshot.element_ref}` : element;
   const canSend = memo.trim().length > 0 && targetSessionId !== "" && !sending;
 
   return (
-    <div data-testid="design-feedback-popover" className="border-t border-border/70 bg-popover px-3 py-2 text-xs shadow-lg">
+    // Floats over the page below the pane's bars instead of pushing the page down. The page view
+    // is a native surface drawn above the app, so the panel is an anchored occluder and the page
+    // view yields while the two boxes meet, like under the history popover.
+    <div
+      role="dialog"
+      aria-label="Design feedback"
+      data-testid="design-feedback-popover"
+      data-native-terminal-occlusion="rect"
+      className="absolute inset-x-3 top-full z-30 mt-1 rounded-md border border-border bg-popover px-3 py-2 text-xs shadow-lg"
+    >
       <div className="flex flex-col gap-2">
         <div className="flex items-start gap-2">
           <img
@@ -79,6 +114,7 @@ export function BrowserDesignFeedbackPopover({
             Note
           </label>
           <textarea
+            ref={memoRef}
             id="design-feedback-memo-input"
             aria-label="Design feedback note"
             rows={3}

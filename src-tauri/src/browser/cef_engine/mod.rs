@@ -11,15 +11,19 @@
 //! and [`headless_osr`] keeps their latest frames.
 //! Closing stdin ends the engine.
 
+use crate::browser::bridge::keys::{self, Chord, KeyId, KeyPlatform};
 use crate::browser::{BrowserAppearance, BrowserError, LogicalRect};
 pub use ferryx_browser_engine_protocol::{ClosedReason, Event};
-use ferryx_browser_engine_protocol::{Command as EngineCommand, ExtensionCall, Rect};
+use ferryx_browser_engine_protocol::{
+    Command as EngineCommand, ExtensionCall, KeyChord, Rect, MODIFIER_ALT, MODIFIER_COMMAND,
+    MODIFIER_CONTROL, MODIFIER_SHIFT,
+};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -317,12 +321,57 @@ fn wait_and_reap(
 
 struct Engine {
     process: EngineProcess,
-    stdin: ChildStdin,
+    input: EngineInput,
     /// The Ferryx window the engine's windows sit in (Windows) or above (macOS).
     parent: isize,
     sink: EventSink,
     /// How to start this engine again after a crash; `None` never restarts it.
     relaunch: Option<Relaunch>,
+}
+
+/// An engine's command input: lines go through a queue to one writer thread that owns the
+/// engine's stdin, so a send never blocks its caller. An engine reads stdin only once its
+/// Chromium context is up (`on_context_initialized`), and a write to a full pipe blocks: written
+/// straight from `send`, under the [`ENGINES`] lock, one engine that stopped reading held up
+/// every other engine's commands, every tab create and the window close. Dropping it closes
+/// stdin once the queued lines are written, which tells the engine to quit.
+struct EngineInput {
+    lines: std::sync::mpsc::Sender<String>,
+}
+
+impl EngineInput {
+    fn spawn(stdin: impl Write + Send + 'static, profile: &str, pid: u32) -> std::io::Result<Self> {
+        let (lines, queued) = std::sync::mpsc::channel();
+        let profile = profile.to_string();
+        std::thread::Builder::new()
+            .name(format!("cef-engine-input-{profile}"))
+            .spawn(move || write_commands(stdin, queued, &profile, pid))?;
+        Ok(Self { lines })
+    }
+
+    /// Queues one command line; `false` once the writer stopped, because the engine stopped
+    /// taking commands.
+    fn send(&self, line: String) -> bool {
+        self.lines.send(line).is_ok()
+    }
+}
+
+/// Writes the queued command lines in order until the queue closes, then closes stdin.
+fn write_commands(
+    mut stdin: impl Write,
+    queued: std::sync::mpsc::Receiver<String>,
+    profile: &str,
+    pid: u32,
+) {
+    for line in queued {
+        if let Err(error) = writeln!(stdin, "{line}").and_then(|()| stdin.flush()) {
+            // The engine's helper processes can hold its stdout open after it died, so the
+            // reader may never see the end of it: a refused command is the engine's end too.
+            tracing::warn!(%profile, %error, "CEF engine stopped taking commands");
+            engine_gone(profile, pid);
+            return;
+        }
+    }
 }
 
 /// An owned [`EngineLaunch`]: what a crashed engine is restarted with.
@@ -363,11 +412,27 @@ struct Tab {
     session_sequence: Option<u64>,
     /// Tells this open's entry apart from a later one under the same id.
     open_id: u64,
+    /// The caller's open this entry serves, kept across a crash reopen, so the caller giving it
+    /// up ([`abandon_open`]) finds it and no later open under the same id.
+    request: Option<OpenRequest>,
     /// The device scale last sent to an off-screen tab, in thousandths.
     scale_permille: Option<u32>,
 }
 
 static NEXT_OPEN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One caller's open of a tab, shared by the caller and the [`open`] it runs. A caller that stops
+/// waiting gives it up with [`abandon_open`]. Its flag is read and set only under the [`TABS`]
+/// lock, so the abandon and the open's registration are one step: the open either finds it
+/// abandoned and registers nothing, or registered first and the abandon finds its entry.
+#[derive(Clone, Default)]
+pub struct OpenRequest(Arc<AtomicBool>);
+
+impl OpenRequest {
+    fn is(&self, other: &OpenRequest) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 impl Tab {
     fn new(profile: impl Into<String>) -> Self {
@@ -386,6 +451,7 @@ impl Tab {
             created: false,
             session_sequence: None,
             open_id: NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed),
+            request: None,
             scale_permille: None,
         }
     }
@@ -637,25 +703,10 @@ fn send(profile: &str, command: &EngineCommand) -> bool {
     if let Some(sent) = fake::send(profile, command) {
         return sent;
     }
-    let result = {
-        let mut engines = ENGINES.lock();
-        let Some(engine) = engines.get_mut(profile) else {
-            return false;
-        };
-        writeln!(engine.stdin, "{}", command.to_line())
-            .and_then(|()| engine.stdin.flush())
-            .map_err(|error| (error, engine.process.pid()))
-    };
-    match result {
-        Ok(()) => true,
-        Err((error, pid)) => {
-            // The engine's helper processes can hold its stdout open after it died, so the
-            // reader may never see the end of it: a refused command is the engine's end too.
-            tracing::warn!(%profile, %error, "CEF engine stopped taking commands");
-            engine_gone(profile, pid);
-            false
-        }
-    }
+    ENGINES
+        .lock()
+        .get(profile)
+        .is_some_and(|engine| engine.input.send(command.to_line()))
 }
 
 /// How long a dead engine's process gets to report its own exit status before Ferryx kills it.
@@ -721,7 +772,7 @@ fn engine_gone(profile: &str, pid: u32) {
     };
     // Ferryx did not ask this engine to quit: an engine still running here stopped working.
     let exited = engine.process.wait_timeout(GONE_EXIT_WAIT);
-    drop(engine.stdin);
+    drop(engine.input);
     if !exited {
         engine.process.kill();
     }
@@ -878,15 +929,38 @@ pub fn is_running(profile: &str) -> bool {
 /// `--use-fake-device-for-media-stream`); release builds ignore it.
 pub const DEBUG_ENGINE_ARGS_ENV: &str = "FERRYX_ENGINE_EXTRA_ARGS";
 
+/// The Chromium switch that opens a DevTools port, up to its value.
+const DEBUG_PORT_SWITCH: &str = "--remote-debugging-port=";
+
+/// The engine that holds the fixed DevTools port of a [`DEBUG_ENGINE_ARGS_ENV`] value, kept
+/// until it exits. Engines run one per profile, and a port takes one listener: a second engine
+/// given the same fixed port failed its IPv4 bind and listened on `[::1]` only (task-24 QA
+/// log), so which engine a DevTools client on that port reached depended on the address it
+/// resolved (task 24: a named profile's engine inherited `--remote-debugging-port=9334` from the
+/// default profile's engine).
+static FIXED_DEBUG_PORT_HOLDER: Mutex<Option<EngineProcess>> = Mutex::new(None);
+
 /// The Chromium switches in a [`DEBUG_ENGINE_ARGS_ENV`] value: its whitespace-separated
-/// tokens that start with `--`; anything else is dropped.
-fn debug_engine_args(value: Option<&str>) -> Vec<String> {
-    value
+/// tokens that start with `--`; anything else is dropped. A fixed DevTools port is passed on
+/// only when `fixed_port_free` (no running engine holds it); otherwise the engine gets port 0,
+/// a free port Chromium picks and writes to `DevToolsActivePort` in the engine's profile dir.
+/// The flag is whether the switches name the fixed port.
+fn debug_engine_args(value: Option<&str>, fixed_port_free: bool) -> (Vec<String>, bool) {
+    let mut takes_fixed_port = false;
+    let args = value
         .unwrap_or_default()
         .split_whitespace()
         .filter(|token| token.starts_with("--"))
-        .map(str::to_owned)
-        .collect()
+        .map(|token| match token.strip_prefix(DEBUG_PORT_SWITCH) {
+            Some(port) if port != "0" && !fixed_port_free => format!("{DEBUG_PORT_SWITCH}0"),
+            Some(port) => {
+                takes_fixed_port |= port != "0";
+                token.to_owned()
+            }
+            None => token.to_owned(),
+        })
+        .collect();
+    (args, takes_fixed_port)
 }
 
 /// Starts the profile's engine when it is not running, without opening a tab.
@@ -903,29 +977,37 @@ pub fn ensure_running(
         || {
             let failed =
                 |error: std::io::Error| BrowserError::CreateFailed(format!("CEF engine: {error}"));
-            let mut command = Command::new(launch.engine_dir.join(ENGINE_EXE));
-            command.current_dir(launch.engine_dir);
             if let Some(cache_dir) = launch.cache_dir {
                 std::fs::create_dir_all(cache_dir).map_err(failed)?;
-                command.env("FERRYX_CEF_CACHE", cache_dir);
             }
-            if launch.parent == HEADLESS_PARENT {
-                configure_headless(&mut command);
-            } else {
-                platform::configure(&mut command, launch.parent);
-            }
-            command.args(ENGINE_SWITCHES);
+            // Runs under `LAUNCHING`, so no other engine takes the fixed port in between.
+            let mut takes_fixed_port = false;
+            let mut debug_args = Vec::new();
             if cfg!(debug_assertions) {
-                command.args(debug_engine_args(
+                let fixed_port_free = FIXED_DEBUG_PORT_HOLDER
+                    .lock()
+                    .as_ref()
+                    .is_none_or(EngineProcess::has_exited);
+                let (args, fixed) = debug_engine_args(
                     std::env::var(DEBUG_ENGINE_ARGS_ENV).ok().as_deref(),
-                ));
+                    fixed_port_free,
+                );
+                debug_args = args;
+                takes_fixed_port = fixed;
             }
+            let command = engine_command(launch, debug_args);
             let relaunch = Relaunch {
                 engine_dir: launch.engine_dir.to_path_buf(),
                 cache_dir: launch.cache_dir.map(Path::to_path_buf),
                 parent: launch.parent,
             };
             start(command, profile, launch.parent, sink, Some(relaunch)).map_err(failed)?;
+            if takes_fixed_port {
+                *FIXED_DEBUG_PORT_HOLDER.lock() = ENGINES
+                    .lock()
+                    .get(profile)
+                    .map(|engine| engine.process.clone());
+            }
             // A new engine follows the app theme before its first page paints.
             let appearance = APPEARANCE.lock().clone();
             if let Some(appearance) = appearance {
@@ -934,6 +1016,23 @@ pub fn ensure_running(
             Ok(())
         },
     )
+}
+
+/// The engine process `launch` starts: its directory, profile cache, parent (or headless) switches
+/// and [`launch_switches`] with `debug_args`. This is the whole command line Chromium sees.
+fn engine_command(launch: &EngineLaunch<'_>, debug_args: Vec<String>) -> Command {
+    let mut command = Command::new(launch.engine_dir.join(ENGINE_EXE));
+    command.current_dir(launch.engine_dir);
+    if let Some(cache_dir) = launch.cache_dir {
+        command.env("FERRYX_CEF_CACHE", cache_dir);
+    }
+    if launch.parent == HEADLESS_PARENT {
+        configure_headless(&mut command);
+    } else {
+        platform::configure(&mut command, launch.parent);
+    }
+    command.args(launch_switches(debug_args));
+    command
 }
 
 /// Forgets the profile's engine when it died since its last command, so it is replaced, not
@@ -965,7 +1064,8 @@ fn start_once<P>(
 
 /// Opens a tab in its profile's engine, starting the engine first when it is not running.
 /// Blocking: run it through `run_blocking`. `session_sequence` is the session the window opens
-/// for; the engine's `Closed` for this window carries it to the UI.
+/// for; the engine's `Closed` for this window carries it to the UI. `request` is the caller's
+/// handle on this open: once it is abandoned, the open leaves no tab ([`abandon_open`]).
 #[allow(clippy::too_many_arguments)]
 pub fn open(
     launch: &EngineLaunch<'_>,
@@ -976,11 +1076,13 @@ pub fn open(
     url: &str,
     visible: bool,
     session_sequence: Option<u64>,
+    request: &OpenRequest,
 ) -> Result<(), BrowserError> {
     // A dead engine is forgotten before this open's entry exists, so its end does not report
     // this open closed.
     reap_dead_engine(profile);
     open_with(
+        request,
         profile,
         browser_id,
         rect,
@@ -993,8 +1095,12 @@ pub fn open(
 
 /// [`open`] with `start` getting the engine running. The tab's entry goes in before the start
 /// (which can wait seconds for a quitting engine), so a page close of an earlier window of the
-/// id that arrives meanwhile finds this unconfirmed open and is dropped ([`closing_tab`]).
+/// id that arrives meanwhile finds this unconfirmed open and is dropped ([`closing_tab`]). An
+/// open whose `request` was abandoned before it registered opens nothing (`Ok`): its caller no
+/// longer waits for it.
+#[allow(clippy::too_many_arguments)]
 fn open_with(
+    request: &OpenRequest,
     profile: &str,
     browser_id: &str,
     rect: PhysicalRect,
@@ -1008,10 +1114,19 @@ fn open_with(
         rect,
         visible,
         session_sequence,
+        request: Some(request.clone()),
         ..Tab::new(profile)
     };
     let open_id = tab.open_id;
-    insert_tab(browser_id, tab);
+    {
+        let mut tabs = TABS.lock();
+        if request.0.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        tabs.insert(browser_id.to_string(), tab);
+    }
+    // As in `insert_and_wake`: a stored permit, so a waiter that just checked still wakes.
+    TAB_OPENED.notify_one();
     open_entry(profile, browser_id, open_id, start)
 }
 
@@ -1025,31 +1140,79 @@ fn open_entry(
     start: impl FnOnce() -> Result<(), BrowserError>,
 ) -> Result<(), BrowserError> {
     let opened = start().and_then(|()| {
-        let command = TABS
-            .lock()
-            .get(browser_id)
-            .filter(|tab| tab.open_id == open_id)
-            .map(|tab| EngineCommand::Open {
-                tab: browser_id.to_string(),
-                rect: tab.rect.into(),
-                visible: tab.visible,
-                url: tab.url.clone(),
-            });
-        match command {
-            None => {
-                end_if_idle(profile);
-                Ok(())
-            }
-            Some(command) if send(profile, &command) => Ok(()),
-            Some(_) => Err(BrowserError::CreateFailed(
+        // The entry check and the send are one step under the `TABS` lock (a send only queues
+        // the line, see `EngineInput`): a close or abandon that removes the entry either runs
+        // first, and no open is sent, or after, and its close reaches the engine after the open.
+        let tabs = TABS.lock();
+        let Some(tab) = tabs.get(browser_id).filter(|tab| tab.open_id == open_id) else {
+            drop(tabs);
+            end_if_idle(profile);
+            return Ok(());
+        };
+        let parent = ENGINES.lock().get(profile).map(|engine| engine.parent);
+        let commands = open_commands(browser_id, tab, hidden_open_shows_once(parent));
+        if commands.iter().all(|command| send(profile, command)) {
+            Ok(())
+        } else {
+            Err(BrowserError::CreateFailed(
                 "the Chromium engine is not running".into(),
-            )),
+            ))
         }
     });
     if opened.is_err() {
         remove_entry(browser_id, open_id);
     }
     opened
+}
+
+/// The lines that open `browser_id`'s entry `tab` in its engine. A windowed tab opened hidden
+/// (a lease restoring a suspended tab, a crash reopen of a hidden one) is shown once outside the
+/// Ferryx window, hidden again, and only then moved over its pane. Chromium hides a page when its
+/// window goes from shown to hidden; a Chrome-style window that was never shown leaves its page
+/// visible, painting at its default size and taking input off screen (Windows QA r6 CHECK 45:
+/// `visibilityState` "visible" at 800x554 while Ferryx listed the tab hidden). After the round
+/// trip the page is hidden like a tab Ferryx hid after showing it, so it reads `document.hidden`
+/// and the hidden-tab input gate (`cef_backend::trusted_input_gate`) applies to it.
+fn open_commands(browser_id: &str, tab: &Tab, show_once: bool) -> Vec<EngineCommand> {
+    let open = |rect: PhysicalRect| EngineCommand::Open {
+        tab: browser_id.to_string(),
+        rect: rect.into(),
+        visible: tab.visible,
+        url: tab.url.clone(),
+    };
+    if tab.visible || !show_once {
+        return vec![open(tab.rect)];
+    }
+    let tab_id = || browser_id.to_string();
+    vec![
+        open(outside_parent(tab.rect)),
+        EngineCommand::Show { tab: tab_id() },
+        EngineCommand::Hide { tab: tab_id() },
+        EngineCommand::Bounds {
+            tab: tab_id(),
+            rect: tab.rect.into(),
+        },
+    ]
+}
+
+/// Whether a tab opened hidden needs [`open_commands`]' show-and-hide round trip. An off-screen
+/// engine marks the page hidden itself when it opens a tab hidden (`was_hidden`). On macOS the
+/// tab's window is a window of its own that was never ordered in, whose page Chromium reports
+/// hidden from the window's occlusion state; showing it there would also activate the engine app
+/// and take the keyboard from Ferryx.
+fn hidden_open_shows_once(parent: Option<isize>) -> bool {
+    !cfg!(target_os = "macos") && !parent.is_some_and(is_offscreen_parent)
+}
+
+/// `rect` moved clear of the Ferryx window above and to the left of it, at the same size: a
+/// tab's window shown there paints nothing on screen (a child window is clipped to its parent).
+fn outside_parent(rect: PhysicalRect) -> PhysicalRect {
+    const MARGIN: i32 = 64;
+    PhysicalRect {
+        x: -rect.width.max(1) - MARGIN,
+        y: -rect.height.max(1) - MARGIN,
+        ..rect
+    }
 }
 
 /// Opens a crashed engine's tab again under its id, unless Ferryx closed it (or opened it
@@ -1078,6 +1241,7 @@ fn reopen(
             rect: orphan.rect,
             visible: orphan.visible,
             session_sequence: entry.session_sequence,
+            request: entry.request.clone(),
             ..Tab::new(profile)
         };
         entry.open_id
@@ -1096,9 +1260,9 @@ fn end_if_idle(profile: &str) {
     }
     let engine = ENGINES.lock().remove(profile);
     drop(tabs);
-    // Dropping stdin tells the engine to quit; its single waiter thread reaps it.
-    if let Some(Engine { process, stdin, .. }) = engine {
-        drop(stdin);
+    // Dropping the input tells the engine to quit; its single waiter thread reaps it.
+    if let Some(Engine { process, input, .. }) = engine {
+        drop(input);
         EXITING.lock().insert(profile.to_string(), process);
     }
 }
@@ -1144,11 +1308,19 @@ fn start(
         }
     };
     let pid = process.pid();
+    let input = match EngineInput::spawn(stdin, profile, pid) {
+        Ok(input) => input,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     ENGINES.lock().insert(
         profile.to_string(),
         Engine {
             process: process.clone(),
-            stdin,
+            input,
             parent,
             sink: Arc::clone(&sink),
             relaunch,
@@ -1420,6 +1592,60 @@ pub fn tab_session_sequence(browser_id: &str) -> Option<u64> {
 /// gesture, as in Chrome's default for sites the user has not engaged with.
 const ENGINE_SWITCHES: &[&str] = &["--autoplay-policy=user-gesture-required"];
 
+/// The Chromium switches that name a feature list.
+const FEATURE_LIST_SWITCHES: [&str; 2] = ["--disable-features=", "--enable-features="];
+
+/// What an engine is started with after its parent: [`ENGINE_SWITCHES`], the platform's
+/// switches, Ferryx's accelerator chords and `debug_args` ([`DEBUG_ENGINE_ARGS_ENV`]).
+fn launch_switches(debug_args: Vec<String>) -> Vec<String> {
+    let mut switches: Vec<String> = ENGINE_SWITCHES
+        .iter()
+        .chain(platform::PLATFORM_SWITCHES)
+        .map(|switch| (*switch).to_owned())
+        .collect();
+    switches.push(format!(
+        "--{}={}",
+        ferryx_browser_engine_protocol::ACCELERATORS_SWITCH,
+        accelerator_chords()
+            .iter()
+            .map(KeyChord::token)
+            .collect::<Vec<_>>()
+            .join(",")
+    ));
+    switches.extend(debug_args);
+    merge_feature_lists(switches)
+}
+
+/// Folds every `--disable-features=` (and `--enable-features=`) into the first one. Chromium
+/// keeps only the last value of a repeated switch, so a debug build's own feature list would
+/// otherwise drop the platform's (macOS: the engine's OS notifications would come back).
+fn merge_feature_lists(switches: Vec<String>) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::with_capacity(switches.len());
+    for switch in switches {
+        let list = FEATURE_LIST_SWITCHES
+            .iter()
+            .find(|prefix| switch.starts_with(**prefix));
+        let earlier = list.and_then(|prefix| {
+            merged
+                .iter_mut()
+                .find(|kept| kept.starts_with(*prefix))
+                .map(|kept| (kept, &switch[prefix.len()..]))
+        });
+        match earlier {
+            Some((kept, features)) => {
+                if !features.is_empty() {
+                    if !kept.ends_with('=') {
+                        kept.push(',');
+                    }
+                    kept.push_str(features);
+                }
+            }
+            None => merged.push(switch),
+        }
+    }
+    merged
+}
+
 /// The app theme every engine follows: the last [`set_engine_appearance`] for all profiles.
 static APPEARANCE: Mutex<Option<BrowserAppearance>> = Mutex::new(None);
 
@@ -1537,6 +1763,7 @@ pub fn set_visible(browser_id: &str, visible: bool) -> bool {
     if let Some(tab) = TABS.lock().get_mut(browser_id) {
         tab.visible = visible;
     }
+    VISIBILITY_CHANGED.notify_waiters();
     // An off-screen tab's surface goes before the engine hears of it (a drag must not see the
     // page over another pane for a moment), and comes back before the engine repaints it.
     #[cfg(target_os = "linux")]
@@ -1548,6 +1775,41 @@ pub fn set_visible(browser_id: &str, visible: bool) -> bool {
         EngineCommand::Hide { tab }
     };
     send_to_tab(browser_id, command).is_ok()
+}
+
+/// Whether `browser_id` is an engine tab Ferryx has hidden (another tab or pane is shown over
+/// its place). Chromium produces no frames for a hidden tab, windowed or off screen, so a
+/// capture of it never answers.
+pub fn is_hidden(browser_id: &str) -> bool {
+    TABS.lock().get(browser_id).is_some_and(|tab| !tab.visible)
+}
+
+/// Woken whenever Ferryx shows or hides an engine tab.
+static VISIBILITY_CHANGED: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// The signal an engine tab's visibility change wakes, so a shared waiter (the screenshot
+/// layer above the engines) can wait on a CEF tab being shown without a fixed sleep.
+pub fn visibility_changed() -> &'static tokio::sync::Notify {
+    &VISIBILITY_CHANGED
+}
+
+/// Waits until `browser_id` is no longer hidden, for at most `timeout`. True when it is shown
+/// (or is not an engine tab Ferryx hid).
+pub async fn wait_shown(browser_id: &str, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        // Subscribe before reading, so a show between the read and the wait is not lost.
+        let changed = VISIBILITY_CHANGED.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if !is_hidden(browser_id) {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, changed).await.is_err() {
+            return !is_hidden(browser_id);
+        }
+    }
 }
 
 /// Removes an off-screen tab's surface or headless frame copy, if it has one.
@@ -1641,15 +1903,43 @@ pub fn close(browser_id: &str) -> bool {
     let Some(tab) = TABS.lock().remove(browser_id) else {
         return false;
     };
+    close_window(browser_id, &tab.profile);
+    true
+}
+
+/// Gives up `request`, an open of `browser_id` its caller no longer waits for. Whenever that
+/// open gets through, it leaves no tab: one not registered yet never registers, and a registered
+/// one loses its entry (so it sends no open) and its engine window is closed. A later open under
+/// the same id is left alone.
+pub fn abandon_open(browser_id: &str, request: &OpenRequest) {
+    let profile = {
+        let mut tabs = TABS.lock();
+        request.0.store(true, Ordering::Relaxed);
+        let ours = tabs
+            .get(browser_id)
+            .and_then(|tab| tab.request.as_ref())
+            .is_some_and(|tab_request| tab_request.is(request));
+        if !ours {
+            return;
+        }
+        tabs.remove(browser_id).map(|tab| tab.profile)
+    };
+    if let Some(profile) = profile {
+        close_window(browser_id, &profile);
+    }
+}
+
+/// Closes the engine window of `browser_id`, whose entry was just removed, and ends its engine
+/// when that was its last tab.
+fn close_window(browser_id: &str, profile: &str) {
     drop_surface(browser_id);
     send(
-        &tab.profile,
+        profile,
         &EngineCommand::Close {
             tab: browser_id.to_string(),
         },
     );
-    end_if_idle(&tab.profile);
-    true
+    end_if_idle(profile);
 }
 
 pub fn navigate(browser_id: &str, url: &str) -> Result<(), BrowserError> {
@@ -1935,6 +2225,177 @@ pub fn fill(browser_id: &str, script: String) -> Result<(), BrowserError> {
     )
 }
 
+/// The pane shortcuts of a Chromium tab (served by the pane's engine tools and the pane's reader
+/// view, since the engine draws its own toolbar), and the command palette. Their chords are
+/// claimed in the engine before the page or Chrome's own shortcuts see them, so they work while
+/// the page has keyboard focus: the engine is a separate process, so no Ferryx key source sees a
+/// key the page holds. Without the palette here, Mod+K on a focused page went to Chrome and only
+/// a press after Ferryx took the keyboard back opened the palette.
+const ACCELERATOR_ACTIONS: [&str; 5] = [
+    "show-history",
+    "pick-element",
+    "search-suggestions",
+    "reader-toggle",
+    "command-palette",
+];
+
+/// The Windows virtual-key code CEF reports for `key` on every platform.
+fn engine_key_code(key: KeyId) -> Option<i32> {
+    Some(match key {
+        KeyId::Letter(letter) => i32::from(letter.to_ascii_uppercase() as u8),
+        KeyId::Digit(digit) => 0x30 + i32::from(digit),
+        KeyId::Comma => 0xBC,
+        KeyId::Equal => 0xBB,
+        KeyId::Minus => 0xBD,
+        KeyId::BracketLeft => 0xDB,
+        KeyId::BracketRight => 0xDD,
+        KeyId::Tab => 0x09,
+        KeyId::PageUp => 0x21,
+        KeyId::PageDown => 0x22,
+        KeyId::Other => return None,
+    })
+}
+
+fn engine_chord(chord: Chord) -> Option<KeyChord> {
+    let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+    Some(KeyChord::new(
+        engine_key_code(chord.key)?,
+        flag(chord.ctrl, MODIFIER_CONTROL)
+            | flag(chord.meta, MODIFIER_COMMAND)
+            | flag(chord.alt, MODIFIER_ALT)
+            | flag(chord.shift, MODIFIER_SHIFT),
+    ))
+}
+
+/// The chords of [`ACCELERATOR_ACTIONS`] under the user's current bindings, then the
+/// [`app_accelerators`].
+fn accelerator_chords() -> Vec<KeyChord> {
+    accelerator_chords_for(KeyPlatform::current())
+}
+
+fn accelerator_chords_for(platform: KeyPlatform) -> Vec<KeyChord> {
+    ACCELERATOR_ACTIONS
+        .iter()
+        .flat_map(|action| keys::guest_action_chords(action, platform))
+        .filter_map(engine_chord)
+        .chain(app_accelerators(platform).iter().map(|(chord, _)| *chord))
+        .collect()
+}
+
+/// What an engine's [`Event::Accelerator`] chord asks Ferryx to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineAccelerator {
+    /// A pane action, answered as from the other native key sources.
+    Pane(&'static str),
+    /// The application menu's "Hide Others" ([`hide_other_applications`]).
+    HideOthers,
+}
+
+/// Cmd+Opt+H, AppKit's "Hide Others".
+const HIDE_OTHERS_CHORD: KeyChord = KeyChord {
+    key_code: 0x48,
+    modifiers: MODIFIER_COMMAND | MODIFIER_ALT,
+};
+
+/// Application menu chords an engine tab hands to Ferryx. On macOS each engine is an application
+/// of its own with Chrome's application menu, so with the page focused Cmd+Opt+H ran the
+/// engine's "Hide Others" and hid Ferryx (F3 todo 70). The engine claims the chord in its
+/// pre-key handler, which runs before Chrome passes an unclaimed key equivalent to its menu.
+fn app_accelerators(platform: KeyPlatform) -> &'static [(KeyChord, EngineAccelerator)] {
+    match platform {
+        KeyPlatform::Mac => &[(HIDE_OTHERS_CHORD, EngineAccelerator::HideOthers)],
+        KeyPlatform::Windows | KeyPlatform::Linux => &[],
+    }
+}
+
+/// Hands the running engines the accelerator chords again, after the user changed a binding.
+pub fn push_accelerators() {
+    let command = EngineCommand::Accelerators {
+        chords: accelerator_chords(),
+    };
+    let profiles: Vec<String> = ENGINES.lock().keys().cloned().collect();
+    for profile in profiles {
+        send(&profile, &command);
+    }
+}
+
+/// What an engine's [`Event::Accelerator`] chord stands for: an [`app_accelerators`] entry, else
+/// the pane action the other native key sources look up, limited to [`ACCELERATOR_ACTIONS`].
+pub fn accelerator_action(chord: KeyChord) -> Option<EngineAccelerator> {
+    accelerator_action_for(chord, KeyPlatform::current())
+}
+
+fn accelerator_action_for(chord: KeyChord, platform: KeyPlatform) -> Option<EngineAccelerator> {
+    if let Some((_, app)) = app_accelerators(platform)
+        .iter()
+        .find(|(app_chord, _)| *app_chord == chord)
+    {
+        return Some(*app);
+    }
+    let action = keys::chord_to_action(
+        Chord {
+            key: key_of_engine_code(chord.key_code)?,
+            ctrl: chord.modifiers & MODIFIER_CONTROL != 0,
+            meta: chord.modifiers & MODIFIER_COMMAND != 0,
+            alt: chord.modifiers & MODIFIER_ALT != 0,
+            shift: chord.modifiers & MODIFIER_SHIFT != 0,
+        },
+        platform,
+    )?;
+    ACCELERATOR_ACTIONS
+        .contains(&action)
+        .then_some(EngineAccelerator::Pane(action))
+}
+
+/// Hides every other application, as the application menu's "Hide Others" does, but keeps the
+/// engines shown: each is an application of its own on macOS, so AppKit's
+/// `hideOtherApplications:` would hide every page view with them. Only [`app_accelerators`] and
+/// the macOS application menu ask for it.
+pub fn hide_other_applications() {
+    #[cfg(target_os = "macos")]
+    {
+        let mut keep: HashSet<u32> = ENGINES
+            .lock()
+            .values()
+            .map(|engine| engine.process.pid())
+            .collect();
+        keep.insert(std::process::id());
+        macos::hide_applications_except(&keep);
+    }
+}
+
+/// The inverse of [`engine_key_code`].
+fn key_of_engine_code(code: i32) -> Option<KeyId> {
+    let code = u8::try_from(code).ok()?;
+    Some(match code {
+        b'A'..=b'Z' => KeyId::Letter(code.to_ascii_lowercase() as char),
+        b'0'..=b'9' => KeyId::Digit(code - b'0'),
+        0xBC => KeyId::Comma,
+        0xBB => KeyId::Equal,
+        0xBD => KeyId::Minus,
+        0xDB => KeyId::BracketLeft,
+        0xDD => KeyId::BracketRight,
+        0x09 => KeyId::Tab,
+        0x21 => KeyId::PageUp,
+        0x22 => KeyId::PageDown,
+        _ => return None,
+    })
+}
+
+/// Puts every shown engine window back directly above its Ferryx window (macOS; a no-op in the
+/// engine elsewhere, where the windows are child windows that keep their stacking).
+pub fn raise_windows() {
+    let profiles: Vec<String> = ENGINES
+        .lock()
+        .iter()
+        .filter(|(_, engine)| engine.parent != HEADLESS_PARENT)
+        .map(|(profile, _)| profile.clone())
+        .collect();
+    for profile in profiles {
+        send(&profile, &EngineCommand::Raise);
+    }
+}
+
 /// Brings the tab's window back into view after the page changed: Windows repaints the app's
 /// own windows around it, macOS puts the engine's windows back above the Ferryx window.
 pub fn repaint(browser_id: &str) {
@@ -2105,6 +2566,7 @@ mod tests {
             height: 10,
         };
         open_with(
+            &OpenRequest::default(),
             profile,
             "cold-tab",
             rect,
@@ -2124,6 +2586,7 @@ mod tests {
         assert_eq!(tab_session_sequence("cold-tab"), Some(5));
 
         let failed = open_with(
+            &OpenRequest::default(),
             profile,
             "cold-fail",
             rect,
@@ -2136,6 +2599,7 @@ mod tests {
         assert!(!is_cef_tab("cold-fail"));
 
         open_with(
+            &OpenRequest::default(),
             profile,
             "cold-closed",
             rect,
@@ -2166,6 +2630,185 @@ mod tests {
             ]
         );
         fake::remove(profile);
+    }
+
+    /// Todo 47: a windowed tab opened hidden (a lease restoring a suspended tab) is shown once
+    /// outside the Ferryx window and hidden again before it moves over its pane, so the engine
+    /// hides its page as it does for a tab Ferryx hid after showing it; opened with only
+    /// `visible: false`, the never-shown window left the page visible and painting off screen.
+    /// A tab opened visible gets its open alone, and an off-screen engine needs no round trip.
+    #[test]
+    fn a_tab_opened_hidden_is_hidden_in_the_engine_without_showing_on_screen() {
+        let profile = "hidden-open-profile";
+        let lines = recording_engine(profile);
+        let rect = PhysicalRect {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200,
+        };
+        for (tab, visible) in [("hidden-open", false), ("shown-open", true)] {
+            open_with(
+                &OpenRequest::default(),
+                profile,
+                tab,
+                rect,
+                "https://a.test/",
+                visible,
+                Some(1),
+                || Ok(()),
+            )
+            .expect("opened");
+        }
+        assert!(is_hidden("hidden-open"));
+        assert!(!is_hidden("shown-open"));
+
+        let open = |tab: &str, rect: PhysicalRect, visible: bool| EngineCommand::Open {
+            tab: tab.into(),
+            rect: rect.into(),
+            visible,
+            url: "https://a.test/".into(),
+        };
+        let mut expected = if cfg!(target_os = "macos") {
+            vec![open("hidden-open", rect, false)]
+        } else {
+            let outside = outside_parent(rect);
+            // Shown where no part of it is inside the Ferryx window, at the pane's size.
+            assert!(outside.x + outside.width <= 0 && outside.y + outside.height <= 0);
+            assert_eq!((outside.width, outside.height), (rect.width, rect.height));
+            vec![
+                open("hidden-open", outside, false),
+                EngineCommand::Show {
+                    tab: "hidden-open".into(),
+                },
+                EngineCommand::Hide {
+                    tab: "hidden-open".into(),
+                },
+                EngineCommand::Bounds {
+                    tab: "hidden-open".into(),
+                    rect: rect.into(),
+                },
+            ]
+        };
+        expected.push(open("shown-open", rect, true));
+        let expected: Vec<String> = expected.iter().map(EngineCommand::to_line).collect();
+        assert_eq!(*lines.lock(), expected);
+
+        // An off-screen engine hides the page itself when it opens a tab hidden.
+        assert!(!hidden_open_shows_once(Some(HEADLESS_PARENT)));
+        fake::remove(profile);
+    }
+
+    /// Task 24: a tab open its caller gave up on (the `engine_open_timeout`) leaves no tab
+    /// whenever the late open gets through: before it registered its entry (the case the old
+    /// close-by-id missed, as no entry was there to close), while the engine starts, after the
+    /// engine was sent the open, or after a crash reopened it. A later open under the id stays.
+    #[test]
+    fn an_abandoned_open_leaves_no_tab_whenever_it_gets_through() {
+        const PROFILE: &str = "abandoned-open-profile";
+        const RECT: PhysicalRect = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        fn open_tab(
+            request: &OpenRequest,
+            tab: &str,
+            start: impl FnOnce() -> Result<(), BrowserError>,
+        ) -> Result<(), BrowserError> {
+            open_with(
+                request,
+                PROFILE,
+                tab,
+                RECT,
+                "https://a.test/",
+                true,
+                Some(1),
+                start,
+            )
+        }
+        let lines = recording_engine(PROFILE);
+
+        // The timeout fired before the open registered its entry.
+        let request = OpenRequest::default();
+        abandon_open("late-unregistered", &request);
+        open_tab(&request, "late-unregistered", || {
+            panic!("an abandoned open starts no engine")
+        })
+        .expect("an abandoned open opens nothing");
+        assert!(!is_cef_tab("late-unregistered"));
+
+        // The timeout fired while the engine started.
+        let request = OpenRequest::default();
+        open_tab(&request, "late-starting", || {
+            abandon_open("late-starting", &request);
+            Ok(())
+        })
+        .expect("an abandoned open opens nothing");
+        assert!(!is_cef_tab("late-starting"));
+
+        // The timeout fired after the engine was sent the open: its window is closed.
+        let request = OpenRequest::default();
+        open_tab(&request, "late-sent", || Ok(())).expect("opened");
+        assert!(is_cef_tab("late-sent"));
+        abandon_open("late-sent", &request);
+        assert!(!is_cef_tab("late-sent"));
+
+        // A crash reopened the tab before the timeout fired: the reopen is still this open.
+        let request = OpenRequest::default();
+        open_tab(&request, "late-reopened", || Ok(())).expect("opened");
+        let open_id = TABS
+            .lock()
+            .get("late-reopened")
+            .map(|entry| entry.open_id)
+            .expect("entry");
+        let orphan = Orphan {
+            tab: "late-reopened".into(),
+            url: "https://a.test/".into(),
+            rect: RECT,
+            visible: true,
+            open_id,
+        };
+        reopen(PROFILE, &orphan, || Ok(())).expect("reopened");
+        abandon_open("late-reopened", &request);
+        assert!(!is_cef_tab("late-reopened"));
+
+        // The id was closed and opened again: the older open's abandon leaves the newer one.
+        let older = OpenRequest::default();
+        open_tab(&older, "late-reused", || Ok(())).expect("opened");
+        assert!(close("late-reused"));
+        open_tab(&OpenRequest::default(), "late-reused", || Ok(())).expect("opened again");
+        abandon_open("late-reused", &older);
+        assert!(is_cef_tab("late-reused"));
+        assert!(close("late-reused"));
+
+        let open = |tab: &str| {
+            EngineCommand::Open {
+                tab: tab.into(),
+                rect: RECT.into(),
+                visible: true,
+                url: "https://a.test/".into(),
+            }
+            .to_line()
+        };
+        let close_line = |tab: &str| EngineCommand::Close { tab: tab.into() }.to_line();
+        assert_eq!(
+            *lines.lock(),
+            [
+                close_line("late-starting"),
+                open("late-sent"),
+                close_line("late-sent"),
+                open("late-reopened"),
+                open("late-reopened"),
+                close_line("late-reopened"),
+                open("late-reused"),
+                close_line("late-reused"),
+                open("late-reused"),
+                close_line("late-reused"),
+            ]
+        );
+        fake::remove(PROFILE);
     }
 
     /// Pre-existing restart race: a crashed engine's tab that Ferryx closed while the restart ran
@@ -2313,6 +2956,100 @@ mod tests {
     }
 
     #[test]
+    fn pane_shortcut_chords_round_trip_through_the_engine() {
+        for key in [
+            KeyId::Letter('a'),
+            KeyId::Letter('z'),
+            KeyId::Digit(0),
+            KeyId::Digit(9),
+            KeyId::Comma,
+            KeyId::Equal,
+            KeyId::Minus,
+            KeyId::BracketLeft,
+            KeyId::BracketRight,
+            KeyId::Tab,
+            KeyId::PageUp,
+            KeyId::PageDown,
+        ] {
+            let code = engine_key_code(key).expect("a key with a virtual-key code");
+            assert_eq!(key_of_engine_code(code), Some(key));
+        }
+        assert_eq!(engine_key_code(KeyId::Other), None);
+        let chords = accelerator_chords();
+        let app_chords = app_accelerators(KeyPlatform::current());
+        assert_eq!(chords.len(), ACCELERATOR_ACTIONS.len() + app_chords.len());
+        for (chord, action) in chords.iter().zip(ACCELERATOR_ACTIONS) {
+            assert_eq!(
+                accelerator_action(*chord),
+                Some(EngineAccelerator::Pane(action))
+            );
+        }
+        for (chord, app) in chords[ACCELERATOR_ACTIONS.len()..].iter().zip(app_chords) {
+            assert_eq!(accelerator_action(*chord), Some(app.1));
+        }
+        // Another app chord (Mod+L focuses the address bar) is never claimed from the page.
+        let focus_address = engine_chord(Chord {
+            key: KeyId::Letter('l'),
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            alt: false,
+            shift: false,
+        })
+        .expect("Mod+L");
+        assert_eq!(accelerator_action(focus_address), None);
+        // Mod+Alt+R toggles the reader view: a page-focused engine tab hands it to Ferryx too.
+        let reader = engine_chord(Chord {
+            key: KeyId::Letter('r'),
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            alt: true,
+            shift: false,
+        })
+        .expect("Mod+Alt+R");
+        assert!(accelerator_chords().contains(&reader));
+        assert_eq!(
+            accelerator_action(reader),
+            Some(EngineAccelerator::Pane("reader-toggle"))
+        );
+        // Mod+K opens the command palette: a page-focused engine tab hands it to Ferryx on the
+        // first press instead of letting Chrome take it.
+        let palette = engine_chord(Chord {
+            key: KeyId::Letter('k'),
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            alt: false,
+            shift: false,
+        })
+        .expect("Mod+K");
+        assert!(accelerator_chords().contains(&palette));
+        assert_eq!(
+            accelerator_action(palette),
+            Some(EngineAccelerator::Pane("command-palette"))
+        );
+    }
+
+    // F3 todo 70: with the page focused, Cmd+Opt+H ran the macOS engine's own "Hide Others" and
+    // hid Ferryx. The engine now claims it and Ferryx hides the other applications itself.
+    #[test]
+    fn mac_engine_hands_hide_others_to_ferryx() {
+        assert_eq!(
+            KeyChord::new(0x48, MODIFIER_COMMAND | MODIFIER_ALT),
+            HIDE_OTHERS_CHORD
+        );
+        assert!(accelerator_chords_for(KeyPlatform::Mac).contains(&HIDE_OTHERS_CHORD));
+        assert_eq!(
+            accelerator_action_for(HIDE_OTHERS_CHORD, KeyPlatform::Mac),
+            Some(EngineAccelerator::HideOthers)
+        );
+        // Elsewhere the engine is a child window of Ferryx with no application menu of its own,
+        // so the chord stays with the page.
+        for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
+            assert!(!accelerator_chords_for(platform).contains(&HIDE_OTHERS_CHORD));
+            assert_eq!(accelerator_action_for(HIDE_OTHERS_CHORD, platform), None);
+        }
+    }
+
+    #[test]
     fn unknown_tab_is_not_a_cef_tab() {
         assert!(!is_cef_tab("no-such-tab"));
         assert!(!set_visible("no-such-tab", true));
@@ -2327,14 +3064,130 @@ mod tests {
     fn debug_engine_args_keep_only_switches() {
         let value = " --remote-debugging-port=9222  stray\t--use-fake-device-for-media-stream -x ";
         assert_eq!(
-            debug_engine_args(Some(value)),
-            [
-                "--remote-debugging-port=9222",
-                "--use-fake-device-for-media-stream"
-            ]
+            debug_engine_args(Some(value), true),
+            (
+                vec![
+                    "--remote-debugging-port=9222".to_string(),
+                    "--use-fake-device-for-media-stream".to_string()
+                ],
+                true
+            )
         );
-        assert!(debug_engine_args(None).is_empty());
-        assert!(debug_engine_args(Some("  \t ")).is_empty());
+        assert_eq!(debug_engine_args(None, true), (Vec::new(), false));
+        assert_eq!(debug_engine_args(Some("  \t "), true), (Vec::new(), false));
+    }
+
+    #[test]
+    fn only_one_engine_gets_the_fixed_debugging_port() {
+        // Task 24: a named profile's engine inherited the default engine's fixed port. With the
+        // port held, every other engine gets port 0 and keeps its other switches.
+        let value = "--remote-debugging-port=9334 --use-fake-device-for-media-stream";
+        assert_eq!(
+            debug_engine_args(Some(value), false),
+            (
+                vec![
+                    "--remote-debugging-port=0".to_string(),
+                    "--use-fake-device-for-media-stream".to_string()
+                ],
+                false
+            )
+        );
+        // Port 0 is no fixed port: any number of engines may ask for it.
+        assert_eq!(
+            debug_engine_args(Some("--remote-debugging-port=0"), true),
+            (vec!["--remote-debugging-port=0".to_string()], false)
+        );
+    }
+
+    /// A writer that takes nothing until it is released, like the stdin pipe of an engine that
+    /// has not reached `on_context_initialized` yet. Dropping it reports the close.
+    struct StalledStdin {
+        release: Option<std::sync::mpsc::Receiver<()>>,
+        written: Arc<Mutex<Vec<u8>>>,
+        closed: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Write for StalledStdin {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(release) = self.release.take() {
+                let _ = release.recv();
+            }
+            self.written.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for StalledStdin {
+        fn drop(&mut self) {
+            let _ = self.closed.send(());
+        }
+    }
+
+    #[test]
+    fn a_stalled_engine_input_blocks_no_sender_and_keeps_the_command_order() {
+        // Task 24: an engine that read no stdin for minutes froze every tab create, every other
+        // engine's commands and the window close, because the write blocked under `ENGINES`.
+        let (release, released) = std::sync::mpsc::channel();
+        let (closed, stdin_closed) = std::sync::mpsc::channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let stdin = StalledStdin {
+            release: Some(released),
+            written: Arc::clone(&written),
+            closed,
+        };
+        let child = Command::new("sort")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("stand-in engine starts");
+        let process = EngineProcess::spawn_detached(child).expect("watch stand-in engine");
+        let profile = "stalled-input-profile";
+        let input = EngineInput::spawn(stdin, profile, process.pid()).expect("input writer");
+        let sink: EventSink = Arc::new(|_: &str, _: Event| {});
+        ENGINES.lock().insert(
+            profile.to_string(),
+            Engine {
+                process,
+                input,
+                parent: 0,
+                sink,
+                relaunch: None,
+            },
+        );
+
+        // Far more than a pipe buffer, sent while the engine takes nothing.
+        let commands: Vec<EngineCommand> = (0..2_000)
+            .map(|index| EngineCommand::Navigate {
+                tab: "stalled-tab".into(),
+                url: format!("https://example.test/{index}"),
+            })
+            .collect();
+        let lines: Vec<String> = commands.iter().map(EngineCommand::to_line).collect();
+        let (done, sent) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let all_sent = commands.iter().all(|command| send(profile, command));
+            let _ = done.send(all_sent);
+        });
+        assert_eq!(
+            sent.recv_timeout(Duration::from_secs(30)),
+            Ok(true),
+            "sends to a stalled engine must neither block nor fail"
+        );
+
+        // The engine starts reading: every line arrives, in order, before stdin closes.
+        release.send(()).expect("writer waits for the release");
+        let Engine { process, input, .. } = ENGINES.lock().remove(profile).expect("engine");
+        drop(input);
+        stdin_closed
+            .recv_timeout(Duration::from_secs(30))
+            .expect("stdin closes once the queue is written");
+        let expected: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        assert_eq!(String::from_utf8(written.lock().clone()).unwrap(), expected);
+        process.wait();
     }
 
     /// A stand-in process for an engine told to quit: one that exits at once, or one that
@@ -2447,6 +3300,102 @@ mod tests {
     #[test]
     fn engines_start_with_gesture_gated_autoplay() {
         assert!(ENGINE_SWITCHES.contains(&"--autoplay-policy=user-gesture-required"));
+    }
+
+    /// macOS: the engine never runs Chromium's system notification bridge, which asked macOS
+    /// for "Ferryx Browser Engine" notification permission (F3); a debug build's own feature
+    /// list does not bring it back.
+    #[test]
+    fn engines_start_without_their_own_os_notifications_on_macos() {
+        use ferryx_browser_engine_protocol::ACCELERATORS_SWITCH;
+        let switches = launch_switches(vec!["--disable-features=DebugOnly".to_string()]);
+        let disabled: Vec<&str> = switches
+            .iter()
+            .map(String::as_str)
+            .filter(|switch| switch.starts_with("--disable-features="))
+            .collect();
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                disabled,
+                ["--disable-features=NativeNotifications,DebugOnly"]
+            );
+        } else {
+            assert_eq!(disabled, ["--disable-features=DebugOnly"]);
+        }
+        assert!(switches.contains(&"--autoplay-policy=user-gesture-required".to_string()));
+        let accelerators = format!("--{ACCELERATORS_SWITCH}=");
+        assert!(
+            switches
+                .iter()
+                .any(|switch| switch.starts_with(&accelerators)),
+            "{switches:?}"
+        );
+    }
+
+    /// Todo 65: the whole command line a windowed or headless engine starts with carries exactly
+    /// one feature list, and on macOS it turns Chromium's notification bridge off, so no engine
+    /// ever asks macOS for notification permission. Nothing enables the bridge again.
+    #[test]
+    fn every_engine_command_line_keeps_the_notification_bridge_off_on_macos() {
+        let dir = Path::new("engine");
+        for parent in [7, HEADLESS_PARENT] {
+            let launch = EngineLaunch {
+                engine_dir: dir,
+                cache_dir: Some(Path::new("cache")),
+                parent,
+            };
+            let command = engine_command(&launch, Vec::new());
+            let args: Vec<String> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let lists = |prefix: &str| -> Vec<String> {
+                args.iter()
+                    .filter(|arg| arg.starts_with(prefix))
+                    .cloned()
+                    .collect()
+            };
+            let enabled = lists("--enable-features=");
+            assert!(
+                !enabled.iter().any(|list| list.contains("Notifications")),
+                "{args:?}"
+            );
+            if cfg!(target_os = "macos") {
+                assert_eq!(
+                    lists("--disable-features="),
+                    ["--disable-features=NativeNotifications"],
+                    "parent {parent}: {args:?}"
+                );
+            } else {
+                assert!(lists("--disable-features=").is_empty(), "{args:?}");
+            }
+            assert_eq!(command.get_program(), dir.join(ENGINE_EXE).as_os_str());
+        }
+    }
+
+    #[test]
+    fn repeated_feature_lists_reach_chromium_as_one_switch() {
+        let switches = [
+            "--disable-features=A",
+            "--enable-features=X",
+            "--autoplay-policy=user-gesture-required",
+            "--disable-features=B,C",
+            "--disable-features=",
+            "--enable-features=Y",
+        ];
+        assert_eq!(
+            merge_feature_lists(switches.map(String::from).to_vec()),
+            [
+                "--disable-features=A,B,C",
+                "--enable-features=X,Y",
+                "--autoplay-policy=user-gesture-required",
+            ]
+        );
+        let empty_first = ["--enable-features=", "--enable-features=Z"];
+        assert_eq!(
+            merge_feature_lists(empty_first.map(String::from).to_vec()),
+            ["--enable-features=Z"]
+        );
     }
 
     /// Appearance and DevTools reach the tab's engine as their protocol lines; an engine that
@@ -3184,12 +4133,13 @@ mod tests {
         let stdin = child.stdin.take().expect("stdin");
         let process = EngineProcess::spawn_detached(child).expect("watch print engine");
         let profile = "print-profile";
+        let input = EngineInput::spawn(stdin, profile, process.pid()).expect("input writer");
         let sink: EventSink = Arc::new(|_: &str, _: Event| {});
         ENGINES.lock().insert(
             profile.to_string(),
             Engine {
                 process,
-                stdin,
+                input,
                 parent: 0,
                 sink,
                 relaunch: None,
@@ -3214,8 +4164,8 @@ mod tests {
         system::print_pdf("print-tab", &pdf).expect("pdf reaches the engine");
 
         TABS.lock().remove("print-tab");
-        let Engine { process, stdin, .. } = ENGINES.lock().remove(profile).expect("engine");
-        drop(stdin);
+        let Engine { process, input, .. } = ENGINES.lock().remove(profile).expect("engine");
+        drop(input);
         assert!(process.wait().expect("stand-in exits").success());
         let mut lines: Vec<String> = std::fs::read_to_string(&received)
             .unwrap()

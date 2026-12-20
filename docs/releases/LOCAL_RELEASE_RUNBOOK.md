@@ -1057,22 +1057,31 @@ What the app checks before it installs an engine (`src-tauri/src/browser/engine_
 
 ### One-time: the manifest signing key
 
-The release key exists (created 2026-11-02 with `openssl genpkey -algorithm ed25519`) and its
-public half is already in `TRUSTED_MANIFEST_KEYS`:
+The release key (created 2026-12-18 with `release-engine.mjs keygen`, which signs
+`156.2.0-ferryx.3` and later) is in `TRUSTED_MANIFEST_KEYS`:
 
-- private key: `~/ferryx-releases/engine-signing/engine-release-ed25519.pem` on the owner's Mac
+- private key: `~/.config/ferryx/engine-key/engine-manifest.key` on the owner's Mac
   (PKCS#8 PEM, file mode 0600, directory 0700). Never commit it or copy it into a log.
-- public key (base64 of the 32 raw bytes, also in `engine-release-ed25519.pub` beside it):
-  `E4hDSjwJ9pydchacNAataX+j2/nWHaZ3csiXV7VrTKs=`
+- public key (base64 of the 32 raw bytes, also in `engine-manifest.pub` beside it):
+  `jz0m4medX7T8ZT1GUl9Un/jZDhvuRkPogbHeeV4m56M=`
 - fingerprint (SHA-256 of those 32 bytes):
-  `0ea02f0520f6f2554d110ad9e5c236919642b62fbb034280a6578f0b95f2465c`
+  `ac996e2a089a5d6fd26dec3334c17fb6f28e4f4379c33187c40591e62e2721df`
+
+The previous key (created 2026-11-02, public key `E4hDSjwJ9pydchacNAataX+j2/nWHaZ3csiXV7VrTKs=`,
+fingerprint `0ea02f0520f6f2554d110ad9e5c236919642b62fbb034280a6578f0b95f2465c`) signed the
+published `ferryx.1` and `ferryx.2` manifests. Its private half
+(`~/ferryx-releases/engine-signing/engine-release-ed25519.pem`) is gone from the owner's Mac
+(searched 2026-12-15 and 2026-12-18), so it can sign nothing new; its public key stays listed
+for one release so builds that still fetch those manifests keep verifying them. Rotating did not
+break a shipped app: each app pins its own `MANIFEST_URL`, so only a build that names
+`ferryx.3`, and therefore carries the new key, ever fetches a manifest the new key signed.
 
 Check that a key file matches the fingerprint with
 `openssl pkey -in <pem> -pubout -outform DER | tail -c 32 | shasum -a 256`. The test
 `a_manifest_signed_with_the_release_key_verifies_with_the_shipped_key` checks a manifest that
-this key signed (`src-tauri/src/browser/fixtures/engine-release/`) against the compiled-in key.
-Pass the `.pem` path as `--key` to `manifest` below. Only an app release that carries this key
-accepts engines that it signed, so ship the app before you publish the engine.
+this key signed (`src-tauri/src/browser/fixtures/engine-release/`) against the compiled-in keys,
+and `stage-engine.mjs` reads the same `TRUSTED_MANIFEST_KEYS` from `engine_install.rs`. Pass
+the key path as `--key` to `manifest` below.
 
 To make a new key instead (rotation):
 
@@ -1081,11 +1090,11 @@ bun scripts/browser-engine/release-engine.mjs keygen --out "$HOME/.config/ferryx
 ```
 
 This writes `engine-manifest.key` (PKCS#8 PEM, mode 0600) outside the repository and prints the
-public key. Put the printed line into `TRUSTED_MANIFEST_KEYS` in `engine_install.rs`, and ship
-an app release with it before publishing an engine signed by that key: an app that does not
-list the key refuses the engine. Back the private key up the same way as the updater key; never
-commit it, never pass it on argv in a shared terminal log. To rotate, add the new public key,
-release the app, sign engines with the new key, and drop the old key one release later.
+public key. Put the printed line into `TRUSTED_MANIFEST_KEYS` in `engine_install.rs` together
+with the engine version bump that the new key will sign: an app that does not list the key
+refuses the engine, and an app that pins an older engine never fetches the new manifest. Back
+the private key up the same way as the updater key; never commit it, never pass it on argv in a
+shared terminal log. Drop the old key one release later.
 
 Debug builds (only) also trust a key from `FERRYX_BROWSER_ENGINE_PUBLIC_KEY`, so QA can install
 an engine signed with a throwaway key from a test server set by
@@ -1099,10 +1108,20 @@ together when the engine changes, then on each OS:
 ```bash
 export ENGINE_OUT="$HOME/ferryx-releases/engine-$(date +%Y%m%d)"   # one fresh dir per release
 
-# macOS (maho-mac or this Mac): Developer ID, hardened runtime, then notarize and staple.
+# macOS on this Mac: Developer ID, hardened runtime, then notarize and staple.
 bun scripts/browser-engine/release-engine.mjs build --out "$ENGINE_OUT" \
   --identity "Developer ID Application: Indo Yoon (5DUM8WPB4C)" \
   --notarize --notary-profile FerryxNotary
+
+# macOS on maho-mac, which has the Developer ID identity but no FerryxNotary profile: build and
+# sign there (no --notarize), copy engine-macos-aarch64.{zip,json} into $ENGINE_OUT on this Mac,
+# then notarize, staple and re-record it here.
+bun scripts/browser-engine/release-engine.mjs build --out "$ENGINE_OUT" \
+  --identity "Developer ID Application: Indo Yoon (5DUM8WPB4C)"
+bun scripts/browser-engine/release-engine.mjs notarize --dir "$ENGINE_OUT" --notary-profile FerryxNotary
+
+# Linux x86_64 (a Linux build host): never code-signed, recorded as such.
+bun scripts/browser-engine/release-engine.mjs build --out "$ENGINE_OUT"
 
 # Windows (maho-win), with an Authenticode certificate in the user store:
 bun scripts/browser-engine/release-engine.mjs build --out "$ENGINE_OUT" --signtool-cert <thumbprint>
@@ -1111,20 +1130,25 @@ bun scripts/browser-engine/release-engine.mjs build --out "$ENGINE_OUT" --signto
 ```
 
 `build` runs `bundle-engine --release`, signs inside out (framework libraries, the framework,
-each helper app with `entitlements/helper.plist`, the outer app with `entitlements/engine.plist`:
+each helper app with `entitlements/helper.plist` except the base `ferryx_engine Helper.app`,
+which gets `entitlements/utility-helper.plist` (adds `disable-library-validation` so the
+on-device translation service can load Google-signed TranslateKit), the outer app with
+`entitlements/engine.plist`:
 allow-jit and unsigned executable memory for V8, camera and microphone for pages), checks
 `codesign --verify --deep --strict` and records `spctl`, zips with `ditto` (symlinks and modes
-kept), and writes `engine-<platform>.zip` plus `engine-<platform>.json`. Copy the Windows pair
-into the same `$ENGINE_OUT` on the Mac, then sign the manifest and check it as the app will:
+kept), and writes `engine-<platform>.zip` plus `engine-<platform>.json`. From an agent's
+background session the login keychain is locked, so run `notarize` (and `build --notarize`)
+through a `launchctl bootstrap gui/$(id -u)` job. Copy the Windows and Linux pairs into the
+same `$ENGINE_OUT` on the Mac, then sign the manifest and check it as the app will:
 
 ```bash
 bun scripts/browser-engine/release-engine.mjs manifest --dir "$ENGINE_OUT" \
-  --key "$HOME/ferryx-releases/engine-signing/engine-release-ed25519.pem"
+  --key "$HOME/.config/ferryx/engine-key/engine-manifest.key"
 bun scripts/browser-engine/release-engine.mjs verify --dir "$ENGINE_OUT" \
-  --public-key "$(cat "$HOME/ferryx-releases/engine-signing/engine-release-ed25519.pub")"
-# the app's own verifier, same check in Rust:
+  --public-key "$(cat "$HOME/.config/ferryx/engine-key/engine-manifest.pub")"
+# the app's own verifier, same check in Rust (on a build host, not this Mac):
 cargo run --manifest-path src-tauri/Cargo.toml --example verify_engine_manifest -- \
-  "$ENGINE_OUT" "$(cat "$HOME/ferryx-releases/engine-signing/engine-release-ed25519.pub")"
+  "$ENGINE_OUT" "$(cat "$HOME/.config/ferryx/engine-key/engine-manifest.pub")"
 ```
 
 Publishing is a separate, owner-approved step. Without `--publish` the command only prints the
@@ -1135,13 +1159,11 @@ to run under CI and fails if the release already exists (no `--clobber`).
 
 ```bash
 bun scripts/browser-engine/release-engine.mjs publish --dir "$ENGINE_OUT" \
-  --public-key "$(cat "$HOME/ferryx-releases/engine-signing/engine-release-ed25519.pub")" --publish
+  --public-key "$(cat "$HOME/.config/ferryx/engine-key/engine-manifest.pub")" --publish
 ```
 
-Nothing has been published yet: the release key was created and wired in, and signing was
-proved in CI on test zips, but publishing `browser-engine-<ENGINE_VERSION>` is left to the
-owner. Publish it only after an app release that contains the key is out, with the `build`,
-`manifest`, `verify` and `publish ... --publish` commands above on the owner's machines.
+Published so far: `browser-engine-156.2.0-ferryx.1` and `ferryx.2` (2026-12-09, previous key)
+and `ferryx.3` (2026-12-18, current key); `docs/browser/ENGINES.md` lists them.
 
 Then install from a released app build on each OS (Settings > Browser > Chromium Engine >
 Download) and open a browser tab. If a published engine is bad, publish a fixed one under a new

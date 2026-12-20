@@ -115,6 +115,7 @@ tool_ids! {
     GetState => "browser.get_state",
     Console => "browser.console",
     Wait => "browser.wait",
+    Read => "browser.read",
     DialogList => "browser.dialog.list",
     DownloadList => "browser.download.list",
     CookiesRead => "browser.cookies.read",
@@ -137,6 +138,7 @@ tool_ids! {
     DriverClaim => "browser.driver.claim",
     DriverRelease => "browser.driver.release",
     DriverHeartbeat => "browser.driver.heartbeat",
+    TabLease => "browser.lease",
     RemoteAttach => "browser.remote.attach",
     Eval => "browser.eval",
     WaitFunction => "browser.wait_function",
@@ -243,6 +245,9 @@ impl ToolId {
             Self::GetState => spec(self, S::Read, false, Some(G::Read), false),
             Self::Console => spec(self, S::Read, true, Some(G::Read), false),
             Self::Wait => spec(self, S::Read, false, Some(G::Read), true),
+            // Extracting the page's content returns page data a read grant covers; unlike
+            // `eval` it runs no caller script, so it stays on the read scope. On-device only.
+            Self::Read => spec(self, S::Read, true, Some(G::Read), false),
             Self::DialogList => spec(self, S::Read, true, Some(G::Read), false),
             Self::DownloadList => spec(self, S::Read, true, None, false),
             Self::CookiesRead => spec(self, S::Read, true, Some(G::Eval), false),
@@ -265,6 +270,12 @@ impl ToolId {
             Self::DriverClaim => spec(self, S::Interact, false, None, false),
             Self::DriverRelease => spec(self, S::Interact, false, None, false),
             Self::DriverHeartbeat => spec(self, S::Interact, false, None, false),
+            // Explicitly claiming a tab's agent lease is the local twin of the remote driver
+            // claim: an interact-level capability on the existing per-tab lease, needing no
+            // origin grant (the lease itself is the capability it claims). It carries no lease
+            // obligation: admission taking the lease would make a release acquire one first and
+            // turn a foreign holder into a generic refusal; `execute_tab_lease` owns the claim.
+            Self::TabLease => spec(self, S::Interact, false, None, false),
             Self::RemoteAttach => spec(self, S::Interact, false, None, false),
             Self::Eval => spec(self, S::Eval, true, Some(G::Eval), true),
             Self::WaitFunction => spec(self, S::Eval, true, Some(G::Eval), true),
@@ -345,6 +356,15 @@ impl ToolSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_lease_claims_a_tab_lease_without_an_origin_grant() {
+        let spec = ToolId::TabLease.spec();
+        assert_eq!(spec.scope, Scope::Interact);
+        assert_eq!(spec.origin_grant, None);
+        assert!(!spec.requires_lease);
+        assert!(!spec.sensitive);
+    }
 
     #[test]
     fn request_help_needs_an_interact_grant_and_the_tab_lease() {

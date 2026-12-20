@@ -8,8 +8,6 @@ import {
   isNavigableBrowserUrl,
   isPrivateBrowserProfileId,
   loadBrowserSettings,
-  resolveSupportedBrowserProfileId,
-  supportedBrowserProfiles,
 } from "./browserSettings";
 import { getBrowserScroll, type BrowserScrollPosition } from "./browserHistory";
 import { normalizeSessionId, providerSessionKeyForAgent } from "./agentResume";
@@ -580,9 +578,12 @@ export function deserializeWorkspaceState(
 
   const browserSettings = loadBrowserSettings();
   const restoreBrowser = browserSettings.restoreTabsOnLaunch;
-  const supportedProfiles = supportedBrowserProfiles(browserSettings);
-  const knownProfiles = new Set(supportedProfiles.map((profile) => profile.id));
-  const fallbackProfileId = resolveSupportedBrowserProfileId(browserSettings.defaultProfileId, browserSettings);
+  // A tab keeps every profile the settings still list. Whether this platform can open it now
+  // (a named profile on macOS needs the Chromium engine) is decided when the tab is created
+  // (`resolveCreateProfileId`), which reads the engine status first: restore runs before the
+  // startup status read, and filtering here moved every named-profile tab to Default for good.
+  const knownProfiles = new Set(browserSettings.profiles.map((profile) => profile.id));
+  const fallbackProfileId = browserSettings.defaultProfileId;
 
   let globalLiveEpoch: string | null = null;
   const liveSessionMap = new Map<string, { daemonEpoch: string | null; running: boolean; incarnation?: string | null; recoveryAuthority?: RecoveryAuthorityEvidence | null }>();

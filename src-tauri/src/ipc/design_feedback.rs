@@ -46,7 +46,7 @@ pub fn build_design_feedback_prompt(
     png_path: &str,
     memo: &str,
 ) -> String {
-    let element_line = if let Some(el) = snapshot.dom_elements.first() {
+    let mut element_line = if let Some(el) = snapshot.dom_elements.first() {
         format!(
             "Element: {} id={} bounds=({},{},{},{})",
             sanitize_prompt_field(&el.tag),
@@ -59,6 +59,9 @@ pub fn build_design_feedback_prompt(
     } else {
         "Element: (capture only)".to_string()
     };
+    if let Some(reference) = &snapshot.element_ref {
+        element_line.push_str(&format!(" ref={}", sanitize_prompt_field(reference)));
+    }
 
     let sanitized_memo = sanitize_prompt_field(memo);
     let note_line = if sanitized_memo.is_empty() {
@@ -350,6 +353,7 @@ mod tests {
             outer_html: String::new(),
             css: String::new(),
             dom_elements: elements,
+            element_ref: None,
         }
     }
 
@@ -375,6 +379,22 @@ mod tests {
         assert!(prompt.contains("This button needs 8px left margin"));
         assert!(prompt.ends_with('\n'));
         assert!(!prompt.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn design_feedback_prompt_names_the_picked_elements_ref() {
+        let mut snapshot = snapshot_with(vec![DomElementBox {
+            id: String::new(),
+            tag: "a".into(),
+            bounds: [0.0, 0.0, 10.0, 10.0],
+            text: None,
+        }]);
+        snapshot.element_ref = Some("k3f9.12".into());
+        let prompt = build_design_feedback_prompt(&snapshot, "/tmp/x.png", "");
+        assert!(prompt.contains("ref=k3f9.12"));
+        snapshot.element_ref = None;
+        let prompt = build_design_feedback_prompt(&snapshot, "/tmp/x.png", "");
+        assert!(!prompt.contains("ref="));
     }
 
     #[test]

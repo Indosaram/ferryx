@@ -44,7 +44,35 @@ const tauriMocks = vi.hoisted(() => ({
       tauriMocks.stateChangedListener = null;
     };
   }),
+  reports: [] as string[][],
+  reportListener: null as null | ((browserIds: string[]) => void),
+  setSuspendedBrowsers: vi.fn(async (tabs: Array<{ browserId: string }>): Promise<void> => {
+    const browserIds = tabs.map((tab) => tab.browserId);
+    tauriMocks.reports.push(browserIds);
+    tauriMocks.reportListener?.(browserIds);
+  }),
+  resumedListener: null as null | ((payload: { browserId: string }) => void),
+  onBrowserSessionResumed: vi.fn(async (listener: (payload: { browserId: string }) => void) => {
+    tauriMocks.resumedListener = listener;
+    return () => {
+      tauriMocks.resumedListener = null;
+    };
+  }),
 }));
+
+/** Resolves with the first report (already sent or still to come) that lists exactly `browserIds`. */
+function reportOf(browserIds: string[]): Promise<string[]> {
+  const matches = (reported: string[]) => reported.join() === browserIds.join();
+  const sent = tauriMocks.reports.find(matches);
+  if (sent) return Promise.resolve(sent);
+  return new Promise((resolve) => {
+    tauriMocks.reportListener = (reported) => {
+      if (!matches(reported)) return;
+      tauriMocks.reportListener = null;
+      resolve(reported);
+    };
+  });
+}
 
 const agentMocks = vi.hoisted(() => ({
   overview: vi.fn(async (): Promise<BrowserAgentOverview> => ({ settings: { requirePairing: true }, pending: [], controllers: [] })),
@@ -65,6 +93,8 @@ vi.mock("../lib/browserTauri", async (importOriginal) => {
     listBrowsers: tauriMocks.listBrowsers,
     closeBrowser: tauriMocks.closeBrowser,
     onBrowserStateChanged: tauriMocks.onBrowserStateChanged,
+    setSuspendedBrowsers: tauriMocks.setSuspendedBrowsers,
+    onBrowserSessionResumed: tauriMocks.onBrowserSessionResumed,
   };
 });
 
@@ -157,6 +187,10 @@ describe("global browser session hydration", () => {
     tauriMocks.listBrowsers.mockResolvedValue([]);
     tauriMocks.onBrowserStateChanged.mockClear();
     tauriMocks.stateChangedListener = null;
+    tauriMocks.setSuspendedBrowsers.mockClear();
+    tauriMocks.reports = [];
+    tauriMocks.reportListener = null;
+    tauriMocks.resumedListener = null;
     agentMocks.overview.mockClear();
     agentMocks.onBrowserAgentApprovals.mockClear();
     agentMocks.approvalsListener = null;
@@ -246,6 +280,23 @@ describe("global browser session hydration", () => {
     expect(browserSessionPendingOnShow("b1", store)).toBe(false);
     await ensureBrowserSessionOnShow("b1", store);
     expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+  });
+
+  it("a restored tab saved without its profile keeps the one its session opened in", async () => {
+    // Todo 55: such a tab followed the default profile on every restore, so changing the default
+    // moved it to another cookie jar. Its first session's profile is kept from then on; a
+    // profile the tab already records is never replaced by the one the host used.
+    const store = testStore();
+    store.upsertTab({ browserId: "legacy", url: "https://one.test/" });
+    store.upsertTab({ browserId: "named", url: "https://two.test/", profileId: "work" });
+    await hydrateGlobalBrowserStore(store);
+    expect(store.getState().tabs.legacy.profileId).toBeUndefined();
+
+    await ensureBrowserSessionOnShow("legacy", store);
+    await ensureBrowserSessionOnShow("named", store);
+
+    expect(store.getState().tabs.legacy.profileId).toBe("default");
+    expect(store.getState().tabs.named.profileId).toBe("work");
   });
 
   it("a restore waits for a pending Unload, so the close cannot undo it", async () => {
@@ -348,6 +399,36 @@ describe("global browser session hydration", () => {
     expect(tauriMocks.stateChangedListener).toBeNull();
   });
 
+  it("lists restored tabs without a session to the host and adopts one a controller resumed", async () => {
+    const store = testStore();
+    store.upsertTab({ browserId: "b1", url: "https://one.test/" });
+    store.upsertTab({ browserId: "b2", url: "https://two.test/" });
+    store.upsertTab({ browserId: "secret", url: "https://secret.test/", private: true });
+
+    const { unmount } = renderHook(() => useGlobalBrowserStoreSync(store));
+    // Launch hydration suspends b1 and b2; the private tab is never offered.
+    await act(async () => {
+      await reportOf(["b1", "b2"]);
+    });
+    const offered = tauriMocks.setSuspendedBrowsers.mock.calls.at(-1)?.[0] ?? [];
+    expect(offered[0]).toEqual(expect.objectContaining({ browserId: "b1", url: "https://one.test/", visible: false }));
+    expect(tauriMocks.ensureBrowser).not.toHaveBeenCalled();
+    expect(tauriMocks.resumedListener).not.toBeNull();
+
+    // A controller's lease made the host create b1's session: the tab adopts it and is live.
+    await act(async () => {
+      tauriMocks.resumedListener?.({ browserId: "b1" });
+      await reportOf(["b2"]);
+    });
+    expect(tauriMocks.ensureBrowser).toHaveBeenCalledTimes(1);
+    expect(tauriMocks.ensureBrowser).toHaveBeenCalledWith(expect.objectContaining({ browserId: "b1", visible: false }));
+    expect(store.getState().tabs.b1.suspended).toBe(false);
+    expect(store.getState().tabs.b2.suspended).toBe(true);
+
+    unmount();
+    expect(tauriMocks.resumedListener).toBeNull();
+  });
+
   it("ignores state changes for browser sessions the store does not know", () => {
     const store = testStore();
     store.upsertTab({ browserId: "known", url: "https://known.test/" });
@@ -370,12 +451,14 @@ describe("global browser session hydration", () => {
           id: "controller-1",
           label: "QA agent",
           revoked: false,
+          live: true,
           grants: [{ origin: "https://granted.test", scopes: ["read"], persistent: false }],
         },
         {
           id: "controller-2",
           label: "Revoked agent",
           revoked: true,
+          live: true,
           grants: [{ origin: "https://other.test", scopes: ["read"], persistent: false }],
         },
       ],
@@ -389,5 +472,36 @@ describe("global browser session hydration", () => {
 
     // A second application with nothing new writes nothing.
     expect(applyAgentOverviewToStore(store, overview)).toBe(0);
+  });
+
+  // F3 r2 todo 68: a controller whose process exited keeps its pairing and grants, but no
+  // longer marks their tabs; a tab it leased stays marked only while the lease lives.
+  it("clears the marks of a controller that exited and keeps leased tabs marked", () => {
+    const store = testStore();
+    store.upsertTab({ browserId: "granted", url: "https://granted.test/page" });
+    store.upsertTab({ browserId: "leased", url: "https://leased.test/page" });
+    const controller = {
+      id: "controller-1",
+      label: "QA agent",
+      revoked: false,
+      grants: [{ origin: "https://granted.test", scopes: ["read" as const], persistent: true }],
+    };
+    const overview = (live: boolean, leased: boolean): BrowserAgentOverview => ({
+      settings: { requirePairing: true },
+      pending: [],
+      controllers: [{ ...controller, live }],
+      leases: leased ? [{ browserId: "leased", controllerId: controller.id, expiresInMs: 9000 }] : [],
+    });
+
+    expect(applyAgentOverviewToStore(store, overview(true, true))).toBe(2);
+    expect(store.getState().tabs.granted.agentControlled).toBe(true);
+    expect(store.getState().tabs.leased.agentControlled).toBe(true);
+
+    expect(applyAgentOverviewToStore(store, overview(false, true))).toBe(1);
+    expect(store.getState().tabs.granted.agentControlled).toBe(false);
+    expect(store.getState().tabs.leased.agentControlled).toBe(true);
+
+    expect(applyAgentOverviewToStore(store, overview(false, false))).toBe(1);
+    expect(store.getState().tabs.leased.agentControlled).toBe(false);
   });
 });

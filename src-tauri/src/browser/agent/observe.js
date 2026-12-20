@@ -454,6 +454,362 @@
       elements: elements, frames: [], truncated: truncated, text: text,
     };
   }
+  // Read mode (`browser read`): the page's main content, distilled on-device the way a reader
+  // view does it. Paragraphs score their ancestors (text length, commas, class/id hints, link
+  // density); the best-scoring container (or its enclosing <article>) is rendered as markdown or
+  // plain text with headings, lists, links, code and tables, while navigation, sidebars, footers,
+  // share/comment/ad blocks, forms, hidden subtrees and executable elements are dropped. A page
+  // with no such container is read as best-effort body text with page chrome removed, and the
+  // result says so in `note`. Only text, attributes and resolved URLs are read: nothing is
+  // parsed, inserted or run, links keep only http(s)/mailto targets, and form values never reach
+  // the result.
+  var READ_SKIP = dict({ script: 1, style: 1, noscript: 1, template: 1, svg: 1, canvas: 1, head: 1, iframe: 1, frame: 1, object: 1, embed: 1, input: 1, textarea: 1, select: 1, button: 1, form: 1, dialog: 1, video: 1, audio: 1, map: 1 });
+  var READ_CHROME = dict({ nav: 1, aside: 1, footer: 1 });
+  var READ_CHROME_ROLES = dict({ navigation: 1, banner: 1, contentinfo: 1, complementary: 1, search: 1, dialog: 1, alertdialog: 1, menu: 1, menubar: 1, toolbar: 1, tablist: 1 });
+  var READ_BLOCKS = dict({ address: 1, article: 1, center: 1, dd: 1, details: 1, div: 1, dl: 1, dt: 1, figcaption: 1, figure: 1, header: 1, li: 1, main: 1, section: 1, summary: 1, td: 1, th: 1 });
+  var READ_NEGATIVE = new P.RegExp('(^|[\\s_-])(nav|navbar|navigation|menu|footer|sidebar|comments?|related|share|sharing|social|promo|ads?|advert|advertisement|sponsored|cookie|consent|breadcrumbs?|subscribe|newsletter|popup|modal|widget|masthead|toc)([\\s_-]|$)', 'i');
+  var READ_POSITIVE = new P.RegExp('(^|[\\s_-])(article|content|entry|post|story|main|body|text|prose|blog)([\\s_-]|$)', 'i');
+  var READ_URL_ESCAPES = [[new P.RegExp('\\(', 'g'), '%28'], [new P.RegExp('\\)', 'g'), '%29'], [new P.RegExp('\\s', 'g'), '%20']];
+  var READ_LABEL = new P.RegExp('([\\[\\]])', 'g');
+  var READ_PIPE = new P.RegExp('\\|', 'g');
+  var READ_LINES = new P.RegExp('\\n', 'g');
+  // Page text that looks like markup stays text when the markdown is rendered.
+  var READ_ANGLE = new P.RegExp('<', 'g');
+  // Paragraph text an article container must hold; below it the page is read best-effort.
+  var READ_ARTICLE_CHARS = 200;
+  var READ_UNBOUNDED = 1000000000;
+  M.test = method('RegExp', 'test');
+  M.elQsa = method('Element', 'querySelectorAll');
+  M.href = getter('HTMLAnchorElement', 'href');
+  M.imgSrc = getter('HTMLImageElement', 'src');
+  function readText(el) { return clean(call(M.text, el), READ_UNBOUNDED); }
+  function hinted(re, el) { return call(M.test, re, [(attr(el, 'class') || '') + ' ' + (attr(el, 'id') || '')]); }
+  // Page chrome: navigation, sidebars, footers, menus and blocks whose class or id names them
+  // (unless it also names content). `strict` also drops <header>, for the best-effort read of a
+  // whole body, where the header is the site's banner rather than an article's.
+  function isChrome(el, tag, strict) {
+    if (READ_CHROME[tag] || (strict && tag === 'header')) return true;
+    var role = attr(el, 'role');
+    if (role && READ_CHROME_ROLES[call(M.lower, call(M.trim, role))]) return true;
+    return hinted(READ_NEGATIVE, el) && !hinted(READ_POSITIVE, el);
+  }
+  function insideChrome(el, body) {
+    for (var node = el; node && node !== body; node = call(M.parent, node)) {
+      if (isChrome(node, tagOf(node), false)) return true;
+    }
+    return false;
+  }
+  function linkDensity(el) {
+    var total = readText(el).length;
+    if (!total) return 1;
+    var links = 0;
+    each(call(M.elQsa, el, ['a']), function (a) { links += readText(a).length; });
+    return links / total;
+  }
+  function initialScore(el) {
+    var tag = tagOf(el);
+    var score = 0;
+    if (tag === 'article' || tag === 'main' || attr(el, 'role') === 'main') score += 10;
+    else if (tag === 'div' || tag === 'section') score += 5;
+    else if (tag === 'pre' || tag === 'td' || tag === 'blockquote') score += 3;
+    else if (tag === 'ol' || tag === 'ul' || tag === 'dl' || tag === 'li' || tag === 'form' || tag === 'address') score -= 3;
+    if (hinted(READ_POSITIVE, el)) score += 25;
+    if (hinted(READ_NEGATIVE, el)) score -= 25;
+    return score;
+  }
+  // The element holding the page's main content, or null when no container holds enough
+  // paragraph text to count as an article.
+  function mainContent(body) {
+    var scores = new P.Map();
+    var candidates = [];
+    var paragraphs = [];
+    each(call(M.elQsa, body, ['p,pre,blockquote,td']), function (p) {
+      var text = readText(p);
+      if (text.length < 25 || insideChrome(p, body) || hidden(p)) return true;
+      push(paragraphs, { el: p, length: text.length });
+      var length = text.length;
+      var score = call(M.split, text, [',']).length + (length >= 300 ? 3 : length >= 200 ? 2 : length >= 100 ? 1 : 0);
+      var node = call(M.parent, p);
+      for (var level = 1; node && level <= 3; level += 1) {
+        var entry = call(M.mapGet, scores, [node]);
+        if (entry === undefined) {
+          entry = { el: node, score: initialScore(node) };
+          call(M.mapSet, scores, [node, entry]);
+          push(candidates, entry);
+        }
+        entry.score += score / level;
+        if (node === body) break;
+        node = call(M.parent, node);
+      }
+      return true;
+    });
+    var best = null;
+    var bestScore = 0;
+    for (var c = 0; c < candidates.length; c += 1) {
+      var weighted = candidates[c].score * (1 - linkDensity(candidates[c].el));
+      if (weighted > bestScore) { best = candidates[c].el; bestScore = weighted; }
+    }
+    if (!best) return null;
+    // An article's title and byline sit beside its body inside the <article>.
+    for (var up = best; up && up !== body; up = call(M.parent, up)) {
+      if (tagOf(up) === 'article') { best = up; break; }
+    }
+    var held = 0;
+    for (var i = 0; i < paragraphs.length; i += 1) {
+      if (call(M.contains, best, [paragraphs[i].el])) held += paragraphs[i].length;
+    }
+    return held >= READ_ARTICLE_CHARS ? best : null;
+  }
+  function safeUrl(url) {
+    var text = '' + (url || '');
+    var lower = call(M.lower, text);
+    var allowed = call(M.indexOf, lower, ['https:']) === 0 || call(M.indexOf, lower, ['http:']) === 0 || call(M.indexOf, lower, ['mailto:']) === 0;
+    if (!allowed) return '';
+    for (var i = 0; i < READ_URL_ESCAPES.length; i += 1) text = call(M.replace, text, READ_URL_ESCAPES[i]);
+    return text;
+  }
+  // Renders `root` as blocks of markdown (or plain text), at most `budget` characters.
+  function render(root, markdown, strict, budget) {
+    var blocks = [];
+    var used = 0;
+    var truncated = false;
+    var run = '';
+    var page = call(M.split, '' + location.href, ['#'])[0] + '#';
+    function emit(block) {
+      if (truncated || !block) return;
+      if (used + block.length + 2 > budget) {
+        var room = budget - used;
+        if (room > 1) push(blocks, call(M.slice, block, [0, room - 1]));
+        truncated = true;
+        return;
+      }
+      push(blocks, block);
+      used += block.length + 2;
+    }
+    // A text node's characters; in markdown a `<` is escaped so page text never becomes HTML.
+    function textOf(node) {
+      var data = '' + call(M.data, node);
+      return markdown ? call(M.replace, data, [READ_ANGLE, '\\<']) : data;
+    }
+    function flush() {
+      var text = clean(run, READ_UNBOUNDED);
+      run = '';
+      if (text) emit(text);
+    }
+    function skip(el, tag) {
+      return !!READ_SKIP[tag] || hiddenSelf(el) || (el !== root && isChrome(el, tag, strict));
+    }
+    function link(el, text) {
+      var href = safeUrl(call(M.href, el));
+      if (!markdown || !href || call(M.indexOf, href, [page]) === 0) return text;
+      return '[' + call(M.replace, text, [READ_LABEL, '\\$1']) + '](' + href + ')';
+    }
+    function image(el) {
+      var alt = clean(attr(el, 'alt'), 200);
+      var src = safeUrl(call(M.imgSrc, el));
+      return markdown && alt && src ? ' ![' + call(M.replace, alt, [READ_LABEL, '\\$1']) + '](' + src + ') ' : '';
+    }
+    // One element's inline text with its markdown emphasis, code and link.
+    function inlineNode(el, tag, depth) {
+      if (tag === 'br') return ' ';
+      if (tag === 'img') return image(el);
+      var inner = inline(el, depth + 1);
+      if (READ_BLOCKS[tag]) return ' ' + inner + ' ';
+      if (tag === 'a') {
+        var label = clean(inner, READ_UNBOUNDED);
+        return label ? link(el, label) : '';
+      }
+      if (!markdown) return inner;
+      // Code spans show their characters verbatim, so they take the raw text, unescaped.
+      if (tag === 'code' || tag === 'kbd' || tag === 'samp') {
+        var code = readText(el);
+        return code ? '`' + code + '`' : '';
+      }
+      var text = clean(inner, READ_UNBOUNDED);
+      if (!text) return inner;
+      if (tag === 'strong' || tag === 'b') return '**' + text + '**';
+      if (tag === 'em' || tag === 'i') return '_' + text + '_';
+      return inner;
+    }
+    function inline(node, depth) {
+      var out = '';
+      if (depth > 200) return out;
+      var kids = call(M.childNodes, node);
+      var length = call(M.listLength, kids);
+      for (var i = 0; i < length; i += 1) {
+        var child = kids[i];
+        var type = call(M.nodeType, child);
+        if (type === 3) { out += textOf(child); continue; }
+        if (type !== 1) continue;
+        var tag = tagOf(child);
+        if (!skip(child, tag)) out += inlineNode(child, tag, depth);
+      }
+      return out;
+    }
+    function list(el, ordered, indent) {
+      var out = '';
+      var n = 1;
+      var pad = call(M.slice, '                ', [0, indent * 2]);
+      each(call(M.childNodes, el), function (item) {
+        if (call(M.nodeType, item) !== 1 || tagOf(item) !== 'li' || skip(item, 'li')) return true;
+        var text = '';
+        var nested = '';
+        each(call(M.childNodes, item), function (part) {
+          var type = call(M.nodeType, part);
+          if (type === 3) { text += textOf(part); return true; }
+          if (type !== 1) return true;
+          var tag = tagOf(part);
+          if (skip(part, tag)) return true;
+          if ((tag === 'ul' || tag === 'ol') && indent < 8) {
+            var sub = list(part, tag === 'ol', indent + 1);
+            if (sub) nested += '\n' + sub;
+          } else {
+            text += inlineNode(part, tag, 0);
+          }
+          return true;
+        });
+        text = clean(text, READ_UNBOUNDED);
+        if (!text && !nested) return true;
+        out += (out ? '\n' : '') + pad + (ordered ? n + '. ' : '- ') + text + nested;
+        n += 1;
+        return true;
+      });
+      return out;
+    }
+    function table(el) {
+      var out = '';
+      var rows = 0;
+      each(call(M.elQsa, el, ['tr']), function (row) {
+        var cells = '';
+        var count = 0;
+        each(call(M.childNodes, row), function (cell) {
+          if (call(M.nodeType, cell) !== 1) return true;
+          var tag = tagOf(cell);
+          if ((tag !== 'td' && tag !== 'th') || skip(cell, tag)) return true;
+          var text = call(M.replace, clean(inline(cell, 0), READ_UNBOUNDED), [READ_PIPE, '\\|']);
+          cells += (count ? ' | ' : '') + text;
+          count += 1;
+          return true;
+        });
+        if (!count) return true;
+        out += (out ? '\n' : '') + (markdown ? '| ' + cells + ' |' : cells);
+        if (markdown && rows === 0) {
+          var rule = '|';
+          for (var k = 0; k < count; k += 1) rule += ' --- |';
+          out += '\n' + rule;
+        }
+        rows += 1;
+        return true;
+      });
+      return out;
+    }
+    function walk(node, depth) {
+      if (truncated || depth > 200) return;
+      var kids = call(M.childNodes, node);
+      var length = call(M.listLength, kids);
+      for (var i = 0; i < length && !truncated; i += 1) {
+        var child = kids[i];
+        var type = call(M.nodeType, child);
+        if (type === 3) { run += textOf(child); continue; }
+        if (type !== 1) continue;
+        var tag = tagOf(child);
+        if (skip(child, tag)) continue;
+        var level = HEADINGS[tag];
+        if (level) {
+          flush();
+          var heading = clean(inline(child, depth + 1), READ_UNBOUNDED);
+          if (heading) emit(markdown ? call(M.slice, '######', [0, level]) + ' ' + heading : heading);
+        } else if (tag === 'p') {
+          flush();
+          emit(clean(inline(child, depth + 1), READ_UNBOUNDED));
+        } else if (tag === 'ul' || tag === 'ol') {
+          flush();
+          emit(list(child, tag === 'ol', 0));
+        } else if (tag === 'pre') {
+          flush();
+          var code = call(M.trim, '' + call(M.text, child));
+          if (code) emit(markdown ? '```\n' + code + '\n```' : code);
+        } else if (tag === 'table') {
+          flush();
+          emit(table(child));
+        } else if (tag === 'blockquote') {
+          flush();
+          var start = blocks.length;
+          walk(child, depth + 1);
+          flush();
+          if (markdown) {
+            for (var b = start; b < blocks.length; b += 1) blocks[b] = '> ' + call(M.replace, blocks[b], [READ_LINES, '\n> ']);
+          }
+        } else if (tag === 'hr') {
+          flush();
+          if (markdown) emit('---');
+        } else if (READ_BLOCKS[tag]) {
+          flush();
+          walk(child, depth + 1);
+          flush();
+        } else {
+          run += inlineNode(child, tag, depth);
+        }
+      }
+    }
+    walk(root, 0);
+    flush();
+    return { blocks: blocks, truncated: truncated };
+  }
+  function metaContent(selector) {
+    var found = call(M.qsa, document, [selector]);
+    return call(M.listLength, found) ? clean(attr(found[0], 'content'), 300) : '';
+  }
+  // The article's author line: a `.byline`/`.author`/`rel=author` element (preferring one inside
+  // the article) or the author meta tag. `shown` is true when the rendered article already holds it.
+  function bylineOf(root) {
+    var fallback = null;
+    var found = call(M.qsa, document, ['.byline,.author,[rel="author"],[itemprop="author"]']);
+    var length = call(M.listLength, found);
+    for (var i = 0; i < length; i += 1) {
+      var text = readText(found[i]);
+      if (!text || text.length > 120 || hidden(found[i])) continue;
+      if (call(M.contains, root, [found[i]])) return { text: text, shown: true };
+      if (!fallback && !insideChrome(found[i], call(M.body, document))) fallback = { text: text, shown: false };
+    }
+    if (fallback) return fallback;
+    var meta = metaContent('meta[name="author"]');
+    return meta ? { text: meta, shown: false } : null;
+  }
+  function readPage() {
+    var markdown = op.mode === 'markdown';
+    if (!markdown && op.mode !== 'text') return fail('unsupported', 'unknown read format');
+    var budget = op.maxChars || 20000;
+    var title = clean(call(M.title, document), 1024) || metaContent('meta[property="og:title"]');
+    var result = { ok: true, url: '' + location.href, title: title, byline: null, content: '', truncated: false, distilled: false, note: null };
+    var body = call(M.body, document);
+    if (!body) {
+      result.note = 'the page has no body to read';
+      return result;
+    }
+    var root = mainContent(body);
+    var rendered = render(root || body, markdown, !root, budget);
+    // A page that is all chrome still reads as something rather than nothing.
+    if (!root && !rendered.blocks.length) rendered = render(body, markdown, false, budget);
+    var head = '';
+    if (root) {
+      var hasTitle = tagOf(root) === 'h1' || call(M.listLength, call(M.elQsa, root, ['h1'])) > 0;
+      if (title && !hasTitle) head += (markdown ? '# ' : '') + title + '\n\n';
+      var byline = bylineOf(root);
+      if (byline) {
+        result.byline = byline.text;
+        if (!byline.shown) head += (markdown ? '_' + byline.text + '_' : byline.text) + '\n\n';
+      }
+    } else {
+      result.note = 'no main article was found; this is best-effort page text with navigation and page chrome removed';
+    }
+    var content = head;
+    for (var i = 0; i < rendered.blocks.length; i += 1) content += (i ? '\n\n' : '') + rendered.blocks[i];
+    result.content = call(M.slice, content, [0, budget]);
+    result.truncated = rendered.truncated || content.length > budget;
+    result.distilled = !!root;
+    return result;
+  }
   function resolve(store) {
     var ref = '' + op.ref;
     var dot = call(M.indexOf, ref, ['.']);
@@ -700,7 +1056,24 @@
 
   try {
     if (op.op === 'check') return check();
+    if (op.op === 'read') return readPage();
     if (op.op === 'observe') return op.mode === 'text' ? observeText(storeFor(true)) : observe(storeFor(true));
+    // The element the user picked with Ferryx's element picker (Chromium engine tabs, where the
+    // picker runs in this same isolated world): it gets a ref from the observe store, so an
+    // agent can act on the picked element as on one an observe listed.
+    if (op.op === 'pickRef') {
+      var world = globalThis.__ferryxWorld;
+      var picked = world && world.picker ? world.picker.target : null;
+      if (!picked || !picked.isConnected) return fail('stale', 'no picked element is on the page');
+      var pickedTag = tagOf(picked);
+      return {
+        ok: true,
+        ref: refFor(storeFor(true), picked),
+        tag: pickedTag,
+        role: roleOf(picked, pickedTag),
+        name: nameOf(picked, pickedTag),
+      };
+    }
     var store = storeFor(false);
     if (!store) {
       if (op.op === 'resolveFileInput') throw new P.Error('FERRYX_UPLOAD_ERR:stale:this document has not been observed; observe again');

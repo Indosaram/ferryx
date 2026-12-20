@@ -68,6 +68,59 @@ pub fn mouse_click_events(x: f64, y: f64, click_count: u32) -> Vec<Value> {
     events
 }
 
+/// [`mouse_click_events`] for a tab that is `hidden` (another tab or pane is shown over it) or
+/// not. Chromium answers the hover move of a hidden widget only after its ~5 s input-ack timeout
+/// (WebView2: task-24 probe; the engine: Windows GUI QA r4, 5009-5021 ms), which outlasts every
+/// call timeout, while the press and release answer and commit at once. A hidden tab's click is
+/// therefore the press/release without the move, so it commits instead of timing out untyped.
+pub fn click_events(x: f64, y: f64, click_count: u32, hidden: bool) -> Vec<Value> {
+    let mut events = mouse_click_events(x, y, click_count);
+    if hidden {
+        events.retain(|event| event["type"] != "mouseMoved");
+    }
+    events
+}
+
+/// The page expression read before a trusted click or key on a hidden tab: how many paint
+/// timing entries the current document has. A document gets them only once a frame of it was
+/// presented, which is also when Chromium stops dropping its input.
+///
+/// Chromium suppresses clicks and key events in the renderer until the current document has
+/// painted, while every `Input.dispatch*` call is still answered `{}`. A hidden tab produces no
+/// frames, so a document that loaded or navigated while hidden never paints and its input is a
+/// silent no-op: measured on WebView2 (task-29 probe) and on the engine (Windows GUI QA r5, a
+/// hidden navigate: click/key `dispatched:true`, `clicks=0`, still unpainted after 5 s), while
+/// `Input.insertText` lands. Both engines therefore read this before a hidden tab's click or
+/// key and refuse an unpainted document with [`paint_gate`]; showing the tab to let it paint
+/// would put it over the one the user sees.
+pub const PAINT_PROBE: &str = "performance.getEntriesByType('paint').length";
+
+/// `Runtime.evaluate` params for [`PAINT_PROBE`] in the page's main world.
+pub fn paint_probe_params() -> Value {
+    json!({ "expression": PAINT_PROBE, "returnByValue": true })
+}
+
+/// Whether the document painted, read from the [`paint_probe_params`] result; `None` when the
+/// result carries no count (an exception, an unexpected shape).
+pub fn painted(result: &Value) -> Option<bool> {
+    result
+        .pointer("/result/value")
+        .and_then(Value::as_u64)
+        .map(|entries| entries > 0)
+}
+
+/// The commit-or-typed-refusal decision for a trusted click or key on a hidden tab: only a
+/// document known to have painted takes the input; an unpainted or unreadable one is the typed
+/// `tab_hidden` refusal, decided before any input is sent so nothing can land later.
+pub fn paint_gate(painted: Option<bool>) -> Result<(), BrowserError> {
+    match painted {
+        Some(true) => Ok(()),
+        _ => Err(BrowserError::AutomationUnsupported(
+            super::limits::AutomationLimit::TabHidden,
+        )),
+    }
+}
+
 /// Key modifiers as CDP encodes them: Alt 1, Control 2, Meta 4, Shift 8.
 fn modifiers(keypress: &crate::ipc::browser::ParsedKeypress) -> u32 {
     u32::from(keypress.alt_key)

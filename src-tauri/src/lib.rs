@@ -430,7 +430,7 @@ fn install_app_menu<R: tauri::Runtime>(
             .services()
             .separator()
             .hide()
-            .hide_others()
+            .item(&hide_others_menu_item(app)?)
             .show_all()
             .separator()
             .quit()
@@ -464,7 +464,22 @@ fn install_app_menu<R: tauri::Runtime>(
     Ok(())
 }
 
-/// Handles the one Rust-owned menu id; every other click is forwarded to the frontend by
+/// The application menu's "Hide Others". AppKit's predefined item hides every other application,
+/// and on macOS each Chromium browser engine is one, so it hid every engine page view along with
+/// them; this one keeps the engines ([`browser::cef_engine::hide_other_applications`]).
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+fn hide_others_menu_item<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> tauri::Result<tauri::menu::MenuItem<R>> {
+    tauri::menu::MenuItemBuilder::with_id(HIDE_OTHERS_MENU_ID, "Hide Others")
+        .accelerator("Cmd+Alt+H")
+        .build(app)
+}
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+const HIDE_OTHERS_MENU_ID: &str = "app.hideOthers";
+
+/// Handles the Rust-owned menu ids; every other click is forwarded to the frontend by
 /// `ipc::native_menu::register_menu_event_forwarder`. Registered once: menu rebuilds keep ids.
 #[cfg(all(feature = "desktop", not(target_os = "linux")))]
 fn install_app_menu_event_handler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
@@ -487,6 +502,11 @@ fn install_app_menu_event_handler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) 
                 wall_time_ms,
                 "TEMPORARY-DIAGNOSTIC before menu dispatch"
             );
+        }
+        #[cfg(target_os = "macos")]
+        if event_id == HIDE_OTHERS_MENU_ID {
+            browser::cef_engine::hide_other_applications();
+            return;
         }
         if event_id == "window.close" {
             if let Some(window) = window_registry::focused_window(app) {
@@ -544,6 +564,9 @@ fn cmd_menu_set_table<R: tauri::Runtime>(
 #[tauri::command]
 fn cmd_shortcuts_set_native_table(table: Option<browser::bridge::keys::NativeOverrides>) {
     browser::bridge::keys::set_native_overrides(table);
+    // Chromium engine tabs claim their pane shortcuts before the page sees them.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    browser::cef_engine::push_accelerators();
 }
 
 /// Why the main window is being shown. Startup reasons reveal at most once; an explicit user
@@ -1554,6 +1577,40 @@ fn release_macos_window_drag_destination<R: tauri::Runtime>(
     Ok(())
 }
 
+/// Chromium engine panes on macOS are borderless windows of another app ordered directly above
+/// the Ferryx window (`cef_engine`). Clicking a Ferryx window orders it in front of every other
+/// app's windows while AppKit dispatches the mouse-down, without the window necessarily changing
+/// key or main state (no `Focused` event), which left the engine windows behind it and their
+/// panes blank. A mouse-up in an app window comes after that reorder has happened, so it puts
+/// the shown engine windows back above it. Activation by other means (Cmd-Tab, the Dock) is
+/// covered by the `Focused(true)` handler.
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "macos")]
+fn install_macos_engine_raise_monitor<R: tauri::Runtime>(app: &tauri::App<R>) {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSEvent, NSEventMask};
+    use std::ptr::NonNull;
+
+    let app_handle = app.handle().clone();
+    let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+        let event = unsafe { event_ptr.as_ref() };
+        if macos_app_window_by_number(&app_handle, event.windowNumber()).is_some() {
+            crate::browser::cef_engine::raise_windows();
+        }
+        event_ptr.as_ptr()
+    });
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp | NSEventMask::OtherMouseUp,
+            &block,
+        )
+    };
+    match monitor {
+        Some(monitor) => std::mem::forget(monitor),
+        None => tracing::warn!("could not install the engine window raise monitor"),
+    }
+}
+
 #[cfg(all(target_os = "macos", feature = "native-terminal"))]
 fn install_macos_terminal_focus_monitor<R: tauri::Runtime>(
     app: &tauri::App<R>,
@@ -2023,9 +2080,10 @@ fn defer_main_window<R: tauri::Runtime>(context: &mut tauri::Context<R>) {
     }
 }
 
-/// Builds the main window from config with its webview data under `FERRYX_DATA_DIR`: the
-/// WebView2 user data folder (otherwise `%LOCALAPPDATA%\<identifier>`), the WebKitGTK data
-/// dir, or on macOS a website data store of its own.
+/// Builds the main window from config with its webview data in the shared webview folder
+/// (`browser::data_paths::shared_webview_dir`: under `FERRYX_DATA_DIR`, or the adopted WebView2
+/// folder override): the WebView2 user data folder (otherwise `%LOCALAPPDATA%\<identifier>`),
+/// the WebKitGTK data dir, or on macOS a website data store of its own.
 #[cfg(feature = "desktop")]
 fn build_isolated_main_window<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     let Some(data_dir) = crate::browser::data_paths::shared_webview_dir(
@@ -2371,6 +2429,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                     }
                 });
             }
+            #[cfg(target_os = "macos")]
+            install_macos_engine_raise_monitor(app);
             #[cfg(all(target_os = "macos", feature = "native-terminal"))]
             install_macos_terminal_focus_monitor(app)?;
             #[cfg(all(target_os = "macos", feature = "native-terminal"))]
@@ -2852,15 +2912,25 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_browser_highlight,
         cmd_browser_automation_snapshot,
         cmd_browser_automation_act,
+        crate::ipc::browser_cli::cmd_browser_reader_read,
+        crate::ipc::browser::cmd_browser_page_translate,
         crate::browser::adoption::cmd_browser_session_adoption,
         cmd_browser_close,
         cmd_browser_list,
+        cmd_browser_set_suspended,
         cmd_browser_engine_status,
         cmd_browser_engine_install,
+        cmd_browser_engine_install_bundled,
         cmd_browser_engine_remove,
         crate::ipc::browser_engine::cmd_browser_engine_rollback,
+        crate::ipc::browser_engine::cmd_browser_engine_check_update,
         crate::ipc::browser_engine::cmd_browser_engine_take_fallback,
         crate::ipc::browser_engine::cmd_browser_open_in_system_engine,
+        crate::ipc::browser_engine::cmd_browser_site_engines_list,
+        crate::ipc::browser_engine::cmd_browser_site_engine_forget,
+        crate::ipc::browser_engine::cmd_browser_site_engine_set,
+        crate::ipc::browser_engine::cmd_browser_tab_engine_choice,
+        crate::ipc::browser_engine::cmd_browser_switch_engine,
         crate::ipc::browser::cmd_browser_engine_offscreen,
         crate::ipc::browser_osr::cmd_browser_osr_input,
         crate::ipc::browser_extensions::cmd_browser_extensions_list,
@@ -4327,12 +4397,18 @@ pub fn run() {
         .with_max_level(tracing::Level::INFO)
         .try_init();
 
+    // Before any webview exists: WebView2's folder override would put every browser profile in
+    // one folder (browser::data_paths).
+    #[cfg(target_os = "windows")]
+    crate::browser::data_paths::adopt_webview2_folder_override();
+
     // Generated by tauri-build's CodegenContext in build.rs. generate_context! wrote its
     // OUT_DIR cache files during macro expansion, after the compile start time Cargo records,
     // so the next build of the crate always saw them as changed and rebuilt ferryx_lib.
     let context = tauri::tauri_build_context!();
-    // An isolated run (FERRYX_DATA_DIR) builds the main window itself in setup, with its webview
-    // data under that dir; a normal run keeps the config-created window and its data folder.
+    // An isolated run (FERRYX_DATA_DIR) or an adopted WebView2 folder override builds the main
+    // window itself in setup, with its webview data in that folder; a normal run keeps the
+    // config-created window and its data folder.
     let context = {
         let mut context = context;
         if crate::browser::data_paths::shared_webview_dir(

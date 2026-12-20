@@ -8,9 +8,9 @@
 //! A hidden `chrome://extensions` browser, never a tab, manages extensions (`extensions.rs`).
 
 use cef::*;
-use ferryx_browser_engine_protocol::{ClosedReason, Command, Event, Rect as PaneRect};
+use ferryx_browser_engine_protocol::{ClosedReason, Command, Event, KeyChord, Rect as PaneRect};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
 
 mod challenges;
@@ -208,6 +208,12 @@ thread_local! {
     static DEVTOOLS_CALLS: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
     /// Tabs whose `focus` command waits for their window to become active (see `focus_tab`).
     static PENDING_FOCUS: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    /// Tabs whose `focus` command arrived while their window was hidden (a Ferryx modal or
+    /// drag masks it): focusing then would activate and order the window in front of that
+    /// modal, so the focus waits for the next `show`.
+    static FOCUS_ON_SHOW: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    /// The `accelerators` command's chords: a tab window hands them to Ferryx, not the page.
+    static ACCELERATORS: RefCell<HashSet<KeyChord>> = RefCell::new(HashSet::new());
     /// Popups `on_before_popup` let through, in order, with how the page asked for them and
     /// the tab that asked; the next popup view created takes the front one.
     static PENDING_POPUPS: RefCell<VecDeque<PendingPopup>> = const { RefCell::new(VecDeque::new()) };
@@ -528,6 +534,7 @@ fn close(tab: &str) {
     permissions::forget_tab(tab);
     challenges::forget_tab(tab);
     PENDING_FOCUS.with_borrow_mut(|pending| pending.remove(tab));
+    FOCUS_ON_SHOW.with_borrow_mut(|pending| pending.remove(tab));
     if let Some(pane) = TABS.with_borrow_mut(|tabs| tabs.remove(tab))
         && let Some(browser) = pane.surface.browser()
         && let Some(host) = browser.host()
@@ -662,6 +669,9 @@ fn execute(command: Command) {
                 place(pane);
             });
             osr::set_visible(&tab, true);
+            if let Some(address) = FOCUS_ON_SHOW.with_borrow_mut(|pending| pending.remove(&tab)) {
+                execute(Command::Focus { tab, address });
+            }
         }
         Command::Hide { tab } => {
             with_pane(&Key::Tab(tab.clone()), |pane| {
@@ -757,6 +767,12 @@ fn execute(command: Command) {
                 eprintln!("ferryx-engine: focus {tab}: the tab has no window yet");
                 return;
             };
+            let visible = TABS.with_borrow(|tabs| tabs.get(&tab).is_some_and(|pane| pane.visible));
+            if !visible {
+                eprintln!("ferryx-engine: focus {tab}: the window is hidden; focusing on show");
+                FOCUS_ON_SHOW.with_borrow_mut(|pending| pending.insert(tab, address));
+                return;
+            }
             // Linux: Chrome's location bar takes no programmatic focus inside the embedded
             // window (IDC_FOCUS_LOCATION and Ctrl+L leave the page focused), only a click. The
             // engine clicks it through the X server and selects its text.
@@ -854,6 +870,9 @@ fn execute(command: Command) {
         } => osr::key(&tab, action, key_code, native_code, character, modifiers),
         Command::OsrIme { tab, action } => osr::ime(&tab, action),
         Command::OsrFocus { tab, focused } => osr::focus(&tab, focused),
+        Command::Accelerators { chords } => {
+            ACCELERATORS.set(chords.into_iter().collect());
+        }
     }
 }
 
@@ -1166,6 +1185,11 @@ wrap_task! {
     }
 }
 
+/// The Chromium switch that keys macOS cookie and password encryption to a fixed password
+/// instead of the login keychain (see `on_before_command_line_processing`).
+#[cfg(target_os = "macos")]
+const MAC_MOCK_KEYCHAIN_SWITCH: &str = "use-mock-keychain";
+
 /// Switches the browser process gets. `no-startup-window` is left out when remote debugging is
 /// on (a debug build's FERRYX_ENGINE_EXTRA_ARGS): together they make Chrome hold a keep-alive
 /// that only a DevTools `Browser.close` releases, and CEF's quit waits for every keep-alive, so
@@ -1205,6 +1229,17 @@ wrap_app! {
                 for switch in browser_switches(remote_debugging) {
                     command_line.append_switch(Some(&CefString::from(*switch)));
                 }
+                // macOS: Chromium keys its cookie and password encryption to a login-keychain
+                // item ("Chromium Safe Storage"). The engine is a helper Ferryx re-signs with
+                // every build, so macOS asks for the keychain password on every engine start,
+                // and a denied or dismissed prompt leaves Chromium without encryption: it then
+                // writes no cookie to disk at all, so no login survives a restart (T18: the
+                // "qa" profile's Cookies table stayed empty). The mock keychain gives every
+                // start the same fixed key with no keychain access, the way Chromium's
+                // `basic` password store does on Linux; the profile directory's own file
+                // permissions protect the data.
+                #[cfg(target_os = "macos")]
+                command_line.append_switch(Some(&CefString::from(MAC_MOCK_KEYCHAIN_SWITCH)));
                 // Linux: the pane windows are reparented into Ferryx's X window, so Chromium
                 // must use X11 (XWayland in a Wayland session), never its Wayland backend.
                 #[cfg(target_os = "linux")]
@@ -1236,6 +1271,7 @@ wrap_browser_process_handler! {
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
+            ACCELERATORS.set(initial_accelerators());
             if let Ok(dir) = std::env::var("FERRYX_CEF_CACHE") {
                 import_cookies::apply_pending(std::path::Path::new(&dir));
             }
@@ -1400,6 +1436,10 @@ wrap_client! {
             Some(EngineDisplayHandler::new())
         }
 
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(EngineKeyboardHandler::new())
+        }
+
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(EngineLifeSpanHandler::new())
         }
@@ -1433,6 +1473,85 @@ wrap_client! {
                 return Some(osr::OsrRenderHandler::new());
             }
             None
+        }
+    }
+}
+
+/// The chords Ferryx started the engine with (`--ferryx-accelerators`); later changes arrive as
+/// [`Command::Accelerators`].
+fn initial_accelerators() -> HashSet<KeyChord> {
+    let Some(command_line) = command_line_get_global() else {
+        return HashSet::new();
+    };
+    let name = CefString::from(ferryx_browser_engine_protocol::ACCELERATORS_SWITCH);
+    let value = CefString::from(&command_line.switch_value(Some(&name))).to_string();
+    value
+        .split(',')
+        .filter(|token| !token.is_empty())
+        .filter_map(KeyChord::parse)
+        .collect()
+}
+
+/// Whether a key event of `browser` is one of Ferryx's [`Command::Accelerators`]: if so it is
+/// handed to Ferryx as [`Event::Accelerator`] and never reaches the page or Chrome's own
+/// shortcuts. Only key-down events of a windowed tab count; an off-screen tab's keys come from
+/// Ferryx, which already handled its shortcuts before forwarding the rest.
+fn take_accelerator(browser: Option<&mut Browser>, event: Option<&KeyEvent>) -> bool {
+    let (Some(browser), Some(event)) = (browser, event) else {
+        return false;
+    };
+    if event.type_ != KeyEventType::RAWKEYDOWN {
+        return false;
+    }
+    let chord = KeyChord::new(event.windows_key_code, event.modifiers);
+    if !ACCELERATORS.with_borrow(|chords| chords.contains(&chord)) {
+        return false;
+    }
+    let Some(Key::Tab(tab)) = key_of(browser) else {
+        return false;
+    };
+    if TABS.with_borrow(|tabs| tabs.get(&tab).is_none_or(osr::is_offscreen)) {
+        return false;
+    }
+    emit(Event::Accelerator { tab, chord });
+    true
+}
+
+wrap_keyboard_handler! {
+    struct EngineKeyboardHandler;
+
+    impl KeyboardHandler {
+        #[cfg(target_os = "linux")]
+        fn on_pre_key_event(
+            &self,
+            browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut sys::XEvent>,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            take_accelerator(browser, event) as _
+        }
+
+        #[cfg(target_os = "windows")]
+        fn on_pre_key_event(
+            &self,
+            browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut sys::MSG>,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            take_accelerator(browser, event) as _
+        }
+
+        #[cfg(target_os = "macos")]
+        fn on_pre_key_event(
+            &self,
+            browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: *mut u8,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            take_accelerator(browser, event) as _
         }
     }
 }

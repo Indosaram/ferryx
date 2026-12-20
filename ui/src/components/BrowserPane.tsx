@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { dragDropPositionToLogical } from "./NativeTerminalPane";
 import { isMacHost } from "../lib/platform";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { save } from "@tauri-apps/plugin-dialog";
-import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, CircleAlert, Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, BookOpen, ChevronDown, ChevronUp, CircleAlert, Download, ExternalLink, RefreshCw, X } from "lucide-react";
 import { BrowserOffscreenInput } from "./browser/BrowserOffscreenInput";
-import { isOffscreenSession } from "../lib/browserOffscreen";
+import { BrowserReaderView } from "./browser/BrowserReaderView";
+import { setBrowserReaderOpen, toggleBrowserReader, useBrowserReaderOpen } from "../lib/browserReader";
+import { useEngineDrawsChrome } from "./browser/useEngineDrawsChrome";
 
 import {
   BROWSER_SHORTCUT_EVENT,
@@ -50,13 +52,16 @@ import {
 } from "../lib/browserViewportCoordinator";
 import { useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
 import { BrowserToolbar } from "./BrowserToolbar";
+import { BrowserEngineChromeTools } from "./browser/BrowserEngineChromeTools";
 import { BrowserBookmarkBar } from "./BrowserBookmarkBar";
 import { BrowserLibraryPanel, type BrowserLibraryOpenRequest, type BrowserLibraryView } from "./BrowserLibraryPanel";
 import { BrowserSignInHandoffBar } from "./BrowserSignInHandoffBar";
 import { BrowserDownloadsShelf } from "./BrowserDownloadsShelf";
 import { BrowserEngineFallbackNotice } from "./BrowserEngineFallbackNotice";
 import { BrowserCodecFallbackBar } from "./BrowserCodecFallbackBar";
-import { openInSystemEngine } from "../lib/browserEngineFallback";
+import { BrowserTranslateBar, BrowserTranslateToggle } from "./BrowserTranslateBar";
+import { BrowserEngineSwitcher } from "./BrowserEngineSwitcher";
+import { openInSystemEngine, switchTabEngine, type EngineSwitchScope, type SiteEngine } from "../lib/browserEngineFallback";
 import { BrowserMediaCaptureIndicator, BrowserPermissionPrompts } from "./BrowserPermissionPrompt";
 import { BrowserChallengeBar } from "./BrowserChallengeBar";
 import { onBrowserFindResult } from "../lib/browserSystem";
@@ -172,6 +177,12 @@ export function BrowserPane({
   const surfaceIdRef = useRef<string | null>(null);
   if (surfaceIdRef.current === null) surfaceIdRef.current = nextSurfaceId();
   const viewportRef = useRef<BrowserViewportHandle | null>(null);
+  // Whether this pane owns the tab's surface. Another pane showing the same tab can take it, and
+  // hand it back when it leaves; the geometry effect places and shows the surface again then.
+  const [ownsSurface, setOwnsSurface] = useState(true);
+  // Several panes can render one tab (the hidden Worktrees layout behind Browser mode); only the
+  // owner of its surface answers the tab's chords, here and in the chrome it renders.
+  const ownsChords = useCallback(() => viewportRef.current?.isOwner() !== false, []);
   // Read only when this pane claims (mount, or a different `tab.browserId`): a re-claim of the
   // same browser would release the old handle first, and that release would hide the surface
   // this pane is about to re-assert. A host that changes priority remounts the pane.
@@ -192,9 +203,8 @@ export function BrowserPane({
   const pageFailed = Boolean(liveTab.loadError || loadErrorCode || sessionFailure);
   // A Chromium tab painted off screen (a native Wayland session) has no toolbar of Chrome's:
   // the pane draws Ferryx's and forwards input to the page, as for the system webview.
-  const offscreenSession = useOffscreenSession(liveTab.engine === "chromium");
-  const offscreen = liveTab.engine === "chromium" && offscreenSession;
-  const chromiumDrawsChrome = liveTab.engine === "chromium" && !offscreen;
+  const chromiumDrawsChrome = useEngineDrawsChrome(liveTab.engine);
+  const offscreen = liveTab.engine === "chromium" && !chromiumDrawsChrome;
   // Mod+L reaches Ferryx while Ferryx has keyboard focus; a Chromium tab draws its own address
   // bar, so the engine focuses that one.
   const isChromiumRef = useRef(chromiumDrawsChrome);
@@ -203,6 +213,7 @@ export function BrowserPane({
   // object with unchanged values must not roll the live url/title/navigation state back.
   const previousTabRef = useRef<BrowserTab>(tab);
   const [findOpen, setFindOpen] = useState(false);
+  const [translateOpen, setTranslateOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findResult, setFindResult] = useState<BrowserFindResult>({ matchCount: 0, found: false });
   const [findError, setFindError] = useState<string | null>(null);
@@ -254,7 +265,9 @@ export function BrowserPane({
   const [restoreAttempt, setRestoreAttempt] = useState(0);
   const retryRequestedRef = useRef(false);
   const failedRestoreAttemptRef = useRef<{ browserId: string; attempt: number } | null>(null);
-  const maskAwareVisible = visible && surfaceVisible && libraryView === null && !sessionPending;
+  // The reader view, like the Library, replaces the page view while open (per tab).
+  const readerOpen = useBrowserReaderOpen(tab.browserId);
+  const maskAwareVisible = visible && surfaceVisible && libraryView === null && !readerOpen && !sessionPending;
   const showBrandedChrome = chromeMode !== "maho-minimal";
   const showBrandedChromeRef = useRef(showBrandedChrome);
   showBrandedChromeRef.current = showBrandedChrome;
@@ -276,6 +289,13 @@ export function BrowserPane({
   const chromiumEngineRef = useRef(chromiumEngine);
   chromiumEngineRef.current = chromiumEngine;
   const navigation = useBrowserTabNavigation(tab.browserId, Boolean(liveTab.canGoBack), Boolean(liveTab.canGoForward));
+  // The reader shows the page it was opened on: navigating the tab closes it.
+  const readerPageRef = useRef({ browserId: tab.browserId, url: liveTab.url });
+  useEffect(() => {
+    const previous = readerPageRef.current;
+    readerPageRef.current = { browserId: tab.browserId, url: liveTab.url };
+    if (previous.browserId === tab.browserId && previous.url !== liveTab.url) setBrowserReaderOpen(tab.browserId, false);
+  }, [tab.browserId, liveTab.url]);
   const runHistoryStep = (forward: boolean) => {
     void (forward ? goForwardInBrowserTab(tab.browserId) : goBackInBrowserTab(tab.browserId)).catch((error: unknown) => {
       setPaneAlert({ action: forward ? "Forward" : "Back", code: parseErrorCode(error) });
@@ -418,8 +438,13 @@ export function BrowserPane({
 
   useEffect(() => {
     const openFind = (action: BrowserShortcutAction) => {
+      if (!ownsChords()) return;
       if ((action === "back" || action === "forward") && chromiumEngineRef.current) {
         runHistoryStepRef.current(action === "forward");
+        return;
+      }
+      if (action === "reader-toggle") {
+        toggleBrowserReader(tab.browserId);
         return;
       }
       if (action !== "find") return;
@@ -429,6 +454,7 @@ export function BrowserPane({
     // Without the Ferryx toolbar (Maho's minimal chrome, or a Chromium tab) nothing else answers
     // the address and bookmark chords, so the pane routes them itself.
     const focusChromiumAddress = (action: BrowserShortcutAction) => {
+      if (!ownsChords()) return;
       if (action === "bookmark-page" && (!showBrandedChromeRef.current || isChromiumRef.current)) {
         void toggleBookmarkRef.current();
         return;
@@ -508,7 +534,7 @@ export function BrowserPane({
       downloadUpdateCleanup?.();
       window.removeEventListener(BROWSER_SHORTCUT_EVENT, handleDomShortcut);
     };
-  }, [tab.browserId]);
+  }, [ownsChords, tab.browserId]);
 
   useEffect(() => {
     const openLibrary = (event: Event) => {
@@ -629,8 +655,10 @@ export function BrowserPane({
       tab.browserId,
       surfaceIdRef.current ?? "",
       surfacePriorityRef.current,
+      setOwnsSurface,
     );
     viewportRef.current = handle;
+    setOwnsSurface(true);
     return () => {
       if (viewportRef.current === handle) viewportRef.current = null;
       handle.release();
@@ -740,7 +768,7 @@ export function BrowserPane({
       // Hiding is the owner's release, not this effect's cleanup: an effect re-run must never
       // hide a surface another pane already claimed.
     };
-  }, [pageFailed, tab.browserId, maskAwareVisible]);
+  }, [pageFailed, tab.browserId, maskAwareVisible, ownsSurface]);
 
   // `ensureBrowser`, not a plain create: the host refuses to create an id it still has, and a
   // failure can outlive the session it described.
@@ -764,10 +792,13 @@ export function BrowserPane({
       .catch((error: unknown) => setPaneAlert({ action: "Reopen tab", code: parseErrorCode(error) }));
   };
 
-  // The codec fallback bar: the host keeps the system engine for this site and closes the
-  // Chromium session, then the same tab id opens again, now on the system webview.
-  const reopenInSystemEngine = async () => {
-    const url = await openInSystemEngine(tab.browserId);
+  // An engine change (the codec fallback bar, the engine menu): the host keeps the choice and
+  // closes the session, then the same tab id opens again, now on the chosen engine. The new
+  // engine's webview starts hidden at no frame while the pane's geometry is unchanged, so the
+  // viewport must forget the old surface's acknowledged frame and push it again; otherwise the
+  // reveal is skipped as a no-op and the pane stays blank.
+  const reopenOnEngine = async (switchEngine: () => Promise<string>) => {
+    const url = await switchEngine();
     await recoverBrowserSession(browserStore, tab.browserId, () => ensureBrowser({
       browserId: tab.browserId,
       url,
@@ -776,7 +807,12 @@ export function BrowserPane({
       worktreePath: tab.worktreePath,
       visible: false,
     }));
+    viewportRef.current?.surfaceReplaced();
+    updateBoundsRef.current();
   };
+  const reopenInSystemEngine = () => reopenOnEngine(() => openInSystemEngine(tab.browserId));
+  const reopenOnChosenEngine = (engine: SiteEngine, scope: EngineSwitchScope) =>
+    reopenOnEngine(() => switchTabEngine(tab.browserId, engine, scope));
 
   const retryBoundsAndVisibility = () => {
     setDisplayError(null);
@@ -917,7 +953,7 @@ export function BrowserPane({
         {/* A Chromium tab draws its own toolbar (address bar, extensions, menu) inside the pane;
             a minimal-chrome host draws its own chrome around it. */}
         {chromiumDrawsChrome || !showBrandedChrome ? null : (
-          <BrowserToolbar tab={liveTab} onNavigate={onNavigate} onReload={onReload} designFeedbackTargets={designFeedbackTargets} openTabs={openTabs} />
+          <BrowserToolbar tab={liveTab} onNavigate={onNavigate} onReload={onReload} designFeedbackTargets={designFeedbackTargets} openTabs={openTabs} ownsChords={ownsChords} />
         )}
         {chromiumDrawsChrome || !showBrandedChrome || !browserSettings.showBookmarkBar ? null : (
           <BrowserBookmarkBar tree={bookmarkTree} onOpen={onNavigate} />
@@ -950,12 +986,53 @@ export function BrowserPane({
           </div>
         ) : null}
         {/* Shown for both engines: the Chromium tab hides the Ferryx toolbar. */}
-        <div className="flex justify-end px-3 empty:hidden">
+        <div className="flex items-center justify-end gap-1 px-3 empty:hidden">
+          <BrowserTranslateToggle open={translateOpen} onToggle={() => setTranslateOpen((open) => !open)} />
+          <BrowserEngineSwitcher
+            browserId={tab.browserId}
+            engine={liveTab.engine === "chromium" ? "chromium" : "system"}
+            onSwitch={reopenOnChosenEngine}
+          />
           <BrowserMediaCaptureIndicator browserId={tab.browserId} />
         </div>
+        {/* The Chromium tab's own toolbar has no entry for Ferryx's history, element pick and
+            suggestions; the pane offers them (and further pane actions) from its overflow. Maho's
+            minimal chrome has no Ferryx toolbar on either engine, so the pane answers those
+            chords itself there, without an overflow row. */}
+        {chromiumDrawsChrome || !showBrandedChrome ? (
+          <BrowserEngineChromeTools
+            tab={liveTab}
+            ownsChords={ownsChords}
+            onNavigate={onNavigate}
+            designFeedbackTargets={designFeedbackTargets}
+            openTabs={openTabs}
+            showOverflow={showBrandedChrome}
+            extraItems={[{
+              id: "reader-view",
+              label: "Reader view",
+              icon: BookOpen,
+              shortcut: "browser.readerMode",
+              pressed: readerOpen,
+              onSelect: () => toggleBrowserReader(tab.browserId),
+            }]}
+            onFailure={(failure) => setPaneAlert((current) => {
+              if (failure) return { action: failure.action, code: parseErrorCode(failure.error) };
+              return current?.action.startsWith("Element pick") ? null : current;
+            })}
+          />
+        ) : null}
         <BrowserPermissionPrompts browserId={tab.browserId} />
         <BrowserChallengeBar browserId={tab.browserId} />
         <BrowserSignInHandoffBar tab={liveTab} />
+        {translateOpen ? (
+          <BrowserTranslateBar
+            browserId={tab.browserId}
+            url={liveTab.url}
+            loading={Boolean(liveTab.loading)}
+            sessionReady={!sessionPending}
+            onClose={() => setTranslateOpen(false)}
+          />
+        ) : null}
         {findOpen ? (
           <div className="flex items-center gap-1.5 border-b border-border bg-popover px-3 py-1.5" data-testid="browser-find-bar">
             <input
@@ -1024,6 +1101,7 @@ export function BrowserPane({
         <BrowserEngineFallbackNotice browserId={tab.browserId} />
         <BrowserCodecFallbackBar
           browserId={tab.browserId}
+          url={liveTab.url}
           chromium={liveTab.engine === "chromium"}
           onOpenInSystemEngine={reopenInSystemEngine}
         />
@@ -1122,6 +1200,17 @@ export function BrowserPane({
         }}
       >
         {offscreen ? <BrowserOffscreenInput browserId={tab.browserId} /> : null}
+        {readerOpen && ownsSurface && !libraryView ? (
+          <BrowserReaderView
+            browserId={tab.browserId}
+            pageUrl={liveTab.url}
+            onClose={() => setBrowserReaderOpen(tab.browserId, false)}
+            onOpenLink={(url) => {
+              setBrowserReaderOpen(tab.browserId, false);
+              onNavigate(url);
+            }}
+          />
+        ) : null}
         {libraryView ? (
           <BrowserLibraryPanel
             view={libraryView}
@@ -1189,20 +1278,4 @@ export function BrowserPane({
       </div>
     </div>
   );
-}
-
-/** Whether Chromium tabs paint off screen in this session; asked only once a Chromium tab shows. */
-function useOffscreenSession(chromium: boolean): boolean {
-  const [offscreen, setOffscreen] = useState(false);
-  useEffect(() => {
-    if (!chromium || !isTauri()) return;
-    let disposed = false;
-    void isOffscreenSession().then((value) => {
-      if (!disposed) setOffscreen(value);
-    });
-    return () => {
-      disposed = true;
-    };
-  }, [chromium]);
-  return offscreen;
 }

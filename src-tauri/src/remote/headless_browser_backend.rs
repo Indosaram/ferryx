@@ -830,6 +830,7 @@ mod cef {
                 url,
                 true,
                 None,
+                &cef_engine::OpenRequest::default(),
             )
             .map_err(manager_error)
         }

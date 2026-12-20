@@ -663,6 +663,12 @@ pub(crate) async fn eval_webview<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     script: String,
 ) -> Result<String, BrowserError> {
+    // wry drops the callback of an eval queued before the first commit (`webview_ready`).
+    crate::browser::webview_ready::wait(
+        webview.label(),
+        crate::browser::bridge::EVAL_READY_TIMEOUT,
+    )
+    .await;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let sender = Arc::new(std::sync::Mutex::new(Some(sender)));
     webview
@@ -765,6 +771,24 @@ fn keep_or_discard_fresh_webview(session_exists: bool) -> Result<(), String> {
                 .to_string(),
         )
     }
+}
+
+/// Whether a new tab's webview takes keyboard focus as it is created. WebView2 creation moves
+/// focus with `ICoreWebView2Controller::MoveFocus`, which fails with E_INVALIDARG while the
+/// host window is minimized and aborts the whole creation, so a minimized host gets an
+/// unfocused webview (the user focuses the page when they restore the window).
+fn focus_new_webview(host_minimized: bool) -> bool {
+    !host_minimized
+}
+
+/// Tauri's `add_child` hands back a handle even when the engine failed to create the webview
+/// (tauri-runtime-wry only logs the error), and that tab would stay dead for good. On the main
+/// thread a bounds query for a webview that does not exist fails at once, so `probe` (the
+/// fresh handle's `bounds()`) tells a created webview from a dead handle.
+fn check_created_webview<T, E: std::fmt::Display>(probe: Result<T, E>) -> Result<(), String> {
+    probe
+        .map(|_| ())
+        .map_err(|error| format!("the browser engine did not create the tab's webview ({error})"))
 }
 
 static CREATED_SESSION_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -1034,23 +1058,10 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
         .filter(|window| crate::window_registry::is_app_window_label(window.label()))
         .or_else(|| crate::window_registry::focused_window(app));
 
-    // A site the user moved to the system engine (it needs codecs Chromium lacks) stays there; a
-    // named profile on macOS exists only in Chromium, so it keeps the engine.
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let site_on_system = !(cfg!(target_os = "macos")
-        && request
-            .profile
-            .as_ref()
-            .is_some_and(BrowserProfileId::is_named))
-        && crate::browser::codec_fallback::site_engine(app, &request.url).await
-            == Some(crate::browser::BrowserEngine::System);
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let cef_engine_dir = if !is_popup && !site_on_system {
-        engine_data_dir(app)
-            .ok()
-            .and_then(|data| crate::browser::cef_engine::engine_dir(&data))
-    } else {
-        None
+    let cef_engine_dir = match create_engine(app, &request, is_popup).await? {
+        crate::browser::BrowserEngine::Chromium => default_engine_dir(app).await,
+        crate::browser::BrowserEngine::System => None,
     };
     // An X11 window hosts the engine's windows; a native Wayland window shows its tabs painted
     // off screen. A Wayland compositor without what that needs keeps tabs on the system
@@ -1217,6 +1228,7 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
         };
         let (creation_sender, creation_receiver) =
             tokio::sync::oneshot::channel::<Result<(), String>>();
+        crate::browser::webview_ready::expect(&label);
 
         // Tauri documents that `incognito` needs the WebView2 runtime
         // 101.0.1210.39 or newer on Windows and silently does nothing on older
@@ -1247,6 +1259,7 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
 
         let window_clone = host_window.clone();
         let run_result = host_window.run_on_main_thread(move || {
+            let host_minimized = window_clone.is_minimized().unwrap_or(false);
             let target_parsed: Option<tauri::Url> = target_url.parse().ok();
             let parsed_url: tauri::WebviewUrl = match "about:blank".parse() {
                 Ok(blank) => tauri::WebviewUrl::External(blank),
@@ -1256,6 +1269,7 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
             let builder = tauri::WebviewBuilder::new(label, parsed_url)
                 // OS file drops go to the page (drop zones, <input type=file>), not to Tauri's DragDrop event.
                 .disable_drag_drop_handler()
+                .focused(focus_new_webview(host_minimized))
                 .user_agent(crate::browser::default_desktop_user_agent())
                 .incognito(incognito)
                 .devtools(true)
@@ -1371,6 +1385,8 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                     },
                 )
                 .on_page_load(move |webview, payload| {
+                    // Any commit, the bootstrap about:blank included, lets wry run evaluations.
+                    crate::browser::webview_ready::mark_ready(webview.label());
                     let loading = matches!(payload.event(), PageLoadEvent::Started);
                     let page_url = payload.url().to_string();
                     if page_bootstrapping_blank.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1477,6 +1493,12 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                 }
             };
 
+            #[cfg(target_os = "windows")]
+            let host_hwnd = window_clone.hwnd().ok().map(|hwnd| hwnd.0 as isize);
+            #[cfg(target_os = "windows")]
+            let containers_before = host_hwnd
+                .map(crate::browser::webview2_host::containers)
+                .unwrap_or_default();
             let creation_outcome = match window_clone.add_child(
                 builder,
                 tauri::LogicalPosition { x: pos.x, y: pos.y },
@@ -1486,9 +1508,11 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                 },
             ) {
                 Ok(child) => {
-                    match keep_or_discard_fresh_webview(
-                        creation_manager.get_state(&browser_id).is_ok(),
-                    ) {
+                    match check_created_webview(child.bounds()).and_then(|()| {
+                        keep_or_discard_fresh_webview(
+                            creation_manager.get_state(&browser_id).is_ok(),
+                        )
+                    }) {
                         Ok(()) => 'kept: {
                             let _ = child.eval(&eval_bridge_script);
                             let _ = child.set_zoom(zoom_factor);
@@ -1607,8 +1631,9 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                             Ok(())
                         }
                         Err(message) => {
-                            // The async side already gave up and removed the
-                            // session; never leave a shown webview behind.
+                            // The engine failed to create the webview, or the async side
+                            // already gave up and removed the session; never leave a shown
+                            // webview behind.
                             let _ = child.close();
                             Err(message)
                         }
@@ -1616,6 +1641,17 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                 }
                 Err(error) => Err(error.to_string()),
             };
+            // A failed WebView2 create keeps the empty window wry made for it over the app.
+            #[cfg(target_os = "windows")]
+            if let (Err(_), Some(parent)) = (&creation_outcome, host_hwnd) {
+                let destroyed = crate::browser::webview2_host::destroy_leaked_containers(
+                    parent,
+                    &containers_before,
+                );
+                if destroyed > 0 {
+                    tracing::warn!(browser_id = %browser_id, destroyed, "destroyed the empty webview windows of a failed create");
+                }
+            }
             let _ = creation_sender.send(creation_outcome);
         });
 
@@ -1779,7 +1815,9 @@ async fn open_cef_tab<R: tauri::Runtime>(
     let open_id = browser_id.clone();
     let visible = state.visible;
     let session_sequence = Some(state.session_sequence);
-    crate::ipc::run_blocking(move || {
+    let request = cef_engine::OpenRequest::default();
+    let open_request = request.clone();
+    let open = crate::ipc::run_blocking(move || {
         let launch = cef_engine::EngineLaunch {
             engine_dir: &engine_dir,
             cache_dir: cache_dir.as_deref(),
@@ -1794,8 +1832,13 @@ async fn open_cef_tab<R: tauri::Runtime>(
             &url,
             visible,
             session_sequence,
+            &open_request,
         )
         .map_err(IpcError::from)
+    });
+    open_within(open, ENGINE_OPEN_TIMEOUT, || {
+        // The open still runs; abandoned, it leaves no tab whenever it gets through.
+        cef_engine::abandon_open(&browser_id, &request);
     })
     .await?;
     crate::window_registry::record_owner(app, &browser_id, host_window.label());
@@ -1804,6 +1847,36 @@ async fn open_cef_tab<R: tauri::Runtime>(
         place_offscreen_tab(&host_window, &browser_id, &bounds, visible);
     }
     Ok(())
+}
+
+/// How long a tab create waits for its engine to take the tab: past the up to 10 s a quitting
+/// engine of the profile gets before it is ended, and the launch queue behind it.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const ENGINE_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs `open` for at most `limit`. A stuck open is the typed `TIMEOUT` error with the reason
+/// `engine_open_timeout`, and `abandon` gives the open up so it leaves no tab, whenever it gets
+/// through; the create then fails instead of holding its caller and every create behind it.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn open_within(
+    open: impl std::future::Future<Output = Result<(), IpcError>>,
+    limit: std::time::Duration,
+    abandon: impl FnOnce(),
+) -> Result<(), IpcError> {
+    match tokio::time::timeout(limit, open).await {
+        Ok(opened) => opened,
+        Err(_) => {
+            abandon();
+            Err(IpcError::new(
+                IpcErrorCode::Timeout,
+                format!(
+                    "the Chromium engine did not take the tab within {} s",
+                    limit.as_secs()
+                ),
+            )
+            .with_details(serde_json::json!({ "reason": "engine_open_timeout" })))
+        }
+    }
 }
 
 /// Gives an off-screen tab its subsurface on `window` and places it over the pane: the
@@ -2244,15 +2317,62 @@ fn cef_event_sink<R: tauri::Runtime>(
                 crate::ipc::browser_vault::handle_form_submitted(&app, &manager, &tab, &payload);
                 return;
             }
+            // A pane shortcut pressed while the page had keyboard focus: the same event the
+            // other native key sources emit, so the pane's tools answer it as from Ferryx.
+            Event::Accelerator { tab, chord } => {
+                match cef_engine::accelerator_action(chord) {
+                    Some(cef_engine::EngineAccelerator::Pane(action)) => {
+                        let _ = app.emit(
+                            crate::browser::BROWSER_SHORTCUT_REQUESTED_EVENT,
+                            crate::browser::BrowserShortcutRequestedPayload {
+                                browser_id: tab,
+                                action: action.to_string(),
+                            },
+                        );
+                    }
+                    Some(cef_engine::EngineAccelerator::HideOthers) => {
+                        cef_engine::hide_other_applications();
+                    }
+                    None => {}
+                }
+                return;
+            }
+            // Cmd+Q or the Quit item of a macOS engine, an application of its own (F3 todo 36):
+            // Ferryx quits as from its own Quit item, which ends its engines.
+            Event::QuitRequested => {
+                tracing::info!(%profile, "the Chromium engine asked Ferryx to quit");
+                app.exit(0);
+                return;
+            }
             Event::DevtoolsEvent {
                 tab,
                 method,
                 params,
                 ..
             } if method == "Runtime.bindingCalled" => {
-                let kind = serde_json::from_str(&params)
-                    .ok()
-                    .and_then(|params| crate::browser::codec_fallback::parse_binding_call(&params));
+                let params: Option<serde_json::Value> = serde_json::from_str(&params).ok();
+                // The element picker's call from Ferryx's isolated world: one armed pick, one
+                // event, exactly as the system webview's trusted bridge reports it.
+                if let Some(token) = params
+                    .as_ref()
+                    .and_then(crate::browser::agent::cef_backend::picked_token)
+                {
+                    if manager.consume_pick_token(&tab, token) {
+                        let _ = app.emit(
+                            BROWSER_ELEMENT_PICKED_EVENT,
+                            BrowserElementPickedPayload { browser_id: tab },
+                        );
+                    } else {
+                        tracing::warn!(
+                            browser_id = %tab,
+                            "an element pick without an armed token was ignored"
+                        );
+                    }
+                    return;
+                }
+                let kind = params
+                    .as_ref()
+                    .and_then(crate::browser::codec_fallback::parse_binding_call);
                 if let Some(kind) = kind {
                     let _ = app.emit(
                         crate::browser::codec_fallback::BROWSER_MEDIA_UNSUPPORTED_EVENT,
@@ -2654,6 +2774,33 @@ pub async fn cmd_browser_inject_element_picker<R: tauri::Runtime>(
     manager: State<'_, Arc<BrowserManager>>,
     browser_id: String,
 ) -> Result<(), IpcError> {
+    // A Chromium tab arms the picker through the engine's DevTools (see `cef_backend`).
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::agent::page::is_engine_tab(&browser_id) {
+        let token = manager.arm_pick_token(&browser_id);
+        if let Err(error) =
+            crate::browser::agent::cef_backend::arm_element_pick(&browser_id, &token).await
+        {
+            manager.clear_pick_tokens(&browser_id);
+            return Err(error.into());
+        }
+        // The engine window belongs to another app that cannot become active, so its page gets
+        // no mouse moves: the host moves its mouse while the pick is armed.
+        #[cfg(target_os = "macos")]
+        if !crate::browser::cef_engine::is_offscreen(&browser_id) {
+            let host = EngineHoverHost {
+                app: app.clone(),
+                manager: Arc::clone(manager.inner()),
+                browser_id: browser_id.clone(),
+                token,
+            };
+            tauri::async_runtime::spawn(async move {
+                let ticks = crate::browser::pick_hover::interval_ticks();
+                crate::browser::pick_hover::drive(&host, ticks).await;
+            });
+        }
+        return Ok(());
+    }
     let webview = browser_webview(&app, manager.inner(), &browser_id)?;
     let token = manager.arm_pick_token(&browser_id);
     if let Err(error) = crate::browser::bridge::eval_in_world(
@@ -2668,6 +2815,86 @@ pub async fn cmd_browser_inject_element_picker<R: tauri::Runtime>(
     Ok(())
 }
 
+/// The macOS app's side of [`crate::browser::pick_hover`]: an engine tab's pane and the pointer
+/// in screen points, and the page's mouse moved through the engine's DevTools.
+#[cfg(target_os = "macos")]
+struct EngineHoverHost<R: tauri::Runtime> {
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+    browser_id: String,
+    token: String,
+}
+
+#[cfg(target_os = "macos")]
+impl<R: tauri::Runtime> crate::browser::pick_hover::HoverHost for EngineHoverHost<R> {
+    fn armed(&self) -> bool {
+        self.manager.armed_pick_token(&self.browser_id).as_deref() == Some(self.token.as_str())
+    }
+
+    fn sample(&self) -> Option<(crate::browser::pick_hover::ScreenRect, (f64, f64))> {
+        let window = crate::window_registry::window_for_session(&self.app, &self.browser_id)?;
+        let bounds = self.manager.get_bounds(&self.browser_id).ok()??;
+        let pane = cef_pane_rect(&window, &bounds);
+        // tao reads `NSEvent.mouseLocation` (points, top-left origin of the main display) and
+        // scales it by the primary display's factor; the pane is in the same points.
+        let scale = window
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map_or(1.0, |monitor| monitor.scale_factor());
+        let cursor = window.cursor_position().ok()?;
+        Some((
+            crate::browser::pick_hover::ScreenRect {
+                x: f64::from(pane.x),
+                y: f64::from(pane.y),
+                width: f64::from(pane.width),
+                height: f64::from(pane.height),
+            },
+            (cursor.x / scale, cursor.y / scale),
+        ))
+    }
+
+    fn zoom(&self) -> f64 {
+        self.manager
+            .get_state(&self.browser_id)
+            .map_or(1.0, |state| state.zoom_factor)
+    }
+
+    fn inner_height(&self) -> impl std::future::Future<Output = Option<f64>> + Send {
+        let browser_id = self.browser_id.clone();
+        async move {
+            crate::browser::agent::cef_backend::eval_isolated(&browser_id, "innerHeight")
+                .await
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        }
+    }
+
+    fn move_to(&self, x: f64, y: f64) -> impl std::future::Future<Output = ()> + Send {
+        let browser_id = self.browser_id.clone();
+        async move {
+            let params = serde_json::json!({
+                "type": "mouseMoved",
+                "x": x,
+                "y": y,
+                "button": "none",
+            });
+            if let Err(error) = crate::browser::cef_engine::devtools(
+                &browser_id,
+                "Input.dispatchMouseEvent",
+                params,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            {
+                tracing::debug!(%browser_id, %error, "the picker's hover move was not delivered");
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn cmd_browser_remove_element_picker<R: tauri::Runtime>(
     app: AppHandle<R>,
@@ -2675,6 +2902,11 @@ pub async fn cmd_browser_remove_element_picker<R: tauri::Runtime>(
     browser_id: String,
 ) -> Result<(), IpcError> {
     manager.clear_pick_tokens(&browser_id);
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::agent::page::is_engine_tab(&browser_id) {
+        crate::browser::agent::cef_backend::disarm_element_pick(&browser_id).await?;
+        return Ok(());
+    }
     let webview = browser_webview(&app, manager.inner(), &browser_id)?;
     crate::browser::bridge::eval_in_world(
         webview,
@@ -2682,6 +2914,33 @@ pub async fn cmd_browser_remove_element_picker<R: tauri::Runtime>(
     )
     .await?;
     Ok(())
+}
+
+/// [`cmd_browser_finish_element_pick`] for a Chromium tab: the pick and the picked element's
+/// ref come from the agent's isolated world, the capture from the engine.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn finish_engine_element_pick(
+    browser_id: &str,
+    png_base64: Option<&str>,
+) -> Result<crate::remote::design_mode::DesignModeSnapshot, IpcError> {
+    use crate::browser::agent::cef_backend;
+    let (raw, element_ref) = cef_backend::read_element_pick(browser_id).await?;
+    let json = Some(crate::browser::picker::unwrap_eval_json(raw.as_str()))
+        .filter(|value| !value.trim().is_empty() && value != "null" && value != "undefined")
+        .ok_or_else(|| IpcError::new(IpcErrorCode::ParseError, "element pick is empty"))?;
+    if let Err(error) = cef_backend::disarm_element_pick(browser_id).await {
+        tracing::warn!(%error, %browser_id, "could not disarm the element picker");
+    }
+    let png = match png_base64.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(encoded) => base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| IpcError::new(IpcErrorCode::ParseError, e.to_string()))?,
+        None => cef_backend::capture(browser_id).await?.bytes,
+    };
+    let mut snapshot = crate::browser::picker::element_pick_report(&json, &png)
+        .map_err(|e| IpcError::new(IpcErrorCode::ParseError, e))?;
+    snapshot.element_ref = Some(element_ref);
+    Ok(snapshot)
 }
 
 fn browser_webview<R: tauri::Runtime>(
@@ -2711,6 +2970,11 @@ pub async fn cmd_browser_finish_element_pick<R: tauri::Runtime>(
 ) -> Result<crate::remote::design_mode::DesignModeSnapshot, IpcError> {
     let state = manager.get_state(&browser_id)?;
     require_consumed_pick(manager.inner(), &browser_id)?;
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::agent::page::is_engine_tab(&browser_id) {
+        let snapshot = finish_engine_element_pick(&browser_id, png_base64.as_deref()).await?;
+        return Ok(stage_element_pick(snapshot, browser_id));
+    }
     let webview = browser_webview(&app, manager.inner(), &browser_id)?;
     let raw = crate::browser::bridge::eval_in_world(
         webview.clone(),
@@ -2746,15 +3010,23 @@ pub async fn cmd_browser_finish_element_pick<R: tauri::Runtime>(
             .bytes
         }
     };
-    let mut snapshot = crate::browser::picker::element_pick_report(&json, &png)
+    let snapshot = crate::browser::picker::element_pick_report(&json, &png)
         .map_err(|e| IpcError::new(IpcErrorCode::ParseError, e))?;
+    Ok(stage_element_pick(snapshot, browser_id))
+}
+
+/// Stamps a finished pick with its tab and time and stages it for design feedback.
+fn stage_element_pick(
+    mut snapshot: crate::remote::design_mode::DesignModeSnapshot,
+    browser_id: String,
+) -> crate::remote::design_mode::DesignModeSnapshot {
     snapshot.session_id = browser_id;
     snapshot.timestamp_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     crate::remote::design_mode::shared_staging_store().stage(snapshot.clone());
-    Ok(snapshot)
+    snapshot
 }
 
 #[cfg(test)]
@@ -4453,16 +4725,19 @@ pub fn focus_browser_session<R: tauri::Runtime>(
     browser_id: &str,
     address: bool,
 ) -> Result<(), IpcError> {
-    set_browser_session_visible(app, manager, browser_id, true)?;
     tracing::info!(%browser_id, address, "browser focus request");
-    present_browser_session_window(app, manager, browser_id)?;
     // A Chromium-engine tab has no Tauri webview: its engine focuses the page or Chrome's own
-    // address bar.
+    // address bar. Its window is not shown from here: its pane shows it only while no Ferryx
+    // modal, overlay or drag masks it, and a window forced visible would paint over those. The
+    // engine keeps a focus for a hidden window until the pane shows it.
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::is_cef_tab(browser_id) {
+        present_browser_session_window(app, manager, browser_id)?;
         crate::browser::cef_engine::focus(browser_id, address)?;
         return Ok(());
     }
+    set_browser_session_visible(app, manager, browser_id, true)?;
+    present_browser_session_window(app, manager, browser_id)?;
     let state = manager.get_state(browser_id)?;
     let webview = app
         .get_webview(&state.webview_label)
@@ -5130,6 +5405,26 @@ pub async fn cmd_browser_get_dialogs<R: tauri::Runtime>(
     browser_id: String,
 ) -> Result<Vec<BrowserDialogEntry>, IpcError> {
     browser_get_dialogs(&app, manager.inner(), &browser_id).await
+}
+
+/// Runs one step of the app's on-device page translation (`ui/src/lib/browserPageTranslation.ts`)
+/// in the tab's main frame, on either engine, without focusing the tab. The script answers
+/// synchronously with the page's translation state as JSON text.
+#[tauri::command]
+pub async fn cmd_browser_page_translate<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+    script: String,
+) -> Result<serde_json::Value, IpcError> {
+    let raw = crate::browser::agent::page::eval(&app, manager.inner(), &browser_id, script).await?;
+    let text: String = serde_json::from_str(&raw).unwrap_or(raw);
+    serde_json::from_str(&text).map_err(|e| {
+        IpcError::new(
+            IpcErrorCode::InternalError,
+            format!("invalid page translation state from webview: {e}"),
+        )
+    })
 }
 
 pub async fn browser_set_dialog_policy<R: tauri::Runtime>(
@@ -6138,6 +6433,42 @@ pub async fn cmd_browser_list(
     Ok(manager.list_sessions())
 }
 
+/// Every tab `ferryx browser list` reports: live sessions on the engine they run on, then the
+/// suspended tabs, each on the engine its session would open on now, resolved exactly as the
+/// create (restore, lease) resolves it. What the tab last ran on is not that engine: a site
+/// pinned or unpinned since, or a changed profile, moves it. A tab whose create would be refused
+/// ([`SystemEngineLacksProfile`]) is listed on the system engine its pin asks for.
+pub(crate) async fn list_tabs<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+) -> Vec<BrowserSessionSummary> {
+    let mut tabs = manager.list_sessions_with_suspended();
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    for summary in tabs.iter_mut().filter(|summary| summary.suspended) {
+        if let Some(tab) = manager.suspended_tab(&summary.browser_id) {
+            let request = tab.create_request();
+            summary.engine = create_engine(app, &request, creation_is_popup(&request, None))
+                .await
+                .unwrap_or(crate::browser::BrowserEngine::System);
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let _ = app;
+    tabs
+}
+
+/// The UI reports the tabs it holds without a session (restored off screen, unloaded), so
+/// `ferryx browser list` shows them and a controller's lease can bring one back. Each report
+/// replaces the last.
+#[tauri::command]
+pub async fn cmd_browser_set_suspended(
+    manager: State<'_, Arc<BrowserManager>>,
+    tabs: Vec<crate::browser::SuspendedBrowser>,
+) -> Result<(), IpcError> {
+    manager.set_suspended(tabs);
+    Ok(())
+}
+
 /// Where the engine and its per-tab caches live: the app data dir, or `FERRYX_DATA_DIR` when an
 /// isolated (QA or test) instance set it, so such a run never touches the real install.
 pub(crate) fn engine_data_dir<R: tauri::Runtime>(
@@ -6147,13 +6478,154 @@ pub(crate) fn engine_data_dir<R: tauri::Runtime>(
         .map_err(|error| IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error))
 }
 
+/// The engine a new tab asks for. Chromium is the default for every new tab, in a workspace pane
+/// and in Browser mode alike. Only a popup (its page's `window.opener` link) and a site the user
+/// pinned to the system engine (codecs Chromium lacks) ask for the system webview; a window that
+/// cannot host the engine (see `wayland_engine_notice`) is the one other exception, decided once
+/// the engine is found.
+///
+/// `chosen` is the user's engine choice for the tab or its site (the codec bar, the pane's engine
+/// menu, Settings). A pin to the system engine always wins, in the tab's own profile:
+/// `system_keeps_profile` says whether the system engine has a store for that profile. Windows and
+/// Linux give every profile its own system-webview folder; macOS WebKit has only the default
+/// store, so a named profile there cannot open a pinned site at all. That is refused
+/// ([`SystemEngineLacksProfile`]) rather than opened on Chromium against the pin or in another
+/// profile's cookie jar.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn requested_engine(
+    is_popup: bool,
+    chosen: Option<crate::browser::BrowserEngine>,
+    system_keeps_profile: bool,
+) -> Result<crate::browser::BrowserEngine, SystemEngineLacksProfile> {
+    use crate::browser::BrowserEngine::{Chromium, System};
+    match (is_popup, chosen) {
+        (true, _) => Ok(System),
+        (false, Some(System)) if system_keeps_profile => Ok(System),
+        (false, Some(System)) => Err(SystemEngineLacksProfile),
+        (false, _) => Ok(Chromium),
+    }
+}
+
+/// A site pinned to the system engine, in a profile the system engine keeps no store for.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SystemEngineLacksProfile;
+
+/// Whether the system engine keeps a store for `profile` on this platform.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn system_engine_keeps_profile(profile: Option<&BrowserProfileId>) -> bool {
+    !(cfg!(target_os = "macos") && profile.is_some_and(BrowserProfileId::is_named))
+}
+
+/// The engine a create of `request` asks for ([`requested_engine`]), with the user's choice for
+/// the tab or its site read now. Every create resolves its engine here, and so does the list
+/// for a suspended tab ([`list_tabs`]). A refusal is `BROWSER_PROFILE_ENGINE_UNAVAILABLE`, with
+/// the profile, site and engine in its details.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn create_engine<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    request: &CreateBrowserRequest,
+    is_popup: bool,
+) -> Result<crate::browser::BrowserEngine, IpcError> {
+    let chosen = crate::browser::codec_fallback::chosen_engine(
+        app,
+        request.browser_id.as_deref(),
+        &request.url,
+    )
+    .await;
+    requested_engine(
+        is_popup,
+        chosen,
+        system_engine_keeps_profile(request.profile.as_ref()),
+    )
+    .map_err(|SystemEngineLacksProfile| {
+        let profile = request
+            .profile
+            .as_ref()
+            .map(BrowserProfileId::as_str)
+            .unwrap_or("default");
+        let site = url::Url::parse(&request.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| request.url.clone());
+        IpcError::new(
+            IpcErrorCode::BrowserProfileEngineUnavailable,
+            format!(
+                "{site} is set to open in the system engine, which has no store for the browser profile \"{profile}\" here; open it in the default profile or let the site use Chromium"
+            ),
+        )
+        .with_details(serde_json::json!({ "profile": profile, "site": site, "engine": "system" }))
+    })
+}
+
+/// The engine a Chromium tab opens with. A release build carries the engine in its resources, so
+/// the first tab that asks for it installs that copy instead of opening on the system webview.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn default_engine_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<std::path::PathBuf> {
+    let data_dir = engine_data_dir(app).ok()?;
+    if let Some(dir) = crate::browser::cef_engine::engine_dir(&data_dir) {
+        return Some(dir);
+    }
+    ensure_bundled_engine(app).await;
+    crate::browser::cef_engine::engine_dir(&data_dir)
+}
+
+/// Installs the bundled engine at most once per run, the first time a tab or Settings needs it, so
+/// new tabs open on Chromium with no user step. A user's Remove holds across runs (see
+/// `engine_install::auto_install_bundled`) until Settings' Restore. A failure is logged and
+/// leaves tabs on the system webview; Settings still offers the install.
+async fn ensure_bundled_engine<R: tauri::Runtime>(app: &AppHandle<R>) {
+    static ENSURED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    ENSURED
+        .get_or_init(|| async {
+            if let Err(error) =
+                install_bundled_engine(app, crate::browser::engine_install::auto_install_bundled)
+                    .await
+            {
+                tracing::warn!(
+                    "could not install the bundled Chromium engine: {}",
+                    error.message
+                );
+            }
+        })
+        .await;
+}
+
+/// Installs the engine staged in the app's resources with `install` (the run's own
+/// `auto_install_bundled`, or the explicit `install_bundled`) when no engine is active; `None`
+/// when nothing was installed.
+async fn install_bundled_engine<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    install: crate::browser::engine_install::BundledInstall,
+) -> Result<Option<std::path::PathBuf>, IpcError> {
+    let data_dir = engine_data_dir(app)?;
+    let resource_dir = app.path().resource_dir().map_err(|error| {
+        IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error.to_string())
+    })?;
+    let dir: Option<std::path::PathBuf> = crate::ipc::run_blocking(move || {
+        install(&data_dir, &resource_dir, ENGINE_EXECUTABLE).map_err(engine_install_error)
+    })
+    .await?;
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = &dir {
+        let dir = dir.clone();
+        crate::ipc::run_blocking(move || {
+            crate::browser::cef_engine::grant_sandbox_read(&dir).map_err(IpcError::from)
+        })
+        .await?;
+    }
+    Ok(dir)
+}
+
 use crate::ipc::browser_engine::install_error as engine_install_error;
 
-/// Whether the Chromium engine is installed. New tabs use it once it is.
+/// Whether the Chromium engine is installed (a release build installs its bundled copy first). New
+/// tabs use it once it is.
 #[tauri::command]
 pub async fn cmd_browser_engine_status<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
+    ensure_bundled_engine(&app).await;
     let data_dir = engine_data_dir(&app)?;
     let inactive = engine_inactive_reason(&app);
     crate::ipc::run_blocking(move || {
@@ -6204,6 +6676,27 @@ pub async fn cmd_browser_engine_install<R: tauri::Runtime>(
 /// Emitted with an [`EngineInstallProgress`] while the engine archive downloads.
 pub const BROWSER_ENGINE_INSTALL_PROGRESS_EVENT: &str = "browser_engine_install_progress";
 
+/// Installs the Chromium engine staged inside the app's resources (a release bundle), without a
+/// network call: the payload is re-verified against the signed manifest's size and SHA-256 and
+/// unpacked with the same active-pointer write as the on-demand install. A bundle without the
+/// payload, or one whose payload fails verification, reports `NotInstalled` (the UI then offers
+/// the on-demand install, which stays the upgrade channel).
+#[tauri::command]
+pub async fn cmd_browser_engine_install_bundled<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
+    use crate::browser::engine_install;
+    let inactive = engine_inactive_reason(&app);
+    install_bundled_engine(&app, engine_install::install_bundled).await?;
+    let data_dir = engine_data_dir(&app)?;
+    crate::ipc::run_blocking(move || {
+        Ok(engine_install::mark_inactive(
+            engine_install::status(&data_dir, ENGINE_EXECUTABLE),
+            inactive,
+        ))
+    })
+    .await
+}
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineInstallProgress {
@@ -7487,6 +7980,28 @@ mod tests {
         assert!(discarded.unwrap_err().contains("session was abandoned"));
     }
 
+    /// Todo 32: WebView2 refuses the creation-time focus move with E_INVALIDARG while the host
+    /// window is minimized, so a tab opened then must be created without focus.
+    #[test]
+    fn a_minimized_host_creates_the_tab_webview_without_focus() {
+        use super::focus_new_webview;
+
+        assert!(!focus_new_webview(true));
+        assert!(focus_new_webview(false));
+    }
+
+    /// Todo 32: a handle whose webview the engine failed to create answers no bounds query;
+    /// creation must then fail instead of reporting a dead tab as opened.
+    #[test]
+    fn a_tab_whose_webview_the_engine_did_not_create_is_not_reported_created() {
+        use super::check_created_webview;
+
+        assert!(check_created_webview(Ok::<_, tauri::Error>(())).is_ok());
+        let dead = check_created_webview(Err::<(), _>(tauri::Error::FailedToReceiveMessage))
+            .expect_err("a dead webview handle must fail the creation");
+        assert!(dead.contains("did not create"), "{dead}");
+    }
+
     #[tokio::test]
     async fn test_cmd_open_file_path_rejects_nonexistent_file() {
         let error = super::open_file_path_request(
@@ -8595,9 +9110,12 @@ mod thumbnail_tests {
     }
 }
 
+/// A post-approval reshow grace for screenshots lives in `browser::snapshot_source` (the shared
+/// layer above the engines), so this entry point only picks the source; see
+/// `BrowserSnapshotSource::wait_post_approval_reshow` (todo 75).
 pub async fn screenshot_browser_session<R: tauri::Runtime>(
     app: &AppHandle<R>,
-    manager: &BrowserManager,
+    manager: &std::sync::Arc<BrowserManager>,
     browser_id: &str,
     out_path: &str,
 ) -> Result<String, IpcError> {
@@ -8617,7 +9135,14 @@ pub async fn screenshot_browser_session<R: tauri::Runtime>(
         .await;
     }
     let state = manager.get_state(browser_id)?;
-    crate::browser::screenshot::take_browser_screenshot(app, &state.webview_label, out_path).await
+    crate::browser::screenshot::take_browser_screenshot_with_reshow(
+        app,
+        &state.webview_label,
+        out_path,
+        manager.clone(),
+        browser_id,
+    )
+    .await
 }
 
 /// For a target under the agent screenshot root: creates its folder owner-only and refuses it
@@ -11279,6 +11804,35 @@ mod desktop_reclaim_tests {
 mod engine_reload_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_stuck_engine_open_is_the_typed_timeout_and_abandons_the_tab() {
+        // Task 24: an engine create that never got through held its caller for minutes and
+        // every create queued behind it. A zero limit stands in for the wait running out.
+        let abandoned = std::cell::Cell::new(false);
+        let error = open_within(std::future::pending(), std::time::Duration::ZERO, || {
+            abandoned.set(true)
+        })
+        .await
+        .expect_err("an open that never ends times out");
+        assert_eq!(error.code, IpcErrorCode::Timeout);
+        assert_eq!(
+            error.details,
+            Some(serde_json::json!({ "reason": "engine_open_timeout" }))
+        );
+        assert!(abandoned.get(), "the late open must find no entry to open");
+
+        // An open that is through is never abandoned, whatever the limit.
+        let abandoned = std::cell::Cell::new(false);
+        open_within(
+            std::future::ready(Ok(())),
+            std::time::Duration::ZERO,
+            || abandoned.set(true),
+        )
+        .await
+        .expect("a finished open is kept");
+        assert!(!abandoned.get());
+    }
+
     fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -11304,6 +11858,150 @@ mod engine_reload_tests {
         manager
             .set_engine(browser_id, crate::browser::BrowserEngine::Chromium)
             .expect("engine");
+    }
+
+    /// T2: every new tab, in a pane or in Browser mode, asks for Chromium; a popup and a site
+    /// pinned to the system engine are the only tabs that ask for the system webview.
+    #[test]
+    fn only_popups_and_system_pinned_sites_ask_for_the_system_webview() {
+        use crate::browser::BrowserEngine::{Chromium, System};
+        assert_eq!(requested_engine(false, None, true), Ok(Chromium));
+        assert_eq!(requested_engine(false, Some(Chromium), true), Ok(Chromium));
+        assert_eq!(
+            requested_engine(true, None, true),
+            Ok(System),
+            "a popup moved to Chromium"
+        );
+        assert_eq!(
+            requested_engine(false, Some(System), true),
+            Ok(System),
+            "a pinned site moved to Chromium"
+        );
+        assert_eq!(requested_engine(true, Some(System), true), Ok(System));
+        // Todo 66: a pin in a profile the system engine has no store for is refused, never
+        // opened on Chromium against the pin.
+        assert_eq!(
+            requested_engine(false, Some(System), false),
+            Err(SystemEngineLacksProfile)
+        );
+        assert_eq!(requested_engine(false, None, false), Ok(Chromium));
+        assert_eq!(requested_engine(false, Some(Chromium), false), Ok(Chromium));
+        assert_eq!(
+            system_engine_keeps_profile(Some(&BrowserProfileId::Named("qa".into()))),
+            !cfg!(target_os = "macos")
+        );
+        assert!(system_engine_keeps_profile(Some(
+            &BrowserProfileId::Default
+        )));
+        assert!(system_engine_keeps_profile(Some(
+            &BrowserProfileId::Private
+        )));
+        assert!(system_engine_keeps_profile(None));
+    }
+
+    /// Todo 66: a new tab in a named profile on a site pinned to the system engine opens on the
+    /// system engine where that engine keeps the profile (Windows, Linux) and is refused with a
+    /// typed error where it cannot (macOS), on the same resolver every create uses.
+    #[test]
+    fn a_pinned_site_in_a_named_profile_opens_on_the_system_engine_or_is_refused() {
+        use crate::browser::BrowserEngine::System;
+        let app = tauri::test::mock_app();
+        crate::browser::codec_fallback::set_tab_engine("pin-named-new", Some(System));
+        let request = CreateBrowserRequest {
+            browser_id: Some("pin-named-new".into()),
+            workspace_id: None,
+            worktree_path: None,
+            url: "http://127.0.0.1:18777/h264".into(),
+            profile: Some(BrowserProfileId::Named("qa".into())),
+            zoom_factor: None,
+            bounds: None,
+            visible: Some(false),
+        };
+        let resolved = tauri::async_runtime::block_on(create_engine(app.handle(), &request, false));
+        crate::browser::codec_fallback::set_tab_engine("pin-named-new", None);
+        if cfg!(target_os = "macos") {
+            let error = resolved.expect_err("WebKit has no store for a named profile");
+            assert_eq!(error.code, IpcErrorCode::BrowserProfileEngineUnavailable);
+            let details = error.details.expect("typed details");
+            assert_eq!(details["profile"], "qa");
+            assert_eq!(details["site"], "127.0.0.1");
+            assert_eq!(details["engine"], "system");
+        } else {
+            assert_eq!(resolved.expect("the pin wins"), System);
+        }
+    }
+
+    /// Todo 66 on macOS: the create itself (GUI new tab, restore, lease, pipe) is refused before
+    /// any session or webview exists.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_create_leaves_no_session_behind() {
+        use crate::browser::BrowserEngine::System;
+        let app = tauri::test::mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        crate::browser::codec_fallback::set_tab_engine("pin-named-create", Some(System));
+        let request = CreateBrowserRequest {
+            browser_id: Some("pin-named-create".into()),
+            workspace_id: None,
+            worktree_path: None,
+            url: "http://127.0.0.1:18777/h264".into(),
+            profile: Some(BrowserProfileId::Named("qa".into())),
+            zoom_factor: None,
+            bounds: None,
+            visible: Some(false),
+        };
+        let created = tauri::async_runtime::block_on(create_browser_session_in_window(
+            app.handle(),
+            &manager,
+            request,
+            None,
+            None,
+        ));
+        crate::browser::codec_fallback::set_tab_engine("pin-named-create", None);
+        let error = created.expect_err("refused, not opened on Chromium");
+        assert_eq!(error.code, IpcErrorCode::BrowserProfileEngineUnavailable);
+        assert!(manager.get_state("pin-named-create").is_err());
+    }
+
+    /// Todo 54: a suspended tab is listed on the engine its restore would open it on, resolved
+    /// from the tab's and its site's engine choice now, not on the engine it last ran on.
+    #[test]
+    fn a_suspended_tab_is_listed_on_the_engine_its_restore_opens() {
+        use crate::browser::BrowserEngine::{Chromium, System};
+        use crate::browser::SuspendedBrowser;
+        let app = tauri::test::mock_app();
+        let manager = BrowserManager::new();
+        let suspended = |id: &str, profile: BrowserProfileId| SuspendedBrowser {
+            browser_id: id.to_string(),
+            url: "https://list-engine.test/watch".into(),
+            title: None,
+            workspace_id: None,
+            worktree_path: None,
+            profile: Some(profile),
+            zoom_factor: None,
+        };
+        manager.set_suspended(vec![
+            suspended("list-engine-pinned", BrowserProfileId::Default),
+            suspended("list-engine-plain", BrowserProfileId::Default),
+            suspended("list-engine-named", BrowserProfileId::Named("qa".into())),
+        ]);
+        crate::browser::codec_fallback::set_tab_engine("list-engine-pinned", Some(System));
+        crate::browser::codec_fallback::set_tab_engine("list-engine-named", Some(System));
+
+        let listed = tauri::async_runtime::block_on(list_tabs(app.handle(), &manager));
+        let engine_of = |id: &str| {
+            listed
+                .iter()
+                .find(|tab| tab.browser_id == id)
+                .map(|tab| (tab.engine, tab.suspended))
+        };
+        assert_eq!(engine_of("list-engine-pinned"), Some((System, true)));
+        assert_eq!(engine_of("list-engine-plain"), Some((Chromium, true)));
+        // On macOS its wake is refused (todo 66); the list still names the pinned engine.
+        assert_eq!(engine_of("list-engine-named"), Some((System, true)));
+        for id in ["list-engine-pinned", "list-engine-named"] {
+            crate::browser::codec_fallback::set_tab_engine(id, None);
+        }
     }
 
     /// A Chromium close names the session its window was opened for, so the UI can tell a late

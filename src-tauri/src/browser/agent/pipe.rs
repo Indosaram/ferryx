@@ -29,7 +29,7 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Ops the pipe understands, named in its protocol errors.
 pub const PIPE_OPS: &str =
-    "list, open, observe, act, navigate, back, forward, reload, close, wait, eval, upload, native, request_help, get_state, console, cookies, storage, dialog_list, dialog_respond, download_list, focus, tab_activate, screenshot, network, network_body, viewport_set, viewport_reset, grant, request_capability, await, identify, tab_new, cookies_write, storage_write, dialog_policy, download_start, download_cancel, highlight, wait_function, state_export, state_import, extensions";
+    "list, open, observe, act, navigate, back, forward, reload, close, wait, eval, read, lease, lease_release, upload, native, request_help, get_state, console, cookies, storage, dialog_list, dialog_respond, download_list, focus, tab_activate, screenshot, network, network_body, viewport_set, viewport_reset, grant, request_capability, await, identify, tab_new, cookies_write, storage_write, dialog_policy, download_start, download_cancel, highlight, wait_function, state_export, state_import, extensions";
 
 /// A frame that could not be read as a request.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -91,10 +91,45 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
     Ok(Some(Ok(frame)))
 }
 
+/// The parsed frames of `reader` until EOF; blank lines are skipped. The reader lives in the
+/// stream's state, so dropping a pending `next()` (a `select!` branch that lost) loses nothing.
+pub(crate) fn frames<R>(
+    reader: R,
+    max: usize,
+) -> impl futures_util::Stream<Item = std::io::Result<Result<Value, FrameError>>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    futures_util::stream::unfold(reader, move |mut reader| async move {
+        loop {
+            let parsed = match read_frame(&mut reader, max).await {
+                Ok(None) => return None,
+                Err(error) => return Some((Err(error), reader)),
+                Ok(Some(Ok(bytes))) if bytes.iter().all(u8::is_ascii_whitespace) => continue,
+                Ok(Some(Ok(bytes))) => serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|error| FrameError::Malformed(error.to_string())),
+                Ok(Some(Err(error))) => Err(error),
+            };
+            return Some((Ok(parsed), reader));
+        }
+    })
+}
+
+/// Writes one response line and flushes it.
+pub(crate) async fn write_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &Value,
+) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(response).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    writer.write_all(&line).await?;
+    writer.flush().await
+}
+
 /// Serves frames from `reader` until EOF. Each frame is answered (when `handle` returns a
 /// response) before the next is read, so responses keep request order. Blank lines are skipped.
 pub(crate) async fn serve<R, W, F, Fut>(
-    mut reader: R,
+    reader: R,
     mut writer: W,
     max: usize,
     mut handle: F,
@@ -105,18 +140,11 @@ where
     F: FnMut(Result<Value, FrameError>) -> Fut,
     Fut: std::future::Future<Output = Option<Value>>,
 {
-    while let Some(frame) = read_frame(&mut reader, max).await? {
-        let parsed = match frame {
-            Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => continue,
-            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-                .map_err(|error| FrameError::Malformed(error.to_string())),
-            Err(error) => Err(error),
-        };
-        if let Some(response) = handle(parsed).await {
-            let mut line = serde_json::to_vec(&response).map_err(std::io::Error::other)?;
-            line.push(b'\n');
-            writer.write_all(&line).await?;
-            writer.flush().await?;
+    use futures_util::StreamExt as _;
+    let mut frames = std::pin::pin!(frames(reader, max));
+    while let Some(frame) = frames.next().await {
+        if let Some(response) = handle(frame?).await {
+            write_response(&mut writer, &response).await?;
         }
     }
     Ok(())
@@ -133,20 +161,66 @@ pub(crate) trait Transport {
 
 /// Sends requests over the browser CLI socket as the selected paired controller
 /// (`--controller`/`FERRYX_BROWSER_CONTROLLER`, else the default selection).
+///
+/// While it is in use it holds the controller's presence with the app (one connection for the
+/// adapter's lifetime), so the app knows when this process ends.
 pub(crate) struct SocketTransport {
     controller: Option<String>,
+    presence: std::sync::Mutex<Option<(String, tokio::task::JoinHandle<()>)>>,
 }
 
 impl SocketTransport {
     pub(crate) fn new(controller: Option<String>) -> Self {
-        Self { controller }
+        Self {
+            controller,
+            presence: std::sync::Mutex::new(None),
+        }
     }
 
     /// Read per request, so a pairing or revocation made while the adapter runs takes effect.
     fn auth(&self) -> Result<Option<ControllerAuth>, String> {
-        match super::client::store_dir() {
+        let auth = match super::client::store_dir() {
             Some(dir) => super::client::load_auth(&dir, self.controller.as_deref()),
             None => Ok(None),
+        }?;
+        if let Some(auth) = &auth {
+            self.attend(auth);
+        }
+        Ok(auth)
+    }
+
+    /// Holds presence for `auth`'s controller, replacing one held for another controller. The
+    /// holder retries registration until the process ends, so a transport whose holder is gone
+    /// is only possible before its first request or after an abort; either way the next
+    /// request re-arms it, and one transient failure at startup cannot leave the adapter
+    /// unannounced for its whole lifetime (F3 r3b, todo 76).
+    fn attend(&self, auth: &ControllerAuth) {
+        let mut presence = self
+            .presence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if presence
+            .as_ref()
+            .is_some_and(|(id, held)| *id == auth.id && !held.is_finished())
+        {
+            return;
+        }
+        if let Some((_, previous)) = presence.take() {
+            previous.abort();
+        }
+        let task = tokio::spawn(crate::ipc::browser_cli::hold_agent_presence(auth.clone()));
+        *presence = Some((auth.id.clone(), task));
+    }
+}
+
+impl Drop for SocketTransport {
+    fn drop(&mut self) {
+        let presence = self
+            .presence
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, held)) = presence.take() {
+            held.abort();
         }
     }
 }
@@ -375,6 +449,44 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
         "eval" => R::Eval {
             browser_id: tab_id(args)?,
             script: required_string(args, "script")?,
+        },
+        "read" => {
+            let format = match optional_string(args, "format")?.as_deref() {
+                None | Some("text") => crate::ipc::browser_cli::BrowserReadFormat::Text,
+                Some("markdown") => crate::ipc::browser_cli::BrowserReadFormat::Markdown,
+                Some("dom") => crate::ipc::browser_cli::BrowserReadFormat::Dom,
+                Some(_) => return Err(invalid("`format` must be `text`, `markdown` or `dom`")),
+            };
+            R::Read {
+                browser_id: tab_id(args)?,
+                format: Some(format),
+                max_chars: match args.get("max_chars") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(
+                        value
+                            .as_u64()
+                            .and_then(|chars| u32::try_from(chars).ok())
+                            .ok_or_else(|| invalid("`max_chars` must be an unsigned integer"))?,
+                    ),
+                },
+            }
+        }
+        "lease" => R::TabLease {
+            browser_id: tab_id(args)?,
+            action: "acquire".into(),
+            lease_epoch: None,
+        },
+        "lease_release" => R::TabLease {
+            browser_id: tab_id(args)?,
+            action: "release".into(),
+            lease_epoch: match args.get("lease_epoch") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .ok_or_else(|| invalid("`lease_epoch` must be an unsigned integer"))?,
+                ),
+            },
         },
         "grant" => {
             let scopes = match args.get("scopes") {
@@ -840,7 +952,7 @@ pub async fn run_stdio(controller: Option<String>) -> Result<(), String> {
         .map_err(|error| format!("browser pipe I/O failed: {error}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
@@ -868,6 +980,19 @@ pub(crate) mod tests {
                     message: "no grant".into(),
                     details: None,
                 },
+                BrowserCliRequest::Read {
+                    browser_id, format, ..
+                } => BrowserCliResponse::ReadContent {
+                    browser_id,
+                    url: "https://page.test/".into(),
+                    title: "Page".into(),
+                    format: format.unwrap_or(crate::ipc::browser_cli::BrowserReadFormat::Text),
+                    content: "# Page\n".into(),
+                    truncated: false,
+                    byline: None,
+                    distilled: true,
+                    note: None,
+                },
                 BrowserCliRequest::Screenshot { out_path, .. }
                     if self.screenshot_dir.borrow().is_some() =>
                 {
@@ -876,6 +1001,13 @@ pub(crate) mod tests {
                         .expect("write fake screenshot");
                     BrowserCliResponse::ScreenshotSaved { path: out_path }
                 }
+                // A tab another controller leases answers the typed busy refusal, as the app
+                // does when `claim_tab_lease` sees a live foreign lease.
+                BrowserCliRequest::TabLease { .. } => BrowserCliResponse::Error {
+                    code: "BROWSER_DRIVER_BUSY".into(),
+                    message: "the tab lease is held by another controller (epoch 7)".into(),
+                    details: Some(json!({"leaseEpoch": 7})),
+                },
                 _ => BrowserCliResponse::Navigated,
             })
         }
@@ -1005,6 +1137,140 @@ pub(crate) mod tests {
 
     fn args(value: Value) -> Map<String, Value> {
         value.as_object().cloned().expect("object arguments")
+    }
+
+    #[test]
+    fn read_translates_to_the_cli_read_request() {
+        // The pipe's `read` op is the first-class content primitive: it rides the same CLI
+        // request admission (`admit_cli`) as every other browser request, never a side door.
+        let call = translate(
+            "read",
+            &args(json!({"tab_id": "t1", "format": "markdown", "max_chars": 2000})),
+        )
+        .expect("read translates");
+        assert_eq!(
+            call,
+            Call::Browser(BrowserCliRequest::Read {
+                browser_id: "t1".into(),
+                format: Some(crate::ipc::browser_cli::BrowserReadFormat::Markdown),
+                max_chars: Some(2000),
+            })
+        );
+        // Defaults: text format, no explicit bound.
+        let call = translate("read", &args(json!({"tab_id": "t1"}))).expect("bare read");
+        assert_eq!(
+            call,
+            Call::Browser(BrowserCliRequest::Read {
+                browser_id: "t1".into(),
+                format: Some(crate::ipc::browser_cli::BrowserReadFormat::Text),
+                max_chars: None,
+            })
+        );
+        // Malformed input is refused at the boundary: never parsed into a request.
+        for bad in [
+            json!({"tab_id": "t1", "format": "pdf"}),
+            json!({"tab_id": "t1", "max_chars": "big"}),
+            json!({"format": "text"}),
+        ] {
+            assert!(translate("read", &args(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_round_trips_markdown_through_the_pipe() {
+        let fake = FakeTransport::default();
+        let responses = run_lines(
+            &fake,
+            br#"{"id":1,"op":"read","tab_id":"t1","format":"markdown"}
+"#,
+            MAX_FRAME_BYTES,
+        )
+        .await;
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(responses[0]["ok"], true);
+        let result = &responses[0]["result"];
+        assert_eq!(result["type"], "readContent");
+        assert_eq!(result["browserId"], "t1");
+        assert_eq!(result["format"], "markdown");
+        assert_eq!(result["content"], "# Page\n");
+        assert_eq!(
+            *fake.seen.borrow(),
+            vec![BrowserCliRequest::Read {
+                browser_id: "t1".into(),
+                format: Some(crate::ipc::browser_cli::BrowserReadFormat::Markdown),
+                max_chars: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn lease_ops_translate_and_malformed_input_is_refused() {
+        assert_eq!(
+            translate("lease", &args(json!({"tab_id": "t1"}))).expect("lease"),
+            Call::Browser(BrowserCliRequest::TabLease {
+                browser_id: "t1".into(),
+                action: "acquire".into(),
+                lease_epoch: None,
+            })
+        );
+        assert_eq!(
+            translate("lease_release", &args(json!({"tab_id": "t1"}))).expect("release"),
+            Call::Browser(BrowserCliRequest::TabLease {
+                browser_id: "t1".into(),
+                action: "release".into(),
+                lease_epoch: None,
+            })
+        );
+        assert_eq!(
+            translate(
+                "lease_release",
+                &args(json!({"tab_id": "t1", "lease_epoch": 9}))
+            )
+            .expect("fenced release"),
+            Call::Browser(BrowserCliRequest::TabLease {
+                browser_id: "t1".into(),
+                action: "release".into(),
+                lease_epoch: Some(9),
+            })
+        );
+        // Mandatory tab_id and typed arguments: malformed input never becomes a request.
+        for (op, bad) in [
+            ("lease", json!({})),
+            ("lease", json!({"lease_epoch": 3})),
+            ("lease_release", json!({})),
+            (
+                "lease_release",
+                json!({"tab_id": "t1", "lease_epoch": "old"}),
+            ),
+            ("lease_release", json!({"tab_id": "t1", "lease_epoch": -1})),
+        ] {
+            assert!(translate(op, &args(bad.clone())).is_err(), "{op} {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_error_codes_round_trip_through_the_pipe() {
+        let fake = FakeTransport::default();
+        let responses = run_lines(
+            &fake,
+            br#"{"id":1,"op":"lease","tab_id":"t1"}
+"#,
+            MAX_FRAME_BYTES,
+        )
+        .await;
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["ok"], false);
+        assert_eq!(error_code(&responses[0]), "BROWSER_DRIVER_BUSY");
+        assert_eq!(responses[0]["error"]["details"], json!({"leaseEpoch": 7}));
+        assert_eq!(
+            *fake.seen.borrow(),
+            vec![BrowserCliRequest::TabLease {
+                browser_id: "t1".into(),
+                action: "acquire".into(),
+                lease_epoch: None,
+            }]
+        );
     }
 
     #[test]

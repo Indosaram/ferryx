@@ -9,6 +9,7 @@ import {
   browserTabSelectIndex,
   browserWorkspaceSelectIndex,
   closeBrowser,
+  createBrowser,
   describeInstalledCookieImportBlock,
   downloadBrowserUrlToFolder,
   extractBrowserCookieImportReason,
@@ -16,6 +17,7 @@ import {
   getBrowserCookieImportActionableMessage,
   goBackBrowser,
   goForwardBrowser,
+  installBrowserEngineBundledFirst,
   openExternalUrl,
   importInstalledBrowserCookies,
   isBrowserTabShortcutAction,
@@ -28,6 +30,7 @@ import {
   requestBrowserShortcut,
   type BrowserShortcutRequestedPayload,
 } from "./browserTauri";
+import { DEFAULT_BROWSER_SETTINGS, saveBrowserSettings, setChromiumEngineAvailable } from "./browserSettings";
 import type { BrowserAutomationRequest, BrowserAutomationSnapshot } from "./types";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -283,6 +286,58 @@ describe("browser OS and engine IPC", () => {
     await expect(browserAutomationAct({ browserId: "browser-focused", generation: 1,
       action: { type: "keypress", key: "Backspace" },
     })).rejects.toMatchObject({ code: "UNSUPPORTED" });
+  });
+});
+
+describe("installBrowserEngineBundledFirst", () => {
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+  });
+
+  it("installs the bundled payload first and never downloads", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ state: "installed", version: "156.2.0-ferryx.3" });
+    const status = await installBrowserEngineBundledFirst();
+    expect(status).toEqual({ state: "installed", version: "156.2.0-ferryx.3" });
+    expect(vi.mocked(invoke).mock.calls).toEqual([["cmd_browser_engine_install_bundled"]]);
+  });
+
+  it("reports an already-active engine without a reinstall or a download", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ state: "installed", version: "156.2.0-ferryx.3" });
+    const status = await installBrowserEngineBundledFirst();
+    expect(status.state).toBe("installed");
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("cmd_browser_engine_install_bundled");
+    expect(vi.mocked(invoke).mock.calls.some(([name]) => name === "cmd_browser_engine_install")).toBe(false);
+  });
+
+  it("falls back to the on-demand download when the build carries no payload", async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ state: "notInstalled" })
+      .mockResolvedValueOnce({ state: "installed", version: "156.2.0-ferryx.3" });
+    const status = await installBrowserEngineBundledFirst();
+    expect(status.state).toBe("installed");
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ["cmd_browser_engine_install_bundled"],
+      ["cmd_browser_engine_install"],
+    ]);
+  });
+
+  it("falls back to the on-demand download when the bundled payload fails verification", async () => {
+    vi.mocked(invoke)
+      .mockRejectedValueOnce({ code: "BROWSER_ENGINE_INSTALL_FAILED", message: "tampered", details: { reason: "checksumMismatch" } })
+      .mockResolvedValueOnce({ state: "installed", version: "156.2.0-ferryx.3" });
+    const status = await installBrowserEngineBundledFirst();
+    expect(status.state).toBe("installed");
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ["cmd_browser_engine_install_bundled"],
+      ["cmd_browser_engine_install"],
+    ]);
+  });
+
+  it("surfaces the on-demand failure when neither path installs", async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ state: "notInstalled" })
+      .mockRejectedValueOnce({ code: "BROWSER_ENGINE_INSTALL_FAILED", message: "no network", details: { reason: "network" } });
+    await expect(installBrowserEngineBundledFirst()).rejects.toMatchObject({ code: "BROWSER_ENGINE_INSTALL_FAILED" });
   });
 });
 
@@ -577,5 +632,60 @@ describe("browser cookie import error formatting and reasoning", () => {
     expect(describeInstalledCookieImportBlock({ reason: "custom-block", hresult: "0x1" })).toBe(
       "custom-block (0x1)",
     );
+  });
+});
+
+describe("createBrowser named profiles on macOS", () => {
+  let platformDescriptor: PropertyDescriptor | undefined;
+  let userAgentDescriptor: PropertyDescriptor | undefined;
+
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    platformDescriptor = Object.getOwnPropertyDescriptor(navigator, "platform");
+    userAgentDescriptor = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+    });
+    setChromiumEngineAvailable(false);
+    saveBrowserSettings({ profiles: [...DEFAULT_BROWSER_SETTINGS.profiles, { id: "work", name: "Work" }] });
+  });
+
+  afterEach(() => {
+    setChromiumEngineAvailable(false);
+    window.localStorage.clear();
+    if (platformDescriptor) Object.defineProperty(navigator, "platform", platformDescriptor);
+    else delete (navigator as unknown as Record<string, unknown>).platform;
+    if (userAgentDescriptor) Object.defineProperty(navigator, "userAgent", userAgentDescriptor);
+    else delete (navigator as unknown as Record<string, unknown>).userAgent;
+  });
+
+  function engineStatus(state: "installed" | "notInstalled") {
+    vi.mocked(invoke).mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "cmd_browser_engine_status") return state === "installed" ? { state, version: "156.2.0-ferryx.2" } : { state };
+      if (command === "cmd_browser_create") {
+        const { request } = args as { request: { profile: string; url: string } };
+        return { browserId: "tab-work", url: request.url, profileId: request.profile, engine: "chromium" };
+      }
+      return undefined;
+    });
+  }
+
+  function createdProfile(): unknown {
+    const call = vi.mocked(invoke).mock.calls.find(([command]) => command === "cmd_browser_create");
+    return (call?.[1] as { request: { profile: string } } | undefined)?.request.profile;
+  }
+
+  it("keeps a named profile when a tab opens before the startup engine sync and the engine is bundled", async () => {
+    engineStatus("installed");
+    await createBrowser({ url: "https://example.com/", profile: "work" });
+    expect(createdProfile()).toBe("work");
+  });
+
+  it("opens a named profile on the default profile when no Chromium engine is installed", async () => {
+    engineStatus("notInstalled");
+    await createBrowser({ url: "https://example.com/", profile: "work" });
+    expect(createdProfile()).toBe("default");
   });
 });

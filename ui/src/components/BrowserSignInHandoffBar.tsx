@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   SIGN_IN_HANDOFF_EVENT,
   getSignInHandoffPlan,
-  installBrowserEngine,
+  installBrowserEngineBundledFirst,
   openExternalUrl,
   parseBrowserEngineFailure,
   runSignInAuthSession,
@@ -175,7 +175,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
         return;
       case "installEngine":
         setBusy("install");
-        void installBrowserEngine()
+        void installBrowserEngineBundledFirst()
           .then(
             (status) => {
               window.dispatchEvent(new CustomEvent(BROWSER_ENGINE_CHANGED_EVENT));

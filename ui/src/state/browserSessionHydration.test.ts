@@ -6,12 +6,15 @@ import { createBrowserPaneContent, type BrowserTab, type LayoutState, type Termi
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import { createLayoutState } from "./layout";
 import {
+  browserSessionOpening,
   browserSessionPendingOnShow,
   ensureBrowserSessionOnShow,
   hydrateRestoredBrowserSessions,
+  reportSuspendedBrowsers,
   resetGlobalBrowserHydration,
   useBrowserSessionHydration,
 } from "./browserSessionHydration";
+import { createBrowserStore } from "./browserStore";
 import type { WorkspaceState } from "./workspaceStore";
 
 const browserMocks = vi.hoisted(() => ({
@@ -31,11 +34,12 @@ const browserMocks = vi.hoisted(() => ({
     loadError: null,
     visible: false,
   })),
+  setSuspendedBrowsers: vi.fn(async (_tabs: Array<{ browserId: string }>): Promise<void> => undefined),
 }));
 
 vi.mock("../lib/browserTauri", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/browserTauri")>();
-  return { ...actual, ensureBrowser: browserMocks.ensureBrowser };
+  return { ...actual, ensureBrowser: browserMocks.ensureBrowser, setSuspendedBrowsers: browserMocks.setSuspendedBrowsers };
 });
 
 function workspaceWithBrowser(tab: BrowserTab): WorkspaceState {
@@ -97,7 +101,42 @@ describe("browser session hydration", () => {
   beforeEach(() => {
     localStorage.clear();
     browserMocks.ensureBrowser.mockClear();
+    browserMocks.setSuspendedBrowsers.mockClear();
     resetGlobalBrowserHydration();
+  });
+
+  it("offers deferred layout browsers to the host until they are shown or leave the layout", async () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+    const store = createBrowserStore({ storage: null });
+    const reported = async () => {
+      await reportSuspendedBrowsers(store);
+      const tabs = browserMocks.setSuspendedBrowsers.mock.calls.at(-1)?.[0] ?? [];
+      return tabs.map((tab) => tab.browserId);
+    };
+    await hydrateRestoredBrowserSessions(
+      workspaceWithLayout(createLayoutState([terminalTab, browserTab("a"), browserTab("b")], terminalTab.id)),
+      "workspace-1",
+    );
+
+    expect(await reported()).toEqual(["a", "b"]);
+    expect(browserMocks.setSuspendedBrowsers.mock.calls.at(-1)?.[0][0]).toEqual(expect.objectContaining({
+      browserId: "a",
+      url: "https://a.test/",
+      workspaceId: "workspace-1",
+      visible: false,
+    }));
+
+    // Closing tab b removes it from the layout: it is no longer waiting for a show.
+    await hydrateRestoredBrowserSessions(
+      workspaceWithLayout(createLayoutState([terminalTab, browserTab("a")], terminalTab.id)),
+      "workspace-1",
+    );
+    expect(browserSessionPendingOnShow("b")).toBe(false);
+    expect(await reported()).toEqual(["a"]);
+
+    await ensureBrowserSessionOnShow("a");
+    expect(await reported()).toEqual([]);
+    expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(1);
   });
 
   it("creates no webview at launch for three restored browser tabs that are not on screen", async () => {
@@ -125,6 +164,30 @@ describe("browser session hydration", () => {
     expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(1);
     expect(browserMocks.ensureBrowser).toHaveBeenCalledWith(expect.objectContaining({ browserId: "split" }));
     expect(browserSessionPendingOnShow("split")).toBe(false);
+  });
+
+  it("exposes an on-screen tab's launch create while it is in flight, and nothing once it is done", async () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+    let answer = () => {};
+    const create = browserMocks.ensureBrowser.getMockImplementation()!;
+    browserMocks.ensureBrowser.mockImplementationOnce(async (request) => {
+      await new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      return create(request);
+    });
+    const state = workspaceWithLayout(createLayoutState([browserTab("shown")], "tab-shown"));
+
+    const restore = hydrateRestoredBrowserSessions(state, "workspace-1");
+    await vi.waitFor(() => expect(browserMocks.ensureBrowser).toHaveBeenCalledTimes(1));
+    const opening = browserSessionOpening("shown");
+    expect(opening).toBeInstanceOf(Promise);
+    expect(browserSessionOpening("other")).toBeUndefined();
+
+    answer();
+    await opening;
+    await restore;
+    expect(browserSessionOpening("shown")).toBeUndefined();
   });
 
   it("runs a deferred tab's restore work once when it is shown twice at the same time", async () => {

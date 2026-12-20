@@ -43,7 +43,11 @@ export type ShortcutActionId =
   | "browser.forward"
   | "browser.find"
   | "browser.bookmarkPage"
+  | "browser.showHistory"
+  | "browser.pickElement"
+  | "browser.searchSuggestions"
   | "browser.print"
+  | "browser.readerMode"
   | "browser.zoomIn"
   | "browser.zoomOut"
   | "browser.zoomReset"
@@ -104,7 +108,7 @@ export type ShortcutDefinition = {
 };
 
 export type MenuSection = "File" | "Edit" | "View" | "Session" | "Worktree" | "Window" | "Help";
-export type ShortcutEnableKey = "hasActiveTab" | "hasActiveWorktree" | "canSplitActiveLeaf" | "hasRemoteConnection" | "isDesktop" | "hasMultipleTabs";
+export type ShortcutEnableKey = "hasActiveTab" | "hasBrowserTarget" | "hasActiveWorktree" | "canSplitActiveLeaf" | "hasRemoteConnection" | "isDesktop" | "hasMultipleTabs";
 export type ShortcutCommandContext = Partial<Record<ShortcutEnableKey, boolean>> & { readonly isMac?: boolean };
 export type ShortcutHandlers = Partial<Record<ShortcutActionId, () => void>>;
 
@@ -196,11 +200,42 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     source: "ferryx",
   },
   {
+    // The history, element-pick and search-suggestion chords also reach a Chromium tab, whose
+    // engine draws its own toolbar in place of Ferryx's (BrowserEngineChromeTools).
+    id: "browser.showHistory",
+    title: "Show browsing history",
+    group: "Tabs",
+    binding: { key: "h", mod: true, shift: true },
+    source: "ferryx",
+  },
+  {
+    id: "browser.pickElement",
+    title: "Select element on the page",
+    group: "Tabs",
+    binding: { key: "e", mod: true, shift: true },
+    source: "ferryx",
+  },
+  {
+    id: "browser.searchSuggestions",
+    title: "Search with suggestions",
+    group: "Tabs",
+    binding: { key: "l", mod: true, shift: true },
+    source: "ferryx",
+  },
+  {
     // Listed before commandPalette.open, whose Mod+P alias it takes over in a browser tab.
     id: "browser.print",
     title: "Print browser page",
     group: "Tabs",
     binding: { key: "p", mod: true },
+    source: "ferryx",
+  },
+  {
+    // Mod+Alt+R: Mod+Shift+R is the hard reload. Reaches a Chromium tab too (keys.rs).
+    id: "browser.readerMode",
+    title: "Toggle reader view",
+    group: "Tabs",
+    binding: { key: "r", mod: true, alt: true },
     source: "ferryx",
   },
   {
@@ -618,8 +653,11 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     : shortcut.id === "window.new" ? "Window"
     : shortcut.group === "View" || shortcut.group === "Appearance" || shortcut.id.startsWith("activity.") ? "View"
     : shortcut.id.startsWith("browser.") ? "Edit" : "File";
+  // Browser chords act on the tab they address (Browser mode's tab on screen, else the layout's
+  // focused browser pane), so the hidden worktree layout's active tab must not disable them.
   const when: ShortcutEnableKey | undefined = shortcut.id === "window.new" ? "isDesktop"
-    : shortcut.id === "tab.close" || shortcut.id.startsWith("browser.") ? "hasActiveTab"
+    : shortcut.id.startsWith("browser.") ? "hasBrowserTarget"
+    : shortcut.id === "tab.close" ? "hasActiveTab"
     : shortcut.id === "tab.next" || shortcut.id === "tab.previous" ? "hasMultipleTabs"
     : shortcut.id === "terminal.splitRight" || shortcut.id === "terminal.splitDown" ? "canSplitActiveLeaf"
     : shortcut.id.startsWith("terminal.") ? "hasActiveWorktree" : undefined;
@@ -838,6 +876,7 @@ export const RESERVED_CHORDS: readonly ReservedChord[] = [
   { id: "clipboard.pasteInsert", title: "Paste", binding: { key: "Insert", shift: true }, platform: "all" },
   { id: "menu.quit", title: "Quit Ferryx", binding: { key: "q", mod: true }, platform: "mac" },
   { id: "menu.hide", title: "Hide Ferryx", binding: { key: "h", mod: true }, platform: "mac" },
+  { id: "menu.hideOthers", title: "Hide Others", binding: { key: "h", mod: true, alt: true }, platform: "mac" },
   { id: "menu.minimize", title: "Minimize", binding: { key: "m", mod: true }, platform: "mac" },
 ];
 
@@ -967,8 +1006,8 @@ const BROWSER_MODE_EDITABLE_ACTIONS: ReadonlySet<ShortcutActionId> = new Set(["t
  * Space and Space edit panes). It does not block the Browser-mode tab chords.
  *
  * A separate marker, not `data-native-terminal-yield="off"`: the approval cards must keep
- * yielding (hiding the native page under them), and `FeatureTipDialog` opts out of yielding
- * while being a real backdrop modal. Nor `aria-modal`: Settings renders `aria-modal={false}`.
+ * yielding (hiding the native page under them), and the star toast opts out of yielding while
+ * carrying this marker too. Nor `aria-modal`: Settings renders `aria-modal={false}`.
  */
 export const MAHO_NONMODAL_ATTRIBUTE = "data-maho-nonmodal";
 

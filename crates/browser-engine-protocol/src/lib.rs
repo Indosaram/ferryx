@@ -20,7 +20,7 @@ pub const ENGINE_FEATURES: &[&str] = &[FEATURE_CDP_SESSIONS, FEATURE_CDP_EVENTS]
 
 /// The CDP events the engine forwards: child-session attach and detach (frames in other
 /// processes), the request lifecycle the agent's network log keeps, the drag data an agent drag
-/// intercepts, and calls of [`MEDIA_FALLBACK_BINDING`] (see [`is_forwarded_binding`]). Anything
+/// intercepts, and calls of the bindings [`is_forwarded_binding`] admits. Anything
 /// else stays in the engine, so a busy page cannot flood the pipe with events nobody reads.
 pub const FORWARDED_CDP_EVENTS: &[&str] = &[
     "Target.attachedToTarget",
@@ -43,10 +43,59 @@ pub fn is_forwarded_cdp_event(method: &str) -> bool {
 }
 
 /// Whether a `Runtime.bindingCalled` for the binding `name` is forwarded: only
-/// [`MEDIA_FALLBACK_BINDING`]. Every other binding (the vault's capture binding above all,
-/// whose payload carries a submitted password) stays in the engine.
+/// [`MEDIA_FALLBACK_BINDING`] and [`ELEMENT_PICK_BINDING`]. Every other binding (the vault's
+/// capture binding above all, whose payload carries a submitted password) stays in the engine.
 pub fn is_forwarded_binding(name: &str) -> bool {
-    name == MEDIA_FALLBACK_BINDING
+    name == MEDIA_FALLBACK_BINDING || name == ELEMENT_PICK_BINDING
+}
+
+/// The binding Ferryx's element picker calls when the user clicks an element of a Chromium tab.
+/// Ferryx adds it only to its own isolated world (`executionContextName`), so page script can
+/// neither call it nor see it; the payload is the one-time token the pick was armed with.
+pub const ELEMENT_PICK_BINDING: &str = "ferryxElementPicked";
+
+/// The engine switch carrying the first [`Command::Accelerators`] set, as comma-separated
+/// [`KeyChord::token`]s, so the chords work from the first window on.
+pub const ACCELERATORS_SWITCH: &str = "ferryx-accelerators";
+
+/// CEF event-flag bits a [`KeyChord`] carries (`cef_event_flags_t`).
+pub const MODIFIER_SHIFT: u32 = 1 << 1;
+pub const MODIFIER_CONTROL: u32 = 1 << 2;
+pub const MODIFIER_ALT: u32 = 1 << 3;
+/// Cmd on macOS.
+pub const MODIFIER_COMMAND: u32 = 1 << 7;
+/// Every modifier bit a chord compares; lock keys and mouse buttons are ignored.
+pub const ACCELERATOR_MODIFIERS: u32 =
+    MODIFIER_SHIFT | MODIFIER_CONTROL | MODIFIER_ALT | MODIFIER_COMMAND;
+
+/// A key chord the engine hands to Ferryx instead of the page (see [`Command::Accelerators`]):
+/// `key_code` is the Windows virtual-key code CEF reports on every platform, `modifiers` the
+/// [`ACCELERATOR_MODIFIERS`] bits of the key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyChord {
+    pub key_code: i32,
+    pub modifiers: u32,
+}
+
+impl KeyChord {
+    pub fn new(key_code: i32, modifiers: u32) -> Self {
+        Self {
+            key_code,
+            modifiers: modifiers & ACCELERATOR_MODIFIERS,
+        }
+    }
+
+    /// `<key code>:<modifiers>`, as the protocol lines and [`ACCELERATORS_SWITCH`] write it.
+    pub fn token(&self) -> String {
+        format!("{}:{}", self.key_code, self.modifiers)
+    }
+
+    pub fn parse(token: &str) -> Option<Self> {
+        let (key_code, modifiers) = token.split_once(':')?;
+        let modifiers: u32 = modifiers.parse().ok()?;
+        (modifiers & !ACCELERATOR_MODIFIERS == 0).then_some(())?;
+        Some(Self::new(key_code.parse().ok()?, modifiers))
+    }
 }
 
 /// A CDP session id as Chromium writes them (hex, upper case) or any other plain token: ASCII
@@ -404,6 +453,11 @@ pub enum Command {
         tab: String,
         focused: bool,
     },
+    /// The chords the engine hands to Ferryx as [`Event::Accelerator`] instead of the page while
+    /// a tab window has keyboard focus (Ferryx's pane shortcuts). Replaces the previous set.
+    Accelerators {
+        chords: Vec<KeyChord>,
+    },
 }
 
 /// What a page load needs the user to settle before it goes on.
@@ -717,6 +771,17 @@ pub enum Event {
         tab: String,
         rect: Rect,
     },
+    /// The user pressed one of the [`Command::Accelerators`] chords in `tab`; the page never
+    /// saw it.
+    Accelerator {
+        tab: String,
+        chord: KeyChord,
+    },
+    /// The user asked the engine application to quit (Cmd+Q, its menu's Quit, a system quit
+    /// request). The engine serves every tab of a profile and never quits on its own, so Ferryx
+    /// runs its own quit, which ends its engines. Only macOS engines, which are applications of
+    /// their own, send it; an older Ferryx ignores the line.
+    QuitRequested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1238,6 +1303,14 @@ impl Command {
                 ImeAction::Cancel => format!("osr-ime {tab} cancel"),
             },
             Self::OsrFocus { tab, focused } => format!("osr-focus {tab} {}", flag(*focused)),
+            Self::Accelerators { chords } => {
+                let mut line = "accelerators".to_string();
+                for chord in chords {
+                    line.push(' ');
+                    line.push_str(&chord.token());
+                }
+                line
+            }
         }
     }
 
@@ -1558,6 +1631,13 @@ impl Command {
                     focused: parse_flag(parts[1])?,
                 })
             }
+            "accelerators" => Some(Self::Accelerators {
+                chords: rest
+                    .split(' ')
+                    .filter(|token| !token.is_empty())
+                    .map(KeyChord::parse)
+                    .collect::<Option<Vec<_>>>()?,
+            }),
             _ => None,
         }
     }
@@ -1760,6 +1840,8 @@ impl Event {
             }
             Self::OsrCursor { tab, cursor } => format!("osr-cursor {tab} {cursor}"),
             Self::OsrCaret { tab, rect } => format!("osr-caret {tab} {}", rect_fields(rect)),
+            Self::Accelerator { tab, chord } => format!("accelerator {tab} {}", chord.token()),
+            Self::QuitRequested => "quit-requested".to_string(),
         };
         format!("{EVENT_PREFIX}{body}")
     }
@@ -1835,7 +1917,7 @@ impl Event {
             }
             "crashed" => {
                 let parts: Vec<&str> = rest.split(' ').filter(|part| !part.is_empty()).collect();
-                if parts.len() % 2 != 0 {
+                if !parts.len().is_multiple_of(2) {
                     return None;
                 }
                 Some(Self::Crashed {
@@ -2055,6 +2137,15 @@ impl Event {
                     rect: parse_rect(&parts[1..5])?,
                 })
             }
+            "accelerator" => {
+                let (parts, tail) = fields(rest, 2)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::Accelerator {
+                    tab: parts[0].to_string(),
+                    chord: KeyChord::parse(parts[1])?,
+                })
+            }
+            "quit-requested" => rest.is_empty().then_some(Self::QuitRequested),
             _ => None,
         }
     }
@@ -2423,6 +2514,7 @@ mod tests {
                 tab,
                 reason: ClosedReason::Page,
             },
+            Event::QuitRequested,
         ];
         for event in events {
             assert_eq!(Event::parse(&event.to_line()), Some(event));
@@ -2772,6 +2864,7 @@ mod tests {
         assert!(!is_forwarded_cdp_event("Network.dataReceived"));
         assert!(!is_forwarded_cdp_event("Runtime.consoleAPICalled"));
         assert!(is_forwarded_binding(MEDIA_FALLBACK_BINDING));
+        assert!(is_forwarded_binding(ELEMENT_PICK_BINDING));
         assert!(!is_forwarded_binding(VAULT_BINDING_NAME));
         // An engine that predates features prints none; an empty line is no features.
         assert_eq!(
@@ -2990,6 +3083,13 @@ mod tests {
                 tab,
                 focused: false,
             },
+            Command::Accelerators { chords: Vec::new() },
+            Command::Accelerators {
+                chords: vec![
+                    KeyChord::new(0x48, MODIFIER_COMMAND | MODIFIER_SHIFT),
+                    KeyChord::new(0x4C, MODIFIER_CONTROL | MODIFIER_SHIFT),
+                ],
+            },
         ];
         for command in commands {
             assert_eq!(Command::parse(&command.to_line()), Some(command));
@@ -3074,13 +3174,17 @@ mod tests {
                 cursor: "ew-resize".into(),
             },
             Event::OsrCaret {
-                tab,
+                tab: tab.clone(),
                 rect: Rect {
                     x: 4,
                     y: 90,
                     width: 1,
                     height: 18,
                 },
+            },
+            Event::Accelerator {
+                tab,
+                chord: KeyChord::new(0x45, MODIFIER_COMMAND | MODIFIER_SHIFT),
             },
         ];
         for event in events {

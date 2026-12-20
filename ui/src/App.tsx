@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
 
 import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
-import { OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "./lib/browserExtensions";
+import { BROWSER_ENGINE_CHANGED_EVENT, OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "./lib/browserExtensions";
 import { withTimeout } from "./lib/withTimeout";
 import { useDesktopContinuity } from "./lib/useDesktopContinuity";
 import { deriveContinuitySelection } from "./lib/continuitySelection";
@@ -57,7 +57,7 @@ import { useAppearanceSettings, useApplyAppearanceSettings } from "./lib/appeara
 import { workspaceName } from "./lib/branchFilter";
 import { collectDagWatchRoots, isLocalDagProject, remoteProjectsWatchKey } from "./lib/dagWatchRoots";
 import { loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
-import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, declineNativePopup, isSupersededBrowserClose, pendingBrowserCreate, navigateBrowser, onBrowserLinkClicked, onBrowserNewWindowOffer, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, dismissNewWindowOffer, openExternalScheme, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserCloseRequestedPayload, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
+import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, declineNativePopup, isSupersededBrowserClose, pendingBrowserCreate, navigateBrowser, onBrowserLinkClicked, onBrowserNewWindowOffer, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, syncChromiumEngineAvailability, dismissNewWindowOffer, openExternalScheme, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserCloseRequestedPayload, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
 import { startInboundUrlDelivery } from "./lib/inboundUrls";
 import { printBrowser, stepBrowserZoom } from "./lib/browserSystem";
 import { startBrowserSyncBridge } from "./lib/browserSync";
@@ -73,7 +73,6 @@ import {
   releaseHostClosedBrowserSession,
   focusAdoptedBrowser,
   handleWorktreeDeletedForBrowsers,
-  openBrowserInWorktreeSplit,
   resolveBrowserTabSwitch,
 } from "./lib/worktreeBrowserBridge";
 import { browserStore, selectActiveBrowserId, useBrowserStore } from "./state/browserStore";
@@ -5847,34 +5846,7 @@ function WorkspaceApp({
       const task = profileId
         ? createBrowserTab(targetUrl, undefined, { profileId })
         : createBrowserTab(targetUrl);
-      void task.then((tabId) => {
-        if (!tabId) return;
-        // Register the new worktree browser tab in the global store with its `worktreeTag`, so
-        // Maho/Browser mode can show it and deleting the worktree only detaches it.
-        const currentState = stateRef.current;
-        const tab = currentState.layout.tabs.find((candidate) => candidate.id === tabId);
-        if (!tab || tab.kind !== "browser") return;
-        const worktreePath = tab.worktreePath ?? currentState.activeWorktreePath;
-        const worktree = worktreePath
-          ? currentState.worktrees.find((candidate) => candidate.path === worktreePath)
-          : undefined;
-        const identity = worktree ? worktreeIdentity(worktree) : null;
-        const workspaceId = identity?.wsId ?? worktree?.workspaceId;
-        if (!worktreePath || !workspaceId) return;
-        const worktreeLabel = identity?.slug ?? tab.worktreeLabel;
-        // A standalone browser tab has no pane leaves: the attachment names the tab itself so
-        // `resolveBrowserTabSwitch` and `detachAllForWorkspace` can still find it.
-        openBrowserInWorktreeSplit({
-          browserId: tab.browserId,
-          url: tab.url,
-          title: tab.title ?? null,
-          workspaceId,
-          worktreePath,
-          ...(worktreeLabel ? { worktreeLabel } : {}),
-          tabId,
-          leafId: "root",
-        }, browserStore);
-      }).catch(reportRuntimeError);
+      void task.catch(reportRuntimeError);
     },
     [createBrowserTab, reportRuntimeError],
   );
@@ -6623,6 +6595,15 @@ function WorkspaceApp({
     };
   }, [openFilePreviewTab, reportRuntimeError]);
 
+  // Named browser profiles on macOS follow the Chromium engine, which the status read installs
+  // from a release bundle; Settings and the sign-in bar announce later installs and removals.
+  useEffect(() => {
+    const sync = () => void syncChromiumEngineAvailability();
+    sync();
+    window.addEventListener(BROWSER_ENGINE_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(BROWSER_ENGINE_CHANGED_EVENT, sync);
+  }, []);
+
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -6931,9 +6912,15 @@ function WorkspaceApp({
   const shortcutLeafId = shortcutLayout?.activeLeafId ?? (shortcutLayout ? collectLeafIds(shortcutLayout.root)[0] : undefined);
   const shortcutContent = shortcutLeafId ? shortcutLayout?.contentsByLeafId?.[shortcutLeafId] : undefined;
   // Match PaneRenderer: explicit leaf content wins; absent content inherits the tab kind.
-  const shortcutBrowserId = shortcutContent
+  const layoutBrowserId = shortcutContent
     ? shortcutContent.kind === "browser" ? shortcutContent.browser?.browserId ?? shortcutContent.browserId : undefined
     : activeShortcutTab?.kind === "browser" ? activeShortcutTab.browserId : undefined;
+  // The Maho tab on screen in Browser mode. Also the agent chip's notion of the visible tab.
+  const visibleBrowserId = useBrowserStore((snapshot) => selectActiveBrowserId(snapshot), browserStore);
+  // Browser mode hides the worktree layout behind the Maho tab, so app-focused browser chords
+  // (history, pick, suggestions, reader, reload, zoom, ...) act on that tab, the same as the
+  // page-focused ones; elsewhere they act on the layout's focused browser pane.
+  const shortcutBrowserId = activityMode === "browser" ? visibleBrowserId ?? undefined : layoutBrowserId;
   const browserShortcutsActive = Boolean(shortcutBrowserId);
   const dispatchBrowserShortcut = (action: BrowserShortcutAction) => {
     if (!shortcutBrowserId) return;
@@ -7161,8 +7148,12 @@ function WorkspaceApp({
         "browser.back": browserShortcutsActive ? () => dispatchBrowserShortcut("back") : undefined,
         "browser.forward": browserShortcutsActive ? () => dispatchBrowserShortcut("forward") : undefined,
         "browser.find": browserShortcutsActive ? () => dispatchBrowserShortcut("find") : undefined,
-        "browser.bookmarkPage": browserShortcutsActive ? bookmarkInBrowserMode(() => dispatchBrowserShortcut("bookmark-page")) : undefined,
+        "browser.bookmarkPage": browserShortcutsActive ? () => dispatchBrowserShortcut("bookmark-page") : undefined,
+        "browser.showHistory": browserShortcutsActive ? () => dispatchBrowserShortcut("show-history") : undefined,
+        "browser.pickElement": browserShortcutsActive ? () => dispatchBrowserShortcut("pick-element") : undefined,
+        "browser.searchSuggestions": browserShortcutsActive ? () => dispatchBrowserShortcut("search-suggestions") : undefined,
         "browser.print": browserShortcutsActive && shortcutBrowserId ? () => handleBrowserPrint(shortcutBrowserId) : undefined,
+        "browser.readerMode": browserShortcutsActive ? () => dispatchBrowserShortcut("reader-toggle") : undefined,
         "browser.zoomIn": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "in") : undefined,
         "browser.zoomOut": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "out") : undefined,
         "browser.zoomReset": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "reset") : undefined,
@@ -7267,14 +7258,17 @@ function WorkspaceApp({
   const shortcutContext = useMemo<ShortcutCommandContext>(() => ({
     isMac: isMacShortcutPlatform(),
     isDesktop: isNativeRuntime,
-    hasActiveTab: Boolean(state.layout.activeTabId),
+    // Browser mode closes its own tab on screen and runs browser chords on it, so there the
+    // hidden worktree layout must not decide whether those commands are available.
+    hasActiveTab: activityMode === "browser" ? Boolean(visibleBrowserId) : Boolean(state.layout.activeTabId),
+    hasBrowserTarget: activityMode === "browser" || browserShortcutsActive,
     // In Browser mode tab.next/previous step the Maho tabs (a single tab is a no-op there), so the
     // worktree layout's tab count must not disable them.
     hasMultipleTabs: activityMode === "browser" || state.layout.tabs.length > 1,
     hasActiveWorktree: Boolean(activeWorktree),
     canSplitActiveLeaf: Boolean(activeWorktree) && state.layout.tabs.length > 0,
     hasRemoteConnection: Boolean(activeRemoteHost),
-  }), [activeRemoteHost, activeWorktree, activityMode, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length]);
+  }), [activeRemoteHost, activeWorktree, activityMode, browserShortcutsActive, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length, visibleBrowserId]);
   useShortcuts(shortcutHandlers, {
     overrides: shortcutOverrides,
     preset: shortcutPreset,
@@ -7453,7 +7447,6 @@ function WorkspaceApp({
   // exactly where it was while still giving every Browser surface one owner of its state.
   // Background-tab attribution: the chip must say the agent is working elsewhere instead of
   // claiming the tab in front of the user, so the hook needs to know which tab that is.
-  const visibleBrowserId = useBrowserStore((snapshot) => selectActiveBrowserId(snapshot), browserStore);
   const browserActivity = useBrowserAgentActivity({ visibleBrowserId });
   const mahoBrowser = useMahoBrowserShell({
     active: activityMode === "browser",

@@ -494,6 +494,7 @@ pub fn new_window_policy(kind: TrustedBridgeKind, url: &str, attested: bool) -> 
 /// this from BrowserManager::remove_session; macOS keeps its retained world in a
 /// main-thread map, so the removal is dispatched there.
 pub(crate) fn forget_webview<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) {
+    crate::browser::webview_ready::mark_ready(label);
     #[cfg(target_os = "macos")]
     {
         let label = label.to_string();
@@ -612,8 +613,13 @@ pub(crate) async fn eval_in_world<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     script: String,
 ) -> Result<String, BrowserError> {
+    crate::browser::webview_ready::wait(webview.label(), EVAL_READY_TIMEOUT).await;
     platform::eval_in_world(webview, script).await
 }
+
+/// How long an evaluation in a just-created webview waits for its first commit
+/// ([`crate::browser::webview_ready`]).
+pub(crate) const EVAL_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(feature = "desktop")]
 /// Runs `script` in the page world at the start of every later main-frame document. Resolves
@@ -679,64 +685,8 @@ const PICK_TOKEN_PLACEHOLDER: &str = "__FERRYX_PICK_TOKEN__";
 /// Arms the picker in the isolated world (design 3.6). Use [`picker_arm_script`], which
 /// embeds the host's one-time token. Only a trusted click is accepted; the pick stays on
 /// the world-local `api.picker` and the host is told with the token.
-pub const PICKER_ARM_SCRIPT: &str = r#"(() => {
-  const api = globalThis.__ferryxWorld;
-  if (!api) throw new Error('the ferryx trusted bridge is not installed in this document');
-  const previous = api.picker;
-  if (previous && previous.armed) previous.disarm();
-  const outlined = { el: null, outline: '' };
-  const restore = () => {
-    if (outlined.el) outlined.el.style.outline = outlined.outline;
-    outlined.el = null;
-  };
-  const onOver = (event) => {
-    if (event.isTrusted !== true) return;
-    const target = event.target;
-    if (!target || !target.style) return;
-    if (outlined.el && outlined.el !== target) restore();
-    outlined.outline = target.style.outline;
-    outlined.el = target;
-    target.style.outline = '2px solid #4c8dff';
-  };
-  const onOut = (event) => {
-    if (outlined.el === event.target) restore();
-  };
-  const state = { armed: true, token: __FERRYX_PICK_TOKEN__, pick: null };
-  const onClick = (event) => {
-    if (event.isTrusted !== true) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const target = event.target;
-    const rect = target.getBoundingClientRect();
-    state.pick = JSON.stringify({
-      outerHTML: target.outerHTML,
-      css: getComputedStyle(target).cssText,
-      devicePixelRatio: devicePixelRatio || 1,
-      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-    });
-    if (api.post({ v: 1, kind: 'pickReady', token: state.token })) {
-      // One pick per arm: stop capturing but keep state.pick for PICKER_READ_SCRIPT.
-      detach();
-      state.armed = false;
-    }
-  };
-  const detach = () => {
-    document.removeEventListener('mouseover', onOver, true);
-    document.removeEventListener('mouseout', onOut, true);
-    document.removeEventListener('click', onClick, true);
-    restore();
-  };
-  state.disarm = () => {
-    detach();
-    state.armed = false;
-    state.pick = null;
-  };
-  document.addEventListener('mouseover', onOver, true);
-  document.addEventListener('mouseout', onOut, true);
-  document.addEventListener('click', onClick, true);
-  api.picker = state;
-  return 'armed';
-})()"#;
+/// The source lives in `picker_arm.js` so `ui/src/lib/pickerArm.test.ts` can execute it.
+pub const PICKER_ARM_SCRIPT: &str = include_str!("picker_arm.js");
 
 /// Reads the world-local pick. Never touches a page global.
 pub const PICKER_READ_SCRIPT: &str = r#"(() => {

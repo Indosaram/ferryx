@@ -23,8 +23,10 @@ vi.mock("./MahoBrowserSidebar", () => ({ MahoBrowserSidebar: () => null }));
 vi.mock("./mahoAutoArchive", () => ({ useBrowserAutoArchive: () => {} }));
 vi.mock("../../ui/sonner", () => ({ toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() } }));
 
-import { BROWSER_MODE_SHORTCUT_EVENT, useMahoBrowserShell } from "./MahoBrowserShell";
-import { onBrowserShortcutRequested, type BrowserShortcutRequestedPayload } from "../../../lib/browserTauri";
+import { BROWSER_MODE_SHORTCUT_EVENT, createMahoBrowserTab, useMahoBrowserShell } from "./MahoBrowserShell";
+import { onBrowserShortcutRequested, resolveCreateRequest, type BrowserShortcutRequestedPayload } from "../../../lib/browserTauri";
+import { saveBrowserSettings } from "../../../lib/browserSettings";
+import { browserStore } from "../../../state/browserStore";
 import { toast } from "../../ui/sonner";
 import { sharedClosedTabStack } from "../../../lib/closedTabStack";
 import type { BrowserAgentActivity } from "./MahoAgentControl";
@@ -588,5 +590,31 @@ describe("Maho browser shell parity wiring", () => {
     await vi.waitFor(() => expect(warn).toHaveBeenCalledWith("Giving the keyboard on after closing a tab failed", expect.anything()));
     expect(toast.error).not.toHaveBeenCalled();
     warn.mockRestore();
+  });
+
+  // Todo 55 (F3 final run, IS-8): a Browser-mode tab opened with no profile of its own ran in the
+  // default profile but kept none, so after "qa" became the default its restore reopened it in
+  // "qa" (another cookie jar). The tab keeps the profile the host opened it in.
+  it("keeps a new tab in the profile it opened in after the default profile changes", async () => {
+    saveBrowserSettings({ profiles: [{ id: "default", name: "Default" }, { id: "qa", name: "Qa" }], defaultProfileId: "default" });
+    host.invoke.mockImplementation(async (command, args) => {
+      if (command !== "cmd_browser_create") return null;
+      const { request } = args as { request: { browserId: string; url: string; profile: string } };
+      return { ...request, profileId: request.profile, title: "" };
+    });
+    const browserId = await createMahoBrowserTab("https://cookie.test/");
+    expect(browserId).not.toBeNull();
+    try {
+      expect(browserStore.getState().tabs[browserId!].profileId).toBe("default");
+
+      saveBrowserSettings({ profiles: [{ id: "default", name: "Default" }, { id: "qa", name: "Qa" }], defaultProfileId: "qa" });
+      const restore = await resolveCreateRequest({ browserId: browserId!, url: "https://cookie.test/" });
+      expect(restore.profile).toBe("default");
+      // A tab opened after the change follows the new default.
+      const fresh = await resolveCreateRequest({ browserId: "not-in-the-store", url: "https://cookie.test/" });
+      expect(fresh.profile).toBe("qa");
+    } finally {
+      browserStore.closeTab(browserId!);
+    }
   });
 });

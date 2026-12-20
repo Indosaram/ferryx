@@ -95,6 +95,21 @@ pub async fn take_browser_screenshot<R: tauri::Runtime>(
     take_browser_screenshot_with_source(&source, webview_label, target_path).await
 }
 
+/// The webview-tab screenshot with the tab named for the post-approval reshow grace, so a tab
+/// the approval card hid waits on the manager's visibility signal before the capture (todo 75).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub async fn take_browser_screenshot_with_reshow<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    webview_label: &str,
+    out_path: &str,
+    manager: std::sync::Arc<crate::browser::BrowserManager>,
+    browser_id: &str,
+) -> Result<String, IpcError> {
+    let target_path = resolve_screenshot_path(out_path)?;
+    let source = TauriBrowserSnapshotSource::new(app.clone()).with_reshow_tab(manager, browser_id);
+    take_browser_screenshot_with_source(&source, webview_label, target_path).await
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub async fn take_browser_screenshot<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -187,6 +202,23 @@ pub fn cmd_browser_snapshot_capability(
 ) -> BrowserSnapshotCapability {
     let source = service.snapshot_source();
     let supported = service.is_snapshot_supported();
+    // A Chromium tab captures and picks through its engine's DevTools: the picker runs in
+    // Ferryx's isolated world and reports through a binding only that world has, which needs an
+    // engine that forwards binding calls.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if let Some(id) = browser_id
+        .as_deref()
+        .filter(|id| crate::browser::cef_engine::is_cef_tab(id))
+    {
+        return BrowserSnapshotCapability {
+            supported,
+            formats: source.supported_formats(),
+            pick: crate::browser::cef_engine::tab_engine_supports(
+                id,
+                ferryx_browser_engine_protocol::FEATURE_CDP_EVENTS,
+            ),
+        };
+    }
     let bridge = browser_id
         .as_deref()
         .and_then(|id| manager.get_state(id).ok())
@@ -319,6 +351,40 @@ mod tests {
             .unwrap();
         assert_eq!(code_str, "UNSUPPORTED");
         assert!(err.message.contains("unavailable on this platform"));
+    }
+
+    /// Desktop system-webview screenshots are NOT a per-engine gap: on macOS (WKWebView), Windows
+    /// (WebView2) and Linux (WebKitGTK) the catalog admits the tool and the real entry point goes
+    /// to native capture, so a missing webview reports `WEBVIEW_NOT_FOUND` rather than the
+    /// platform `UNSUPPORTED` refusal. The bytes it commits are pinned by
+    /// `test_take_browser_screenshot_with_source_png_file_contract`.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[tokio::test]
+    async fn desktop_system_webview_screenshot_commits_instead_of_refusing() {
+        use crate::browser::agent::{Platform, ToolId};
+        assert_eq!(
+            ToolId::Screenshot
+                .spec()
+                .check_platform(Platform::current()),
+            Ok(())
+        );
+        let app = tauri::test::mock_app();
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let out = temp_dir.path().join("shot.png");
+        let err = take_browser_screenshot(app.handle(), "browser-missing", &out.to_string_lossy())
+            .await
+            .expect_err("no such webview");
+        assert_eq!(err.code, IpcErrorCode::WebviewNotFound, "{err:?}");
+
+        let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Auto {
+            width: 8,
+            height: 8,
+        });
+        take_browser_screenshot_with_source(&source, "browser-1", out.clone())
+            .await
+            .expect("a desktop capture commits");
+        let committed = std::fs::read(&out).expect("committed file");
+        assert!(committed.starts_with(&[0x89, b'P', b'N', b'G']));
     }
 
     // A-CORE-10: drive the real `take_browser_screenshot` (whichever platform variant

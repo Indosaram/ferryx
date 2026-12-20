@@ -21,6 +21,18 @@ pub enum AutomationLimit {
     SystemWebview,
     /// The frame went away (navigated or detached) between the observe and this request.
     FrameGone,
+    /// The act needs the tab visible, and the tab is hidden: a trusted click is hit-tested where
+    /// it lands, and a hidden WebView2 controller never answers a capture. Acts that commit on a
+    /// hidden tab (CDP `Input.*`, keys, text insertion, a WebView2 press/release) never see this
+    /// reason; it exists only where the act provably cannot commit.
+    TabHidden,
+    /// A trusted input step waited its full time for the tab's UI thread and the UI thread
+    /// never picked it up. The step was withdrawn before it ran, so nothing was dispatched and
+    /// a retry cannot double the input.
+    UiThreadBusy,
+    /// A trusted input step was dispatched on the tab's UI thread but did not report back in
+    /// time, so whether the page saw it is unknown: observe before retrying.
+    InputUnconfirmed,
 }
 
 impl AutomationLimit {
@@ -31,6 +43,9 @@ impl AutomationLimit {
             Self::EngineUpdateRequired => "engine_update_required",
             Self::SystemWebview => "system_webview",
             Self::FrameGone => "frame_gone",
+            Self::TabHidden => "tab_hidden",
+            Self::UiThreadBusy => "ui_thread_busy",
+            Self::InputUnconfirmed => "input_unconfirmed",
         }
     }
 
@@ -47,7 +62,21 @@ impl AutomationLimit {
                 "this tool needs a Chromium engine tab; the system webview has no equivalent"
             }
             Self::FrameGone => "the frame was navigated or removed since the observe; observe again",
+            Self::TabHidden => "the tab is hidden; show it first, this act needs it on screen",
+            Self::UiThreadBusy => {
+                "the tab's UI thread did not take the trusted input in time; nothing was dispatched, retry"
+            }
+            Self::InputUnconfirmed => {
+                "the trusted input was dispatched but the tab did not confirm it in time; observe the page before retrying"
+            }
         }
+    }
+
+    /// Whether a request refused with this limit provably did nothing, so it may be retried as
+    /// if it had never been sent. Only `input_unconfirmed` answers after its input was
+    /// dispatched; every other limit is decided before anything reaches the page.
+    pub const fn committed_nothing(self) -> bool {
+        !matches!(self, Self::InputUnconfirmed)
     }
 
     /// Reads a wire token back; an unknown token is `None`, never a guess.
@@ -58,9 +87,27 @@ impl AutomationLimit {
             Self::EngineUpdateRequired,
             Self::SystemWebview,
             Self::FrameGone,
+            Self::TabHidden,
+            Self::UiThreadBusy,
+            Self::InputUnconfirmed,
         ]
         .into_iter()
         .find(|limit| limit.as_token() == token)
+    }
+
+    /// The limit an `UNSUPPORTED` answer names in its `details.reason`; any other detail (a
+    /// free-text reason, an unknown token) is `None`, never a guess.
+    pub fn from_details(details: Option<&serde_json::Value>) -> Option<Self> {
+        details?.get("reason")?.as_str().and_then(Self::from_token)
+    }
+
+    /// `message` with the typed limit of `details` appended, so a surface that prints one line
+    /// of text (the CLI, an MCP text block) still names the token a caller matches on.
+    pub fn annotate(message: String, details: Option<&serde_json::Value>) -> String {
+        match Self::from_details(details) {
+            Some(limit) => format!("{message} (reason: {})", limit.as_token()),
+            None => message,
+        }
     }
 }
 
@@ -96,6 +143,9 @@ mod tests {
             AutomationLimit::EngineUpdateRequired,
             AutomationLimit::SystemWebview,
             AutomationLimit::FrameGone,
+            AutomationLimit::TabHidden,
+            AutomationLimit::UiThreadBusy,
+            AutomationLimit::InputUnconfirmed,
         ] {
             assert_eq!(AutomationLimit::from_token(limit.as_token()), Some(limit));
             let json = serde_json::to_value(limit).unwrap();
@@ -107,5 +157,26 @@ mod tests {
         }
         assert_eq!(AutomationLimit::from_token("frame"), None);
         assert!(serde_json::from_str::<AutomationLimit>("\"nope\"").is_err());
+    }
+
+    #[test]
+    fn annotate_names_only_a_typed_limit() {
+        let typed = serde_json::json!({ "reason": "engine_update_required" });
+        assert_eq!(
+            AutomationLimit::annotate("Unsupported: old".into(), Some(&typed)),
+            "Unsupported: old (reason: engine_update_required)"
+        );
+        // A free-text or unknown reason, or no details, leaves the message as it is.
+        for details in [
+            Some(serde_json::json!({ "reason": "the daemon is busy" })),
+            Some(serde_json::json!({ "type": "confirm" })),
+            None,
+        ] {
+            assert_eq!(
+                AutomationLimit::annotate("m".into(), details.as_ref()),
+                "m",
+                "{details:?}"
+            );
+        }
     }
 }

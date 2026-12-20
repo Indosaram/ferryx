@@ -31,6 +31,11 @@ pub mod macos_dialogs;
 pub mod manager;
 pub mod media;
 pub mod model;
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+pub mod pick_hover;
 pub mod picker;
 pub mod popup;
 pub mod remote_bridge_protocol;
@@ -55,8 +60,10 @@ pub mod system;
 #[cfg(all(test, feature = "desktop"))]
 pub mod tests;
 pub mod vault;
+pub mod webview2_host;
 #[cfg(feature = "desktop")]
 pub mod webview_download;
+pub mod webview_ready;
 
 pub use bridge::{TrustedAction, TrustedBridgeKind};
 pub use cookies::{cookie_from_imported, parse_cookie_file, ImportedCookie};

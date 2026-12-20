@@ -542,6 +542,8 @@ export type BrowserSessionSummary = {
   visible: boolean;
   engine?: BrowserEngine;
   zoomFactor?: number;
+  /** A tab the UI holds without a session; a controller's lease recreates it. */
+  suspended?: boolean;
 };
 
 export type BrowserAutomationElement = {

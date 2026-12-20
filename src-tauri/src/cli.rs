@@ -496,7 +496,10 @@ where
     if args.get(2).is_some_and(|arg| arg == "controllers") {
         return Err(BROWSER_CONTROLLERS_ROUTE.into());
     }
-    if args.get(2).is_some_and(|arg| arg == "pipe" || arg == "mcp") {
+    if args
+        .get(2)
+        .is_some_and(|arg| matches!(arg.as_str(), "pipe" | "repl" | "mcp"))
+    {
         return Err(BROWSER_ADAPTER_ROUTE.into());
     }
     if args.get(2).is_some_and(|arg| arg == "driver") {
@@ -5300,6 +5303,20 @@ fn format_browser_cli_response(
             }
             Ok(result.unwrap_or_default())
         }
+        BrowserCliResponse::ReadContent {
+            content,
+            truncated,
+            note,
+            ..
+        } => {
+            if let Some(note) = note {
+                eprintln!("({note})");
+            }
+            if truncated {
+                eprintln!("(truncated)");
+            }
+            Ok(content)
+        }
         BrowserCliResponse::Waited => Ok("waited".into()),
         BrowserCliResponse::Focused => Ok("focused".into()),
         BrowserCliResponse::ScreenshotSaved { path } => Ok(path),
@@ -5391,7 +5408,29 @@ fn format_browser_cli_response(
         BrowserCliResponse::ViewportChanged { reset } => {
             Ok(serde_json::json!({ "type": "viewportChanged", "reset": reset }).to_string())
         }
-        BrowserCliResponse::Error { code, message, .. } => {
+        BrowserCliResponse::TabLeaseAcquired {
+            browser_id,
+            lease_epoch,
+            expires_in_ms,
+        } => Ok(serde_json::json!({
+            "type": "tabLeaseAcquired",
+            "browserId": browser_id,
+            "leaseEpoch": lease_epoch,
+            "expiresInMs": expires_in_ms,
+        })
+        .to_string()),
+        BrowserCliResponse::TabLeaseReleased { browser_id } => Ok(
+            serde_json::json!({ "type": "tabLeaseReleased", "browserId": browser_id }).to_string(),
+        ),
+        BrowserCliResponse::Error {
+            code,
+            message,
+            details,
+        } => {
+            // A typed automation limit names its token, so the caller can tell an old engine
+            // from a system webview tab without reading the prose.
+            let message =
+                crate::browser::agent::limits::AutomationLimit::annotate(message, details.as_ref());
             print_browser_cli_error(&code, &message);
             Err(message)
         }
@@ -5627,20 +5666,22 @@ pub fn run_browser_controllers_cli(
     Ok(())
 }
 
-/// `ferryx browser pipe|mcp` is parsed by [`parse_browser_adapter_cli`].
+/// `ferryx browser pipe|repl|mcp` is parsed by [`parse_browser_adapter_cli`].
 const BROWSER_ADAPTER_ROUTE: &str =
-    "`browser pipe` and `browser mcp` are handled by parse_browser_adapter_cli";
+    "`browser pipe`, `browser repl` and `browser mcp` are handled by parse_browser_adapter_cli";
 
-/// Stdio adapter selected by `ferryx browser pipe|mcp`, or the MCP registration commands
+/// Stdio adapter selected by `ferryx browser pipe|repl|mcp`, or the MCP registration commands
 /// (`ferryx browser mcp status|register|unregister`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserAdapter {
     Pipe,
+    /// Interactive debugging REPL; every tab command needs an explicit `lease <id>` first.
+    Repl,
     Mcp,
     McpAdmin(crate::browser::agent::mcp_registration::McpAdminCommand),
 }
 
-/// Parses `ferryx browser pipe|mcp [--controller <uuid>]`; `None` for any other command line.
+/// Parses `ferryx browser pipe|repl|mcp [--controller <uuid>]`; `None` for other command lines.
 pub fn parse_browser_adapter_cli<I, T>(
     args: I,
 ) -> Option<Result<(BrowserAdapter, Option<String>), String>>
@@ -5657,6 +5698,7 @@ where
     }
     let (adapter, name) = match args.get(2).map(String::as_str) {
         Some("pipe") => (BrowserAdapter::Pipe, "pipe"),
+        Some("repl") => (BrowserAdapter::Repl, "repl"),
         Some("mcp") => (BrowserAdapter::Mcp, "mcp"),
         _ => return None,
     };
@@ -5677,7 +5719,8 @@ where
     )
 }
 
-/// Runs the stdio adapter; stdout belongs to the protocol, so nothing is printed here.
+/// Runs the stdio adapter; stdout belongs to the protocol (or, for `repl`, to its transcript),
+/// so nothing else is printed here.
 pub fn run_browser_adapter_cli(
     (adapter, controller): (BrowserAdapter, Option<String>),
 ) -> Result<(), String> {
@@ -5688,6 +5731,9 @@ pub fn run_browser_adapter_cli(
     match adapter {
         BrowserAdapter::Pipe => {
             runtime.block_on(crate::browser::agent::pipe::run_stdio(controller))
+        }
+        BrowserAdapter::Repl => {
+            runtime.block_on(crate::browser::agent::repl::run_stdio(controller))
         }
         BrowserAdapter::Mcp => runtime.block_on(crate::browser::agent::mcp::run_stdio(controller)),
         BrowserAdapter::McpAdmin(command) => crate::browser::agent::mcp_registration::run_admin(
@@ -6118,8 +6164,11 @@ fn daemon_refusal(answer: String) -> HostRefusal {
         .and_then(serde_json::Value::as_str)
         .unwrap_or(&answer)
         .to_string();
+    let message =
+        crate::browser::agent::limits::AutomationLimit::annotate(message, parsed.get("details"));
     let code = match code {
         "TARGET_UNSUPPORTED" => "TARGET_UNSUPPORTED",
+        "UNSUPPORTED" => "UNSUPPORTED",
         "BROWSER_FORBIDDEN" => "BROWSER_FORBIDDEN",
         "BROWSER_STALE_IDENTITY" => "BROWSER_STALE_IDENTITY",
         "BROWSER_STALE_GENERATION" => "BROWSER_STALE_GENERATION",
@@ -6913,6 +6962,15 @@ mod tests {
         );
         let id = "123e4567-e89b-12d3-a456-426614174000";
         assert_eq!(
+            parse_browser_adapter_cli(adapter_args(&["repl", "--controller", id])),
+            Some(Ok((BrowserAdapter::Repl, Some(id.to_string()))))
+        );
+        // The REPL takes no tab argument: the tab is chosen inside it with `lease <id>`.
+        assert!(matches!(
+            parse_browser_adapter_cli(adapter_args(&["repl", "b1"])),
+            Some(Err(_))
+        ));
+        assert_eq!(
             parse_browser_adapter_cli(adapter_args(&["mcp", "--controller", id])),
             Some(Ok((BrowserAdapter::Mcp, Some(id.to_string()))))
         );
@@ -6967,6 +7025,9 @@ mod tests {
     fn parse_browser_cli_routes_adapters_elsewhere() {
         let error =
             parse_browser_cli(adapter_args(&["pipe"])).expect_err("pipe is not a request command");
+        assert_eq!(error, BROWSER_ADAPTER_ROUTE);
+        let error =
+            parse_browser_cli(adapter_args(&["repl"])).expect_err("repl is not a request command");
         assert_eq!(error, BROWSER_ADAPTER_ROUTE);
     }
 
@@ -11534,6 +11595,22 @@ mod tests {
         );
         assert_eq!(blocked.code, "BROWSER_DIALOG_BLOCKING");
         assert!(blocked.message.contains("confirm"), "{}", blocked.message);
+
+        // A per-engine gap keeps its code and names its typed limit; it never collapses into
+        // the generic BROWSER_CLI_FAILED.
+        for reason in ["engine_update_required", "system_webview"] {
+            let gap = daemon_refusal(
+                serde_json::json!({
+                    "ok": false,
+                    "code": "UNSUPPORTED",
+                    "message": "Unsupported: m",
+                    "details": { "reason": reason },
+                })
+                .to_string(),
+            );
+            assert_eq!(gap.code, "UNSUPPORTED");
+            assert_eq!(gap.message, format!("Unsupported: m (reason: {reason})"));
+        }
     }
 
     /// r3 A: a stale document generation means the page navigated, not that the lease died; the

@@ -7,6 +7,7 @@
 //!
 //! Everything that touches AppKit runs inside `with_webview`, on the main thread.
 
+use crate::browser::BrowserError;
 use crate::ipc::browser::ParsedKeypress;
 
 /// One AppKit mouse event of a synthesized click.
@@ -167,17 +168,37 @@ pub fn key_spec(keypress: &ParsedKeypress) -> Option<KeySpec> {
     })
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) use dispatch_impl::dispatch;
+/// The click-target check of `click`, pure so the commit-or-typed-refusal guarantee is tested on
+/// every host: a trusted click is hit-tested where it lands, so a hidden tab is the typed
+/// `tab_hidden` refusal (never a silent no-op, never a generic failure) and an in-view point on a
+/// visible tab commits.
+pub fn click_target(
+    hidden: bool,
+    x: f64,
+    y: f64,
+    zoom: f64,
+    width: f64,
+    height: f64,
+    flipped: bool,
+) -> Result<(f64, f64), BrowserError> {
+    if hidden {
+        return Err(BrowserError::AutomationUnsupported(
+            crate::browser::agent::limits::AutomationLimit::TabHidden,
+        ));
+    }
+    super::css_to_view(x, y, zoom, width, height, flipped).ok_or_else(|| {
+        BrowserError::AutomationFailed("the click point is outside the tab's visible page".into())
+    })
+}
 
 #[cfg(target_os = "macos")]
-mod dispatch_impl {
+pub(crate) mod dispatch_impl {
     use objc2::{msg_send, MainThreadMarker};
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
     use objc2_foundation::{NSPoint, NSProcessInfo, NSRange, NSString};
     use objc2_web_kit::WKWebView;
 
-    use super::super::{await_ui, css_to_view, user_busy_error, Step};
+    use super::super::{await_ui, ui_channel, user_busy_error, Step};
     use super::{click_events, key_spec, KeySpec, MouseKind};
     use crate::browser::BrowserError;
 
@@ -217,24 +238,20 @@ mod dispatch_impl {
     fn click(view: &WKWebView, x: f64, y: f64, count: u32) -> Result<(), BrowserError> {
         let window_number = target(view)?;
         let nsview: &NSView = view;
-        // A click is hit-tested where it lands: a hidden tab has nowhere for it to go.
-        if nsview.isHiddenOrHasHiddenAncestor() {
-            return Err(failed(
-                "the tab's webview is hidden; show the tab before a trusted click",
-            ));
-        }
         let bounds = nsview.bounds();
         // SAFETY: plain property reads on the main-thread WKWebView.
         let zoom = unsafe { view.pageZoom() * view.magnification() };
-        let (vx, vy) = css_to_view(
+        // A click is hit-tested where it lands: a hidden tab has nowhere for it to go, so the
+        // refusal (typed `tab_hidden`) is decided before any event is built.
+        let (vx, vy) = super::click_target(
+            nsview.isHiddenOrHasHiddenAncestor(),
             x,
             y,
             zoom,
             bounds.size.width,
             bounds.size.height,
             nsview.isFlipped(),
-        )
-        .ok_or_else(|| failed("the click point is outside the tab's visible page"))?;
+        )?;
         let location = nsview.convertPoint_toView(
             NSPoint {
                 x: bounds.origin.x + vx,
@@ -327,11 +344,14 @@ mod dispatch_impl {
             })?),
             _ => None,
         };
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (reply, wait) = ui_channel();
         webview
             .with_webview(move |platform| {
                 // `with_webview` runs this on the main thread.
                 debug_assert!(MainThreadMarker::new().is_some());
+                if !reply.begin() {
+                    return;
+                }
                 // SAFETY: the platform handle is this app-owned tab's WKWebView, alive for the
                 // duration of the closure; the events are retained locally and never escape.
                 let view: &WKWebView = unsafe { &*platform.inner().cast() };
@@ -341,10 +361,10 @@ mod dispatch_impl {
                     (Step::InsertText(text), _) => insert_text(view, text),
                     (Step::Key(_), None) => Err(failed("unmapped key")),
                 };
-                let _ = sender.send(outcome);
+                reply.send(outcome);
             })
             .map_err(|error| BrowserError::AutomationFailed(error.to_string()))?;
-        await_ui(receiver, "input").await
+        await_ui(wait, "input").await
     }
 }
 
@@ -424,5 +444,40 @@ mod tests {
         assert_eq!(spec(" ").expect("space").key_code, 49);
         // No key on the layout produces it: typed text, not a keypress.
         assert!(spec("ñ").is_none());
+    }
+
+    #[test]
+    fn a_background_tab_click_is_the_typed_tab_hidden_refusal_and_builds_no_event() {
+        // The commit-or-typed-refusal guarantee (act-semantics.md): a trusted click on a hidden
+        // tab cannot commit (it is hit-tested where it lands), so it must refuse with the typed
+        // `tab_hidden` code before any event is built - never a silent no-op, never a generic
+        // AutomationFailed.
+        let error = click_target(true, 40.0, 12.0, 1.0, 800.0, 600.0, false)
+            .expect_err("a hidden tab cannot be hit-tested");
+        assert_eq!(
+            error,
+            BrowserError::AutomationUnsupported(
+                crate::browser::agent::limits::AutomationLimit::TabHidden
+            )
+        );
+        let ipc = crate::ipc::error::IpcError::from(error);
+        assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+        assert_eq!(
+            ipc.details,
+            Some(serde_json::json!({ "reason": "tab_hidden" }))
+        );
+    }
+
+    #[test]
+    fn a_visible_tab_click_commits_at_the_view_point() {
+        assert_eq!(
+            click_target(false, 100.0, 50.0, 1.0, 800.0, 600.0, false).unwrap(),
+            (100.0, 550.0)
+        );
+        // An in-view point with the refusal absent is the commit path; an out-of-view point is
+        // the other typed failure, not a hidden-tab one.
+        let outside = click_target(false, 900.0, 50.0, 1.0, 800.0, 600.0, false)
+            .expect_err("outside the view");
+        assert!(matches!(outside, BrowserError::AutomationFailed(_)));
     }
 }

@@ -29,6 +29,9 @@ vi.mock("./BrowserPermissionPrompt", () => ({ BrowserPermissionPrompts: () => nu
 vi.mock("./BrowserChallengeBar", () => ({ BrowserChallengeBar: () => null }));
 vi.mock("./BrowserVaultBar", () => ({ BrowserVaultBar: () => null }));
 vi.mock("./BrowserToolbar", () => ({ BrowserToolbar: () => <div data-testid="browser-toolbar" /> }));
+// Like the toolbar, the Chromium tab's pane tools subscribe to browser_state_changed, which this
+// file's one-handler-per-event `listen` mock reserves for the pane under test.
+vi.mock("./browser/BrowserEngineChromeTools", () => ({ BrowserEngineChromeTools: () => null }));
 vi.mock("../lib/browserTauri", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/browserTauri")>();
   return { ...actual, ...browserMocks };

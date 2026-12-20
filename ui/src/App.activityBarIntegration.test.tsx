@@ -934,6 +934,97 @@ describe("Activity Bar shell integration", () => {
     }
   });
 
+  // Todo 46: app-focused browser chords in Browser mode act on the Maho tab on screen, never on a
+  // browser pane of the worktree layout hidden behind it (or nothing when that layout has none).
+  describe("app-focused browser chords in Browser mode", () => {
+    const chords = [
+      { init: { key: "h", code: "KeyH", shiftKey: true }, action: "show-history" },
+      { init: { key: "e", code: "KeyE", shiftKey: true }, action: "pick-element" },
+      { init: { key: "l", code: "KeyL", shiftKey: true }, action: "search-suggestions" },
+      // Option+R types "\u00ae" on macOS; the binding matches the physical key.
+      { init: { key: "\u00ae", code: "KeyR", altKey: true }, action: "reader-toggle" },
+    ];
+    const worktreeBrowserLayout = {
+      tabs: [{ id: "tab-b", kind: "browser", label: "Docs", browserId: "wt-browser", url: "https://docs.test/" }],
+      activeTabId: "tab-b",
+      layoutsByTabId: {},
+    };
+    // Todo 71: a project with no worktree tab open (F3 had none) disabled every browser chord and
+    // Cmd+W in Browser mode, because their availability followed the hidden layout's active tab.
+    const emptyLayout = { tabs: [], activeTabId: null, layoutsByTabId: {} };
+
+    it.each([
+      ["a browser tab", worktreeBrowserLayout],
+      ["a terminal tab", null],
+      ["no tab at all", emptyLayout],
+    ])("sends them to the active Maho tab while the hidden layout shows %s", async (_name, layout) => {
+      const terminalState = workspace.storeState;
+      if (layout) workspace.storeState = { ...terminalState, layout } as unknown as typeof terminalState;
+      seedStoreTab("maho-a");
+      browserStore.touch("maho-a");
+      const received: unknown[] = [];
+      const onShortcut = (event: Event) => { received.push((event as CustomEvent).detail); };
+      window.addEventListener("ferryx:browser-shortcut", onShortcut);
+      try {
+        render(<App />);
+        await screen.findByTestId("workspace-surface");
+        act(() => { railTab("Browser").click(); });
+        await waitFor(() => expect(railTab("Browser")).toHaveAttribute("aria-selected", "true"));
+        // The platform is pinned to macOS, so Mod is Cmd; a Ctrl chord would match nothing.
+        expect(isMacShortcutPlatform()).toBe(true);
+        for (const { init } of chords) {
+          act(() => { fireEvent.keyDown(window, { ...init, metaKey: true }); });
+        }
+        expect(received).toEqual(chords.map(({ action }) => ({ browserId: "maho-a", action })));
+      } finally {
+        window.removeEventListener("ferryx:browser-shortcut", onShortcut);
+        workspace.storeState = terminalState;
+      }
+    });
+
+    it("closes the active Maho tab on an app-focused Cmd+W while the hidden layout has no tab", async () => {
+      const terminalState = workspace.storeState;
+      workspace.storeState = { ...terminalState, layout: emptyLayout } as unknown as typeof terminalState;
+      seedStoreTab("maho-a");
+      seedStoreTab("maho-b");
+      browserStore.touch("maho-a");
+      try {
+        render(<App />);
+        await screen.findByTestId("workspace-surface");
+        act(() => { railTab("Browser").click(); });
+        await waitFor(() => expect(railTab("Browser")).toHaveAttribute("aria-selected", "true"));
+        act(() => { fireEvent.keyDown(window, { key: "w", code: "KeyW", metaKey: true }); });
+        await waitFor(() => expect(browserStore.getState().tabs["maho-a"]).toBeUndefined());
+        expect(browserStore.getState().tabs["maho-b"]).toBeDefined();
+      } finally {
+        workspace.storeState = terminalState;
+      }
+    });
+
+    it("still sends them to the layout's browser pane in Worktrees mode", async () => {
+      const terminalState = workspace.storeState;
+      workspace.storeState = { ...terminalState, layout: worktreeBrowserLayout } as unknown as typeof terminalState;
+      seedStoreTab("maho-a");
+      browserStore.touch("maho-a");
+      const received: unknown[] = [];
+      const onShortcut = (event: Event) => { received.push((event as CustomEvent).detail); };
+      window.addEventListener("ferryx:browser-shortcut", onShortcut);
+      try {
+        render(<App />);
+        await screen.findByTestId("workspace-surface");
+        act(() => { railTab("Worktrees").click(); });
+        await waitFor(() => expect(railTab("Worktrees")).toHaveAttribute("aria-selected", "true"));
+        for (const { init } of chords) {
+          act(() => { fireEvent.keyDown(window, { ...init, metaKey: true }); });
+        }
+        expect(received).toEqual(chords.map(({ action }) => ({ browserId: "wt-browser", action })));
+      } finally {
+        window.removeEventListener("ferryx:browser-shortcut", onShortcut);
+        workspace.storeState = terminalState;
+      }
+    });
+  });
+
   it("counts a live Remote Desktop session on the rail and shows the mode's drawer", async () => {
     // A connected session is the rail's Remote Desktop badge. The session lives in the global
     // store, which is what makes it survive the mode switches the previous case covers.

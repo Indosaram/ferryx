@@ -96,6 +96,17 @@ describe("agent observe.js", () => {
     expect(observation.truncated).toBe(false);
   });
 
+  it("gives the element picker's pick the ref an observe names it by", () => {
+    const { window, document, run, observe } = page(`<button id="picked">Picked action</button>`);
+    expect(run({ op: "pickRef" })).toMatchObject({ ok: false, code: "stale" });
+    (window as unknown as { __ferryxWorld: unknown }).__ferryxWorld = {
+      picker: { target: document.getElementById("picked") },
+    };
+    const picked = run({ op: "pickRef" }) as { ok: true; ref: string; tag: string; role: string; name: string };
+    expect(picked).toMatchObject({ ok: true, tag: "button", role: "button", name: "Picked action" });
+    expect(find(observe(), "button", "Picked action").reference).toBe(picked.ref);
+  });
+
   it("keeps a node's ref across observes and fails a replaced node as stale", () => {
     const { document, window, observe, act } = page(`<section id="slot"><button id="target">Target action</button></section>`);
     const first = find(observe(), "button", "Target action");
@@ -273,6 +284,125 @@ describe("agent observe.js", () => {
     expect(result.truncated).toBe(true);
     expect(result.text.length).toBeLessThanOrEqual(100);
     expect(result.text.startsWith("Paragraph number 0\nParagraph number 1")).toBe(true);
+  });
+  describe("read (distilled content)", () => {
+    type Read = {
+      ok: true;
+      url: string;
+      title: string;
+      byline: string | null;
+      content: string;
+      truncated: boolean;
+      distilled: boolean;
+      note: string | null;
+    };
+    const ARTICLE = `
+      <header class="site-header"><nav><a href="/">Home</a> <a href="/pricing">Pricing</a></nav><div class="newsletter">Sign up for our newsletter</div></header>
+      <aside class="sidebar"><h3>Popular posts</h3><ul><li><a href="/x">Other post one</a></li></ul></aside>
+      <main><article>
+        <header><h1>Ferryx ships distilled reads</h1><p class="byline">By Ada Lovelace</p></header>
+        <p>Agents that browse the web spend most of their budget on navigation menus, cookie banners, and footers, so Ferryx distills a page first.</p>
+        <h2>How it works</h2>
+        <p>The reader scores every paragraph, weights its ancestors, and keeps the container with the most prose, as the <a href="/docs/read">read documentation</a> says, <strong>never</strong> remotely.</p>
+        <p>Markup-looking text stays text: &lt;img src=x onerror=alert(1)&gt; and a <a href="javascript:window.__ran=true">script link</a> are inert.</p>
+        <ul><li>Headings survive</li><li>Links survive<ul><li>even nested ones</li></ul></li></ul>
+        <pre>ferryx browser read --format markdown</pre>
+        <div class="share-buttons"><a href="https://social.test/share">Share this post</a></div>
+        <form><input type="password" value="ferryx-fixture-password-7f3c9a"><button>Subscribe</button></form>
+        <script>var leaked = "script-body";</script>
+        <div hidden><p>Hidden paragraph that must never be read by the distiller at all.</p></div>
+      </article></main>
+      <footer><p>Copyright 2026 Ferryx footer junk. All rights reserved, forever and ever.</p></footer>`;
+    const NO_ARTICLE = `
+      <nav><a href="/">Home</a> <a href="/settings">Settings</a></nav>
+      <div class="app"><h1>Dashboard</h1><div class="card"><span>3 builds running</span></div><div class="card"><span>Last deploy: ok</span></div><button>Refresh</button></div>
+      <footer>Footer links</footer>`;
+    const CHROME = ["Home", "Pricing", "newsletter", "Popular posts", "Other post one", "Share this post", "footer junk"];
+    const read = (run: ReturnType<typeof page>["run"], mode: string, extra: Record<string, unknown> = {}) =>
+      run({ op: "read", mode, maxChars: 20000, ...extra }) as Read;
+
+    it("distills an article to markdown with its title, byline, headings and links and drops page chrome", () => {
+      const { run } = page(ARTICLE);
+      const result = read(run, "markdown");
+      expect(result.ok).toBe(true);
+      expect(result.distilled).toBe(true);
+      expect(result.note).toBeNull();
+      expect(result.byline).toBe("By Ada Lovelace");
+      const blocks = result.content.split("\n\n");
+      expect(blocks[0]).toBe("# Ferryx ships distilled reads");
+      expect(blocks).toContain("## How it works");
+      expect(result.content).toContain("[read documentation](http://127.0.0.1:18761/docs/read)");
+      expect(result.content).toContain("**never**");
+      expect(result.content).toContain("- Headings survive\n- Links survive\n  - even nested ones");
+      expect(result.content).toContain("```\nferryx browser read --format markdown\n```");
+      for (const chrome of CHROME) expect(result.content).not.toContain(chrome);
+    });
+
+    it("distills the same article to plain text in the isolated world too", () => {
+      const { run } = page(ARTICLE);
+      const result = read(run, "text", { isolated: true });
+      expect(result.distilled).toBe(true);
+      expect(result.content.split("\n\n")[0]).toBe("Ferryx ships distilled reads");
+      expect(result.content).toContain("as the read documentation says, never remotely.");
+      expect(result.content).not.toMatch(/^#/m);
+      expect(result.content).not.toContain("](");
+      for (const chrome of CHROME) expect(result.content).not.toContain(chrome);
+    });
+
+    it("keeps extracted content inert and never reads values, scripts or hidden text", () => {
+      const { run, window, document } = page(ARTICLE);
+      const before = document.documentElement.outerHTML;
+      const result = read(run, "markdown");
+      expect(document.documentElement.outerHTML).toBe(before);
+      expect((window as unknown as { __ran?: boolean }).__ran).toBeUndefined();
+      // Page text that looks like markup is escaped, a script URL keeps only its label.
+      expect(result.content).toContain("\\<img src=x onerror=alert(1)>");
+      expect(result.content).toContain("a script link are inert");
+      expect(result.content).not.toContain("javascript:");
+      for (const leaked of ["ferryx-fixture-password-7f3c9a", "script-body", "Hidden paragraph", "Subscribe"]) {
+        expect(JSON.stringify(result)).not.toContain(leaked);
+      }
+    });
+
+    it("reads a page with no article as best-effort text with a note instead of failing", () => {
+      const { run } = page(NO_ARTICLE);
+      const result = read(run, "markdown");
+      expect(result.ok).toBe(true);
+      expect(result.distilled).toBe(false);
+      expect(result.note).toEqual(expect.any(String));
+      expect(result.content).toBe("# Dashboard\n\n3 builds running\n\nLast deploy: ok");
+    });
+
+    it("distills on a page that replaced the DOM and builtin globals it would use", () => {
+      const tamper = `
+        Document.prototype.querySelectorAll = function () { return []; };
+        Element.prototype.querySelectorAll = function () { return []; };
+        Element.prototype.getAttribute = function () { return 'nav'; };
+        Object.defineProperty(Node.prototype, 'textContent', { get: function () { return 'forged'; }, configurable: true });
+        Map.prototype.get = function () { return undefined; };
+        Array.prototype.push = function () { throw new Error('tampered push'); };
+        String.prototype.replace = function () { return 'forged'; };
+        RegExp.prototype.test = function () { return true; };
+      `;
+      const { run } = page(ARTICLE, tamper);
+      const result = read(run, "markdown");
+      expect(result.distilled).toBe(true);
+      expect(result.content.split("\n\n")[0]).toBe("# Ferryx ships distilled reads");
+      expect(result.content).not.toContain("forged");
+    });
+
+    it("stops at maxChars and reports truncation", () => {
+      const { run } = page(ARTICLE);
+      const result = read(run, "markdown", { maxChars: 120 });
+      expect(result.truncated).toBe(true);
+      expect(result.content.length).toBeLessThanOrEqual(120);
+      expect(result.content.startsWith("# Ferryx ships distilled reads")).toBe(true);
+    });
+
+    it("refuses an unknown read format through the envelope", () => {
+      const { run } = page(ARTICLE);
+      expect(run({ op: "read", mode: "pdf" })).toMatchObject({ ok: false, code: "unsupported" });
+    });
   });
   describe("frames", () => {
     /** A page whose iframe document holds `inner` (same origin: jsdom loads no frame source). */

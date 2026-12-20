@@ -182,6 +182,17 @@ pub fn evaluated(value: Value) -> Reply {
     Reply::Ok(json!({ "result": { "type": "object", "value": value } }))
 }
 
+/// The answer to the paint probe (`cdp::PAINT_PROBE`) a hidden tab's trusted click or key reads
+/// first: a document with `entries` paint timing entries. `None` for any other call.
+pub fn paint_probe(params: &Value, entries: u64) -> Option<Reply> {
+    if params["expression"] != super::cdp::PAINT_PROBE {
+        return None;
+    }
+    Some(Reply::Ok(
+        json!({ "result": { "type": "number", "value": entries } }),
+    ))
+}
+
 /// The main-frame and isolated-world answers every agent script in an engine tab needs first;
 /// `None` for any other method.
 pub fn world(method: &str, context: i64) -> Option<Reply> {

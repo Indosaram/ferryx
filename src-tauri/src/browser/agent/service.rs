@@ -11,6 +11,7 @@
 //! gateway's own connection, which authorizes each framed command for its paired device
 //! (moving it to a separate gateway token is plan T3).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,9 +21,11 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
 use super::authority::{
-    AuthorityState, ControllerSummary, PendingApproval, PersistedRegistry, TabFacts,
+    AuthorityState, ControllerSummary, PendingApproval, PersistedRegistry, SpentCapability,
+    TabFacts, TabLeaseSummary,
 };
 use super::catalog::{GrantScope, Platform, ToolId};
+use super::limits::AutomationLimit;
 use super::policy::{
     authorize, classify_cli, Authorization, Caller, Classification, Obligation, PolicyContext,
     Target,
@@ -255,6 +258,142 @@ pub(super) fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
     RESOLVED.notify_waiters();
 }
 
+/// What the app chrome was last told about the tabs controllers act on, and the lease expiry a
+/// wake-up is already scheduled for.
+#[derive(Debug, Default)]
+struct LeaseWatch {
+    announced: Vec<(String, ControllerId)>,
+    wake: Option<Instant>,
+}
+
+impl LeaseWatch {
+    /// Takes the leased tabs as they are now. Answers whether they differ from the last
+    /// announcement, and the expiry to wake at when no wake-up at or before it is scheduled.
+    fn observe(
+        &mut self,
+        leased: Vec<(String, ControllerId)>,
+        next_expiry: Option<Instant>,
+    ) -> (bool, Option<Instant>) {
+        let changed = leased != self.announced;
+        self.announced = leased;
+        let wake = next_expiry.filter(|next| self.wake.is_none_or(|current| *next < current));
+        if wake.is_some() {
+            self.wake = wake;
+        }
+        (changed, wake)
+    }
+
+    fn woke(&mut self, at: Instant) {
+        if self.wake == Some(at) {
+            self.wake = None;
+        }
+    }
+}
+
+static LEASE_WATCH: LazyLock<parking_lot::Mutex<LeaseWatch>> =
+    LazyLock::new(|| parking_lot::Mutex::new(LeaseWatch::default()));
+
+/// Tells the app chrome when the tabs controllers act on change: after a request that may take,
+/// renew or release a lease, and when a lease lapses on its own. A tab is shown as controlled
+/// only while a lease is live, so a controller that went away stops showing within
+/// [`super::authority::TAB_LEASE_TTL`] (F3 r2, todo 68).
+pub fn announce_lease_changes<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let now = Instant::now();
+    let (leased, next) = {
+        let service = SERVICE.lock();
+        let leased = service
+            .state
+            .active_leases(now)
+            .into_iter()
+            .map(|lease| (lease.browser_id, lease.controller_id))
+            .collect();
+        (leased, service.state.next_lease_expiry(now))
+    };
+    let (changed, wake) = LEASE_WATCH.lock().observe(leased, next);
+    if changed {
+        notify_approvals(app);
+    }
+    if let Some(at) = wake {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+            LEASE_WATCH.lock().woke(at);
+            announce_lease_changes(&app);
+        });
+    }
+}
+
+/// Open presence connections per controller: `ferryx browser mcp`, `pipe` and `repl` hold one for
+/// as long as they run, so the app learns when a controller's process is gone.
+static PRESENT: LazyLock<parking_lot::Mutex<HashMap<ControllerId, usize>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+/// Marks each controller that holds a presence connection now as live. Takes the presence lock
+/// on its own; nothing holds it while taking the service lock, so it may nest inside that one.
+fn with_presence(mut controllers: Vec<ControllerSummary>) -> Vec<ControllerSummary> {
+    let present = PRESENT.lock();
+    for controller in &mut controllers {
+        controller.live = present.contains_key(&controller.id);
+    }
+    controllers
+}
+
+/// Registers one live process of the authenticated controller.
+pub async fn attend(auth: &ControllerAuth) -> Result<ControllerId, IpcError> {
+    ensure_loaded().await?;
+    let Principal::LocalController { id, .. } =
+        SERVICE.lock().state.authenticate(&auth.id, &auth.secret)?
+    else {
+        return Err(AuthorityError::PairingRequired.into());
+    };
+    *PRESENT.lock().entry(id).or_insert(0) += 1;
+    Ok(id)
+}
+
+/// One process of `controller` ended. When it was the last, its unanswered approval requests
+/// close and the tabs it was acting on are released; its pairing and grants stay.
+pub fn depart<R: tauri::Runtime>(app: &AppHandle<R>, controller: ControllerId) {
+    let last = {
+        let mut present = PRESENT.lock();
+        match present.get_mut(&controller) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            _ => {
+                present.remove(&controller);
+                true
+            }
+        }
+    };
+    if !last {
+        return;
+    }
+    let changed = SERVICE
+        .lock()
+        .state
+        .controller_departed(controller, Instant::now());
+    if changed {
+        notify_approvals(app);
+    }
+    announce_lease_changes(app);
+}
+
+/// The requester waiting on `approval` disconnected: nobody will read the answer, so the
+/// request ends and its card closes.
+pub fn withdraw_approval<R: tauri::Runtime>(app: &AppHandle<R>, approval: &str) {
+    let Some(approval) = ApprovalId::parse(approval) else {
+        return;
+    };
+    let withdrawn = SERVICE
+        .lock()
+        .state
+        .withdraw_approval(approval, Instant::now());
+    if withdrawn {
+        notify_approvals(app);
+    }
+}
+
 /// Runs `f` on the registry under its lock (the desktop attach path in `attach.rs`).
 pub(super) fn with_state<T>(f: impl FnOnce(&mut AuthorityState) -> T) -> T {
     f(&mut SERVICE.lock().state)
@@ -279,6 +418,9 @@ pub struct Admitted {
     /// [`ADMITTED_CONTROLLER`], so a request that reaches into an embedded frame checks that
     /// frame's own origin grant ([`frame_origin_granted`]).
     pub controller: Option<ControllerId>,
+    /// The one-shot capability admission used up; [`settle_spent_capability`] gives it back when
+    /// the tab refused the call before it did anything.
+    pub spent: Option<SpentCapability>,
 }
 
 /// The controller session and tab lease an act was admitted under.
@@ -387,9 +529,8 @@ fn act_fence(
 fn tab_url(manager: &BrowserManager, target: &Target) -> Option<(String, String)> {
     match target {
         Target::Browser(browser_id) => manager
-            .get_state(browser_id)
-            .ok()
-            .map(|state| (browser_id.clone(), state.url)),
+            .tab_url(browser_id)
+            .map(|url| (browser_id.clone(), url)),
         Target::TabIndex(index) => manager
             .list_sessions()
             .into_iter()
@@ -512,7 +653,7 @@ fn decide(
     let facts = tab
         .as_ref()
         .map(|(browser_id, url)| TabFacts { browser_id, url });
-    state.enforce(principal, &authorization, facts, Instant::now())?;
+    let spent = state.enforce(principal, &authorization, facts, Instant::now())?;
     let Principal::LocalController { id, .. } = principal else {
         return Ok(Admitted::default());
     };
@@ -521,7 +662,7 @@ fn decide(
     {
         let record = crate::browser::download::get_download(download);
         may_cancel_download(state, id, record.as_ref(), |browser_id| {
-            tab_url_of(manager, browser_id)
+            manager.tab_url(browser_id)
         })?;
     }
     Ok(Admitted {
@@ -537,11 +678,30 @@ fn decide(
         ),
         resolved_tab: None,
         controller: Some(*id),
+        spent,
     })
 }
 
-fn tab_url_of(manager: &BrowserManager, browser_id: &str) -> Option<String> {
-    manager.get_state(browser_id).ok().map(|state| state.url)
+/// Settles the one-shot capability an admitted request used up, once its dispatch answered.
+/// The approval covers one call that does what was approved: a call refused with a typed
+/// automation limit that committed nothing (the tab was hidden because the approval card itself
+/// covered it, a frame went away) gets the capability back for the caller's retry.
+pub fn settle_spent_capability(spent: Option<SpentCapability>, response: &BrowserCliResponse) {
+    if let Some(spent) = spent {
+        settle_spent(&mut SERVICE.lock().state, spent, response);
+    }
+}
+
+fn settle_spent(state: &mut AuthorityState, spent: SpentCapability, response: &BrowserCliResponse) {
+    let BrowserCliResponse::Error { code, details, .. } = response else {
+        return;
+    };
+    let refused_before_effect = IpcErrorCode::from_code_str(code) == IpcErrorCode::Unsupported
+        && AutomationLimit::from_details(details.as_ref())
+            .is_some_and(AutomationLimit::committed_nothing);
+    if refused_before_effect {
+        state.refund_capability(spent);
+    }
 }
 
 static CREDENTIAL_HANDLES: LazyLock<crate::browser::vault::grants::CredentialGrants> =
@@ -824,7 +984,7 @@ pub fn filter_response(
         },
         BrowserCliResponse::Downloads { downloads } => BrowserCliResponse::Downloads {
             downloads: visible_downloads(state, &controller, downloads, |browser_id| {
-                tab_url_of(manager, browser_id)
+                manager.tab_url(browser_id)
             }),
         },
         other => other,
@@ -846,6 +1006,7 @@ pub async fn request_pairing<R: tauri::Runtime>(
             .state
             .request_pairing(controller, label, secret, Instant::now())?;
     notify_approvals(app);
+    notify_when_expired(app);
     Ok(approval)
 }
 
@@ -887,7 +1048,22 @@ pub async fn request_grant<R: tauri::Runtime>(
         }
     };
     notify_approvals(app);
+    notify_when_expired(app);
     Ok(approval)
+}
+
+/// Expiry happens by time alone, so nothing announced it: a card of a request nobody answered
+/// (its requester exited, or never waited) stayed on screen with Approve and Deny failing until
+/// a restart. The approvals event is sent again once a new request's lifetime has passed.
+fn notify_when_expired<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(after_approval_lifetime(move || notify_approvals(&app)));
+}
+
+async fn after_approval_lifetime(notify: impl FnOnce()) {
+    // `expire` closes a request once its lifetime has fully passed, which waking here ensures.
+    tokio::time::sleep(PAIRING_APPROVAL_TTL).await;
+    notify();
 }
 
 /// Waits (event driven, bounded by the approval lifetime) until the desktop user resolves the
@@ -929,9 +1105,7 @@ pub async fn controller_summary(auth: &ControllerAuth) -> Result<Vec<ControllerS
     else {
         return Err(AuthorityError::PairingRequired.into());
     };
-    Ok(service
-        .state
-        .controllers()
+    Ok(with_presence(service.state.controllers())
         .into_iter()
         .filter(|summary| summary.id == id)
         .collect())
@@ -1030,6 +1204,49 @@ fn reclaim_for_help(
     Ok(())
 }
 
+/// Runs an admitted explicit `browser lease` claim or release on the tab's agent lease.
+/// Admission only authenticates the caller (the tool carries no lease obligation), so the
+/// claim here is the one state transition and its typed busy/reclaimed refusals reach the
+/// caller. Release checks the admitted controller is the holder and never fabricates success
+/// for a lease it did not hold.
+pub fn execute_tab_lease(
+    browser_id: &str,
+    action: &str,
+    lease_epoch: Option<u64>,
+) -> Result<BrowserCliResponse, IpcError> {
+    let caller = ADMITTED_CONTROLLER.try_with(|id| *id).ok();
+    let now = Instant::now();
+    let mut service = SERVICE.lock();
+    match action {
+        "acquire" => {
+            let Some(controller) = caller else {
+                // The desktop user and token-only callers drive tabs without a lease.
+                return Err(IpcError::from(AuthorityError::Forbidden {
+                    tool: Some(ToolId::TabLease),
+                    reason: "only a paired controller claims a tab lease",
+                }));
+            };
+            let (epoch, ttl) = service.state.claim_tab_lease(controller, browser_id, now)?;
+            Ok(BrowserCliResponse::TabLeaseAcquired {
+                browser_id: browser_id.to_string(),
+                lease_epoch: epoch,
+                expires_in_ms: ttl.as_millis() as u64,
+            })
+        }
+        "release" => {
+            service
+                .state
+                .release_tab_lease(caller, browser_id, lease_epoch, now)?;
+            Ok(BrowserCliResponse::TabLeaseReleased {
+                browser_id: browser_id.to_string(),
+            })
+        }
+        other => Err(IpcError::from(AuthorityError::UnknownCapability {
+            name: format!("lease:{other}"),
+        })),
+    }
+}
+
 /// Forgets a closed tab's lease and reclaim mark.
 pub fn tab_closed(browser_id: &str) {
     SERVICE.lock().state.release_tab(browser_id);
@@ -1049,6 +1266,8 @@ pub struct AgentOverview {
     pub settings: AgentSettings,
     pub pending: Vec<PendingApproval>,
     pub controllers: Vec<ControllerSummary>,
+    /// The tabs controllers are acting on now; the app shows only these as controlled.
+    pub leases: Vec<TabLeaseSummary>,
 }
 
 #[tauri::command]
@@ -1058,10 +1277,12 @@ pub async fn cmd_browser_agent_overview<R: tauri::Runtime>(
     desktop_only(&webview)?;
     ensure_loaded().await?;
     let mut service = SERVICE.lock();
+    let now = Instant::now();
     Ok(AgentOverview {
         settings: service.settings.clone(),
-        pending: service.state.pending_approvals(Instant::now()),
-        controllers: service.state.controllers(),
+        pending: service.state.pending_approvals(now),
+        controllers: with_presence(service.state.controllers()),
+        leases: service.state.active_leases(now),
     })
 }
 
@@ -1076,13 +1297,42 @@ pub async fn cmd_browser_agent_resolve<R: tauri::Runtime>(
     ensure_loaded().await?;
     let approval = ApprovalId::parse(&approval_id)
         .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, "unknown approval id"))?;
-    SERVICE
+    let resolved = SERVICE
         .lock()
         .state
-        .resolve(approval, resolution, Instant::now())?;
+        .resolve(approval, resolution, Instant::now());
+    // Every surface replaces its list from this event, so an answer to an approval that is no
+    // longer open (expired, answered elsewhere, its requester gone) still closes its card.
+    if resolved.is_err() {
+        notify_approvals(&app);
+    }
+    resolved?;
+    note_approval_answered(Instant::now());
     persist().await?;
     notify_approvals(&app);
     Ok(())
+}
+
+/// How long after the desktop user answers an approval an act still waits for a tab to come
+/// back on screen. The approval card hides the engine tabs while it is up (a native view would
+/// paint over it), and the requester hears the answer before the closing card has shown them
+/// again, so the act right after Approve found its visible tab hidden (F3 r2, todo 69).
+pub const APPROVAL_RESHOW_GRACE: Duration = Duration::from_secs(2);
+
+/// When the desktop user last answered an approval.
+static LAST_ANSWERED: LazyLock<parking_lot::Mutex<Option<Instant>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
+
+pub(crate) fn note_approval_answered(at: Instant) {
+    *LAST_ANSWERED.lock() = Some(at);
+}
+
+/// What is left of [`APPROVAL_RESHOW_GRACE`] at `now`, if an approval was answered that recently.
+pub fn approval_reshow_left(now: Instant) -> Option<Duration> {
+    let answered = (*LAST_ANSWERED.lock())?;
+    APPROVAL_RESHOW_GRACE
+        .checked_sub(now.saturating_duration_since(answered))
+        .filter(|left| !left.is_zero())
 }
 
 #[tauri::command]
@@ -1245,11 +1495,71 @@ pub(crate) fn admitted_act_fence_for_test(browser_id: &str) -> (ControllerId, Ac
     })
 }
 
+/// Executes an admitted `browser read`: re-checks the admitted controller's read grant against
+/// the tab's *live* URL (a navigation after admission must not carry the granted origin's grant
+/// onto another page's content), then extracts the page content in the requested format.
+/// Read holds no tab lease, so the controller comes from [`ADMITTED_CONTROLLER`], which every
+/// admitted controller request runs inside; a desktop or token-only caller has none and was
+/// admitted with full authority, as [`frame_origin_granted`] treats it.
+#[cfg(feature = "desktop")]
+pub async fn execute_read<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    format: Option<crate::ipc::browser_cli::BrowserReadFormat>,
+    max_chars: Option<u32>,
+) -> Result<crate::ipc::browser_cli::BrowserCliResponse, IpcError> {
+    recheck_act(browser_id)?;
+    if let Ok(controller) = ADMITTED_CONTROLLER.try_with(|id| *id) {
+        let state = manager.get_state(browser_id)?;
+        let service = SERVICE.lock();
+        if !service
+            .state
+            .has_grant(&controller, &state.url, GrantScope::Read)
+        {
+            return Err(IpcError::from(AuthorityError::Forbidden {
+                tool: Some(ToolId::Read),
+                reason: "no grant for this tab's origin and scope; request one and have the desktop user approve it",
+            }));
+        }
+    }
+    crate::ipc::browser_cli::browser_read_content(app, manager, browser_id, format, max_chars).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::browser::download::DownloadStatus;
     use crate::browser::BrowserProfileId;
+
+    /// Todo 68: the app chrome hears when the set of leased tabs changes (not on every renewal),
+    /// and one wake-up is kept for the earliest lease expiry so a lapse is announced too.
+    #[test]
+    fn the_lease_watch_announces_changes_and_keeps_the_earliest_wake() {
+        let mut watch = LeaseWatch::default();
+        let a = ControllerId::generate();
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(5);
+        let later = now + Duration::from_secs(9);
+
+        assert_eq!(
+            watch.observe(vec![("b1".into(), a)], Some(later)),
+            (true, Some(later))
+        );
+        // A renewal changes nothing the chrome shows and needs no second wake-up.
+        assert_eq!(
+            watch.observe(vec![("b1".into(), a)], Some(later)),
+            (false, None)
+        );
+        // An earlier expiry gets its own wake-up.
+        assert_eq!(
+            watch.observe(vec![("b1".into(), a), ("b2".into(), a)], Some(soon)),
+            (true, Some(soon))
+        );
+        watch.woke(soon);
+        // The lapse: nothing leased any more, nothing to wake for.
+        assert_eq!(watch.observe(Vec::new(), None), (true, None));
+    }
 
     #[test]
     fn vault_never_uses_token_only_pairing_bypass() {
@@ -1271,6 +1581,86 @@ mod tests {
             &request
         )
         .is_none());
+    }
+
+    #[test]
+    fn explicit_tab_lease_admission_needs_no_grant_and_takes_no_lease() {
+        let now = Instant::now();
+        let (mut state, id) = granted_state(now);
+        let principal = state.authenticate(&id.to_string(), SECRET).unwrap();
+        for action in ["acquire", "release"] {
+            let request = BrowserCliRequest::TabLease {
+                browser_id: "granted".into(),
+                action: action.into(),
+                lease_epoch: None,
+            };
+            let classification = classify_cli(&request).expect("classified");
+            assert_eq!(classification.tool, ToolId::TabLease);
+            assert!(matches!(
+                classification.target,
+                Target::Browser(ref id) if id == "granted"
+            ));
+            let ctx = PolicyContext {
+                controllers: &state,
+                platform: Platform::current(),
+            };
+            // The lease op needs no origin grant and no admission-time lease: admission only
+            // authenticates; `execute_tab_lease` makes the one claim or release.
+            let authorization =
+                authorize(&Caller::Principal(principal.clone()), &classification, &ctx)
+                    .expect("authorized");
+            assert!(authorization.obligations.is_empty(), "{action}");
+            state
+                .enforce(
+                    &principal,
+                    &authorization,
+                    Some(TabFacts {
+                        browser_id: "granted",
+                        url: GRANTED,
+                    }),
+                    now,
+                )
+                .expect("admitted");
+            assert_eq!(
+                state.lease_epoch("granted"),
+                None,
+                "admission takes no lease"
+            );
+        }
+    }
+
+    /// The explicit release of a lease nobody holds is the typed stale-lease refusal, and a
+    /// foreign holder answers the typed busy refusal: neither is turned into a success.
+    #[test]
+    fn explicit_lease_release_and_busy_claim_are_typed_refusals() {
+        use crate::browser::agent::protocol::{BROWSER_DRIVER_BUSY, BROWSER_STALE_LEASE};
+        // The lease registry is keyed by tab id only, so a tab id no other test uses keeps
+        // this test independent of the shared authority state.
+        const TAB: &str = "explicit-lease-typed-refusals";
+        let (holder, other) = (ControllerId::generate(), ControllerId::generate());
+        let lease = |controller: ControllerId, action: &str, epoch: Option<u64>| {
+            ADMITTED_CONTROLLER.sync_scope(controller, || execute_tab_lease(TAB, action, epoch))
+        };
+        let refused = |result: Result<BrowserCliResponse, IpcError>, code: &str| {
+            assert_eq!(
+                result.expect_err("refused").code,
+                IpcErrorCode::from_code_str(code)
+            );
+        };
+        refused(lease(holder, "release", None), BROWSER_STALE_LEASE);
+        let Ok(BrowserCliResponse::TabLeaseAcquired { lease_epoch, .. }) =
+            lease(holder, "acquire", None)
+        else {
+            panic!("the first claim is granted");
+        };
+        refused(lease(other, "acquire", None), BROWSER_DRIVER_BUSY);
+        refused(lease(other, "release", None), BROWSER_STALE_LEASE);
+        assert!(matches!(
+            lease(holder, "release", Some(lease_epoch)),
+            Ok(BrowserCliResponse::TabLeaseReleased { .. })
+        ));
+        let stale = lease(holder, "release", Some(lease_epoch));
+        refused(stale, BROWSER_STALE_LEASE);
     }
 
     #[test]
@@ -1376,6 +1766,133 @@ mod tests {
         (state, id)
     }
 
+    /// An answer to an approval that expired (its requester exited and never waited) is the
+    /// typed `BROWSER_APPROVAL_CLOSED`, so the card closes instead of showing an error and
+    /// staying (todo 58), and the approvals event is sent again once the lifetime has passed.
+    #[test]
+    fn answering_an_expired_approval_is_the_typed_closed_refusal() {
+        let now = Instant::now();
+        let (mut state, id) = granted_state(now);
+        let approval = state
+            .request_origin_grant(id, "https://other.test", &[GrantScope::Read], now)
+            .unwrap();
+        let later = now + PAIRING_APPROVAL_TTL;
+        assert!(
+            state.pending_approvals(later).is_empty(),
+            "expired, so no card"
+        );
+        for resolution in [ApprovalResolution::Deny, ApprovalResolution::ApproveOnce] {
+            let error = state.resolve(approval, resolution, later).unwrap_err();
+            assert_eq!(
+                error.code(),
+                super::super::protocol::BROWSER_APPROVAL_CLOSED
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_approvals_event_is_sent_again_once_a_request_has_expired() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = fired.clone();
+        let notice = tokio::spawn(after_approval_lifetime(move || {
+            flag.store(true, Ordering::SeqCst)
+        }));
+        // Let the notice start its timer before the clock moves.
+        tokio::task::yield_now().await;
+        tokio::time::advance(PAIRING_APPROVAL_TTL - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "not before the lifetime ends"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        notice.await.unwrap();
+        assert!(fired.load(Ordering::SeqCst));
+    }
+
+    /// The capability a tab refused before doing anything is given back (todo 57: the approval
+    /// card hid the tab, and the screenshot right after Approve was refused `tab_hidden`); an
+    /// answer that may have had an effect, or a success, keeps it spent.
+    #[test]
+    fn a_capability_comes_back_only_from_a_refusal_that_committed_nothing() {
+        let now = Instant::now();
+        let (mut state, id) = granted_state(now);
+        let principal = state.authenticate(&id.to_string(), SECRET).unwrap();
+        const PATH: &str = "/tmp/settle-capability.png";
+        let request = BrowserCliRequest::Screenshot {
+            browser_id: "granted".into(),
+            out_path: PATH.into(),
+        };
+        let classification = classify_cli(&request).expect("screenshot classifies");
+        let authorization = {
+            let ctx = PolicyContext {
+                controllers: &state,
+                platform: Platform::MacOs,
+            };
+            authorize(&Caller::Principal(principal.clone()), &classification, &ctx)
+                .expect("authorized")
+        };
+        let admit = |state: &mut AuthorityState| {
+            state.enforce(
+                &principal,
+                &authorization,
+                Some(TabFacts {
+                    browser_id: "granted",
+                    url: GRANTED,
+                }),
+                now,
+            )
+        };
+        let approve = |state: &mut AuthorityState| {
+            let approval = state
+                .request_capability(id, ToolId::Screenshot, Some(PATH), now)
+                .unwrap();
+            state
+                .resolve(approval, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+        };
+        let refusal = |reason: &str| BrowserCliResponse::Error {
+            code: "UNSUPPORTED".into(),
+            message: String::new(),
+            details: Some(serde_json::json!({ "reason": reason })),
+        };
+
+        approve(&mut state);
+        let spent = admit(&mut state).unwrap().expect("the approval is spent");
+        settle_spent(&mut state, spent, &refusal("tab_hidden"));
+        let spent = admit(&mut state)
+            .expect("a tab_hidden refusal gives the approval back")
+            .expect("spent again");
+        settle_spent(&mut state, spent, &refusal("input_unconfirmed"));
+        assert!(
+            admit(&mut state).is_err(),
+            "an input that may have landed keeps the approval spent"
+        );
+
+        approve(&mut state);
+        let spent = admit(&mut state).unwrap().expect("spent");
+        settle_spent(
+            &mut state,
+            spent,
+            &BrowserCliResponse::ScreenshotSaved { path: PATH.into() },
+        );
+        assert!(admit(&mut state).is_err(), "a success keeps it spent");
+
+        approve(&mut state);
+        let spent = admit(&mut state).unwrap().expect("spent");
+        let forbidden = BrowserCliResponse::Error {
+            code: "BROWSER_FORBIDDEN".into(),
+            message: String::new(),
+            details: Some(serde_json::json!({ "reason": "tab_hidden" })),
+        };
+        settle_spent(&mut state, spent, &forbidden);
+        assert!(
+            admit(&mut state).is_err(),
+            "only an UNSUPPORTED automation limit is a refusal before any effect"
+        );
+    }
+
     fn summary(browser_id: &str, url: &str) -> BrowserSessionSummary {
         BrowserSessionSummary {
             browser_id: browser_id.into(),
@@ -1387,6 +1904,7 @@ mod tests {
             visible: true,
             engine: crate::browser::model::BrowserEngine::System,
             zoom_factor: 1.0,
+            suspended: false,
         }
     }
 
@@ -1663,7 +2181,8 @@ mod tests {
                 listing: None,
                 fence: None,
                 resolved_tab: None,
-                controller: None
+                controller: None,
+                spent: None,
             }))
         ));
         let off = AgentSettings {
@@ -1675,7 +2194,8 @@ mod tests {
                 listing: None,
                 fence: None,
                 resolved_tab: None,
-                controller: None
+                controller: None,
+                spent: None,
             }))
         ));
     }
@@ -1696,5 +2216,178 @@ mod tests {
         assert!(error
             .to_string()
             .contains("ferryx browser controllers pair"));
+    }
+
+    // T6 grant-surface contract for eval and read. A local CLI caller never reaches
+    // eval/read unconditionally: `admit_cli` classifies, `authorize` attaches an
+    // OriginGrant obligation scoped by the tool's catalog spec, and `enforce` refuses with
+    // the typed BROWSER_FORBIDDEN error when the controller holds no grant for the tab's
+    // origin. A granted caller is admitted. A read request additionally rechecks the grant
+    // against the tab's *live* URL before the content is extracted, so a navigation after
+    // admission cannot smuggle a granted origin's grant onto another page's content.
+    mod eval_read_grant_surface {
+        use super::*;
+        use crate::browser::agent::authority::TabFacts;
+        use crate::browser::agent::BROWSER_FORBIDDEN;
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        const ORIGIN: &str = "https://example.test";
+        const PAGE: &str = "https://example.test/article";
+        const OTHER_PAGE: &str = "https://other.test/article";
+
+        fn paired(state: &mut AuthorityState, now: Instant) -> Principal {
+            let id = ControllerId::generate();
+            let approval = state.request_pairing(id, "qa-t6", SECRET, now).unwrap();
+            state
+                .resolve(approval, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            state.authenticate(&id.to_string(), SECRET).unwrap()
+        }
+
+        fn grant(
+            state: &mut AuthorityState,
+            principal: &Principal,
+            scopes: &[GrantScope],
+            now: Instant,
+        ) {
+            let Principal::LocalController { id, .. } = principal else {
+                panic!("test pairs a local controller");
+            };
+            let approval = state
+                .request_origin_grant(*id, ORIGIN, scopes, now)
+                .unwrap();
+            state
+                .resolve(approval, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+        }
+
+        fn admit_request(
+            state: &mut AuthorityState,
+            principal: &Principal,
+            request: &BrowserCliRequest,
+            url: &str,
+            now: Instant,
+        ) -> Result<(), AuthorityError> {
+            let classification = classify_cli(request)?;
+            let authorization = {
+                let ctx = PolicyContext {
+                    controllers: &*state,
+                    platform: Platform::current(),
+                };
+                authorize(&Caller::Principal(principal.clone()), &classification, &ctx)?
+            };
+            state
+                .enforce(
+                    principal,
+                    &authorization,
+                    Some(TabFacts {
+                        browser_id: "b1",
+                        url,
+                    }),
+                    now,
+                )
+                .map(|_| ())
+        }
+
+        fn eval_request() -> BrowserCliRequest {
+            BrowserCliRequest::Eval {
+                browser_id: "b1".into(),
+                script: "document.title".into(),
+            }
+        }
+
+        fn read_request() -> BrowserCliRequest {
+            BrowserCliRequest::Read {
+                browser_id: "b1".into(),
+                format: Some(crate::ipc::browser_cli::BrowserReadFormat::Markdown),
+                max_chars: Some(1_000),
+            }
+        }
+
+        fn admit_request_tokenless(request: &BrowserCliRequest) -> Result<(), AuthorityError> {
+            let classification = classify_cli(request)?;
+            let state = AuthorityState::default();
+            let ctx = PolicyContext {
+                controllers: &state,
+                platform: Platform::current(),
+            };
+            authorize(&Caller::TransportOnly, &classification, &ctx).map(|_| ())
+        }
+
+        #[test]
+        fn eval_is_admitted_with_an_eval_grant_and_refused_without_one() {
+            let now = Instant::now();
+            let mut state = AuthorityState::default();
+            let principal = paired(&mut state, now);
+            // No grant: refused with the typed grant error, never a hang.
+            let error = admit_request(&mut state, &principal, &eval_request(), PAGE, now)
+                .expect_err("eval without a grant is refused");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+            assert!(error.to_string().contains("no grant for this tab's origin"));
+            // A read or interact grant is not an eval grant: still refused.
+            grant(
+                &mut state,
+                &principal,
+                &[GrantScope::Read, GrantScope::Interact],
+                now,
+            );
+            let error = admit_request(&mut state, &principal, &eval_request(), PAGE, now)
+                .expect_err("eval needs the eval scope");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+            // Eval grant on the origin: admitted.
+            grant(&mut state, &principal, &[GrantScope::Eval], now);
+            admit_request(&mut state, &principal, &eval_request(), PAGE, now)
+                .expect("eval with an eval grant is admitted");
+        }
+
+        #[test]
+        fn read_is_admitted_with_a_read_grant_and_refused_without_one() {
+            let now = Instant::now();
+            let mut state = AuthorityState::default();
+            let principal = paired(&mut state, now);
+            // No grant: the same typed refusal eval gets.
+            let error = admit_request(&mut state, &principal, &read_request(), PAGE, now)
+                .expect_err("read without a grant is refused");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+            // A read grant on a different origin does not cover this tab.
+            let error = admit_request(&mut state, &principal, &read_request(), OTHER_PAGE, now)
+                .expect_err("read on an ungranted origin is refused");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+            grant(&mut state, &principal, &[GrantScope::Read], now);
+            admit_request(&mut state, &principal, &read_request(), PAGE, now)
+                .expect("read with a read grant is admitted");
+            // An eval grant alone does not open read (the scopes are distinct).
+            let mut state = AuthorityState::default();
+            let principal = paired(&mut state, now);
+            grant(&mut state, &principal, &[GrantScope::Eval], now);
+            let error = admit_request(&mut state, &principal, &read_request(), PAGE, now)
+                .expect_err("an eval grant does not cover read");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+            // And a caller without the transport token's pairing (token-only admission off)
+            // never reaches eval or read at all.
+            for request in [eval_request(), read_request()] {
+                let error = admit_request_tokenless(&request).expect_err("pairing required");
+                assert_eq!(
+                    error.code(),
+                    super::super::super::protocol::BROWSER_CONTROLLER_PAIRING_REQUIRED
+                );
+            }
+        }
+
+        #[test]
+        fn read_rechecks_the_grant_against_the_tab_live_url() {
+            let now = Instant::now();
+            let mut state = AuthorityState::default();
+            let principal = paired(&mut state, now);
+            grant(&mut state, &principal, &[GrantScope::Read], now);
+            // Admitted on the granted origin, then the tab navigated elsewhere before the
+            // extraction ran: the fence-time recheck must refuse rather than return the new
+            // page's content.
+            admit_request(&mut state, &principal, &read_request(), PAGE, now)
+                .expect("admitted on the granted origin");
+            let error = admit_request(&mut state, &principal, &read_request(), OTHER_PAGE, now)
+                .expect_err("a post-admission navigation to another origin is refused");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+        }
     }
 }

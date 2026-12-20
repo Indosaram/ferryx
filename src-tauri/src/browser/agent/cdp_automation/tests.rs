@@ -1,11 +1,13 @@
 //! Frames, the network log, drags and viewport emulation against a stand-in engine
 //! ([`FakeCdp`]) that answers CDP calls and forwards CDP events the way the real engine does.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use super::super::fake_cdp::{evaluated, op_of, FakeCdp, Reply};
+use super::super::fake_cdp::{evaluated, op_of, paint_probe, world, FakeCdp, Reply};
 use super::super::service::{with_state_for_test, ADMITTED_CONTROLLER};
 use super::super::{ApprovalResolution, ControllerId};
 use super::*;
@@ -183,6 +185,7 @@ async fn a_frame_origin_without_its_own_grant_is_listed_but_never_entered() {
 #[tokio::test]
 async fn a_click_in_a_frame_lands_at_its_point_plus_the_frame_offset_in_the_page() {
     let cdp = FakeCdp::start_in_sessions("frames-click", framed_page);
+    assert!(cef_engine::set_visible(&cdp.tab, true));
     observe_frames(&cdp.tab, 100, None)
         .await
         .expect("frames observed");
@@ -211,6 +214,52 @@ async fn a_click_in_a_frame_lands_at_its_point_plus_the_frame_offset_in_the_page
             .expect("point"),
         Some((105.0, 206.0))
     );
+}
+
+#[tokio::test]
+async fn a_frame_click_on_a_hidden_tab_needs_a_painted_document() {
+    // Todo 35: a click into a frame is input to the tab's own widget, which drops it while the
+    // hidden tab's document never painted. It is refused typed before any input; once the
+    // document painted the same click commits as press and release (no hover move).
+    let entries = Arc::new(AtomicU64::new(0));
+    let reported = Arc::clone(&entries);
+    let cdp = FakeCdp::start_in_sessions("frames-click-hidden", move |session, method, params| {
+        if session.is_none() {
+            if let Some(reply) = paint_probe(params, reported.load(Ordering::SeqCst)) {
+                return reply;
+            }
+        }
+        framed_page(session, method, params)
+    });
+    assert!(cef_engine::set_visible(&cdp.tab, false));
+    observe_frames(&cdp.tab, 100, None)
+        .await
+        .expect("frames observed");
+    let click = BrowserAutomationAction::Click {
+        reference: "f1:d.1".into(),
+    };
+    assert_eq!(
+        act_in_frame(&cdp.tab, "f1", "d.1", &click, "button\nbutton\nPay").await,
+        Err(BrowserError::AutomationUnsupported(
+            AutomationLimit::TabHidden
+        ))
+    );
+    assert!(!cdp
+        .methods()
+        .iter()
+        .any(|method| method.starts_with("Input.")));
+
+    entries.store(2, Ordering::SeqCst);
+    act_in_frame(&cdp.tab, "f1", "d.1", &click, "button\nbutton\nPay")
+        .await
+        .expect("a painted hidden tab's frame click commits");
+    let kinds: Vec<String> = cdp
+        .calls_in_sessions()
+        .into_iter()
+        .filter(|(session, method, _)| session.is_none() && method == "Input.dispatchMouseEvent")
+        .map(|(_, _, params)| params["type"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(kinds, ["mousePressed", "mouseReleased"]);
 }
 
 #[tokio::test]
@@ -257,6 +306,34 @@ async fn an_engine_without_child_sessions_gets_the_typed_update_limit() {
     assert!(
         cdp.calls().is_empty(),
         "nothing reaches an engine that would drop it"
+    );
+}
+
+#[tokio::test]
+async fn an_engine_without_forwarded_events_refuses_event_tools_before_sending() {
+    // Child sessions announced, CDP event forwarding not: every tool that waits on an event
+    // (the network log, a response body, an intercepted drag) would hang on an engine that
+    // drops them, so each is refused with the typed gate before a line is sent.
+    let cdp = FakeCdp::start_in_sessions("events-old-engine", |_, _, _| Reply::Ok(json!({})));
+    cdp.set_features(&[FEATURE_CDP_SESSIONS]);
+    let gate = Some(BrowserError::AutomationUnsupported(
+        AutomationLimit::EngineUpdateRequired,
+    ));
+    assert!(!frames_supported(&cdp.tab));
+    assert_eq!(network_list(&cdp.tab, None, false).await.err(), gate);
+    assert_eq!(network_body(&cdp.tab, "r1", None).await.err(), gate);
+    let (from, to) = (
+        DragEnd::Point { x: 1.0, y: 1.0 },
+        DragEnd::Point { x: 2.0, y: 2.0 },
+    );
+    assert_eq!(drag(&cdp.tab, &from, &to).await.err(), gate);
+    assert!(cdp.calls().is_empty(), "{:?}", cdp.calls());
+    // Every surface gets the code and the typed reason, never a generic error.
+    let ipc = crate::ipc::error::IpcError::from(gate.expect("refused"));
+    assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+    assert_eq!(
+        ipc.details,
+        Some(json!({ "reason": "engine_update_required" }))
     );
 }
 
@@ -501,4 +578,333 @@ fn text_mode_refs_of_an_entered_frame_carry_its_key() {
         prefix_text_refs(text, "f2"),
         "Heading\n[f2:d.4] button \"Pay\"\n[frame]"
     );
+}
+
+// --------------------------------------------------------------------------------------------
+// T17 (IS-5): the automation matrix - pipe op x engine. Every cell commits or answers one typed
+// refusal (T11's `AutomationLimit` tokens); a typed refusal is the correct answer for a gap,
+// never a failure. Columns driven here against the stand-in engine: a current CEF engine
+// (commits), an engine that predates the CDP features (`engine_update_required`), and the
+// system webview (`system_webview`, JS-eval only). The macOS/Windows GUI-host cells are T18's;
+// the filled table lives in `.omo/evidence/browser-engine-automation/automation-matrix.md`.
+//
+// list and lease resolve on the authority surface, not the engine, so their per-engine evidence
+// is the admission/lease tests in `service.rs` (`explicit_tab_lease_admission_needs_no_grant_
+// and_takes_no_lease`, `explicit_lease_release_and_busy_claim_are_typed_refusals`); the matrix
+// doc names them. navigate/read are JS-eval ops: they commit on both engine families
+// (`page::eval` / `cef_backend::eval` -> `Runtime.evaluate`, webview eval on a system tab), so
+// their evidence here is the same `Runtime.evaluate` commit eval proves, and their per-engine
+// grant checks are T6's (`browser::agent::service` read-grant tests).
+// --------------------------------------------------------------------------------------------
+
+mod matrix {
+    use futures_util::FutureExt;
+
+    use super::super::super::page;
+    use super::*;
+    use crate::ipc::error::IpcError;
+
+    /// One matrix cell's verdict: the op commits on this engine, or answers the typed refusal
+    /// `reason` (an `AutomationLimit` token). Used as an expectation only - the assertions
+    /// re-derive the actual verdict from the engine every time.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Cell {
+        Commits,
+        Refused(AutomationLimit),
+    }
+
+    /// A cell is answered with its typed refusal: the IPC error is UNSUPPORTED and its
+    /// `details.reason` is exactly the T11 token, never a generic error or a free-text reason.
+    fn assert_typed_refusal(result: Result<(), BrowserError>, cell: Cell) {
+        let Cell::Refused(limit) = cell else {
+            panic!("expected a committing cell, got {result:?}");
+        };
+        let Err(error) = result else {
+            panic!(
+                "expected the typed refusal {}, got {result:?}",
+                limit.as_token()
+            );
+        };
+        let BrowserError::AutomationUnsupported(actual) = error else {
+            panic!(
+                "expected AutomationUnsupported({}), got {error:?}",
+                limit.as_token()
+            );
+        };
+        assert_eq!(actual, limit);
+        let ipc = IpcError::from(error);
+        assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+        assert_eq!(ipc.details, Some(json!({ "reason": limit.as_token() })));
+    }
+
+    /// The stand-in answers every CDP call an engine op needs: the isolated world, a minimal
+    /// observe page with one button, the point of that button, and the network log off.
+    /// `name` must be unique per test: engine state is process wide, so two tests sharing one
+    /// stand-in would record into, re-feature and tear down each other's tab.
+    fn matrix_engine(name: &str) -> FakeCdp {
+        let cdp = FakeCdp::start(name, |method, params| {
+            if let Some(reply) = world(method, 42) {
+                return reply;
+            }
+            match method {
+                "Runtime.evaluate" => match op_of(params) {
+                    "observe" => evaluated(json!({
+                        "ok": true, "url": "https://a.test/", "title": "A", "doc": "d",
+                        "elements": [{ "reference": "d.1", "role": "button", "name": "Save", "tagName": "button" }],
+                        "frames": [], "text": "button\nbutton\nSave"
+                    })),
+                    "point" => evaluated(json!({ "ok": true, "point": { "x": 12.0, "y": 34.0 } })),
+                    _ => evaluated(json!({ "ok": true })),
+                },
+                _ => Reply::Ok(json!({})),
+            }
+        });
+        // Every row here is about a tab on screen (a hidden tab's gates have their own tests).
+        assert!(crate::browser::cef_engine::set_visible(&cdp.tab, true));
+        cdp
+    }
+
+    /// The typed refusal each gated op owes on its gap cell, looked up by name so a renamed
+    /// limit fails to compile here, not silently in the doc.
+    const GATED_CELLS: &[(&str, Cell)] = &[
+        ("drag", Cell::Refused(AutomationLimit::SystemWebview)),
+        (
+            "viewport_set",
+            Cell::Refused(AutomationLimit::SystemWebview),
+        ),
+        (
+            "viewport_reset",
+            Cell::Refused(AutomationLimit::SystemWebview),
+        ),
+        (
+            "network_list",
+            Cell::Refused(AutomationLimit::SystemWebview),
+        ),
+        (
+            "network_body",
+            Cell::Refused(AutomationLimit::SystemWebview),
+        ),
+    ];
+
+    /// Every gate the T11 audit names is a real, distinct AutomationLimit: the system-webview
+    /// column refuses with `system_webview`, the old-engine column with `engine_update_required`,
+    /// and the doc's tokens are exactly `AutomationLimit::as_token`'s output.
+    #[test]
+    fn the_typed_refusal_set_is_the_t11_token_set() {
+        for (op, cell) in GATED_CELLS {
+            let Cell::Refused(limit) = cell else {
+                panic!("{op} is a gap cell");
+            };
+            assert_eq!(
+                AutomationLimit::from_token(limit.as_token()),
+                Some(*limit),
+                "{op}"
+            );
+        }
+        assert_eq!(
+            AutomationLimit::EngineUpdateRequired.as_token(),
+            "engine_update_required"
+        );
+        assert_eq!(AutomationLimit::SystemWebview.as_token(), "system_webview");
+        // The full T11 set: the doc may name no other token, and each token round-trips.
+        let all = [
+            AutomationLimit::FrameUnsupported,
+            AutomationLimit::FrameGrantRequired,
+            AutomationLimit::EngineUpdateRequired,
+            AutomationLimit::SystemWebview,
+            AutomationLimit::FrameGone,
+            AutomationLimit::TabHidden,
+        ];
+        assert_eq!(GATED_CELLS.len(), 5);
+        for limit in all {
+            assert!(AutomationLimit::from_token(limit.as_token()).is_some());
+        }
+    }
+
+    /// CEF column, every op row the engine serves: eval commits (observe/act/eval/read/wait all
+    /// ride the same `Runtime.evaluate` commit), observe enters the page, an act on its ref
+    /// dispatches trusted input, and viewport emulation sets and resets. On a current engine no
+    /// op answers `engine_update_required`.
+    #[tokio::test]
+    async fn a_current_cef_engine_commits_every_engine_served_row() {
+        let cdp = matrix_engine("matrix-current");
+        assert!(frames_supported(&cdp.tab), "a current engine stands in");
+
+        // The eval row: one `Runtime.evaluate` commits and its value parses, the exact path
+        // eval/read (page-side) and the observe/act scripts all ride.
+        let observed = observe_frames(&cdp.tab, 10, None)
+            .await
+            .expect("observe commits");
+        assert!(observed.frames.is_empty());
+        let click = BrowserAutomationAction::Click {
+            reference: "d.1".into(),
+        };
+        // A ref-addressed click resolves its point and dispatches trusted mouse input to the
+        // tab's own session - the commit T4 pins for CEF on click/fill/key alike.
+        crate::browser::agent::cef_backend::act_element(&cdp.tab, &click, "button\nbutton\nSave")
+            .await
+            .expect("act commits on a current engine");
+        assert!(cdp
+            .methods()
+            .iter()
+            .any(|method| method == "Input.dispatchMouseEvent"));
+        let evaluations = cdp.expressions();
+        assert!(!evaluations.is_empty(), "eval commits on the engine");
+
+        // The viewport rows: set and reset both commit, and nothing was refused.
+        let viewport = ViewportOverride {
+            width: 1280,
+            height: 800,
+            device_scale_factor: None,
+            mobile: false,
+            touch: false,
+            user_agent: None,
+        };
+        viewport_set(&cdp.tab, &viewport)
+            .await
+            .expect("viewport_set commits");
+        viewport_reset(&cdp.tab)
+            .await
+            .expect("viewport_reset commits");
+
+        // The network rows commit on a current engine (events are forwarded).
+        let listing = network_list(&cdp.tab, None, false)
+            .await
+            .expect("network_list commits");
+        assert!(listing.started_now);
+        assert!(cdp
+            .methods()
+            .iter()
+            .any(|method| method == "Network.enable"));
+    }
+
+    /// Old-engine column: an engine without forwarded CDP events owes the typed
+    /// `engine_update_required` on every gated row, before a single line is sent - the rows
+    /// that wait on an event would otherwise hang. Viewport needs no event, so it still
+    /// commits (T11's audit row).
+    #[tokio::test]
+    async fn an_old_engine_answers_its_gap_rows_with_engine_update_required() {
+        let cdp = matrix_engine("matrix-old");
+        cdp.set_features(&[FEATURE_CDP_SESSIONS]);
+        let cell = Cell::Refused(AutomationLimit::EngineUpdateRequired);
+
+        assert_typed_refusal(network_list(&cdp.tab, None, false).await.map(|_| ()), cell);
+        assert_typed_refusal(network_body(&cdp.tab, "r1", None).await.map(|_| ()), cell);
+        let (from, to) = (
+            DragEnd::Point { x: 1.0, y: 1.0 },
+            DragEnd::Point { x: 2.0, y: 2.0 },
+        );
+        assert_typed_refusal(drag(&cdp.tab, &from, &to).await.map(|_| ()), cell);
+        assert!(
+            cdp.calls().is_empty(),
+            "no gated row reaches an engine that would drop it: {:?}",
+            cdp.calls()
+        );
+
+        // The ungated rows still commit on the same engine: eval needs no feature, and
+        // viewport emulation rides plain DevTools calls.
+        let viewport = ViewportOverride {
+            width: 800,
+            height: 600,
+            device_scale_factor: None,
+            mobile: false,
+            touch: false,
+            user_agent: None,
+        };
+        viewport_set(&cdp.tab, &viewport)
+            .await
+            .expect("viewport_set commits without forwarded events");
+        assert!(cdp
+            .methods()
+            .iter()
+            .any(|method| method == "Emulation.setDeviceMetricsOverride"));
+    }
+
+    /// System-webview column: a tab the engine does not serve has no DevTools pipe, so each
+    /// CDP-only row answers the typed `system_webview` refusal on the first poll
+    /// (`now_or_never` - no engine call, no timeout to wait out) and the eval-riding rows
+    /// (eval/read/navigate/wait) commit through the webview's own evaluate.
+    #[test]
+    fn a_system_webview_answers_its_gap_rows_with_system_webview_without_waiting() {
+        let tab = "matrix-system-webview-tab";
+        assert!(!page::is_engine_tab(tab));
+        let cell = Cell::Refused(AutomationLimit::SystemWebview);
+        let point = |x| DragEnd::Point { x, y: 1.0 };
+
+        assert_eq!(
+            page::drag(tab, &point(1.0), &point(2.0))
+                .now_or_never()
+                .map(|result| result.map_err(|_| ())),
+            Some(Err(()))
+        );
+        assert_typed_refusal(
+            page::drag(tab, &point(1.0), &point(2.0))
+                .now_or_never()
+                .expect("drag resolves on the first poll"),
+            cell,
+        );
+        let viewport = ViewportOverride {
+            width: 390,
+            height: 844,
+            device_scale_factor: None,
+            mobile: true,
+            touch: true,
+            user_agent: None,
+        };
+        assert_typed_refusal(
+            page::viewport_set(tab, &viewport)
+                .now_or_never()
+                .expect("viewport_set resolves on the first poll"),
+            cell,
+        );
+        assert_typed_refusal(
+            page::viewport_reset(tab)
+                .now_or_never()
+                .expect("viewport_reset resolves on the first poll"),
+            cell,
+        );
+        for result in [
+            page::network_list(tab, None, false)
+                .now_or_never()
+                .expect("network_list resolves on the first poll")
+                .map(|_| ()),
+            page::network_body(tab, "r1", None)
+                .now_or_never()
+                .expect("network_body resolves on the first poll")
+                .map(|_| ()),
+        ] {
+            assert_typed_refusal(result, cell);
+        }
+    }
+
+    /// No cell of the matrix may answer a generic error where a gap exists: the refusal path
+    /// of every gated row serializes to UNSUPPORTED with a token from the T11 set, and
+    /// `AutomationLimit::from_details` reads it back - the contract the CLI and MCP print.
+    #[test]
+    fn every_gap_cell_serializes_to_unsupported_with_its_typed_reason() {
+        for limit in [
+            AutomationLimit::EngineUpdateRequired,
+            AutomationLimit::SystemWebview,
+            AutomationLimit::TabHidden,
+            AutomationLimit::FrameUnsupported,
+            AutomationLimit::FrameGrantRequired,
+            AutomationLimit::FrameGone,
+            AutomationLimit::UiThreadBusy,
+            AutomationLimit::InputUnconfirmed,
+        ] {
+            let ipc = IpcError::from(BrowserError::AutomationUnsupported(limit));
+            assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+            assert_eq!(
+                AutomationLimit::from_details(ipc.details.as_ref()),
+                Some(limit),
+                "{}",
+                limit.as_token()
+            );
+            let annotated = AutomationLimit::annotate("Unsupported".into(), ipc.details.as_ref());
+            assert!(
+                annotated.ends_with(&format!("(reason: {})", limit.as_token())),
+                "{annotated}"
+            );
+        }
+    }
 }

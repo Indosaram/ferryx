@@ -17,7 +17,7 @@
 // (`closeBrowser`, toasts, tab activation) so they stay mockable and order-explicit.
 
 import type { BrowserSessionCreatedPayload } from "./browserTauri";
-import type { BrowserPaneContent, LayoutState } from "./types";
+import { worktreeIdentity, type BrowserPaneContent, type BrowserTab, type LayoutState, type Worktree } from "./types";
 import type {
   BrowserStore,
   BrowserStoreTab,
@@ -39,7 +39,8 @@ export type OpenBrowserInWorktreeSplitInput = {
   readonly url?: string;
   readonly title?: string | null;
   readonly workspaceId: string;
-  readonly worktreePath: string;
+  /** Absent for a layout that has no worktree: the tab is listed without a worktree tag. */
+  readonly worktreePath?: string;
   readonly worktreeLabel?: string;
   /** The layout tab that owns the split the leaf lives in. */
   readonly tabId: string;
@@ -47,6 +48,8 @@ export type OpenBrowserInWorktreeSplitInput = {
   /** A CLI/agent-spawned session keeps the agent badge in Maho. */
   readonly agentControlled?: boolean;
   readonly spaceId?: string;
+  readonly profileId?: string;
+  readonly engine?: BrowserTab["engine"];
 };
 
 /** The store a bridge call works on; defaults to the global singleton at the call site. */
@@ -69,12 +72,18 @@ export function openBrowserInWorktreeSplit(
     spaceId: input.spaceId,
     url: input.url,
     title: input.title ?? undefined,
-    worktreeTag: {
-      workspaceId: input.workspaceId,
-      worktreePath: input.worktreePath,
-      ...(input.worktreeLabel ? { label: input.worktreeLabel } : {}),
-    },
+    ...(input.worktreePath
+      ? {
+          worktreeTag: {
+            workspaceId: input.workspaceId,
+            worktreePath: input.worktreePath,
+            ...(input.worktreeLabel ? { label: input.worktreeLabel } : {}),
+          },
+        }
+      : {}),
     ...(input.agentControlled === undefined ? {} : { agentControlled: input.agentControlled }),
+    ...(input.profileId ? { profileId: input.profileId } : {}),
+    ...(input.engine ? { engine: input.engine } : {}),
   });
   if (!upsert.ok) return { ok: false, error: upsert.error };
 
@@ -85,6 +94,37 @@ export function openBrowserInWorktreeSplit(
   });
   if (!attached.ok) return { ok: false, error: attached.error };
   return { ok: true, tab: upsert.value, attachment: attached.value };
+}
+
+/**
+ * Lists a browser tab the worktree layout just opened in Browser mode. Every path that opens one
+ * (empty-state and tab-strip New Browser Tab, chords, links, duplicate, port, popup) goes through
+ * the workspace store's `createBrowserTab`, which calls this once the tab is in the layout.
+ * The tag names the worktree's managed id, else its explicit owner (an SSH root), else the
+ * project the layout belongs to: the project's own checkout has neither of the first two, and a
+ * tab opened there used to be dropped here, so it never showed in Browser mode.
+ * A standalone browser tab has no pane leaves, so the attachment names the tab itself and
+ * `resolveBrowserTabSwitch` and `detachAllForWorkspace` still find it.
+ */
+export function registerWorktreeBrowserTab(
+  input: { readonly tab: BrowserTab; readonly worktree: Worktree | undefined; readonly workspaceId: string },
+  store: BridgeStore,
+): ReturnType<typeof openBrowserInWorktreeSplit> {
+  const { tab, worktree } = input;
+  const identity = worktree ? worktreeIdentity(worktree) : null;
+  const worktreeLabel = identity?.slug ?? tab.worktreeLabel;
+  return openBrowserInWorktreeSplit({
+    browserId: tab.browserId,
+    url: tab.url,
+    title: tab.title ?? null,
+    workspaceId: identity?.wsId ?? worktree?.workspaceId ?? input.workspaceId,
+    worktreePath: tab.worktreePath ?? worktree?.path,
+    ...(worktreeLabel ? { worktreeLabel } : {}),
+    tabId: tab.id,
+    leafId: "root",
+    profileId: tab.profileId,
+    engine: tab.engine,
+  }, store);
 }
 
 /**

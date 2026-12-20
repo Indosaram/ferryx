@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { loadBrowserSettings, resolveSupportedBrowserProfileId, setChromiumEngineAvailable } from "./browserSettings";
+import { loadBrowserSettings, resolveSupportedBrowserProfileId, setChromiumEngineAvailable, type BrowserSettingsState } from "./browserSettings";
 import { openClearingLayoutFailure } from "../state/browserSessionFailures";
 import type {
   BrowserActOutcome,
@@ -90,11 +90,15 @@ export interface DownloadRecord {
 export type BrowserShortcutAction =
   | "focus-address"
   | "bookmark-page"
+  | "show-history"
+  | "pick-element"
+  | "search-suggestions"
   | "reload"
   | "reload-hard"
   | "back"
   | "forward"
   | "find"
+  | "reader-toggle"
   | "zoom-in"
   | "zoom-out"
   | "zoom-reset"
@@ -203,6 +207,8 @@ export type BrowserDesignSnapshot = {
   outer_html?: string;
   css?: string;
   dom_elements: BrowserDesignDomElement[];
+  /** The picked element's ref in a Chromium tab's observe store (what `browser observe` calls it). */
+  element_ref?: string;
 };
 export type DesignFeedbackDelivery = { pngPath: string; prompt: string; bytesWritten: number };
 export type DesignFeedbackTarget = { sessionId: string; label: string; workspaceId: string };
@@ -293,16 +299,39 @@ export function isSupersededBrowserClose(payload: BrowserCloseRequestedPayload):
   return known !== undefined && known > payload.sessionSequence;
 }
 
-export async function createBrowser(request: CreateBrowserRequest): Promise<BrowserState> {
+/**
+ * The profile a new tab opens with. A named profile on macOS needs the Chromium engine, which a
+ * release build installs from its bundle on the first status read: a create that would drop the
+ * profile first reads that status, so a tab restored before the startup sync keeps its profile.
+ */
+async function resolveCreateProfileId(requested: string | null | undefined, settings: BrowserSettingsState): Promise<string> {
+  const profile = resolveSupportedBrowserProfileId(requested, settings);
+  if (profile === (requested?.trim() || settings.defaultProfileId)) return profile;
+  await syncChromiumEngineAvailability();
+  return resolveSupportedBrowserProfileId(requested, settings);
+}
+
+/**
+ * A create request with the profile and zoom a new session gets: the request's own, else the
+ * store tab's, its Space's, then the settings default.
+ */
+export async function resolveCreateRequest<T extends CreateBrowserRequest>(request: T): Promise<T & { profile: string; zoomFactor: number }> {
   const settings = loadBrowserSettings();
   const { browserStore } = await import("../state/browserStore");
   const state = browserStore.getState();
   const tab = request.browserId ? state.tabs[request.browserId] : undefined;
-  const profile = resolveSupportedBrowserProfileId(request.profile ?? tab?.profileId ?? state.spaces[tab?.spaceId ?? state.activeSpaceId]?.profileId ?? settings.defaultProfileId, settings);
+  const profile = await resolveCreateProfileId(request.profile ?? tab?.profileId ?? state.spaces[tab?.spaceId ?? state.activeSpaceId]?.profileId ?? settings.defaultProfileId, settings);
   const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
-  return trackCreate(request.browserId, () => invoke<BrowserState>("cmd_browser_create", {
-    request: { ...request, profile, zoomFactor },
-  }));
+  return { ...request, profile, zoomFactor };
+}
+
+export async function createBrowser(request: CreateBrowserRequest): Promise<BrowserState> {
+  // Tracked from the first await, so a close arriving while the profile resolves waits for it.
+  return trackCreate(request.browserId, async () => {
+    return invoke<BrowserState>("cmd_browser_create", {
+      request: await resolveCreateRequest(request),
+    });
+  });
 }
 
 export async function ensureBrowser(request: CreateBrowserRequest & { browserId: string }): Promise<BrowserState> {
@@ -732,6 +761,24 @@ export async function listBrowsers(): Promise<BrowserSessionSummary[]> {
   return invoke<BrowserSessionSummary[]>("cmd_browser_list");
 }
 
+/** A tab the UI holds without a session, as the host lists it and a lease recreates it. */
+export type SuspendedBrowser = CreateBrowserRequest & {
+  browserId: string;
+  title?: string;
+};
+
+/** Replaces the host's list of tabs without a session (`ferryx browser list` shows them). */
+export async function setSuspendedBrowsers(tabs: SuspendedBrowser[]): Promise<void> {
+  return invoke<void>("cmd_browser_set_suspended", { tabs });
+}
+
+export const BROWSER_SESSION_RESUMED_EVENT = "browser_session_resumed";
+
+/** The host created the session of a suspended tab (a controller leased it). */
+export function onBrowserSessionResumed(listener: (payload: { browserId: string }) => void): Promise<UnlistenFn> {
+  return listen<{ browserId: string }>(BROWSER_SESSION_RESUMED_EVENT, (event) => listener(event.payload));
+}
+
 /**
  * The on-demand Chromium engine: "unsupported" on platforms without a build. `inactive` names
  * why an installed engine cannot run in this session ("wayland-session": a native Wayland
@@ -762,6 +809,28 @@ export async function installBrowserEngine(): Promise<BrowserEngineStatus> {
   return invoke<BrowserEngineStatus>("cmd_browser_engine_install");
 }
 
+/**
+ * Installs the engine staged inside the app's resources (release bundles), without a download.
+ * A bundle without the payload, or one whose payload fails verification, reports `notInstalled`;
+ * the caller then offers the on-demand `installBrowserEngine`, which stays the upgrade channel.
+ */
+export async function installBundledBrowserEngine(): Promise<BrowserEngineStatus> {
+  return invoke<BrowserEngineStatus>("cmd_browser_engine_install_bundled");
+}
+
+/**
+ * The install path every UI install surface uses: try the engine staged inside the app's
+ * resources first, so a clean machine's first run needs no download, and only when that reports
+ * `notInstalled` (no payload in this build, or its payload failed verification) fall back to the
+ * on-demand download, which stays the upgrade channel. An engine already active is reported
+ * `installed` by the bundled command without a reinstall, so this never installs twice.
+ */
+export async function installBrowserEngineBundledFirst(): Promise<BrowserEngineStatus> {
+  const bundled = await installBundledBrowserEngine().catch(() => ({ state: "notInstalled" }) as BrowserEngineStatus);
+  if (bundled.state !== "notInstalled") return bundled;
+  return installBrowserEngine();
+}
+
 export async function removeBrowserEngine(): Promise<BrowserEngineStatus> {
   return invoke<BrowserEngineStatus>("cmd_browser_engine_remove");
 }
@@ -769,6 +838,14 @@ export async function removeBrowserEngine(): Promise<BrowserEngineStatus> {
 /** Makes the previously installed engine active again. */
 export async function rollbackBrowserEngine(): Promise<BrowserEngineStatus> {
   return invoke<BrowserEngineStatus>("cmd_browser_engine_rollback");
+}
+
+/** What the on-demand manifest offers: `latest` is its engine version, `available` whether it differs from the active one. */
+export type BrowserEngineUpdateCheck = { latest: string; available: boolean };
+
+/** Reads the signed on-demand manifest (the upgrade channel beside the bundled engine). The only engine call that reaches the network without installing. */
+export async function checkBrowserEngineUpdate(): Promise<BrowserEngineUpdateCheck> {
+  return invoke<BrowserEngineUpdateCheck>("cmd_browser_engine_check_update");
 }
 
 /**
@@ -984,13 +1061,16 @@ export async function createPopupBrowser(
   request: CreateBrowserRequest,
   opener: BrowserOpenerLink,
 ): Promise<BrowserState> {
-  const settings = loadBrowserSettings();
-  const profile = resolveSupportedBrowserProfileId(request.profile ?? settings.defaultProfileId, settings);
-  const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
-  return trackCreate(request.browserId, () => invoke<BrowserState>("cmd_browser_create", {
-    request: { ...request, profile, zoomFactor },
-    opener,
-  }));
+  // Tracked from the first await, so a close arriving while the profile resolves waits for it.
+  return trackCreate(request.browserId, async () => {
+    const settings = loadBrowserSettings();
+    const profile = await resolveCreateProfileId(request.profile ?? settings.defaultProfileId, settings);
+    const zoomFactor = request.zoomFactor ?? settings.defaultZoom / 100;
+    return invoke<BrowserState>("cmd_browser_create", {
+      request: { ...request, profile, zoomFactor },
+      opener,
+    });
+  });
 }
 
 /** The id of the browser tab showing `browserId`, so a host close request can close it. */

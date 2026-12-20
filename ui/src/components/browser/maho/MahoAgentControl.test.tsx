@@ -71,7 +71,7 @@ function overview(pending: BrowserAgentApproval[] = []): BrowserAgentOverview {
   return {
     settings: { requirePairing: true },
     pending,
-    controllers: [{ id: controllerId, label: "qa-agent", revoked: false, grants: [] }],
+    controllers: [{ id: controllerId, label: "qa-agent", revoked: false, live: true, grants: [] }],
   };
 }
 
@@ -213,6 +213,59 @@ describe("useBrowserAgentActivity surfaces", () => {
     expect(view.getByTestId("maho-agent-controlled-banner")).toBeInTheDocument();
   });
 
+  it("shows a pending request its change event never delivered", async () => {
+    // F3 r3b todo 76: the hook seeded with an empty overview, the request was added
+    // afterwards and its change event never reached the listener (a webview (re)load raced
+    // the emit). Any later wake-up re-reads the authoritative overview, so the row renders
+    // even though the event payload was stale.
+    const store = makeStore();
+    addTab(store, "docs", { title: "Docs" });
+    const view = await mountSurfaces(store, "docs");
+    expect(view.queryByTestId("maho-agent-task-approval")).toBeNull();
+
+    const request: BrowserAgentApproval = {
+      id: "a9",
+      kind: "originGrant",
+      controller: controllerId,
+      origin: "https://docs.example.com",
+      scopes: ["read"],
+      expiresInMs: 60_000,
+    };
+    host.overview = overview([request]);
+    await act(async () => {
+      // A bare wake-up: the event the request rode in on never arrived, so its payload is
+      // not what the row can come from.
+      host.approvalsHandler?.([]);
+    });
+    expect((await view.findAllByTestId("maho-agent-task-approval")).length).toBe(1);
+  });
+
+  it("drops a row whose request the backend no longer holds", async () => {
+    // The other direction of the same contract: the request expired or was answered
+    // elsewhere, its removal event was lost, and this wake-up still carries the stale
+    // payload. A surface that trusts the payload keeps the row; the overview re-read
+    // clears it.
+    const request: BrowserAgentApproval = {
+      id: "a10",
+      kind: "originGrant",
+      controller: controllerId,
+      origin: "https://docs.example.com",
+      scopes: ["read"],
+      expiresInMs: 60_000,
+    };
+    host.overview = overview([request]);
+    const store = makeStore();
+    addTab(store, "docs", { title: "Docs" });
+    const view = await mountSurfaces(store, "docs");
+    expect((await view.findAllByTestId("maho-agent-task-approval")).length).toBe(1);
+
+    host.overview = overview([]);
+    await act(async () => {
+      host.approvalsHandler?.([request]);
+    });
+    await vi.waitFor(() => expect(view.queryByTestId("maho-agent-task-approval")).toBeNull());
+  });
+
   it("focuses a controlled tab from the Agent Tasks section", async () => {
     const store = makeStore();
     addTab(store, "docs", { title: "Docs", agentControlled: true });
@@ -301,11 +354,12 @@ describe("pending approvals in the section", () => {
     // The resolved request leaves the list before the next event arrives.
     await vi.waitFor(() => expect(view.queryByTestId("maho-agent-task-approval")).toBeNull());
 
-    act(() =>
-      host.approvalsHandler?.([
-        { id: "a2", kind: "pairController", controller: controllerId, label: "qa-agent", expiresInMs: 60_000 },
-      ]),
-    );
+    host.overview = overview([
+      { id: "a2", kind: "pairController", controller: controllerId, label: "qa-agent", expiresInMs: 60_000 },
+    ]);
+    await act(async () => {
+      host.approvalsHandler?.([]);
+    });
     const second = await view.findByText(/Allow "qa-agent" to control the browser/);
     const row = second.closest("[data-testid='maho-agent-task-approval']");
     expect(row).not.toBeNull();
@@ -539,6 +593,29 @@ describe("task lifecycle", () => {
     const banner = await view.findByTestId("maho-agent-controlled-banner");
     await vi.waitFor(() => expect(banner).toHaveAttribute("data-state", "disconnected"));
     expect(view.getByTestId("maho-agent-banner-state")).toHaveTextContent("Disconnected");
+  });
+
+  // F3 r2 todo 68: a controller whose process exited is still paired and not revoked, but it
+  // acts on nothing; a tab another controller leases is still being acted on.
+  it("says Disconnected for a paired controller whose process exited unless a lease backs the tab", async () => {
+    const store = makeStore();
+    addTab(store, "docs", { title: "Docs", agentControlled: true });
+    const exited = { id: controllerId, label: "qa-agent", revoked: false, live: false, grants: [] };
+    host.overview = { settings: { requirePairing: true }, pending: [], controllers: [exited] };
+    const view = await mountSurfaces(store, "docs");
+
+    const banner = await view.findByTestId("maho-agent-controlled-banner");
+    await vi.waitFor(() => expect(banner).toHaveAttribute("data-state", "disconnected"));
+
+    // The same controller acts again from a one-shot command: its lease backs the tab.
+    host.overview = {
+      settings: { requirePairing: true },
+      pending: [],
+      controllers: [exited],
+      leases: [{ browserId: "docs", controllerId, expiresInMs: 9000 }],
+    };
+    act(() => host.approvalsHandler?.([]));
+    await vi.waitFor(() => expect(banner).toHaveAttribute("data-state", "acting"));
   });
 
   it("turns the chip into a strip: glyph and kill switch only", async () => {

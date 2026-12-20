@@ -92,13 +92,14 @@ describe("AppearanceSection T3Code themes", () => {
     expect(loadAppearanceSettings().legacyCssDropped).not.toBe(true);
   });
   it("installs from the real store, passes Active/Installed badges, exports T3 and resets", async () => {
+    saveAppearanceSettings({ customThemes: [theme("grove", "Grove")], activeCustomThemeId: "grove" });
     render(<AppearanceSection />);
     fireEvent.click(screen.getByRole("button", { name: "Browse" }));
     await screen.findByText("Sample");
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
     expect(loadAppearanceSettings().activeCustomThemeId).toBe("sample");
     expect(screen.getByText("Active", { exact: true })).toBeTruthy();
-    expect(screen.getByText("Installed", { exact: true })).toBeTruthy();
+    expect(screen.getByText("Installed and activated Sample.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Export as T3 Code JSON" }));
     expect(services.save).toHaveBeenCalledTimes(1);
     const [filename, text] = services.save.mock.calls[0];

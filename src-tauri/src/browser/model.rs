@@ -120,7 +120,9 @@ pub struct ImportBrowserCookiesResult {
     pub imported_count: usize,
 }
 
-/// Which engine draws a browser tab.
+/// Which engine draws a browser tab. New tabs ask for Chromium (`ipc::browser::requested_engine`);
+/// `System` stays the `Default` because it is what a record written before this field existed
+/// was drawn by, and what a session is registered with until its engine opens it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BrowserEngine {
@@ -193,10 +195,65 @@ pub struct BrowserSessionSummary {
     /// The tab's page zoom (1.0 = 100%); `ferryx browser list` prints it.
     #[serde(default = "default_zoom_factor")]
     pub zoom_factor: f64,
+    /// A tab the app restored (or the user unloaded) whose engine session does not exist yet.
+    /// It is listed so a controller can lease it; the lease creates its session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
 }
 
 fn default_zoom_factor() -> f64 {
     1.0
+}
+
+/// A tab the UI holds without an engine session (restored off screen at launch, or unloaded),
+/// as the UI reports it so `ferryx browser list` shows it and a lease can create its session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuspendedBrowser {
+    pub browser_id: String,
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub profile: Option<BrowserProfileId>,
+    #[serde(default)]
+    pub zoom_factor: Option<f64>,
+}
+
+impl SuspendedBrowser {
+    pub fn summary(&self) -> BrowserSessionSummary {
+        BrowserSessionSummary {
+            browser_id: self.browser_id.clone(),
+            webview_label: String::new(),
+            workspace_id: self.workspace_id.clone(),
+            profile_id: self.profile.clone().unwrap_or(BrowserProfileId::Default),
+            url: self.url.clone(),
+            title: self.title.clone(),
+            visible: false,
+            // `ipc::browser::list_tabs` lists the engine its create would open it on.
+            engine: BrowserEngine::default(),
+            zoom_factor: self.zoom_factor.unwrap_or_else(default_zoom_factor),
+            suspended: true,
+        }
+    }
+
+    /// The create that brings the tab back on its own id, hidden, as the UI's restore does.
+    pub fn create_request(&self) -> CreateBrowserRequest {
+        CreateBrowserRequest {
+            browser_id: Some(self.browser_id.clone()),
+            workspace_id: self.workspace_id.clone(),
+            worktree_path: self.worktree_path.clone(),
+            url: self.url.clone(),
+            profile: self.profile.clone(),
+            zoom_factor: self.zoom_factor,
+            bounds: None,
+            visible: Some(false),
+        }
+    }
 }
 
 impl From<&BrowserState> for BrowserSessionSummary {
@@ -211,6 +268,7 @@ impl From<&BrowserState> for BrowserSessionSummary {
             visible: state.visible,
             engine: state.engine,
             zoom_factor: state.zoom_factor,
+            suspended: false,
         }
     }
 }
