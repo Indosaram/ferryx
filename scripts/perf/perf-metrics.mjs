@@ -18,6 +18,34 @@ export const METRICS = Object.freeze([
   'childForks',
   'childSpawnsLongLived',
 ]);
+/**
+ * The `webview` role (gui scenario): the GUI's WebView helper processes summed into one row. It is
+ * an aggregate of processes the harness neither forked nor fork-watches, so it carries no
+ * wakeups/childForks; `rssBytes` is the largest summed resident set over the window and
+ * `processCount` the most helper processes seen in one sample.
+ */
+export const WEBVIEW_ROLE = 'webview';
+export const WEBVIEW_METRICS = Object.freeze([
+  'cpuPctAvg',
+  'cpuSecPerMiBOut',
+  'threadsMax',
+  'footprintMiBP50',
+  'footprintMiBMax',
+  'rssBytes',
+  'processCount',
+]);
+/**
+ * WebView helper executables per platform. Linux WebKitGTK runs its web content and network
+ * processes as children of the GUI (through bwrap when sandboxed); Windows WebView2 runs one
+ * msedgewebview2.exe browser process under the GUI and its renderers/GPU/utility processes under
+ * that. macOS WKWebView helpers are XPC services owned by launchd, never descendants of the GUI.
+ */
+export const WEBVIEW_PROCESS_NAMES = Object.freeze({
+  linux: Object.freeze(['WebKitWebProcess', 'WebKitNetworkProcess']),
+  win32: Object.freeze(['msedgewebview2.exe']),
+});
+/** The only platform exemption a `webview` role may carry, and only on macOS. */
+export const WEBVIEW_UNSUPPORTED_MACOS = 'macos-xpc';
 export const DEFAULT_MAX_REGRESS_PCT = 5;
 /**
  * Absolute slack per metric for `--compare`: a metric regresses only when it is worse by more than
@@ -182,19 +210,20 @@ export function parsePowershellLine(line) {
   }
   if (!value || typeof value !== 'object') return null;
   const list = (entry) => (entry === null || entry === undefined ? [] : Array.isArray(entry) ? entry : [entry]);
-  if (value.k === 's') {
-    return {
-      kind: 'sample',
-      processes: list(value.p)
-        .filter((entry) => entry && Number.isInteger(entry.Id))
-        .map((entry) => ({
-          pid: entry.Id,
-          cpuSec: Number.isFinite(entry.Cpu) ? entry.Cpu : null,
-          threads: Number.isFinite(entry.Th) ? entry.Th : null,
-          privateBytes: Number.isFinite(entry.Priv) ? entry.Priv : null,
-        })),
-    };
-  }
+  const processes = () => list(value.p)
+    .filter((entry) => entry && Number.isInteger(entry.Id))
+    .map((entry) => ({
+      pid: entry.Id,
+      cpuSec: Number.isFinite(entry.Cpu) ? entry.Cpu : null,
+      threads: Number.isFinite(entry.Th) ? entry.Th : null,
+      privateBytes: Number.isFinite(entry.Priv) ? entry.Priv : null,
+      ...(value.k === 'w' ? { rssBytes: Number.isFinite(entry.Ws) ? entry.Ws : null } : {}),
+    }));
+  if (value.k === 's') return { kind: 'sample', processes: processes() };
+  // The webview stream (`windowsWebviewScript` in perf-gate.mjs): `w` is one sample of every
+  // msedgewebview2 process on the host, `t` the process table used to keep only the GUI's own.
+  if (value.k === 'w') return { kind: 'webview', processes: processes() };
+  if (value.k === 't') return { kind: 'table', rows: parseWindowsProcessTable(JSON.stringify(list(value.t))) };
   return null;
 }
 
@@ -239,6 +268,111 @@ export function descendantsOf(rows, roots) {
     }
   }
   return [...found.values()];
+}
+
+// ---------------------------------------------------------------------------------------------
+// webview helper processes
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * `/proc/<pid>/stat` as a process-table row `{ pid, ppid, comm }`. comm is the text between the
+ * first `(` and the last `)` (it may itself contain both), cut by the kernel to 15 bytes.
+ */
+export function parseLinuxProcRow(pid, text) {
+  const raw = String(text ?? '');
+  const open = raw.indexOf('(');
+  const close = raw.lastIndexOf(')');
+  if (open < 0 || close < open) return null;
+  const ppid = Number(raw.slice(close + 1).trim().split(/\s+/)[1]);
+  return Number.isInteger(pid) && Number.isInteger(ppid) ? { pid, ppid, comm: raw.slice(open + 1, close) } : null;
+}
+
+/** `/proc/<pid>/smaps_rollup` Rss in bytes (the kernel prints kB). */
+export function parseSmapsRollupRss(text) {
+  const match = /^Rss:\s+(\d+)\s+kB/m.exec(String(text ?? ''));
+  return match ? Number(match[1]) * 1024 : null;
+}
+
+/**
+ * True when `comm` names a WebView helper on `platform`. Linux comm is the executable name cut to
+ * 15 bytes (TASK_COMM_LEN - 1), so `WebKitWebProcess` reads `WebKitWebProces`; Windows image
+ * names compare case-insensitively.
+ */
+export function isWebviewProcessName(platform, comm) {
+  const names = WEBVIEW_PROCESS_NAMES[platform] ?? [];
+  const name = String(comm ?? '');
+  if (platform === 'win32') return names.some((candidate) => candidate.toLowerCase() === name.toLowerCase());
+  return names.some((candidate) => candidate === name || (name.length === 15 && candidate.startsWith(name)));
+}
+
+/**
+ * Pids of the WebView helpers that descend from `guiPid` in a process table (`[{ pid, ppid, comm }]`),
+ * sorted. A helper of the same name that belongs to another application (Edge, Teams, another
+ * WebKitGTK app) is not a descendant and is never counted.
+ */
+export function webviewDescendants(platform, rows, guiPid) {
+  return descendantsOf(rows, [guiPid])
+    .filter((row) => isWebviewProcessName(platform, row.comm))
+    .map((row) => row.pid)
+    .sort((a, b) => a - b);
+}
+
+/**
+ * One `webview` sample from the helpers measured at `at`: `perPid` maps pid -> { cpuSec, threads,
+ * footprintBytes, rssBytes } (any field may be null). Each field is the sum over the helpers that
+ * reported it, or null when none did - never 0 for "nothing seen". cpuSec is cumulative through
+ * `tracker` (createSwitchTracker), so a helper that exits keeps the cpu it used in the window.
+ */
+export function aggregateWebviewSample({ at, perPid, tracker }) {
+  const entries = [...perPid].filter(([, value]) => value);
+  const sum = (field) => {
+    const values = entries.map(([, value]) => value[field]).filter(Number.isFinite);
+    return values.length > 0 ? values.reduce((total, value) => total + value, 0) : null;
+  };
+  const cpu = entries.filter(([, value]) => Number.isFinite(value.cpuSec)).map(([pid, value]) => [pid, value.cpuSec]);
+  return {
+    at,
+    cpuSec: cpu.length > 0 ? trackTaskSwitches(tracker, cpu) : null,
+    threads: sum('threads'),
+    footprintBytes: sum('footprintBytes'),
+    rssBytes: sum('rssBytes'),
+    processCount: entries.length > 0 ? entries.length : null,
+  };
+}
+
+/** The `webview` role's metrics (WEBVIEW_METRICS) from its aggregated samples. */
+export function summarizeWebview({ samples = [], outBytes = 0 }) {
+  const base = summarizeRole({ samples, outBytes });
+  const rss = samples.map((sample) => sample.rssBytes).filter(Number.isFinite);
+  const counts = samples.map((sample) => sample.processCount).filter(Number.isFinite);
+  return Object.fromEntries(WEBVIEW_METRICS.map((metric) => {
+    if (metric === 'rssBytes') return [metric, rss.length > 0 ? Math.max(...rss) : null];
+    if (metric === 'processCount') return [metric, counts.length > 0 ? Math.max(...counts) : null];
+    return [metric, base[metric]];
+  }));
+}
+
+/**
+ * The macOS `webview` role: every metric null and an explicit exemption. WKWebView's WebContent,
+ * Networking and GPU helpers are XPC services launched by launchd (ppid 1) and shared across apps;
+ * neither ancestry nor the process group ties them to one GUI, so a number here would be a guess.
+ */
+export function webviewUnsupported() {
+  return {
+    ...Object.fromEntries(WEBVIEW_METRICS.map((metric) => [metric, null])),
+    platformUnsupported: WEBVIEW_UNSUPPORTED_MACOS,
+    detail: 'WKWebView helpers are launchd XPC services, not descendants of the GUI; not attributable',
+  };
+}
+
+/** True when `metrics` is a `webview` role carrying the macOS XPC exemption on a macOS result. */
+export function isWebviewExempt(platform, metrics) {
+  return String(platform ?? '').startsWith('darwin') && metrics?.platformUnsupported === WEBVIEW_UNSUPPORTED_MACOS;
+}
+
+/** Every metric key a role reports. */
+export function metricsFor(role) {
+  return role === WEBVIEW_ROLE ? WEBVIEW_METRICS : METRICS;
 }
 
 /**
@@ -335,14 +469,16 @@ export function summarizeRole({ samples = [], wakeups = null, childForks = null,
 }
 
 /** Metrics a role must report for the run to count; `cpuSecPerMiBOut` only when output was produced. */
-export function requiredMetrics(outBytes) {
-  return METRICS.filter((metric) => metric !== 'cpuSecPerMiBOut' || outBytes > 0);
+export function requiredMetrics(outBytes, role = null) {
+  return metricsFor(role).filter((metric) => metric !== 'cpuSecPerMiBOut' || outBytes > 0);
 }
 
 /**
  * Schema check for result.json: returns a list of problems (empty = valid). Every role must carry
- * every METRICS key (null allowed by the schema) and every required metric must be non-null; a
- * scenario with a daemon must report `tunnelSidecarWrites`.
+ * every key of its metric set (null allowed by the schema) and every required metric must be
+ * non-null; a scenario with a daemon must report `tunnelSidecarWrites`. A gui result must carry a
+ * `webview` role: measured on Linux and Windows, or on macOS the explicit `macos-xpc` exemption,
+ * whose metrics must then all be null (an exempt 0 would be a silent fake).
  */
 export function validateResult(result) {
   const problems = [];
@@ -355,12 +491,25 @@ export function validateResult(result) {
   if (!('tunnelSidecarWrites' in result)) problems.push('missing tunnelSidecarWrites');
   const roles = Object.entries(result.processes ?? {});
   if (roles.length === 0) problems.push('no processes measured');
-  const required = requiredMetrics(result.outBytes ?? 0);
+  if (result.scenario === 'gui' && roles.length > 0 && !(WEBVIEW_ROLE in (result.processes ?? {}))) {
+    problems.push(`processes.${WEBVIEW_ROLE} missing`);
+  }
   for (const [role, metrics] of roles) {
-    for (const metric of METRICS) {
+    if (role === WEBVIEW_ROLE && metrics?.platformUnsupported !== undefined) {
+      if (isWebviewExempt(result.platform, metrics)) {
+        for (const metric of WEBVIEW_METRICS) {
+          if (metrics[metric] !== null) {
+            problems.push(`processes.${role}.${metric} must be null under platformUnsupported (got ${JSON.stringify(metrics[metric])})`);
+          }
+        }
+        continue;
+      }
+      problems.push(`processes.${role}.platformUnsupported ${JSON.stringify(metrics.platformUnsupported)} is not an exemption on ${result.platform}`);
+    }
+    for (const metric of metricsFor(role)) {
       if (!(metric in (metrics ?? {}))) problems.push(`processes.${role}.${metric} missing`);
     }
-    for (const metric of required) {
+    for (const metric of requiredMetrics(result.outBytes ?? 0, role)) {
       if (metrics?.[metric] === null || metrics?.[metric] === undefined) {
         problems.push(`processes.${role}.${metric} is null`);
       }
@@ -372,6 +521,14 @@ export function validateResult(result) {
   return problems;
 }
 
+/**
+ * The validateResult problems that make a finished run unverified (exit 4): a required metric that
+ * is null or missing, a bad sidecar count, no process, or a misused webview exemption.
+ */
+export function blockingProblems(problems) {
+  return problems.filter((problem) => / is null$| missing$|not an integer|no processes|platformUnsupported/.test(problem));
+}
+
 // ---------------------------------------------------------------------------------------------
 // --compare and --gates is
 // ---------------------------------------------------------------------------------------------
@@ -381,11 +538,14 @@ export function validateResult(result) {
  * current value exceeds the baseline by more than `maxRegressPct` percent and by more than its
  * REGRESS_FLOORS slack. Without slack a zero baseline regresses on any positive value. A role or
  * metric the baseline has but the current run lost is a regression too: a gate must not pass by
- * measuring less.
+ * measuring less. The one exception is a macOS `webview` role exempt as `macos-xpc` in the run
+ * and unmeasured in the baseline: it is listed in `skipped`, never judged. A baseline that did
+ * measure it still regresses as missing.
  */
 export function compareResults(current, baseline, maxRegressPct = DEFAULT_MAX_REGRESS_PCT) {
   const regressions = [];
   const checked = [];
+  const skipped = [];
   const limit = 1 + maxRegressPct / 100;
   const judge = (name, metric, before, after) => {
     if (before === null || before === undefined) return;
@@ -399,16 +559,21 @@ export function compareResults(current, baseline, maxRegressPct = DEFAULT_MAX_RE
     const regressed = (before === 0 ? after > 0 : after > before * limit) && after - before > floor;
     if (regressed) regressions.push({ name, baseline: before, current: after, pct, floor, reason: 'regressed' });
   };
+  const baselineWebview = baseline.processes?.[WEBVIEW_ROLE];
+  const webviewExempt = isWebviewExempt(current.platform, current.processes?.[WEBVIEW_ROLE])
+    && !WEBVIEW_METRICS.some((metric) => Number.isFinite(baselineWebview?.[metric]));
+  if (webviewExempt) skipped.push({ name: WEBVIEW_ROLE, reason: `platform-unsupported:${WEBVIEW_UNSUPPORTED_MACOS}` });
   for (const [role, metrics] of Object.entries(baseline.processes ?? {})) {
+    if (role === WEBVIEW_ROLE && webviewExempt) continue;
     const now = current.processes?.[role];
     if (!now) {
       regressions.push({ name: `${role}`, baseline: 'present', current: null, pct: null, reason: 'role-missing-in-current' });
       continue;
     }
-    for (const metric of METRICS) judge(`${role}.${metric}`, metric, metrics?.[metric], now[metric]);
+    for (const metric of metricsFor(role)) judge(`${role}.${metric}`, metric, metrics?.[metric], now[metric]);
   }
   judge('tunnelSidecarWrites', 'tunnelSidecarWrites', baseline.tunnelSidecarWrites, current.tunnelSidecarWrites);
-  return { ok: regressions.length === 0, regressions, checked, maxRegressPct };
+  return { ok: regressions.length === 0, regressions, checked, skipped, maxRegressPct };
 }
 
 /**
@@ -562,8 +727,14 @@ export function renderSummary(result, { comparison = null, gates = null } = {}) 
   lines.push(`| process | ${METRICS.join(' | ')} |`);
   lines.push(`| --- | ${METRICS.map(() => '---').join(' | ')} |`);
   for (const [role, metrics] of Object.entries(result.processes ?? {})) {
-    lines.push(`| ${role} | ${METRICS.map((metric) => (metrics?.[metric] ?? 'null')).join(' | ')} |`);
+    const own = metricsFor(role);
+    lines.push(`| ${role} | ${METRICS.map((metric) => (own.includes(metric) ? (metrics?.[metric] ?? 'null') : '-')).join(' | ')} |`);
   }
+  const webview = result.processes?.[WEBVIEW_ROLE];
+  if (webview?.platformUnsupported) lines.push('', `- webview: platformUnsupported ${webview.platformUnsupported} (${webview.detail ?? 'not measured'})`);
+  else if (webview) lines.push('', `- webview: rssBytes ${webview.rssBytes ?? 'null'}, processCount ${webview.processCount ?? 'null'}`);
+  if ('hibernatedCount' in result) lines.push(`- hibernatedCount: ${result.hibernatedCount ?? 'null'}`);
+  if ('initialDesktopChunkBytes' in result) lines.push(`- initialDesktopChunkBytes: ${result.initialDesktopChunkBytes ?? 'null'}`);
   if (result.errors?.length) {
     lines.push('', '## errors', '', ...result.errors.map((error) => `- ${error}`));
   }
@@ -574,6 +745,7 @@ export function renderSummary(result, { comparison = null, gates = null } = {}) 
     lines.push('', `## compare (max regress ${comparison.maxRegressPct}%)`, '');
     if (comparison.regressions.length === 0) lines.push('- no regressions');
     for (const entry of comparison.regressions) lines.push(`- ${formatRegression(entry, comparison.maxRegressPct)}`);
+    for (const entry of comparison.skipped ?? []) lines.push(`- SKIPPED ${entry.name}: ${entry.reason}`);
   }
   if (gates) {
     lines.push('', '## success-criteria gates', '');

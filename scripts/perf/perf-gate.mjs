@@ -20,7 +20,13 @@
 //   gui with a local-split-qa GUI: --gui-cycle-tabs (show every tab once, then split tabs 0|1 so
 //   the rest are hidden), --gui-prefill-lines L, --gui-shown-output-lines L (each hidden-to-be pane
 //   prints L lines while shown), --gui-hidden-settle-s S (75), --gui-show-check (after the window,
-//   show tab 2 again; its first and last shown lines must each be found once by the pane search).
+//   show tab 2 again; its first and last shown lines must each be found once by the pane search;
+//   its QA receipt's top-level `hibernatedCount` is recorded as result.hibernatedCount, null when
+//   the GUI does not report one).
+//   gui: --gui-hibernate-delay-s S (unset: the GUI's own default) is passed to the GUI child only,
+//   as FERRYX_HIDDEN_HIBERNATE_DELAY_SECS (an integer >= 0; 0 turns hibernation off). With
+//   --gui-serve-dist the entry module script(s) of its index.html are recorded as
+//   result.initialDesktopChunkBytes (raw) and result.initialDesktopChunk ({ files, rawBytes, gzipBytes }).
 //
 // Per-process samplers, every --sample-ms:
 //   cpu        macOS `ps -o time=`; Linux /proc/<pid>/stat utime+stime; Windows
@@ -55,6 +61,14 @@
 //              query and waits for the prompt, then detaches. output.cursorReports counts the
 //              answers either way.
 //   tunnelSidecarWrites  changes of <data>/ssh_tunnel_runtimes.json (mtime, inode or size) per tick.
+//   webview    (gui) the GUI's WebView helpers summed into a `webview` role: cpu, threads, footprint
+//              (Linux Pss, Windows private bytes), rssBytes (Linux smaps_rollup Rss, Windows
+//              working set) and processCount. Only descendants of the gui pid count: Linux
+//              WebKitWebProcess/WebKitNetworkProcess found in /proc (re-listed every 5 s), Windows
+//              msedgewebview2.exe from a persistent PowerShell loop (`Get-Process` each second,
+//              Win32_Process tree every 5 s), so another app's helper of the same name is never
+//              counted. A sample with no helper is null, never 0, and a null role is exit 4.
+//              macOS: the role is `platformUnsupported: "macos-xpc"` with every metric null.
 // Every sampler subprocess has a deadline (--sampler-timeout-ms, 3000): a hung `ps`/`footprint`
 // yields a null observation and is counted in `samplerTimeouts`, it never stalls the run.
 //
@@ -90,8 +104,10 @@
 //   (the q14 proof); when that does not happen within --gui-restore-timeout-s the run exits 4
 //   (`gui-panes-unverified`) instead of measuring a GUI with no panes. The proof shows the panes
 //   were restored, not that each native surface rendered.
-//   The `gui` role is the Tauri host process only: on macOS the WKWebView content/GPU processes are
-//   XPC services (not children of the GUI) and are not sampled, so GUI numbers exclude webview cost.
+//   The `gui` role is the Tauri host process only; its WebView helpers are the `webview` role. On
+//   macOS the WKWebView content/GPU processes are XPC services (not children of the GUI) that cannot
+//   be attributed to one GUI, so the role is explicitly unsupported there and GUI numbers exclude
+//   webview cost.
 
 import { spawn } from 'node:child_process';
 import {
@@ -140,27 +156,36 @@ import {
   EXIT,
   RESULT_SCHEMA_VERSION,
   SCENARIOS,
+  WEBVIEW_PROCESS_NAMES,
+  WEBVIEW_ROLE,
+  aggregateWebviewSample,
   baselineMismatches,
+  blockingProblems,
   compareResults,
   createSwitchTracker,
   decideVerdict,
   descendantsOf,
   evaluateIsGates,
   formatRegression,
+  parseLinuxProcRow,
   parsePowershellLine,
   parseProcStat,
   parseProcStatus,
   parsePsCpuTime,
   parsePsThreadCount,
   parseSmapsRollupPss,
+  parseSmapsRollupRss,
   parseTopStream,
   parseWindowsProcessTable,
   renderSummary,
   requiredMetrics,
   summarizeRole,
+  summarizeWebview,
   sumThreadContextSwitches,
   trackTaskSwitches,
   validateResult,
+  webviewDescendants,
+  webviewUnsupported,
 } from './perf-metrics.mjs';
 import { forkSummary, startChildWatch } from './child-watch.mjs';
 import { seedFirstRunState } from '../lib/qa-scenarios/frontend-server.mjs';
@@ -170,6 +195,12 @@ const EXE = process.platform === 'win32' ? '.exe' : '';
 const SIGNAL_EXIT = Object.freeze({ SIGHUP: 129, SIGINT: 130, SIGTERM: 143 });
 const PS_ENV = { LC_ALL: 'C', LANG: 'C' };
 const WORKSPACE_ID = 'perf-gate-workspace';
+/** The GUI's Tier-2 hidden-pane hibernation delay override (surface_host.rs). */
+export const HIBERNATE_DELAY_ENV = 'FERRYX_HIDDEN_HIBERNATE_DELAY_SECS';
+/** How often the WebView helper set is re-listed (Linux /proc walk, Windows Win32_Process). */
+const WEBVIEW_REFRESH_MS = 5000;
+/** A Windows helper table older than this is stale: its pids may belong to other processes now. */
+const WEBVIEW_TABLE_MAX_AGE_MS = 15_000;
 
 // ---------------------------------------------------------------------------------------------
 // arguments (pure)
@@ -212,6 +243,7 @@ export function parseGateArgs(argv, env = process.env) {
     guiShownOutputLines: 0,
     guiShowCheck: false,
     guiServeDist: null,
+    guiHibernateDelayS: null,
     binGitSha: env.FERRYX_PERF_BIN_GIT_SHA ?? null,
     binSourceDir: env.FERRYX_PERF_BIN_SOURCE_DIR ?? null,
     help: false,
@@ -251,6 +283,14 @@ export function parseGateArgs(argv, env = process.env) {
       case '--gui-hidden-settle-s': options.guiHiddenSettleS = number(take(++i, flag), flag, { min: 0 }); break;
       case '--gui-shown-output-lines': options.guiShownOutputLines = number(take(++i, flag), flag, { integer: true, min: 0 }); break;
       case '--gui-show-check': options.guiShowCheck = true; break;
+      case '--gui-hibernate-delay-s': {
+        // Forwarded verbatim to the GUI, which reads whole seconds: digits only, so '', '1e2' or
+        // '-1' never reach it as some other number.
+        const value = take(++i, flag);
+        if (!/^\d+$/.test(value)) throw new GuardError(`${flag} must be an integer >= 0, got ${value}`);
+        options.guiHibernateDelayS = Number(value);
+        break;
+      }
       case '--gui-prefill-lines': options.guiPrefillLines = number(take(++i, flag), flag, { integer: true, min: 0 }); break;
       case '--gui-restore-timeout-s': options.guiRestoreTimeoutS = number(take(++i, flag), flag, { min: 1 }); break;
       case '--help': case '-h': options.help = true; break;
@@ -286,6 +326,9 @@ export function parseGateArgs(argv, env = process.env) {
   if (options.scenario === 'idle' && options.bytesPerTick > 0) {
     throw new GuardError('idle produces no output; use busy for --bytes-per-tick');
   }
+  if (options.guiHibernateDelayS !== null && options.scenario !== 'gui') {
+    throw new GuardError('--gui-hibernate-delay-s needs the gui scenario');
+  }
   options.daemonBin = options.daemonBin ? path.resolve(options.daemonBin) : defaultBin('ferryx', { env });
   options.guiBin = path.resolve(options.guiBin ?? options.daemonBin);
   const needed = ['daemonBin', ...(options.scenario === 'gui' ? ['guiBin'] : [])];
@@ -296,6 +339,47 @@ export function parseGateArgs(argv, env = process.env) {
     throw new GuardError(`--gui-serve-dist has no index.html: ${options.guiServeDist}`);
   }
   return options;
+}
+
+/** The GUI child's environment: the isolated env plus the hibernation delay when one was given. */
+export function guiChildEnv(childEnv, { guiHibernateDelayS = null } = {}) {
+  return guiHibernateDelayS === null ? childEnv : { ...childEnv, [HIBERNATE_DELAY_ENV]: String(guiHibernateDelayS) };
+}
+
+/** `src` of every `<script type="module" src=...>` in a built index.html: the desktop entry chunk(s). */
+export function desktopEntryScripts(html) {
+  const sources = [];
+  for (const [tag] of String(html ?? '').matchAll(/<script\b[^>]*>/gi)) {
+    const type = /\btype\s*=\s*["']?module["'\s>]/i.test(tag);
+    const src = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1];
+    if (type && src) sources.push(src);
+  }
+  return sources;
+}
+
+/**
+ * The entry chunk(s) a desktop GUI loads first from a built dist: `{ files, rawBytes, gzipBytes }`,
+ * or null when index.html names no module script or one of them is missing or outside `dir`.
+ */
+export function initialDesktopChunk(dir) {
+  const root = path.resolve(dir);
+  const files = desktopEntryScripts(readFileSync(path.join(root, 'index.html'), 'utf8'));
+  if (files.length === 0) return null;
+  let rawBytes = 0;
+  let gzipBytes = 0;
+  for (const src of files) {
+    const file = path.resolve(root, `.${new URL(src, 'http://local/').pathname}`);
+    if (!isInside(file, root) || !existsSync(file)) return null;
+    const bytes = readFileSync(file);
+    rawBytes += bytes.length;
+    gzipBytes += Bun.gzipSync(bytes).length;
+  }
+  return { files, rawBytes, gzipBytes };
+}
+
+/** Hidden panes the GUI reports hibernated in a QA `memory` receipt; null when it reports none. */
+export function hibernatedCountFromReceipt(receipt) {
+  return Number.isInteger(receipt?.hibernatedCount) && receipt.hibernatedCount >= 0 ? receipt.hibernatedCount : null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -363,6 +447,40 @@ export function windowsSamplerScript(pids) {
   ].join('\n');
 }
 
+/**
+ * The persistent Windows WebView sampler: every msedgewebview2 process each second (`w` lines) and
+ * the whole process table every `refreshEvery` seconds (`t` lines), so the harness can keep only
+ * the GUI's descendants (webviewDescendants) without a CIM query per sample.
+ */
+export function windowsWebviewScript(refreshEvery = WEBVIEW_REFRESH_MS / 1000) {
+  const every = Math.max(1, Math.trunc(Number(refreshEvery)) || 1);
+  return [
+    "$ErrorActionPreference='SilentlyContinue'",
+    '$i=0',
+    'while ($true) {',
+    `  if ($i % ${every} -eq 0) {`,
+    '    $t=@(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ProcessId=[int]$_.ProcessId;ParentProcessId=[int]$_.ParentProcessId;Name=[string]$_.Name} })',
+    "    [Console]::Out.WriteLine((@{k='t';t=$t} | ConvertTo-Json -Compress -Depth 3))",
+    '  }',
+    '  $rows=@(Get-Process -Name msedgewebview2 | ForEach-Object { [pscustomobject]@{Id=[int]$_.Id;Cpu=[double]$_.TotalProcessorTime.TotalSeconds;Th=[int]$_.Threads.Count;Priv=[double]$_.PrivateMemorySize64;Ws=[double]$_.WorkingSet64} })',
+    "  [Console]::Out.WriteLine((@{k='w';p=$rows} | ConvertTo-Json -Compress -Depth 3))",
+    '  [Console]::Out.Flush()',
+    '  $i++',
+    '  Start-Sleep -Milliseconds 1000',
+    '}',
+  ].join('\n');
+}
+
+/** Every process as `{ pid, ppid, comm }` from /proc (comm cut to 15 bytes by the kernel). */
+export async function linuxProcessTable(procRoot = '/proc') {
+  const names = await readdir(procRoot).catch(() => []);
+  const rows = await Promise.all(names.filter((name) => /^\d+$/.test(name)).map(async (name) => {
+    const text = await readFile(path.join(procRoot, name, 'stat'), 'utf8').catch(() => null);
+    return text === null ? null : parseLinuxProcRow(Number(name), text);
+  }));
+  return rows.filter(Boolean);
+}
+
 /** Every process as `{ pid, ppid, comm, created }` (Win32_Process, creation time as FILETIME). */
 export const WINDOWS_PROCESS_TABLE_SCRIPT = [
   "$ErrorActionPreference='SilentlyContinue'",
@@ -398,7 +516,8 @@ export function windowsCounterScript(processName) {
 
 /**
  * Samples every role on one platform. `roles` is a Map role -> { pid, name }. Observations are
- * pushed into each role's state object; nothing here decides a verdict.
+ * pushed into each role's state object; nothing here decides a verdict. With a `gui` role the
+ * GUI's WebView helpers are sampled too, into `this.webview` (see webviewSummary).
  */
 export class Sampler {
   constructor({ platform, roles, timeoutMs, env }) {
@@ -410,6 +529,18 @@ export class Sampler {
     this.watch = null;
     this.windowsLatest = new Map();
     this.clkTck = 100;
+    const gui = roles.get('gui');
+    this.webview = gui && WEBVIEW_PROCESS_NAMES[platform] ? {
+      guiPid: gui.pid,
+      pids: [],
+      refreshedAt: null,
+      latest: new Map(),
+      latestAt: null,
+      samples: [],
+      cpu: createSwitchTracker(),
+      seen: new Set(),
+      samplerTimeouts: 0,
+    } : null;
     for (const state of roles.values()) {
       Object.assign(state, {
         samples: [],
@@ -479,6 +610,29 @@ export class Sampler {
         ));
       }
     }
+    if (this.webview && this.platform === 'linux') await this.refreshLinuxWebview();
+    if (this.webview && this.platform === 'win32') {
+      let webviewPending = '';
+      let firstLines;
+      const firstSeen = new Promise((resolve) => { firstLines = resolve; });
+      this.streams.push(startStream(
+        ['powershell', '-NoProfile', '-NonInteractive', '-Command', windowsWebviewScript()],
+        (text) => {
+          webviewPending += text;
+          let index = webviewPending.indexOf('\n');
+          while (index !== -1) {
+            this.onWebviewLine(webviewPending.slice(0, index));
+            webviewPending = webviewPending.slice(index + 1);
+            index = webviewPending.indexOf('\n');
+          }
+          if (this.webview.refreshedAt !== null && this.webview.latestAt !== null) firstLines();
+        },
+        this.env,
+      ));
+      // The first CIM table takes seconds; without it the first samples could only be null. A
+      // stream that never answers leaves them null, and the role unverified.
+      await Promise.race([firstSeen, sleep(30_000)]);
+    }
   }
 
   onWindowsLine(line) {
@@ -486,6 +640,73 @@ export class Sampler {
     if (parsed?.kind === 'sample') {
       for (const entry of parsed.processes) this.windowsLatest.set(entry.pid, { ...entry, at: Date.now() });
     }
+  }
+
+  /** One line of the Windows WebView stream: a helper sample (`w`) or the process table (`t`). */
+  onWebviewLine(line, at = Date.now()) {
+    const parsed = parsePowershellLine(line);
+    if (!this.webview || !parsed) return;
+    if (parsed.kind === 'table') {
+      this.webview.pids = webviewDescendants('win32', parsed.rows, this.webview.guiPid);
+      this.webview.refreshedAt = at;
+    } else if (parsed.kind === 'webview') {
+      this.webview.latest = new Map(parsed.processes.map((entry) => [entry.pid, entry]));
+      this.webview.latestAt = at;
+    }
+  }
+
+  /** Re-lists the GUI's Linux WebView helpers from `procRoot`. */
+  async refreshLinuxWebview(procRoot = '/proc', at = Date.now()) {
+    this.webview.pids = webviewDescendants('linux', await linuxProcessTable(procRoot), this.webview.guiPid);
+    this.webview.refreshedAt = at;
+  }
+
+  /**
+   * One `webview` sample. Linux reads /proc of the current helper set (re-listed every
+   * WEBVIEW_REFRESH_MS); Windows uses the stream's latest helper sample, and a sample or table that
+   * is stale makes the observation null (counted in samplerTimeouts), never a carried-over number.
+   */
+  async sampleWebview(at = Date.now()) {
+    const webview = this.webview;
+    const perPid = new Map();
+    if (this.platform === 'linux') {
+      if (webview.refreshedAt === null || at - webview.refreshedAt >= WEBVIEW_REFRESH_MS) await this.refreshLinuxWebview('/proc', at);
+      const read = (file) => readFile(file, 'utf8').catch(() => null);
+      await Promise.all(webview.pids.map(async (pid) => {
+        const [stat, rollup] = await Promise.all([read(`/proc/${pid}/stat`), read(`/proc/${pid}/smaps_rollup`)]);
+        const parsed = stat === null ? null : parseProcStat(stat);
+        if (!parsed) return; // exited since the last listing; its cpu stays in the tracker
+        perPid.set(pid, {
+          cpuSec: (parsed.utimeTicks + parsed.stimeTicks) / this.clkTck,
+          threads: parsed.threads,
+          footprintBytes: rollup === null ? null : parseSmapsRollupPss(rollup),
+          rssBytes: rollup === null ? null : parseSmapsRollupRss(rollup),
+        });
+      }));
+    } else {
+      const fresh = webview.latestAt !== null && at - webview.latestAt <= Math.max(3000, this.timeoutMs)
+        && webview.refreshedAt !== null && at - webview.refreshedAt <= WEBVIEW_TABLE_MAX_AGE_MS;
+      if (fresh) {
+        for (const pid of webview.pids) {
+          const entry = webview.latest.get(pid);
+          if (entry) perPid.set(pid, { cpuSec: entry.cpuSec, threads: entry.threads, footprintBytes: entry.privateBytes, rssBytes: entry.rssBytes });
+        }
+      } else {
+        webview.samplerTimeouts += 1;
+      }
+    }
+    for (const pid of perPid.keys()) webview.seen.add(pid);
+    webview.samples.push(aggregateWebviewSample({ at, perPid, tracker: webview.cpu }));
+  }
+
+  /**
+   * The `webview` role for result.json, or null without a gui role: macOS is the explicit
+   * `macos-xpc` exemption, Linux and Windows the summed helper metrics.
+   */
+  webviewSummary(outBytes = 0) {
+    if (!this.roles.has('gui')) return null;
+    if (this.platform === 'darwin') return webviewUnsupported();
+    return this.webview ? summarizeWebview({ samples: this.webview.samples, outBytes }) : null;
   }
 
   /**
@@ -498,7 +719,10 @@ export class Sampler {
   }
 
   async sampleAll() {
-    await Promise.all([...this.roles.values()].map((state) => this.sampleRole(state)));
+    await Promise.all([
+      ...[...this.roles.values()].map((state) => this.sampleRole(state)),
+      this.webview ? this.sampleWebview() : null,
+    ]);
   }
 
   async sampleRole(state) {
@@ -912,10 +1136,10 @@ async function main(argv = process.argv.slice(2)) {
   let tornDown = null;
   const logs = {};
 
-  const spawnRole = (role, file, args, { captureStdout = false } = {}) => {
+  const spawnRole = (role, file, args, { captureStdout = false, env = childEnv } = {}) => {
     const stdout = createWriteStream(path.join(layout.logs, `${role}.stdout.log`), { flags: 'a' });
     const stderr = createWriteStream(path.join(layout.logs, `${role}.stderr.log`), { flags: 'a' });
-    const child = spawn(file, args, { env: childEnv, cwd: layout.root, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(file, args, { env, cwd: layout.root, stdio: ['ignore', 'pipe', 'pipe'] });
     const entry = { role, child, exitCode: null, exited: false, tail: '', errTail: '', stdout, stderr };
     child.stdout.on('data', (chunk) => {
       if (captureStdout) entry.tail = (entry.tail + chunk.toString('utf8')).slice(-16_384);
@@ -1209,8 +1433,13 @@ async function main(argv = process.argv.slice(2)) {
           throw new UnverifiedError('GUI_FRONTEND_UNAVAILABLE', `cannot serve ${options.guiServeDist} on 127.0.0.1:5173: ${error?.message ?? error}`);
         }
         result.params.guiServeDist = options.guiServeDist;
+        const chunk = initialDesktopChunk(options.guiServeDist);
+        result.initialDesktopChunk = chunk;
+        result.initialDesktopChunkBytes = chunk?.rawBytes ?? null;
+        if (!chunk) result.notes.push(`--gui-serve-dist ${options.guiServeDist}: no readable entry module script in index.html; initialDesktopChunkBytes is null`);
       }
-      const guiEntry = spawnRole('gui', options.guiBin, []);
+      if (options.guiHibernateDelayS !== null) result.params.guiHibernateDelayS = options.guiHibernateDelayS;
+      const guiEntry = spawnRole('gui', options.guiBin, [], { env: guiChildEnv(childEnv, options) });
       const deadline = Date.now() + options.guiRestoreTimeoutS * 1000;
       let restored = false;
       while (Date.now() < deadline && !restored) {
@@ -1303,6 +1532,7 @@ async function main(argv = process.argv.slice(2)) {
       result.params.guiShowCheck = { tab: 'perf-tab-2', search: receipt.search ?? null, elapsedMs: receipt.elapsedMs };
       // Each native terminal's memory after the window, before tab 2 is shown again.
       result.params.guiTerminalMemory = receipt.memory ?? null;
+      result.hibernatedCount = hibernatedCountFromReceipt(receipt);
       if (found.some((count) => count !== 1)) {
         throw new UnverifiedError('GUI_SHOW_CHECK_FAILED', `shown-again pane search: ${JSON.stringify(receipt.search)}`);
       }
@@ -1376,6 +1606,18 @@ async function main(argv = process.argv.slice(2)) {
         samplerTimeouts: state.samplerTimeouts,
       };
     }
+    const webview = sampler.webviewSummary(result.outBytes);
+    if (webview) {
+      result.processes[WEBVIEW_ROLE] = webview;
+      if (sampler.webview) {
+        result.coverage[WEBVIEW_ROLE] = {
+          samples: sampler.webview.samples.length,
+          footprintObservations: sampler.webview.samples.filter((sample) => sample.footprintBytes !== null).length,
+          pidsSeen: [...sampler.webview.seen].sort((a, b) => a - b),
+          samplerTimeouts: sampler.webview.samplerTimeouts,
+        };
+      }
+    }
     if (result.output.gaps > 0) {
       result.notes.push(`the output subscriber saw ${result.output.gaps} replay gap(s); observedBytes under-counts and cpuSecPerMiBOut over-states`);
     }
@@ -1403,7 +1645,7 @@ async function main(argv = process.argv.slice(2)) {
   }
 
   // ---- verdict -------------------------------------------------------------------------------
-  const problems = validateResult(result).filter((problem) => / is null$| missing$|not an integer|no processes/.test(problem));
+  const problems = blockingProblems(validateResult(result));
   const comparison = baseline ? compareResults(result, baseline, options.maxRegress) : null;
   const gates = options.gates === 'is' ? evaluateIsGates(result, baseline) : null;
   let { exitCode, verdict } = decideVerdict({ problems, comparison, gates });
@@ -1417,7 +1659,11 @@ async function main(argv = process.argv.slice(2)) {
   for (const gate of gates ?? []) console.log(`${gate.status.toUpperCase()} ${gate.gate}: ${gate.detail}`);
   for (const problem of problems) console.log(`UNVERIFIED ${problem}`);
   for (const [role, metrics] of Object.entries(result.processes)) {
-    console.log(`${role}: ${requiredMetrics(result.outBytes).map((metric) => `${metric}=${metrics[metric]}`).join(' ')}`);
+    if (metrics.platformUnsupported) {
+      console.log(`${role}: platformUnsupported ${metrics.platformUnsupported} (every metric null)`);
+      continue;
+    }
+    console.log(`${role}: ${requiredMetrics(result.outBytes, role).map((metric) => `${metric}=${metrics[metric]}`).join(' ')}`);
   }
   console.log(`tunnelSidecarWrites=${result.tunnelSidecarWrites}`);
   if (result.output?.requestedBytes > 0) {

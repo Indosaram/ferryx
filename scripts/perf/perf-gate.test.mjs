@@ -5,6 +5,7 @@ import path from 'node:path';
 
 import net from 'node:net';
 
+import { descendantsOf, summarizeWebview } from './perf-metrics.mjs';
 import {
   CURSOR_POSITION_QUERY,
   CURSOR_POSITION_REPORT,
@@ -17,7 +18,14 @@ import {
   takeBinaryFrames,
 } from '../lib/perf-fixture.mjs';
 import {
+  HIBERNATE_DELAY_ENV,
+  Sampler,
   defaultBin,
+  desktopEntryScripts,
+  guiChildEnv,
+  hibernatedCountFromReceipt,
+  initialDesktopChunk,
+  linuxProcessTable,
   seedPerfGateStorage,
   shownOutputLine,
   guiPanesHeld,
@@ -30,6 +38,7 @@ import {
   windowsSurvivors,
   windowsCounterScript,
   windowsSamplerScript,
+  windowsWebviewScript,
   workloadShortfall,
 } from './perf-gate.mjs';
 
@@ -103,6 +112,34 @@ describe('parseGateArgs', () => {
     expect(defaultBin('ferryx', { env: { CARGO_TARGET_DIR: '/x/target' } })).toBe(path.join(path.resolve('/x/target'), 'debug', `ferryx${EXE}`));
   });
 
+  test('--gui-hibernate-delay-s: unset by default, an integer >= 0 for the gui scenario only', () => {
+    const base = ['gui', '--daemon-bin', daemon, '--out', '/tmp/o'];
+    const plain = parseGateArgs(base, {});
+    expect(plain).toMatchObject({ guiHibernateDelayS: null, guiHiddenSettleS: 75, sessions: 20, minutes: 10, gates: 'none', settleS: 10, sampleMs: 1000 });
+    expect(parseGateArgs([...base, '--gui-hibernate-delay-s', '120'], {}).guiHibernateDelayS).toBe(120);
+    expect(parseGateArgs([...base, '--gui-hibernate-delay-s', '0'], {}).guiHibernateDelayS).toBe(0);
+    for (const bad of ['-1', 'abc', '1.5', 'NaN', 'Infinity', '', '1e2', ' 5']) {
+      expect(() => parseGateArgs([...base, '--gui-hibernate-delay-s', bad], {})).toThrow(/--gui-hibernate-delay-s must be an integer >= 0/);
+    }
+    expect(() => parseGateArgs([...base, '--gui-hibernate-delay-s'], {})).toThrow(/needs a value/);
+    expect(() => parseGateArgs([...base, '--gui-hibernate-delay-s', '--gui-show-check'], {})).toThrow(/needs a value/);
+    expect(() => parseGateArgs([...base, '--gui-hibernate-delay-s=-1'], {})).toThrow(/unknown argument --gui-hibernate-delay-s=-1/);
+    expect(() => parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o', '--gui-hibernate-delay-s', '30'], {})).toThrow(/needs the gui scenario/);
+  });
+
+  test('a malformed --gui-hibernate-delay-s exits 2 from the CLI before anything is spawned', async () => {
+    for (const [args, message] of [
+      [['--gui-hibernate-delay-s=-1'], 'GUARD unknown argument --gui-hibernate-delay-s=-1'],
+      [['--gui-hibernate-delay-s', '-1'], 'GUARD --gui-hibernate-delay-s must be an integer >= 0, got -1'],
+      [['--gui-hibernate-delay-s', 'soon'], 'GUARD --gui-hibernate-delay-s must be an integer >= 0, got soon'],
+    ]) {
+      const cli = Bun.spawn([process.execPath, path.join(import.meta.dir, 'perf-gate.mjs'), 'gui', '--daemon-bin', daemon, '--out', path.join(dir, 'out'), ...args], { stdout: 'pipe', stderr: 'pipe' });
+      const [stderr, code] = await Promise.all([new Response(cli.stderr).text(), cli.exited]);
+      expect(code).toBe(2);
+      expect(stderr).toContain(message);
+    }
+  });
+
   test('an incomparable --compare baseline is refused before anything is spawned, exit 2 from the CLI', async () => {
     const baselineFile = path.join(dir, 'baseline.json');
     writeFileSync(baselineFile, JSON.stringify({ scenario: 'idle', platform: 'plan9-mips', params: { sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off' } }));
@@ -157,6 +194,175 @@ describe('windows teardown sweep', () => {
     expect(windowsSurvivors(snapshot, table).map((row) => row.pid)).toEqual([11]);
     expect(windowsSurvivors(snapshot, [])).toEqual([]);
   });
+});
+
+describe('gui hibernation and bundle telemetry', () => {
+  test('the hibernation delay reaches the GUI child env only when given', () => {
+    const childEnv = { HOME: '/r/home', FERRYX_DATA_DIR: '/r/data' };
+    expect(guiChildEnv(childEnv, { guiHibernateDelayS: null })).toBe(childEnv);
+    expect(guiChildEnv(childEnv, { guiHibernateDelayS: 0 })).toEqual({ ...childEnv, [HIBERNATE_DELAY_ENV]: '0' });
+    expect(guiChildEnv(childEnv, { guiHibernateDelayS: 120 })[HIBERNATE_DELAY_ENV]).toBe('120');
+    expect(childEnv[HIBERNATE_DELAY_ENV]).toBeUndefined();
+    expect(HIBERNATE_DELAY_ENV).toBe('FERRYX_HIDDEN_HIBERNATE_DELAY_SECS');
+  });
+
+  test('hibernatedCount comes only from the receipt\'s own integer, never a guessed 0', () => {
+    expect(hibernatedCountFromReceipt({ hibernatedCount: 3, memory: [] })).toBe(3);
+    expect(hibernatedCountFromReceipt({ hibernatedCount: 0 })).toBe(0);
+    expect(hibernatedCountFromReceipt({ memory: [{ session: 'a', usage: {} }] })).toBeNull();
+    for (const bad of [-1, '3', 1.5, null]) expect(hibernatedCountFromReceipt({ hibernatedCount: bad })).toBeNull();
+    expect(hibernatedCountFromReceipt(null)).toBeNull();
+  });
+
+  test('the desktop entry chunk is the module script(s) of index.html, sized raw and gzipped', () => {
+    const html = '<html><head><script>inline()</script><script src="/legacy.js"></script>'
+      + '<script type="module" crossorigin src="/assets/index-abc.js"></script>'
+      + '<link rel="modulepreload" crossorigin href="/assets/vendor-def.js"></head></html>';
+    expect(desktopEntryScripts(html)).toEqual(['/assets/index-abc.js']);
+    expect(desktopEntryScripts("<script src='/a.js' type=module></script>")).toEqual(['/a.js']);
+    expect(desktopEntryScripts('')).toEqual([]);
+    const dist = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-dist-'));
+    try {
+      mkdirSync(path.join(dist, 'assets'));
+      const body = 'export const x = 1;\n'.repeat(500);
+      writeFileSync(path.join(dist, 'assets', 'index-abc.js'), body);
+      writeFileSync(path.join(dist, 'index.html'), html);
+      const chunk = initialDesktopChunk(dist);
+      expect(chunk.files).toEqual(['/assets/index-abc.js']);
+      expect(chunk.rawBytes).toBe(Buffer.byteLength(body));
+      expect(chunk.gzipBytes).toBeGreaterThan(0);
+      expect(chunk.gzipBytes).toBeLessThan(chunk.rawBytes);
+      writeFileSync(path.join(dist, 'index.html'), '<script type="module" src="/assets/missing.js"></script>');
+      expect(initialDesktopChunk(dist)).toBeNull();
+      writeFileSync(path.join(dist, 'index.html'), '<p>no scripts</p>');
+      expect(initialDesktopChunk(dist)).toBeNull();
+    } finally {
+      rmSync(dist, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('webview sampling', () => {
+  const roles = (gui = true) => new Map([['daemon', { pid: 10, name: 'ferryx' }], ...(gui ? [['gui', { pid: 500, name: 'ferryx' }]] : [])]);
+  const tableLine = (rows) => JSON.stringify({ k: 't', t: rows.map(([pid, ppid, name]) => ({ ProcessId: pid, ParentProcessId: ppid, Name: name })) });
+  const helper = (pid, cpu, mib) => ({ Id: pid, Cpu: cpu, Th: 10, Priv: mib * 1024 * 1024, Ws: 2 * mib * 1024 * 1024 });
+
+  test('the Windows webview loop lists msedgewebview2 each second and the process tree every 5 s', () => {
+    const script = windowsWebviewScript();
+    expect(script).toContain('Get-Process -Name msedgewebview2');
+    expect(script).toContain('$i % 5 -eq 0');
+    expect(script).toContain('Win32_Process');
+    expect(windowsWebviewScript('2; Remove-Item x')).toContain('$i % 1 -eq 0');
+  });
+
+  test('windows: only the GUI\'s msedgewebview2 descendants are summed; a stranger of the same name is not', async () => {
+    const sampler = new Sampler({ platform: 'win32', roles: roles(), timeoutMs: 3000, env: {} });
+    sampler.onWebviewLine(tableLine([
+      [500, 400, 'ferryx.exe'], [501, 500, 'msedgewebview2.exe'], [502, 501, 'msedgewebview2.exe'], [504, 500, 'conhost.exe'],
+      [800, 4, 'ms-teams.exe'], [900, 800, 'msedgewebview2.exe'], [950, 4, 'msedgewebview2.exe'],
+    ]), 1000);
+    expect(sampler.webview.pids).toEqual([501, 502]);
+    sampler.onWebviewLine(JSON.stringify({ k: 'w', p: [helper(501, 2, 100), helper(502, 1, 50), helper(900, 99, 900), helper(950, 50, 500)] }), 1000);
+    await sampler.sampleWebview(1500);
+    expect(sampler.webview.samples[0]).toEqual({ at: 1500, cpuSec: 0, threads: 20, footprintBytes: 150 * 1024 * 1024, rssBytes: 300 * 1024 * 1024, processCount: 2 });
+    sampler.onWebviewLine(JSON.stringify({ k: 'w', p: [helper(501, 3, 110), helper(502, 2, 50), helper(900, 199, 900)] }), 2400);
+    await sampler.sampleWebview(2500);
+    const metrics = sampler.webviewSummary(0);
+    expect(metrics).toMatchObject({ cpuPctAvg: 200, threadsMax: 20, footprintMiBP50: 150, footprintMiBMax: 160, rssBytes: 320 * 1024 * 1024, processCount: 2 });
+    expect([...sampler.webview.seen].sort()).toEqual([501, 502]);
+  });
+
+  test('windows: a stale helper sample or process table is a null observation, never the last numbers', async () => {
+    const sampler = new Sampler({ platform: 'win32', roles: roles(), timeoutMs: 3000, env: {} });
+    await sampler.sampleWebview(1000); // nothing streamed yet
+    sampler.onWebviewLine(tableLine([[500, 400, 'ferryx.exe'], [501, 500, 'msedgewebview2.exe']]), 1000);
+    sampler.onWebviewLine(JSON.stringify({ k: 'w', p: [helper(501, 2, 100)] }), 1000);
+    await sampler.sampleWebview(1000 + 3500); // sample older than 3 s
+    sampler.onWebviewLine(JSON.stringify({ k: 'w', p: [helper(501, 2, 100)] }), 20_000);
+    await sampler.sampleWebview(20_500); // table older than 15 s
+    expect(sampler.webview.samples.every((sample) => sample.footprintBytes === null && sample.processCount === null)).toBe(true);
+    expect(sampler.webview.samplerTimeouts).toBe(3);
+    expect(Object.values(sampler.webviewSummary(0)).every((value) => value === null)).toBe(true);
+  });
+
+  test('macOS: the webview role is the explicit macos-xpc exemption; no gui role means no webview role', () => {
+    const mac = new Sampler({ platform: 'darwin', roles: roles(), timeoutMs: 3000, env: {} });
+    expect(mac.webview).toBeNull();
+    expect(mac.webviewSummary(0)).toMatchObject({ rssBytes: null, footprintMiBP50: null, platformUnsupported: 'macos-xpc' });
+    expect(new Sampler({ platform: 'linux', roles: roles(false), timeoutMs: 3000, env: {} }).webviewSummary(0)).toBeNull();
+  });
+
+  test('linux: helpers are found from /proc stat rows, through bwrap, by their 15-byte comm', async () => {
+    const proc = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-proc-'));
+    try {
+      const rows = [[1, 0, 'systemd'], [500, 400, 'ferryx'], [501, 500, 'bwrap'], [502, 501, 'WebKitWebProces'], [503, 500, 'WebKitNetworkPr'],
+        [504, 500, 'Xvfb'], [600, 1, 'WebKitWebProces'], [700, 1, 'epiphany'], [701, 700, 'WebKitWebProces']];
+      for (const [pid, ppid, comm] of rows) {
+        mkdirSync(path.join(proc, String(pid)));
+        writeFileSync(path.join(proc, String(pid), 'stat'), `${pid} (${comm}) S ${ppid} ${pid} ${pid} 0 -1 4194560 0 0 0 0 1 2 0 0 20 0 1 0 1 0 0`);
+      }
+      mkdirSync(path.join(proc, 'self'));
+      expect((await linuxProcessTable(proc)).length).toBe(rows.length);
+      const sampler = new Sampler({ platform: 'linux', roles: roles(), timeoutMs: 3000, env: {} });
+      await sampler.refreshLinuxWebview(proc, 1000);
+      expect(sampler.webview.pids).toEqual([502, 503]);
+      expect(sampler.webview.refreshedAt).toBe(1000);
+    } finally {
+      rmSync(proc, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform !== 'linux')('linux: real WebKit-named descendants are sampled from /proc; an unrelated one is not', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-webkit-'));
+    const spawned = [];
+    try {
+      // A helper announces itself once it runs under its own name (comm is set at exec), then idles.
+      for (const name of ['WebKitWebProcess', 'WebKitNetworkProcess']) {
+        writeFileSync(path.join(dir, name), '#!/bin/sh\necho ready\nsleep 30\n:\n');
+        chmodSync(path.join(dir, name), 0o755);
+      }
+      const web = path.join(dir, 'WebKitWebProcess');
+      const net2 = path.join(dir, 'WebKitNetworkProcess');
+      // The GUI stand-in: two direct helpers, one behind an intermediate shell (as bwrap), a non-helper.
+      const gui = Bun.spawn(['sh', '-c', `"${web}" & "${net2}" & sh -c '"$1"; :' sandbox "${web}" & sleep 30 & wait`], { stdout: 'pipe', stderr: 'ignore' });
+      const stranger = Bun.spawn([web], { stdout: 'pipe', stderr: 'ignore' });
+      spawned.push(gui, stranger);
+      const readyLines = async (proc, want) => {
+        const decoder = new TextDecoder();
+        let text = '';
+        for await (const chunk of proc.stdout) {
+          text += decoder.decode(chunk, { stream: true });
+          if ((text.match(/ready\n/g) ?? []).length >= want) return;
+        }
+        throw new Error(`stdout closed after ${JSON.stringify(text)}`);
+      };
+      await Promise.all([readyLines(gui, 3), readyLines(stranger, 1)]);
+
+      const sampler = new Sampler({ platform: 'linux', roles: new Map([['gui', { pid: gui.pid, name: 'sh' }]]), timeoutMs: 3000, env: {} });
+      await sampler.refreshLinuxWebview();
+      expect(sampler.webview.pids).toHaveLength(3);
+      expect(sampler.webview.pids).not.toContain(stranger.pid);
+      await sampler.sampleWebview();
+      await sampler.sampleWebview(Date.now() + 1);
+      const [first] = sampler.webview.samples;
+      expect(first.processCount).toBe(3);
+      expect(first.footprintBytes).toBeGreaterThan(0);
+      expect(first.rssBytes).toBeGreaterThanOrEqual(first.footprintBytes);
+      expect(first.threads).toBe(3);
+      const metrics = summarizeWebview({ samples: sampler.webview.samples });
+      expect(metrics.processCount).toBe(3);
+      expect(metrics.footprintMiBP50).toBeGreaterThan(0);
+      expect(metrics.cpuPctAvg).not.toBeNull();
+      // The aggregation reads the same pids the table names as descendants of the GUI.
+      const tree = descendantsOf(await linuxProcessTable(), [gui.pid]).map((row) => row.pid);
+      for (const pid of sampler.webview.pids) expect(tree).toContain(pid);
+    } finally {
+      const tree = descendantsOf(await linuxProcessTable(), spawned.map((proc) => proc.pid));
+      for (const row of tree) { try { process.kill(row.pid, 'SIGKILL'); } catch { /* gone */ } }
+      for (const proc of spawned) proc.kill('SIGKILL');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
 
 describe('gui seeding', () => {

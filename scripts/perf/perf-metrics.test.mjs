@@ -8,13 +8,19 @@ import {
   GATE_ROWS,
   METRICS,
   REGRESS_FLOORS,
+  WEBVIEW_METRICS,
+  aggregateWebviewSample,
   baselineMismatches,
+  blockingProblems,
   compareResults,
   createSwitchTracker,
   decideVerdict,
   descendantsOf,
   evaluateIsGates,
   formatRegression,
+  isWebviewExempt,
+  isWebviewProcessName,
+  parseLinuxProcRow,
   parsePowershellLine,
   parseWindowsProcessTable,
   parseProcStat,
@@ -22,13 +28,18 @@ import {
   parsePsCpuTime,
   parsePsThreadCount,
   parseSmapsRollupPss,
+  parseSmapsRollupRss,
   parseTopStream,
   percentile,
+  renderSummary,
   requiredMetrics,
   summarizeRole,
+  summarizeWebview,
   sumThreadContextSwitches,
   trackTaskSwitches,
   validateResult,
+  webviewDescendants,
+  webviewUnsupported,
 } from './perf-metrics.mjs';
 import { parseMacFootprint } from '../lib/perf-fixture.mjs';
 
@@ -540,5 +551,206 @@ describe('captured win32 sampler output', () => {
     const self = rows.find((row) => row.pid === meta.pid);
     expect(self).toMatchObject({ comm: 'bun.exe', created: '134413776872116430' });
     expect(descendantsOf(rows, [self.ppid]).map((row) => row.pid)).toEqual([meta.pid]);
+  });
+});
+
+describe('webview role', () => {
+  const role = { cpuPctAvg: 1, cpuSecPerMiBOut: null, threadsMax: 30, footprintMiBP50: 50, footprintMiBMax: 60, wakeupsPerSec: 1, childForks: 0, childSpawnsLongLived: 0 };
+  const measured = (overrides = {}) => ({ cpuPctAvg: 3, cpuSecPerMiBOut: null, threadsMax: 40, footprintMiBP50: 100, footprintMiBMax: 120, rssBytes: 180 * MIB, processCount: 2, ...overrides });
+  const gui = (platform, webview, overrides = {}) => ({
+    scenario: 'gui',
+    platform,
+    gitSha: 'abc',
+    params: { sessions: 12, minutes: 3, bytesPerTick: 0, keeper: 'off' },
+    outBytes: 0,
+    processes: { daemon: { ...role }, gui: { ...role }, ...(webview === undefined ? {} : { webview }) },
+    tunnelSidecarWrites: 0,
+    ...overrides,
+  });
+  const verdict = (result) => decideVerdict({ problems: blockingProblems(validateResult(result)) });
+
+  // A WebKitGTK GUI (pid 1000) with one helper behind bwrap, an Epiphany with its own helper, and an
+  // orphaned helper reparented to init. Linux comm is cut to 15 bytes.
+  const linuxTable = [
+    { pid: 1, ppid: 0, comm: 'systemd' },
+    { pid: 1000, ppid: 900, comm: 'ferryx' },
+    { pid: 1001, ppid: 1000, comm: 'bwrap' },
+    { pid: 1002, ppid: 1001, comm: 'WebKitWebProces' },
+    { pid: 1003, ppid: 1000, comm: 'WebKitNetworkPr' },
+    { pid: 1005, ppid: 1000, comm: 'Xvfb' },
+    { pid: 1004, ppid: 1, comm: 'WebKitWebProces' },
+    { pid: 2000, ppid: 1, comm: 'epiphany' },
+    { pid: 2001, ppid: 2000, comm: 'WebKitWebProces' },
+  ];
+  // A WebView2 GUI (pid 500): browser process under the GUI, renderer/GPU under the browser. Teams
+  // runs its own msedgewebview2 tree that is not ours.
+  const windowsTable = [
+    { pid: 4, ppid: 0, comm: 'System' },
+    { pid: 500, ppid: 400, comm: 'ferryx.exe' },
+    { pid: 501, ppid: 500, comm: 'msedgewebview2.exe' },
+    { pid: 502, ppid: 501, comm: 'msedgewebview2.exe' },
+    { pid: 503, ppid: 501, comm: 'MSEdgeWebView2.exe' },
+    { pid: 504, ppid: 500, comm: 'conhost.exe' },
+    { pid: 800, ppid: 4, comm: 'ms-teams.exe' },
+    { pid: 900, ppid: 800, comm: 'msedgewebview2.exe' },
+    { pid: 901, ppid: 900, comm: 'msedgewebview2.exe' },
+    { pid: 950, ppid: 4, comm: 'msedgewebview2.exe' },
+  ];
+
+  test('linux: /proc stat rows and smaps_rollup Rss', () => {
+    expect(parseLinuxProcRow(1002, '1002 (WebKitWebProces) S 1001 1002 1002 0 -1 4194560')).toEqual({ pid: 1002, ppid: 1001, comm: 'WebKitWebProces' });
+    expect(parseLinuxProcRow(7, '7 (a) (b)) R 3 7 7')).toEqual({ pid: 7, ppid: 3, comm: 'a) (b)' });
+    expect(parseLinuxProcRow(7, 'garbage')).toBeNull();
+    expect(parseSmapsRollupRss('Rss:               22120 kB\nPss:                6678 kB\n')).toBe(22120 * 1024);
+    expect(parseSmapsRollupRss('')).toBeNull();
+  });
+
+  test('helper names: Linux comm truncated to 15 bytes, Windows case-insensitive, macOS none', () => {
+    expect(isWebviewProcessName('linux', 'WebKitWebProces')).toBe(true);
+    expect(isWebviewProcessName('linux', 'WebKitNetworkPr')).toBe(true);
+    expect(isWebviewProcessName('linux', 'WebKitWebProcess')).toBe(true);
+    expect(isWebviewProcessName('linux', 'WebKitWeb')).toBe(false);
+    expect(isWebviewProcessName('linux', 'msedgewebview2.exe')).toBe(false);
+    expect(isWebviewProcessName('win32', 'MSEDGEWEBVIEW2.EXE')).toBe(true);
+    expect(isWebviewProcessName('win32', 'WebKitWebProcess')).toBe(false);
+    expect(isWebviewProcessName('darwin', 'com.apple.WebKit.WebContent')).toBe(false);
+  });
+
+  test('linux WebKitGTK: only the GUI\'s descendants count, through bwrap; other apps and orphans do not', () => {
+    expect(webviewDescendants('linux', linuxTable, 1000)).toEqual([1002, 1003]);
+    expect(webviewDescendants('linux', linuxTable, 31337)).toEqual([]);
+  });
+
+  test('windows WebView2: the GUI\'s browser and its children; Teams\' and an orphan msedgewebview2.exe are excluded', () => {
+    const pids = webviewDescendants('win32', windowsTable, 500);
+    expect(pids).toEqual([501, 502, 503]);
+    for (const stranger of [900, 901, 950]) expect(pids).not.toContain(stranger);
+  });
+
+  test('windows webview stream lines: helper samples with working set, and the process table', () => {
+    expect(parsePowershellLine('{"k":"w","p":[{"Id":501,"Cpu":1.5,"Th":30,"Priv":1048576,"Ws":2097152}]}')).toEqual({
+      kind: 'webview', processes: [{ pid: 501, cpuSec: 1.5, threads: 30, privateBytes: 1048576, rssBytes: 2097152 }],
+    });
+    expect(parsePowershellLine('{"k":"w","p":[]}')).toEqual({ kind: 'webview', processes: [] });
+    const table = parsePowershellLine(JSON.stringify({ k: 't', t: { ProcessId: 501, ParentProcessId: 500, Name: 'msedgewebview2.exe' } }));
+    expect(table).toEqual({ kind: 'table', rows: [{ pid: 501, ppid: 500, comm: 'msedgewebview2.exe', created: null }] });
+  });
+
+  test('aggregation sums the helpers; an exited helper keeps its cpu, a new one counts from zero', () => {
+    const tracker = createSwitchTracker();
+    const first = aggregateWebviewSample({ at: 0, tracker, perPid: new Map([
+      [1002, { cpuSec: 10, threads: 20, footprintBytes: 100 * MIB, rssBytes: 150 * MIB }],
+      [1003, { cpuSec: 2, threads: 5, footprintBytes: 20 * MIB, rssBytes: 30 * MIB }],
+    ]) });
+    expect(first).toEqual({ at: 0, cpuSec: 0, threads: 25, footprintBytes: 120 * MIB, rssBytes: 180 * MIB, processCount: 2 });
+    const second = aggregateWebviewSample({ at: 2000, tracker, perPid: new Map([[1002, { cpuSec: 11, threads: 20, footprintBytes: 90 * MIB, rssBytes: 140 * MIB }]]) });
+    expect(second).toMatchObject({ cpuSec: 1, threads: 20, processCount: 1 });
+    const third = aggregateWebviewSample({ at: 4000, tracker, perPid: new Map([
+      [1002, { cpuSec: 12, threads: 21, footprintBytes: 95 * MIB, rssBytes: 145 * MIB }],
+      [1006, { cpuSec: 0.5, threads: 4, footprintBytes: 10 * MIB, rssBytes: null }],
+    ]) });
+    expect(third).toMatchObject({ cpuSec: 2.5, threads: 25, footprintBytes: 105 * MIB, rssBytes: 145 * MIB, processCount: 2 });
+    const metrics = summarizeWebview({ samples: [first, second, third] });
+    expect(Object.keys(metrics)).toEqual([...WEBVIEW_METRICS]);
+    expect(metrics).toEqual({ cpuPctAvg: 62.5, cpuSecPerMiBOut: null, threadsMax: 25, footprintMiBP50: 105, footprintMiBMax: 120, rssBytes: 180 * MIB, processCount: 2 });
+  });
+
+  test('no helper seen is null, never 0', () => {
+    const tracker = createSwitchTracker();
+    const empty = aggregateWebviewSample({ at: 0, tracker, perPid: new Map() });
+    expect(empty).toEqual({ at: 0, cpuSec: null, threads: null, footprintBytes: null, rssBytes: null, processCount: null });
+    const metrics = summarizeWebview({ samples: [empty, { ...empty, at: 1000 }] });
+    expect(Object.values(metrics).every((value) => value === null)).toBe(true);
+  });
+
+  test('macOS: an explicit macos-xpc exemption with every metric null', () => {
+    const exempt = webviewUnsupported();
+    expect(exempt).toMatchObject({ rssBytes: null, platformUnsupported: 'macos-xpc' });
+    expect(WEBVIEW_METRICS.every((metric) => exempt[metric] === null)).toBe(true);
+    expect(isWebviewExempt('darwin-arm64', exempt)).toBe(true);
+    expect(isWebviewExempt('linux-x64', exempt)).toBe(false);
+    expect(isWebviewExempt('win32-x64', exempt)).toBe(false);
+  });
+
+  test('required metrics: the webview set, without cpuSecPerMiBOut unless output was produced', () => {
+    expect(requiredMetrics(0, 'webview')).toEqual(WEBVIEW_METRICS.filter((metric) => metric !== 'cpuSecPerMiBOut'));
+    expect(requiredMetrics(1, 'webview')).toEqual([...WEBVIEW_METRICS]);
+    expect(requiredMetrics(1)).toEqual(METRICS);
+  });
+
+  test('happy: a measured webview on Linux and Windows and the exemption on macOS validate and pass (exit 0)', () => {
+    for (const result of [gui('linux-x64', measured()), gui('win32-x64', measured()), gui('darwin-arm64', webviewUnsupported())]) {
+      expect(validateResult(result)).toEqual([]);
+      expect(verdict(result)).toEqual({ exitCode: EXIT.pass, verdict: 'pass' });
+    }
+  });
+
+  test('failure: a Linux or Windows gui result without a webview role is UNVERIFIED (exit 4), not 0', () => {
+    for (const platform of ['linux-x64', 'win32-x64', 'darwin-arm64']) {
+      const result = gui(platform, undefined);
+      expect(validateResult(result)).toContain('processes.webview missing');
+      expect(verdict(result)).toEqual({ exitCode: EXIT.unverified, verdict: 'unverified' });
+    }
+    // Wave-1 results of the other scenarios never needed one.
+    expect(validateResult(result())).toEqual([]);
+  });
+
+  test('failure: an empty, stale or null Linux/Windows webview is UNVERIFIED', () => {
+    const empty = summarizeWebview({ samples: [] });
+    for (const platform of ['linux-x64', 'win32-x64']) {
+      const problems = validateResult(gui(platform, empty));
+      expect(problems).toContain('processes.webview.footprintMiBP50 is null');
+      expect(problems).toContain('processes.webview.rssBytes is null');
+      expect(verdict(gui(platform, empty)).exitCode).toBe(EXIT.unverified);
+      expect(verdict(gui(platform, measured({ processCount: null }))).exitCode).toBe(EXIT.unverified);
+      const missingKey = measured();
+      delete missingKey.rssBytes;
+      expect(validateResult(gui(platform, missingKey))).toContain('processes.webview.rssBytes missing');
+    }
+  });
+
+  test('the exemption is honoured only on macOS, only as macos-xpc, and only with every metric null', () => {
+    const borrowed = validateResult(gui('linux-x64', webviewUnsupported()));
+    expect(borrowed).toContain('processes.webview.platformUnsupported "macos-xpc" is not an exemption on linux-x64');
+    expect(borrowed).toContain('processes.webview.rssBytes is null');
+    expect(verdict(gui('win32-x64', webviewUnsupported())).exitCode).toBe(EXIT.unverified);
+    expect(verdict(gui('darwin-arm64', { ...webviewUnsupported(), platformUnsupported: 'other' })).exitCode).toBe(EXIT.unverified);
+    const silentZero = { ...webviewUnsupported(), rssBytes: 0 };
+    expect(validateResult(gui('darwin-arm64', silentZero))).toEqual(['processes.webview.rssBytes must be null under platformUnsupported (got 0)']);
+    expect(verdict(gui('darwin-arm64', silentZero)).exitCode).toBe(EXIT.unverified);
+  });
+
+  test('--compare: an exempt macOS webview is skipped, never failed for its null metrics', () => {
+    const current = gui('darwin-arm64', webviewUnsupported());
+    const comparison = compareResults(current, gui('darwin-arm64', webviewUnsupported()));
+    expect(comparison).toMatchObject({ ok: true, regressions: [], skipped: [{ name: 'webview', reason: 'platform-unsupported:macos-xpc' }] });
+    // A Wave-1 gui baseline has no webview role at all.
+    expect(compareResults(current, gui('darwin-arm64', undefined))).toMatchObject({ ok: true, skipped: [{ name: 'webview' }] });
+    // A baseline that did measure it: the run measured less, so it regresses.
+    const names = compareResults(current, gui('darwin-arm64', measured())).regressions.map((entry) => `${entry.name}:${entry.reason}`);
+    expect(names).toContain('webview.footprintMiBP50:missing-in-current');
+  });
+
+  test('--compare: Linux/Windows webview metrics are judged; a lost role or null metric regresses', () => {
+    for (const platform of ['linux-x64', 'win32-x64']) {
+      const baseline = gui(platform, measured());
+      expect(compareResults(gui(platform, measured()), baseline)).toMatchObject({ ok: true, skipped: [] });
+      const heavier = compareResults(gui(platform, measured({ footprintMiBP50: 130, rssBytes: 250 * MIB })), baseline);
+      expect(heavier.regressions.map((entry) => entry.name)).toEqual(['webview.footprintMiBP50', 'webview.rssBytes']);
+      expect(compareResults(gui(platform, undefined), baseline).regressions.map((entry) => `${entry.name}:${entry.reason}`)).toEqual(['webview:role-missing-in-current']);
+      const nulled = compareResults(gui(platform, summarizeWebview({ samples: [] })), baseline);
+      expect(nulled.ok).toBe(false);
+      expect(nulled.regressions.every((entry) => entry.reason === 'missing-in-current')).toBe(true);
+      // Borrowing the macOS exemption off macOS skips nothing.
+      const borrowed = compareResults(gui(platform, webviewUnsupported()), baseline);
+      expect(borrowed.skipped).toEqual([]);
+      expect(borrowed.ok).toBe(false);
+    }
+  });
+
+  test('summary rows: webview-only metrics are not printed as null host metrics', () => {
+    const summary = renderSummary({ ...gui('darwin-arm64', webviewUnsupported()), verdict: 'pass', exitCode: 0 });
+    const row = summary.split('\n').find((line) => line.startsWith('| webview |'));
+    expect(row.split('|').map((cell) => cell.trim()).slice(2, -1)).toEqual(METRICS.map((metric) => (WEBVIEW_METRICS.includes(metric) ? 'null' : '-')));
   });
 });
