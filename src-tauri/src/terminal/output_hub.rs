@@ -4,6 +4,7 @@ use ferryx_ptykeeper::rawlog::{
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use thiserror::Error;
@@ -735,7 +736,7 @@ impl BoundedBuffer {
         // Full reconstruction uses retained VT units; contiguous deltas and the
         // separately budgeted machine transport continue to use exact ring bytes.
         let retained_pending;
-        let (items, prefix): (Vec<(u64, &[u8])>, Vec<u8>) = if from_retained && full {
+        let (items, prefix): (Vec<(u64, Cow<'_, [u8]>)>, Vec<u8>) = if from_retained && full {
             retained_pending = self.retained.pending();
             let items = self.retained.records_with_pending(&retained_pending);
             (items, self.retained.state_prelude())
@@ -743,7 +744,7 @@ impl BoundedBuffer {
             (
                 self.records()
                     .filter(|record| full || Some(record.seq) > after_sequence)
-                    .map(|record| (record.seq, record.bytes))
+                    .map(|record| (record.seq, Cow::Borrowed(record.bytes)))
                     .collect(),
                 if full
                     && self.bracketed_paste_enabled
@@ -4580,7 +4581,7 @@ mod tests {
         let (sequence, bytes) = records.last().expect("post-gap record");
         // Chunks after the seam still coalesce, but never into the seam's record.
         assert_eq!(*sequence, boundary.sequence + 1);
-        assert_eq!(*bytes, b"after-more".as_slice());
+        assert_eq!(&bytes[..], b"after-more".as_slice());
     }
 
     #[test]

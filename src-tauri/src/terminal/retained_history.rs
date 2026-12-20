@@ -4,6 +4,7 @@
 //! incremental (`after_sequence`) replay and machine transport accounting; this structure
 //! keeps the longer, protocol-safe history a restarted GUI replays from scratch.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use super::vt_state::TerminalStateRecorder;
@@ -173,7 +174,7 @@ impl RetainedHistory {
         let pending = self.pending();
         let mut body = Vec::with_capacity(self.len() + pending.bytes.len());
         for (_, bytes) in self.records_with_pending(&pending) {
-            body.extend_from_slice(bytes);
+            body.extend_from_slice(&bytes);
         }
         // The prelude re-establishes attributes and is never a query, so cleaning runs on the
         // body alone and cannot disturb it. Cleaning here - at the replay boundary - leaves the
@@ -193,19 +194,25 @@ impl RetainedHistory {
         out
     }
 
-    pub fn records_with_pending<'a>(&'a self, pending: &'a Pending) -> Vec<(u64, &'a [u8])> {
+    pub fn records_with_pending<'a>(&'a self, pending: &'a Pending) -> Vec<(u64, Cow<'a, [u8]>)> {
         let mut records: Vec<_> = self
             .text
             .iter()
             .chain(self.images.iter())
-            .map(|record| (record.order, record.sequence, record.bytes.as_slice()))
+            .map(|record| {
+                (
+                    record.order,
+                    record.sequence,
+                    Cow::Borrowed(record.bytes.as_slice()),
+                )
+            })
             .collect();
         if pending.parts.is_empty() && !pending.bytes.is_empty() {
             let next_order = records.iter().map(|r| r.0).max().map_or(0, |m| m + 1);
             records.push((
                 next_order,
                 pending.sequence.unwrap_or(0),
-                &pending.bytes[..],
+                Cow::Borrowed(&pending.bytes[..]),
             ));
         } else {
             for (index, &(start, order, sequence)) in pending.parts.iter().enumerate() {
@@ -214,7 +221,7 @@ impl RetainedHistory {
                     .get(index + 1)
                     .map_or(pending.bytes.len(), |part| part.0);
                 if start < end {
-                    records.push((order, sequence, &pending.bytes[start..end]));
+                    records.push((order, sequence, Cow::Borrowed(&pending.bytes[start..end])));
                 }
             }
         }
@@ -319,7 +326,7 @@ impl RetainedHistory {
     }
 
     /// Records in stream order, merged from the two budget-separated queues.
-    pub fn records(&self) -> Vec<(u64, &[u8])> {
+    pub fn records(&self) -> Vec<(u64, Cow<'_, [u8]>)> {
         let mut merged = Vec::with_capacity(self.text.len() + self.images.len());
         let mut text = self.text.iter().peekable();
         let mut images = self.images.iter().peekable();
@@ -336,7 +343,7 @@ impl RetainedHistory {
                 text.next()
             };
             if let Some(record) = record {
-                merged.push((record.sequence, record.bytes.as_slice()));
+                merged.push((record.sequence, Cow::Borrowed(record.bytes.as_slice())));
             }
         }
         merged
@@ -832,7 +839,7 @@ mod tests {
         // inserting individual records into its private image queue.
         let mut restored = RetainedHistory::new(budget);
         for (sequence, bytes) in original.records() {
-            restored.push(sequence, bytes);
+            restored.push(sequence, &bytes);
         }
         restored.restore_state(original.state());
         assert_eq!(restored.replay(), original.replay());
@@ -1117,9 +1124,9 @@ mod tests {
         let records = retained.records();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].0, 1);
-        assert_eq!(records[0].1, b"before");
+        assert_eq!(&records[0].1[..], b"before");
         assert_eq!(records[1].0, 1);
-        assert_eq!(records[1].1, b"after");
+        assert_eq!(&records[1].1[..], b"after");
     }
 
     #[test]
