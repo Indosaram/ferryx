@@ -111,7 +111,8 @@ probe_s3_reachable() {
 
   state="down"
   if command -v curl >/dev/null 2>&1; then
-    code=$(curl --connect-timeout 1 --max-time 2 -s -o /dev/null -w '%{http_code}' "$SCCACHE_ENDPOINT" 2>/dev/null || true)
+    # R2 is TLS: name lookup, connect and handshake take over a second from some hosts (instabox).
+    code=$(curl --connect-timeout 3 --max-time 5 -s -o /dev/null -w '%{http_code}' "$SCCACHE_ENDPOINT" 2>/dev/null || true)
     case "$code" in
       [1-5][0-9][0-9]) state="ok" ;;
       *) state="down" ;;
