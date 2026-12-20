@@ -1,4 +1,5 @@
 import { fireEvent, screen } from "@testing-library/react";
+import { flushSync } from "react-dom";
 
 /** Switches RemoteApp into Terminal view on both desktop (header toggle) and phone (More actions menu). */
 export function openRemoteTerminalView(): void {
@@ -8,7 +9,9 @@ export function openRemoteTerminalView(): void {
     return;
   }
   if (screen.queryByTestId("remote-terminal")) return;
-  fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+  flushSync(() => {
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+  });
   fireEvent.click(screen.getByTestId("overflow-action-open-terminal"));
 }
 
