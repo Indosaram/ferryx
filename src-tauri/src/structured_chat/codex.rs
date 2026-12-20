@@ -755,7 +755,11 @@ pub(crate) fn notification_events(
             }
         }
         "thread/tokenUsage/updated" => {
-            let usage = &params["tokenUsage"]["total"];
+            // `last` is the request this update reports; `total` is the thread's running sum. A
+            // usage part is one report (the store adds parts up for `SessionStats`, and the
+            // context meter reads the newest one), so the running sum would be counted again on
+            // every update and read as a context far larger than the window.
+            let usage = &params["tokenUsage"]["last"];
             vec![ProviderEvent::Part(PartDraft {
                 turn_id: turn_id.clone(),
                 payload: PartKind::Usage {
@@ -2154,7 +2158,9 @@ mod tests {
         let events = notification_events(
             "thread/tokenUsage/updated",
             &json!({"turnId": "t1", "tokenUsage": {
-                "total": {"totalTokens": 21575, "inputTokens": 21310, "cachedInputTokens": 6912,
+                "total": {"totalTokens": 90210, "inputTokens": 88000, "cachedInputTokens": 40000,
+                    "outputTokens": 2210},
+                "last": {"totalTokens": 21575, "inputTokens": 21310, "cachedInputTokens": 6912,
                     "outputTokens": 265},
                 "modelContextWindow": 258400}}),
             &mut buffers,
