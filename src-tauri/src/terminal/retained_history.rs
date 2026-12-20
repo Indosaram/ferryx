@@ -35,9 +35,10 @@ pub const RETAINED_COMPRESSION_ENV: &str = "FERRYX_RETAINED_COMPRESSION";
 const MIN_SEALABLE_BLOCK_BYTES: usize = 2 * 1024;
 const MIN_SEALABLE_BLOCK_BUDGET: usize = 8 * 1024;
 /// Largest coalescing block. A block stays raw until it is sealed, so on a large budget
-/// `text_bytes / 64` would leave hundreds of KiB uncompressed in every session's open tail;
-/// LZ4 gains little past this size anyway.
-const MAX_SEALABLE_BLOCK_BYTES: usize = 16 * 1024;
+/// `text_bytes / 64` would leave hundreds of KiB uncompressed in every session's open tail.
+/// 64 KiB is LZ4's whole back-reference window, so a larger block finds no further matches, and
+/// a smaller one pays the per-block compress and allocation cost more often for the same bytes.
+const MAX_SEALABLE_BLOCK_BYTES: usize = 64 * 1024;
 
 /// Whether an environment value leaves retained compression on: only `0` and `false` disable it.
 pub fn retained_compression_from_env_value(value: Option<&str>) -> bool {
@@ -1840,8 +1841,12 @@ mod tests {
             16 * 1024
         );
         assert_eq!(
+            RetentionBudget::from_text_capacity(4 * 1024 * 1024).text_block_bytes(),
+            64 * 1024
+        );
+        assert_eq!(
             RetentionBudget::from_text_capacity(30 * 1024 * 1024).text_block_bytes(),
-            16 * 1024
+            64 * 1024
         );
     }
 
@@ -1854,7 +1859,7 @@ mod tests {
             image_bytes: 4096,
         };
         assert_eq!(budget.text_block_bytes(), MAX_SEALABLE_BLOCK_BYTES);
-        assert_eq!(MAX_SEALABLE_BLOCK_BYTES, 16 * 1024);
+        assert_eq!(MAX_SEALABLE_BLOCK_BYTES, 64 * 1024);
     }
 
     #[test]
@@ -1867,7 +1872,7 @@ mod tests {
             usize::MAX,
             true,
         );
-        let chunk = "compiled ok\r\n".repeat(2048);
+        let chunk = "compiled ok\r\n".repeat(8192);
         assert!(chunk.len() >= MAX_SEALABLE_BLOCK_BYTES);
         retained.push(1, chunk.as_bytes());
 
@@ -1893,7 +1898,8 @@ mod tests {
             usize::MAX,
             false,
         );
-        let chunk = "compiled ok\r\n".repeat(2048);
+        let chunk = "compiled ok\r\n".repeat(8192);
+        assert!(chunk.len() >= MAX_SEALABLE_BLOCK_BYTES);
         retained.push(1, chunk.as_bytes());
 
         assert!(retained

@@ -21,7 +21,7 @@ pub const COMPRESSION_STEP_INTERVAL: Duration = Duration::from_millis(8);
 /// Longest a terminal fed by continuous output waits before a pass starts anyway. Each output still
 /// restarts the idle delay, but never past this bound from the first output the last pass did not
 /// see, so a session that never goes quiet for [`COMPRESSION_IDLE_DELAY`] is still compressed.
-pub const STREAMING_COMPRESSION_MAX_DELAY: Duration = Duration::from_secs(10);
+pub const STREAMING_COMPRESSION_MAX_DELAY: Duration = Duration::from_secs(30);
 
 /// Scheduling result of one incremental compression step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,19 +128,30 @@ impl CompressionScheduler {
     /// Records activity on a terminal nobody looks at directly (the daemon's headless mirror),
     /// whose output may never pause for the idle delay. Activity restarts the idle delay as
     /// [`Self::mark_activity`] does, but never past [`STREAMING_COMPRESSION_MAX_DELAY`] after the
-    /// first activity the last pass did not cover. A pass already due keeps its deadline, and the
-    /// next step does not treat the changed activity token as a reason to restart it, so a pass
-    /// under continuous output still runs to completion.
-    pub fn mark_streaming_activity(&mut self, now: Instant) {
+    /// first activity the last pass did not cover. Once output has kept coming for the idle delay
+    /// the pass is armed straight at that bound, so the owner sleeps once instead of waking every
+    /// time the idle deadline moves. A pass already due keeps its deadline, and the next step does
+    /// not treat the changed activity token as a reason to restart it, so a pass under continuous
+    /// output still runs to completion.
+    ///
+    /// Returns true when this activity armed a scheduler that had nothing scheduled, so an owner
+    /// parked until the next activity must be woken; false when a deadline was already armed.
+    pub fn mark_streaming_activity(&mut self, now: Instant) -> bool {
         if !self.supported {
-            return;
+            return false;
         }
+        let was_unarmed = self.due_at.is_none();
         let first = *self.first_uncompressed_activity.get_or_insert(now);
         let max_deadline = first + STREAMING_COMPRESSION_MAX_DELAY;
         if !self.due_at.is_some_and(|due| due <= now) {
-            self.due_at = Some((now + COMPRESSION_IDLE_DELAY).min(max_deadline));
+            self.due_at = if now.saturating_duration_since(first) >= COMPRESSION_IDLE_DELAY {
+                Some(max_deadline)
+            } else {
+                Some((now + COMPRESSION_IDLE_DELAY).min(max_deadline))
+            };
         }
         self.continuing = false;
+        was_unarmed && self.due_at.is_some()
     }
 
     /// Time from `now` until the next step is due (zero when overdue), or `None` when nothing
@@ -396,10 +407,10 @@ mod tests {
     }
 
     #[test]
-    fn compression_scheduler_continuous_streaming_is_compressed_at_the_max_delay() {
+    fn compression_scheduler_continuous_streaming_is_compressed_at_the_streaming_max_delay() {
         let mut scheduler = CompressionScheduler::default();
         let start = Instant::now();
-        for second in 0..=10u64 {
+        for second in 0..=STREAMING_COMPRESSION_MAX_DELAY.as_secs() {
             let at = start + Duration::from_secs(second);
             assert!(
                 !scheduler.is_due(at) || at >= start + STREAMING_COMPRESSION_MAX_DELAY,
@@ -436,6 +447,48 @@ mod tests {
         scheduler.mark_streaming_activity(now);
         assert_eq!(scheduler.first_uncompressed_activity, Some(now));
         assert_eq!(scheduler.next_wakeup(now), Some(COMPRESSION_IDLE_DELAY));
+    }
+
+    #[test]
+    fn compression_scheduler_sustained_streaming_sleeps_until_the_max_delay() {
+        let mut scheduler = CompressionScheduler::default();
+        let start = Instant::now();
+        assert!(
+            scheduler.mark_streaming_activity(start),
+            "the first activity arms an idle scheduler"
+        );
+        assert!(
+            !scheduler.mark_streaming_activity(start + Duration::from_secs(1)),
+            "an armed scheduler needs no wakeup"
+        );
+        assert!(!scheduler.mark_streaming_activity(start + COMPRESSION_IDLE_DELAY));
+
+        let now = start + COMPRESSION_IDLE_DELAY;
+        assert_eq!(
+            scheduler.next_wakeup(now),
+            Some(STREAMING_COMPRESSION_MAX_DELAY - COMPRESSION_IDLE_DELAY),
+            "output that lasted the idle delay arms the pass at the streaming bound"
+        );
+        for second in 3..STREAMING_COMPRESSION_MAX_DELAY.as_secs() {
+            let at = start + Duration::from_secs(second);
+            assert!(!scheduler.mark_streaming_activity(at));
+            assert_eq!(
+                scheduler.next_wakeup(at),
+                Some(STREAMING_COMPRESSION_MAX_DELAY - Duration::from_secs(second)),
+                "later output must not move the deadline at {second}s"
+            );
+        }
+        assert!(scheduler.is_due(start + STREAMING_COMPRESSION_MAX_DELAY));
+
+        scheduler.disarm();
+        assert!(
+            scheduler.mark_streaming_activity(start + STREAMING_COMPRESSION_MAX_DELAY),
+            "a disarmed scheduler is armed again by the next activity"
+        );
+
+        let mut unsupported = CompressionScheduler::default();
+        unsupported.record(start, CompressionStep::Unsupported);
+        assert!(!unsupported.mark_streaming_activity(start));
     }
 
     #[test]

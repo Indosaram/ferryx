@@ -1091,21 +1091,37 @@ fn spawn_screen_compression(hub: &Arc<RwLock<SessionHub>>) -> Option<tokio::task
 }
 
 /// Compression steps one wakeup of the mirror's driver runs while the pass stays pending. A step
-/// compresses at most one page, so a batch holds the mirror's lock for well under a millisecond,
-/// and a pass over a busy session's scrollback costs a few wakeups instead of one per page.
-const SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP: usize = 16;
+/// compresses at most one page, so a batch holds the mirror's lock only briefly, and a pass over
+/// a busy session's scrollback costs a few wakeups instead of one per page.
+const SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP: usize = 64;
 
 async fn drive_screen_compression(
     hub: Weak<RwLock<SessionHub>>,
     activity: Arc<tokio::sync::Notify>,
 ) {
     loop {
-        let enabled = super::cached_terminal_preferences().scrollback_compression;
         // The wall clock the mirror's activity marks also use. A sleep may end slightly before
         // the step is due; the scheduler then reports the remainder. Every guard is released
         // before the next await.
         let now = std::time::Instant::now();
         let wakeup = {
+            let Some(hub) = hub.upgrade() else { return };
+            let hub = hub.read();
+            let Some(screen) = hub.screen.as_ref() else {
+                return;
+            };
+            let screen = screen.lock();
+            if !screen.compression_supported() {
+                // Nothing will ever be scheduled again; waking on every feed would only
+                // contend with publishers for the hub and screen locks.
+                return;
+            }
+            screen.compression_wakeup(now)
+        };
+        let wakeup = if wakeup == Some(std::time::Duration::ZERO) {
+            // A pass is due. The preference is read with no hub or screen lock held, and only
+            // here, so a wakeup that finds nothing due never touches the preferences lock.
+            let enabled = super::cached_terminal_preferences().scrollback_compression;
             let Some(hub) = hub.upgrade() else { return };
             let hub = hub.read();
             let Some(screen) = hub.screen.as_ref() else {
@@ -1120,11 +1136,11 @@ async fn drive_screen_compression(
                 tracing::warn!(%error, "screen mirror scrollback compression step failed");
             }
             if !screen.compression_supported() {
-                // Nothing will ever be scheduled again; waking on every feed would only
-                // contend with publishers for the hub and screen locks.
                 return;
             }
             screen.compression_wakeup(now)
+        } else {
+            wakeup
         };
         match wakeup {
             Some(wait) => tokio::time::sleep(wait).await,
