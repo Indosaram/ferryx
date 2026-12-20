@@ -54,6 +54,7 @@ import {
 import { ChatCodeBlock } from "./messages/ChatCodeBlock";
 import { useChatDensity } from "./ChatDensityContext";
 import { formatDurationCompact, useLiveStopwatch } from "./useLiveStopwatch";
+import { ThinkingLoader, ThinkingRays } from "./ThinkingLoader";
 import { MermaidCodeBlock } from "./messages/mermaidBlock";
 import { ZoomableImage } from "./messages/imageLightbox";
 import { MarkdownLink } from "./messages/markdownLinks";
@@ -93,6 +94,9 @@ export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
   label,
   className,
 }) => {
+  // One clock for the whole working stretch: thinking -> tool -> thinking keeps counting, and the
+  // indicator unmounts (so the clock restarts) only when the turn goes idle.
+  const [startedAt] = useState(() => Date.now());
   if (state === "idle") return null;
 
   const config = {
@@ -107,14 +111,14 @@ export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
   return (
     <div className={cn("inline-flex items-center text-sm", config.textColor, className)}>
       <CrossfadeSlot swapKey={`${state}:${config.text}`}>
-        <span className="inline-flex items-center gap-2">
-          {config.working ? (
-            <Loader2 aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
-          ) : (
+        {config.working ? (
+          <ThinkingLoader label={config.text} startedAt={startedAt} />
+        ) : (
+          <span className="inline-flex items-center gap-2">
             <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
-          )}
-          <span className={cn("whitespace-nowrap", config.working && "work-shimmer-text")}>{config.text}</span>
-        </span>
+            <span className="whitespace-nowrap">{config.text}</span>
+          </span>
+        )}
       </CrossfadeSlot>
     </div>
   );
@@ -388,15 +392,37 @@ export interface ThinkingBlockProps {
 
 export type ChatWorkItem = ToolCallCardProps | ThinkingBlockProps;
 
-export const ThinkingBlock: React.FC<{ text: string; source?: "prose" }> = ({
+export const ThinkingBlock: React.FC<{
+  text: string;
+  source?: "prose";
+  /** The reasoning is still arriving: rays, a pulsing `Thinking…` and a live clock. */
+  streaming?: boolean;
+}> = ({
   text,
   source,
+  streaming = false,
 }) => {
   const [expanded, setExpanded] = useState(false);
+  // Only a thought watched live has a length; one loaded from history settles as plain "Thought".
+  const [liveSince, setLiveSince] = useState<number | null>(() => (streaming ? Date.now() : null));
+  const [thoughtMs, setThoughtMs] = useState<number | null>(null);
+  useEffect(() => {
+    if (streaming) {
+      if (liveSince === null) setLiveSince(Date.now());
+      return;
+    }
+    if (liveSince !== null && thoughtMs === null) setThoughtMs(Date.now() - liveSince);
+  }, [liveSince, streaming, thoughtMs]);
   const trimmed = text ? text.trim() : "";
   const firstLine = trimmed ? trimmed.split("\n")[0] : "";
   const canExpand = trimmed.length > 0;
   const isProse = source === "prose";
+  const live = streaming && !isProse;
+  const phase = live
+    ? "Thinking…"
+    : thoughtMs === null
+      ? "Thought"
+      : `Thought for ${formatDurationCompact(thoughtMs, false)}`;
 
   const labelNode = isProse ? (
     <>
@@ -405,11 +431,12 @@ export const ThinkingBlock: React.FC<{ text: string; source?: "prose" }> = ({
     </>
   ) : (
     <>
-      <span className="font-medium">Thinking</span>
+      {live && <ThinkingRays className="mr-1.5 inline-block align-[-2px]" />}
+      <span className="font-medium">{phase}</span>
       {firstLine && (
         <>
           {" "}
-          <span>{firstLine}</span>
+          <span className={cn(!live && "text-chat-foreground-tertiary")}>{firstLine}</span>
         </>
       )}
     </>
@@ -434,8 +461,9 @@ export const ThinkingBlock: React.FC<{ text: string; source?: "prose" }> = ({
       expanded={expanded}
       onToggle={() => setExpanded((prev) => !prev)}
       isError={false}
-      isRunning={false}
+      isRunning={live}
       expandedContent={expandedPanel}
+      trailing={live ? <WorkRowDuration running /> : undefined}
     />
   );
 };
@@ -1480,7 +1508,9 @@ export const ReferencePartView: React.FC<{
    * match marks (and next/prev's scroll target) are real elements in the DOM.
    */
   highlightProse?: ((part: ReferencePart) => React.ReactNode) | null;
-}> = ({ part, context, timestamp, className, mathInProse = false, highlightProse = null }) => {
+  /** This thinking part is the one the agent is writing right now. */
+  live?: boolean;
+}> = ({ part, context, timestamp, className, mathInProse = false, highlightProse = null, live = false }) => {
   switch (part.kind) {
     case "text":
       if (highlightProse) {
@@ -1505,7 +1535,7 @@ export const ReferencePartView: React.FC<{
         />
       );
     case "thinking":
-      return <ThinkingBlock text={part.text} />;
+      return <ThinkingBlock text={part.text} streaming={live} />;
     // A skill chip is drawn once, by the turn's skill list: the reference filters `skill` out of
     // the parts it renders in order (`ChatView.tsx:322`).
     case "skill":
@@ -1606,6 +1636,8 @@ export const ReferencePartList: React.FC<{
   mathInProse?: boolean;
   /** Find draws prose parts as highlighted text so matches are in the DOM. */
   highlightProse?: ((part: ReferencePart) => React.ReactNode) | null;
+  /** The agent is thinking right now: a trailing thinking part draws as live. */
+  liveThinking?: boolean;
 }> = ({
   parts,
   hideWork = false,
@@ -1614,6 +1646,7 @@ export const ReferencePartList: React.FC<{
   className,
   mathInProse = false,
   highlightProse = null,
+  liveThinking = false,
 }) => {
   const nesting = planReferenceWorkNesting(parts);
   const segments = groupReferenceWorkParts(parts);
@@ -1641,6 +1674,7 @@ export const ReferencePartList: React.FC<{
               context={context}
               timestamp={timestamp}
               highlightProse={highlightProse}
+              live={liveThinking && segment.part.kind === "thinking" && segment.index === parts.length - 1}
             />
           );
         }
