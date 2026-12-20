@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import React, { useState, useEffect } from "react";
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { RemoteApp } from "./RemoteApp";
 import { hasRemoteWorkspaceHeader, openRemoteTerminalView } from "./testOpenTerminal";
 import { openWorkspacePicker } from "./home/phoneHomeTestUtils";

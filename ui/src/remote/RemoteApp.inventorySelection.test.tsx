@@ -669,7 +669,7 @@ describe("RemoteApp machine inventory selection", () => {
       await act(async () => { fireEvent.click(main); });
       await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
       openRemoteTerminalView();
-      await screen.findByTestId("remote-terminal");
+      await screen.findByTestId("remote-view-mode-chat");
       return harness;
     }
 
@@ -680,7 +680,7 @@ describe("RemoteApp machine inventory selection", () => {
       await act(async () => { fireEvent.click(feature); });
       await waitFor(() => {
         expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
-        expect(screen.queryByTestId("remote-terminal")).toBeNull();
+        expect(screen.queryByTestId("remote-view-mode-chat")).toBeNull();
       });
     });
 
@@ -692,7 +692,8 @@ describe("RemoteApp machine inventory selection", () => {
       const feature = await findSidebarRow("ws-ferryx", "feature");
       await act(async () => { fireEvent.click(feature); });
       await screen.findByText(/still listing its terminals/);
-      expect(screen.getByTestId("remote-terminal")).toBeInTheDocument();
+      expect(screen.getByTestId("remote-view-mode-chat")).toBeInTheDocument();
+      expect(screen.queryByTestId("mobile-chat-workspace")).toBeNull();
       expect(harness.sessionCreatePosts()).toEqual([]);
     });
   });
