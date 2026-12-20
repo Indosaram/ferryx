@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Plus, SlidersHorizontal, X } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { useChatDensity } from "../ChatDensityContext";

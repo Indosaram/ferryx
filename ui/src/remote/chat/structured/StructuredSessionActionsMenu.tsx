@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronRight, GitBranch, Layers, MoreHorizontal, Trash2, Undo2 } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { useChatDensity } from "../ChatDensityContext";
