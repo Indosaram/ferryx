@@ -364,11 +364,19 @@ impl ScreenMirror {
         self.terminal.set_program_status_reply_capture(false);
         self.terminal.set_vt_query_reply_capture(false);
         self.feed(bytes);
+        // A BEL in bytes the program already printed rang when it was live; counting it again
+        // would ring a hibernated pane on the next live chunk.
+        let _ = self.terminal.take_bell_count();
         self.terminal.set_program_status_muted(false);
         self.terminal
             .set_program_status_reply_capture(self.program_status.is_some());
         self.terminal
             .set_vt_query_reply_capture(self.vt_query_replies_enabled);
+    }
+
+    /// Drains the BELs live [`Self::feed`] calls rang since the last call.
+    pub fn take_bell_count(&mut self) -> u64 {
+        self.terminal.take_bell_count()
     }
 
     /// Drains the query replies kept since the last call and reports the summary when it changed.
@@ -671,6 +679,19 @@ mod tests {
         ));
         mirror.feed_replay(b"\r\nreplay");
         assert_ne!(before.epoch, mirror.grid_frame(0).unwrap().epoch);
+    }
+
+    #[test]
+    fn feed_replay_discards_replayed_bells_and_live_feed_counts_them() {
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        mirror.feed_replay(b"seeded\x07 history\x07\r\n");
+        assert_eq!(mirror.take_bell_count(), 0, "replayed BELs already rang");
+        mirror.feed(b"live\x07\r\n");
+        assert_eq!(mirror.take_bell_count(), 1);
+        assert_eq!(mirror.take_bell_count(), 0, "the count is drained");
+        // A BEL that terminates an OSC title is not a bell.
+        mirror.feed(b"\x1b]2;title\x07");
+        assert_eq!(mirror.take_bell_count(), 0);
     }
 
     #[test]

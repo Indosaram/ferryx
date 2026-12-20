@@ -574,7 +574,8 @@ pub fn start_managed_pump_token<R: Runtime>(
                             | Ok(DaemonStreamMessage::AgentScreen { .. })
                             | Ok(DaemonStreamMessage::DagRunUpdated { .. })
                             | Ok(DaemonStreamMessage::DagInventory { .. })
-                            | Ok(DaemonStreamMessage::Mail { .. }) => {}
+                            | Ok(DaemonStreamMessage::Mail { .. })
+                            | Ok(DaemonStreamMessage::Bell { .. }) => {}
                             Ok(DaemonStreamMessage::Exit {
                                 exit_code,
                                 incarnation,
@@ -684,7 +685,8 @@ pub fn start_managed_pump_token<R: Runtime>(
                 | Some(DaemonStreamMessage::AgentScreen { .. })
                 | Some(DaemonStreamMessage::DagRunUpdated { .. })
                 | Some(DaemonStreamMessage::DagInventory { .. })
-                | Some(DaemonStreamMessage::Mail { .. }) => {}
+                | Some(DaemonStreamMessage::Mail { .. })
+                | Some(DaemonStreamMessage::Bell { .. }) => {}
                 Some(DaemonStreamMessage::Exit {
                     exit_code,
                     incarnation,

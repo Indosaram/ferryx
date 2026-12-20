@@ -6859,6 +6859,7 @@ impl DaemonServer {
         if is_local {
             capabilities.push(super::mail_service::MAIL_CAPABILITY.into());
             capabilities.push(super::protocol::GRID_FRAMES_CAPABILITY.into());
+            capabilities.push(super::protocol::SESSION_BELL_EVENTS_CAPABILITY.into());
         }
         capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
@@ -10422,6 +10423,7 @@ impl DaemonServer {
                             // retiring daemon that long.
                             | Ok(DaemonRequest::LayoutGet { .. })
                             | Ok(DaemonRequest::SubscribeRemoteEvents)
+                            | Ok(DaemonRequest::SubscribeSessionBells)
                             | Ok(DaemonRequest::SubscribeDag { .. })
                             | Ok(DaemonRequest::PairedExecAttach { .. })
                             | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
@@ -12910,6 +12912,45 @@ impl DaemonServer {
                             || write_half.flush().await.is_err()
                         {
                             return;
+                        }
+                    }
+                }
+                Ok(DaemonRequest::SubscribeSessionBells) => {
+                    if !is_local {
+                        daemon_error("Session bell subscription requires local owner socket")
+                    } else {
+                        // Subscribed before the answer, so no BEL published after it is missed.
+                        let mut bells = self.terminal_service.output_hub().subscribe_session_bells();
+                        let Ok(mut ok) = serde_json::to_vec(&DaemonResponse::SubscribeSessionBellsOk) else { return; };
+                        ok.push(b'\n');
+                        if write_half.write_all(&ok).await.is_err() || write_half.flush().await.is_err() {
+                            return;
+                        }
+                        loop {
+                            line.clear();
+                            let received = tokio::select! {
+                                // The desktop never writes after subscribing; EOF means it is gone.
+                                read = reader.read_line(&mut line) => {
+                                    if !matches!(read, Ok(n) if n > 0) { return; }
+                                    continue;
+                                }
+                                received = bells.recv() => received,
+                            };
+                            let bell = match received {
+                                Ok(bell) => bell,
+                                // BELs dropped for a slow subscriber are lost; later ones still ring.
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => return,
+                            };
+                            let frame = DaemonStreamMessage::Bell {
+                                session_id: bell.session_id.into(),
+                                count: bell.count,
+                            };
+                            let Ok(mut json) = serde_json::to_vec(&frame) else { continue };
+                            json.push(b'\n');
+                            if write_half.write_all(&json).await.is_err() || write_half.flush().await.is_err() {
+                                return;
+                            }
                         }
                     }
                 }
@@ -21710,6 +21751,117 @@ mod tests {
             .await
             .expect("grid task ends")
             .expect("grid task succeeds");
+    }
+
+    /// `sessionBellEventsV1`: one daemon-wide `SubscribeSessionBells` stream carries every BEL that
+    /// live output rings on a session's screen mirror, and nothing else (a BEL that ends an OSC
+    /// title is not a bell). It is advertised on the local owner socket within protocol v6.
+    #[tokio::test]
+    async fn bell_subscription_streams_live_bells_on_the_local_owner_socket() {
+        let server = Arc::new(DaemonServer::new_with_paths(None, None));
+        let hub = Arc::clone(server.terminal_service().output_hub());
+        hub.register_session("bell-live");
+        let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+        let server_clone = Arc::clone(&server);
+        let server_task = tokio::spawn(async move {
+            server_clone.handle_client(server_stream).await;
+        });
+        let (read_half, mut write_half) = tokio::io::split(client_stream);
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let mut responses = Vec::new();
+        for request in [
+            DaemonRequest::Handshake {
+                version: DAEMON_PROTOCOL_VERSION,
+                token: None,
+            },
+            DaemonRequest::SubscribeSessionBells,
+        ] {
+            let mut json = serde_json::to_string(&request).unwrap();
+            json.push('\n');
+            write_half.write_all(json.as_bytes()).await.unwrap();
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("response within bound")
+                .unwrap();
+            responses.push(serde_json::from_str::<DaemonResponse>(line.trim()).unwrap());
+        }
+        match &responses[0] {
+            DaemonResponse::HandshakeOk {
+                version,
+                capabilities,
+                ..
+            } => {
+                assert_eq!(*version, DAEMON_PROTOCOL_VERSION);
+                assert!(
+                    capabilities
+                        .iter()
+                        .any(|c| c == crate::daemon::protocol::SESSION_BELL_EVENTS_CAPABILITY),
+                    "{capabilities:?}"
+                );
+            }
+            other => panic!("handshake: {other:?}"),
+        }
+        assert!(
+            matches!(responses[1], DaemonResponse::SubscribeSessionBellsOk),
+            "{:?}",
+            responses[1]
+        );
+
+        // Published in order on one hub: a frame for either of the first two would arrive first.
+        hub.publish("bell-live", b"\x1b]2;title\x07".to_vec());
+        hub.publish("bell-live", b"plain output\r\n".to_vec());
+        hub.publish("bell-live", b"ring\x07\x07\r\n".to_vec());
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("bell frame within bound")
+            .unwrap();
+        match serde_json::from_str::<DaemonStreamMessage>(line.trim()).unwrap() {
+            DaemonStreamMessage::Bell { session_id, count } => {
+                assert_eq!(session_id, "bell-live");
+                assert_eq!(count, 2);
+            }
+            other => panic!("expected a bell frame: {other:?}"),
+        }
+        assert_eq!(hub.bells_published(), 2);
+
+        drop(reader);
+        drop(write_half);
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("bell task ends")
+            .expect("bell task succeeds");
+    }
+
+    /// The bell stream is additive: its request, answer and frame use new tags only, so a v6 peer
+    /// that predates them refuses the request instead of misreading it, and the protocol stays 6.
+    #[test]
+    fn bell_wire_shapes_are_additive_within_protocol_v6() {
+        #[cfg(not(any(feature = "qa-protocol-bump", feature = "qa-protocol-next")))]
+        assert_eq!(DAEMON_PROTOCOL_VERSION, 6);
+        assert_eq!(
+            serde_json::to_value(&DaemonRequest::SubscribeSessionBells).unwrap(),
+            serde_json::json!({ "type": "subscribeSessionBells" })
+        );
+        assert_eq!(
+            serde_json::to_value(&DaemonResponse::SubscribeSessionBellsOk).unwrap(),
+            serde_json::json!({ "type": "subscribeSessionBellsOk" })
+        );
+        let frame = DaemonStreamMessage::Bell {
+            session_id: "s1".into(),
+            count: 3,
+        };
+        let json = serde_json::to_value(&frame).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "bell", "sessionId": "s1", "count": 3 })
+        );
+        assert_eq!(
+            serde_json::from_value::<DaemonStreamMessage>(json).unwrap(),
+            frame
+        );
     }
 
     /// Todo 27: the pane's agent state comes from the daemon. A scripted fake agent on a real PTY,

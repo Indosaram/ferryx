@@ -1884,6 +1884,44 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
 }
 
 #[cfg(feature = "desktop")]
+/// Keeps one daemon-wide session-bell stream (`sessionBellEventsV1`) open for the app's lifetime,
+/// so a hibernated pane, which has no stream of its own, still rings. Tier-2 hibernation is allowed
+/// only while this stream is up; every drop or refusal turns it off until a resubscribe succeeds.
+fn start_session_bell_bridge<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    daemon_client: Arc<DaemonClient>,
+) {
+    let surface_host = app
+        .state::<NativeTerminalSurfaceHostState>()
+        .inner()
+        .clone();
+    tauri::async_runtime::spawn(async move {
+        // The same backoff as the remote event bridge: quick after a restart or handover, 3s while
+        // the daemon stays down or does not serve the stream.
+        const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+        const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+        let mut retry = INITIAL_RETRY;
+        loop {
+            let opened = std::time::Instant::now();
+            if let Err(error) = ipc::native_terminal::run_session_bell_subscription(
+                Some(&app),
+                &surface_host,
+                &daemon_client,
+            )
+            .await
+            {
+                tracing::debug!("Session bell subscription unavailable: {error}");
+            }
+            if opened.elapsed() >= MAX_RETRY {
+                retry = INITIAL_RETRY;
+            }
+            tokio::time::sleep(retry).await;
+            retry = (retry * 2).min(MAX_RETRY);
+        }
+    });
+}
+
+#[cfg(feature = "desktop")]
 /// Wire notification-click routing at app setup.
 ///
 /// Installs the app-wide wake sink (emitting [`NOTIFICATION_ACTIVATED_EVENT`]
@@ -2385,6 +2423,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             crate::browser::download::register_download_event_forwarder(app.handle());
             ipc::browser_sync::start_sync_loop(app.handle().clone());
             start_remote_event_bridge(app.handle().clone(), Arc::clone(&bridge_daemon_client));
+            start_session_bell_bridge(app.handle().clone(), Arc::clone(&bridge_daemon_client));
             // P10/P11: schedule the ambiguous-close and pending-create reapers
             // for the whole app lifetime. Both run their first pass immediately
             // so restart-time leftovers are resolved without waiting a tick.

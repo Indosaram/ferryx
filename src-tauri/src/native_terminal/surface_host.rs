@@ -1400,6 +1400,51 @@ impl NativeTerminalSurfaceHostState {
         self.hibernated_sessions.lock().remove(session_id)
     }
 
+    /// Relays a daemon-wide `SubscribeSessionBells` BEL to the pane of a hibernated session, the
+    /// only pane whose own stream no longer carries it. An attached or warm hidden pane already
+    /// rang through its pump, so relaying there would ring twice. `session_id` is the daemon's
+    /// (backend) id. Returns whether an event was emitted.
+    pub fn relay_daemon_bell<R: Runtime>(
+        &self,
+        app: Option<&tauri::AppHandle<R>>,
+        session_id: &str,
+        count: u64,
+    ) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let pane_session = {
+            let hibernated = self.hibernated_sessions.lock();
+            if hibernated.contains_key(session_id) {
+                Some(session_id.to_string())
+            } else {
+                hibernated
+                    .values()
+                    .find(|record| record.backend_session_id == session_id)
+                    .map(|record| record.session_id.clone())
+            }
+        };
+        let Some(pane_session) = pane_session else {
+            return false;
+        };
+        emit_native_terminal_event(
+            app,
+            &self.event_sink,
+            NativeTerminalEvent::Bell(NativeTerminalBellPayload {
+                session_id: pane_session,
+                count,
+            }),
+        );
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_hibernated_session_for_test(&self, record: HibernatedSessionRecord) {
+        self.hibernated_sessions
+            .lock()
+            .insert(record.session_id.clone(), record);
+    }
+
     /// Acquires a per-session lock blocking Tier-2 hibernation (for modal/copy/search flows).
     pub fn acquire_hibernation_lock(&self, session_id: &str) -> HibernationLockGuard {
         {
@@ -4936,6 +4981,23 @@ pub fn classify_replay(
     }
 }
 
+/// A throwaway terminal rebuilt from an attach answer's history, for reading a session whose pane
+/// holds no terminal (Tier-2 hibernation). PTY writes stay suppressed: the history already reached
+/// the program, so a query in it must not be answered again.
+pub(crate) fn terminal_from_attachment_history(
+    cols: u16,
+    rows: u16,
+    history: &[u8],
+    segments: &[HistorySegment],
+) -> Result<NativeTerminal, NativeTerminalError> {
+    let mut terminal = NativeTerminal::new(cols, rows)?;
+    let _ = terminal.set_scrollback_limit_lines(Some(cached_terminal_preferences().scrollback));
+    terminal.set_pty_writes_suppressed(true);
+    feed_attachment_history(&mut terminal, history, segments)?;
+    terminal.discard_buffered_pty_writes();
+    Ok(terminal)
+}
+
 fn feed_attachment_history(
     terminal: &mut NativeTerminal,
     history: &[u8],
@@ -7105,7 +7167,8 @@ impl NativeTerminalSurfaceHostState {
                     }
                     DaemonStreamMessage::DagRunUpdated { .. }
                     | DaemonStreamMessage::DagInventory { .. }
-                    | DaemonStreamMessage::Mail { .. } => {}
+                    | DaemonStreamMessage::Mail { .. }
+                    | DaemonStreamMessage::Bell { .. } => {}
                     DaemonStreamMessage::Exit { .. } => {
                         let owned_stream_ended = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |session| {
                             if let Err(error) = session.terminal.finish_synchronized_output() {
