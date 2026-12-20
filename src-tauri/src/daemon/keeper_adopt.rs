@@ -551,6 +551,13 @@ mod tests {
     impl KeeperProcess {
         fn start() -> Self {
             let dir = tempfile::tempdir().expect("runtime dir");
+            // The keeper refuses a socket whose parent group or other may write, as a real runtime
+            // dir (0700) never is; tempdir's mode follows the umask, which is 002 on some hosts.
+            std::fs::set_permissions(
+                dir.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .expect("runtime dir 0700");
             let socket = KeeperClient::socket_path(dir.path());
             let mut child = Command::new(keeper_binary())
                 .arg("--socket")
