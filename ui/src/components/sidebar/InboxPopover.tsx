@@ -12,6 +12,7 @@ import { useSessionTriage, type SessionTriagePort } from "../../lib/supervisorPa
 import { selectUnifiedInboxItems, type UnifiedAttentionKind, type UnifiedInboxItem } from "../../lib/attentionProjection";
 import { isEpisodeOptimisticallyAcked, recordOptimisticAck, refreshSessionStatusStore, useSessionStatusSnapshot } from "../../lib/sessionStatusStore";
 import { formatAttentionTime } from "../../features/ferryx/attention/attentionModel";
+import { usePageHidden } from "../../lib/pageVisibility";
 import { IconButton } from "../ui/IconButton";
 import { SuccessCheck } from "../ui/sonner";
 import { useModalDialog } from "../useModalDialog";
@@ -81,6 +82,7 @@ export function InboxPopover({
   const [host, setHost] = useState<HTMLElement | null>(null);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const [tick, setTick] = useState(() => now());
+  const pageHidden = usePageHidden();
   const loadRef = useRef(load);
   loadRef.current = load;
   const snapshotRef = useRef(snapshot);
@@ -131,11 +133,14 @@ export function InboxPopover({
   }, []);
 
 
-  // Ages ("waiting 23 min") move without an event; one slow tick keeps them honest.
+  // Ages ("waiting 23 min") move without an event; one slow tick keeps them honest while the
+  // window is shown, and a reveal catches them up at once.
   useEffect(() => {
+    if (pageHidden) return;
+    setTick(now());
     const timer = window.setInterval(() => setTick(now()), 30_000);
     return () => window.clearInterval(timer);
-  }, [now]);
+  }, [now, pageHidden]);
 
   // Default live mode refreshes the shared store, never creates a second panel subscription.
   const reload = useCallback(() => {

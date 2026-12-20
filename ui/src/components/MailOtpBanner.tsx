@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Check, Copy, KeyRound, Mail, X } from "lucide-react";
 import type { ActiveMailOtp } from "@/mail/useMailShellMonitor";
+import { usePageHidden } from "@/lib/pageVisibility";
 
 export interface MailOtpBannerProps {
   readonly otp: ActiveMailOtp | null;
@@ -18,14 +19,19 @@ function formatRemaining(expiresAtMs: number, nowMs: number): string {
 export function MailOtpBanner({ otp, onDismiss, onOpenEmail }: MailOtpBannerProps) {
   const [copied, setCopied] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const pageHidden = usePageHidden();
 
   useEffect(() => {
     setCopied(false);
-    if (!otp) return;
+  }, [otp?.code, otp?.emailId]);
+
+  // The countdown is only paint: it stops while the window is hidden and catches up on reveal.
+  useEffect(() => {
+    if (!otp || pageHidden) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1_000);
     return () => window.clearInterval(id);
-  }, [otp?.code, otp?.emailId]);
+  }, [otp?.code, otp?.emailId, pageHidden]);
 
   const handleCopy = useCallback(async () => {
     if (!otp) return;

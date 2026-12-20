@@ -18,6 +18,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { BROWSER_AUTO_ARCHIVE_HOURS_STORAGE_KEY } from "../../../lib/storageKeys";
+import { usePageHidden } from "../../../lib/pageVisibility";
 import {
   browserStore,
   type BrowserStore,
@@ -126,13 +127,14 @@ export function runAutoArchiveSweep(
 }
 
 export type BrowserAutoArchiveOptions = AutoArchiveSweepOptions & {
-  /** Sweep cadence in milliseconds; 0 runs one sweep and installs no timer. */
+  /** Sweep cadence in milliseconds; 0 sweeps only on mount and reveal and installs no timer. */
   intervalMs?: number;
 };
 
 /**
  * Runs one sweep on mount and then on `intervalMs`, with the clock and the window
- * injectable. Returns how many tabs the most recent sweep archived.
+ * injectable. The timer stops while the window is hidden and a reveal sweeps at once.
+ * Returns how many tabs the most recent sweep archived.
  */
 export function useBrowserAutoArchive(
   store: BrowserStore = browserStore,
@@ -144,6 +146,7 @@ export function useBrowserAutoArchive(
   const hoursRef = useRef(maxIdleHours);
   hoursRef.current = maxIdleHours;
   const [archivedCount, setArchivedCount] = useState(0);
+  const pageHidden = usePageHidden();
 
   const sweep = useCallback(() => {
     const clock = nowRef.current ?? (() => Date.now());
@@ -153,11 +156,12 @@ export function useBrowserAutoArchive(
   }, [store]);
 
   useEffect(() => {
+    if (pageHidden) return;
     sweep();
     if (intervalMs <= 0) return;
     const timer = setInterval(sweep, intervalMs);
     return () => clearInterval(timer);
-  }, [intervalMs, sweep]);
+  }, [intervalMs, pageHidden, sweep]);
 
   return archivedCount;
 }

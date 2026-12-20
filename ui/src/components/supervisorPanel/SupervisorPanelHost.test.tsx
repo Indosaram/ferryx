@@ -288,3 +288,95 @@ describe("SupervisorPanelHost", () => {
     await waitFor(() => expect(loadTranscript).toHaveBeenCalledTimes(1));
   });
 });
+
+describe("SupervisorPanelHost age tick while the window is hidden", () => {
+  let visibility: DocumentVisibilityState = "visible";
+
+  /** Flips the page's visibility the way a minimize or restore does, then announces it. */
+  function setVisibility(state: DocumentVisibilityState) {
+    visibility = state;
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => visibility === "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+
+  function resetVisibility() {
+    visibility = "visible";
+    Reflect.deleteProperty(document, "visibilityState");
+    Reflect.deleteProperty(document, "hidden");
+  }
+
+  /** Records `visibilitychange` listeners so a test can prove unmount removed every one it added. */
+  function trackVisibilityListeners() {
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    const listeners = (calls: ReadonlyArray<readonly unknown[]>) =>
+      calls.filter(([type]) => type === "visibilitychange").map(([, listener]) => listener);
+    return {
+      added: () => listeners(add.mock.calls).length,
+      live: () => {
+        const removed = new Set(listeners(remove.mock.calls));
+        return listeners(add.mock.calls).filter((listener) => !removed.has(listener));
+      },
+    };
+  }
+
+  afterEach(() => {
+    resetVisibility();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  async function mountWithClock() {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const now = vi.fn(() => Date.now());
+    const view = render(
+      <SupervisorPanelHost
+        onFocusSession={vi.fn()}
+        load={() => Promise.resolve(panelSnapshotFixture)}
+        subscribe={() => Promise.resolve(() => undefined)}
+        actionsFor={() => actionsMock()}
+        loadPrs={() => Promise.resolve(PR_LANE)}
+        now={now}
+        visible
+      />,
+    );
+    // The first read stamps when the panel last heard from the supervisor; let it land first.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    now.mockClear();
+    return { now, ...view };
+  }
+
+  it("does not tick while hidden and refreshes at once on reveal", async () => {
+    const { now } = await mountWithClock();
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(now).toHaveBeenCalledTimes(1);
+
+    act(() => setVisibility("hidden"));
+    expect(document.hidden).toBe(true);
+    now.mockClear();
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(now).not.toHaveBeenCalled();
+
+    act(() => setVisibility("visible"));
+    expect(now).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(now).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops ticking and drops its visibility listener on unmount", async () => {
+    const listeners = trackVisibilityListeners();
+    const { now, unmount } = await mountWithClock();
+    expect(listeners.added()).toBeGreaterThan(0);
+
+    unmount();
+    expect(listeners.live()).toEqual([]);
+    act(() => setVisibility("hidden"));
+    act(() => setVisibility("visible"));
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(now).not.toHaveBeenCalled();
+  });
+});
