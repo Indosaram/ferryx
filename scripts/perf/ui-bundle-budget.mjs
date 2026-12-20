@@ -11,11 +11,11 @@
 // desktop start, so an `App-<hash>.js` chunk that the initial graph imports
 // dynamically is walked too, as the desktop App boot graph. It prints the raw and
 // gzip bytes of the entry chunk(s), the initial static graph and the App boot
-// graph, and fails when an optional vendor graph is part of either. A dist with
-// no App boot chunk (the mobile build, where main.tsx never takes the desktop
-// branch) is checked on its initial graph alone. Exit codes: 0 within budget (or
-// --report-only), 1 an optional vendor is loaded at startup, 2 usage error or an
-// unreadable dist.
+// graph, and fails when an optional vendor graph is part of either. The mobile
+// build keeps main.tsx's desktop branch, so it reports an App boot graph too; a
+// dist with no App boot chunk is checked on its initial graph alone. Exit codes:
+// 0 within budget (or --report-only), 1 an optional vendor is loaded at startup,
+// 2 usage error or an unreadable dist.
 
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
