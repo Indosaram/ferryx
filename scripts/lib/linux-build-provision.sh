@@ -54,7 +54,10 @@ if ! { command -v zig >/dev/null 2>&1 && [ "$(zig version)" = 0.17.0 ]; }; then
   zig version
 fi
 work=${3:-/work}
-$SUDO mkdir -p "$work" && $SUDO chown "$(id -u):$(id -g)" "$work"
+# Only a path outside the user's reach (the default /work) needs sudo; creating a $HOME path with
+# it would leave its parents (~/code) owned by root.
+mkdir -p "$work" 2>/dev/null || $SUDO mkdir -p "$work"
+[ -w "$work" ] || $SUDO chown "$(id -u):$(id -g)" "$work"
 git clone --quiet "$1" "$work" && cd "$work"
 # A clone has every remote branch, so the plain rev is enough; fetch only as a fallback.
 # (Do not rely on a branch name: the revision may be a raw SHA with no branch.)
