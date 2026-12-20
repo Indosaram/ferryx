@@ -1,7 +1,9 @@
 import { Plus, Terminal, type LucideIcon } from "lucide-react";
 import type { RemoteTerminalTabInfo } from "../RemoteSessionList";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
+import { agentDisplayNameForType } from "../../lib/agentTitle";
 import { cn } from "../../lib/cn";
+import { disambiguateTabTexts } from "../../lib/tabTitle";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 
 /** Status vocabulary from t3code STATUS_LABEL_BY_STATUS (t3code, MIT): working -> "Working",
@@ -10,6 +12,23 @@ function touchStatusLabel(activity: "working" | "waiting" | "done" | null): { te
   if (activity === "working") return { text: "Working", className: "text-status-working" };
   if (activity === "waiting") return { text: "Needs approval", className: "text-status-warning" };
   return null;
+}
+
+/**
+ * Row names a person can tell apart. A computer often names every pane "Terminal" or after its
+ * worktree, which the sheet already shows; such a pane is named by the agent running in it, and a
+ * name that still repeats gets the desktop tab bar's own " (2)" ordinal.
+ */
+export function sessionRowLabels(
+  tabs: readonly Pick<RemoteTerminalTabInfo, "label" | "agentType" | "worktreeLabel">[],
+  worktreeLabel?: string | null,
+): string[] {
+  return disambiguateTabTexts(tabs.map((tab) => {
+    const label = tab.label.trim();
+    const generic = !label || label === "Terminal" || label === tab.worktreeLabel || label === worktreeLabel;
+    const agent = generic ? agentDisplayNameForType(tab.agentType) : undefined;
+    return agent ?? (label || "Terminal");
+  }));
 }
 
 /**
@@ -42,6 +61,7 @@ export function MobileSessionSwitcherSheet({
   onNewTerminal,
 }: MobileSessionSwitcherSheetProps) {
   const isPending = Boolean(pending);
+  const rowLabels = sessionRowLabels(tabs, worktreeLabel);
 
   const footer = (
     <button
@@ -68,7 +88,7 @@ export function MobileSessionSwitcherSheet({
       footer={footer}
       testId="mobile-session-switcher-sheet"
     >
-      {tabs.map((tab) => {
+      {tabs.map((tab, index) => {
         const logo = resolveAgentLogo(tab.agentType);
         const monochrome = isMonochromeAgentLogo(tab.agentType);
 
@@ -104,7 +124,7 @@ export function MobileSessionSwitcherSheet({
           <MobileSheetItem
             key={tab.id}
             icon={TabIcon}
-            label={tab.label}
+            label={rowLabels[index]}
             description={description}
             trailing={trailing}
             selected={tab.id === activeTabId}

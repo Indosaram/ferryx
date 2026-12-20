@@ -206,5 +206,32 @@ describe("MobileSessionSwitcherSheet", () => {
     expect(onNewTerminal).toHaveBeenCalledTimes(1);
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
+
+  it("names generic panes by their agent and numbers repeated names so rows stay apart", () => {
+    const tabs: RemoteTerminalTabInfo[] = [
+      { id: "a", label: "Terminal", agentType: "claude" },
+      { id: "b", label: "Terminal", agentType: "claude" },
+      { id: "c", label: "main", worktreeLabel: "main", agentType: "codex" },
+      { id: "d", label: "Terminal" },
+      { id: "e", label: "Terminal" },
+      { id: "f", label: "Review Pane", agentType: "claude" },
+    ];
+    render(
+      <MobileSessionSwitcherSheet
+        open
+        onOpenChange={vi.fn()}
+        tabs={tabs}
+        activeTabId="b"
+        worktreeLabel="main"
+        onSelectTab={vi.fn()}
+        onNewTerminal={vi.fn()}
+      />,
+    );
+
+    const names = tabs.map((tab) => screen.getByTestId("session-switcher-tab-" + tab.id).textContent);
+    expect(names).toEqual(["Claude Code", "Claude Code (2)", "Codex", "Terminal", "Terminal (2)", "Review Pane"]);
+    expect(screen.getByTestId("session-switcher-tab-b")).toHaveAttribute("aria-current", "true");
+    expect(screen.getByTestId("session-switcher-tab-a")).not.toHaveAttribute("aria-current");
+  });
 });
 

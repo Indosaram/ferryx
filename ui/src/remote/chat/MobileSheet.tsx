@@ -362,6 +362,7 @@ export function MobileSheetItem({
         "flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors",
         danger ? "text-chat-danger" : "text-chat-foreground",
         "hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        selected && "bg-chat-surface-raised font-medium",
         disabled && "cursor-not-allowed opacity-50 hover:bg-transparent",
       )}
     >
