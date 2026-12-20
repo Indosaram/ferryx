@@ -31,7 +31,7 @@ fx_scc_report() {
   echo "build-remote: sccache: $((fx_scc_r1 - fx_scc_r0)) compile requests, $((fx_scc_h1 - fx_scc_h0)) hits, $((fx_scc_m1 - fx_scc_m0)) misses during this run (server totals $fx_scc_r1/$fx_scc_h1/$fx_scc_m1)" >&2
   echo "build-remote: sccache: Cache location ${*:-unknown}" >&2
   case "$*" in
-    *S3*) ;;
+    s3,*|*S3*) ;;
     *) [ ! -f "$HOME/.config/sccache/s3.env" ] \
       || echo "build-remote: WARNING: this host is configured for the shared S3 cache but compiled against the local disk cache (S3 endpoint unreachable); other hosts cannot reuse these results" >&2 ;;
   esac

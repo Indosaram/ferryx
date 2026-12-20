@@ -30,9 +30,9 @@ test("falls back to local disk cache when S3 endpoint is unreachable", t => {
   writeFileSync(
     s3Env,
     [
-      "SCCACHE_BUCKET=sccache",
+      "SCCACHE_BUCKET=ferryx-sccache",
       "SCCACHE_ENDPOINT=http://127.0.0.1:1",
-      "SCCACHE_REGION=garage",
+      "SCCACHE_REGION=auto",
       "AWS_ACCESS_KEY_ID=test",
       "AWS_SECRET_ACCESS_KEY=test",
     ].join("\n") + "\n",
@@ -142,4 +142,31 @@ test("--fx-env fails when no sccache binary exists", t => {
   });
   assert.equal(res.status, 1);
   assert.match(res.stderr, /sccache binary not found/);
+});
+
+test("an s3.env with only the bucket token selects the shared R2 bucket over TLS", t => {
+  const { root, stateDir } = makeSandbox(t);
+  const s3Env = join(root, "s3.env");
+  writeFileSync(s3Env, "AWS_ACCESS_KEY_ID=test\nAWS_SECRET_ACCESS_KEY=test\n");
+  const stub = join(root, "stub-sccache");
+  writeFileSync(
+    stub,
+    '#!/bin/sh\necho "$SCCACHE_ENDPOINT $SCCACHE_BUCKET $SCCACHE_REGION $SCCACHE_S3_USE_SSL $SCCACHE_S3_KEY_PREFIX"\n',
+    { mode: 0o755 },
+  );
+  const res = spawnSync("sh", [WRAP, "--show-stats"], {
+    env: {
+      ...process.env,
+      FERRYX_SCCACHE_MODE: "s3",
+      FERRYX_SCCACHE_BIN: stub,
+      FERRYX_SCCACHE_S3_ENV: s3Env,
+      FERRYX_SCCACHE_STATE_DIR: stateDir,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(
+    res.stdout.trim(),
+    "https://b1c1bfc44b1313b6f51553095ccb2eb4.r2.cloudflarestorage.com ferryx-sccache auto true ferryx-v2",
+  );
 });

@@ -165,10 +165,11 @@ ensure_sccache() {
   export RUSTC_WRAPPER="$bin"
   unset SCCACHE_REDIS SCCACHE_REDIS_ENDPOINT SCCACHE_DIR SCCACHE_GHA_ENABLED AWS_PROFILE
   export SCCACHE_IDLE_TIMEOUT="${SCCACHE_IDLE_TIMEOUT:-0}"
-  export SCCACHE_BUCKET="${SCCACHE_BUCKET:-sccache}"
-  export SCCACHE_REGION="${SCCACHE_REGION:-garage}"
-  export SCCACHE_S3_KEY_PREFIX="${SCCACHE_S3_KEY_PREFIX:-shared}"
-  export SCCACHE_S3_USE_SSL="${SCCACHE_S3_USE_SSL:-false}"
+  # The shared Cloudflare R2 bucket, with the key prefix the build hosts' sccache-wrap uses.
+  export SCCACHE_BUCKET="${SCCACHE_BUCKET:-ferryx-sccache}"
+  export SCCACHE_REGION="${SCCACHE_REGION:-auto}"
+  export SCCACHE_S3_KEY_PREFIX="${SCCACHE_S3_KEY_PREFIX:-ferryx-v2}"
+  export SCCACHE_S3_USE_SSL="${SCCACHE_S3_USE_SSL:-true}"
   export SCCACHE_ALLOW_INCREMENTAL="${SCCACHE_ALLOW_INCREMENTAL:-cache}"
   export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS="${SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS:-CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH}"
   local root; root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)

@@ -28,8 +28,7 @@ env (relay transport, terminal-session fallback only):
                                          (default 14400); its host heartbeat keeps the
                                          host busy until it really ends
 Every run compiles through sccache: before the command, scripts/sccache/ensure-host.sh installs
-or refreshes the host's sccache setup (shipping the Mac's S3 credentials only to a host that
-lacks them), the command runs with RUSTC_WRAPPER from `sccache-wrap --fx-env`, and the run ends
+or refreshes the host's sccache setup (including the Mac's s3.env with the R2 bucket token), the command runs with RUSTC_WRAPPER from `sccache-wrap --fx-env`, and the run ends
 with the cache location and this run's requests/hits.
 exit: remote status; 2 usage, 3 no idle host, 4 no roster, 5 claim not ours,
       6 sccache could not be set up on the host (nothing was run), 1 untrusted status
@@ -176,15 +175,13 @@ fx_scc_report \"\$?\""
 run=$(fx_remote_run_script "$claim" "$quoted")
 
 # The sccache setup script for this host: ensure-host.sh behind its payload (install-host.sh,
-# sccache-wrap and s3.toml from this checkout, plus the Mac's S3 credential files). The
-# credentials travel on the transport's stdin, never in an argument a process list would show.
+# sccache-wrap and s3.toml from this checkout, plus the Mac's s3.env with the R2 bucket token).
+# The token travels on the transport's stdin, never in an argument a process list would show.
 scc_stage=$(mktemp -d) || exit 1
 for f in install-host.sh sccache-wrap s3.toml; do
   cat "$HERE/sccache/$f" >"$scc_stage/$f" || { rm -rf "$scc_stage"; echo "build-remote: missing $HERE/sccache/$f" >&2; exit 2; }
 done
-for f in s3.env aws-credentials; do
-  [ ! -f "$HOME/.config/sccache/$f" ] || cat "$HOME/.config/sccache/$f" >"$scc_stage/$f"
-done
+[ ! -f "$HOME/.config/sccache/s3.env" ] || cat "$HOME/.config/sccache/s3.env" >"$scc_stage/s3.env"
 scc_script="fx_scc_payload='$(COPYFILE_DISABLE=1 tar --no-xattrs -czf - -C "$scc_stage" . | base64 | tr -d '\n')'
 $(cat "$HERE/sccache/ensure-host.sh")"
 rm -rf "$scc_stage"

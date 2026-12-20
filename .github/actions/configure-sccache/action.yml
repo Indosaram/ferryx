@@ -1,8 +1,8 @@
 name: Configure sccache
 description: >
   Route every rustc call of the job through sccache 0.21.0 (Linux x86_64, macOS arm64, Windows
-  x86_64). With credentials and a reachable endpoint it uses the shared Garage S3 bucket (prefix
-  `shared/`) the build hosts use; otherwise (fork PRs get no secrets, or the endpoint is down) it
+  x86_64). With credentials and a reachable endpoint it uses the shared Cloudflare R2 bucket the
+  build hosts use (over TLS, same key prefix as their sccache-wrap); otherwise (fork PRs get no secrets, or the endpoint is down) it
   uses a local disk cache so no job waits on a dead S3 server. Basedirs strip the checkout root
   and CARGO_HOME so runner paths share keys with the hosts.
 inputs:
@@ -18,6 +18,22 @@ inputs:
     description: S3 endpoint URL (vars.SCCACHE_S3_ENDPOINT; empty means no shared cache)
     required: false
     default: ''
+  bucket:
+    description: Bucket name
+    required: false
+    default: ferryx-sccache
+  region:
+    description: S3 region (R2 takes auto)
+    required: false
+    default: auto
+  use-ssl:
+    description: Talk to the endpoint over TLS
+    required: false
+    default: 'true'
+  key-prefix:
+    description: Object key prefix; must match the hosts' (scripts/sccache/sccache-wrap) to share entries
+    required: false
+    default: ferryx-v2
 runs:
   using: composite
   steps:
@@ -26,6 +42,10 @@ runs:
         SCCACHE_S3_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
         SCCACHE_S3_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
         SCCACHE_S3_ENDPOINT: ${{ inputs.endpoint }}
+        IN_BUCKET: ${{ inputs.bucket }}
+        IN_REGION: ${{ inputs.region }}
+        IN_USE_SSL: ${{ inputs.use-ssl }}
+        IN_KEY_PREFIX: ${{ inputs.key-prefix }}
         RUNNER_OS_NAME: ${{ runner.os }}
       run: |
         set -eu
@@ -59,7 +79,7 @@ runs:
         fi
         case "$code" in
           [1-5][0-9][0-9])
-            export SCCACHE_BUCKET=sccache SCCACHE_REGION=garage SCCACHE_S3_USE_SSL=false SCCACHE_S3_KEY_PREFIX=shared
+            export SCCACHE_BUCKET="$IN_BUCKET" SCCACHE_REGION="$IN_REGION" SCCACHE_S3_USE_SSL="$IN_USE_SSL" SCCACHE_S3_KEY_PREFIX="$IN_KEY_PREFIX"
             export SCCACHE_ENDPOINT="$SCCACHE_S3_ENDPOINT"
             export AWS_ACCESS_KEY_ID="$SCCACHE_S3_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$SCCACHE_S3_SECRET_ACCESS_KEY"
             KEYS="$KEYS SCCACHE_BUCKET SCCACHE_REGION SCCACHE_S3_USE_SSL SCCACHE_S3_KEY_PREFIX SCCACHE_ENDPOINT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY"

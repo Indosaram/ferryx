@@ -211,9 +211,9 @@ mkdir -p "$TARGET_DIR"
 git -C "$CANONICAL" worktree prune
 
 # 5a. sccache: every Ferryx build compiles through it (AGENTS.md). install-host.sh wires
-#     ~/.local/bin/sccache-wrap into cargo's config and fails if it cannot. The S3 credentials
-#     (s3.env, aws-credentials) are secrets kept off the repo: the first scripts/build-remote.sh
-#     run on this host ships them from the Mac; until then the wrapper uses the local disk cache.
+#     ~/.local/bin/sccache-wrap into cargo's config and fails if it cannot. The shared cache's
+#     token (s3.env, Cloudflare R2) is a secret kept off the repo: the first scripts/build-remote.sh
+#     run on this host ships it from the Mac; until then the wrapper uses the local disk cache.
 log "installing sccache"
 FERRYX_SCCACHE_PROBE=0 sh "$CANONICAL/scripts/sccache/install-host.sh"
 
