@@ -436,6 +436,8 @@ export function CommandPalette({
 
   if (!open) return null;
 
+  const paletteChord = shortcutLabel("commandPalette.open", isMac, shortcutOverrides, shortcutPreset);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[12vh] backdrop-blur-sm"
@@ -484,7 +486,7 @@ export function CommandPalette({
             placeholder={
               mode === "themes"
                 ? "Search themes (hover to live preview)..."
-                : "Search worktrees and terminal tabs"
+                : "Search commands, themes, worktrees, and tabs…"
             }
             className="h-11 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
@@ -632,23 +634,40 @@ export function CommandPalette({
               ) : null}
 
               {filteredCommands.length === 0 && filteredWorktrees.length === 0 && filteredTabs.length === 0 ? (
-                <div className="px-3 py-8 text-center text-xs text-muted-foreground">No matching worktrees or terminal tabs.</div>
+                <div className="px-3 py-8 text-center text-xs text-muted-foreground">No matching commands, worktrees, or tabs.</div>
               ) : null}
             </>
           )}
         </div>
 
-        <div className="flex flex-wrap gap-x-3 gap-y-1 border-t border-border px-3 py-2 text-[10px] text-muted-foreground">
-          {resolved
-            .filter((shortcut) => appearance || !shortcut.id.startsWith("appearance."))
-            .map((shortcut) => (
-              <span key={shortcut.id} className="inline-flex items-center gap-1">
-                <span>{shortcut.title}</span>
-                <kbd className="rounded border border-border bg-muted px-1 py-px text-foreground">
-                  {shortcutLabel(shortcut.id, isMac, shortcutOverrides, shortcutPreset)}
-                </kbd>
-              </span>
-            ))}
+        <div
+          data-testid="command-palette-footer"
+          className="flex items-center gap-3 border-t border-border px-3 py-2 text-[10px] text-muted-foreground"
+        >
+          <span className="inline-flex items-center gap-1">
+            <kbd className="rounded border border-border bg-muted px-1 py-px text-foreground">↑↓</kbd>
+            <span>Navigate</span>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <kbd className="rounded border border-border bg-muted px-1 py-px text-foreground">↵</kbd>
+            <span>{mode === "themes" ? "Apply" : "Open"}</span>
+          </span>
+          {mode === "default" && onOpenTabInSplit ? (
+            <span className="inline-flex items-center gap-1">
+              <kbd className="rounded border border-border bg-muted px-1 py-px text-foreground">{isMac ? "⌥↵" : "Alt+↵"}</kbd>
+              <span>Split</span>
+            </span>
+          ) : null}
+          <span className="inline-flex items-center gap-1">
+            <kbd className="rounded border border-border bg-muted px-1 py-px text-foreground">Esc</kbd>
+            <span>{mode === "themes" && initialMode === "default" ? "Back" : "Close"}</span>
+          </span>
+          {paletteChord ? (
+            <span className="ml-auto inline-flex items-center gap-1">
+              <span>Palette</span>
+              <kbd className="rounded border border-border bg-muted px-1 py-px text-foreground">{paletteChord}</kbd>
+            </span>
+          ) : null}
         </div>
       </div>
     </div>
