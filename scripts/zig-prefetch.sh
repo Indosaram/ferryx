@@ -83,10 +83,12 @@ unpack() {
 fetched=0
 while :; do
   # The project's own manifests, its path packages (pkg/*) and each fetched package's root
-  # manifest; examples and tests inside them pin placeholder URLs nothing builds.
-  zons=$(ls "$root"/build.zig.zon "$root"/pkg/*/build.zig.zon "$pkg"/*/build.zig.zon 2>/dev/null)
-  # shellcheck disable=SC2086 # one path per line, none with spaces
-  todo=$(pinned $zons | while read -r url hash; do [ -d "$pkg/$hash" ] || echo "$url $hash"; done | sort -u)
+  # manifest; examples and tests inside them pin placeholder URLs nothing builds. nullglob: before
+  # the first package lands zig-pkg is empty, and an unmatched pattern must not reach pinned().
+  shopt -s nullglob
+  zons=("$root"/build.zig.zon "$root"/pkg/*/build.zig.zon "$pkg"/*/build.zig.zon)
+  shopt -u nullglob
+  todo=$(pinned "${zons[@]}" | while read -r url hash; do [ -d "$pkg/$hash" ] || echo "$url $hash"; done | sort -u)
   [ -n "$todo" ] || break
   while read -r url hash; do
     echo "zig-prefetch: $hash <- $url"
