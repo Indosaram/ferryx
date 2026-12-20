@@ -8821,7 +8821,7 @@ export const RemoteHostConnection: React.FC<{
           attention={mobileAttention}
           viewMode={viewMode === "chat" || viewMode === "terminal" ? viewMode : null}
           onViewModeChange={setViewMode}
-          sessionCount={sessionSheetTabs.length >= 1 ? sessionSheetTabs.length : undefined}
+          sessionCount={phoneHome ? undefined : (sessionSheetTabs.length >= 1 ? sessionSheetTabs.length : undefined)}
           switcherOpen={switcherOpen}
           onOpenSwitcher={() => setSwitcherOpen(true)}
           menuOpen={menuOpen}
@@ -9182,6 +9182,7 @@ export const RemoteHostConnection: React.FC<{
                     onBack={() => setSelectorOpen(true)}
                     composerPlaceholder={`Message ${activeHarness.label}...`}
                     harnessTrigger={mobileHarnessTrigger}
+                    minimalEmptyState={!desktopSidebar}
                     toolCallVisibility={paneChatPreferences.toolCallVisibility}
                     announceLevel={paneChatPreferences.announceLevel}
                     active={viewMode === "chat"}
@@ -9291,6 +9292,7 @@ export const RemoteHostConnection: React.FC<{
                     : chatComposerPlaceholder
                 }
                 harnessTrigger={mobileHarnessTrigger}
+                minimalEmptyState={!desktopSidebar}
                 composerCapabilities={chatDerivedControls.capabilities}
                 chipSources={chatDerivedControls.chipSources}
                 permissionControl={chatDerivedControls.permissionControl}

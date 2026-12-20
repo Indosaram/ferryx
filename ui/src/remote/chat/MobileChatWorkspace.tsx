@@ -166,6 +166,8 @@ export interface MobileChatWorkspaceProps {
   readonly warnings?: readonly string[];
   readonly composerPlaceholder?: string;
   readonly harnessTrigger?: React.ReactNode;
+  /** Mobile: hide the centered empty-state hero & subtitle for a clean blank chat canvas. */
+  readonly minimalEmptyState?: boolean;
   readonly disabled?: boolean;
   readonly composerCapabilities?: ReferenceComposerCapabilities | null;
   readonly onApplyControl?: (change: ComposerControlChange) => void;
@@ -509,6 +511,7 @@ const MobileChatWorkspaceBody: React.FC<
   warnings,
   composerPlaceholder,
   harnessTrigger,
+  minimalEmptyState = false,
   disabled = false,
   composerCapabilities = null,
   onApplyControl,
@@ -950,7 +953,9 @@ const MobileChatWorkspaceBody: React.FC<
             onLoadOlder={onLoadOlder}
           />
         ) : null}
-        {!hasMessages ? (
+        {!hasMessages ? minimalEmptyState ? (
+          <div data-testid="chat-empty-state" className="flex-1" />
+        ) : (
           /* Centered in the room the stream really has. A viewport-height floor (40vh) ignores the
              soft keyboard, which shrinks the visual viewport but not vh, and pushed the heading
              below the composer; as a flex filler it starts at the top once room runs out. */

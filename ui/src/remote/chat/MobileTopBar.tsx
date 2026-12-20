@@ -95,24 +95,25 @@ export function MobileTopBar({
               onClick={onBack}
               className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground")}
             >
-              <ChevronLeft aria-hidden="true" className="size-4" />
+              <ChevronLeft aria-hidden="true" className="size-5" />
             </button>
-          ) : null}
-          <button
-            type="button"
-            aria-label="Change workspace context"
-            title="Change workspace context"
-            aria-expanded={pickerOpen}
-            onClick={onTogglePicker}
-            className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground")}
-          >
-            {/* Three bars: 16px, 16px, 8px at 1.5px thick, 4px apart (paseo sidebar-menu-toggle.tsx:30-45). */}
-            <span aria-hidden="true" className="flex flex-col items-start gap-1">
-              <span className="h-0.5 w-4 rounded-full bg-current" />
-              <span className="h-0.5 w-4 rounded-full bg-current" />
-              <span className="h-0.5 w-2 rounded-full bg-current" />
-            </span>
-          </button>
+          ) : (
+            <button
+              type="button"
+              aria-label="Change workspace context"
+              title="Change workspace context"
+              aria-expanded={pickerOpen}
+              onClick={onTogglePicker}
+              className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground")}
+            >
+              {/* Three bars: 16px, 16px, 8px at 1.5px thick, 4px apart (paseo sidebar-menu-toggle.tsx:30-45). */}
+              <span aria-hidden="true" className="flex flex-col items-start gap-1">
+                <span className="h-0.5 w-4 rounded-full bg-current" />
+                <span className="h-0.5 w-4 rounded-full bg-current" />
+                <span className="h-0.5 w-2 rounded-full bg-current" />
+              </span>
+            </button>
+          )}
         </div>
 
         <div className="flex-1 min-w-12">
