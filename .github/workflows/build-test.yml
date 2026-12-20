@@ -87,6 +87,15 @@ jobs:
           shared-key: macos-15-tests-no-debuginfo-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Every Ferryx build compiles through sccache (AGENTS.md): the shared Garage S3 bucket when
+      # it answers, a local disk cache otherwise (fork PRs, endpoint down).
+      - name: Configure sccache
+        uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+
       - name: Report disk space before compilation
         run: df -h . "$RUNNER_TEMP"
 
@@ -252,6 +261,15 @@ jobs:
             ./crates/ferryx-rd -> target
           shared-key: macos-mcp-contract-no-debuginfo-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Every Ferryx build compiles through sccache (AGENTS.md): the shared Garage S3 bucket when
+      # it answers, a local disk cache otherwise (fork PRs, endpoint down).
+      - name: Configure sccache
+        uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
       # ferryx-rd-app's default features use the pinned SDK at .cargo/config.toml's FFMPEG_DIR.
       - name: Fetch FFmpeg SDK (remote-desktop)
@@ -473,69 +491,14 @@ jobs:
           workspaces: './src-tauri -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Shared sccache: the Garage S3 bucket on vultr-build that every Ferryx build host and the
-      # build farm use (prefix `shared/`). Fork PRs receive no secrets and simply compile without
-      # the shared cache: the step exits 0 without wiring the wrapper. Basedirs strip the
-      # checkout root and CARGO_HOME so runner paths share keys with the hosts.
+      # Every Ferryx build compiles through sccache (AGENTS.md): the shared Garage S3 bucket when
+      # it answers, a local disk cache otherwise (fork PRs, endpoint down).
       - name: Configure sccache
-        shell: bash
-        env:
-          SCCACHE_S3_ACCESS_KEY_ID: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
-          SCCACHE_S3_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
-          SCCACHE_S3_ENDPOINT: ${{ vars.SCCACHE_S3_ENDPOINT || 'http://64.176.237.155:3900' }}
-        run: |
-          set -eu
-          if [ -z "${SCCACHE_S3_ACCESS_KEY_ID:-}" ] || [ -z "${SCCACHE_S3_SECRET_ACCESS_KEY:-}" ]; then
-            echo "sccache: no cache credentials available (fork PR); compiling without shared cache"
-            exit 0
-          fi
-          V=0.21.0
-          case "${{ runner.os }}" in
-            Linux)
-              curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${V}/sccache-v${V}-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C /tmp
-              BIN="/tmp/sccache-v${V}-x86_64-unknown-linux-musl/sccache"
-              SEP=":"
-              ;;
-            Windows)
-              # Git Bash resolves a leading /tmp to <drive>:/tmp, which does not exist on the
-              # runner and made rustc fail with "The system cannot find the path specified".
-              # $RUNNER_TEMP is a real Windows path that both bash and rustc agree on.
-              curl -fsSL -o "$RUNNER_TEMP/sccache.zip" "https://github.com/mozilla/sccache/releases/download/v${V}/sccache-v${V}-x86_64-pc-windows-msvc.zip"
-              unzip -q -o "$RUNNER_TEMP/sccache.zip" -d "$RUNNER_TEMP"
-              BIN=$(find "$RUNNER_TEMP" -name sccache.exe -type f | head -1)
-              SEP=";"
-              ;;
-            *)
-              echo "sccache: not wired for ${{ runner.os }}"
-              exit 0
-              ;;
-          esac
-          # RUSTC_WRAPPER must be a path rustc itself can execute. bash-style paths are not
-          # portable across Git Bash and rustc, so normalise through cygpath when available.
-          winpath() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
-          BIN=$(winpath "$BIN")
-          chmod +x "$BIN" 2>/dev/null || true
-          [ -x "$BIN" ] || { echo "sccache: binary missing, skipping"; exit 0; }
-          RUSTC=$(rustup which rustc)
-          CH="${CARGO_HOME:-$HOME/.cargo}"
-          export SCCACHE_BUCKET=sccache SCCACHE_REGION=garage SCCACHE_S3_USE_SSL=false SCCACHE_S3_KEY_PREFIX=shared
-          export SCCACHE_ENDPOINT="$SCCACHE_S3_ENDPOINT"
-          export AWS_ACCESS_KEY_ID="$SCCACHE_S3_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$SCCACHE_S3_SECRET_ACCESS_KEY"
-          export SCCACHE_BASEDIRS="$(winpath "$GITHUB_WORKSPACE")${SEP}$(winpath "$CH")"
-          export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH
-          export SCCACHE_IDLE_TIMEOUT=0
-          if ! "$BIN" "$RUSTC" -vV >/dev/null 2>&1; then
-            echo "::warning::sccache could not run rustc; compiling without the shared cache"
-            exit 0
-          fi
-          {
-            echo "RUSTC_WRAPPER=$BIN"
-            for k in SCCACHE_BUCKET SCCACHE_REGION SCCACHE_S3_USE_SSL SCCACHE_S3_KEY_PREFIX SCCACHE_ENDPOINT \
-                     AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BASEDIRS SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS SCCACHE_IDLE_TIMEOUT; do
-              printf '%s=%s\n' "$k" "${!k}"
-            done
-          } >> "$GITHUB_ENV"
-          "$BIN" --show-stats | grep -E 'Cache location|Base directories' || true
+        uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
       # Fixture suites commit through git. Hosted runners ship no global identity, so
       # `git commit` inside a fixture repository fails before the assertion under test runs.

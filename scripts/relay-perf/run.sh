@@ -213,6 +213,9 @@ trap cleanup EXIT
 
 if [ "$phase" = build ]; then
 export PATH=$HOME/.cargo/bin:$PATH
+# Every Ferryx build compiles through sccache (AGENTS.md; build-remote.sh sets hosts up).
+fx_scc_env=$(sh "$HOME/.local/bin/sccache-wrap" --fx-env) || { log "sccache is not set up on this host: run any scripts/build-remote.sh command on it first"; exit 1; }
+eval "$fx_scc_env"
 log "building the harness at $rev"
 [ -d "$C/.git" ] || git clone -q https://github.com/Indosaram/ferryx "$C"
 W=$T/relay-perf-$label-$(date +%Y%m%d)-$$

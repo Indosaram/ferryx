@@ -153,6 +153,12 @@ fi
 # sources; put the toolchains on this script's PATH explicitly.
 export PATH="$HOME/.cargo/bin:$PATH"
 
+case "$(uname -m)" in
+  x86_64)  ZIG_ARCH=x86_64; RUST_TARGET=x86_64-unknown-linux-gnu ;;
+  aarch64) ZIG_ARCH=aarch64; RUST_TARGET=aarch64-unknown-linux-gnu ;;
+  *) log "unsupported architecture $(uname -m)"; exit 1 ;;
+esac
+
 # 2b. Fast Linux linking (clang + mold) and sccache-friendly cargo defaults.
 CARGO_CFG="${CARGO_HOME:-$HOME/.cargo}/config.toml"
 mkdir -p "$(dirname "$CARGO_CFG")"
@@ -184,11 +190,6 @@ export PATH="$HOME/.bun/bin:$PATH"
 command -v bun >/dev/null 2>&1 || { log "bun is not on PATH after install"; exit 1; }
 
 # 4. Zig 0.17.0 - the pinned Ghostty submodule refuses any other version.
-case "$(uname -m)" in
-  x86_64)  ZIG_ARCH=x86_64; RUST_TARGET=x86_64-unknown-linux-gnu ;;
-  aarch64) ZIG_ARCH=aarch64; RUST_TARGET=aarch64-unknown-linux-gnu ;;
-  *) log "unsupported architecture $(uname -m)"; exit 1 ;;
-esac
 ZIG_DIR="$HOME/tools/zig-$ZIG_ARCH-linux-0.17.0"
 if ! { command -v zig >/dev/null 2>&1 && [ "$(zig version)" = "0.17.0" ]; }; then
   log "installing zig 0.17.0 for $ZIG_ARCH"
@@ -208,6 +209,13 @@ if [ ! -d "$CANONICAL/.git" ]; then
 fi
 mkdir -p "$TARGET_DIR"
 git -C "$CANONICAL" worktree prune
+
+# 5a. sccache: every Ferryx build compiles through it (AGENTS.md). install-host.sh wires
+#     ~/.local/bin/sccache-wrap into cargo's config and fails if it cannot. The S3 credentials
+#     (s3.env, aws-credentials) are secrets kept off the repo: the first scripts/build-remote.sh
+#     run on this host ships them from the Mac; until then the wrapper uses the local disk cache.
+log "installing sccache"
+FERRYX_SCCACHE_PROBE=0 sh "$CANONICAL/scripts/sccache/install-host.sh"
 
 # 5b. Sleep inhibition for a headless daemon. Outside an active seat session logind asks polkit
 #     before it grants a sleep block inhibitor, and the default policy refuses, so a phone

@@ -4,6 +4,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/build-host-claims.sh" || { echo "build-remote: claim library missing: $HERE/lib/build-host-claims.sh" >&2; exit 2; }
 prune_target=$(cat "$HERE/lib/prune-shared-target.sh") || { echo "build-remote: target pruning missing: $HERE/lib/prune-shared-target.sh" >&2; exit 2; }
+scc_build_env=$(cat "$HERE/sccache/build-env.sh") || { echo "build-remote: sccache build env missing: $HERE/sccache/build-env.sh" >&2; exit 2; }
 # The revision the local daemon's handshake must name: DAEMON_PROTOCOL_VERSION in
 # src-tauri/src/daemon/protocol.rs. Change both together.
 FX_DAEMON_PROTOCOL_VERSION=6
@@ -26,7 +27,12 @@ env (relay transport, terminal-session fallback only):
   FERRYX_BUILD_RELAY_TIMEOUT=<seconds>   stop waiting for the command after this long
                                          (default 14400); its host heartbeat keeps the
                                          host busy until it really ends
-exit: remote status; 2 usage, 3 no idle host, 4 no roster, 5 claim not ours, 1 untrusted status
+Every run compiles through sccache: before the command, scripts/sccache/ensure-host.sh installs
+or refreshes the host's sccache setup (shipping the Mac's S3 credentials only to a host that
+lacks them), the command runs with RUSTC_WRAPPER from `sccache-wrap --fx-env`, and the run ends
+with the cache location and this run's requests/hits.
+exit: remote status; 2 usage, 3 no idle host, 4 no roster, 5 claim not ours,
+      6 sccache could not be set up on the host (nothing was run), 1 untrusted status
 MSG
   exit 2
 }
@@ -163,9 +169,61 @@ quoted=$(fx_quote_argv "$@")
 echo "build-remote: $host ($transport, slot $build_slot) <- $quoted" >&2
 quoted="$slot_env
 $prune_target
-$quoted"
+$scc_build_env
+$quoted
+fx_scc_report \"\$?\""
 # What every shell transport runs on the host: the command under this claim's heartbeat.
 run=$(fx_remote_run_script "$claim" "$quoted")
+
+# The sccache setup script for this host: ensure-host.sh behind its payload (install-host.sh,
+# sccache-wrap and s3.toml from this checkout, plus the Mac's S3 credential files). The
+# credentials travel on the transport's stdin, never in an argument a process list would show.
+scc_stage=$(mktemp -d) || exit 1
+for f in install-host.sh sccache-wrap s3.toml; do
+  cat "$HERE/sccache/$f" >"$scc_stage/$f" || { rm -rf "$scc_stage"; echo "build-remote: missing $HERE/sccache/$f" >&2; exit 2; }
+done
+for f in s3.env aws-credentials; do
+  [ ! -f "$HOME/.config/sccache/$f" ] || cat "$HOME/.config/sccache/$f" >"$scc_stage/$f"
+done
+scc_script="fx_scc_payload='$(COPYFILE_DISABLE=1 tar --no-xattrs -czf - -C "$scc_stage" . | base64 | tr -d '\n')'
+$(cat "$HERE/sccache/ensure-host.sh")"
+rm -rf "$scc_stage"
+
+# Whether the relay host takes execV1 (otherwise the command is typed into a terminal session).
+relay_exec=0
+case "$transport" in
+  relay|ferryx-relay)
+    if command -v "$fx_cli" >/dev/null 2>&1 \
+      && "$fx_cli" api list 2>/dev/null | grep -q '"exec"' \
+      && "$fx_cli" "$target" capabilities 2>/dev/null | grep -q '"execV1"'; then
+      relay_exec=1
+    fi ;;
+esac
+
+# Runs the setup script on the host over the transport's stdin. Its own lines go to stderr; the
+# marker decides, because Tailscale SSH reports no exit status. A cloud box sets itself up inside
+# its job and a terminal-session relay run inside its run script, so both skip this step.
+sccache_ensure() {
+  local out rc=0
+  out=$(mktemp) || return 1
+  case "$transport" in
+    ssh-unix|ssh-darwin)
+      printf '%s\n' "$scc_script" | ssh -o BatchMode=yes -o ClearAllForwardings=yes -T "$target" 'sh -s' >"$out" 2>&1 || rc=$? ;;
+    ssh-win32)
+      printf '%s\n' "$scc_script" | ssh -o BatchMode=yes -o ClearAllForwardings=yes -T "$target" '"C:/Program Files/Git/bin/bash.exe" -s' 2>&1 | tr -d '\r' >"$out" ;;
+    instabox)
+      printf '%s\n' "$scc_script" | instabox exec -stdin -timeout 600 "$target" -- 'sh -s' >"$out" 2>&1 || rc=$? ;;
+    relay|ferryx-relay)
+      [ "$relay_exec" = 1 ] || { rm -f "$out"; return 0; }
+      printf '%s\n' "$scc_script" | "$fx_cli" exec --host "$target" -- /bin/sh -s >"$out" 2>&1 || rc=$? ;;
+    *) rm -f "$out"; return 0 ;;
+  esac
+  grep -v '^__FERRYX_SCCACHE_' "$out" >&2
+  if grep -qx '__FERRYX_SCCACHE_READY__' "$out"; then rm -f "$out"; return 0; fi
+  rm -f "$out"
+  echo "build-remote: sccache could not be set up on $host (transport exit $rc); refusing to build uncached" >&2
+  return 1
+}
 
 # Sets `status` from a marker value; never exits, so the single tail at the end of
 # this file decides the process status for every transport.
@@ -190,6 +248,9 @@ report_status() {
 }
 
 status=0
+if ! sccache_ensure; then
+  status=6
+else
 case "$transport" in
   ssh-unix|ssh-darwin)
     # Tailscale SSH never sends the channel exit-status request, so ssh itself
@@ -233,9 +294,7 @@ case "$transport" in
     # command started (exec.rs: 3 no such host, 4 refused): typing the command there as well
     # would run it twice.
     relay_pane=1
-    if command -v "$fx_cli" >/dev/null 2>&1 \
-      && "$fx_cli" api list 2>/dev/null | grep -q '"exec"' \
-      && "$fx_cli" "$target" capabilities 2>/dev/null | grep -q '"execV1"'; then
+    if [ "$relay_exec" = 1 ]; then
       started=$(mktemp) || exit 1
       "$fx_cli" exec --host "$target" -n -- /bin/sh -c "echo $FX_EXEC_STARTED; [ -f /etc/profile.d/ferryx-toolchain.sh ] && . /etc/profile.d/ferryx-toolchain.sh; $run" </dev/null | {
         if IFS= read -r line; then
@@ -263,7 +322,10 @@ case "$transport" in
     fi
     if [ "$relay_pane" = 1 ]; then
     out=$(mktemp) || exit 1
-    python3 - "$target" "$run" "$FX_RUN_DIR/$claim" "$FX_RUN_FRESH" "${FERRYX_BUILD_RELAY_TIMEOUT:-14400}" \
+    # No stdin here: the setup runs first inside the uploaded run script (removed afterwards).
+    pane_run="( $scc_script ) >&2 || exit 6
+$run"
+    python3 - "$target" "$pane_run" "$FX_RUN_DIR/$claim" "$FX_RUN_FRESH" "${FERRYX_BUILD_RELAY_TIMEOUT:-14400}" \
       "$FX_DAEMON_PROTOCOL_VERSION" "$FX_NOT_STARTED" >"$out" 2>&1 <<'PY'
 import base64, json, os, signal, socket, sys, time, uuid
 
@@ -542,7 +604,7 @@ except Exception as exc:
 PY
     marker=$(fx_marker_status "$out")
     if grep -qx "$FX_NOT_STARTED" "$out"; then marker=not-started; fi
-    LC_ALL=C sed -e '/^__FERRYX_EXIT__[0-9][0-9]*$/d' -e "/^$FX_NOT_STARTED\$/d" "$out"
+    LC_ALL=C sed -e '/^__FERRYX_EXIT__[0-9][0-9]*$/d' -e "/^$FX_NOT_STARTED\$/d" -e '/^__FERRYX_SCCACHE_/d' "$out"
     rm -f "$out"
     report_status "$marker"
     fi
@@ -570,12 +632,14 @@ PY
       echo "build-remote: cloud box $cloud_box on $target, revision $rev" >&2
       mkdir -p "$stage/job"
       cp "$HERE/lib/linux-build-provision.sh" "$stage/job/provision.sh"
+      printf '%s\n' "$scc_script" >"$stage/job/sccache-ensure.sh"
       printf '%s\n' "$quoted" >"$stage/job/cmd.sh"
       cat >"$stage/job/job.sh" <<JOB
 cd "\$HOME"
 {
   echo '== provision $rev'
   bash "\$HOME/fxjob/provision.sh" '$repo_url' '$rev' "\$HOME/code/ferryx" &&
+  { echo '== sccache'; sh "\$HOME/fxjob/sccache-ensure.sh" >/dev/null; } &&
   { echo '== command'; [ ! -f "\$HOME/.cargo/env" ] || . "\$HOME/.cargo/env"; export PATH="\$HOME/.bun/bin:\$PATH"
     # Boxes have 10-14 GB of disk: debuginfo and incremental state would fill it in one test build.
     export CARGO_PROFILE_DEV_DEBUG=\${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_PROFILE_TEST_DEBUG=\${CARGO_PROFILE_TEST_DEBUG:-0} CARGO_INCREMENTAL=\${CARGO_INCREMENTAL:-0}
@@ -645,6 +709,7 @@ JOB
     status=1
     ;;
 esac
+fi
 release_claim
 trap - EXIT INT TERM HUP
 # A claim this run could not release is not something to swallow: it means the host

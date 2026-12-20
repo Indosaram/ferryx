@@ -72,6 +72,10 @@ if ! { command -v zig >/dev/null 2>&1 && [ "$(zig version 2>/dev/null)" = "0.17.
   fi
 fi
 
+# Every Ferryx build compiles through sccache (AGENTS.md); the VM is fresh, so install it.
+FERRYX_SCCACHE_PROBE=0 sh scripts/sccache/install-host.sh
+eval "$(sh "$HOME/.local/bin/sccache-wrap" --fx-env)"
+
 # Ensure Bun
 if ! command -v bun >/dev/null 2>&1; then
   echo "Installing Bun..."

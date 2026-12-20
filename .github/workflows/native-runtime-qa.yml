@@ -40,6 +40,13 @@ jobs:
           workspaces: './src-tauri -> target'
           shared-key: ubuntu-24-desktop-qa-no-debuginfo-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Every Ferryx build compiles through sccache (AGENTS.md).
+      - name: Configure sccache
+        uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
       - name: Install build and virtual display dependencies
         run: |
           sudo apt-get update

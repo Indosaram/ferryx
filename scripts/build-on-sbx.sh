@@ -106,6 +106,8 @@ build_payload=$(cat <<'BUILD'
 set -euo pipefail
 . "$HOME/.cargo/env"
 export PATH="$HOME/.bun/bin:$PATH"
+# linux-build-provision.sh installed sccache; every build compiles through it (AGENTS.md).
+eval "$(sh "$HOME/.local/bin/sccache-wrap" --fx-env)"
 cd /work
 eval "$1"
 BUILD
