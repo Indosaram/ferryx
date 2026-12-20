@@ -136,7 +136,8 @@ trap 'exit 143' TERM HUP
 # The gate commit: <rev>'s tree, minus its workflows, plus the gate workflow and command.
 export GIT_INDEX_FILE="$work/index"
 git -C "$repo_dir" read-tree "$rev" || die 2 "read-tree $rev failed"
-git -C "$repo_dir" ls-files -z -- .github/workflows | xargs -0 -r git -C "$repo_dir" rm -q --cached --
+git -C "$repo_dir" ls-files -z -- .github/workflows | xargs -0 git -C "$repo_dir" update-index --force-remove -- \
+  || die 2 "cannot drop $rev's workflows from the gate commit"
 add_blob() {
   local blob
   blob=$(git -C "$repo_dir" hash-object -w "$1") || die 2 "cannot store $1"
