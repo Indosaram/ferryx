@@ -932,7 +932,7 @@ const STOP_WORDS: &[&str] = &[
     "꺼둬",
     "꺼주세요",
     "stop",
-    "stopsend",
+    "stopsending",
     "mute",
     "disable",
     "silence",
@@ -964,10 +964,19 @@ const NEGATION_WORDS: &[&str] = &[
 ];
 /// A prohibition of sending is itself a stop (`보내지 마`, `보내지 말아줘`, `안 보내도 돼`, `그만
 /// 보내`, `don't send`, `do not send`, `never send`, `I don't want ... alerts`, `stop sending`). Each
-/// match becomes the stop word `stopsend` before the text is read, so its `지 마` / `don't` is not
-/// taken for a negated stop. A prohibition of a stop verb (`끄지 마`, `don't stop`) is not matched
-/// and stays negated.
-const STOP_SEND: &str = r"보내지\s*(?:마|말|않)\S*|안\s*보내\S*|그만\s*보내\S*|\b(?:don'?t|don’t|do\s+not|never)\s+(?:send|want|need)\b|\bstop\s+send(?:ing)?\b";
+/// match becomes the stop word `stopsending` before the text is read, so its `지 마` / `don't` is not
+/// taken for a negated stop, and a following `me` never reads as the keep phrase `sendme`. A
+/// prohibition of a stop verb (`끄지 마`, `don't stop`) is not matched and stays negated.
+const STOP_SEND: &str = r"보내지\s*(?:마|말|않)\S*|안\s*보내\S*|그만\s*보내\S*|\b(?:don'?t|don’t|do\s+not|never)\s+(?:ever\s+)?(?:send|want|need)\b|\bstop\s+send(?:ing)?\b";
+/// Words that only strengthen a prohibition of sending (`다시는 보내지 마`, `두 번 다시`, `never send ...
+/// again`). They are dropped once [`STOP_SEND`] matched, so they are not read as a send-again
+/// request ([`KEEP_PHRASES`], [`KEEP_WORDS`]).
+const PROHIBITION_INTENSIFIERS: &str = r"두\s*번\s*다시는|두\s*번\s*다시|다시는|다신|\bagain\b";
+/// Quotation marks: a quoted directive is mentioned, not given, so the judge reads it.
+const QUOTE_MARKS: &[char] = &['"', '“', '”', '`', '「', '」', '『', '』'];
+/// Korean conditional endings: a stop word ending in one of them (`그만하면`, `끄면`, `끄거든`)
+/// states a condition, not a stop.
+const CONDITIONAL_ENDINGS: &[&str] = &["면", "면서", "거든"];
 /// Words that ask to keep, restore or turn on reports (`보내고`, `보내줘`, `켜`, `계속`, `다시`,
 /// `send me`, `turn on`), read with the spaces removed. Any of them, or a [`KEEP_WORDS`] word,
 /// leaves the whole text to the judge: one sentence may keep one source and stop another.
@@ -997,6 +1006,14 @@ const ALL_WORDS: &[&str] = &[
 fn stop_send() -> &'static regex::Regex {
     static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
     PATTERN.get_or_init(|| regex::Regex::new(STOP_SEND).expect("STOP_SEND is a valid pattern"))
+}
+
+fn prohibition_intensifiers() -> &'static regex::Regex {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(PROHIBITION_INTENSIFIERS)
+            .expect("PROHIBITION_INTENSIFIERS is a valid pattern")
+    })
 }
 /// Whole words that only fill out a source-wide stop directive. Every word of the directive must
 /// be one of the listed kinds: a word the parser does not know (a sender, a time, `쓸데없는`,
@@ -1089,6 +1106,12 @@ fn is_report_word(token: &str) -> bool {
 }
 
 fn is_stop_word(token: &str) -> bool {
+    if CONDITIONAL_ENDINGS
+        .iter()
+        .any(|ending| token.ends_with(ending))
+    {
+        return false;
+    }
     STOP_WORDS.contains(&token) || KOREAN_STOP_STEMS.iter().any(|stem| token.starts_with(stem))
 }
 
@@ -1106,10 +1129,22 @@ fn negated(tokens: &[&str], compact: &str) -> bool {
 /// `stop all mail notifications`), in [`SOURCE_WORDS`] order; empty when the text is anything
 /// else. Deterministic, no model call: the text must name a source, the reports and a stop, and
 /// hold no other word, so a narrower objection (a sender, a kind, a time, `이거`) or a send-again
-/// request is never widened to a whole source. A question is not a directive.
+/// request is never widened to a whole source. A question, a quoted directive and a condition
+/// are not directives.
 pub fn source_mutes(text: &str) -> Vec<&'static str> {
+    if text.contains(QUOTE_MARKS) {
+        return Vec::new();
+    }
+    let lower = text.to_lowercase();
+    let lower = if stop_send().is_match(&lower) {
+        prohibition_intensifiers()
+            .replace_all(&lower, " ")
+            .into_owned()
+    } else {
+        lower
+    };
     let lower = stop_send()
-        .replace_all(&text.to_lowercase(), " stopsend ")
+        .replace_all(&lower, " stopsending ")
         .into_owned();
     if lower.contains('?') {
         return Vec::new();
@@ -1339,12 +1374,12 @@ const PROJECT_FILLER: &[&str] = &[
 ];
 /// Words that make a request a standing policy (`앞으로`, `항상`, `from now on`). Without one
 /// a bare imperative (`요약해줘`, `보내줘`, `로그인해줘`) asks for something once and is the
-/// engine's to answer, never a setting.
+/// engine's to answer, never a setting. A bare `이제` is not one: it often means "now, next"
+/// (`이제 메일 알림 요약해줘`); `이제부터` is ([`FUTURE_STARTS`]).
 const STANDING_WORDS: &[&str] = &[
     "앞으로",
     "항상",
     "계속",
-    "이제",
     "매번",
     "매일",
     "언제나",
@@ -1356,6 +1391,24 @@ const STANDING_WORDS: &[&str] = &[
     "default",
     "only",
 ];
+/// Starts a `-부터` word may name to make a standing policy: now or later (`지금부터`,
+/// `내일부터`). A past start (`어제부터`, `지난주부터`, `아침부터`) names a time span to look
+/// back over, not a policy.
+const FUTURE_STARTS: &[&str] = &[
+    "지금",
+    "이제",
+    "오늘",
+    "내일",
+    "모레",
+    "다음",
+    "다음주",
+    "담주",
+    "다음달",
+    "다음번",
+    "이번",
+    "앞으로",
+    "당장",
+];
 
 /// True when the words state a standing policy: a [`STANDING_WORDS`] word, a start time
 /// (`내일부터`, `지금부터`) or `from now on`.
@@ -1365,9 +1418,13 @@ fn standing(tokens: &[String]) -> bool {
     marked || (has("from") && has("now"))
 }
 
-/// A word a standing marker fills out a directive with ([`standing`]).
+/// A word a standing marker fills out a directive with ([`standing`]): a [`STANDING_WORDS`] word
+/// or a now-or-later start (`지금부터`, `내일부터는`, [`FUTURE_STARTS`]).
 fn standing_filler(token: &str) -> bool {
-    STANDING_WORDS.contains(&token) || token.contains("부터")
+    STANDING_WORDS.contains(&token)
+        || token.split_once("부터").is_some_and(|(start, rest)| {
+            FUTURE_STARTS.contains(&start) && matches!(rest, "" | "는" | "은")
+        })
 }
 
 /// The hub setting a default-project directive writes: the project id short answers resolve to.
@@ -1428,13 +1485,25 @@ pub fn login_method(text: &str) -> Option<(&'static str, &'static str)> {
             return None;
         }
     }
-    // A request to sign in once (`로그인해줘`, `지금`) is work for the engine; only standing
-    // phrasing (`로그인해`, `앞으로`, `항상`, `기본으로`) names the method to keep using.
+    // A request to sign in once (`로그인해줘`, `지금`, `로그인해봐`, `로그인 좀 해`, `로그인 돼`) is work
+    // for the engine; only standing phrasing (`로그인해`, `앞으로`, `항상`, `기본으로`) names the method
+    // to keep using. A past statement (`로그인했어`, `로그인됐어`) reports, it never sets.
+    if tokens
+        .iter()
+        .any(|token| token.contains('했') || token.contains('됐') || token.ends_with('됨'))
+    {
+        return None;
+    }
     let once = tokens.iter().any(|token| {
         token.ends_with('줘')
             || token.ends_with("주세요")
             || token.ends_with("줄래")
-            || matches!(token.as_str(), "지금" | "당장" | "바로" | "now")
+            || token.ends_with('봐')
+            || token.ends_with("봐요")
+            || matches!(
+                token.as_str(),
+                "지금" | "당장" | "바로" | "now" | "좀" | "돼" | "돼요"
+            )
     });
     if once && !standing(&tokens) {
         return None;
@@ -2331,6 +2400,12 @@ INSTRUCTION: Never handle credit card details directly.\n";
             ("do not send email notifications", vec!["mail"]),
             ("never send mail alerts", vec!["mail"]),
             ("I don't want mail notifications anymore", vec!["mail"]),
+            ("stop sending me mail alerts", vec!["mail"]),
+            ("never send me mail alerts again", vec!["mail"]),
+            ("don't ever send me email notifications", vec!["mail"]),
+            ("다시는 메일 알림 보내지 마", vec!["mail"]),
+            ("두 번 다시 카톡 알림 보내지 마", vec!["kakao"]),
+            ("이제 다신 메일 알림 보내지 말아줘", vec!["mail"]),
             // Several sources only with a word that names them all.
             ("메일이랑 카톡 알림 다 꺼", vec!["mail", "kakao"]),
             ("메일과 카톡 알림 전부 그만해", vec!["mail", "kakao"]),
@@ -2378,6 +2453,14 @@ INSTRUCTION: Never handle credit card details directly.\n";
             "메일 알림 계속 보내 줘",
             // Two sources without a word naming them all.
             "메일 알림 꺼 카톡 알림 꺼",
+            // A quoted directive is mentioned, not given; a condition is not a stop.
+            "\"메일 알림 꺼\"",
+            "“stop all mail notifications”",
+            "「메일 보고 그만」",
+            "메일 알림 그만하면",
+            "메일 알림 끄면",
+            // "Again" without a prohibition of sending still asks for reports.
+            "메일 알림 다시는 보내",
         ] {
             assert!(source_mutes(text).is_empty(), "{text}");
         }
@@ -2729,8 +2812,46 @@ INSTRUCTION: Never handle credit card details directly.\n";
             "크몽 카카오 로그인 해줘",
             "크몽에 카카오로 로그인 좀 해줘",
             "크몽 카카오로 로그인해서 메시지 확인해줘",
+            // Verification 3 of todo 23: a past start (FP5), a trial, a past statement or a
+            // question without "?" (FP6), and a bare "이제" (FP7) set nothing.
+            "어제부터 메일 알림 요약해줘",
+            "아침부터 카톡 알림 다시 보내줘",
+            "지난주부터 메일 알림 요약해줘",
+            "크몽 카카오로 로그인해봐",
+            "크몽 카카오로 로그인 좀 해",
+            "크몽 카카오로 로그인했어",
+            "크몽은 항상 카카오로 로그인했어",
+            "크몽 카카오로 로그인 돼",
+            "이제 메일 알림 요약해줘",
+            "이제 크몽 카카오로 로그인해줘",
         ] {
             assert_eq!(DirectiveEffect::classify(text), None, "{text}");
+        }
+        // A now-or-later start is standing wording.
+        for (text, expected) in [
+            (
+                "이제부터 메일 알림 요약해줘",
+                DirectiveEffect::NotifyPolicy {
+                    source: "mail",
+                    effect: Effect::Digest,
+                },
+            ),
+            (
+                "내일부터 카톡 알림 바로 보내줘",
+                DirectiveEffect::NotifyPolicy {
+                    source: "kakao",
+                    effect: Effect::Send,
+                },
+            ),
+            (
+                "지금부터 크몽은 카카오로 로그인해줘",
+                DirectiveEffect::LoginMethod {
+                    site: "kmong",
+                    method: "kakao",
+                },
+            ),
+        ] {
+            assert_eq!(DirectiveEffect::classify(text), Some(expected), "{text}");
         }
         for (text, expected) in cases {
             assert_eq!(&DirectiveEffect::classify(text), expected, "{text}");
