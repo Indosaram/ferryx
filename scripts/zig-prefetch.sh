@@ -32,7 +32,7 @@ unpack() {
   case "$url" in
     git+*)
       local repo=${url#git+} commit
-      commit=${repo##*#}; repo=${repo%%#*}
+      commit=${repo##*#}; repo=${repo%%#*}; repo=${repo%%\?*}
       git -C "$x" init -q
       git -C "$x" fetch -q --depth 1 "$repo" "$commit"
       git -C "$x" checkout -q FETCH_HEAD
