@@ -2386,6 +2386,76 @@ pub fn start_gui_boot_channel<R: tauri::Runtime>(
     }
 }
 
+/// The `memory: true` part of an activate-tab receipt: each live native session's terminal memory,
+/// then each hibernated pane as `{ "session", "hibernated": true }` (it holds no terminal in the
+/// GUI), and how many panes are hibernated: the receipt's top-level `hibernatedCount`, which
+/// `scripts/perf/perf-gate.mjs` (`hibernatedCountFromReceipt`) reads.
+#[cfg(all(feature = "native-terminal", any(test, feature = "local-split-qa")))]
+pub(crate) fn activate_tab_memory_receipt(
+    state: &NativeTerminalSurfaceHostState,
+) -> (Vec<Value>, usize) {
+    use crate::native_terminal::TerminalEngine as _;
+    let mut memory = Vec::new();
+    for session in state.registered_session_ids() {
+        let usage = state.with_session_history(&session, |term| term.memory_usage());
+        memory.push(match usage {
+            Ok(usage) => json!({
+                "session": session,
+                "usage": crate::ipc::native_terminal::NativeTerminalMemoryReceipt::from(usage),
+            }),
+            Err(error) => json!({ "session": session, "error": error.to_string() }),
+        });
+    }
+    let hibernated = state.hibernated_session_ids();
+    for session in &hibernated {
+        memory.push(json!({ "session": session, "hibernated": true }));
+    }
+    (memory, hibernated.len())
+}
+
+/// How far a pane shown by `activate-tab` got before the deadline.
+#[cfg(any(test, all(feature = "local-split-qa", feature = "native-terminal")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShownPaneWait {
+    /// The pane owns a native surface for the backend session.
+    pub attached: bool,
+    /// Its initial attach replay settled (the surface host's replay-settlement barrier).
+    pub replay_settled: bool,
+}
+
+/// Polls until the shown pane owns a surface and then until its initial replay settled, both
+/// within `deadline` from `started`. Without an emitted activation nothing will attach, so it
+/// checks once and returns.
+#[cfg(any(test, all(feature = "local-split-qa", feature = "native-terminal")))]
+pub(crate) fn wait_for_shown_pane(
+    has_host: impl Fn() -> bool,
+    replay_settled: impl Fn() -> bool,
+    emitted: bool,
+    started: std::time::Instant,
+    deadline: std::time::Duration,
+    poll: std::time::Duration,
+) -> ShownPaneWait {
+    let attached = loop {
+        if has_host() {
+            break true;
+        }
+        if !emitted || started.elapsed() >= deadline {
+            break false;
+        }
+        std::thread::sleep(poll);
+    };
+    loop {
+        let settled = replay_settled();
+        if settled || !attached || started.elapsed() >= deadline {
+            return ShownPaneWait {
+                attached,
+                replay_settled: settled,
+            };
+        }
+        std::thread::sleep(poll);
+    }
+}
+
 /// Runner->product control that activates one workspace tab
 /// (`activate-tab.request.json {runId, operationId, tabId, backendSessionId}`). The product asks
 /// the UI to activate the tab, then appends `activate-tab.receipt.jsonl` once that tab's pane
@@ -2420,24 +2490,25 @@ fn spawn_activate_tab_watcher<R: tauri::Runtime>(
             let state = app.state::<crate::native_terminal::surface_host::NativeTerminalSurfaceHostState>();
             // Optional `memory: true`: every native session's terminal memory as it stands before
             // this tab is shown, so a runner can see what each hidden pane still holds.
-            let memory: Option<Vec<Value>> = request["memory"].as_bool().unwrap_or(false).then(|| {
-                use crate::native_terminal::TerminalEngine as _;
-                state.registered_session_ids().into_iter().map(|session| {
-                    let usage = state.with_session_history(&session, |term| term.memory_usage());
-                    match usage {
-                        Ok(usage) => serde_json::json!({ "session": session, "usage":
-                            crate::ipc::native_terminal::NativeTerminalMemoryReceipt::from(usage) }),
-                        Err(error) => serde_json::json!({ "session": session, "error": error.to_string() }),
-                    }
-                }).collect()
-            });
+            let (memory, hibernated_count) = match request["memory"].as_bool().unwrap_or(false) {
+                true => {
+                    let (memory, hibernated) = activate_tab_memory_receipt(&state);
+                    (Some(memory), Some(hibernated))
+                }
+                false => (None, None),
+            };
             let emitted = app.emit(ACTIVATE_TAB_EVENT, serde_json::json!({ "tabId": tab_id, "operationId": operation })).is_ok();
             let started = std::time::Instant::now();
-            let attached = loop {
-                if state.has_session_host(&backend) { break true; }
-                if !emitted || started.elapsed() >= ACTIVATE_TAB_ATTACH_DEADLINE { break false; }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            };
+            // A cold-reattached (hibernated) pane rebuilds its grid from replay; searching before
+            // that settles would race it.
+            let ShownPaneWait { attached, replay_settled } = wait_for_shown_pane(
+                || state.has_session_host(&backend),
+                || state.is_replay_settled(&backend),
+                emitted,
+                started,
+                ACTIVATE_TAB_ATTACH_DEADLINE,
+                std::time::Duration::from_millis(25),
+            );
             // Optional `search: [query]`: what the pane's search overlay finds once the tab is
             // shown again, so a runner can prove a pane hidden past the release window kept its
             // whole scrollback.
@@ -2451,6 +2522,8 @@ fn spawn_activate_tab_watcher<R: tauri::Runtime>(
                 .collect();
             let line = serde_json::json!({
                 "memory": memory,
+                "hibernatedCount": hibernated_count,
+                "replaySettled": replay_settled,
                 "search": search,
                 "runId": channel.run_id(), "operationId": operation, "tabId": tab_id,
                 "backendSessionId": backend, "emitted": emitted, "attached": attached,
@@ -4575,5 +4648,109 @@ mod tests {
                 "{field} must be reported as missing"
             );
         }
+    }
+
+    #[test]
+    fn shown_pane_waits_for_replay_settlement_after_attach() {
+        let state = NativeTerminalSurfaceHostState::default();
+        state.reset_replay_settled("cold");
+        let host_polls = std::sync::atomic::AtomicUsize::new(0);
+        let settle_polls = std::sync::atomic::AtomicUsize::new(0);
+        let wait = wait_for_shown_pane(
+            || host_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1,
+            || {
+                // Replay absorption ends on the third look.
+                if settle_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                    state.mark_replay_settled("cold");
+                }
+                state.is_replay_settled("cold")
+            },
+            true,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(20),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(
+            wait,
+            ShownPaneWait {
+                attached: true,
+                replay_settled: true
+            }
+        );
+        assert_eq!(host_polls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            settle_polls.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "the search must not run before the replay settled"
+        );
+    }
+
+    #[test]
+    fn shown_pane_reports_an_unsettled_replay_at_the_deadline() {
+        let state = NativeTerminalSurfaceHostState::default();
+        state.reset_replay_settled("cold");
+        let wait = wait_for_shown_pane(
+            || true,
+            || state.is_replay_settled("cold"),
+            true,
+            std::time::Instant::now(),
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(
+            wait,
+            ShownPaneWait {
+                attached: true,
+                replay_settled: false
+            }
+        );
+        // Nothing was emitted: no pane will attach, so the wait does not poll.
+        let wait = wait_for_shown_pane(
+            || false,
+            || true,
+            false,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(20),
+            std::time::Duration::ZERO,
+        );
+        assert!(!wait.attached);
+    }
+
+    #[test]
+    fn memory_receipt_lists_hibernated_panes_and_counts_them() {
+        let state = NativeTerminalSurfaceHostState::default();
+        state
+            .attach_test_session_for_liveness("live-pane", 1, None)
+            .unwrap();
+        for id in ["hib-a", "hib-b"] {
+            state.insert_hibernated_session_for_test(
+                crate::native_terminal::surface_host::HibernatedSessionRecord {
+                    session_id: id.into(),
+                    backend_session_id: id.into(),
+                    daemon_epoch: 1,
+                    last_sequence: Some(4),
+                    hibernated_at: std::time::Instant::now(),
+                },
+            );
+        }
+        let (memory, hibernated_count) = activate_tab_memory_receipt(&state);
+        assert_eq!(hibernated_count, 2);
+        assert_eq!(memory.len(), 3, "{memory:?}");
+        let live = memory
+            .iter()
+            .find(|entry| entry["session"] == "live-pane")
+            .expect("live pane");
+        assert!(live["usage"]["residentBytes"].is_u64(), "{live}");
+        assert!(live["usage"].get("hibernated").is_none(), "{live}");
+        for id in ["hib-a", "hib-b"] {
+            assert!(
+                memory.contains(&json!({ "session": id, "hibernated": true })),
+                "{memory:?}"
+            );
+        }
+        // The receipt line shape `scripts/perf/perf-gate.mjs` reads: an integer `hibernatedCount`.
+        let line = json!({ "memory": memory, "hibernatedCount": Some(hibernated_count) });
+        assert_eq!(line["hibernatedCount"].as_u64(), Some(2));
+        state.teardown();
     }
 }

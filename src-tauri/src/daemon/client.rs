@@ -1830,6 +1830,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SetSessionVisibility { .. } => "setSessionVisibility",
         DaemonRequest::SessionMute { .. } => "sessionMute",
         DaemonRequest::SubscribeRemoteEvents => "subscribeRemoteEvents",
+        DaemonRequest::SubscribeSessionBells => "subscribeSessionBells",
         DaemonRequest::UpgradeBinary { .. } => "upgradeBinary",
         DaemonRequest::PrepareHandover => "prepareHandover",
         DaemonRequest::TransferSessions { .. } => "transferSessions",
@@ -6823,6 +6824,87 @@ impl DaemonClient {
         Ok(rx)
     }
 
+    /// Streams `(session_id, count)` for every BEL live output rings on a local session
+    /// (`SubscribeSessionBells`). Only sent to a daemon that [`Self::supports_session_bell_events`].
+    /// The returned receiver closes when the daemon goes away.
+    pub async fn subscribe_session_bells(&self) -> Result<mpsc::Receiver<(String, u64)>, IpcError> {
+        let ActiveConnection {
+            mut reader,
+            writer: mut write_half,
+            ..
+        } = self.connect_and_handshake().await?;
+        let io_error = |stage: &str, e: std::io::Error| {
+            IpcError::new(
+                IpcErrorCode::IoError,
+                format!("Session bell subscription {stage} failed: {e}"),
+            )
+        };
+        let mut json =
+            serde_json::to_string(&DaemonRequest::SubscribeSessionBells).map_err(|e| {
+                IpcError::new(
+                    IpcErrorCode::ParseError,
+                    format!("Session bell subscription serialization failed: {e}"),
+                )
+            })?;
+        json.push('\n');
+        write_half
+            .write_all(json.as_bytes())
+            .await
+            .map_err(|e| io_error("write", e))?;
+        write_half.flush().await.map_err(|e| io_error("flush", e))?;
+        let mut line = String::new();
+        if reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| io_error("read", e))?
+            == 0
+        {
+            return Err(IpcError::new(
+                IpcErrorCode::IoError,
+                "Session bell subscription failed: daemon disconnected",
+            ));
+        }
+        match serde_json::from_str::<DaemonResponse>(line.trim()).map_err(|e| {
+            IpcError::new(
+                IpcErrorCode::ParseError,
+                format!("Session bell subscription parse failed: {e}"),
+            )
+        })? {
+            DaemonResponse::SubscribeSessionBellsOk => {}
+            DaemonResponse::Error { message, .. } => {
+                return Err(IpcError::new(IpcErrorCode::InternalError, message));
+            }
+            other => {
+                return Err(IpcError::new(
+                    IpcErrorCode::InternalError,
+                    format!("Unexpected daemon response for session bells: {other:?}"),
+                ));
+            }
+        }
+
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            // Held open for the stream's life: the daemon reads EOF on it as "the desktop is gone".
+            let _write_half = write_half;
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line).await {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(DaemonStreamMessage::Bell { session_id, count }) =
+                    serde_json::from_str::<DaemonStreamMessage>(line.trim())
+                {
+                    if tx.send((session_id.into_owned(), count)).await.is_err() {
+                        break;
+                    }
+                }
+                line.clear();
+            }
+        });
+
+        Ok(rx)
+    }
+
     pub async fn subscribe_dag(
         &self,
         workspace_id: &str,
@@ -7582,6 +7664,14 @@ impl DaemonClient {
     /// project's sessions, so the remove dialog says they keep running.
     pub async fn supports_close_workspace_sessions(&self) -> bool {
         self.supports_capability(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Whether the daemon serves the daemon-wide `SubscribeSessionBells` stream. An older daemon,
+    /// or one that cannot answer, is treated as not serving it.
+    pub async fn supports_session_bell_events(&self) -> bool {
+        self.supports_capability(crate::daemon::protocol::SESSION_BELL_EVENTS_CAPABILITY)
             .await
             .unwrap_or(false)
     }

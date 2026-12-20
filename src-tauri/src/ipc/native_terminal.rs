@@ -174,6 +174,23 @@ pub struct NativeTerminalMemoryReceipt {
     pub compressed_bytes: u64,
     /// Bytes held by Kitty images (not part of `resident_bytes`).
     pub image_bytes: u64,
+    /// The pane is hibernated (Tier-2): the GUI holds no terminal for it, so every byte count is
+    /// zero and its history lives only in the daemon. Omitted from the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hibernated: bool,
+}
+
+impl NativeTerminalMemoryReceipt {
+    /// What a hibernated pane holds in the GUI: nothing.
+    pub fn hibernated() -> Self {
+        Self {
+            compression_supported: false,
+            resident_bytes: 0,
+            compressed_bytes: 0,
+            image_bytes: 0,
+            hibernated: true,
+        }
+    }
 }
 
 impl From<MemoryUsage> for NativeTerminalMemoryReceipt {
@@ -189,6 +206,7 @@ impl From<MemoryUsage> for NativeTerminalMemoryReceipt {
             image_bytes: usage
                 .primary_image_bytes
                 .saturating_add(usage.alternate_image_bytes),
+            hibernated: false,
         }
     }
 }
@@ -2047,13 +2065,38 @@ pub fn cursor_for_attached_native_terminal(
     })
 }
 
-/// Memory usage of an attached native session's terminal.
+/// Memory usage of an attached native session's terminal. A hibernated pane holds no terminal in
+/// the GUI and reports so instead of failing as detached.
 pub fn memory_for_attached_native_terminal(
     state: &NativeTerminalSurfaceHostState,
     session_id: &str,
 ) -> Result<NativeTerminalMemoryReceipt, NativeTerminalError> {
+    if state.is_hibernated(session_id) {
+        return Ok(NativeTerminalMemoryReceipt::hibernated());
+    }
     require_attached_surface(state, session_id)?;
     state.with_session_terminal(session_id, |term| Ok(term.memory_usage()?.into()))
+}
+
+fn search_terminal_grid(
+    term: &impl TerminalEngine,
+    query: &str,
+    case_sensitive: bool,
+) -> Result<NativeTerminalSearchResult, NativeTerminalError> {
+    let matches = term
+        .search_grid(query, case_sensitive)?
+        .into_iter()
+        .map(|(row, start_col, end_col)| NativeTerminalSearchMatch {
+            row,
+            start_col,
+            end_col,
+        })
+        .collect::<Vec<_>>();
+    let total_matches = matches.len();
+    Ok(NativeTerminalSearchResult {
+        matches,
+        total_matches,
+    })
 }
 
 /// Search full-screen text grid for an attached native session.
@@ -2065,21 +2108,43 @@ pub fn search_attached_native_terminal(
 ) -> Result<NativeTerminalSearchResult, NativeTerminalError> {
     require_attached_surface(state, session_id)?;
     state.with_session_history(session_id, |term| {
-        let raw_matches = term.search_grid(query, case_sensitive)?;
-        let matches = raw_matches
-            .into_iter()
-            .map(|(row, start_col, end_col)| NativeTerminalSearchMatch {
-                row,
-                start_col,
-                end_col,
-            })
-            .collect::<Vec<_>>();
-        let total_matches = matches.len();
-        Ok(NativeTerminalSearchResult {
-            matches,
-            total_matches,
-        })
+        search_terminal_grid(&*term, query, case_sensitive)
     })
+}
+
+/// Search a native session's whole scrollback. A hibernated pane has no terminal in the GUI, so its
+/// history is read once from the daemon: a plain attach (the daemon keeps answering VT queries),
+/// fed into a throwaway terminal with PTY writes suppressed, searched, and dropped with the stream.
+/// The pane stays hibernated and no surface or attach tuple changes. Any other session must own an
+/// attached surface; a closed or unknown one fails with `SessionNotFound`.
+pub(crate) async fn search_native_terminal_session(
+    state: &NativeTerminalSurfaceHostState,
+    daemon_client: &DaemonClient,
+    session_id: &str,
+    query: &str,
+    case_sensitive: bool,
+) -> Result<NativeTerminalSearchResult, IpcError> {
+    use crate::native_terminal::surface_host::terminal_from_attachment_history;
+    let Some(record) = state.hibernated_record(session_id) else {
+        return search_attached_native_terminal(state, session_id, query, case_sensitive)
+            .map_err(IpcError::from);
+    };
+    let attachment = daemon_client
+        .attach(&record.backend_session_id, None)
+        .await?;
+    // The answer carries the whole history; the live stream after it is not needed.
+    attachment.stream_task.abort();
+    drop(attachment.messages);
+    let cols = attachment.pty_cols.unwrap_or(80);
+    let rows = attachment.pty_rows.unwrap_or(24);
+    let history = attachment.history;
+    let segments = attachment.history_segments;
+    let query = query.to_string();
+    crate::ipc::run_blocking(move || {
+        let terminal = terminal_from_attachment_history(cols, rows, &history, &segments)?;
+        Ok(search_terminal_grid(&terminal, &query, case_sensitive)?)
+    })
+    .await
 }
 
 pub fn line_text_attached_native_terminal(
@@ -4309,12 +4374,45 @@ pub async fn cmd_native_terminal_mouse<R: Runtime>(
 pub async fn cmd_native_terminal_search<R: Runtime>(
     _app: AppHandle<R>,
     state: State<'_, NativeTerminalSurfaceHostState>,
+    daemon_client: State<'_, Arc<DaemonClient>>,
     session_id: String,
     query: String,
     case_sensitive: bool,
 ) -> Result<NativeTerminalSearchResult, IpcError> {
-    search_attached_native_terminal(state.inner(), &session_id, &query, case_sensitive)
-        .map_err(|err| IpcError::internal(err.to_string()))
+    search_native_terminal_session(
+        state.inner(),
+        daemon_client.inner(),
+        &session_id,
+        &query,
+        case_sensitive,
+    )
+    .await
+}
+
+/// One daemon-wide `SubscribeSessionBells` subscription, for as long as it lasts. The capability
+/// flag that lets hidden panes hibernate is set only while a daemon advertising
+/// `sessionBellEventsV1` is streaming, and cleared whenever the stream is unavailable or ends, so
+/// an older daemon (or a rolling downgrade to one) keeps every hidden pane attached. A BEL reaches
+/// the UI here only for a hibernated pane; any other pane rings through its own stream.
+pub async fn run_session_bell_subscription<R: Runtime>(
+    app: Option<&AppHandle<R>>,
+    state: &NativeTerminalSurfaceHostState,
+    daemon_client: &DaemonClient,
+) -> Result<(), IpcError> {
+    state.set_daemon_supports_session_bell_events(false);
+    if !daemon_client.supports_session_bell_events().await {
+        return Err(IpcError::new(
+            IpcErrorCode::Unsupported,
+            "Daemon does not serve session bell events",
+        ));
+    }
+    let mut bells = daemon_client.subscribe_session_bells().await?;
+    state.set_daemon_supports_session_bell_events(true);
+    while let Some((session_id, count)) = bells.recv().await {
+        state.relay_daemon_bell(app, &session_id, count);
+    }
+    state.set_daemon_supports_session_bell_events(false);
+    Ok(())
 }
 
 #[tauri::command]
@@ -4829,6 +4927,7 @@ mod tests {
                 resident_bytes: 300,
                 compressed_bytes: 30,
                 image_bytes: 3,
+                hibernated: false,
             }
         );
         assert_eq!(
@@ -4837,6 +4936,278 @@ mod tests {
                 "compressionSupported": true, "residentBytes": 300, "compressedBytes": 30, "imageBytes": 3,
             })
         );
+    }
+
+    fn hibernated_record(
+        session_id: &str,
+        backend_session_id: &str,
+    ) -> crate::native_terminal::surface_host::HibernatedSessionRecord {
+        crate::native_terminal::surface_host::HibernatedSessionRecord {
+            session_id: session_id.into(),
+            backend_session_id: backend_session_id.into(),
+            daemon_epoch: 7,
+            last_sequence: Some(3),
+            hibernated_at: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn memory_for_a_hibernated_pane_reports_it_without_a_terminal() {
+        let state = NativeTerminalSurfaceHostState::default();
+        state.insert_hibernated_session_for_test(hibernated_record("hib", "hib"));
+        let receipt = memory_for_attached_native_terminal(&state, "hib").unwrap();
+        assert_eq!(receipt, NativeTerminalMemoryReceipt::hibernated());
+        assert_eq!(
+            serde_json::to_value(receipt).unwrap(),
+            serde_json::json!({
+                "compressionSupported": false, "residentBytes": 0, "compressedBytes": 0,
+                "imageBytes": 0, "hibernated": true,
+            })
+        );
+        // Neither attached nor hibernated: still refused as detached.
+        let error = memory_for_attached_native_terminal(&state, "gone").unwrap_err();
+        assert!(
+            matches!(error, NativeTerminalError::SessionDetached(_)),
+            "{error:?}"
+        );
+    }
+
+    /// A fake daemon on a real socket: every connection is handshaken with `capabilities`, its one
+    /// request after the handshake is recorded and answered by `answer`, and then it is closed.
+    #[cfg(unix)]
+    fn spawn_fake_daemon(
+        listener: tokio::net::UnixListener,
+        capabilities: Vec<String>,
+        answer: impl Fn(&crate::daemon::DaemonRequest) -> Vec<String> + Send + 'static,
+    ) -> (
+        Arc<parking_lot::Mutex<Vec<crate::daemon::DaemonRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                let handshake =
+                    serde_json::to_string(&crate::daemon::DaemonResponse::HandshakeOk {
+                        version: crate::daemon::DAEMON_PROTOCOL_VERSION,
+                        pid: 4242,
+                        epoch: 7,
+                        binary_path: None,
+                        binary_mtime_ms: None,
+                        daemon_version: None,
+                        capabilities: capabilities.clone(),
+                        admission_time_unix_ms: None,
+                    })
+                    .unwrap();
+                write_half
+                    .write_all(format!("{handshake}\n").as_bytes())
+                    .await
+                    .unwrap();
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                let request: crate::daemon::DaemonRequest =
+                    serde_json::from_str(line.trim()).unwrap();
+                let lines = answer(&request);
+                recorded.lock().push(request);
+                for reply in lines {
+                    write_half
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                write_half.flush().await.unwrap();
+                // Closing after the replies ends the client's stream with an EOF, as a daemon that
+                // goes away does; the client still reads every line written before it.
+            }
+        });
+        (seen, task)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_on_a_hibernated_pane_reads_history_through_a_one_shot_attach() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("hibernated-search");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (seen, daemon) = spawn_fake_daemon(listener, Vec::new(), |request| {
+            assert!(
+                matches!(
+                    request,
+                    crate::daemon::DaemonRequest::Attach {
+                        session_id,
+                        after_sequence: None,
+                        control_only: false,
+                        handles_vt_queries: false,
+                        ..
+                    } if session_id == "backend-hib"
+                ),
+                "{request:?}"
+            );
+            let history: String = (0..200)
+                .map(|i| format!("scrollback line {i:03}\r\n"))
+                .chain(std::iter::once("HIBERNATED-MARKER\r\n".to_string()))
+                .collect();
+            vec![
+                serde_json::to_string(&crate::daemon::DaemonResponse::AttachOk {
+                    epoch: 7,
+                    session_id: "backend-hib".into(),
+                    start_sequence: Some(1),
+                    end_sequence: Some(3),
+                    gap: None,
+                    history: history.into_bytes().into(),
+                    pty_cols: Some(80),
+                    pty_rows: Some(24),
+                    history_segments: Vec::new(),
+                    remote_generation: None,
+                    binary_output: false,
+                    vt_query_ownership: Default::default(),
+                })
+                .unwrap(),
+            ]
+        });
+        let client = DaemonClient::new_with_socket(path);
+        let state = NativeTerminalSurfaceHostState::default();
+        state.insert_hibernated_session_for_test(hibernated_record("front-hib", "backend-hib"));
+
+        let found =
+            search_native_terminal_session(&state, &client, "front-hib", "HIBERNATED-MARKER", true)
+                .await
+                .unwrap();
+        assert_eq!(found.total_matches, 1, "{found:?}");
+        let found = search_native_terminal_session(&state, &client, "front-hib", "line 000", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.total_matches, 1,
+            "the whole scrollback is searched: {found:?}"
+        );
+
+        // The pane stayed hibernated and nothing of it was rebuilt or bound.
+        assert!(state.is_hibernated("front-hib"));
+        assert!(!state.has_session("front-hib"));
+        assert!(state.session_attach_tuple("front-hib").is_none());
+        // Only plain attaches reached the daemon: no search request, no VT query ownership.
+        assert_eq!(seen.lock().len(), 2);
+
+        // A closed or unknown session is a structured SessionNotFound, never an empty success.
+        let error = search_native_terminal_session(&state, &client, "closed-session", "x", false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, IpcErrorCode::SessionNotFound, "{error:?}");
+        assert_eq!(
+            seen.lock().len(),
+            2,
+            "a closed session never reaches the daemon"
+        );
+        daemon.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_bell_bridge_rings_hibernated_panes_once_and_never_visible_ones() {
+        use crate::native_terminal::surface_host::NativeTerminalEvent;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("bell-bridge");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let capabilities = vec![
+            crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1.to_string(),
+            crate::daemon::protocol::SESSION_BELL_EVENTS_CAPABILITY.to_string(),
+        ];
+        let (seen, daemon) = spawn_fake_daemon(listener, capabilities, |request| {
+            assert!(
+                matches!(request, crate::daemon::DaemonRequest::SubscribeSessionBells),
+                "{request:?}"
+            );
+            let bell = |session: &str| {
+                serde_json::to_string(&crate::daemon::DaemonStreamMessage::Bell {
+                    session_id: session.to_string().into(),
+                    count: 1,
+                })
+                .unwrap()
+            };
+            vec![
+                serde_json::to_string(&crate::daemon::DaemonResponse::SubscribeSessionBellsOk)
+                    .unwrap(),
+                bell("backend-hib"),
+                bell("visible"),
+            ]
+        });
+        let client = DaemonClient::new_with_socket(path);
+        let state = NativeTerminalSurfaceHostState::default();
+        state.insert_hibernated_session_for_test(hibernated_record("front-hib", "backend-hib"));
+        state
+            .attach_test_session_for_liveness("visible", 1, None)
+            .unwrap();
+        let rung = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink_rung = Arc::clone(&rung);
+        let sink_state = state.clone();
+        state.set_event_sink(Arc::new(move |event| {
+            if let NativeTerminalEvent::Bell(payload) = event {
+                sink_rung.lock().push((
+                    payload.session_id,
+                    payload.count,
+                    sink_state.daemon_supports_session_bell_events(),
+                ));
+            }
+        }));
+
+        // The daemon closes the stream after its frames: the subscription ends cleanly.
+        run_session_bell_subscription::<tauri::Wry>(None, &state, &client)
+            .await
+            .unwrap();
+        assert_eq!(
+            *rung.lock(),
+            vec![("front-hib".to_string(), 1, true)],
+            "one bell for the hibernated pane, none for the visible one"
+        );
+        assert!(
+            !state.daemon_supports_session_bell_events(),
+            "a dropped stream turns hibernation off"
+        );
+        assert_eq!(seen.lock().len(), 1);
+        daemon.abort();
+        state.teardown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_bell_bridge_stays_off_against_a_daemon_without_the_capability() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("bell-bridge-n1");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        // An N-1 daemon: no full-handshake marker, so the client asks GetCapabilities.
+        let (seen, daemon) = spawn_fake_daemon(listener, Vec::new(), |request| {
+            assert!(
+                matches!(request, crate::daemon::DaemonRequest::GetCapabilities),
+                "{request:?}"
+            );
+            vec![
+                serde_json::to_string(&crate::daemon::DaemonResponse::CapabilitiesOk {
+                    capabilities: Vec::new(),
+                })
+                .unwrap(),
+            ]
+        });
+        let client = DaemonClient::new_with_socket(path);
+        let state = NativeTerminalSurfaceHostState::default();
+        state.set_daemon_supports_session_bell_events(true);
+        let error = run_session_bell_subscription::<tauri::Wry>(None, &state, &client)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, IpcErrorCode::Unsupported);
+        assert!(!state.daemon_supports_session_bell_events());
+        assert_eq!(seen.lock().len(), 1, "the stream is never requested");
+        daemon.abort();
     }
 
     #[test]
@@ -5070,36 +5441,44 @@ mod tests {
         };
 
         let peer = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read_half, mut write_half) = stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
+            // The attach also reports the pane visible on its own connection, which may reach
+            // the daemon first; that one is closed unanswered and the attach is awaited.
+            let mut write_half = loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
 
-            // 1. Handshake
-            assert!(reader.read_line(&mut line).await.unwrap() > 0);
-            let hs_resp = serde_json::to_string(&crate::daemon::DaemonResponse::HandshakeOk {
-                version: crate::daemon::DAEMON_PROTOCOL_VERSION,
-                pid: 12345,
-                epoch: 7,
-                binary_path: None,
-                binary_mtime_ms: None,
-                daemon_version: None,
-                capabilities: Vec::new(),
-                admission_time_unix_ms: None,
-            })
-            .unwrap()
-                + "\n";
-            write_half.write_all(hs_resp.as_bytes()).await.unwrap();
-            write_half.flush().await.unwrap();
-            line.clear();
+                // 1. Handshake
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                let hs_resp = serde_json::to_string(&crate::daemon::DaemonResponse::HandshakeOk {
+                    version: crate::daemon::DAEMON_PROTOCOL_VERSION,
+                    pid: 12345,
+                    epoch: 7,
+                    binary_path: None,
+                    binary_mtime_ms: None,
+                    daemon_version: None,
+                    capabilities: Vec::new(),
+                    admission_time_unix_ms: None,
+                })
+                .unwrap()
+                    + "\n";
+                write_half.write_all(hs_resp.as_bytes()).await.unwrap();
+                write_half.flush().await.unwrap();
+                line.clear();
 
-            // 2. Attach -> return SessionNotFound error
-            assert!(reader.read_line(&mut line).await.unwrap() > 0);
-            assert!(matches!(
-                serde_json::from_str::<crate::daemon::DaemonRequest>(&line).unwrap(),
-                crate::daemon::DaemonRequest::Attach { session_id: id, after_sequence: None, .. }
-                    if id == session_id
-            ));
+                // 2. Attach -> return SessionNotFound error
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                match serde_json::from_str::<crate::daemon::DaemonRequest>(&line).unwrap() {
+                    crate::daemon::DaemonRequest::SetSessionVisibility { .. } => continue,
+                    crate::daemon::DaemonRequest::Attach {
+                        session_id: id,
+                        after_sequence: None,
+                        ..
+                    } if id == session_id => break write_half,
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            };
             let err_resp = serde_json::to_string(&crate::daemon::DaemonResponse::Error {
                 code: Some("SESSION_NOT_FOUND".into()),
                 message: "Session not found".into(),

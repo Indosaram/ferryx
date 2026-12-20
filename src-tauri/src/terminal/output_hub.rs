@@ -1151,6 +1151,17 @@ pub struct TerminalOutputHub {
     activity: Arc<SessionActivity>,
     /// When a publish last ran [`Self::enforce_budget`]; see [`BUDGET_ENFORCE_INTERVAL`].
     budget_enforced_at: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    /// BELs live output rang on a session's screen mirror; nothing is sent while no one listens.
+    bell_events: broadcast::Sender<SessionBell>,
+    /// Monotonic count of every BEL published through [`Self::bell_events`].
+    bells_published: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// BELs one published chunk rang on its session's screen ([`TerminalOutputHub::subscribe_session_bells`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionBell {
+    pub session_id: String,
+    pub count: u64,
 }
 
 /// The set of sessions touched since the last [`TerminalOutputHub::take_activity`], and a
@@ -1266,6 +1277,8 @@ impl TerminalOutputHub {
                 signal: tokio::sync::watch::channel(()).0,
             }),
             budget_enforced_at: Arc::new(parking_lot::Mutex::new(None)),
+            bell_events: broadcast::channel(256).0,
+            bells_published: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -1530,6 +1543,18 @@ impl TerminalOutputHub {
 
     pub fn subscribe_budget_events(&self) -> broadcast::Receiver<Eviction> {
         self.budget_events.subscribe()
+    }
+
+    /// Every BEL that live output rings on any session's screen mirror. Replayed bytes
+    /// ([`super::screen_mirror::ScreenMirror::feed_replay`]) never ring.
+    pub fn subscribe_session_bells(&self) -> broadcast::Receiver<SessionBell> {
+        self.bell_events.subscribe()
+    }
+
+    /// Total BELs published since the hub was built.
+    pub fn bells_published(&self) -> u64 {
+        self.bells_published
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Trims forced so far, the deterministic signal the budget-pressure tests assert on.
@@ -2006,7 +2031,7 @@ impl TerminalOutputHub {
         let ingest = hub.screen.as_ref().map(|screen| {
             let mut screen = screen.lock();
             screen.feed(&chunk.bytes);
-            screen.take_program_status()
+            (screen.take_program_status(), screen.take_bell_count())
         });
         hub.replay_gap = None;
         if hub.history_incomplete && resets_whole_screen(&chunk.bytes) {
@@ -2027,7 +2052,15 @@ impl TerminalOutputHub {
         // number `retained_bytes` would return, without a second map lookup and session lock.
         let retained = hub.buffer.retained.retained_bytes();
         drop(hub);
-        let ingest = ingest.unwrap_or_default();
+        let (ingest, bells) = ingest.unwrap_or_default();
+        if bells > 0 {
+            self.bells_published
+                .fetch_add(bells, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.bell_events.send(SessionBell {
+                session_id: session_id.to_string(),
+                count: bells,
+            });
+        }
         if let Some(revision) = ingest.transient_applied {
             let publisher = self.program_status_publisher.read().clone();
             if let Some(publisher) = publisher {

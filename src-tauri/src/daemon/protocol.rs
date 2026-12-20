@@ -16,6 +16,11 @@ use std::path::PathBuf;
 pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
 /// Batched terminal identities for listing without per-session requests.
 pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
+/// Local owner sockets serve `SubscribeSessionBells`: one daemon-wide stream of the BELs live output
+/// rings on every session's screen mirror, so a desktop that dropped a pane's stream (Tier-2
+/// hibernation) still hears it. Additive within protocol v6: an older daemon never advertises it
+/// and the desktop keeps every hidden pane attached.
+pub const SESSION_BELL_EVENTS_CAPABILITY: &str = "sessionBellEventsV1";
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
 /// handshake already carries its full capability list, so clients skip a follow-up
 /// `GetCapabilities` round trip when a capability is absent.
@@ -2168,6 +2173,10 @@ pub enum DaemonRequest {
     /// events. Without it the gateway (which lives in the daemon) has no way to
     /// reach the GUI, so remote-issued selections are silently dropped.
     SubscribeRemoteEvents,
+    /// Turns this connection into a one-way stream of `DaemonStreamMessage::Bell` frames for every
+    /// local session until the client disconnects. Local owner socket only. Gated by
+    /// [`SESSION_BELL_EVENTS_CAPABILITY`].
+    SubscribeSessionBells,
     #[serde(rename_all = "camelCase")]
     UpgradeBinary {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3210,6 +3219,7 @@ pub enum DaemonResponse {
         selection: Option<RemoteActiveDesktopSelection>,
     },
     SubscribeRemoteEventsOk,
+    SubscribeSessionBellsOk,
     UpgradeScheduled,
     UpgradeNotNeeded,
     UpgradeDeferred,
@@ -3468,6 +3478,12 @@ pub enum DaemonStreamMessage<'a> {
         workspace_id: Cow<'a, str>,
         project_path: Cow<'a, str>,
         runs: Vec<crate::dag::journal::DagRunSnapshot>,
+    },
+    /// BELs live output rang on one session's screen, on a `SubscribeSessionBells` stream.
+    #[serde(rename_all = "camelCase")]
+    Bell {
+        session_id: Cow<'a, str>,
+        count: u64,
     },
 }
 
