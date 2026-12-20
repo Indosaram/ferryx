@@ -3,7 +3,8 @@
 #
 # Modes (FERRYX_SCCACHE_MODE: auto | s3 | local, default auto):
 #   - auto: probes SCCACHE_ENDPOINT (from ~/.config/sccache/s3.env) once per TTL
-#           (default 60s). Uses S3 when reachable; otherwise falls back automatically
+#           (default 60s). Uses S3 (the shared Cloudflare R2 bucket, over TLS) when
+#           reachable; otherwise falls back automatically
 #           to a local disk cache ($HOME/.cache/sccache, 30G) on its own UDS socket so
 #           a dead S3 server never hangs `rustc -vV` or breaks builds.
 #   - local: always uses local disk cache without probing S3.
@@ -65,6 +66,15 @@ if [ -r "$s3_env" ]; then
   # shellcheck disable=SC1090
   . "$s3_env"
   set +a
+fi
+# The shared cache is the Cloudflare R2 bucket every host and CI job uses; s3.env only has to
+# carry the bucket token (AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY). Without one there is no S3.
+if [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+  export SCCACHE_ENDPOINT="${SCCACHE_ENDPOINT:-https://b1c1bfc44b1313b6f51553095ccb2eb4.r2.cloudflarestorage.com}"
+  export SCCACHE_BUCKET="${SCCACHE_BUCKET:-ferryx-sccache}"
+  export SCCACHE_REGION="${SCCACHE_REGION:-auto}"
+  export SCCACHE_S3_USE_SSL="${SCCACHE_S3_USE_SSL:-true}"
+  export SCCACHE_S3_KEY_PREFIX="${SCCACHE_S3_KEY_PREFIX:-ferryx-v2}"
 fi
 
 # Keep the local sccache daemon alive across builds unless explicitly overridden.

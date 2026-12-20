@@ -1,10 +1,10 @@
 #!/bin/sh
 # Installs the Ferryx sccache setup for the current user (Linux x86_64/aarch64, macOS arm64,
 # Windows x86_64 under Git Bash).
-# Expects sccache-wrap and s3.toml next to this script. If s3.env (and the aws-credentials file
-# it names) is present next to this script or already in ~/.config/sccache, sccache-wrap uses S3
-# when reachable and falls back automatically to local disk cache ($HOME/.cache/sccache, 30G)
-# when S3 is down or absent.
+# Expects sccache-wrap and s3.toml next to this script. If s3.env (the R2 bucket token) is
+# present next to this script or already in ~/.config/sccache, sccache-wrap uses the shared
+# Cloudflare R2 cache when reachable and falls back automatically to local disk cache
+# ($HOME/.cache/sccache, 30G) when it is down or absent.
 # Writes rustc-wrapper into $CARGO_HOME/config.toml (default ~/.cargo), backing it up once: the
 # wrapper script on Linux/macOS, sccache.exe itself on Windows (cargo there cannot run a shell
 # script; scripts/build-remote.sh exports the wrapper's settings with `sccache-wrap --fx-env`).
@@ -27,9 +27,9 @@ if [ ! -x "$D/sccache$E" ]; then
   chmod +x "$D/sccache$E"
 fi
 mkdir -p "$HOME/.config/sccache" "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}"
-for s in s3.env aws-credentials; do
-  if [ -f "$SRC/$s" ]; then install -m 600 "$SRC/$s" "$HOME/.config/sccache/$s"; fi
-done
+if [ -f "$SRC/s3.env" ]; then install -m 600 "$SRC/s3.env" "$HOME/.config/sccache/s3.env"; fi
+# An older setup kept its keys in a separate aws-credentials file; the token now lives in s3.env.
+grep -q AWS_SHARED_CREDENTIALS_FILE "$HOME/.config/sccache/s3.env" 2>/dev/null || rm -f "$HOME/.config/sccache/aws-credentials"
 install -m 644 "$SRC/s3.toml" "$HOME/.config/sccache/s3.toml"
 install -m 755 "$SRC/sccache-wrap" "$HOME/.local/bin/sccache-wrap"
 C="${CARGO_HOME:-$HOME/.cargo}/config.toml"; W="$HOME/.local/bin/sccache-wrap"

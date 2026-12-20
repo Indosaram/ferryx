@@ -1,11 +1,12 @@
 # Makes sure this build host compiles through the Ferryx sccache setup (POSIX sh; Linux, macOS,
 # Windows Git Bash). scripts/build-remote.sh sends it to the host before every command, preceded
 # by `fx_scc_payload=<base64 tar.gz>` holding install-host.sh, sccache-wrap and s3.toml from the
-# Mac's checkout, plus s3.env and aws-credentials when the Mac has them. It never prints them.
+# Mac's checkout, plus the Mac's s3.env (the R2 bucket token) when it has one. It never prints it.
 #
-# install-host.sh runs only when something is missing or stale: the sccache binary, the wrapper
-# or s3.toml differing from the payload, cargo's config.toml not naming the wrapper, or an S3
-# credential file the host lacks (a credential file the host already has is never replaced).
+# install-host.sh runs only when something is missing or stale: the sccache binary, the wrapper,
+# s3.toml or s3.env differing from the payload, or cargo's config.toml not naming the wrapper.
+# A host keeps its own s3.env only when the payload carries none. A replaced s3.env stops the
+# S3-mode cache server, which would otherwise keep serving the settings it started with.
 # Then the cache server has to answer --show-stats. The last line is __FERRYX_SCCACHE_READY__
 # on success; any failure prints __FERRYX_SCCACHE_FAILED__ and exits 6, so a host never builds
 # uncached because its setup broke. (sccache-wrap's own fail-open on an S3 outage is unchanged.)
@@ -33,19 +34,17 @@ fx_scc_why=
 cmp -s "$fx_scc_stage/sccache-wrap" "$fx_scc_wrap" || fx_scc_why="$fx_scc_why wrapper"
 cmp -s "$fx_scc_stage/s3.toml" "$fx_scc_cfg/s3.toml" || fx_scc_why="$fx_scc_why s3.toml"
 grep -q "^rustc-wrapper *= *\"$fx_scc_rw\"" "$fx_scc_conf" 2>/dev/null || fx_scc_why="$fx_scc_why cargo-config"
-for fx_scc_s in s3.env aws-credentials; do
-  if [ -f "$fx_scc_cfg/$fx_scc_s" ]; then
-    rm -f "$fx_scc_stage/$fx_scc_s"
-  elif [ -f "$fx_scc_stage/$fx_scc_s" ]; then
-    fx_scc_why="$fx_scc_why $fx_scc_s"
-  fi
-done
+fx_scc_newenv=0
+if [ -f "$fx_scc_stage/s3.env" ] && ! cmp -s "$fx_scc_stage/s3.env" "$fx_scc_cfg/s3.env"; then
+  fx_scc_why="$fx_scc_why s3.env"; fx_scc_newenv=1
+fi
 if [ -n "$fx_scc_why" ]; then
   echo "sccache-setup: installing (missing or stale:$fx_scc_why)" >&2
   FERRYX_SCCACHE_PROBE=0 sh "$fx_scc_stage/install-host.sh" >"$fx_scc_stage/install.log" 2>&1 || {
     tail -20 "$fx_scc_stage/install.log" | grep -v -i -e secret -e key_id >&2
     fx_scc_fail "install-host.sh failed"
   }
+  [ "$fx_scc_newenv" = 0 ] || FERRYX_SCCACHE_MODE=s3 sh "$fx_scc_wrap" --stop-server >/dev/null 2>&1 || true
 fi
 # The wrapper decides S3 or local disk itself; ask it, then make sure that server answers.
 fx_scc_env=$(sh "$fx_scc_wrap" --fx-env) || fx_scc_fail "sccache-wrap --fx-env failed"

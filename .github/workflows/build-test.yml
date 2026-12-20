@@ -87,7 +87,7 @@ jobs:
           shared-key: macos-15-tests-no-debuginfo-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Every Ferryx build compiles through sccache (AGENTS.md): the shared Garage S3 bucket when
+      # Every Ferryx build compiles through sccache (AGENTS.md): the shared Cloudflare R2 bucket when
       # it answers, a local disk cache otherwise (fork PRs, endpoint down).
       - name: Configure sccache
         uses: ./.github/actions/configure-sccache
@@ -262,7 +262,7 @@ jobs:
           shared-key: macos-mcp-contract-no-debuginfo-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Every Ferryx build compiles through sccache (AGENTS.md): the shared Garage S3 bucket when
+      # Every Ferryx build compiles through sccache (AGENTS.md): the shared Cloudflare R2 bucket when
       # it answers, a local disk cache otherwise (fork PRs, endpoint down).
       - name: Configure sccache
         uses: ./.github/actions/configure-sccache
@@ -491,7 +491,7 @@ jobs:
           workspaces: './src-tauri -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Every Ferryx build compiles through sccache (AGENTS.md): the shared Garage S3 bucket when
+      # Every Ferryx build compiles through sccache (AGENTS.md): the shared Cloudflare R2 bucket when
       # it answers, a local disk cache otherwise (fork PRs, endpoint down).
       - name: Configure sccache
         uses: ./.github/actions/configure-sccache
