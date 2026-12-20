@@ -2709,6 +2709,21 @@ const FOREGROUND_ACTIVITY_TRAIL: Duration = Duration::from_secs(1);
 const FOREGROUND_SETTLE: Duration = Duration::from_millis(300);
 /// Least time between two activity-driven listings for one pane, however busy it is.
 const FOREGROUND_LISTING_INTERVAL: Duration = Duration::from_secs(2);
+/// Least time between two activity-driven listings for a Unix pane already streaming (see
+/// [`UnchangedMarker::streaming`]) with the marker the last listing saw. A foreground change shows
+/// in the marker and is listed at once, and a pane's first activity after a quiet spell still
+/// earns its listing at [`FOREGROUND_LISTING_INTERVAL`], so these listings only catch a change
+/// inside one process group during a stream (an `exec`, a job without job control, an OSC 7501
+/// reporter exiting). Unlike the safety listing it is not bounded by
+/// [`FOREGROUND_SAFETY_WINDOW`]: an active pane gets it however long ago its marker changed.
+/// `FERRYX_FOREGROUND_UNCHANGED_MARKER_SECS` overrides it.
+const FOREGROUND_UNCHANGED_MARKER_INTERVAL: Duration = Duration::from_secs(15);
+/// Largest accepted override of [`FOREGROUND_UNCHANGED_MARKER_INTERVAL`].
+const FOREGROUND_UNCHANGED_MARKER_MAX: Duration = Duration::from_secs(3600);
+/// How often the marker of a pane that keeps streaming with an unchanged marker is re-read: the
+/// poll rate, so a foreground change mid-stream is still seen within [`FOREGROUND_POLL`]. Its
+/// touches no longer wake a pass each; any other pane's touch still does.
+const FOREGROUND_STREAMING_MARKER_READ: Duration = FOREGROUND_POLL;
 /// Period of the safety listing, which catches a foreground change inside one process group (an
 /// `exec`, a job without job control). It runs only while some pane's marker changed within
 /// [`FOREGROUND_SAFETY_WINDOW`]: an idle daemon lists nothing.
@@ -2726,16 +2741,16 @@ struct ForegroundWatch {
 
 impl ForegroundWatch {
     /// When this pane's activity is owed a listing: once the burst settled (or has run for a
-    /// whole interval), and never sooner than an interval after the previous listing.
-    fn listing_due_at(&self) -> Option<tokio::time::Instant> {
+    /// whole `interval`), and never sooner than an `interval` after the previous listing.
+    fn listing_due_at(&self, interval: Duration) -> Option<tokio::time::Instant> {
         let wanted_since = self.wanted_since?;
         let settled = self
             .last_activity
             .map_or(wanted_since, |at| at + FOREGROUND_SETTLE)
-            .min(wanted_since + FOREGROUND_LISTING_INTERVAL);
+            .min(wanted_since + interval);
         Some(
             self.last_listed
-                .map_or(settled, |at| settled.max(at + FOREGROUND_LISTING_INTERVAL)),
+                .map_or(settled, |at| settled.max(at + interval)),
         )
     }
 
@@ -2744,6 +2759,89 @@ impl ForegroundWatch {
         self.last_activity
             .is_some_and(|at| now < at + FOREGROUND_ACTIVITY_TRAIL)
     }
+}
+
+/// A pane whose marker, at its last read, was the one the last listing saw. Only Unix panes have
+/// one: ConPTY has no marker, so it keeps the [`FOREGROUND_LISTING_INTERVAL`] listings.
+struct UnchangedMarker {
+    /// Since when the marker has read unchanged through the pane's continuous activity.
+    since: tokio::time::Instant,
+    read_at: tokio::time::Instant,
+}
+
+impl UnchangedMarker {
+    /// Whether the pane is streaming with this marker: its activity has not stopped (see
+    /// [`ForegroundWatch::trailing`]) and it kept the marker for a whole
+    /// [`FOREGROUND_ACTIVITY_TRAIL`], so a program its input started would have shown by now.
+    /// A pane that falls quiet stops streaming, so the end of a burst still gets its listing at
+    /// [`FOREGROUND_LISTING_INTERVAL`].
+    fn streaming(&self, watch: &ForegroundWatch, now: tokio::time::Instant) -> bool {
+        watch.trailing(now) && now >= self.since + FOREGROUND_ACTIVITY_TRAIL
+    }
+}
+
+/// The unchanged-marker interval `raw` (`FERRYX_FOREGROUND_UNCHANGED_MARKER_SECS`) asks for:
+/// positive whole seconds, at most [`FOREGROUND_UNCHANGED_MARKER_MAX`]. `None` for anything
+/// else, which keeps [`FOREGROUND_UNCHANGED_MARKER_INTERVAL`].
+fn parse_foreground_unchanged_marker_interval(raw: &str) -> Option<Duration> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&secs| secs > 0)
+        .map(|secs| Duration::from_secs(secs).min(FOREGROUND_UNCHANGED_MARKER_MAX))
+}
+
+fn foreground_unchanged_marker_interval() -> Duration {
+    let Ok(raw) = std::env::var("FERRYX_FOREGROUND_UNCHANGED_MARKER_SECS") else {
+        return FOREGROUND_UNCHANGED_MARKER_INTERVAL;
+    };
+    parse_foreground_unchanged_marker_interval(&raw).unwrap_or_else(|| {
+        tracing::warn!(
+            value = raw,
+            "FERRYX_FOREGROUND_UNCHANGED_MARKER_SECS is not a positive number of seconds; using the default"
+        );
+        FOREGROUND_UNCHANGED_MARKER_INTERVAL
+    })
+}
+
+/// Least time between two activity-driven listings of a pane: the unchanged-marker interval
+/// while it is already streaming with the marker the last listing saw,
+/// [`FOREGROUND_LISTING_INTERVAL`] otherwise.
+fn foreground_listing_interval(unchanged: bool, unchanged_interval: Duration) -> Duration {
+    if unchanged {
+        unchanged_interval
+    } else {
+        FOREGROUND_LISTING_INTERVAL
+    }
+}
+
+/// Records the touches of panes already streaming with an unchanged marker: they need no pass
+/// of their own, as their marker is re-read every [`FOREGROUND_STREAMING_MARKER_READ`] and
+/// their listing waits for the unchanged-marker interval. Every other touched pane goes to
+/// `pending`; returns whether there is one, which needs a pass now.
+fn absorb_streaming_touches(
+    now: tokio::time::Instant,
+    watches: &mut HashMap<String, ForegroundWatch>,
+    unchanged: &HashMap<String, UnchangedMarker>,
+    touched: std::collections::HashSet<String>,
+    pending: &mut std::collections::HashSet<String>,
+) -> bool {
+    for id in touched {
+        match watches.get_mut(&id) {
+            Some(watch)
+                if unchanged
+                    .get(&id)
+                    .is_some_and(|marker| marker.streaming(watch, now)) =>
+            {
+                watch.last_activity = Some(now);
+                watch.wanted_since.get_or_insert(now);
+            }
+            _ => {
+                pending.insert(id);
+            }
+        }
+    }
+    !pending.is_empty()
 }
 
 /// One pane's cheap foreground marker: its foreground process group on Unix. ConPTY has no
@@ -2766,17 +2864,38 @@ fn foreground_marker(session: &crate::terminal::session::PtySession) -> Option<u
 fn next_foreground_wake(
     now: tokio::time::Instant,
     watches: &HashMap<String, ForegroundWatch>,
+    unchanged: &HashMap<String, UnchangedMarker>,
+    unchanged_interval: Duration,
     probes: &HashMap<String, MachineIdentityProbe>,
     last_snapshot_at: Option<tokio::time::Instant>,
     last_marker_change: Option<tokio::time::Instant>,
 ) -> Option<tokio::time::Instant> {
+    // A pane already streaming with an unchanged marker is re-read less often than one that
+    // just woke up, where a program its input started may take the foreground any moment. It
+    // is also woken when its activity would stop trailing, as its listing interval then shrinks.
     let poll = watches
-        .values()
-        .any(|watch| watch.trailing(now))
-        .then(|| now + FOREGROUND_POLL);
+        .iter()
+        .filter(|(_, watch)| watch.trailing(now))
+        .map(|(id, watch)| match unchanged.get(id) {
+            Some(marker) if marker.streaming(watch, now) => {
+                let read = marker.read_at + FOREGROUND_STREAMING_MARKER_READ;
+                watch
+                    .last_activity
+                    .map_or(read, |at| read.min(at + FOREGROUND_ACTIVITY_TRAIL))
+            }
+            _ => now + FOREGROUND_POLL,
+        })
+        .min();
     let listing = watches
-        .values()
-        .filter_map(ForegroundWatch::listing_due_at)
+        .iter()
+        .filter_map(|(id, watch)| {
+            watch.listing_due_at(foreground_listing_interval(
+                unchanged
+                    .get(id)
+                    .is_some_and(|marker| marker.streaming(watch, now)),
+                unchanged_interval,
+            ))
+        })
         .min();
     let probe = probes
         .values()
@@ -8138,7 +8257,9 @@ impl DaemonServer {
     /// ([`TerminalOutputHub::touch_activity`]). A touched pane has its cheap marker re-read for
     /// [`FOREGROUND_ACTIVITY_TRAIL`]; a marker change is listed at once, and the activity itself
     /// asks for one listing once it settles, at most one per [`FOREGROUND_LISTING_INTERVAL`] per
-    /// pane (the only listings ConPTY gets). A pane that does nothing costs nothing.
+    /// pane (the only listings ConPTY gets). A Unix pane already streaming with the marker the last
+    /// listing saw waits the longer unchanged-marker interval instead, and its touches wake no
+    /// pass of their own. A pane that does nothing costs nothing.
     fn spawn_foreground_observer_with(self: &Arc<Self>, capture: ProcessSnapshotCapture) {
         let server = Arc::downgrade(self);
         let mut activity = self.terminal_service.output_hub().subscribe_activity();
@@ -8156,6 +8277,11 @@ impl DaemonServer {
             let mut sampled_markers = HashMap::<String, Option<u32>>::new();
             let mut markers = HashMap::<String, Option<u32>>::new();
             let mut watches = HashMap::<String, ForegroundWatch>::new();
+            // Panes whose marker, at its last read, was the one the last listing saw.
+            let mut unchanged_markers = HashMap::<String, UnchangedMarker>::new();
+            let unchanged_interval = foreground_unchanged_marker_interval();
+            // Touches taken while waiting that still need a pass.
+            let mut pending_touched = std::collections::HashSet::<String>::new();
             let mut requested_revisions = HashMap::<String, u64>::new();
             let mut last_snapshot_at: Option<tokio::time::Instant> = None;
             let mut last_marker_change: Option<tokio::time::Instant> = None;
@@ -8166,13 +8292,14 @@ impl DaemonServer {
             let (probe_done_tx, mut probe_done) =
                 tokio::sync::mpsc::unbounded_channel::<(String, u32, bool)>();
             let mut wake_at: Option<tokio::time::Instant> = None;
-            loop {
+            'observer: loop {
                 // Sleep until a pane is touched, a probe finishes or the earliest pending deadline.
                 // Neither elapsed time nor silence can release activity: deadlines only collect
                 // positive process evidence.
-                if last_pass.is_some() {
-                    let deadline = async {
-                        match wake_at {
+                while last_pass.is_some() {
+                    let pending_at = wake_at;
+                    let deadline = async move {
+                        match pending_at {
                             Some(at) => tokio::time::sleep_until(at).await,
                             None => std::future::pending().await,
                         }
@@ -8181,6 +8308,42 @@ impl DaemonServer {
                         changed = activity.changed() => {
                             // The hub is gone with its server.
                             if changed.is_err() {
+                                break 'observer;
+                            }
+                            let Some(owner) = server.upgrade() else {
+                                break 'observer;
+                            };
+                            activity.borrow_and_update();
+                            let touched = owner.terminal_service.output_hub().take_activity();
+                            drop(owner);
+                            let now = tokio::time::Instant::now();
+                            if absorb_streaming_touches(
+                                now,
+                                &mut watches,
+                                &unchanged_markers,
+                                touched,
+                                &mut pending_touched,
+                            ) {
+                                break;
+                            }
+                            // Only panes already streaming were touched, and they touch the hub
+                            // continuously: take their touches at most once per poll period. Any
+                            // other pane's touch waits at most that period, the bound the pass
+                            // spacing below already sets.
+                            wake_at = next_foreground_wake(
+                                now,
+                                &watches,
+                                &unchanged_markers,
+                                unchanged_interval,
+                                &probes,
+                                last_snapshot_at,
+                                last_marker_change,
+                            );
+                            let resume = wake_at.map_or(now + FOREGROUND_POLL, |at| {
+                                at.min(now + FOREGROUND_POLL)
+                            });
+                            tokio::time::sleep_until(resume).await;
+                            if wake_at.is_some_and(|at| at <= tokio::time::Instant::now()) {
                                 break;
                             }
                         }
@@ -8190,8 +8353,9 @@ impl DaemonServer {
                                 probe.in_flight = false;
                                 probe.finished |= finished;
                             }
+                            break;
                         }
-                        () = deadline => {}
+                        () = deadline => break,
                     }
                 }
                 // A streaming pane touches the hub continuously: at most one pass per poll period.
@@ -8205,7 +8369,8 @@ impl DaemonServer {
                     break;
                 };
                 activity.borrow_and_update();
-                let touched = server.terminal_service.output_hub().take_activity();
+                let mut touched = server.terminal_service.output_hub().take_activity();
+                touched.extend(pending_touched.drain());
                 let sessions: Vec<_> = server
                     .terminal_service
                     .list_sessions()
@@ -8224,6 +8389,7 @@ impl DaemonServer {
                     keyboard_modes.retain(|id, _| live_ids.contains(id.as_str()));
                     probes.retain(|id, _| live_ids.contains(id.as_str()));
                     watches.retain(|id, _| live_ids.contains(id.as_str()));
+                    unchanged_markers.retain(|id, _| live_ids.contains(id.as_str()));
                     sampled_markers.retain(|id, _| live_ids.contains(id.as_str()));
                     markers.retain(|id, _| live_ids.contains(id.as_str()));
                     server.protocol_reporters.retain(|id| live_ids.contains(id));
@@ -8249,6 +8415,11 @@ impl DaemonServer {
                             last_listed: None,
                         });
                     if touched.contains(id) {
+                        // Activity after a quiet spell starts a new stream: its marker is
+                        // re-read at the poll rate again.
+                        if !watch.trailing(now) {
+                            unchanged_markers.remove(id);
+                        }
                         watch.last_activity = Some(now);
                         watch.wanted_since.get_or_insert(now);
                     }
@@ -8264,8 +8435,20 @@ impl DaemonServer {
                     // group marks that report as the child's.
                     server.protocol_reporters.sampled(id, marker);
                     // ConPTY has no marker, so a missing one never counts as a change.
-                    marker_changed |=
-                        marker.is_some() && sampled_markers.get(id).copied().flatten() != marker;
+                    let unchanged =
+                        marker.is_some() && sampled_markers.get(id).copied().flatten() == marker;
+                    marker_changed |= marker.is_some() && !unchanged;
+                    if unchanged {
+                        unchanged_markers
+                            .entry(id.clone())
+                            .or_insert(UnchangedMarker {
+                                since: now,
+                                read_at: now,
+                            })
+                            .read_at = now;
+                    } else {
+                        unchanged_markers.remove(id);
+                    }
                     markers.insert(id.clone(), marker);
                 }
                 if marker_changed {
@@ -8274,9 +8457,16 @@ impl DaemonServer {
                 let probe_due = probes
                     .values()
                     .any(|probe| !probe.finished && !probe.in_flight && now >= probe.next_at);
-                let activity_due = watches
-                    .values()
-                    .any(|watch| watch.listing_due_at().is_some_and(|at| now >= at));
+                let activity_due = watches.iter().any(|(id, watch)| {
+                    watch
+                        .listing_due_at(foreground_listing_interval(
+                            unchanged_markers
+                                .get(id)
+                                .is_some_and(|marker| marker.streaming(watch, now)),
+                            unchanged_interval,
+                        ))
+                        .is_some_and(|at| now >= at)
+                });
                 let safety_due = last_marker_change.is_some_and(|changed| {
                     now.duration_since(changed) < FOREGROUND_SAFETY_WINDOW
                         && last_snapshot_at
@@ -8286,6 +8476,8 @@ impl DaemonServer {
                     wake_at = next_foreground_wake(
                         now,
                         &watches,
+                        &unchanged_markers,
+                        unchanged_interval,
                         &probes,
                         last_snapshot_at,
                         last_marker_change,
@@ -8302,6 +8494,20 @@ impl DaemonServer {
                     }
                 }
                 sampled_markers.clone_from(&markers);
+                // Every marker now reads what this listing saw.
+                for (id, _) in &sessions {
+                    if markers.get(id).copied().flatten().is_some() {
+                        unchanged_markers
+                            .entry(id.clone())
+                            .or_insert(UnchangedMarker {
+                                since: now,
+                                read_at: now,
+                            })
+                            .read_at = now;
+                    } else {
+                        unchanged_markers.remove(id);
+                    }
+                }
                 last_snapshot_at = Some(now);
                 for watch in watches.values_mut() {
                     watch.wanted_since = None;
@@ -8483,6 +8689,8 @@ impl DaemonServer {
                 wake_at = next_foreground_wake(
                     tokio::time::Instant::now(),
                     &watches,
+                    &unchanged_markers,
+                    unchanged_interval,
                     &probes,
                     last_snapshot_at,
                     last_marker_change,
@@ -16571,25 +16779,29 @@ mod idle_cost_tests {
             last_listed: None,
         };
         assert_eq!(
-            watch.listing_due_at(),
+            watch.listing_due_at(FOREGROUND_LISTING_INTERVAL),
             Some(at(300)),
             "listed once the burst settles"
         );
         watch.last_activity = Some(at(1_900));
         assert_eq!(
-            watch.listing_due_at(),
+            watch.listing_due_at(FOREGROUND_LISTING_INTERVAL),
             Some(at(2_000)),
             "a burst that never settles is listed after one interval"
         );
         watch.last_listed = Some(at(1_000));
         watch.last_activity = Some(at(1_100));
         assert_eq!(
-            watch.listing_due_at(),
+            watch.listing_due_at(FOREGROUND_LISTING_INTERVAL),
             Some(at(3_000)),
             "never twice within an interval"
         );
         watch.wanted_since = None;
-        assert_eq!(watch.listing_due_at(), None, "no activity, no listing");
+        assert_eq!(
+            watch.listing_due_at(FOREGROUND_LISTING_INTERVAL),
+            None,
+            "no activity, no listing"
+        );
         assert!(watch.trailing(at(2_000)));
         assert!(!watch.trailing(at(2_100)));
     }
@@ -17083,6 +17295,189 @@ fn remote_spawn_relative_path(repo_root: &str, root: &str) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
+    /// `FERRYX_FOREGROUND_UNCHANGED_MARKER_SECS` takes positive whole seconds; anything else keeps
+    /// the default rather than disabling the unchanged-marker listings or panicking.
+    #[test]
+    fn foreground_unchanged_marker_interval_rejects_invalid_values() {
+        use std::time::Duration;
+        for raw in [
+            "0",
+            "-5",
+            "abc",
+            "",
+            " ",
+            "1.5",
+            "15s",
+            "18446744073709551616",
+        ] {
+            assert_eq!(
+                super::parse_foreground_unchanged_marker_interval(raw),
+                None,
+                "{raw:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            super::parse_foreground_unchanged_marker_interval("7"),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            super::parse_foreground_unchanged_marker_interval(" 2 "),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            super::parse_foreground_unchanged_marker_interval(&u64::MAX.to_string()),
+            Some(super::FOREGROUND_UNCHANGED_MARKER_MAX),
+            "a huge value is capped, never an Instant overflow"
+        );
+        assert_eq!(
+            super::FOREGROUND_UNCHANGED_MARKER_INTERVAL,
+            Duration::from_secs(15)
+        );
+    }
+
+    /// A pane whose marker reads what the last listing saw waits the unchanged-marker interval
+    /// for its activity listing; a pane without one (ConPTY) or with a changed one keeps 2 s.
+    #[test]
+    fn foreground_unchanged_marker_listings_wait_the_longer_interval() {
+        use std::time::Duration;
+        let start = tokio::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let interval = super::FOREGROUND_UNCHANGED_MARKER_INTERVAL;
+        let watch = super::ForegroundWatch {
+            last_activity: Some(at(1_100)),
+            wanted_since: Some(at(1_100)),
+            last_listed: Some(at(1_000)),
+        };
+        assert_eq!(
+            watch.listing_due_at(super::foreground_listing_interval(true, interval)),
+            Some(at(16_000))
+        );
+        assert_eq!(
+            watch.listing_due_at(super::foreground_listing_interval(false, interval)),
+            Some(at(3_000))
+        );
+    }
+
+    /// Only a pane already streaming with an unchanged marker has its touch absorbed; a pane
+    /// waking from idle, one whose marker just changed, or a ConPTY pane needs a pass now.
+    #[test]
+    fn foreground_streaming_touches_coalesce_only_for_already_streaming_panes() {
+        use std::collections::{HashMap, HashSet};
+        use std::time::Duration;
+        let start = tokio::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let now = at(5_000);
+        let watch = |last_activity| super::ForegroundWatch {
+            last_activity,
+            wanted_since: None,
+            last_listed: Some(at(0)),
+        };
+        let mut watches = HashMap::from([
+            ("streaming".to_string(), watch(Some(at(4_900)))),
+            ("idle".to_string(), watch(Some(at(1_000)))),
+            ("fresh".to_string(), watch(Some(at(4_900)))),
+            ("conpty".to_string(), watch(Some(at(4_900)))),
+        ]);
+        let unchanged = HashMap::from([
+            (
+                "streaming".to_string(),
+                super::UnchangedMarker {
+                    since: at(3_000),
+                    read_at: at(4_800),
+                },
+            ),
+            (
+                "idle".to_string(),
+                super::UnchangedMarker {
+                    since: at(0),
+                    read_at: at(1_000),
+                },
+            ),
+            (
+                "fresh".to_string(),
+                super::UnchangedMarker {
+                    since: at(4_500),
+                    read_at: at(4_900),
+                },
+            ),
+        ]);
+        let mut pending = HashSet::new();
+        assert!(!super::absorb_streaming_touches(
+            now,
+            &mut watches,
+            &unchanged,
+            HashSet::from(["streaming".to_string()]),
+            &mut pending,
+        ));
+        assert_eq!(watches["streaming"].last_activity, Some(now));
+        assert_eq!(watches["streaming"].wanted_since, Some(now));
+        for other in ["idle", "fresh", "conpty", "new-pane"] {
+            let mut pending = HashSet::new();
+            assert!(
+                super::absorb_streaming_touches(
+                    now,
+                    &mut watches,
+                    &unchanged,
+                    HashSet::from([other.to_string()]),
+                    &mut pending,
+                ),
+                "{other} needs a pass now"
+            );
+            assert!(pending.contains(other));
+        }
+        // The streaming pane's marker is re-read one poll period after its last read.
+        let probes = HashMap::new();
+        let streaming_only = HashMap::from([(
+            "streaming".to_string(),
+            super::ForegroundWatch {
+                last_activity: Some(now),
+                wanted_since: None,
+                last_listed: Some(at(0)),
+            },
+        )]);
+        assert_eq!(
+            super::next_foreground_wake(
+                now,
+                &streaming_only,
+                &unchanged,
+                super::FOREGROUND_UNCHANGED_MARKER_INTERVAL,
+                &probes,
+                None,
+                None,
+            ),
+            Some(at(5_050))
+        );
+        // A stream about to fall quiet is woken when its activity stops trailing, so its
+        // listing drops back to the 2 s interval on time.
+        let ending = HashMap::from([(
+            "streaming".to_string(),
+            super::ForegroundWatch {
+                last_activity: Some(at(4_100)),
+                wanted_since: None,
+                last_listed: Some(at(0)),
+            },
+        )]);
+        let read_late = HashMap::from([(
+            "streaming".to_string(),
+            super::UnchangedMarker {
+                since: at(3_000),
+                read_at: at(4_990),
+            },
+        )]);
+        assert_eq!(
+            super::next_foreground_wake(
+                now,
+                &ending,
+                &read_late,
+                super::FOREGROUND_UNCHANGED_MARKER_INTERVAL,
+                &probes,
+                None,
+                None,
+            ),
+            Some(at(5_100))
+        );
+    }
+
     /// A live handover on 2026-09-26 lost 35 of 55 sessions: the successor's receive loop stopped
     /// silently at the first socket error and the mismatch was only warned about, so the commit
     /// went ahead and the predecessor closed the PTY fds of everything it had not delivered.
