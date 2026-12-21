@@ -2054,8 +2054,9 @@ export function sameRemoteWorktree(a: RemoteWorktreeRef, b: RemoteWorktreeRef): 
  */
 export function viewModeAfterOpen(
   current: RemoteViewMode,
-  opened: { readonly sameWorktree: boolean; readonly createTerminal: boolean },
+  opened: { readonly sameWorktree: boolean; readonly createTerminal: boolean; readonly preferTerminal?: boolean },
 ): RemoteViewMode {
+  if (opened.preferTerminal) return "terminal";
   if (opened.sameWorktree && (current === "chat" || current === "terminal")) return current;
   return opened.createTerminal ? "terminal" : "chat";
 }
@@ -2344,6 +2345,7 @@ export const RemoteHostConnection: React.FC<{
     /** Ephemeral like sessionId: a published Inbox row opens only what already runs. */
     attachOnly?: boolean;
     createTerminal?: boolean;
+    preferTerminal?: boolean;
     continuitySource?: "explicit" | "restore" | "follow";
     continuityPublication?: PhoneContinuityPublication | null;
   } | null>(null);
@@ -4226,7 +4228,11 @@ export const RemoteHostConnection: React.FC<{
     if (!ok || source === "restore") return ok;
     // The desktop moving its focus within this worktree is not an open; another worktree is.
     if (source === "follow" && sameWorktree) return ok;
-    const nextView = viewModeAfterOpen(viewModeRef.current, { sameWorktree: sameWorktree || paneNavigation, createTerminal });
+    const nextView = viewModeAfterOpen(viewModeRef.current, {
+      sameWorktree: sameWorktree || paneNavigation,
+      createTerminal,
+      preferTerminal: Boolean(requestedOption.preferTerminal),
+    });
     if (nextView !== viewModeRef.current) setViewMode(nextView);
     return ok;
   }, [model.context, selectContextOnce, setViewMode]);
@@ -4274,6 +4280,7 @@ export const RemoteHostConnection: React.FC<{
       ...(target.sessionId ? { sessionId: target.sessionId } : {}),
       ...(target.daemonEpoch ? { daemonEpoch: target.daemonEpoch } : {}),
       ...(target.attachOnly ? { attachOnly: true } : {}),
+      ...(target.preferTerminal ? { preferTerminal: true } : {}),
     }, Boolean(target.createTerminal), target.continuitySource ?? "explicit", target.continuityPublication).then((confirmed) => {
       if (target.continuitySource !== "restore" || generation !== accountSelectionGenerationRef.current ||
         account !== accountSessionTokenRef.current) return;
@@ -8251,6 +8258,7 @@ export const RemoteHostConnection: React.FC<{
       sessionId: accountOpt.sessionId ?? null,
       daemonEpoch: (accountOpt as { daemonEpoch?: string | null }).daemonEpoch ?? inventoryEpoch,
       ...(accountOpt.attachOnly ? { attachOnly: true } : {}),
+      ...(accountOpt.preferTerminal ? { preferTerminal: true } : {}),
       ...(createTerminal ? { createTerminal: true } : {}),
     };
     setCreationError(null);

@@ -89,6 +89,8 @@ export type RemoteContextOption = {
    * desktop-published Inbox row, which names an existing pane, so a stale row cannot spawn a shell.
    */
   attachOnly?: boolean;
+  /** Land on terminal view when opening this choice (e.g., picking a plain shell footer). */
+  preferTerminal?: boolean;
 };
 
 export type RemoteWorkspaceModel = {
@@ -1047,10 +1049,12 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
               ? sshOwnerTarget(sidebarSections, target.machineId, target.node.workspaceId, target.node.worktreeSlug, target.node.path)
               : null;
             const base = sidebarRowOption(model, owned ?? target);
+            const isShell = !target.session.agentType?.trim();
             selectOption({
               ...base,
               sessionId: target.session.sessionId,
               ...(target.session.daemonEpoch ? { daemonEpoch: target.session.daemonEpoch } : {}),
+              ...(isShell ? { preferTerminal: true } : { agentType: target.session.agentType }),
             });
           }}
           {...(onNewChatInWorktree ? {

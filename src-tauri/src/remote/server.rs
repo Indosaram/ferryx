@@ -11219,22 +11219,57 @@ where
     .await
     {
         Ok(mut page) => {
-            reference_chat_attach_composer(&state, &read.identity, &mut page).await;
-            match crate::remote::reference_chat::history_delta::reference_history_negotiate(
-                &page,
-                &stream.stream_id,
-                cursor.as_ref(),
-                after.as_ref(),
-            ) {
-                Ok(crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(_)) => {
-                    ([(header::CACHE_CONTROL, "no-store")], Json(&page)).into_response()
+            if after.is_none() {
+                if cursor.is_none() {
+                    reference_chat_attach_composer(&state, &read.identity, &mut page).await;
                 }
-                Ok(
-                    crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
-                        body,
-                    ),
-                ) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
-                Err(error) => reference_chat_refusal(&error),
+                match crate::remote::reference_chat::history_delta::reference_history_negotiate(
+                    &page,
+                    &stream.stream_id,
+                    cursor.as_ref(),
+                    None,
+                ) {
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(
+                            negotiated,
+                        ),
+                    ) => ([(header::CACHE_CONTROL, "no-store")], Json(negotiated)).into_response(),
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
+                            body,
+                        ),
+                    ) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
+                    Err(error) => reference_chat_refusal(&error),
+                }
+            } else {
+                match crate::remote::reference_chat::history_delta::reference_history_negotiate(
+                    &page,
+                    &stream.stream_id,
+                    cursor.as_ref(),
+                    after.as_ref(),
+                ) {
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(
+                            negotiated,
+                        ),
+                    ) => ([(header::CACHE_CONTROL, "no-store")], Json(negotiated)).into_response(),
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
+                            mut body,
+                        ),
+                    ) => {
+                        if let crate::remote::reference_chat::types::ReferenceHistoryDeltaResponse::Reset {
+                            page: ref mut reset_page,
+                            ..
+                        } = *body
+                        {
+                            reference_chat_attach_composer(&state, &read.identity, reset_page)
+                                .await;
+                        }
+                        ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+                    }
+                    Err(error) => reference_chat_refusal(&error),
+                }
             }
         }
         Err(error) => reference_chat_refusal(&error),

@@ -433,16 +433,16 @@ function GroupedTouchWorktreeButton({ node, live, unavailable, children, ...prop
  * One worktree on the phone: a row per agent session in it, or one worktree row when no agent
  * runs there. The `remote-sidebar-row` element wraps either, and owns the long-press Delete.
  */
-function PhoneWorktreeRows({ section, sidebar, project, node, running, live, locked, machineSuffix, now, projectChatKey }: {
+function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, running, live, locked, now, projectChatKey }: {
   readonly section: RemoteSidebarSection;
   readonly sidebar: RemoteSidebarProps;
   readonly project: SidebarProjectNode;
+  readonly projectLabel: string;
   readonly node: SidebarWorktreeNode;
   /** The running sessions this row owns (`assignSessionsToWorktrees`). */
   readonly running: readonly RemoteSessionInventoryEntry[];
   readonly live: SidebarRowLive;
   readonly locked: boolean;
-  readonly machineSuffix: string | null;
   readonly now: number;
   /** The worktree the project heading's pencil already starts chats in; its row needs no second pencil. */
   readonly projectChatKey: string | undefined;
@@ -452,6 +452,7 @@ function PhoneWorktreeRows({ section, sidebar, project, node, running, live, loc
   const disabled = locked || node.stale;
   const canDelete = Boolean(sidebar.onDeleteWorktree && node.worktreeSlug && node.worktreeSlug !== "main" && !node.stale && !locked);
   const agents = sidebar.onSelectSession ? running.filter(isAgentSession) : [];
+  const shells = sidebar.onSelectSession ? running.filter((session) => !isAgentSession(session)) : [];
   const nodeLabel = phoneWorktreeLabel(node);
   const labels = sessionLabels(agents, nodeLabel);
   const pullRequest = node.pullRequest;
@@ -467,6 +468,14 @@ function PhoneWorktreeRows({ section, sidebar, project, node, running, live, loc
   const terminalsText = terminals > 0 ? `${terminals} ${terminals === 1 ? "terminal" : "terminals"}` : null;
   const slot = slotStatus(live.slot);
   const select = () => { if (!disabled) sidebar.onSelect(target); };
+  const selectFooter = () => {
+    if (disabled) return;
+    if (shells.length > 0 && sidebar.onSelectSession) {
+      sidebar.onSelectSession({ ...target, session: shells[0]! });
+    } else {
+      sidebar.onSelect(target);
+    }
+  };
   const newChat = sidebar.onNewChat && !disabled && node.key !== projectChatKey ? (
     <button
       type="button"
@@ -542,6 +551,8 @@ function PhoneWorktreeRows({ section, sidebar, project, node, running, live, loc
           {agents.map((session, index) => {
             const status = sessionStatus(session);
             const logo = resolveAgentLogo(session.agentType);
+            const rowTitle = labels[index]!;
+            const showNodeLabel = Boolean(nodeLabel) && nodeLabel !== projectLabel && nodeLabel !== rowTitle;
             return (
               <Fragment key={session.sessionId}>
                 {index > 0 ? <Hairline /> : null}
@@ -567,8 +578,8 @@ function PhoneWorktreeRows({ section, sidebar, project, node, running, live, loc
                       ) : (
                         <Terminal aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />
                       )}
-                      title={labels[index]!}
-                      subtitle={[nodeLabel, index === 0 ? prText : null, machineSuffix].filter(Boolean).join(" · ")}
+                      title={rowTitle}
+                      subtitle={[showNodeLabel ? nodeLabel : null, index === 0 ? prText : null].filter(Boolean).join(" · ")}
                       active={live.active}
                       trailing={(index === 0 ? reason : null) ?? (status ? (
                         <StatusText status={status} />
@@ -590,7 +601,7 @@ function PhoneWorktreeRows({ section, sidebar, project, node, running, live, loc
                 unavailable={disabled}
                 type="button"
                 data-testid="remote-sidebar-worktree-footer"
-                onClick={select}
+                onClick={selectFooter}
                 data-shortcut-worktree-path={node.path}
                 aria-disabled={disabled ? "true" : undefined}
                 className="flex min-h-11 w-full min-w-0 flex-1 items-center gap-3 py-2 pl-12 pr-5 text-left text-[13px] text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring aria-disabled:cursor-not-allowed"
@@ -612,12 +623,11 @@ function PhoneWorktreeRows({ section, sidebar, project, node, running, live, loc
 }
 
 /** One machine's projects as folder headings over flat thread rows; folds are this browser's. */
-function PhoneMachineProjects({ section, model, sidebar, query, machineSuffix, dimmed }: {
+function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
   readonly section: RemoteSidebarSection;
   readonly model: SidebarModel;
   readonly sidebar: RemoteSidebarProps;
   readonly query: string;
-  readonly machineSuffix: string | null;
   /** An offline machine's last list: shown for reference, nothing opens. */
   readonly dimmed: boolean;
 }) {
@@ -684,11 +694,11 @@ function PhoneMachineProjects({ section, model, sidebar, query, machineSuffix, d
                       section={section}
                       sidebar={sidebar}
                       project={project}
+                      projectLabel={label}
                       node={node}
                       running={owned.get(node.key) ?? []}
                       live={live.rows[node.key] ?? IDLE_TOUCH_ROW}
                       locked={locked}
-                      machineSuffix={machineSuffix}
                       projectChatKey={sidebar.onNewChat && !locked ? chatNode?.key : undefined}
                       now={now}
                     />
@@ -732,9 +742,7 @@ function PhoneThreadList({ sections, sidebar, query }: {
         if (!listed.includes(section) || !section.model) return null;
         return (
           <section key={section.machineId} data-sidebar-boundary="true" data-testid="remote-sidebar-section" data-machine-id={section.machineId} aria-label={section.label} className="flex flex-col">
-            {listed.length > 1 ? (
-              <h2 className="truncate px-5 pt-5 text-[11px] font-medium uppercase tracking-wider text-chat-foreground-tertiary">{section.label}</h2>
-            ) : null}
+            <h2 className="truncate px-5 pt-5 text-[11px] font-medium uppercase tracking-wider text-chat-foreground-tertiary">{section.label}</h2>
             {section.state === "error" ? (
               <div className="flex items-center gap-2 pl-5 pr-3 pt-2">
                 <p role="status" className="min-w-0 flex-1 text-xs text-chat-foreground-tertiary">
@@ -748,7 +756,6 @@ function PhoneThreadList({ sections, sidebar, query }: {
               model={section.model}
               sidebar={sidebar}
               query={query}
-              machineSuffix={reachable.length > 1 ? section.label : null}
               dimmed={false}
             />
           </section>
@@ -795,7 +802,6 @@ function PhoneThreadList({ sections, sidebar, query }: {
                       model={section.model}
                       sidebar={sidebar}
                       query={query}
-                      machineSuffix={null}
                       dimmed
                     />
                   ) : null}
