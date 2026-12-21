@@ -478,7 +478,7 @@ describe("remote sidebar on a phone", () => {
       sessions: [
         session("s-indo", "ws-indo", null, "/Users/indo", "Investigate model list"),
         session("s-feat", "ws-app", "feat", "/Users/indo/app/feat", "Add tests"),
-        session("s-fix", "ws-app", "fix", "/Users/indo/app/fix"),
+        session("s-fix", "ws-app", "fix", "/Users/indo/app/fix", "fix"),
       ],
     };
     const loadingOther: RemoteSidebarSection = {

@@ -91,8 +91,8 @@ describe("ModelReasoningSheet", () => {
     expect(renderedButtons.length).toBeGreaterThan(0);
     expect(renderedButtons.length).toBeLessThan(200);
 
-    const search = screen.getByLabelText("Search models");
+    const search = screen.getByLabelText("Search mhc models");
     fireEvent.change(search, { target: { value: "model-2199" } });
-    expect(screen.getByText("model-2199")).toBeInTheDocument();
+    expect(screen.getByText("provider/model-2199")).toBeInTheDocument();
   });
 });
