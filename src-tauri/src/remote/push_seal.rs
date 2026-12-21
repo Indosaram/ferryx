@@ -44,14 +44,14 @@ pub const MAX_RECENT_IDS: usize = 128;
 pub const PUSH_SEAL_TEST_VECTOR_JSON: &str = r#"{
   "v": 1,
   "master_key_b64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-  "derived_key_b64url": "z3bE0B1pB6Y4j0z4Q8H3mS6yK0lP7nV2wX5cF9gR1tA",
+  "derived_key_b64url": "tBY7fMdiwMfUND8ke2DvroDfhcWNL0-v8OFqs2V_zRk",
   "grant": "dev-grant-01",
   "id": "notif-0001",
   "kind": "decision",
   "seq": 42,
   "structural_key": "decision:sess-abc:tool_approval",
   "nonce_b64url": "AAECAwQFBgcICQoL",
-  "ct_b64url": "",
+  "ct_b64url": "MbjVKG3m4CJDMnfFb3zV0npqopaCprvgRNyWAsDsb-LqsizrMexpNC299PUeaKxSam8dHx2iEQm69ixKsg4CS4ql0H_QkaDzBGiTHS7pM4h_M9GorKC2YDtsYtkLk1mD8YNKwdJ6UL5SkbDdBQmz4NBp",
   "plaintext": "{\"agent_id\":\"sess-abc\",\"state\":\"decision\",\"title\":\"Decision needed\",\"body\":\"Agent needs approval\"}"
 }"#;
 
@@ -611,6 +611,17 @@ mod tests {
     #[test]
     fn deterministic_vector_round_trips_and_matches_schema() {
         let vector = build_deterministic_test_vector();
+        let fixture: serde_json::Value =
+            serde_json::from_str(PUSH_SEAL_TEST_VECTOR_JSON).expect("fixture parses as JSON");
+        assert_eq!(
+            fixture["derived_key_b64url"], vector["derived_key_b64url"],
+            "PUSH_SEAL_TEST_VECTOR_JSON derived_key_b64url must match build_deterministic_test_vector()"
+        );
+        assert_eq!(
+            fixture["ct_b64url"], vector["ct_b64url"],
+            "PUSH_SEAL_TEST_VECTOR_JSON ct_b64url must match build_deterministic_test_vector()"
+        );
+        assert_eq!(fixture, vector);
         let master_key = decode_key_b64(vector["master_key_b64url"].as_str().unwrap()).unwrap();
         let env = SealedEnvelope {
             v: vector["v"].as_u64().unwrap() as u8,
