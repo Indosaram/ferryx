@@ -57,9 +57,15 @@ pub enum BotError {
     Unknown,
     /// `default` cannot be deleted.
     DefaultProtected,
-    /// A machine holds the bot's live lease.
+    /// A machine holds the bot's lease (live, or un-released within expiry plus grace in any
+    /// epoch).
     Hosted {
         holder_machine_id: String,
+    },
+    /// A move released the bot's lease to `reserved_for`, and the reservation has not lapsed.
+    MovePending {
+        reserved_for: String,
+        until: u64,
     },
     /// The account already has [`MAX_BOTS_PER_ACCOUNT`] live bots.
     LimitReached,
@@ -81,6 +87,7 @@ impl BotError {
             BotError::Unknown => lease::SUPERVISOR_UNKNOWN,
             BotError::DefaultProtected => "SUPERVISOR_DEFAULT_PROTECTED",
             BotError::Hosted { .. } => "SUPERVISOR_HOSTED",
+            BotError::MovePending { .. } => "SUPERVISOR_MOVE_PENDING",
             BotError::LimitReached => "SUPERVISOR_LIMIT_REACHED",
             BotError::InvalidFingerprint => "CHAT_TOKEN_FINGERPRINT_INVALID",
             BotError::TokenInUse(_) => "CHAT_TOKEN_IN_USE",
@@ -96,6 +103,14 @@ impl std::fmt::Display for BotError {
             BotError::Hosted { holder_machine_id } => {
                 write!(f, "{}: held by {holder_machine_id}", self.code())
             }
+            BotError::MovePending {
+                reserved_for,
+                until,
+            } => write!(
+                f,
+                "{}: reserved for {reserved_for} until {until}",
+                self.code()
+            ),
             BotError::TokenInUse(conflict) => write!(
                 f,
                 "{}: the {} token is claimed by bot {} ({})",
@@ -207,14 +222,24 @@ fn registry_row(
     .map_err(sql_error("Failed to read supervisor bot"))
 }
 
-/// True when `supervisor_id` names a live bot of the account. `default` always does; on a
-/// replica that predates the registry no other bot exists.
-pub fn is_live(conn: &Connection, user_id: &str, supervisor_id: &str) -> Result<bool, String> {
+/// True when the store has the bot registry (schema v9). A read-only replica that predates it
+/// knows only bot `default`, so its relay must not advertise `supervisorLeaseV2`.
+pub fn registry_exists(conn: &Connection) -> Result<bool, String> {
+    table_exists(conn, REGISTRY_TABLE)
+}
+
+/// True when `supervisor_id` names a live bot of the account. `default` always does. On a
+/// replica that predates the registry any other id is [`LeaseError::Unsupported`]: the store
+/// cannot tell, and `false` would read as a deleted bot.
+pub fn is_live(conn: &Connection, user_id: &str, supervisor_id: &str) -> Result<bool, LeaseError> {
     if supervisor_id == DEFAULT_SUPERVISOR_ID {
         return Ok(true);
     }
-    if !is_valid_supervisor_id(supervisor_id) || !table_exists(conn, REGISTRY_TABLE)? {
+    if !is_valid_supervisor_id(supervisor_id) {
         return Ok(false);
+    }
+    if !registry_exists(conn)? {
+        return Err(LeaseError::Unsupported);
     }
     let live: i64 = conn
         .query_row(
@@ -223,7 +248,7 @@ pub fn is_live(conn: &Connection, user_id: &str, supervisor_id: &str) -> Result<
             params![user_id, supervisor_id],
             |row| row.get(0),
         )
-        .map_err(|error| format!("Failed to check supervisor bot: {error}"))?;
+        .map_err(|error| LeaseError::Store(format!("Failed to check supervisor bot: {error}")))?;
     Ok(live > 0)
 }
 
@@ -455,7 +480,10 @@ pub fn rename(
 
 /// Deletes a bot no machine holds: the registry row gets `deleted_at`, the bot's lease row (if
 /// any) is marked released and kept, and its token claims are dropped so another bot may claim
-/// those tokens. `default` cannot be deleted.
+/// those tokens. `default` cannot be deleted. Refused while the lease row is un-released and
+/// within its expiry plus grace, in any epoch (a holder from before a promotion may still run),
+/// and while a move's reservation of a released row has not lapsed (its target is about to
+/// host the bot).
 pub fn delete(
     conn: &Connection,
     user_id: &str,
@@ -466,10 +494,18 @@ pub fn delete(
         return Err(BotError::DefaultProtected);
     }
     let bot = live_bot(conn, user_id, supervisor_id)?;
-    if let Some(holder) = holder(conn, user_id, supervisor_id, now)? {
-        return Err(BotError::Hosted {
-            holder_machine_id: holder.machine_id,
-        });
+    if let Some(row) = lease::current(conn, user_id, supervisor_id)? {
+        if !row.released && now < row.expires_at.saturating_add(lease::GRACE_SECS) {
+            return Err(BotError::Hosted {
+                holder_machine_id: row.holder_machine_id,
+            });
+        }
+        if let Some((target, until)) = lease::reservation(&row).filter(|(_, until)| now < *until) {
+            return Err(BotError::MovePending {
+                reserved_for: target.to_string(),
+                until,
+            });
+        }
     }
     lease::release_for_deleted_bot(conn, user_id, supervisor_id, now)?;
     conn.execute(
@@ -603,8 +639,7 @@ pub fn claim_tokens(
 mod tests {
     use super::*;
     use crate::account::store::{
-        AccountStore, MachineRecord, SupervisorLeaseRecord, SupervisorTokenFingerprintRecord,
-        SupervisorTokenKeyRecord, UserRecord,
+        AccountStore, MachineRecord, SupervisorLeaseRecord, SupervisorTokenKeyRecord, UserRecord,
     };
     use crate::account::supervisor_lease::lease_transaction;
     use std::path::Path;
@@ -806,6 +841,68 @@ mod tests {
         assert!(again.supervisor_id.starts_with("work-"));
     }
 
+    /// D3: a pending move reservation and an un-released row from an older relay epoch still
+    /// within its expiry plus grace both block a delete until they lapse.
+    #[test]
+    fn delete_is_refused_during_a_move_reservation_and_for_an_older_epoch_holder() {
+        let dir = seeded();
+        tx(dir.path(), |c| create(c, USER, "work", T0)).unwrap();
+        let held = lease_transaction(dir.path(), |c| {
+            lease::acquire(c, USER, "work", A, T0, None, false)
+        })
+        .unwrap();
+        assert!(lease_transaction(dir.path(), |c| {
+            lease::release_to(c, USER, "work", A, held.fence, T0 + 1, None, "mach-b")
+        })
+        .unwrap());
+        let until = T0 + 1 + lease::RESERVATION_SECS;
+        assert_eq!(
+            tx(dir.path(), |c| delete(c, USER, "work", until - 1)),
+            Err(BotError::MovePending {
+                reserved_for: "mach-b".into(),
+                until,
+            })
+        );
+        tx(dir.path(), |c| delete(c, USER, "work", until))
+            .expect("a lapsed reservation no longer blocks");
+
+        tx(dir.path(), |c| create(c, USER, "lab", T0)).unwrap();
+        let lab = lease_transaction(dir.path(), |c| {
+            lease::acquire(c, USER, "lab", A, T0, None, false)
+        })
+        .unwrap();
+        lease_transaction(dir.path(), |c| lease::bump_relay_epoch(c)).unwrap();
+        // From an older epoch the row is no live holder for a lookup, but its holder may still
+        // run until its expiry plus grace.
+        assert_eq!(
+            tx(dir.path(), |c| holder_lookup(c, USER, "lab", T0 + 1))
+                .unwrap()
+                .holder,
+            None
+        );
+        assert_eq!(
+            tx(dir.path(), |c| delete(c, USER, "lab", T0 + 1)),
+            Err(BotError::Hosted {
+                holder_machine_id: A.into()
+            })
+        );
+        tx(dir.path(), |c| {
+            delete(c, USER, "lab", lab.expires_at + lease::GRACE_SECS)
+        })
+        .expect("deleted once the old holder lapsed");
+    }
+
+    /// On a replica that predates the registry only `default` is known: any other id is
+    /// unsupported, never unknown (which would read as deleted).
+    #[test]
+    fn a_store_without_the_registry_reports_other_bots_unsupported() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(!registry_exists(&conn).unwrap());
+        assert_eq!(is_live(&conn, USER, DEFAULT_SUPERVISOR_ID), Ok(true));
+        assert_eq!(is_live(&conn, USER, "work"), Err(LeaseError::Unsupported));
+        assert_eq!(is_live(&conn, USER, "Bad Id"), Ok(false));
+    }
+
     #[test]
     fn a_token_belongs_to_one_bot() {
         let dir = seeded();
@@ -902,8 +999,8 @@ mod tests {
         }
     }
 
-    /// Two bots' leases, the registry, the token key and the fingerprints survive a whole-store
-    /// save and load unchanged.
+    /// Two bots' leases, the registry and the token key survive a whole-store save and load
+    /// unchanged.
     #[test]
     fn whole_store_save_with_two_bots_round_trips() {
         let dir = seeded();
@@ -941,19 +1038,6 @@ mod tests {
                 created_at: T0,
             },
         );
-        store
-            .supervisor_token_fingerprints
-            .entry(USER.into())
-            .or_default()
-            .insert(
-                "f".repeat(64),
-                SupervisorTokenFingerprintRecord {
-                    user_id: USER.into(),
-                    supervisor_id: "work".into(),
-                    fingerprint: "f".repeat(64),
-                    platform: "telegram".into(),
-                },
-            );
         store.save(dir.path()).unwrap();
         let loaded = AccountStore::load(dir.path()).unwrap();
         assert_eq!(loaded, store);
@@ -994,6 +1078,51 @@ mod tests {
         let work = &after.supervisor_bots[USER]["work"];
         assert_eq!(work.name, "Office");
         assert_eq!(work.deleted_at, Some(T0 + 1000));
+    }
+
+    /// Token claims are written only by `claim_tokens`/`delete`: a stale whole-store snapshot
+    /// that still holds a replaced or deleted bot's claims does not bring them back.
+    #[test]
+    fn a_stale_snapshot_never_resurrects_dropped_token_claims() {
+        let dir = seeded();
+        tx(dir.path(), |c| create(c, USER, "work", T0)).unwrap();
+        tx(dir.path(), |c| create(c, USER, "lab", T0)).unwrap();
+        tx(dir.path(), |c| {
+            claim_tokens(c, USER, "work", &[claim("slack", sha('a'))], T0)
+        })
+        .unwrap();
+        tx(dir.path(), |c| {
+            claim_tokens(c, USER, "lab", &[claim("discord", sha('b'))], T0)
+        })
+        .unwrap();
+        let stale = AccountStore::load(dir.path()).unwrap();
+        assert_eq!(stale.supervisor_token_fingerprints[USER].len(), 2);
+
+        // `work` replaces its claim set, `lab` is deleted (dropping its claim).
+        tx(dir.path(), |c| {
+            claim_tokens(c, USER, "work", &[claim("slack", sha('c'))], T0)
+        })
+        .unwrap();
+        tx(dir.path(), |c| delete(c, USER, "lab", T0)).unwrap();
+        stale.save(dir.path()).unwrap();
+
+        let after = AccountStore::load(dir.path()).unwrap();
+        let claims: Vec<(String, String)> = after.supervisor_token_fingerprints[USER]
+            .values()
+            .map(|claim| (claim.supervisor_id.clone(), claim.platform.clone()))
+            .collect();
+        assert_eq!(claims, vec![("work".to_string(), "slack".to_string())]);
+        // The old `work` token is free again, so `default` may claim it.
+        tx(dir.path(), |c| {
+            claim_tokens(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                &[claim("slack", sha('a'))],
+                T0,
+            )
+        })
+        .expect("the replaced token stays released");
     }
 
     /// A store serialized before bots existed (flat `userId -> lease` map, records without
