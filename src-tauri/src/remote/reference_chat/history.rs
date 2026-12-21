@@ -2081,7 +2081,10 @@ pub fn reference_history_first_prompt(
         .read_to_end(&mut head)
         .ok()?;
     // A torn last record is not a record: keep whole lines only.
-    let whole = head.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+    let whole = head
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |end| end + 1);
     head.truncate(whole);
     let starts = reference_history_turn_starts(stream.kind, &head);
     if let Some(second) = starts.get(1) {
@@ -2634,7 +2637,10 @@ mod tests {
         );
         let torn_identity =
             bound_identity("omo", "sess-2", "ccc").with_provider_transcript_path(&torn);
-        assert_eq!(reference_history_first_prompt(home.path(), &torn_identity), None);
+        assert_eq!(
+            reference_history_first_prompt(home.path(), &torn_identity),
+            None
+        );
         // No reader means no native store, so no thread title.
         assert_eq!(
             reference_history_first_prompt(home.path(), &identity("aider", "sess-3")),

@@ -1267,7 +1267,10 @@ mod platform {
             .filter(|p| !is_named(executable_name(&p.name), &["conhost", "OpenConsole"]))
             .max_by_key(|p| p.created.unwrap_or(i64::MIN));
         let row = child.unwrap_or(shell_row);
-        let command = row.command().map(str::to_owned).unwrap_or_else(|| row.name.clone());
+        let command = row
+            .command()
+            .map(str::to_owned)
+            .unwrap_or_else(|| row.name.clone());
         Some((command, child.is_none()))
     }
 
@@ -1827,7 +1830,10 @@ mod platform {
 #[cfg(not(any(unix, windows)))]
 mod platform {
     use super::*;
-    pub(super) fn foreground_command(_: &PtySession, _: &ProcessSnapshot) -> Option<(String, bool)> {
+    pub(super) fn foreground_command(
+        _: &PtySession,
+        _: &ProcessSnapshot,
+    ) -> Option<(String, bool)> {
         None
     }
 
@@ -1991,7 +1997,10 @@ mod tests {
             ("bun --bun vitest run", Some("bun vitest")),
             ("cargo test --lib -- daemon", Some("cargo test")),
             ("node /srv/app/server.js --port 3000", Some("node server")),
-            (r#""C:\Program Files\nodejs\node.exe" app.js"#, Some("node app")),
+            (
+                r#""C:\Program Files\nodejs\node.exe" app.js"#,
+                Some("node app"),
+            ),
             ("make", Some("make")),
             ("", None),
         ] {

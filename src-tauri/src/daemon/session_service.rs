@@ -2268,10 +2268,9 @@ impl DaemonSessionService {
                 let snapshot = listing.get_or_insert_with(|| {
                     crate::terminal::foreground::capture_process_snapshot().ok()
                 });
-                match snapshot
-                    .as_ref()
-                    .and_then(|snapshot| crate::terminal::foreground::foreground_label(&pty, snapshot))
-                {
+                match snapshot.as_ref().and_then(|snapshot| {
+                    crate::terminal::foreground::foreground_label(&pty, snapshot)
+                }) {
                     // The listing is positive process evidence: an agent pane the observer has
                     // not sampled since this daemon started (an idle pane) is still that agent.
                     Some(crate::terminal::foreground::ForegroundLabel::Agent(agent)) => {

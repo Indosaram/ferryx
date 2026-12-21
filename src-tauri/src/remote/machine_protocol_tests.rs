@@ -125,8 +125,11 @@ fn session_labels_are_optional_and_roundtrip() {
         "workspaceId": "w", "worktree": null, "cwd": "/repo", "cols": 80, "rows": 24,
         "running": true, "providerSession": null, "startSequence": "0", "endSequence": "0"
     });
-    let parsed: Session = decode_json(&serde_json::to_vec(&legacy).unwrap(), MACHINE_JSON_MAX_BYTES)
-        .expect("a row from an older host still decodes");
+    let parsed: Session = decode_json(
+        &serde_json::to_vec(&legacy).unwrap(),
+        MACHINE_JSON_MAX_BYTES,
+    )
+    .expect("a row from an older host still decodes");
     assert_eq!(parsed.thread_title, None);
     assert_eq!(parsed.foreground, None);
     assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
@@ -134,8 +137,11 @@ fn session_labels_are_optional_and_roundtrip() {
     let mut labelled = legacy.clone();
     labelled["threadTitle"] = json!("fix the login bug");
     labelled["foreground"] = json!({"name": "bun dev", "shell": false});
-    let parsed: Session =
-        decode_json(&serde_json::to_vec(&labelled).unwrap(), MACHINE_JSON_MAX_BYTES).unwrap();
+    let parsed: Session = decode_json(
+        &serde_json::to_vec(&labelled).unwrap(),
+        MACHINE_JSON_MAX_BYTES,
+    )
+    .unwrap();
     assert_eq!(parsed.thread_title.as_deref(), Some("fix the login bug"));
     assert_eq!(
         parsed.foreground,
