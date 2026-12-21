@@ -4692,12 +4692,12 @@ impl DaemonClient {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             // A converse names its own request id; a lost answer may have stored the message.
-            Operation::SupervisorConverse { input } => input
+            Operation::SupervisorConverse { input, .. } => input
                 .get("requestId")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             // A chat send names its request id; the holder runs one id at most once.
-            Operation::SupervisorPeerChat { op } => op
+            Operation::SupervisorPeerChat { op, .. } => op
                 .get("input")
                 .and_then(|input| input.get("requestId"))
                 .and_then(serde_json::Value::as_str)

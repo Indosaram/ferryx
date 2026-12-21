@@ -2811,12 +2811,15 @@ fn supervisor_peer_operations_ride_end_to_end_only_peer_routes() {
     let peer = crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY;
     let read = Operation::SupervisorRead {
         request: SupervisorReadAction::Snapshot,
+        supervisor_id: None,
     };
     let converse = Operation::SupervisorConverse {
         input: json!({"text": "hi", "mentions": [], "requestId": "r1"}),
+        supervisor_id: None,
     };
     let control = Operation::SupervisorControl {
         action: json!({"action": "setPaused", "laneKey": "l", "paused": true}),
+        supervisor_id: None,
     };
     for (operation, path, body) in [
         (&read, "read", json!({"view": "snapshot"})),
@@ -2869,6 +2872,7 @@ fn every_supervisor_read_view_accepts_a_real_holder_panel() {
     ] {
         let route = Operation::SupervisorRead {
             request: request.clone(),
+            supervisor_id: None,
         }
         .route()
         .unwrap();
@@ -2903,6 +2907,7 @@ fn peer_memory_sync_and_chat_carry_a_full_page_and_a_full_recall() {
 
     let chat = Operation::SupervisorPeerChat {
         op: json!({ "op": "sendTurn", "threadId": "t", "input": { "prompt": "hi" } }),
+        supervisor_id: None,
     }
     .route()
     .unwrap();
@@ -2935,6 +2940,7 @@ async fn a_peer_operation_without_an_attach_key_is_refused_before_anything_is_se
     .await;
     let operation = Operation::SupervisorRead {
         request: crate::daemon::protocol::SupervisorReadAction::Snapshot,
+        supervisor_id: None,
     };
     let error = MachineClient::new()
         .execute(&service, request(&host, operation))
@@ -2983,5 +2989,122 @@ async fn supervisor_events_without_an_attach_key_open_no_socket() {
         hits.load(Ordering::SeqCst),
         0,
         "the events socket must not reach the plaintext relay"
+    );
+}
+
+#[tokio::test]
+async fn supervisor_peer_operations_serialize_supervisor_id_by_peer_capability() {
+    use crate::daemon::protocol::SupervisorReadAction;
+    let peer_cap = crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY;
+    let chat_cap = crate::remote::server::supervisor_chat_peer_api::SUPERVISOR_CHAT_PEER_CAPABILITY;
+    let bots_cap = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+
+    // 1. Peer WITH supervisorBotsV1 receives `"supervisorId"` even when targeting `default`.
+    let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+    let seen_route = seen.clone();
+    let route = Router::new().route(
+        "/api/v1/supervisor/peer/read",
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let seen_route = seen_route.clone();
+            async move {
+                seen_route.lock().push(body);
+                Json(json!({ "ok": true }))
+            }
+        }),
+    );
+    let (root, service, host, task) = fixture_identity_capabilities(
+        route,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        vec![peer_cap.into(), chat_cap.into(), bots_cap.into()],
+    )
+    .await;
+    MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorRead {
+                    request: SupervisorReadAction::Snapshot,
+                    supervisor_id: None,
+                },
+            ),
+        )
+        .await
+        .expect("default read succeeds against supervisorBotsV1 peer");
+    MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorRead {
+                    request: SupervisorReadAction::Snapshot,
+                    supervisor_id: Some("work".into()),
+                },
+            ),
+        )
+        .await
+        .expect("work read succeeds against supervisorBotsV1 peer");
+    cleanup(root, task).await;
+    let bodies = seen.lock().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["supervisorId"], "default");
+    assert_eq!(bodies[1]["supervisorId"], "work");
+
+    // 2. Peer WITHOUT supervisorBotsV1 omits `"supervisorId"` for `default` and refuses `work`.
+    let legacy_seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+    let legacy_route = legacy_seen.clone();
+    let route = Router::new().route(
+        "/api/v1/supervisor/peer/read",
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let legacy_route = legacy_route.clone();
+            async move {
+                legacy_route.lock().push(body);
+                Json(json!({ "ok": true }))
+            }
+        }),
+    );
+    let (root, service, host, task) = fixture_identity_capabilities(
+        route,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        vec![peer_cap.into(), chat_cap.into()],
+    )
+    .await;
+    MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorRead {
+                    request: SupervisorReadAction::Snapshot,
+                    supervisor_id: Some("default".into()),
+                },
+            ),
+        )
+        .await
+        .expect("explicit default allowed on legacy peer with field omitted");
+    let err = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorRead {
+                    request: SupervisorReadAction::Snapshot,
+                    supervisor_id: Some("work".into()),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    cleanup(root, task).await;
+    assert_eq!(
+        err.code,
+        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+    );
+    let legacy_bodies = legacy_seen.lock().clone();
+    assert_eq!(legacy_bodies.len(), 1, "work request never hit the wire");
+    assert!(
+        legacy_bodies[0].get("supervisorId").is_none(),
+        "supervisorId omitted for legacy peer: {:?}",
+        legacy_bodies[0]
     );
 }

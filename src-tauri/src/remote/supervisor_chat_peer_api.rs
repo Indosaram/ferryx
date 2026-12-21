@@ -25,10 +25,27 @@ async fn admit(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
     mutation: bool,
+    supervisor_id: Option<&str>,
+    invalid_bot: bool,
 ) -> Result<String, Response> {
     let device = agent_control_service::http_machine_peer_async(state, headers, mutation)
         .await
         .map_err(|response| *response)?;
+    if invalid_bot {
+        return Err(reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId must be a string",
+        ));
+    }
+    if let Err(failure) = crate::hub_runtime::require_hosted_bot_async(
+        Some(state),
+        supervisor_id,
+        crate::hub_runtime::AbsentBot::Default,
+    )
+    .await
+    {
+        return Err(supervisor_api::service_refusal(&failure));
+    }
     if let Some(refusal) = crate::hub_runtime::standby_refusal() {
         return Err(supervisor_api::service_refusal(&refusal));
     }
@@ -44,13 +61,22 @@ pub(crate) async fn http_peer_chat(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let op = serde_json::from_slice::<ChatOp>(&body).ok();
+    let mut parsed_value = serde_json::from_slice::<serde_json::Value>(&body).ok();
+    let (supervisor_id, invalid_bot) = match parsed_value.as_mut() {
+        Some(value) => match supervisor_api::extract_supervisor_id_opt(value) {
+            Ok(id) => (id, false),
+            Err(()) => (None, true),
+        },
+        None => (None, false),
+    };
+    let op = parsed_value.and_then(|value| serde_json::from_value::<ChatOp>(value).ok());
     // An unreadable body is admitted as a write, so it is never answered before the caller is.
     let mutation = op.as_ref().is_none_or(ChatOp::mutates);
-    let machine_id = match admit(&state, &headers, mutation).await {
-        Ok(machine_id) => machine_id,
-        Err(response) => return response,
-    };
+    let machine_id =
+        match admit(&state, &headers, mutation, supervisor_id.as_deref(), invalid_bot).await {
+            Ok(machine_id) => machine_id,
+            Err(response) => return response,
+        };
     let Some(op) = op else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
@@ -60,13 +86,14 @@ pub(crate) async fn http_peer_chat(
     run_for_peer(&GenerationChatBackend, machine_id, op).await
 }
 
-/// Runs `op` on `backend` as the peer machine `machine_id`.
+/// Runs `op` on `backend` as the peer machine `machine_id`. Memory ops are allowed for the
+/// hosted bot (D18); outbox ops stay machine-local (`INVALID_REQUEST`).
 pub(crate) async fn run_for_peer(
     backend: &dyn ChatBackend,
     machine_id: String,
     op: ChatOp,
 ) -> Response {
-    if op.is_memory() || op.is_outbox() {
+    if op.is_outbox() {
         return supervisor_api::service_refusal(
             &ferryx_hub::supervisor::request::RequestFailure::new(
                 "INVALID_REQUEST",

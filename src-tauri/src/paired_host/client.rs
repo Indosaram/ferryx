@@ -195,22 +195,30 @@ pub enum Operation {
     /// End-to-end only, like the other two peer operations.
     SupervisorRead {
         request: crate::daemon::protocol::SupervisorReadAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One owner message from a standby desktop's composer for the holder's supervisor
     /// (`POST supervisor/peer/converse`): `{text, mentions, requestId, questionId}`.
     SupervisorConverse {
         input: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One panel control from a standby desktop run on the holder
     /// (`POST supervisor/peer/control`): a tagged `action` such as `setPaused` or `handOver`.
     SupervisorControl {
         action: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One supervisor chat op from a standby for the holder's hub
     /// (`POST supervisor/peer/chat`, `supervisorChatPeerV1`, end-to-end only): a tagged
     /// `ferryx_hub::supervisor_chat::ops::ChatOp`.
     SupervisorPeerChat {
         op: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One synced-memory exchange round (`POST supervisor/peer/memory-sync`,
     /// `supervisorMemorySyncV1`, end-to-end only): a `ferryx_hub::sync::MemoryExchangeRequest`.
@@ -583,6 +591,9 @@ struct Route {
     /// `supervisorBotsV1` when the body names a supervisor bot other than `default`: a host
     /// without it is refused `SUPERVISOR_PEER_TOO_OLD` before anything is sent (D21).
     bots_capability: Option<&'static str>,
+    /// Bot id to serialize on `"supervisorId"` when the peer advertises `supervisorBotsV1` (D20),
+    /// or strip when the peer lacks it.
+    bot_wire_id: Option<String>,
     request_id: Option<String>,
     response_limit: usize,
     /// Safe to resend over the relay after a direct transport loss.
@@ -655,6 +666,7 @@ impl Operation {
             body: None,
             capability: None,
             bots_capability: None,
+            bot_wire_id: None,
             request_id: None,
             response_limit: m::MACHINE_JSON_MAX_BYTES,
             idempotent: true,
@@ -1176,20 +1188,90 @@ impl Operation {
             }
             Self::SupervisorRequest { envelope: body }
             | Self::SupervisorObserve { observation: body }
-            | Self::SupervisorConverse { input: body }
-            | Self::SupervisorControl { action: body }
-            | Self::SupervisorPeerChat { op: body }
             | Self::SupervisorPeerMemorySync { exchange: body } => {
                 r.method = Method::POST;
                 r.body = Some(
                     serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
+                if let Some(bot) = body
+                    .get("supervisorId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|bot| !bot.is_empty())
+                {
+                    if bot != "default" {
+                        r.bots_capability =
+                            Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                    }
+                    r.bot_wire_id = Some(bot.to_owned());
+                }
             }
-            Self::SupervisorRead { request } => {
+            Self::SupervisorConverse {
+                input: body,
+                supervisor_id,
+            }
+            | Self::SupervisorControl {
+                action: body,
+                supervisor_id,
+            }
+            | Self::SupervisorPeerChat {
+                op: body,
+                supervisor_id,
+            } => {
                 r.method = Method::POST;
+                let effective = supervisor_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        body.get("supervisorId")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(bot) = effective.filter(|bot| *bot != "default") {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                    let mut owned = body.clone();
+                    if let Some(obj) = owned.as_object_mut() {
+                        obj.insert("supervisorId".to_owned(), serde_json::json!(bot));
+                    }
+                    r.body = Some(
+                        serde_json::to_vec(&owned)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    );
+                } else {
+                    r.body = Some(
+                        serde_json::to_vec(body)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    );
+                }
+                r.bot_wire_id = Some(effective.unwrap_or("default").to_owned());
+            }
+            Self::SupervisorRead {
+                request,
+                supervisor_id,
+            } => {
+                r.method = Method::POST;
+                let mut value = serde_json::to_value(request)
+                    .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                if let Some(bot) = supervisor_id
+                    .as_deref()
+                    .filter(|bot| !bot.is_empty() && *bot != "default")
+                {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("supervisorId".to_owned(), serde_json::json!(bot));
+                    }
+                }
                 r.body = Some(
-                    serde_json::to_vec(request)
+                    serde_json::to_vec(&value)
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+                r.bot_wire_id = Some(
+                    supervisor_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default")
+                        .to_owned(),
                 );
             }
             Self::LaneLifecycle { operation, body } => {
@@ -1863,6 +1945,7 @@ impl MachineClient {
             body: Some(b"{}".to_vec()),
             capability: None,
             bots_capability: None,
+            bot_wire_id: None,
             request_id: None,
             response_limit: REMOTE_DESKTOP_PAIR_MAX_BYTES,
             // The host creates or returns the same record for this device.
@@ -3151,7 +3234,7 @@ impl MachineClient {
         let request: OperationRequest = decode(
             &serde_json::to_vec(&request).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
         )?;
-        let route = request.operation.route()?;
+        let mut route = request.operation.route()?;
         let (host, lease) = service
             .capture_operation(request.host_id.clone(), request.generation)
             .await?;
@@ -3253,6 +3336,29 @@ impl MachineClient {
                 ));
             }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
+        }
+        // D20: serialize `supervisorId` (including `default`) to every `supervisorBotsV1` peer,
+        // and omit it ONLY when the peer lacks `supervisorBotsV1`.
+        if let Some(bot_id) = route.bot_wire_id.as_deref() {
+            if let Some(raw) = route.body.take() {
+                if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    if let Some(obj) = value.as_object_mut() {
+                        if satisfies_capability(
+                            crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY,
+                        ) {
+                            obj.insert("supervisorId".to_owned(), serde_json::json!(bot_id));
+                        } else {
+                            obj.remove("supervisorId");
+                        }
+                    }
+                    route.body = Some(
+                        serde_json::to_vec(&value)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    );
+                } else {
+                    route.body = Some(raw);
+                }
+            }
         }
         let bytes = if matches!(request.operation, Operation::Capabilities) {
             serde_json::to_vec(&caps).expect("caps")

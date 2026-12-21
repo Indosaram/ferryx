@@ -339,6 +339,7 @@ pub(super) async fn read_holder_snapshot(
 ) -> Result<HolderSeen, RequestFailure> {
     let read = Operation::SupervisorRead {
         request: SupervisorReadAction::Snapshot,
+        supervisor_id: Some(crate::hub_runtime::hosted_bot().to_string()),
     };
     let mut snapshot = route
         .link
@@ -389,8 +390,12 @@ fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, 
             .to_holder_host(host)
             .map_err(|code| unmapped(code, host))
     };
+    let bot = Some(crate::hub_runtime::hosted_bot().to_string());
     Ok(match call {
-        HolderCall::Read(request) => Operation::SupervisorRead { request },
+        HolderCall::Read(request) => Operation::SupervisorRead {
+            request,
+            supervisor_id: bot,
+        },
         HolderCall::Converse {
             text,
             mentions,
@@ -407,6 +412,7 @@ fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, 
                 .collect::<Result<Vec<_>, _>>()?;
             Operation::SupervisorConverse {
                 input: json!({ "text": text, "mentions": mentions, "requestId": request_id, "questionId": question_id }),
+                supervisor_id: bot,
             }
         }
         HolderCall::Control(action) => {
@@ -459,11 +465,15 @@ fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, 
             };
             let action = serde_json::to_value(&action)
                 .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?;
-            Operation::SupervisorControl { action }
+            Operation::SupervisorControl {
+                action,
+                supervisor_id: bot,
+            }
         }
         HolderCall::Chat(op) => Operation::SupervisorPeerChat {
             op: serde_json::to_value(&op)
                 .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?,
+            supervisor_id: bot,
         },
         HolderCall::MemorySync(exchange) => Operation::SupervisorPeerMemorySync {
             exchange: serde_json::to_value(&exchange)

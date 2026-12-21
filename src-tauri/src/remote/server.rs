@@ -6546,6 +6546,7 @@ fn gateway_capability_names(
         capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
         capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
+        capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
         // The machine event socket carries a `panel.session` frame for every agent transition.
         capabilities.push(super::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
@@ -6743,6 +6744,12 @@ mod gateway_capability_name_tests {
 
     #[test]
     fn a_view_device_is_never_offered_exec_or_tcp_forward() {
+        assert!(!gateway_capability_names(true, true, false, true, true, true)
+            .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY));
+        assert!(gateway_capability_names(true, true, true, false, false, false)
+            .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY));
+        assert!(!gateway_capability_names(true, false, true, true, true, true)
+            .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY));
         let names = gateway_capability_names(true, true, false, true, false, false);
         assert!(!names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
         assert!(!names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));

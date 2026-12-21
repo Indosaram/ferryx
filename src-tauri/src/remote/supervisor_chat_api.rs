@@ -133,19 +133,33 @@ fn accepted(value: serde_json::Value) -> Response {
         .into_response()
 }
 
-/// Admits the device (a mutating route needs an admitted machine Control device), then runs
-/// `op`. The device is checked before a malformed request is reported, as on every supervisor
-/// route.
+/// Admits the device (a mutating route needs an admitted machine Control device), checks the
+/// requested `supervisorId` against this machine's hosted bot (`SUPERVISOR_NOT_HOSTED` 409),
+/// then runs `op`. Device auth is checked before malformed requests or bot mismatches.
 async fn respond(
     state: &Arc<RemoteGatewayState>,
     headers: &HeaderMap,
     mutation: bool,
+    supervisor_id: Result<Option<String>, ()>,
     op: Result<ChatOp, &'static str>,
 ) -> Response {
     let device = match agent_control_service::http_device_async(state, headers, mutation).await {
         Ok(device) => device,
         Err(response) => return response,
     };
+    let supervisor_id = match supervisor_id {
+        Ok(id) => id,
+        Err(()) => return invalid("supervisorId must be a string"),
+    };
+    if let Err(failure) = crate::hub_runtime::require_hosted_bot_async(
+        Some(state),
+        supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return service_refusal(&failure);
+    }
     let op = match op {
         Ok(op) => op,
         Err(message) => return invalid(message),
@@ -200,24 +214,32 @@ async fn send_turn(dispatch: Arc<dyn DeviceDispatch>, op: ChatOp, turn_wait: Dur
 pub(crate) async fn http_list_threads(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
     query: Result<Query<ThreadListQuery>, QueryRejection>,
 ) -> Response {
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
     let op = query
         .map(|Query(query)| ChatOp::ListThreads { query })
         .map_err(|_| "the query must be [projectBinding][&parentThreadId][&topLevelOnly][&limit]");
-    respond(&state, &headers, false, op).await
+    respond(&state, &headers, false, bot_id, op).await
 }
 
 /// `POST /api/v1/supervisor/chat/threads` with a `CreateThreadInput` body.
 pub(crate) async fn http_create_thread(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    body: Result<Json<CreateThreadInput>, JsonRejection>,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    let op = body
-        .map(|Json(input)| ChatOp::CreateThread { input })
-        .map_err(|_| "the body must be a thread to create");
-    respond(&state, &headers, true, op).await
+    let (bot_id, op) = parse_bot_and_body::<CreateThreadInput>(
+        bot,
+        body,
+        "the body must be a thread to create",
+    );
+    respond(&state, &headers, true, bot_id, op.map(|input| ChatOp::CreateThread { input })).await
 }
 
 /// `GET /api/v1/supervisor/chat/threads/{id}`.
@@ -225,11 +247,17 @@ pub(crate) async fn http_thread_detail(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(thread_id): AxumPath<String>,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
 ) -> Response {
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
     respond(
         &state,
         &headers,
         false,
+        bot_id,
         Ok(ChatOp::ThreadDetail { thread_id }),
     )
     .await
@@ -241,15 +269,25 @@ pub(crate) async fn http_create_child_thread(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(parent_thread_id): AxumPath<String>,
-    body: Result<Json<CreateThreadInput>, JsonRejection>,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    let op = body
-        .map(|Json(input)| ChatOp::CreateChildThread {
+    let (bot_id, op) = parse_bot_and_body::<CreateThreadInput>(
+        bot,
+        body,
+        "the body must be a child thread to create",
+    );
+    respond(
+        &state,
+        &headers,
+        true,
+        bot_id,
+        op.map(|input| ChatOp::CreateChildThread {
             parent_thread_id,
             input,
-        })
-        .map_err(|_| "the body must be a child thread to create");
-    respond(&state, &headers, true, op).await
+        }),
+    )
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -259,6 +297,8 @@ pub(crate) struct EventsQuery {
     since_revision: i64,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    supervisor_id: Option<String>,
 }
 
 /// `GET /api/v1/supervisor/chat/threads/{id}/events?sinceRevision&limit`.
@@ -268,14 +308,18 @@ pub(crate) async fn http_thread_events(
     AxumPath(thread_id): AxumPath<String>,
     query: Result<Query<EventsQuery>, QueryRejection>,
 ) -> Response {
-    let op = query
-        .map(|Query(query)| ChatOp::ThreadEvents {
-            thread_id,
-            since_revision: query.since_revision,
-            limit: query.limit,
-        })
-        .map_err(|_| "the query must be [sinceRevision][&limit]");
-    respond(&state, &headers, false, op).await
+    let (bot_id, op) = match query {
+        Ok(Query(query)) => (
+            Ok(query.supervisor_id),
+            Ok(ChatOp::ThreadEvents {
+                thread_id,
+                since_revision: query.since_revision,
+                limit: query.limit,
+            }),
+        ),
+        Err(_) => (Ok(None), Err("the query must be [sinceRevision][&limit]")),
+    };
+    respond(&state, &headers, false, bot_id, op).await
 }
 
 /// `POST /api/v1/supervisor/chat/threads/{id}/turns` with a `SendTurnInput` body naming its
@@ -284,10 +328,16 @@ pub(crate) async fn http_send_turn(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(thread_id): AxumPath<String>,
-    body: Result<Json<SendTurnInput>, JsonRejection>,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    let op = match body {
-        Ok(Json(input))
+    let (bot_id, parsed) = parse_bot_and_body::<SendTurnInput>(
+        bot,
+        body,
+        "the body must be {prompt, requestId, ...}",
+    );
+    let op = match parsed {
+        Ok(input)
             if input
                 .request_id
                 .as_deref()
@@ -296,9 +346,9 @@ pub(crate) async fn http_send_turn(
             Ok(ChatOp::SendTurn { thread_id, input })
         }
         Ok(_) => Err("a send needs its requestId"),
-        Err(_) => Err("the body must be {prompt, requestId, ...}"),
+        Err(message) => Err(message),
     };
-    respond(&state, &headers, true, op).await
+    respond(&state, &headers, true, bot_id, op).await
 }
 
 /// `GET /api/v1/supervisor/harnesses`: the holder's harness list (env var names and
@@ -306,16 +356,26 @@ pub(crate) async fn http_send_turn(
 pub(crate) async fn http_list_harnesses(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
 ) -> Response {
-    respond(&state, &headers, false, Ok(ChatOp::ListHarnesses {})).await
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
+    respond(&state, &headers, false, bot_id, Ok(ChatOp::ListHarnesses {})).await
 }
 
 /// `GET /api/v1/supervisor/harnesses/discover`: the harness CLIs found on the holder.
 pub(crate) async fn http_discover_harnesses(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
 ) -> Response {
-    respond(&state, &headers, false, Ok(ChatOp::DiscoverHarnesses {})).await
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
+    respond(&state, &headers, false, bot_id, Ok(ChatOp::DiscoverHarnesses {})).await
 }
 
 #[derive(serde::Deserialize)]
@@ -325,6 +385,8 @@ pub(crate) struct RuntimeStampsQuery {
     thread_id: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    supervisor_id: Option<String>,
 }
 
 /// `GET /api/v1/supervisor/runtime-stamps?threadId&limit`.
@@ -333,37 +395,49 @@ pub(crate) async fn http_runtime_stamps(
     headers: HeaderMap,
     query: Result<Query<RuntimeStampsQuery>, QueryRejection>,
 ) -> Response {
-    let op = query
-        .map(|Query(query)| ChatOp::RuntimeStamps {
-            thread_id: query.thread_id,
-            limit: query.limit,
-        })
-        .map_err(|_| "the query must be [threadId][&limit]");
-    respond(&state, &headers, false, op).await
+    let (bot_id, op) = match query {
+        Ok(Query(query)) => (
+            Ok(query.supervisor_id),
+            Ok(ChatOp::RuntimeStamps {
+                thread_id: query.thread_id,
+                limit: query.limit,
+            }),
+        ),
+        Err(_) => (Ok(None), Err("the query must be [threadId][&limit]")),
+    };
+    respond(&state, &headers, false, bot_id, op).await
 }
 
 /// `GET /api/v1/supervisor/memories?scope&projectBinding&threadId&q&sinceRevision&includeDeleted&limit`.
 pub(crate) async fn http_query_memories(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
     query: Result<Query<MemoryQuery>, QueryRejection>,
 ) -> Response {
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
     let op = query
         .map(|Query(query)| ChatOp::QueryMemories { query })
         .map_err(|_| "the query must be a memory filter");
-    respond(&state, &headers, false, op).await
+    respond(&state, &headers, false, bot_id, op).await
 }
 
 /// `POST /api/v1/supervisor/memories` with a `PutMemoryInput` body.
 pub(crate) async fn http_put_memory(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    body: Result<Json<PutMemoryInput>, JsonRejection>,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    let op = body
-        .map(|Json(input)| ChatOp::PutMemory { input })
-        .map_err(|_| "the body must be {scope, content, ...}");
-    respond(&state, &headers, true, op).await
+    let (bot_id, op) = parse_bot_and_body::<PutMemoryInput>(
+        bot,
+        body,
+        "the body must be {scope, content, ...}",
+    );
+    respond(&state, &headers, true, bot_id, op.map(|input| ChatOp::PutMemory { input })).await
 }
 
 /// `DELETE /api/v1/supervisor/memories/{id}`.
@@ -371,11 +445,17 @@ pub(crate) async fn http_forget_memory(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(memory_id): AxumPath<String>,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
 ) -> Response {
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
     respond(
         &state,
         &headers,
         true,
+        bot_id,
         Ok(ChatOp::ForgetMemory { memory_id }),
     )
     .await
@@ -385,8 +465,13 @@ pub(crate) async fn http_forget_memory(
 pub(crate) async fn http_outbox_list(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
 ) -> Response {
-    respond(&state, &headers, false, Ok(ChatOp::OutboxList {})).await
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
+    respond(&state, &headers, false, bot_id, Ok(ChatOp::OutboxList {})).await
 }
 
 /// `DELETE /api/v1/supervisor/chat/outbox/{requestId}`.
@@ -394,14 +479,42 @@ pub(crate) async fn http_outbox_discard(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(request_id): AxumPath<String>,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
 ) -> Response {
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
     respond(
         &state,
         &headers,
         true,
+        bot_id,
         Ok(ChatOp::OutboxDiscard { request_id }),
     )
     .await
+}
+
+fn parse_bot_and_body<T: serde::de::DeserializeOwned>(
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
+    err_msg: &'static str,
+) -> (Result<Option<String>, ()>, Result<T, &'static str>) {
+    let query_bot = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
+    let mut value = match body {
+        Ok(Json(v)) => v,
+        Err(_) => return (query_bot, Err(err_msg)),
+    };
+    let body_bot = super::supervisor_api::extract_supervisor_id_opt(&mut value);
+    let combined = match (query_bot, body_bot) {
+        (Ok(q), Ok(b)) => Ok(q.or(b)),
+        _ => Err(()),
+    };
+    let parsed = serde_json::from_value::<T>(value).map_err(|_| err_msg);
+    (combined, parsed)
 }
 
 #[cfg(test)]

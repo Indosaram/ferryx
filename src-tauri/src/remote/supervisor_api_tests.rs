@@ -2036,3 +2036,117 @@ async fn a_peer_stop_on_the_holder_runs_locally_and_is_audited_under_the_caller_
     );
     gateway.stop().await;
 }
+
+#[tokio::test]
+async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    let ops = ferryx_hub::supervisor_home::SupervisorId::parse("ops").unwrap();
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(
+        crate::hub_runtime::HostedBot::Bot(work),
+    ));
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
+        &ops,
+        Some(crate::remote::protocol::SupervisorBotHolder {
+            holder_machine_id: "mach-ops".into(),
+            holder_label: Some("Ops Box".into()),
+            fence: 7,
+            expires_in_secs: 60,
+        }),
+    );
+
+    let gateway = Gateway::start().await;
+    let token = gateway.authorized_machine_token();
+    let peer_token = gateway.machine_peer_token("mach-standby");
+
+    let (status, _, snap) = gateway.get("/api/v1/supervisor", &token).await;
+    assert_eq!(status, 200, "{snap}");
+    for path in [
+        "/api/v1/supervisor?supervisorId=ops",
+        "/api/v1/supervisor?supervisorId=default",
+        "/api/v1/supervisor/panel?supervisorId=ops",
+        "/api/v1/supervisor/prs?supervisorId=ops",
+        "/api/v1/supervisor/setup?supervisorId=ops",
+        "/api/v1/supervisor/conversation?projectId=p1&supervisorId=ops",
+        "/api/v1/supervisor/transcript?supervisorId=ops",
+        "/api/v1/supervisor/memory?supervisorId=ops",
+    ] {
+        let (status, _, body) = gateway.get(path, &token).await;
+        assert_eq!(status, 409, "{path}: {body}");
+        assert_eq!(
+            body["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED,
+            "{path}"
+        );
+        if path.contains("supervisorId=ops") {
+            assert_eq!(body["error"]["details"]["holderMachineId"], "mach-ops");
+            assert_eq!(body["error"]["details"]["holderLabel"], "Ops Box");
+        }
+    }
+
+    for (path, body) in [
+        (
+            "/api/v1/supervisor/pause",
+            r#"{"paused":true,"supervisorId":"ops"}"#,
+        ),
+        ("/api/v1/supervisor/start?supervisorId=ops", ""),
+        (
+            "/api/v1/supervisor/memory",
+            r#"{"requestId":"r1","goalId":"g1","expectedRevision":0,"action":"teach","payload":{"fact":"x"},"supervisorId":"ops"}"#,
+        ),
+        (
+            "/api/v1/supervisor/request",
+            r#"{"requestId":"r1","goalId":"g1","expectedRevision":0,"action":"pause","payload":{},"supervisorId":"default"}"#,
+        ),
+        (
+            "/api/v1/supervisor/converse",
+            r#"{"text":"hi","mentions":[],"requestId":"r1","supervisorId":"ops"}"#,
+        ),
+    ] {
+        let (status, _, answer) = gateway.post_to(path, &token, body).await;
+        assert_eq!(status, 409, "{path} {body}: {answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED,
+            "{path}"
+        );
+    }
+
+    for (path, body) in [
+        (PEER_READ, r#"{"view":"snapshot"}"#),
+        (PEER_READ, r#"{"view":"snapshot","supervisorId":"ops"}"#),
+        (
+            PEER_CONVERSE,
+            r#"{"text":"hi","mentions":[],"requestId":"r1","supervisorId":"ops"}"#,
+        ),
+        (PEER_CONTROL, r#"{"action":"globalPause","paused":true}"#),
+        (
+            PEER_CONTROL,
+            r#"{"action":"globalPause","paused":true,"supervisorId":"ops"}"#,
+        ),
+    ] {
+        let (status, _, answer) = gateway.post_to(path, &peer_token, body).await;
+        assert_eq!(status, 409, "{path} {body}: {answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED,
+            "{path}"
+        );
+        if body.contains(r#""ops""#) {
+            assert_eq!(answer["error"]["details"]["holderMachineId"], "mach-ops");
+            assert_eq!(answer["error"]["details"]["holderLabel"], "Ops Box");
+        }
+    }
+    let (status, _, ok_peer) = gateway
+        .post_to(
+            PEER_READ,
+            &peer_token,
+            r#"{"view":"snapshot","supervisorId":"work"}"#,
+        )
+        .await;
+    assert_eq!(status, 200, "{ok_peer}");
+
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(&ops, None);
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+    gateway.stop().await;
+}

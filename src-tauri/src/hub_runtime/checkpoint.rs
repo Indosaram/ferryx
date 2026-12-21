@@ -235,6 +235,11 @@ pub(super) async fn adopt_send(
                 holder.label.as_deref(),
             ));
         };
+        let mut envelope = envelope;
+        if let Some(obj) = envelope.as_object_mut() {
+            obj.entry("supervisorId".to_owned())
+                .or_insert_with(|| Value::String(hosted_bot().as_str().to_owned()));
+        }
         return holder_link::LINK
             .forward(
                 &holder,

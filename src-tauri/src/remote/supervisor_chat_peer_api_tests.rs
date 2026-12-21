@@ -239,9 +239,8 @@ async fn a_malformed_body_or_a_per_machine_op_is_400() {
     for body in [
         "not json",
         r#"{"op":"explode"}"#,
-        r#"{"op":"queryMemories"}"#,
-        r#"{"op":"forgetMemory","memoryId":"m-1"}"#,
         r#"{"op":"outboxList"}"#,
+        r#"{"op":"outboxDiscard","requestId":"req-1"}"#,
     ] {
         answers.push((body, gateway.post(&token, body).await));
     }
@@ -264,6 +263,85 @@ impl ChatBackend for Recording {
         self.0.lock().unwrap().push((op.name().to_owned(), caller));
         Ok(json!({ "ran": op.name() }))
     }
+}
+
+#[tokio::test]
+async fn peer_chat_accepts_memory_ops_for_hosted_bot_and_refuses_foreign_bot_409() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    let ops = ferryx_hub::supervisor_home::SupervisorId::parse("ops").unwrap();
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(
+        crate::hub_runtime::HostedBot::Bot(work),
+    ));
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
+        &ops,
+        Some(crate::remote::protocol::SupervisorBotHolder {
+            holder_machine_id: "mach-ops".into(),
+            holder_label: Some("Ops Box".into()),
+            fence: 5,
+            expires_in_secs: 60,
+        }),
+    );
+
+    let gateway = Gateway::start().await;
+    serve_test_hub().await;
+    let token = gateway.machine_peer_token("mach-standby");
+
+    // Memory ops for the addressed hosted bot (`work`) run through `/peer/chat` (D18).
+    let (status, _, listed) = gateway
+        .post(&token, r#"{"op":"queryMemories","supervisorId":"work"}"#)
+        .await;
+    assert_eq!(status, 200, "{listed}");
+    let (status, _, stored) = gateway
+        .post(
+            &token,
+            r#"{"op":"putMemory","supervisorId":"work","input":{"scope":"global","content":"remember this"}}"#,
+        )
+        .await;
+    assert_eq!(status, 200, "{stored}");
+    let memory_id = stored["memory"]["id"].as_str().unwrap().to_owned();
+    let (status, _, forgotten) = gateway
+        .post(
+            &token,
+            &json!({"op":"forgetMemory","supervisorId":"work","memoryId":memory_id}).to_string(),
+        )
+        .await;
+    assert_eq!(status, 200, "{forgotten}");
+
+    // Outbox ops are still refused on `/peer/chat` for the hosted bot.
+    let (status, _, outbox_refusal) = gateway
+        .post(&token, r#"{"op":"outboxList","supervisorId":"work"}"#)
+        .await;
+    assert_eq!(status, 400, "{outbox_refusal}");
+    assert_eq!(outbox_refusal["error"]["code"], "INVALID_REQUEST");
+
+    // Omitted `supervisorId` on peer routes addresses `"default"` -> refused 409 SUPERVISOR_NOT_HOSTED
+    // when machine hosts `work`.
+    let (status, _, default_omitted) = gateway
+        .post(&token, r#"{"op":"queryMemories"}"#)
+        .await;
+    assert_eq!(status, 409, "{default_omitted}");
+    assert_eq!(
+        default_omitted["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
+
+    // Foreign bot (`ops`) returns 409 SUPERVISOR_NOT_HOSTED with preserved holder details.
+    let (status, _, foreign) = gateway
+        .post(&token, r#"{"op":"queryMemories","supervisorId":"ops"}"#)
+        .await;
+    assert_eq!(status, 409, "{foreign}");
+    assert_eq!(
+        foreign["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
+    assert_eq!(foreign["error"]["details"]["holderMachineId"], "mach-ops");
+    assert_eq!(foreign["error"]["details"]["holderLabel"], "Ops Box");
+
+    crate::hub_runtime::chat_dispatch::use_test_stores(None);
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(&ops, None);
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+    gateway.stop().await;
 }
 
 #[tokio::test]

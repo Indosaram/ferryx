@@ -566,6 +566,11 @@ pub(super) async fn forward_lane_lifecycle_with(
     body: Value,
 ) -> Result<(u16, Value), ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::RequestFailure;
+    let mut body = body;
+    if let Some(obj) = body.as_object_mut() {
+        obj.entry("supervisorId".to_owned())
+            .or_insert_with(|| Value::String(super::hosted_bot().as_str().to_owned()));
+    }
     let envelope = link
         .forward(
             holder,
