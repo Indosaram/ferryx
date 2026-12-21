@@ -207,8 +207,9 @@ describe("BadgeConsistency trace", () => {
   });
 
   it("records the pre-queue write path, whose older IPC finishing last leaves a stale Dock", async () => {
-    const h = new Harness();
-    // App.tsx before createBadgeWriteQueue: every change sent its own IPC at once.
+    const h = new Harness(false);
+    // App.tsx before createBadgeWriteQueue, on a backend before BadgeWriteOrder: every change sent
+    // its own IPC at once and the last one to finish won.
     const effect = (count: number) => {
       h.record("push", { window: h.leader, count });
       void h.send(h.leader, count);
