@@ -89,6 +89,9 @@ describe("McpSection", () => {
 
     expect(await screen.findByText("Off")).toBeTruthy();
     const toggle = screen.getByRole("switch", { name: "Enable built-in MCP server" });
+    await waitFor(() => {
+      expect(toggle).not.toBeDisabled();
+    });
     expect(toggle.getAttribute("aria-checked")).toBe("false");
 
     fireEvent.click(toggle);
