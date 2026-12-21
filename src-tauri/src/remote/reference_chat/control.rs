@@ -2799,7 +2799,7 @@ mod tests {
             )
             .await
             .expect("maho composer");
-        let models = caps.models.expect("maho models");
+        let models = caps.models.as_ref().expect("maho models");
         assert_eq!(models.choices.len(), 2200);
         assert!(
             models.choices.iter().all(|c| c.efforts.is_empty()),
