@@ -194,8 +194,9 @@ describe("RemoteDesktopHostSection microphone", () => {
       },
     );
     render(<RemoteDesktopHostSection />);
+    const install = await screen.findByRole("button", { name: "Install" });
     await act(async () => {
-      fireEvent.click(await screen.findByRole("button", { name: "Install" }));
+      fireEvent.click(install);
     });
     const alert = await screen.findByTestId("rd-host-mic-error");
     expect(alert).toHaveAttribute("data-code", "MIC_INSTALL_CANCELLED");

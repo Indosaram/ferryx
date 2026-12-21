@@ -34,8 +34,8 @@ use ferryx_rd_host::mic_hub::MicMixerHub;
 use ferryx_rd_host::worker_control::{
     WorkerControlClient, WorkerControlEndpoint, WorkerControlStatus,
 };
-use ferryx_rd_proto::MicSinkState;
 use ferryx_rd_host::{HostConfig, HostServer, PairingRecord, PairingStore};
+use ferryx_rd_proto::MicSinkState;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -1894,8 +1894,14 @@ mod tests {
         let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
         let state = host.state();
         assert!(state.enabled && state.allow_input && state.allow_clipboard);
-        assert!(!state.allow_microphone, "the microphone grant is off by default");
-        assert!(state.mic.is_some(), "this daemon reports its virtual microphone");
+        assert!(
+            !state.allow_microphone,
+            "the microphone grant is off by default"
+        );
+        assert!(
+            state.mic.is_some(),
+            "this daemon reports its virtual microphone"
+        );
 
         let store = PairingStore::new(dir.path().join(PAIRINGS_FILE));
         let record = pairing_for_device(&store, "device-a", "Laptop").expect("pair");
@@ -1971,14 +1977,20 @@ mod tests {
 
         // The GUI installed the driver: a refresh shows it without restarting anything.
         installed.store(MicSinkState::Ready as u8, Ordering::SeqCst);
-        assert_eq!(host.state().mic.expect("mic").sink, RdHostMicSink::NotInstalled);
+        assert_eq!(
+            host.state().mic.expect("mic").sink,
+            RdHostMicSink::NotInstalled
+        );
         let refreshed = host.refresh_mic();
         assert_eq!(refreshed.mic.expect("mic").sink, RdHostMicSink::Ready);
         assert_eq!(next_mic_event()["activeGuests"], serde_json::json!([]));
 
         let mut guest = host.mic_hub.join("Laptop");
         guest.set_active(true);
-        assert_eq!(next_mic_event()["activeGuests"], serde_json::json!(["Laptop"]));
+        assert_eq!(
+            next_mic_event()["activeGuests"],
+            serde_json::json!(["Laptop"])
+        );
         assert_eq!(
             host.state().mic.expect("mic").active_guests,
             vec!["Laptop".to_owned()]

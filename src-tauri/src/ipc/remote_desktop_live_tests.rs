@@ -388,7 +388,9 @@ fn remote_desktop_session_streams_frames_end_to_end() {
         "gateway kept serving for the whole session"
     );
     server.abort();
-    let stopped = host.set(false, true, true, false).expect("disable the host");
+    let stopped = host
+        .set(false, true, true, false)
+        .expect("disable the host");
     assert!(!stopped.running && stopped.sessions.is_empty());
 
     println!(

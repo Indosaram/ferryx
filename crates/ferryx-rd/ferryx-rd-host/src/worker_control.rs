@@ -783,10 +783,7 @@ mod tests {
         assert!(status.allow_input && status.allow_clipboard);
         assert!(!status.allow_microphone, "the microphone starts ungranted");
         let mic = status.mic.expect("mic status");
-        assert_eq!(
-            mic.sink,
-            ferryx_rd_proto::MicSinkState::NotInstalled as u8
-        );
+        assert_eq!(mic.sink, ferryx_rd_proto::MicSinkState::NotInstalled as u8);
         assert!(mic.active_guests.is_empty());
 
         let updated = WorkerControlClient::set_policy(&endpoint, false, true, true, false)
@@ -798,10 +795,7 @@ mod tests {
         assert!(allow_clipboard.load(Ordering::SeqCst));
         assert!(allow_microphone.load(Ordering::SeqCst));
 
-        installed.store(
-            ferryx_rd_proto::MicSinkState::Ready as u8,
-            Ordering::SeqCst,
-        );
+        installed.store(ferryx_rd_proto::MicSinkState::Ready as u8, Ordering::SeqCst);
         let refreshed = WorkerControlClient::refresh_mic(&endpoint).expect("refresh_mic");
         assert_eq!(
             refreshed.mic.expect("mic status").sink,

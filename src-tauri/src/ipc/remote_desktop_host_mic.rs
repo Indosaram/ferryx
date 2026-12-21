@@ -128,9 +128,10 @@ pub fn run(action: MicDriverAction, resource_dir: &Path) -> Result<(), MicInstal
         MicPlatform::Driver => {}
     }
     let package = match action {
-        MicDriverAction::Install => Some(bundled_package(resource_dir).ok_or_else(|| {
-            MicInstallError::PackageMissing(MISSING_PACKAGE_NOTICE.into())
-        })?),
+        MicDriverAction::Install => Some(
+            bundled_package(resource_dir)
+                .ok_or_else(|| MicInstallError::PackageMissing(MISSING_PACKAGE_NOTICE.into()))?,
+        ),
         MicDriverAction::Uninstall => None,
     };
     elevated::run(action, resource_dir, package.as_deref())
@@ -211,7 +212,7 @@ mod elevated {
         info.lpFile = file.as_ptr();
         info.lpParameters = parameters.as_ptr();
         info.nShow = 0; // SW_HIDE: the helper prints nothing the owner needs to see.
-        // SAFETY: every string is NUL-terminated and outlives the call; `info` is initialised.
+                        // SAFETY: every string is NUL-terminated and outlives the call; `info` is initialised.
         if unsafe { ShellExecuteExW(&mut info) } == 0 {
             // SAFETY: reads the calling thread's last-error value.
             let code = unsafe { GetLastError() };
@@ -252,7 +253,10 @@ mod elevated {
     mod tests {
         #[test]
         fn rd_mic_installer_quotes_paths_for_the_command_line() {
-            assert_eq!(super::quote(r"C:\Program Files\x.inf"), r#""C:\Program Files\x.inf""#);
+            assert_eq!(
+                super::quote(r"C:\Program Files\x.inf"),
+                r#""C:\Program Files\x.inf""#
+            );
             assert_eq!(super::quote(r"C:\dir\"), r#""C:\dir\\""#);
             assert_eq!(super::quote(r#"a"b"#), r#""a\"b""#);
         }
@@ -324,7 +328,9 @@ mod elevated {
                     MicInstallError::PackageMissing(super::MISSING_PACKAGE_NOTICE.into())
                 })?;
                 verify_signature(driver)?;
-                command.arg(resource_dir.join(MACOS_INSTALL_SCRIPT)).arg(driver);
+                command
+                    .arg(resource_dir.join(MACOS_INSTALL_SCRIPT))
+                    .arg(driver);
             }
             MicDriverAction::Uninstall => {
                 command.arg(resource_dir.join(MACOS_UNINSTALL_SCRIPT));
@@ -420,7 +426,10 @@ mod tests {
             MACOS_UNINSTALL_SCRIPT,
             WINDOWS_INF,
         ] {
-            assert!(Path::new(path).is_relative() && !path.contains(".."), "{path}");
+            assert!(
+                Path::new(path).is_relative() && !path.contains(".."),
+                "{path}"
+            );
         }
     }
 
@@ -428,9 +437,7 @@ mod tests {
     #[test]
     fn rd_mic_installer_maps_a_dismissed_prompt_to_cancelled() {
         assert_eq!(
-            elevated::classify_osascript_failure(
-                "0:120: execution error: User canceled. (-128)\n"
-            ),
+            elevated::classify_osascript_failure("0:120: execution error: User canceled. (-128)\n"),
             MicInstallError::Cancelled
         );
         assert_eq!(

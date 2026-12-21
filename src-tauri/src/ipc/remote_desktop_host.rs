@@ -140,10 +140,9 @@ pub async fn cmd_rd_host_mic_driver<R: Runtime>(
         )
     })?;
     let blocking_resources = resources.clone();
-    let outcome = crate::ipc::run_blocking(move || {
-        Ok(mic_installer::run(action, &blocking_resources))
-    })
-    .await?;
+    let outcome =
+        crate::ipc::run_blocking(move || Ok(mic_installer::run(action, &blocking_resources)))
+            .await?;
     // Probe again even after a failure: an update can fail after the old driver went away.
     let state = state_from(
         daemon
@@ -213,7 +212,10 @@ pub async fn follow_mic_guests<R: Runtime>(
     })
     .await
     {
-        tracing::warn!("updating the tray microphone line failed: {}", error.message);
+        tracing::warn!(
+            "updating the tray microphone line failed: {}",
+            error.message
+        );
     }
     for guest in started {
         let notify_app = app.clone();
@@ -341,9 +343,11 @@ mod tests {
             let state: RdHostState = serde_json::from_value(value.clone()).expect(name);
             assert_eq!(serde_json::to_value(&state).expect(name), value, "{name}");
         }
-        assert!(!serde_json::from_value::<RdHostState>(fixtures["grantOff"].clone())
-            .unwrap()
-            .allow_microphone);
+        assert!(
+            !serde_json::from_value::<RdHostState>(fixtures["grantOff"].clone())
+                .unwrap()
+                .allow_microphone
+        );
         let cancelled = ferryx_rd_host::virtual_mic::MicInstallError::Cancelled;
         assert_eq!(fixtures["installError"]["code"], cancelled.code());
         assert_eq!(fixtures["installError"]["message"], cancelled.to_string());

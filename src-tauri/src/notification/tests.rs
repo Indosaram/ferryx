@@ -247,7 +247,10 @@ fn remote_microphone_notification_names_the_guest() {
         ..Default::default()
     });
     assert_eq!(content.title, "Microphone in use");
-    assert_eq!(content.body, "MacBook Air is talking into Ferryx Microphone");
+    assert_eq!(
+        content.body,
+        "MacBook Air is talking into Ferryx Microphone"
+    );
     assert_eq!(
         serde_json::to_value(NotificationSource::RemoteMicrophone).unwrap(),
         serde_json::json!("remoteMicrophone")

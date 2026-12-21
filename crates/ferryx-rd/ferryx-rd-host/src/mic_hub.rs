@@ -874,9 +874,7 @@ mod tests {
         let probe_state = Arc::clone(&installed);
         let hub = MicMixerHub::new(
             Arc::new(|| -> Box<dyn VirtualMicSink> { unreachable!("no guest is active") }),
-            Arc::new(move || {
-                MicSinkState::try_from(probe_state.load(Ordering::SeqCst)).unwrap()
-            }),
+            Arc::new(move || MicSinkState::try_from(probe_state.load(Ordering::SeqCst)).unwrap()),
         );
         assert_eq!(hub.sink_state(), MicSinkState::NotInstalled);
         installed.store(MicSinkState::Ready as u8, Ordering::SeqCst);

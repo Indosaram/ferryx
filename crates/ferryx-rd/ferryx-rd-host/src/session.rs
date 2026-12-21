@@ -6225,13 +6225,13 @@ impl HostServer {
                         guest_guard = Some(guard);
                         display_lease = Some(self.display_modes.join());
                         guest_commands = Some(commands);
-                        active_guest = Some(guest);
-                        state = SessionState::Authenticated;
                         if peer_caps.contains(Capabilities::MIC_UPLINK)
                             && host_caps.contains(Capabilities::MIC_UPLINK)
                         {
                             mic = Some(self.mic_hub.join(guest.name.clone()));
                         }
+                        active_guest = Some(guest);
+                        state = SessionState::Authenticated;
                         if peer_caps.contains(Capabilities::PAIRING_TRUST) {
                             let (media_tx, media_rx) =
                                 mpsc::sync_channel(SESSION_MEDIA_QUEUE_DEPTH);
