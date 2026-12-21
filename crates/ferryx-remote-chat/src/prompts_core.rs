@@ -693,6 +693,11 @@ pub struct ReferenceOccurrenceLedger {
 }
 
 impl ReferenceOccurrenceLedger {
+    /// The card the ledger still counts as waiting on `session`.
+    pub fn showing(&self, session: &str) -> Option<&str> {
+        self.panes.get(session)?.showing.as_deref()
+    }
+
     pub fn pane(&mut self, session: &str) -> &mut ReferencePaneOccurrences {
         if !self.panes.contains_key(session) {
             self.order.push_back(session.to_string());

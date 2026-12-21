@@ -13,6 +13,8 @@ use super::input::{
     ReferenceInputWriter, RefusalCode, SettleOnDrop, REFERENCE_CALLER_GONE_MESSAGE,
     REFERENCE_REQUEST_CONFLICT_MESSAGE, REFERENCE_REQUEST_IN_FLIGHT_MESSAGE,
 };
+use super::prompt_omo::REFERENCE_OMO_OPEN_FORM_KEY;
+use super::prompt_pi::{parse_pi_prompt_after_moves, pi_prompt_content_id};
 use super::types::{
     reference_draft_key, ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswerPayload,
     ReferenceScreenSnapshot, ReferenceTargetRef, REFERENCE_OUTCOME_UNKNOWN_CODE,
@@ -992,7 +994,7 @@ impl ReferenceInputWriter for DispatchTrackingWriter<'_> {
         session_id: &'a str,
         data: &'a [u8],
     ) -> BoxFuture<'a, Result<(), String>> {
-        self.dispatched.store(true, AtomicOrdering::SeqCst);
+        self.dispatched.store(true, Ordering::SeqCst);
         self.inner.write(session_id, data)
     }
 }
@@ -1058,8 +1060,14 @@ fn typed_after_open(outcome: ReferenceInputOutcome) -> ReferenceInputOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    use super::super::prompt_claude::parse_claude_prompt;
+    use super::super::prompt_omo::omo_form_is_trusted;
+    use super::super::prompt_omp::{detect_omp_prompt_card, remember_omp_prompt};
+    use super::super::types::{ReferencePromptAnswer, ReferencePromptKind};
 
     use tokio::sync::oneshot;
     use tokio::sync::Mutex as AsyncMutex;
@@ -2371,12 +2379,7 @@ mod tests {
 
     /// The card the ledger still counts as waiting on `session`.
     fn awaiting(ledger: &Mutex<ReferenceOccurrenceLedger>, session: &str) -> Option<String> {
-        ledger
-            .lock()
-            .unwrap()
-            .panes
-            .get(session)
-            .and_then(|pane| pane.showing.clone())
+        ledger.lock().unwrap().showing(session).map(str::to_string)
     }
 
     fn miss(ledger: &Mutex<ReferenceOccurrenceLedger>, session: &str, revision: &str) {
