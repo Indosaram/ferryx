@@ -75,7 +75,7 @@ import {
   type StructuredPermissionMode,
 } from "../lib/structuredChatTypes";
 import { ChatDensityProvider } from "./chat/ChatDensityContext";
-import { MobileSessionSwitcherSheet, sessionRowLabels } from "./chat/MobileSessionSwitcherSheet";
+import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
 import { agentDisplayNameForType } from "../lib/agentTitle";
 import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
@@ -8418,16 +8418,13 @@ export const RemoteHostConnection: React.FC<{
     (model.context.worktreePath ?? "").split(/[\\/]/).filter(Boolean).pop() ??
     null;
   const agentTitle = activeTerminalTab?.agentType ? activeTerminalTab.label : null;
-  const sessionSheetLabels = sessionRowLabels(sessionSheetTabs, model.context.worktreeLabel);
-  const activeSessionSheetIdx = activeSessionSheetId
-    ? sessionSheetTabs.findIndex((tab) => tab.id === activeSessionSheetId)
-    : -1;
-  const activeSessionLabel =
-    activeSessionSheetIdx >= 0 ? (sessionSheetLabels[activeSessionSheetIdx] ?? null) : null;
+  /* The header names the checkout, never a pane's own title: a plain shell titles itself with
+     user@host:path (a local path the phone must not show) and an agent often titles its pane with
+     the repo name. Which session is open is the Sessions sheet's job. */
   const mobileTitle =
     chatStructuredMode
       ? (agentDisplayNameForType(activeStructuredProvider) ?? activeStructuredProvider)
-      : activeSessionLabel ?? agentTitle ?? checkoutName ?? model.context.workspaceId ?? "Ferryx";
+      : checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
   const mobileContextLabel = checkoutName ?? contextName(model.context);
   const mobileAgentType = chatStructuredMode ? activeStructuredProvider : (activeTerminalTab?.agentType ?? null);
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
