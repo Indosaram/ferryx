@@ -153,7 +153,7 @@ EnqueueWithdraw(p) ==
     /\ chain' = [chain EXCEPT ![p] = Append(@, [k |-> "W", n |-> sent[p], s |-> 0])]
     /\ UNCHANGED <<sent, nextSeq, ops>>
 
-ExemptIfOwed(e) == IF e.owed = "owed" THEN [e EXCEPT !.owed = "exempt", !.s = 0] ELSE e
+ExemptIfOwed(e) == IF e.owed = "owed" THEN NoEdge ELSE e
 
 ----------------------------------------------------------------------------
 \* Environment
@@ -179,18 +179,21 @@ Frame(p, g, sup) ==
        ELSE UNCHANGED <<sent, chain, nextSeq, ops>>
     /\ edge' = [edge EXCEPT ![p] =
            IF fires
-           THEN [owed |-> IF gate THEN "owed" ELSE "exempt",
-                 s |-> IF immediate THEN nextSeq ELSE 0,
-                 n |-> IF immediate THEN 1 ELSE 0,
-                 cov |-> bellSup]
+           THEN IF gate
+                THEN [owed |-> "owed",
+                      s |-> IF immediate THEN nextSeq ELSE 0,
+                      n |-> IF immediate THEN 1 ELSE 0,
+                      cov |-> FALSE]
+                ELSE NoEdge
            \* Leaving attention, or any non-unread frame cancelling the settle timer, retires
            \* the pending banner (the settle-window exception of NoMissedEdge).
            ELSE IF left \/ (g # "unread" /\ timer[p]) THEN ExemptIfOwed(@)
            ELSE @]
+    /\ dupFlag' = dupFlag \/ (bellSup /\ (immediate \/ arm))
     /\ sameGroupFlag' = sameGroupFlag \/ (prev = g /\ (immediate \/ arm))
     /\ suppressedFlag' = suppressedFlag \/ (sup /\ (immediate \/ arm))
     /\ focusFlag' = focusFlag \/ ((immediate \/ arm) /\ Focused(p))
-    /\ UNCHANGED <<focusedWin, bellAge, lastSub, lastWd, visible, slots, lock, dupFlag,
+    /\ UNCHANGED <<focusedWin, bellAge, lastSub, lastWd, visible, slots, lock,
                    badClose>>
 
 \* handleTerminalBell. A throttled or suppressed bell changes nothing, so it is a stutter.
@@ -316,7 +319,7 @@ Show(o) ==
        /\ lock' = IF DeliveryLock THEN 0 ELSE lock
        /\ visible' = IF shown THEN [visible EXCEPT ![o.p] = @ \cup {o.s}] ELSE visible
        /\ edge' = IF shown /\ edge[o.p].owed = "owed" /\ edge[o.p].s # 0 /\ o.s >= edge[o.p].s
-                  THEN [edge EXCEPT ![o.p].owed = "shown", ![o.p].s = 0]
+                  THEN [edge EXCEPT ![o.p] = IF ~timer[o.p] THEN NoEdge ELSE [@ EXCEPT !.owed = "shown", !.s = 0]]
                   ELSE edge
     /\ UNCHANGED <<focusedWin, grp, bellAge, complAge, timer, sent, chain, nextSeq, lastSub,
                    lastWd, dupFlag, focusFlag, sameGroupFlag, suppressedFlag, badClose>>
