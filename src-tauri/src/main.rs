@@ -48,6 +48,9 @@ fn main() {
         Some(ferryx_lib::cli::run_window::RUN_SUBCOMMAND) => {
             std::process::exit(ferryx_lib::cli::run_window::run_window_cli(&args))
         }
+        Some(ferryx_lib::cli::MCP_SUBCOMMAND) => {
+            std::process::exit(ferryx_lib::cli::run_mcp_cli(&args))
+        }
         _ => {}
     }
     // The remote desktop host used to be its own binary, which meant its own

@@ -31,6 +31,7 @@ pub mod ipc;
 pub mod linux_file_drop;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos_file_drop;
+pub mod mcp;
 pub mod mhc_install;
 pub mod native_terminal;
 pub mod notification;
@@ -2497,6 +2498,15 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 remote_mgr.set_browser_backend(Arc::clone(&in_process_backend_setup)
                     as Arc<dyn crate::remote::browser_backend::RemoteBrowserBackend>);
             }
+            let mcp_config_path = crate::ipc::mcp::resolve_gui_mcp_config_path(app.handle());
+            let mcp_backend = Arc::new(crate::ipc::mcp::TauriMcpBackend::new(
+                app.handle().clone(),
+                app.state::<Arc<DaemonClient>>().inner().clone(),
+                app.state::<WorkspaceRegistry>().inner().clone(),
+                Arc::clone(&browser_cli_manager),
+            ));
+            let mcp_manager = crate::mcp::McpManager::new(mcp_config_path, mcp_backend);
+            app.manage(mcp_manager);
             Ok(())
         })
         // Rust-side plugins only. The frontend uses rorca's own typed commands,
@@ -2607,6 +2617,12 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::summary::cmd_summary_set_enabled,
         crate::ipc::agent_history::cmd_agent_history_index_status,
         crate::ipc::agent_history::cmd_agent_history_index_rebuild,
+        crate::ipc::mcp::cmd_mcp_status,
+        crate::ipc::mcp::cmd_mcp_set_enabled,
+        crate::ipc::mcp::cmd_mcp_rotate_token,
+        crate::ipc::mcp::cmd_mcp_get_client_snippets,
+        crate::ipc::mcp::cmd_mcp_audit_list,
+        crate::ipc::mcp::cmd_mcp_audit_clear,
         crate::attribution::cmd_attribution_why,
         crate::ipc::account::cmd_account_enrollment_status,
         crate::ipc::account::cmd_account_enroll_this_machine,
