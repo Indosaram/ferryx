@@ -154,7 +154,7 @@ export function GitWritePhaseNotice({
           type="button"
           onClick={onRefresh}
           disabled={refreshing}
-          className="inline-flex h-7 w-fit items-center gap-1 rounded-md border border-border px-2.5 text-foreground hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+          className="inline-flex h-7 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 w-fit items-center gap-1 rounded-md border border-border px-2.5 text-foreground hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
         >
           <RefreshCw className="size-3.5" />
           Refresh git state
@@ -236,7 +236,7 @@ export function GitWriteOutcomeView({ outcome, onRetire }: { outcome: GitWriteOu
           <ReceiptRow label="Status">{receipt.status}</ReceiptRow>
           {url ? (
             <ReceiptRow label="Link">
-              <button type="button" onClick={() => void openExternal(url)} className="truncate text-left underline underline-offset-2 hover:text-foreground">
+              <button type="button" onClick={() => void openExternal(url)} className="inline-flex [@media(pointer:coarse)]:min-h-11 items-center truncate text-left underline underline-offset-2 hover:text-foreground">
                 {url}
               </button>
             </ReceiptRow>
@@ -295,7 +295,7 @@ export function GitWriteOutcomeView({ outcome, onRetire }: { outcome: GitWriteOu
       <span className="text-[12px] font-medium text-foreground">{headline}</span>
       <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-1">{rows}</dl>
       {landed && onRetire ? (
-        <button type="button" onClick={onRetire} className="inline-flex h-7 w-fit items-center rounded-md border border-border px-2.5 text-[12px] hover:bg-accent">
+        <button type="button" onClick={onRetire} className="inline-flex h-7 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 w-fit items-center rounded-md border border-border px-2.5 text-[12px] hover:bg-accent">
           Retire worktree...
         </button>
       ) : null}

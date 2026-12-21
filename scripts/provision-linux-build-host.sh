@@ -66,20 +66,21 @@ log "package manager: $PKG_MANAGER"
 # 1. Native dependencies. These mirror the Linux list in .github/workflows/build-test.yml, in
 #    each distro's package names.
 PACMAN_PKGS=(
-  base-devel curl wget file git rsync unzip xz jq patchelf pkgconf cmake
+  base-devel curl wget file git rsync unzip xz zstd jq patchelf pkgconf cmake
   clang llvm
   gtk3 webkit2gtk-4.1 libayatana-appindicator librsvg
   alsa-lib pipewire libpipewire dbus libva libdrm mesa
   libxcb libx11 libxext libxrandr libxfixes libxtst libxi libevdev systemd-libs
   sqlite openssl xdotool
   mold
+  ttf-dejavu noto-fonts-emoji
 )
 log "installing native dependencies"
 # APT_PKGS mirrors the Linux list in .github/workflows/build-test.yml, plus the tools a build
 # host needs that the CI image happens to ship already (git, rsync, jq, cmake, pkg-config,
 # xz/unzip). libwebkit2gtk-4.1-dev pulls in the gtk3 headers, exactly as it does in CI.
 APT_PKGS=(
-  build-essential pkg-config curl wget file git rsync unzip xz-utils jq patchelf cmake
+  build-essential pkg-config curl wget file git rsync unzip xz-utils zstd jq patchelf cmake
   clang libclang-dev mold
   libwebkit2gtk-4.1-dev libxdo-dev libssl-dev
   libayatana-appindicator3-dev librsvg2-dev
@@ -88,6 +89,7 @@ APT_PKGS=(
   libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev
   libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev libxi-dev
   libevdev-dev libudev-dev
+  fonts-dejavu-core fonts-noto-color-emoji
 )
 if [ "$PKG_MANAGER" = apt ]; then
   # A fresh Ubuntu VM runs apt from cloud-init at boot; installing while it holds the dpkg
@@ -107,10 +109,14 @@ if [ "$PKG_MANAGER" = apt ]; then
   # `modifier` to u64 in pipewire 1.x. Ubuntu 22.04 ships 0.3.48, so the build fails with
   # E0560/E0609/E0308 unless the 1.x headers are present. CI pins ubuntu-24.04 for the same
   # reason; this makes jammy reach an equivalent header version.
+  # The release comes from libpipewire-0.3.pc: libspa-0.2.pc reports the SPA API version
+  # ("0.2" on Ubuntu 24.04, whose pipewire is 1.0.5), which always read as pre-1.x.
   if [ "${SKIP_PIPEWIRE_UPGRADE:-0}" != "1" ]; then
-    spa_major=$(pkg-config --modversion libspa-0.2 2>/dev/null | cut -d. -f1)
-    if [ -n "$spa_major" ] && [ "$spa_major" -lt 1 ]; then
-      log "libspa is $(pkg-config --modversion libspa-0.2); installing pipewire 1.x headers"
+    pw_version=$(pkg-config --modversion libpipewire-0.3 2>/dev/null || true)
+    if [ -n "$pw_version" ] && [ "${pw_version%%.*}" -lt 1 ]; then
+      log "pipewire is $pw_version; installing pipewire 1.x headers"
+      # Minimal and cloud images ship without add-apt-repository.
+      $SUDO apt-get install -y -qq --no-install-recommends software-properties-common
       $SUDO add-apt-repository -y ppa:pipewire-debian/pipewire-upstream >/dev/null
       $SUDO apt-get update -qq
       $SUDO apt-get install -y -qq --no-install-recommends libspa-0.2-dev libpipewire-0.3-dev
@@ -245,6 +251,11 @@ log "toolchain: $(rustc --version 2>/dev/null || echo 'rustc missing') | $(bun -
 log "preparing the canonical checkout"
 git -C "$CANONICAL" submodule update --init --depth 1 src-tauri/vendor/ghostty ||
   git -C "$CANONICAL" submodule update --init src-tauri/vendor/ghostty
+# Ghostty's zig packages, fetched up front so a Codeberg-hosted one can come from its GitHub
+# mirror where Codeberg refuses this host (see scripts/zig-prefetch.sh). A failure here is
+# not fatal: zig fetches whatever is missing itself and reports what it cannot reach.
+( cd "$CANONICAL" && bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty ) ||
+  log "warning: zig package prefetch failed; the ghostty build will fetch them itself"
 # pin.json only ships an SDK for x86_64-unknown-linux-gnu. On any other Linux arch the
 # default `remote-desktop` feature has no prebuilt FFmpeg, so record that and let builds
 # use --no-default-features instead of failing the whole provisioner.

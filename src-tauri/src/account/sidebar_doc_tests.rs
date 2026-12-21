@@ -565,7 +565,7 @@ async fn a_v5_store_migrates_to_v6_and_keeps_continuity_rows() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, store_sqlite::schema::CURRENT_SCHEMA_VERSION);
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     assert!(store_sqlite::codec::table_exists(&conn, TABLE).unwrap());
     let continuity: (String, i64) = conn
         .query_row(

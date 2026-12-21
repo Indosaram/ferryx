@@ -110,9 +110,17 @@ function sidebarViews(): string[] {
   return within(tablist).getAllByRole("tab").map((tab) => tab.getAttribute("aria-label") ?? tab.textContent ?? "");
 }
 
+/**
+ * The sections a user can open. The nav lists every section and disables the ones that are
+ * gated off, so a gated section is a disabled row, not a missing one; read each row's
+ * accessible name (its label without the sub-line).
+ */
 function settingsSections(): string[] {
   const nav = screen.getByRole("navigation", { name: "Settings sections" });
-  return within(nav).getAllByRole("button").map((button) => button.textContent ?? "");
+  return within(nav)
+    .getAllByRole("button")
+    .filter((button) => !(button as HTMLButtonElement).disabled)
+    .map((button) => button.getAttribute("aria-label") ?? button.textContent ?? "");
 }
 
 function entryPoints() {
@@ -143,7 +151,9 @@ const CORE_ENTRIES = {
   // Chat is a core entry point: SettingsDialog renders it outside the advanced gate, right after
   // Keyboard Shortcuts. It holds the pane chat preferences (tool-call visibility, announcement
   // level) that every chat pane reads, so it must be reachable on a fresh install.
-  settingsSections: ["General", "Appearance", "Terminal", "Keyboard Shortcuts", "Chat", "Agents", "Vault", "Permissions", "Voice", "Remote"],
+  // Order follows the grouped nav (Workspace, Agents, Connections, Account). Plan stays disabled
+  // without an account session, which no test here stores.
+  settingsSections: ["General", "Appearance", "Terminal", "Keyboard Shortcuts", "Chat", "Agents", "Voice", "Remote", "Vault", "Permissions"],
   newBrowserTab: false,
   dagBadge: false,
 };
@@ -158,12 +168,12 @@ const ALL_ENTRIES = {
     "Keyboard Shortcuts",
     "Chat",
     "Agents",
-    "Vault",
-    "Browser",
-    "Notifications",
-    "Permissions",
     "Voice",
     "Remote",
+    "Browser",
+    "Notifications",
+    "Vault",
+    "Permissions",
   ],
   newBrowserTab: true,
   dagBadge: true,

@@ -293,7 +293,6 @@ describe("RemoteApp phone home", () => {
     expect(await screen.findByTestId("remote-worktrees-inline")).toBeInTheDocument();
     act(() => fireEvent.click(screen.getByTestId("phone-home-nav-supervisor")));
     expect(await screen.findByTestId("phone-supervisor-home")).toBeInTheDocument();
-    act(() => fireEvent.click(screen.getByTestId("phone-profile-menu")));
     act(() => fireEvent.click(screen.getByTestId("account-open")));
     expect(await screen.findByTestId("account-delete-open")).toBeInTheDocument();
   });

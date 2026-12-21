@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import React, { useState, useEffect } from "react";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { queryWorktreeOption } from "./remoteSidebarTestUtils";
 import { RemoteApp } from "./RemoteApp";
 import { hasRemoteWorkspaceHeader, openRemoteTerminalView } from "./testOpenTerminal";
 import { openWorkspacePicker } from "./home/phoneHomeTestUtils";
@@ -296,7 +297,7 @@ describe("RemoteApp createWebSocket factory stability regression", () => {
 
     const picker = await openWorkspacePicker();
 
-    const worktreeOption = await within(picker).findByRole("button", { name: /main/i });
+    const worktreeOption = await waitFor(() => { const row = queryWorktreeOption(picker, /main/i); if (!row) throw new Error("worktree row not rendered"); return row; });
     act(() => {
       worktreeOption.click();
     });
@@ -341,7 +342,7 @@ describe("RemoteApp createWebSocket factory stability regression", () => {
   it("retains takeover through batched retries until the mounted terminal consumes it", async () => {
     render(<RemoteApp />);
     const picker = await openWorkspacePicker();
-    const option = await within(picker).findByRole("button", { name: /main/i });
+    const option = await waitFor(() => { const row = queryWorktreeOption(picker, /main/i); if (!row) throw new Error("worktree row not rendered"); return row; });
     act(() => option.click());
     await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
     openRemoteTerminalView();

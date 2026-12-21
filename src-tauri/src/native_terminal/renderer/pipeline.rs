@@ -25,7 +25,8 @@ pub struct GlyphInstance {
     pub uv: [f32; 4],
     pub color: [f32; 4],
     pub is_color: f32,
-    pub _pad: [f32; 3],
+    pub atlas_layer: f32,
+    pub _pad: [f32; 2],
 }
 
 pub struct RenderPipelines {
@@ -69,7 +70,7 @@ impl RenderPipelines {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -79,7 +80,7 @@ impl RenderPipelines {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,

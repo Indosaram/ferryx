@@ -17,7 +17,9 @@ mod apns;
 mod attach_bridge;
 mod biometric;
 mod carplay_credentials;
+mod haptics;
 mod preview_proxy;
+mod push_seal;
 mod share;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -42,7 +44,8 @@ pub fn run() {
             biometric::secret_delete,
             biometric::secret_approve_and_seal,
             carplay_credentials::write_carplay_credentials,
-            carplay_credentials::clear_carplay_credentials
+            carplay_credentials::clear_carplay_credentials,
+            haptics::trigger_haptic
         ])
         .setup(|app| {
             apns::remember_app(app.handle().clone());

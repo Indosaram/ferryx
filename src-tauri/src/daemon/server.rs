@@ -15883,8 +15883,27 @@ mod protocol_release_tests {
     /// Plan Todo 14 Part A: isolated real-daemon E2E verifying the full unified status and inbox
     /// badge lifecycle across all 6 transitions, episode-bound acknowledgement + journal survival,
     /// mid-turn failure retention, and pane removal.
-    #[tokio::test]
-    async fn unified_status_inbox_badge_e2e() {
+    #[test]
+    fn unified_status_inbox_badge_e2e() {
+        // The unoptimized build of this daemon + observer + agent-control future needs more than
+        // the 2 MiB a test thread gets by default (measured: it overflows there, passes at 16 MiB),
+        // so it runs on its own thread with an explicit stack instead of `#[tokio::test]`.
+        std::thread::Builder::new()
+            .name("unified_status_inbox_badge_e2e".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(unified_status_inbox_badge_e2e_body())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn unified_status_inbox_badge_e2e_body() {
         use crate::agent_control::{AgentControlOp, AgentControlState};
         use crate::daemon::agent_observer::{AgentObserverHub, ObserverTiming};
         use crate::daemon::client::DaemonClient;

@@ -199,8 +199,21 @@ async fn operation(
     );
     Ok(response)
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn native_operations_force_relay_equal_paths_restart() {
+/// Serves the daemon's request loop in process, whose unoptimized poll frame overflowed tokio's
+/// 2 MiB worker stack on Linux; the daemon itself runs it on
+/// [`crate::cli::DAEMON_WORKER_STACK_BYTES`] workers, so the test does too.
+#[test]
+fn native_operations_force_relay_equal_paths_restart() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(crate::cli::DAEMON_WORKER_STACK_BYTES)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(native_operations_force_relay_equal_paths_restart_body());
+}
+
+async fn native_operations_force_relay_equal_paths_restart_body() {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();

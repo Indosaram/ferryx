@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "../../../lib/cn";
+import { useOverlayHistory } from "../../home/usePhoneNavigation";
 import type {
   StructuredCapabilities,
   StructuredForkResult,
@@ -142,6 +143,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
   compact,
   models,
 }) => {
+  useOverlayHistory(true, onClose);
   const [current, setCurrent] = useState<StructuredSessionTree | null>(tree);
   const [reading, setReading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);

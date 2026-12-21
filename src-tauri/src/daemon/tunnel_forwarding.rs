@@ -509,8 +509,8 @@ impl Fixture {
         std::fs::set_permissions(&empty_config, std::fs::Permissions::from_mode(0o600))
             .expect("restrict empty fixture config");
 
-        let username = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
+        let username = crate::remote::ssh_server::Account::current()
+            .name
             .expect("fixture login user");
         let user_key = dir.path().join("user_key");
         // Todo 5-style fixture config `A`: the hop identity and trust a jump child

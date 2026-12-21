@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { cn } from "../../lib/cn";
 import { DESKTOP_CHAT_SEND_CHOICES, desktopChatSendMode, type DesktopChatSendChoice } from "../../lib/desktopChat";
 import { deliveryPill } from "../../lib/supervisorPanel/model";
+import { useOverlayHistory } from "../home/usePhoneNavigation";
 import { MobileSheet } from "./MobileSheet";
 import {
   DICTIONARY_HINT_MAX_LENGTH,
@@ -89,7 +90,7 @@ export function DictionaryHintsPanel({ hints, onSave }: DictionaryHintsPanelProp
           setDraft(event.currentTarget.value);
           setNotice(null);
         }}
-        className="min-h-24 w-full rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-sm text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="min-h-24 w-full rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       />
       <div className="flex items-center justify-between gap-2">
         <span data-testid="dictionary-hints-count" className="text-xs text-chat-foreground-secondary">
@@ -243,7 +244,7 @@ function VoiceSheetBody({
             committedRef.current = event.currentTarget.value;
             setText(event.currentTarget.value);
           }}
-          className="min-h-20 min-w-0 flex-1 rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-sm text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="min-h-20 min-w-0 flex-1 rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         />
         <button
           type="button"
@@ -367,6 +368,7 @@ function VoiceSheetBody({
  * anything was written can be retried.
  */
 export function MultiTargetVoiceSheet({ open, onOpenChange, ...body }: MultiTargetVoiceSheetProps) {
+  useOverlayHistory(open, () => onOpenChange(false));
   return (
     <MobileSheet
       open={open}

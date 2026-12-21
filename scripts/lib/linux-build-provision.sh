@@ -13,13 +13,14 @@ if [ -s /etc/resolv.conf ] && [ -n "$(tail -c 1 /etc/resolv.conf)" ]; then
   echo | $SUDO tee -a /etc/resolv.conf >/dev/null
 fi
 $SUDO apt-get update -qq
-$SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl git unzip xz-utils \
+$SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl git unzip xz-utils zstd \
   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
   libxdo-dev libasound2-dev protobuf-compiler clang libclang-dev \
   libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libva-dev libdrm-dev \
   libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
   libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev \
-  libxrandr-dev libxfixes-dev libxtst-dev libxi-dev
+  libxrandr-dev libxfixes-dev libxtst-dev libxi-dev \
+  fonts-dejavu-core fonts-noto-color-emoji
 # The rustc rust-toolchain.toml pins (CI and every host use it, so they share sccache
 # entries); clippy/rustfmt are what the gate commands need, and --profile minimal excludes them.
 if ! command -v cargo >/dev/null 2>&1; then
@@ -54,12 +55,20 @@ if ! { command -v zig >/dev/null 2>&1 && [ "$(zig version)" = 0.17.0 ]; }; then
   zig version
 fi
 work=${3:-/work}
-$SUDO mkdir -p "$work" && $SUDO chown "$(id -u):$(id -g)" "$work"
+# Only a path outside the user's reach (the default /work) needs sudo; creating a $HOME path with
+# it would leave its parents (~/code) owned by root.
+mkdir -p "$work" 2>/dev/null || $SUDO mkdir -p "$work"
+[ -w "$work" ] || $SUDO chown "$(id -u):$(id -g)" "$work"
 git clone --quiet "$1" "$work" && cd "$work"
 # A clone has every remote branch, so the plain rev is enough; fetch only as a fallback.
 # (Do not rely on a branch name: the revision may be a raw SHA with no branch.)
 git checkout --quiet "$2" 2>/dev/null || { git fetch --quiet origin && git checkout --quiet "$2"; }
 git submodule update --init --recursive --quiet
+# Ghostty's zig packages, fetched up front so a Codeberg-hosted one comes from its GitHub mirror
+# where Codeberg refuses the box (Daytona's egress IPs get HTTP 429). Not fatal: zig fetches
+# whatever is missing itself and reports what it cannot reach.
+bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty ||
+  echo 'warning: zig package prefetch failed; the ghostty build will fetch them itself'
 bun install --frozen-lockfile
 bun install --cwd ui --frozen-lockfile
 # ui/dist is needed by tauri builds, not by cargo check/test. Keep a failure here

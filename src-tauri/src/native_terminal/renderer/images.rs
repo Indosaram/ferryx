@@ -113,7 +113,11 @@ impl ImageTextures {
                     },
                     size,
                 );
-                let view = texture.create_view(&Default::default());
+                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
                 let sampler = self.sampler.get_or_insert_with(|| {
                     #[cfg(test)]
                     {
@@ -167,7 +171,8 @@ impl ImageTextures {
                 ],
                 color: [1.0; 4],
                 is_color: 2.0,
-                _pad: [0.0; 3],
+                atlas_layer: 0.0,
+                _pad: [0.0; 2],
             };
             draws.push(ImageDraw {
                 z: placement.z,

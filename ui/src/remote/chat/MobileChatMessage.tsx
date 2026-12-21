@@ -380,7 +380,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               data-testid="user-message-bubble"
               data-user-message-bubble=""
               className={cn(
-                "min-w-0 gap-2 bg-chat-user-bubble text-chat-foreground leading-relaxed break-words select-text",
+                "min-w-0 gap-2 border border-chat-border/50 bg-chat-user-bubble text-chat-foreground leading-[1.6] break-words select-text",
                 desktopDensity ? "rounded-xl px-3.5 py-2 text-[15px]" : "rounded-2xl px-3.5 py-2.5 text-base",
               )}
             >
@@ -416,7 +416,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                 aria-label="Edit from here"
                 title="Edit from here"
                 onClick={() => onEditFrom(editFromSeq)}
-                className="flex min-h-9 items-center gap-1 rounded px-2 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="flex min-h-11 items-center gap-1 rounded px-2.5 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 Edit from here
               </button>
@@ -456,7 +456,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
           ref={articleRef}
           data-message-role="assistant"
           aria-label={turnLabel}
-          className={cn("group/message flex flex-col items-start gap-1 my-2 w-full", className)}
+          className={cn("group/message flex flex-col items-start gap-1.5 mt-1 mb-4 w-full", className)}
         >
           {referenceAbandoned && (
             <ReferenceAbandonedBranchDisclosure abandoned={referenceAbandoned} />
@@ -525,7 +525,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
           ) : hasProse ? (
             <div
               data-testid="assistant-message-body"
-              className="w-full text-chat-foreground leading-relaxed text-base break-words select-text"
+              className="w-full text-chat-foreground leading-[1.6] text-base break-words select-text"
             >
               {findActive ? (
                 // While find is open the prose is drawn as highlighted text: the match

@@ -138,6 +138,7 @@ vault-scripted-presence = ["keyferryx-core/scripted-presence"]
 qa-scripted-presence = ["vault-scripted-presence"]
 
 [dependencies]
+ferryx-core = { path = "../crates/ferryx-core" }
 ferryx-hub = { path = "../crates/ferryx-hub" }
 # Portable Noise IK attach transport shared with the mobile companion (mobile/src-tauri).
 ferryx-attach-core = { path = "../crates/ferryx-attach-core" }
@@ -420,6 +421,7 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 [dev-dependencies]
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
+proptest = "1"
 tempfile = "3.17"
 tokio-test = "0.4"
 tokio = { version = "1.53", features = ["test-util"] }
@@ -434,7 +436,7 @@ ferryx-browser-import = { path = "../crates/ferryx-browser-import", features = [
 ferryx-rd-host = { path = "../crates/ferryx-rd/ferryx-rd-host", features = ["testing"] }
 # The hub runtime's Telegram test polls a Bot API stand-in through the hub crate's
 # `telegram-stub-api` seam; like the two above it only exists for `cargo test`.
-ferryx-hub = { path = "../crates/ferryx-hub", features = ["telegram-stub-api"] }
+ferryx-hub = { path = "../crates/ferryx-hub", features = ["telegram-stub-api", "test-env-isolation"] }
 
 # tests/wry_delegate_classes_macos.rs builds a wry webview directly; the same wry tauri runs on.
 [target.'cfg(target_os = "macos")'.dev-dependencies]

@@ -95,7 +95,7 @@ export const ChatCodeBlock: React.FC<ChatCodeBlockProps> = ({ codeText, language
             onClick={handleCopy}
             data-copied={copied ? "true" : undefined}
             aria-label={copied ? "Copied" : copyFailed ? "Copy failed" : "Copy code"}
-            title={copied ? "Copied" : "Copy code"}
+            title={copied ? "Copied" : copyFailed ? "Copy failed" : "Copy code"}
             className={control}
           >
             {copied ? (

@@ -17,6 +17,7 @@ import {
   referenceIsOutcomeUnknown,
   referenceKeyStepIsEffective,
   referenceMentionFor,
+  canonicalReferenceRegistryId,
   referenceNativeKindFromRegistryId,
   referenceNativeKindIsNative,
   referenceNativeKindOfSource,
@@ -308,6 +309,14 @@ describe("reference registry mapping", () => {
     expect(referenceNativeKindFromRegistryId("cursor")).toBe("cursor");
     expect(referenceNativeKindFromRegistryId("cursor-agent")).toBe("cursor");
     expect(referenceNativeKindFromRegistryId("crush")).toBe("crush");
+    expect(canonicalReferenceRegistryId("maho")).toBe("omo");
+    expect(canonicalReferenceRegistryId("mhc")).toBe("omo");
+    expect(canonicalReferenceRegistryId("omo")).toBe("omo");
+    expect(canonicalReferenceRegistryId("agy")).toBe("antigravity");
+    expect(canonicalReferenceRegistryId("cursor-agent")).toBe("cursor");
+    expect(canonicalReferenceRegistryId("claude")).toBe("claude");
+    expect(canonicalReferenceRegistryId("")).toBe("");
+    expect(canonicalReferenceRegistryId("custom-agent")).toBe("custom-agent");
     for (const unknown of ["mimo-code", "aider", "droid", "prime-agent", "openclaw", ""]) {
       expect(referenceNativeKindFromRegistryId(unknown)).toBe("unavailable");
       expect(referenceNativeKindIsNative(referenceNativeKindFromRegistryId(unknown))).toBe(false);

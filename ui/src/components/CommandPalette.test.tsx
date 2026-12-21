@@ -78,7 +78,7 @@ describe("CommandPalette", () => {
       release = () => resolve(undefined);
     }));
     render(<AppearancePalette />);
-    const input = screen.getByPlaceholderText("Search worktrees and terminal tabs");
+    const input = screen.getByRole("combobox", { name: "Search commands" });
     expect(browserFocus.focusAppWebview).toHaveBeenCalledTimes(1);
     input.blur();
     release();

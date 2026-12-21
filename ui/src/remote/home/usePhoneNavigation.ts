@@ -155,11 +155,13 @@ export function usePhoneNavigation(enabled: boolean): PhoneNavigation {
 export const OVERLAY_HISTORY_KEY = "ferryxOverlay";
 
 let overlaySeq = 0;
+const closedOverlayIds = new Set<string>();
 
 /**
  * Gives an open sheet or drawer its own history entry, so the platform back gesture closes it
- * before it touches the page underneath. Closing it any other way pops that entry again. Works
- * in every layout and in paired mode: it never reads or writes the phone screen key.
+ * before it touches the page underneath. Closing it any other way pops that entry again. When
+ * one sheet closes and another opens in the same commit, the incoming sheet reuses the slot via
+ * replaceState so the outgoing cleanup does not pop the incoming sheet on the next tick.
  */
 export function useOverlayHistory(open: boolean, onClose: () => void): void {
   const closeRef = useRef(onClose);
@@ -168,7 +170,14 @@ export function useOverlayHistory(open: boolean, onClose: () => void): void {
     if (!open) return;
     const id = `overlay-${(overlaySeq += 1)}`;
     const base = window.history.state && typeof window.history.state === "object" ? window.history.state : {};
-    window.history.pushState({ ...base, [OVERLAY_HISTORY_KEY]: id }, "");
+    const prevId = typeof (base as Record<string, unknown>)[OVERLAY_HISTORY_KEY] === "string"
+      ? ((base as Record<string, unknown>)[OVERLAY_HISTORY_KEY] as string)
+      : null;
+    if (prevId && closedOverlayIds.delete(prevId)) {
+      window.history.replaceState({ ...base, [OVERLAY_HISTORY_KEY]: id }, "");
+    } else {
+      window.history.pushState({ ...base, [OVERLAY_HISTORY_KEY]: id }, "");
+    }
     let owned = true;
     const onPop = (event: PopStateEvent) => {
       const state = event.state as Record<string, unknown> | null;
@@ -180,7 +189,14 @@ export function useOverlayHistory(open: boolean, onClose: () => void): void {
     return () => {
       window.removeEventListener("popstate", onPop);
       const state = window.history.state as Record<string, unknown> | null;
-      if (owned && state?.[OVERLAY_HISTORY_KEY] === id) window.history.back();
+      if (owned && state?.[OVERLAY_HISTORY_KEY] === id) {
+        closedOverlayIds.add(id);
+        queueMicrotask(() => {
+          if (!closedOverlayIds.delete(id)) return;
+          const latest = window.history.state as Record<string, unknown> | null;
+          if (latest?.[OVERLAY_HISTORY_KEY] === id) window.history.back();
+        });
+      }
     };
   }, [open]);
 }

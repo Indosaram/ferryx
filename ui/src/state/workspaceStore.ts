@@ -4844,7 +4844,7 @@ function initWorkspaceState({
   return { state: createInitialState(initialWorktrees, workspaceId), recoveredFromHmr: false };
 }
 
-function createInitialState(worktrees: Worktree[], workspaceId?: string): WorkspaceState {
+export function createInitialState(worktrees: Worktree[], workspaceId?: string): WorkspaceState {
   return {
     workspaceId,
     worktrees,
@@ -6552,7 +6552,7 @@ function retainedLastBackendSessionId(session: TerminalSession): { lastBackendSe
  * slightly after the exit event. Accepting such a late `working`/`blocked` would light a spinner
  * for a dead PTY that nothing will ever turn off.
  */
-function isSessionBackendDead(state: WorkspaceState, sessionId: string): boolean {
+export function isSessionBackendDead(state: WorkspaceState, sessionId: string): boolean {
   const session = state.sessions[sessionId];
   if (!session) return false;
   return session.backendSessionId === null || session.lifecycle === "exited" || session.lifecycle === "failed";
@@ -6663,7 +6663,7 @@ function applySessionActivity(
   return nextState;
 }
 
-function getAllTabs(state: WorkspaceState): WorkspaceTab[] {
+export function getAllTabs(state: WorkspaceState): WorkspaceTab[] {
   return [...state.layout.tabs, ...Object.values(state.worktreeLayouts ?? {}).flatMap((l) => l.tabs)];
 }
 
@@ -6975,7 +6975,7 @@ function getTabWorktreePath(state: WorkspaceState, tabId: string): string | null
   return null;
 }
 
-function findTabIdForSession(state: WorkspaceState, sessionId: string): string | null {
+export function findTabIdForSession(state: WorkspaceState, sessionId: string): string | null {
   for (const tab of getAllTabs(state)) {
     if (getTabSessionIds(state, tab.id).has(sessionId)) return tab.id;
   }
@@ -7008,7 +7008,7 @@ function locateSessionLeaf(
   return null;
 }
 
-function locateSessionAcrossLayouts(
+export function locateSessionAcrossLayouts(
   state: WorkspaceState,
   sessionId: string,
 ): { worktreePath: string | null; tabId: string; leafId: string | null } | null {

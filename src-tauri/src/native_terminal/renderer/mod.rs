@@ -14,6 +14,7 @@ pub mod images;
 #[path = "renderer.rs"]
 pub mod implementation;
 pub mod instances;
+pub mod launch_guard;
 #[cfg(target_os = "linux")]
 pub mod linux_cluster_raster;
 pub mod pass;

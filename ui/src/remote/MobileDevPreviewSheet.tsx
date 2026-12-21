@@ -8,6 +8,7 @@
  * `PREVIEW_REQUIRES_NATIVE_COMPANION` card instead and never falls back to a plaintext relay URL.
  */
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useOverlayHistory } from "./home/usePhoneNavigation";
 
 export const PREVIEW_REQUIRES_NATIVE_COMPANION = "PREVIEW_REQUIRES_NATIVE_COMPANION";
 export const PREVIEW_REQUIRES_MACHINE_SCOPE = "PREVIEW_REQUIRES_MACHINE_SCOPE";
@@ -144,6 +145,7 @@ export function MobileDevPreviewSheet({
   const disposedRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
+  useOverlayHistory(open, onClose);
   const latest = useRef({ invoke, mintPreviewTicket });
   latest.current = { invoke, mintPreviewTicket };
 

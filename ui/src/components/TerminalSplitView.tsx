@@ -1040,9 +1040,9 @@ function TabGroupView({
   dropFeedbackLeafId,
 }: TabGroupViewProps) {
   const group = groups[groupId];
-  if (!group) return null;
   const tabById = new Map(layout.tabs.map((tab) => [tab.id, tab]));
-  const tabs = group.tabIds.map((tabId) => tabById.get(tabId)).filter((tab): tab is WorkspaceTab => Boolean(tab));
+  const tabs = (group?.tabIds ?? []).map((tabId) => tabById.get(tabId)).filter((tab): tab is WorkspaceTab => Boolean(tab));
+  // Hooks run before the missing-group return so every render calls them in the same order.
   const { snapshot: supervisor, now: supervisorNow } = useSupervisor();
   const supervisorActingTabIds = useMemo(() => {
     const acting = actingSessionIds(supervisor, supervisorNow);
@@ -1054,6 +1054,18 @@ function TabGroupView({
     }
     return ids;
   }, [supervisor, supervisorNow, tabs, sessions]);
+  const fileTabMenuHandlers = useMemo(
+    () =>
+      createFileTabMenuHandlers({
+        tabs,
+        worktreePath: fileTabWorktreePath,
+        getController: getFilePreview,
+        reveal: revealPath,
+      }),
+    [tabs, fileTabWorktreePath],
+  );
+
+  if (!group) return null;
   const connectionStateByTabId: Record<string, TabConnectionState> = {};
   const connectionRank: Record<TabConnectionState, number> = { reconnecting: 1, disconnected: 2, blocked: 3 };
   for (const tab of tabs) {
@@ -1110,17 +1122,6 @@ function TabGroupView({
     const { direction, position } = edgeToSplit(edge);
     onMoveTabToSplit?.(tabId, groupId, direction, position);
   };
-
-  const fileTabMenuHandlers = useMemo(
-    () =>
-      createFileTabMenuHandlers({
-        tabs,
-        worktreePath: fileTabWorktreePath,
-        getController: getFilePreview,
-        reveal: revealPath,
-      }),
-    [tabs, fileTabWorktreePath],
-  );
 
   return (
     <div

@@ -225,7 +225,7 @@
   --chat-row-hover: rgba(255, 255, 255, 0.04);
   --chat-composer-panel: rgba(10, 10, 10, 0.92);
   --chat-composer-surface: rgba(26, 27, 27, 0.9);
-  --chat-composer-border: #6b6b6b;
+  --chat-composer-border: #5e5e5e;
   /* Mobile chat header tokens (t3code generated-uniwind-themes.css:223 parity) */
   --chat-header: rgba(10, 10, 10, 0.97);
   --chat-header-border: #363636;

@@ -680,3 +680,112 @@ jobs:
       - name: Remote Grid Frame Seam (Rust -> TypeScript)
         if: matrix.os_name == 'linux'
         run: bun run --cwd ui src/remote/gridFrameSeam.check.ts
+
+  # =========================================================================
+  # 3. TLA+ MODEL CHECKING & TRACE VALIDATION
+  # =========================================================================
+  verify-tla-specs:
+    name: Verify TLA+ Specs & Traces
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './crates/ferryx-core -> target'
+
+      - name: Run TLC runner self-tests
+        run: bun test specs/tests/run-tlc.test.mjs
+
+      - name: Check all TLA+ model specs
+        run: bun scripts/run-tlc.mjs --all
+
+      - name: Export Rust NDJSON traces
+        env:
+          FERRYX_TRACE_OUT_DIR: /tmp/ferryx-traces
+        run: cargo test --manifest-path crates/ferryx-core/Cargo.toml -- trace_export
+
+      - name: Validate positive NDJSON traces against TLA+ trace specs
+        run: |
+          bun scripts/run-tlc.mjs --trace DaemonHandoverTrace /tmp/ferryx-traces/handover_happy_commit.ndjson
+          bun scripts/run-tlc.mjs --trace DaemonHandoverTrace /tmp/ferryx-traces/handover_rollback.ndjson
+          bun scripts/run-tlc.mjs --trace SessionReplayGapTrace /tmp/ferryx-traces/session_replay_gap.valid.ndjson
+          bun scripts/run-tlc.mjs --trace AgentStateTrace /tmp/ferryx-traces/agent_state.valid.ndjson
+          bun scripts/run-tlc.mjs --trace RemoteDesktopLockTrace /tmp/ferryx-traces/remote_desktop_lock.valid.ndjson
+
+      - name: Verify negative NDJSON traces are rejected
+        run: |
+          set -u
+          for pair in \
+            "DaemonHandoverTrace:/tmp/ferryx-traces/invalid_active_to_retired.ndjson" \
+            "SessionReplayGapTrace:/tmp/ferryx-traces/session_replay_gap.negative.ndjson" \
+            "AgentStateTrace:/tmp/ferryx-traces/agent_state.negative.ndjson" \
+            "RemoteDesktopLockTrace:/tmp/ferryx-traces/remote_desktop_lock.negative.ndjson"; do
+            spec="${pair%%:*}"
+            trace="${pair#*:}"
+            echo "Expecting rejection: ${spec} <- ${trace}"
+            if bun scripts/run-tlc.mjs --trace "$spec" "$trace"; then
+              echo "ERROR: negative trace unexpectedly passed: ${spec} <- ${trace}" >&2
+              exit 1
+            fi
+          done
+          echo "All 4 negative traces rejected as expected."
+
+  # =========================================================================
+  # 4. KANI BOUNDED MODEL CHECKING (ferryx-core)
+  # =========================================================================
+  verify-kani-core:
+    name: Verify Kani Proofs (ferryx-core)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './crates/ferryx-core -> target'
+
+      - name: Cache Kani installation
+        id: cache-kani
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Kani 0.68.0
+        if: steps.cache-kani.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+
+      - name: Run Kani proofs
+        run: bun scripts/run-kani.mjs
+

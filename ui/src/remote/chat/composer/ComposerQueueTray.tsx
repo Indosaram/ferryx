@@ -280,13 +280,13 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
               <div
                 key={message.id}
                 data-testid={`queued-follow-up-${message.id}`}
-                className={cn("flex items-center gap-2 rounded-lg border py-0.5 pl-2 pr-0.5", editingThis ? "border-chat-foreground-secondary" : "border-transparent")}
+                className={cn("flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border py-1 pl-2 pr-0.5", editingThis ? "border-chat-foreground-secondary" : "border-transparent")}
               >
-                <span className="min-w-0 flex-1 truncate text-xs text-chat-foreground">{message.text}</span>
+                <span className="min-w-[140px] flex-1 truncate text-xs text-chat-foreground">{message.text}</span>
                 <span className="shrink-0 text-xs text-chat-foreground-secondary">
                   {message.phase === "unknown" ? "Not confirmed" : message.phase === "delivering" ? "Sending" : "Queued"}
                 </span>
-                <span className="flex shrink-0 items-center gap-0.5">
+                <span className="ml-auto flex shrink-0 items-center gap-0.5">
                   {editingThis ? (
                     <>
                       <button

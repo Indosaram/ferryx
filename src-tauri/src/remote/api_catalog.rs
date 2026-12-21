@@ -79,6 +79,7 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", crate::remote::web_login::WEB_LOGIN_LOGOUT_PATH, LoopbackCookie, "End the browser session."),
     route("GET", "/api/v1/attach", AttachKey, "WebSocket: end-to-end attach channel (Noise IK handshake)."),
     route("POST", "/api/v1/direct/offer", Device, "Negotiate a direct peer connection (machine Control devices)."),
+    route("POST", "/api/v1/direct/webrtc/offer", Device, "Negotiate a WebRTC direct peer connection over an authenticated attach session (machine Control devices)."),
     // Terminals and sessions
     route("GET", "/api/v1/sessions", Device, "List terminal sessions."),
     route("POST", "/api/v1/sessions", Device, "Create a terminal session."),
@@ -232,6 +233,10 @@ const ROUTES: &[RouteEntry] = &[
     route("PUT", "/api/v1/structured-chat/sessions/{sessionId}/models/preferences", Device, "Update model preferences."),
     // Browser
     route("GET", "/api/v1/browser/sessions", Device, "List remote browser sessions."),
+    route("POST", "/api/v1/browser/sessions", Device, "Open a headless browser tab (Control devices)."),
+    route("DELETE", "/api/v1/browser/sessions/{browserId}", Device, "Close a headless browser tab (Control devices)."),
+    route("GET", "/api/v1/browser/engine", Device, "Headless browser engine install status (Control devices)."),
+    route("POST", "/api/v1/browser/engine/install", Device, "Install the headless browser engine (Control devices)."),
     route("POST", "/api/v1/browser/command", Device, "Run one whitelisted browser command."),
     route("GET", "/api/v1/browser/identify", Device, "Identify the browser session."),
     route("GET", "/api/v1/browser/{browserId}", Ticket, "WebSocket: browser screencast and input."),

@@ -184,4 +184,146 @@ mod tests {
         );
         assert!(candidates.is_empty());
     }
+
+    mod proptest_lifecycle {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::{HashMap, HashSet};
+
+        #[derive(Debug, Clone)]
+        enum Op {
+            InsertStandby(u8),
+            MarkRunning(u8),
+            MarkHibernated(u8),
+            MarkSuspended(u8),
+            SetActive(u8, bool),
+            MarkIdleAt { id: u8, offset_secs: u64 },
+            MarkBusy(u8),
+            Remove(u8),
+            CheckCandidates { now_secs: u64, timeout_secs: u64 },
+        }
+
+        fn arb_op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                (0u8..6).prop_map(Op::InsertStandby),
+                (0u8..6).prop_map(Op::MarkRunning),
+                (0u8..6).prop_map(Op::MarkHibernated),
+                (0u8..6).prop_map(Op::MarkSuspended),
+                (0u8..6, any::<bool>()).prop_map(|(id, active)| Op::SetActive(id, active)),
+                (0u8..6, 0u64..3600)
+                    .prop_map(|(id, offset_secs)| Op::MarkIdleAt { id, offset_secs }),
+                (0u8..6).prop_map(Op::MarkBusy),
+                (0u8..6).prop_map(Op::Remove),
+                (0u64..3600, 0u64..1800).prop_map(|(now_secs, timeout_secs)| Op::CheckCandidates {
+                    now_secs,
+                    timeout_secs
+                }),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn proptest_session_lifecycle_active_never_hibernates(
+                ops in prop::collection::vec(arb_op(), 1..80)
+            ) {
+                let mut registry = SessionLifecycleRegistry::default();
+                let base = Instant::now();
+                let mut active_sessions: HashSet<String> = HashSet::new();
+                let mut states: HashMap<String, SessionProcessState> = HashMap::new();
+                let mut idle_since: HashMap<String, Option<u64>> = HashMap::new();
+
+                for op in ops {
+                    match op {
+                        Op::InsertStandby(id) => {
+                            let s = format!("s-{id}");
+                            registry.insert_standby(&s);
+                            states.insert(s.clone(), SessionProcessState::Standby);
+                            active_sessions.remove(&s);
+                            idle_since.insert(s, None);
+                        }
+                        Op::MarkRunning(id) => {
+                            let s = format!("s-{id}");
+                            registry.mark_running(&s);
+                            states.insert(s.clone(), SessionProcessState::Running);
+                            idle_since.insert(s, None);
+                        }
+                        Op::MarkHibernated(id) => {
+                            let s = format!("s-{id}");
+                            registry.mark_hibernated(&s);
+                            states.insert(s.clone(), SessionProcessState::Hibernated);
+                            idle_since.insert(s, None);
+                        }
+                        Op::MarkSuspended(id) => {
+                            let s = format!("s-{id}");
+                            registry.mark_suspended(&s);
+                            states.insert(s.clone(), SessionProcessState::Suspended);
+                            idle_since.insert(s, None);
+                        }
+                        Op::SetActive(id, active) => {
+                            let s = format!("s-{id}");
+                            registry.set_active(&s, active);
+                            states.entry(s.clone()).or_insert(SessionProcessState::Standby);
+                            if active {
+                                active_sessions.insert(s);
+                            } else {
+                                active_sessions.remove(&s);
+                            }
+                        }
+                        Op::MarkIdleAt { id, offset_secs } => {
+                            let s = format!("s-{id}");
+                            registry.mark_idle_at(&s, base + Duration::from_secs(offset_secs));
+                            let st = *states.entry(s.clone()).or_insert(SessionProcessState::Standby);
+                            let entry = idle_since.entry(s).or_insert(None);
+                            if st == SessionProcessState::Running && entry.is_none() {
+                                *entry = Some(offset_secs);
+                            }
+                        }
+                        Op::MarkBusy(id) => {
+                            let s = format!("s-{id}");
+                            registry.mark_busy(&s);
+                            if let Some(entry) = idle_since.get_mut(&s) {
+                                *entry = None;
+                            }
+                        }
+                        Op::Remove(id) => {
+                            let s = format!("s-{id}");
+                            registry.remove(&s);
+                            states.remove(&s);
+                            active_sessions.remove(&s);
+                            idle_since.remove(&s);
+                        }
+                        Op::CheckCandidates { now_secs, timeout_secs } => {
+                            let candidates = registry.hibernation_candidates_at(
+                                base + Duration::from_secs(now_secs),
+                                Duration::from_secs(timeout_secs),
+                            );
+                            for c in &candidates {
+                                prop_assert!(!active_sessions.contains(c), "active session {c} returned as candidate");
+                                prop_assert_eq!(states.get(c), Some(&SessionProcessState::Running));
+                                let since = idle_since.get(c).copied().flatten().expect("idle_since set");
+                                prop_assert!(now_secs.saturating_sub(since) >= timeout_secs);
+                            }
+                            let candidate_set: HashSet<&String> = candidates.iter().collect();
+                            for (s, st) in &states {
+                                let eligible = *st == SessionProcessState::Running
+                                    && !active_sessions.contains(s)
+                                    && idle_since
+                                        .get(s)
+                                        .copied()
+                                        .flatten()
+                                        .is_some_and(|since| now_secs.saturating_sub(since) >= timeout_secs);
+                                prop_assert_eq!(
+                                    candidate_set.contains(s),
+                                    eligible,
+                                    "completeness mismatch for session {}: expected eligible={}",
+                                    s,
+                                    eligible
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

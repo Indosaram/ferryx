@@ -871,7 +871,7 @@ describe("mobile terminal input lifecycle", () => {
     );
     expect(screen.queryByTestId("mobile-key-dock")).toBeNull();
     expect(screen.queryByTestId("mobile-key-dock-mini")).toBeNull();
-    expect(screen.getByTestId("remote-terminal-build-stamp")).toBeInTheDocument();
+    expect(screen.queryByTestId("remote-terminal-build-stamp")).toBeNull();
     expect(grid()).toBeInTheDocument();
   });
 });

@@ -351,7 +351,65 @@ struct Log {
     /// Per session, the person's triage of an attention episode. Never journaled with the
     /// stamps: see [`SessionTriage`].
     triage: HashMap<String, SessionTriage>,
+    /// Structured prompt action attached to the session's current attention episode.
+    /// In-memory only: never enters [`SessionStamps`].
+    prompt_actions: HashMap<String, (String, PromptAction)>,
+    /// Last episode per session that already received a prompt-action response.
+    settled_prompt_episodes: HashMap<String, String>,
     capacity: usize,
+}
+
+/// Structured interactive prompt metadata attached optionally to an attention episode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum PromptAction {
+    ToolApproval {
+        #[serde(rename = "toolName")]
+        tool_name: String,
+        summary: String,
+    },
+    PermissionOverlay {
+        scope: String,
+    },
+    AskOverlay {
+        question: String,
+        options: Vec<String>,
+    },
+    Questions {
+        count: u32,
+    },
+    PlanReview {
+        #[serde(rename = "planTitle")]
+        plan_title: String,
+    },
+}
+
+/// Request to respond to a structured [`PromptAction`] on a specific attention episode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RespondPromptAction {
+    pub episode_id: String,
+    pub action_choice: String,
+}
+
+/// Outcome returned when a [`RespondPromptAction`] is accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptActionOutcome {
+    pub session_id: String,
+    pub episode_id: String,
+    pub action_choice: String,
+    pub action: Option<PromptAction>,
+}
+
+/// Why a [`RespondPromptAction`] was refused. Nothing was mutated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "camelCase")]
+pub enum PromptActionError {
+    /// The episode is no longer active, already settled, or belongs to a different session.
+    EpisodeSettled,
+    /// The chosen action is empty or not allowed for the prompt.
+    InvalidChoice { choice: String },
 }
 
 /// One session's triage of an attention episode: settled (done), snoozed, or open.
@@ -811,6 +869,8 @@ impl AgentEventBus {
                 seeds: HashMap::new(),
                 reads: HashMap::new(),
                 triage: HashMap::new(),
+                prompt_actions: HashMap::new(),
+                settled_prompt_episodes: HashMap::new(),
                 capacity,
             }),
             stamp_sink: Mutex::new(None),
@@ -1056,6 +1116,8 @@ impl AgentEventBus {
         let seed = log.seeds.remove(session_id).is_some();
         let read = log.reads.remove(session_id).is_some();
         log.triage.remove(session_id);
+        log.prompt_actions.remove(session_id);
+        log.settled_prompt_episodes.remove(session_id);
         log.retained.retain(|row| row.session_id != session_id);
         drop(log);
         let input = self.inputs.lock().sessions.remove(session_id).is_some();
@@ -1161,6 +1223,109 @@ impl AgentEventBus {
         mark.triage_revision = Some(mark.revision().saturating_add(1));
         log.triage.insert(session_id.to_string(), mark.clone());
         Ok(mark)
+    }
+
+    /// Attach a structured [`PromptAction`] to `session_id`'s current attention episode.
+    pub fn set_prompt_action(
+        &self,
+        session_id: &str,
+        episode_id: impl Into<String>,
+        action: PromptAction,
+    ) {
+        let mut log = self.log.lock();
+        let episode_id = episode_id.into();
+        if log
+            .settled_prompt_episodes
+            .get(session_id)
+            .is_some_and(|settled| settled == &episode_id)
+        {
+            log.settled_prompt_episodes.remove(session_id);
+        }
+        log.prompt_actions
+            .insert(session_id.to_string(), (episode_id, action));
+    }
+
+    /// Return the active [`PromptAction`] for `session_id`, if any.
+    pub fn prompt_action(&self, session_id: &str) -> Option<(String, PromptAction)> {
+        let log = self.log.lock();
+        let (stored_ep, action) = log.prompt_actions.get(session_id)?;
+        if let Some(current_ep) = log.reads.get(session_id).and_then(|m| m.episode.as_deref()) {
+            if current_ep != stored_ep {
+                return None;
+            }
+        }
+        Some((stored_ep.clone(), action.clone()))
+    }
+
+    /// Clear any attached [`PromptAction`] for `session_id`.
+    pub fn clear_prompt_action(&self, session_id: &str) {
+        self.log.lock().prompt_actions.remove(session_id);
+    }
+
+    /// Respond to a structured [`PromptAction`] on a specific attention episode.
+    ///
+    /// Refuses stale, settled, or mismatched episodes with [`PromptActionError::EpisodeSettled`]
+    /// without mutating unrelated sessions.
+    pub fn respond_prompt_action(
+        &self,
+        session_id: &str,
+        request: &RespondPromptAction,
+    ) -> Result<PromptActionOutcome, PromptActionError> {
+        if request.action_choice.trim().is_empty() {
+            return Err(PromptActionError::InvalidChoice {
+                choice: request.action_choice.clone(),
+            });
+        }
+        let mut log = self.log.lock();
+        let triage = effective_triage(&log, session_id);
+        if triage.episode.as_deref() == Some(request.episode_id.as_str())
+            && triage.state() == TriageState::Done
+        {
+            return Err(PromptActionError::EpisodeSettled);
+        }
+        if log
+            .settled_prompt_episodes
+            .get(session_id)
+            .is_some_and(|settled| settled == &request.episode_id)
+        {
+            return Err(PromptActionError::EpisodeSettled);
+        }
+        let current_ep = log.reads.get(session_id).and_then(|m| m.episode.as_deref());
+        if let Some(ep) = current_ep {
+            if ep != request.episode_id {
+                return Err(PromptActionError::EpisodeSettled);
+            }
+        }
+        let stored_action = match log.prompt_actions.get(session_id) {
+            Some((stored_ep, action)) => {
+                if stored_ep != &request.episode_id {
+                    return Err(PromptActionError::EpisodeSettled);
+                }
+                Some(action.clone())
+            }
+            None => {
+                if current_ep != Some(request.episode_id.as_str()) {
+                    return Err(PromptActionError::EpisodeSettled);
+                }
+                None
+            }
+        };
+        if let Some(PromptAction::AskOverlay { options, .. }) = &stored_action {
+            if !options.is_empty() && !options.iter().any(|opt| opt == &request.action_choice) {
+                return Err(PromptActionError::InvalidChoice {
+                    choice: request.action_choice.clone(),
+                });
+            }
+        }
+        log.prompt_actions.remove(session_id);
+        log.settled_prompt_episodes
+            .insert(session_id.to_string(), request.episode_id.clone());
+        Ok(PromptActionOutcome {
+            session_id: session_id.to_string(),
+            episode_id: request.episode_id.clone(),
+            action_choice: request.action_choice.clone(),
+            action: stored_action,
+        })
     }
 
     /// Marks the session's current episode read and republishes its latest reading under a new
@@ -3301,6 +3466,110 @@ mod tests {
                 },
             );
             assert_eq!(fresh.triage("s").state(), TriageState::Done);
+        }
+
+        #[test]
+        fn prompt_action_variants_serialize_and_round_trip() {
+            let variants = vec![
+                PromptAction::ToolApproval {
+                    tool_name: "bash".into(),
+                    summary: "Run cargo test".into(),
+                },
+                PromptAction::PermissionOverlay {
+                    scope: "network".into(),
+                },
+                PromptAction::AskOverlay {
+                    question: "Continue?".into(),
+                    options: vec!["yes".into(), "no".into()],
+                },
+                PromptAction::Questions { count: 3 },
+                PromptAction::PlanReview {
+                    plan_title: "Refactor auth".into(),
+                },
+            ];
+            for variant in variants {
+                let wire = serde_json::to_value(&variant).expect("serialize PromptAction");
+                let decoded: PromptAction =
+                    serde_json::from_value(wire).expect("deserialize PromptAction");
+                assert_eq!(decoded, variant);
+            }
+        }
+
+        #[test]
+        fn respond_prompt_action_handles_round_trip_and_rejects_settled_episode() {
+            let bus = AgentEventBus::with_clock(16, Box::new(|| 1_000));
+            bus.set_prompt_action(
+                "s1",
+                "prompt:p1",
+                PromptAction::AskOverlay {
+                    question: "Apply patch?".into(),
+                    options: vec!["approve".into(), "deny".into()],
+                },
+            );
+            bus.set_prompt_action(
+                "s2",
+                "prompt:p2",
+                PromptAction::ToolApproval {
+                    tool_name: "write_file".into(),
+                    summary: "Write config".into(),
+                },
+            );
+
+            // Invalid choice for AskOverlay is refused without clearing the prompt.
+            assert_eq!(
+                bus.respond_prompt_action(
+                    "s1",
+                    &RespondPromptAction {
+                        episode_id: "prompt:p1".into(),
+                        action_choice: "maybe".into(),
+                    },
+                ),
+                Err(PromptActionError::InvalidChoice {
+                    choice: "maybe".into(),
+                })
+            );
+            assert!(bus.prompt_action("s1").is_some());
+
+            // Valid choice succeeds and clears only s1.
+            let outcome = bus
+                .respond_prompt_action(
+                    "s1",
+                    &RespondPromptAction {
+                        episode_id: "prompt:p1".into(),
+                        action_choice: "approve".into(),
+                    },
+                )
+                .expect("accept valid choice");
+            assert_eq!(outcome.session_id, "s1");
+            assert_eq!(outcome.episode_id, "prompt:p1");
+            assert_eq!(outcome.action_choice, "approve");
+            assert!(bus.prompt_action("s1").is_none());
+            assert!(bus.prompt_action("s2").is_some());
+
+            // Responding again to the settled episode returns EpisodeSettled.
+            assert_eq!(
+                bus.respond_prompt_action(
+                    "s1",
+                    &RespondPromptAction {
+                        episode_id: "prompt:p1".into(),
+                        action_choice: "deny".into(),
+                    },
+                ),
+                Err(PromptActionError::EpisodeSettled)
+            );
+
+            // Responding with a stale episode id on s2 returns EpisodeSettled without mutating s2.
+            assert_eq!(
+                bus.respond_prompt_action(
+                    "s2",
+                    &RespondPromptAction {
+                        episode_id: "prompt:stale".into(),
+                        action_choice: "approve".into(),
+                    },
+                ),
+                Err(PromptActionError::EpisodeSettled)
+            );
+            assert!(bus.prompt_action("s2").is_some());
         }
     }
 }

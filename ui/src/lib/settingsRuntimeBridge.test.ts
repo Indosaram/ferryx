@@ -45,7 +45,7 @@ describe("browser appearance push", () => {
     expect(ipc.setBrowserAppearance.mock.calls).toEqual([[{ dark: true, system: false, background: "#0a0a0a" }]]);
 
     // Same resolved appearance and background: no second IPC.
-    saveAppearanceSettings({ renderMath: false });
+    saveAppearanceSettings({ legacyCssDropped: true });
     expect(ipc.setBrowserAppearance).toHaveBeenCalledTimes(1);
 
     document.documentElement.style.setProperty("--background", "#ffffff");
@@ -79,7 +79,7 @@ describe("browser appearance push", () => {
     try {
       installSettingsRuntimeBridge();
       await vi.waitFor(() => expect(warn).toHaveBeenCalled());
-      saveAppearanceSettings({ renderMath: false });
+      saveAppearanceSettings({ legacyCssDropped: true });
       expect(ipc.setBrowserAppearance).toHaveBeenCalledTimes(2);
       expect(ipc.setBrowserAppearance.mock.calls[1]?.[0]).toMatchObject({ dark: false });
     } finally {

@@ -2586,4 +2586,35 @@ impl HandoverManager {
             retirement_action();
         });
     }
+
+    /// Resolves whether a retiring macOS daemon predecessor should enter
+    /// `Reaper` mode to preserve TCC responsibility lineage for remaining local
+    /// child processes, leaving `legacy-*.transaction` files untouched.
+    pub fn should_enter_reaper(
+        &self,
+        tcc_identity: &crate::daemon::runtime_stage::MacosTccIdentity,
+        local_child_count: usize,
+    ) -> bool {
+        crate::daemon::reaper::ReaperPolicy::should_enter_reaper(tcc_identity, local_child_count)
+    }
+
+    /// Atomically creates `handover.inprogress` inside `runtime_dir` so a stuck
+    /// handover (> 20s) can be claimed by a single `daemon::rescue` caller.
+    pub fn mark_handover_in_progress(
+        &self,
+        runtime_dir: &std::path::Path,
+    ) -> std::io::Result<PathBuf> {
+        let marker = crate::daemon::rescue::handover_marker_path(runtime_dir);
+        crate::daemon::rescue::create_handover_marker(&marker)?;
+        Ok(marker)
+    }
+
+    /// Clears `handover.inprogress` inside `runtime_dir` once handover completes or aborts.
+    pub fn clear_handover_in_progress(
+        &self,
+        runtime_dir: &std::path::Path,
+    ) -> std::io::Result<bool> {
+        let marker = crate::daemon::rescue::handover_marker_path(runtime_dir);
+        crate::daemon::rescue::remove_handover_marker(&marker)
+    }
 }

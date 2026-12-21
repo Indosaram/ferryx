@@ -311,7 +311,8 @@ pub fn build_row_instances(
                         ],
                         color: fg_color,
                         is_color: if entry.is_color { 1.0 } else { 0.0 },
-                        _pad: [0.0; 3],
+                        atlas_layer: entry.layer as f32,
+                        _pad: [0.0; 2],
                     });
                 }
             }

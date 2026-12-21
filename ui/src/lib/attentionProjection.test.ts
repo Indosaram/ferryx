@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { selectUnifiedAttentionCounts, selectUnifiedInboxItems } from "./attentionProjection";
+import {
+  partitionAttentionShelves,
+  selectUnifiedAttentionCounts,
+  selectUnifiedInboxItems,
+  type UnifiedInboxItem,
+} from "./attentionProjection";
 import { panelSnapshotFixture } from "./supervisorPanel/fixtures";
 import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 import { recordOptimisticAck, resetSessionStatusStoreForTests } from "./sessionStatusStore";
@@ -94,5 +99,44 @@ describe("unified attention projection", () => {
     expect(selectUnifiedInboxItems({ snapshot, workspaces: [workspace], peerWindowItems: items })).toEqual(items);
     const tied = items.map((item) => ({ ...item, returnAtMs: 0 }));
     expect(selectUnifiedInboxItems({ snapshot, peerWindowItems: tied }).map((item) => item.key)).toEqual(["project:failed", "project:waiting", "project:bell", "project:done"]);
+  });
+
+  it("partitions attention items into Stage (urgent active) and Center (finished, snoozed, muted/chatty)", () => {
+    const baseItem = (overrides: Partial<UnifiedInboxItem> & Pick<UnifiedInboxItem, "key">): UnifiedInboxItem => ({
+      kind: "approval",
+      sessionRef: null,
+      backendSessionId: null,
+      workspaceId: "ws",
+      sessionId: overrides.key,
+      tabId: null,
+      worktreePath: null,
+      title: overrides.key,
+      locationLabel: "repo / main",
+      hostLabel: null,
+      reason: null,
+      returnAtMs: 1_000,
+      episodeId: `ep-${overrides.key}`,
+      promptId: null,
+      decision: null,
+      ...overrides,
+    });
+
+    const items: UnifiedInboxItem[] = [
+      baseItem({ key: "tool-1", promptAction: { type: "toolApproval", toolName: "bash", summary: "run tests" } }),
+      baseItem({ key: "tool-2", kind: "failed" }),
+      baseItem({ key: "snoozed-1", triageState: "snoozed", promptAction: { type: "permissionOverlay", scope: "fs:write" } }),
+      baseItem({ key: "finished-1", kind: "completed" }),
+      baseItem({ key: "chatty-1", chatty: true }),
+      baseItem({ key: "muted-1", sessionId: "s-muted" }),
+      baseItem({ key: "expired-snooze", snoozeUntilMs: 500 }),
+    ];
+
+    const shelves = partitionAttentionShelves(items, {
+      nowMs: 1_000,
+      mutedSessionIds: new Set(["s-muted"]),
+    });
+
+    expect(shelves.stage.map((i) => i.key)).toEqual(["tool-1", "tool-2", "expired-snooze"]);
+    expect(shelves.center.map((i) => i.key)).toEqual(["snoozed-1", "finished-1", "chatty-1", "muted-1"]);
   });
 });

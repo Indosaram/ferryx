@@ -70,7 +70,6 @@ function runBridge(fakeWindow: FakeWindow): Ring {
   const fakeConsole = { log: () => {}, info: () => {}, warn: () => {}, error: () => {} };
   const doc = document.implementation.createHTMLDocument('guest');
   fakeWindow.open = () => null;
-  // eslint-disable-next-line @typescript-eslint/no-implied-eval
   const run = new Function('window', 'location', 'document', 'console', script);
   run(fakeWindow, fakeLocation, doc, fakeConsole);
   return fakeWindow.__FERRYX_BROWSER_CONSOLE__ ?? [];
@@ -90,7 +89,6 @@ describe('guest bridge geolocation refusal', () => {
     doc.addEventListener('ferryx-intent', (event) => recordIntent(intents, event));
     const fakeWindow: FakeWindow = { close: () => {}, open: () => null };
     const fakeConsole = { log: () => {}, info: () => {}, warn: () => {}, error: () => {} };
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
     new Function('window', 'location', 'document', 'console', 'navigator', script)(
       fakeWindow, { href: 'https://maps.example/', assign: () => {} }, doc, fakeConsole, { geolocation, platform: '', userAgent: '' },
     );
@@ -114,7 +112,6 @@ describe('guest bridge geolocation refusal', () => {
     const intents: unknown[] = [];
     doc.addEventListener('ferryx-intent', (event) => recordIntent(intents, event));
     const fakeConsole = { log: () => {}, info: () => {}, warn: () => {}, error: () => {} };
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
     new Function('window', 'location', 'document', 'console', 'navigator', nonPopupBridgeScript())(
       { close: () => {}, open: () => null }, { href: 'https://maps.example/', assign: () => {} }, doc, fakeConsole,
       { geolocation, platform: '', userAgent: '' },
@@ -146,7 +143,6 @@ describe('guest bridge window.open scripted-open note', () => {
     const fakeWindow: FakeWindow = { close: () => {} };
     const fakeConsole = { log: () => {}, info: () => {}, warn: () => {}, error: () => {} };
     fakeWindow.open = (url: string) => { order.push(`engine-open:${url}`); return null; };
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
     new Function('window', 'location', 'document', 'console', nonPopupBridgeScript(nativeOpen))(
       fakeWindow, { href: 'https://app.example/', assign: () => {} }, doc, fakeConsole,
     );
@@ -190,7 +186,6 @@ function personWindow(seen: string[]): DialogWindow {
 const dialogCaptures: [string, (win: DialogWindow) => void][] = [
   ['system webview guest bridge', (win) => {
     const fakeConsole = { log: () => {}, info: () => {}, warn: () => {}, error: () => {} };
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
     new Function('window', 'location', 'document', 'console', nonPopupBridgeScript())(
       win, { href: 'https://example.com/', assign: () => {} }, document.implementation.createHTMLDocument('guest'), fakeConsole,
     );
@@ -198,7 +193,6 @@ const dialogCaptures: [string, (win: DialogWindow) => void][] = [
   ['Chromium dialog capture', (win) => {
     const source = readFileSync(resolve(__dirname, '../../../src-tauri/src/browser/agent/cef_backend.rs'), 'utf8');
     const script = between(source, 'const DIALOG_CAPTURE_SCRIPT: &str = r#"', '"#;');
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
     new Function('window', script)(win);
   }],
 ];
@@ -215,7 +209,6 @@ describe('guest bridge passthrough dialog report', () => {
     });
     const win = personWindow(order);
     const fakeConsole = { log: () => {}, info: () => {}, warn: () => {}, error: () => {} };
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
     new Function('window', 'location', 'document', 'console', nonPopupBridgeScript())(
       win, { href: 'https://example.com/', assign: () => {} }, doc, fakeConsole,
     );
@@ -234,7 +227,6 @@ describe('guest bridge passthrough dialog report', () => {
     const brokerSource = readFileSync(resolve(__dirname, '../../../src-tauri/src/browser/bridge/broker.js'), 'utf8')
       .replace('const hooks = null;', 'const hooks = __hooks;');
     const runBroker = () =>
-      // eslint-disable-next-line @typescript-eslint/no-implied-eval
       new Function('globalThis', 'window', 'document', '__hooks', 'CustomEvent', brokerSource)({}, dom.window, doc, {
         channel: () => (body: string) => posts.push(JSON.parse(body)),
         isTrusted: () => true,
@@ -242,7 +234,6 @@ describe('guest bridge passthrough dialog report', () => {
     const win = personWindow([]);
     const fakeConsole = { log: () => {}, info: () => {}, warn: () => {}, error: () => {} };
     const runGuest = () =>
-      // eslint-disable-next-line @typescript-eslint/no-implied-eval
       new Function('window', 'location', 'document', 'console', 'CustomEvent', nonPopupBridgeScript())(
         win, { href: 'https://example.com/', assign: () => {} }, doc, fakeConsole, dom.window.CustomEvent,
       );
@@ -354,7 +345,6 @@ describe('guest bridge under the Tauri dialog plugin', () => {
     dom.window.eval(PLUGIN_DIALOG_INIT_2_7_2);
     expect(String(win.alert)).toContain('plugin:dialog|');
     const fakeConsole = { log: () => {}, info: () => {}, warn: () => {}, error: () => {} };
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
     new Function('window', 'location', 'document', 'console', 'CustomEvent', nonPopupBridgeScript())(
       win, { href: 'https://example.com/', assign: () => {} }, dom.window.document, fakeConsole, dom.window.CustomEvent,
     );
@@ -388,7 +378,6 @@ describe('guest bridge under the Tauri dialog plugin', () => {
     });
     dom.window.eval(PLUGIN_DIALOG_INIT_2_7_2);
     const fakeConsole = { log: () => {}, info: () => {}, warn: () => {}, error: () => {} };
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
     new Function('window', 'location', 'document', 'console', 'CustomEvent', nonPopupBridgeScript())(
       win, { href: 'https://example.com/', assign: () => {} }, dom.window.document, fakeConsole, dom.window.CustomEvent,
     );
@@ -410,7 +399,6 @@ describe('guest bridge under the Tauri dialog plugin', () => {
     const win = dom.window as unknown as DialogWindow & typeof globalThis;
     const fakeConsole = { log: () => {}, info: () => {}, warn: () => {}, error: () => {} };
     const runBridgeIn = (target: Window) =>
-      // eslint-disable-next-line @typescript-eslint/no-implied-eval
       new Function('window', 'location', 'document', 'console', 'CustomEvent', nonPopupBridgeScript())(
         target, { href: 'https://example.com/', assign: () => {} }, target.document, fakeConsole, dom.window.CustomEvent,
       );

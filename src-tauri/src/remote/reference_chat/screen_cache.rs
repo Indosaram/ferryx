@@ -102,6 +102,12 @@ pub struct ReferenceScreenCache {
     /// from the memo.
     #[cfg(test)]
     mirrors_built: std::sync::atomic::AtomicUsize,
+    /// This cache's own full and discontinuous reads. The perf counters are process-wide, so a
+    /// test that asserts on them would also count every other test's reads running in parallel.
+    #[cfg(test)]
+    full_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    discontinuous_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// What a resume attach says about the output since the cached read.
@@ -122,6 +128,10 @@ impl ReferenceScreenCache {
             slots: parking_lot::Mutex::new(Slots::default()),
             #[cfg(test)]
             mirrors_built: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            full_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            discontinuous_reads: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -277,12 +287,12 @@ impl ReferenceScreenCache {
                         *guard = Some(next);
                         return Ok(snapshot);
                     }
-                    Resume::Discontinuous => increment(Counter::ScreenDiscontinuous),
+                    Resume::Discontinuous => self.count(Counter::ScreenDiscontinuous),
                 }
             }
         }
 
-        increment(Counter::ScreenFull);
+        self.count(Counter::ScreenFull);
         let history = backend
             .snapshot_with_sequence(session_id, None)
             .await
@@ -327,6 +337,28 @@ impl ReferenceScreenCache {
             }
         }
         reconstruction
+    }
+
+    fn count(&self, counter: Counter) {
+        increment(counter);
+        #[cfg(test)]
+        match counter {
+            Counter::ScreenFull => &self.full_reads,
+            Counter::ScreenDiscontinuous => &self.discontinuous_reads,
+            _ => return,
+        }
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How often this cache counted `counter` (full or discontinuous reads only).
+    #[cfg(test)]
+    fn counted(&self, counter: Counter) -> usize {
+        match counter {
+            Counter::ScreenFull => &self.full_reads,
+            Counter::ScreenDiscontinuous => &self.discontinuous_reads,
+            _ => unreachable!("only full and discontinuous reads are counted per cache"),
+        }
+        .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -985,8 +1017,6 @@ mod tests {
             )
             .expect("published");
         let cache = ReferenceScreenCache::new();
-        let discontinuous_before =
-            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous);
         cache.read(&backend, SESSION).await.expect("hub read");
 
         for _ in 0..100 {
@@ -1013,8 +1043,7 @@ mod tests {
             "a hub-owned screen read replayed history into a private mirror"
         );
         assert_eq!(
-            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
-                - discontinuous_before,
+            cache.counted(Counter::ScreenDiscontinuous),
             0,
             "a hub-owned screen read stormed screen_discontinuous"
         );
@@ -1109,9 +1138,6 @@ mod tests {
         let active = HubOwnedBackend::new(80, 24);
         active.hub.register_session(SESSION);
         let cache = ReferenceScreenCache::new();
-        let discontinuous_before =
-            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous);
-        let full_before = crate::daemon::perf_counters::counter_value(Counter::ScreenFull);
 
         // 50 rounds: every background session publishes, then the active pane is read.
         for round in 0..50 {
@@ -1146,13 +1172,12 @@ mod tests {
             "a hub-owned read replayed history into a private mirror"
         );
         assert_eq!(
-            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
-                - discontinuous_before,
+            cache.counted(Counter::ScreenDiscontinuous),
             0,
             "screen_discontinuous stormed under background output"
         );
         assert_eq!(
-            crate::daemon::perf_counters::counter_value(Counter::ScreenFull) - full_before,
+            cache.counted(Counter::ScreenFull),
             0,
             "a full snapshot stormed under background output"
         );
@@ -1379,18 +1404,10 @@ mod tests {
         let backend = SyntheticGapPeerBackend::new(80, 24);
         backend.inner.publish(b"initial prompt $ \r\n");
 
-        let discontinuous_before =
-            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous);
-        let full_before = crate::daemon::perf_counters::counter_value(Counter::ScreenFull);
-
         let cache = ReferenceScreenCache::new();
         let first = cache.read_passive(&backend, SESSION).await.expect("first");
         assert!(first.text.contains("initial prompt $"));
-        assert_eq!(
-            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
-                - discontinuous_before,
-            0
-        );
+        assert_eq!(cache.counted(Counter::ScreenDiscontinuous), 0);
 
         // Simulate 15 rapid polls (e.g. 10-15/sec from reference-chat) while output arrives on
         // a remote/peer session whose daemon returns a whole-history replay tagged with a
@@ -1402,11 +1419,8 @@ mod tests {
             let _ = cache.read_passive(&backend, SESSION).await.expect("poll");
         }
 
-        let discontinuous_delta =
-            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
-                - discontinuous_before;
-        let full_delta =
-            crate::daemon::perf_counters::counter_value(Counter::ScreenFull) - full_before;
+        let discontinuous_delta = cache.counted(Counter::ScreenDiscontinuous);
+        let full_delta = cache.counted(Counter::ScreenFull);
         assert_eq!(
             discontinuous_delta, 0,
             "synthetic whole-replay gap on a non-gapped remote peer must classify as Whole, not Discontinuous"
@@ -1427,11 +1441,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         let latest = cache.read_passive(&backend, SESSION).await.expect("latest");
         assert!(latest.text.contains("stream line 15"), "{:?}", latest.text);
-        assert_eq!(
-            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
-                - discontinuous_before,
-            0
-        );
+        assert_eq!(cache.counted(Counter::ScreenDiscontinuous), 0);
     }
 
     #[test]

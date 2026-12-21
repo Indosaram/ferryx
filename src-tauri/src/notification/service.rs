@@ -8,14 +8,96 @@
 // the fence is backend state, so it belongs here rather than in a new module.
 
 use super::model::{
-    format_notification, DispatchNotificationRequest, DispatchNotificationResult,
+    format_notification, ChattyPrompt, DispatchNotificationRequest, DispatchNotificationResult,
     NotificationContent, NotificationDispatchReason, NotificationPermissionRequestDto,
     NotificationPermissionStatusDto, NotificationProbeOutcome, NotificationProbeResult,
-    NotificationSound, NotificationSource, NotificationTarget,
+    NotificationSound, NotificationSource, NotificationTarget, CHATTY_THRESHOLD,
+    CHATTY_WINDOW_SECS,
 };
 use super::permission::{platform_permission_provider, NotificationPermissionProvider};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Per-session rolling-window tracker for background notification bursts and mute state.
+#[derive(Debug, Default)]
+pub struct ChattyTracker {
+    inner: parking_lot::Mutex<ChattyState>,
+}
+
+#[derive(Debug, Default)]
+struct ChattyState {
+    events: HashMap<String, VecDeque<u64>>,
+    muted: HashSet<String>,
+}
+
+impl ChattyTracker {
+    /// Record a background alert for `session_id` at `now_secs` (monotonic or epoch seconds).
+    ///
+    /// Returns `Some(ChattyPrompt)` once the rolling [`CHATTY_WINDOW_SECS`] window reaches or
+    /// exceeds [`CHATTY_THRESHOLD`] alerts for that session.
+    pub fn record_alert(&self, session_id: &str, now_secs: u64) -> Option<ChattyPrompt> {
+        if session_id.trim().is_empty() {
+            return None;
+        }
+        let mut state = self.inner.lock();
+        let muted = state.muted.contains(session_id);
+        let window = state.events.entry(session_id.to_string()).or_default();
+        while window
+            .front()
+            .is_some_and(|ts| now_secs.saturating_sub(*ts) >= CHATTY_WINDOW_SECS)
+        {
+            window.pop_front();
+        }
+        window.push_back(now_secs);
+        let count = window.len() as u32;
+        if count >= CHATTY_THRESHOLD {
+            Some(ChattyPrompt {
+                session_id: session_id.to_string(),
+                count,
+                muted,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Mute or unmute background notifications for `session_id`.
+    pub fn mute_session_notifications(&self, session_id: &str, muted: bool) {
+        let mut state = self.inner.lock();
+        if muted {
+            state.muted.insert(session_id.to_string());
+        } else {
+            state.muted.remove(session_id);
+        }
+    }
+
+    /// Whether background notifications for `session_id` are currently muted.
+    pub fn is_session_muted(&self, session_id: &str) -> bool {
+        self.inner.lock().muted.contains(session_id)
+    }
+
+    /// Current rolling-window alert count for `session_id` at `now_secs`.
+    pub fn alert_count(&self, session_id: &str, now_secs: u64) -> u32 {
+        let mut state = self.inner.lock();
+        let Some(window) = state.events.get_mut(session_id) else {
+            return 0;
+        };
+        while window
+            .front()
+            .is_some_and(|ts| now_secs.saturating_sub(*ts) >= CHATTY_WINDOW_SECS)
+        {
+            window.pop_front();
+        }
+        window.len() as u32
+    }
+
+    /// Drop burst history and mute state for `session_id`.
+    pub fn clear_session(&self, session_id: &str) {
+        let mut state = self.inner.lock();
+        state.events.remove(session_id);
+        state.muted.remove(session_id);
+    }
+}
 
 /// Seam over the native notification backend.
 ///
@@ -190,6 +272,7 @@ pub fn preflight(status: &NotificationPermissionStatusDto) -> PreflightDecision 
 pub struct NotificationService {
     permissions: Box<dyn NotificationPermissionProvider>,
     backend: Box<dyn NativeNotificationBackend>,
+    chatty: ChattyTracker,
 }
 
 impl NotificationService {
@@ -200,12 +283,61 @@ impl NotificationService {
         Self {
             permissions,
             backend,
+            chatty: ChattyTracker::default(),
         }
     }
 
     /// Service wired to the real platform permission provider.
     pub fn with_platform_permissions(backend: Box<dyn NativeNotificationBackend>) -> Self {
         Self::new(platform_permission_provider(), backend)
+    }
+
+    /// Mute or unmute background notifications for `session_id`.
+    pub fn mute_session_notifications(&self, session_id: &str, muted: bool) {
+        self.chatty.mute_session_notifications(session_id, muted);
+    }
+
+    /// Whether background notifications for `session_id` are currently muted.
+    pub fn is_session_muted(&self, session_id: &str) -> bool {
+        self.chatty.is_session_muted(session_id)
+    }
+
+    /// Record a background alert for `session_id` at `now_secs` and return a
+    /// [`ChattyPrompt`] once the rolling burst threshold is reached.
+    pub fn record_background_alert_at(
+        &self,
+        session_id: &str,
+        now_secs: u64,
+    ) -> Option<ChattyPrompt> {
+        self.chatty.record_alert(session_id, now_secs)
+    }
+
+    fn target_session_id(request: &DispatchNotificationRequest) -> Option<&str> {
+        let target = request.target.as_ref()?;
+        if target.mail.is_some() || target.session_id.trim().is_empty() {
+            return None;
+        }
+        Some(target.session_id.as_str())
+    }
+
+    /// Dispatch a notification while tracking per-session background bursts at `now_secs`.
+    pub fn dispatch_with_chatty_at(
+        &self,
+        request: &DispatchNotificationRequest,
+        now_secs: u64,
+    ) -> DispatchNotificationResult {
+        if let Some(session_id) = Self::target_session_id(request) {
+            if self.is_session_muted(session_id) {
+                return DispatchNotificationResult::muted();
+            }
+        }
+        let result = self.dispatch(request);
+        if !result.submitted {
+            return result;
+        }
+        let prompt = Self::target_session_id(request)
+            .and_then(|session_id| self.chatty.record_alert(session_id, now_secs));
+        result.with_chatty_prompt(prompt)
     }
 
     pub fn permission_status(&self) -> NotificationPermissionStatusDto {
@@ -219,6 +351,11 @@ impl NotificationService {
 
     /// Format, preflight, and submit one notification.
     pub fn dispatch(&self, request: &DispatchNotificationRequest) -> DispatchNotificationResult {
+        if let Some(session_id) = Self::target_session_id(request) {
+            if self.is_session_muted(session_id) {
+                return DispatchNotificationResult::muted();
+            }
+        }
         let status = self.permissions.status();
         if let PreflightDecision::Reject(reason) = preflight(&status) {
             return DispatchNotificationResult::rejected(reason);
@@ -305,6 +442,11 @@ impl NotificationService {
         fence: &NotificationOrderFence,
         seq: u64,
     ) -> DispatchNotificationResult {
+        if let Some(session_id) = Self::target_session_id(request) {
+            if self.is_session_muted(session_id) {
+                return DispatchNotificationResult::muted();
+            }
+        }
         let key = request.target.as_ref().map(target_key);
         if let Some(key) = &key {
             let targets = fence.targets.lock();
@@ -1078,5 +1220,74 @@ mod tests {
             Some(9_999)
         );
         assert_eq!(targets.len(), 2);
+    }
+
+    #[test]
+    fn chatty_burst_triggers_at_threshold_and_mute_suppresses_next_alert() {
+        let backend = Arc::new(FakeBackend::default());
+        let service = service_with(
+            macos_status(NotificationAuthorization::Authorized),
+            Arc::clone(&backend),
+        );
+        let request = targeted_request("ws-1", "s1");
+
+        // Alerts 1..=9 stay below CHATTY_THRESHOLD (10).
+        for i in 0..9 {
+            let res = service.dispatch_with_chatty_at(&request, 1_000 + i);
+            assert!(res.submitted);
+            assert!(!res.muted);
+            assert!(res.chatty_prompt.is_none());
+        }
+
+        // Alert #10 inside the 60s window fires ChattyPrompt.
+        let tenth = service.dispatch_with_chatty_at(&request, 1_030);
+        assert!(tenth.submitted);
+        assert_eq!(
+            tenth.chatty_prompt,
+            Some(ChattyPrompt {
+                session_id: "s1".into(),
+                count: CHATTY_THRESHOLD,
+                muted: false,
+            })
+        );
+        assert_eq!(backend.count(), 10);
+
+        // One-click mute suppresses alert #11 without touching the backend.
+        service.mute_session_notifications("s1", true);
+        assert!(service.is_session_muted("s1"));
+        let eleventh = service.dispatch_with_chatty_at(&request, 1_031);
+        assert!(!eleventh.submitted);
+        assert!(eleventh.muted);
+        assert_eq!(backend.count(), 10);
+
+        // Sequenced dispatch also respects session mute.
+        let fence = NotificationOrderFence::default();
+        let seq_muted = service.dispatch_sequenced(&request, &fence, fence.next_seq());
+        assert!(seq_muted.muted);
+        assert_eq!(backend.count(), 10);
+
+        // Unrelated session is unaffected.
+        let other = service.dispatch_with_chatty_at(&targeted_request("ws-1", "s2"), 1_032);
+        assert!(other.submitted);
+        assert_eq!(backend.count(), 11);
+
+        // Unmuting restores delivery.
+        service.mute_session_notifications("s1", false);
+        assert!(!service.is_session_muted("s1"));
+        let resumed = service.dispatch_with_chatty_at(&request, 1_033);
+        assert!(resumed.submitted);
+        assert_eq!(backend.count(), 12);
+    }
+
+    #[test]
+    fn chatty_tracker_prunes_alerts_outside_rolling_window() {
+        let tracker = ChattyTracker::default();
+        for i in 0..9 {
+            assert!(tracker.record_alert("s1", i).is_none());
+        }
+        assert_eq!(tracker.alert_count("s1", 59), 9);
+        // Once 60s have passed since the earliest alert, older entries expire.
+        assert!(tracker.record_alert("s1", CHATTY_WINDOW_SECS + 5).is_none());
+        assert_eq!(tracker.alert_count("s1", CHATTY_WINDOW_SECS + 5), 4);
     }
 }

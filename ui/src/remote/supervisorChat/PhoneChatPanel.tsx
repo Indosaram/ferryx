@@ -5,7 +5,7 @@
 // runtime stamp; the phone screen is only the chat, so there that news is a supervisor message.
 // There is no control here that moves the supervisor; `ferryx hub move-here` stays the only way.
 import { Brain, Cpu, GitBranch } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
 import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPill";
@@ -160,18 +160,24 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
   const routeMessage = routing.queueMachine
     ? `I can't reach ${holderLabel} right now. Messages you send wait on ${routing.queueMachine.label}${routing.queued > 0 ? ` (${routing.queued} queued)` : ""} and reach me when it's back.`
     : `I can't reach ${holderLabel} right now. New chats wait until it's back.`;
-  const routeSeenAt = useRef<{ text: string; atMs: number } | null>(null);
-  if (fill && !routing.holderReachable && routeSeenAt.current?.text !== routeMessage) {
-    routeSeenAt.current = { text: routeMessage, atMs: nowMs ?? Date.now() };
-  }
+  const [routeSeen, setRouteSeen] = useState<{ text: string; atMs: number } | null>(() =>
+    fill && !routing.holderReachable ? { text: routeMessage, atMs: nowMs ?? Date.now() } : null,
+  );
+  useEffect(() => {
+    if (!fill || routing.holderReachable) return;
+    setRouteSeen((current) =>
+      current?.text === routeMessage ? current : { text: routeMessage, atMs: nowMs ?? Date.now() },
+    );
+  }, [fill, nowMs, routeMessage, routing.holderReachable]);
+  const routeNoticeAtMs = routeSeen?.text === routeMessage ? routeSeen.atMs : (nowMs ?? Date.now());
   const routeNotice: ChatFeedEntry | null =
-    fill && !routing.holderReachable && routeSeenAt.current
+    fill && !routing.holderReachable
       ? {
           key: "route",
-          atMs: routeSeenAt.current.atMs,
+          atMs: routeNoticeAtMs,
           open: true,
           node: (
-            <SupervisorEvent touch label="heads up" tone="warning" atMs={routeSeenAt.current.atMs}>
+            <SupervisorEvent touch label="heads up" tone="warning" atMs={routeNoticeAtMs}>
               <p role="status" data-testid="phone-chat-route" data-reachable="false" className="text-phone-body text-chat-foreground">
                 {routeMessage}
               </p>
@@ -179,6 +185,30 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
           ),
         }
       : null;
+
+  const memoryButton = (
+    <button
+      type="button"
+      data-testid="phone-chat-open-memory"
+      aria-label="Memory"
+      onClick={() => setSheet("memory")}
+      className={cn(SHEET_BUTTON, fill && "min-w-11 bg-transparent px-2 text-chat-foreground-secondary")}
+    >
+      <Brain aria-hidden className="size-4" />
+    </button>
+  );
+  const childrenButton = activeThreadId && children.length > 0 ? (
+    <button
+      type="button"
+      data-testid="phone-chat-open-children"
+      aria-label={`Sub-threads (${children.length})`}
+      onClick={() => setSheet("children")}
+      className={cn(SHEET_BUTTON, fill && "min-w-11 bg-transparent px-2 text-chat-foreground-secondary")}
+    >
+      <GitBranch aria-hidden className="size-4" />
+      <span className="tabular-nums">{children.length}</span>
+    </button>
+  ) : null;
 
   return (
     <section
@@ -190,21 +220,8 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
       <div className={cn("flex min-w-0 flex-wrap items-center gap-2", fill && "hidden")}>
         <h2 className="min-w-0 flex-1 truncate px-1 text-phone-title font-semibold text-chat-foreground">Chat</h2>
         {fill ? null : harnessButton}
-        <button type="button" data-testid="phone-chat-open-memory" aria-label="Memory" onClick={() => setSheet("memory")} className={SHEET_BUTTON}>
-          <Brain aria-hidden className="size-4" />
-        </button>
-        {activeThreadId && children.length > 0 ? (
-          <button
-            type="button"
-            data-testid="phone-chat-open-children"
-            aria-label={`Sub-threads (${children.length})`}
-            onClick={() => setSheet("children")}
-            className={SHEET_BUTTON}
-          >
-            <GitBranch aria-hidden className="size-4" />
-            <span className="tabular-nums">{children.length}</span>
-          </button>
-        ) : null}
+        {fill ? null : memoryButton}
+        {fill ? null : childrenButton}
       </div>
       {fill ? null : (
         <div className="flex min-w-0 flex-wrap items-center gap-2 px-1">
@@ -231,7 +248,13 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
         holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. New threads wait until it's back.`}
         queueMachineLabel={routing.queueMachine?.label ?? null}
         feed={routeNotice ? [...(feed ?? []), routeNotice] : feed}
-        headerActions={fill ? harnessButton : undefined}
+        headerActions={fill ? (
+          <>
+            {harnessButton}
+            {memoryButton}
+            {childrenButton}
+          </>
+        ) : undefined}
         composerActions={composerActions}
         nowMs={nowMs}
         className={fill ? "min-h-0 flex-1" : undefined}

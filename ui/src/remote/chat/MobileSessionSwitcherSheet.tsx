@@ -1,9 +1,10 @@
-import { Plus, Terminal, type LucideIcon } from "lucide-react";
+import { Plus, SquarePen, Terminal, type LucideIcon } from "lucide-react";
 import type { RemoteTerminalTabInfo } from "../RemoteSessionList";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { agentDisplayNameForType } from "../../lib/agentTitle";
 import { cn } from "../../lib/cn";
 import { disambiguateTabTexts } from "../../lib/tabTitle";
+import { useOverlayHistory } from "../home/usePhoneNavigation";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 
 /** Status vocabulary from t3code STATUS_LABEL_BY_STATUS (t3code, MIT): working -> "Working",
@@ -47,6 +48,7 @@ export interface MobileSessionSwitcherSheetProps {
   disabled?: boolean;
   onSelectTab: (tab: RemoteTerminalTabInfo) => void;
   onNewTerminal: () => void;
+  onNewChat?: () => void;
 }
 
 export function MobileSessionSwitcherSheet({
@@ -59,11 +61,42 @@ export function MobileSessionSwitcherSheet({
   disabled = false,
   onSelectTab,
   onNewTerminal,
+  onNewChat,
 }: MobileSessionSwitcherSheetProps) {
+  useOverlayHistory(open, () => onOpenChange(false));
   const isPending = Boolean(pending);
   const rowLabels = sessionRowLabels(tabs, worktreeLabel);
 
-  const footer = (
+  const footer = onNewChat ? (
+    <div className="flex items-center gap-2">
+      <button
+        type="button"
+        data-testid="session-switcher-new-chat"
+        disabled={isPending || disabled}
+        onClick={() => {
+          onNewChat();
+          onOpenChange(false);
+        }}
+        className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-chat-foreground font-medium text-chat-screen transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <SquarePen className="size-4 shrink-0" aria-hidden="true" />
+        <span>New chat</span>
+      </button>
+      <button
+        type="button"
+        data-testid="session-switcher-new-terminal"
+        disabled={isPending || disabled}
+        onClick={() => {
+          onNewTerminal();
+          onOpenChange(false);
+        }}
+        className="flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-chat-border bg-chat-surface-raised px-3.5 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <Terminal className="size-4 shrink-0" aria-hidden="true" />
+        <span>Terminal</span>
+      </button>
+    </div>
+  ) : (
     <button
       type="button"
       data-testid="session-switcher-new-terminal"

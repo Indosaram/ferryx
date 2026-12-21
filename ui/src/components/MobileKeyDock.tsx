@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
   ClipboardPaste,
   CornerDownLeft,
   Delete,
@@ -14,6 +15,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { haptic } from "../remote/haptics";
 
 export type DockModifierState = "off" | "oneshot" | "locked";
 
@@ -33,8 +35,17 @@ export const HOLD_REPEAT_INTERVAL_MS = 55;
 /** Trackpad drags shorter than the deadzone send nothing; past it, every step sends one arrow. */
 export const TRACKPAD_DEADZONE_PX = 14;
 export const TRACKPAD_STEP_PX = 18;
+/** Upward swipe distance on an arrow key that emits its navigation counterpart (Home/End/PgUp/PgDn). */
+export const ARROW_SWIPE_THRESHOLD_PX = -28;
 
-type ArrowAction = "up" | "down" | "left" | "right";
+export type ArrowAction = "up" | "down" | "left" | "right";
+
+export const ARROW_SWIPE_SEQUENCES: Readonly<Record<ArrowAction, string>> = {
+  left: "\x1b[H",
+  right: "\x1b[F",
+  up: "\x1b[5~",
+  down: "\x1b[6~",
+};
 
 /**
  * Arrow keys for a trackpad drag of (dx, dy) from its anchor: the dominant axis only, one key per
@@ -125,6 +136,8 @@ type MobileKeyDockProps = {
   keyboardOpen?: boolean;
   /** Receives clipboard text read on an explicit Paste tap; the Paste key is shown only with it. */
   onPasteText?: (text: string) => void;
+  /** Blurs the active terminal input sink to dismiss the soft keyboard without losing session focus. */
+  onHideKeyboard?: () => void;
 };
 
 /** Keys that already carry their chord and ignore latched modifiers. */
@@ -165,6 +178,7 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   compact = false,
   keyboardOpen = false,
   onPasteText,
+  onHideKeyboard,
 }) => {
   const [isExpanded, setIsExpanded] = useState(false);
   const [trackpadOpen, setTrackpadOpen] = useState(false);
@@ -187,6 +201,7 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   const repeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const longPressRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressFiredRef = useRef(false);
+  const arrowSwipeRef = useRef<{ action: ArrowAction; startY: number; swiped: boolean } | null>(null);
   const trackpadAnchorRef = useRef<{ x: number; y: number } | null>(null);
   const miniDragRef = useRef<{ startY: number; startTop: number; lastX: number } | null>(null);
   const miniDockRef = useRef<HTMLDivElement | null>(null);
@@ -215,13 +230,17 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   };
 
   const vibrate = () => {
-    if (!("vibrate" in navigator)) return;
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-    try {
-      navigator.vibrate(15);
-    } catch {
-      // Haptics are optional; a refusing platform simply stays silent.
+    haptic("selection");
+  };
+
+  const hideKeyboard = () => {
+    vibrate();
+    if (onHideKeyboard) {
+      onHideKeyboard();
+      return;
     }
+    const active = document.activeElement;
+    if (active instanceof HTMLElement) active.blur();
   };
 
   const toggleModifier = (name: DockModifierName) => {
@@ -379,16 +398,49 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   }
 
   const showNavigationRow = !compact || isExpanded;
-  const repeatKey = (action: string, ariaLabel: string, icon: React.ReactNode) => (
+  const repeatKey = (action: string, ariaLabel: string, icon: React.ReactNode, fluid = false) => (
     <KeyButton
       icon={icon}
       ariaLabel={ariaLabel}
+      fluid={fluid}
       onClick={(event) => {
         // A pointer press already sent the key; only keyboard activation (detail 0) sends here.
         if (event.detail === 0) triggerKey(action);
       }}
       onPress={() => startRepeat(action)}
       onRelease={stopGestureTimers}
+    />
+  );
+
+  const arrowKey = (action: ArrowAction, ariaLabel: string, icon: React.ReactNode, fluid = false) => (
+    <KeyButton
+      icon={icon}
+      ariaLabel={ariaLabel}
+      fluid={fluid}
+      title={`${ariaLabel} (swipe up for ${
+        action === "left" ? "Home" : action === "right" ? "End" : action === "up" ? "Page Up" : "Page Down"
+      })`}
+      onClick={(event) => {
+        if (event.detail === 0) triggerKey(action);
+      }}
+      onPress={(event) => {
+        arrowSwipeRef.current = { action, startY: event.clientY, swiped: false };
+        startRepeat(action);
+      }}
+      onPointerMove={(event) => {
+        const swipe = arrowSwipeRef.current;
+        if (!swipe || swipe.action !== action || swipe.swiped) return;
+        if (event.clientY - swipe.startY <= ARROW_SWIPE_THRESHOLD_PX) {
+          swipe.swiped = true;
+          stopGestureTimers();
+          haptic("light");
+          onSendKeyRef.current(ARROW_SWIPE_SEQUENCES[action]);
+        }
+      }}
+      onRelease={() => {
+        arrowSwipeRef.current = null;
+        stopGestureTimers();
+      }}
     />
   );
 
@@ -468,24 +520,27 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
         </div>
       ) : null}
 
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 px-2 pt-1.5">
-        <KeyButton label="Esc" onClick={() => triggerKey("esc")} />
-        <KeyButton label="Tab" onClick={() => triggerKey("tab")} />
+      <div data-testid="mobile-key-dock-primary" className="flex flex-nowrap gap-1 px-1.5 pt-1.5">
+        <KeyButton label="Esc" fluid className="text-[11px]" onClick={() => triggerKey("esc")} />
+        <KeyButton label="Tab" fluid className="text-[11px]" onClick={() => triggerKey("tab")} />
         {(["ctrl", "alt", "shift"] as const).map((name) => (
           <ModifierButton
             key={name}
             label={name === "ctrl" ? "Ctrl" : name === "alt" ? "Alt" : "Shift"}
             state={modifiers[name]}
+            fluid
+            className="text-[11px]"
             onClick={() => toggleModifier(name)}
             onPress={() => startModifierLongPress(name)}
             onRelease={stopGestureTimers}
           />
         ))}
-        <KeyButton label="Ctrl-C" onClick={() => triggerKey("ctrl-c")} className="font-bold text-chat-danger" />
+        <KeyButton label="Ctrl-C" fluid onClick={() => triggerKey("ctrl-c")} className="font-bold text-[11px] text-chat-danger" />
         <KeyButton
           icon={<SlidersHorizontal className="size-4" aria-hidden="true" />}
           active={isExpanded}
           pressed={isExpanded}
+          fluid
           onClick={() => setIsExpanded(!isExpanded)}
           title="More keys"
           ariaLabel="More keys"
@@ -498,6 +553,8 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
             label="Line"
             active={inputMode === "line"}
             pressed={inputMode === "line"}
+            fluid
+            className="text-[11px]"
             title={inputMode === "line" ? "Line input: edit a whole line, then send it" : "Direct input: every key goes straight to the terminal"}
             testId="remote-terminal-input-mode-toggle"
             onClick={() => onInputModeChange(inputMode === "line" ? "direct" : "line")}
@@ -506,18 +563,26 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
       </div>
 
       {showNavigationRow ? (
-        <div data-testid="mobile-key-dock-navigation" className="grid grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 px-2 pt-1">
-          {repeatKey("left", "Left", <ArrowLeft className={ARROW_ICON} aria-hidden="true" />)}
-          {repeatKey("up", "Up", <ArrowUp className={ARROW_ICON} aria-hidden="true" />)}
-          {repeatKey("down", "Down", <ArrowDown className={ARROW_ICON} aria-hidden="true" />)}
-          {repeatKey("right", "Right", <ArrowRight className={ARROW_ICON} aria-hidden="true" />)}
-          {repeatKey("backspace", "Backspace", <Delete className={ARROW_ICON} aria-hidden="true" />)}
+        <div data-testid="mobile-key-dock-navigation" className="flex flex-nowrap gap-1 px-1.5 pt-1">
+          {arrowKey("left", "Left", <ArrowLeft className={ARROW_ICON} aria-hidden="true" />, true)}
+          {arrowKey("up", "Up", <ArrowUp className={ARROW_ICON} aria-hidden="true" />, true)}
+          {arrowKey("down", "Down", <ArrowDown className={ARROW_ICON} aria-hidden="true" />, true)}
+          {arrowKey("right", "Right", <ArrowRight className={ARROW_ICON} aria-hidden="true" />, true)}
+          {repeatKey("backspace", "Backspace", <Delete className={ARROW_ICON} aria-hidden="true" />, true)}
           <KeyButton
             icon={<CornerDownLeft className={ARROW_ICON} aria-hidden="true" />}
             ariaLabel="Enter"
             title="Enter"
+            fluid
             onClick={() => triggerKey("enter")}
-            className="col-span-2"
+          />
+          <KeyButton
+            icon={<ChevronDown className={ARROW_ICON} aria-hidden="true" />}
+            ariaLabel="Hide keyboard"
+            title="Hide keyboard"
+            testId="mobile-key-dock-hide-keyboard"
+            fluid
+            onClick={hideKeyboard}
           />
         </div>
       ) : null}
@@ -532,12 +597,16 @@ function ModifierButton({
   onClick,
   onPress,
   onRelease,
+  fluid,
+  className = "",
 }: {
   label: string;
   state: DockModifierState;
   onClick: () => void;
   onPress?: () => void;
   onRelease?: () => void;
+  fluid?: boolean;
+  className?: string;
 }) {
   return (
     <KeyButton
@@ -545,11 +614,12 @@ function ModifierButton({
       active={state !== "off"}
       pressed={state !== "off"}
       dataState={state}
+      fluid={fluid}
       onClick={onClick}
       onPress={onPress}
       onRelease={onRelease}
       title={state === "locked" ? `${label} locked` : state === "oneshot" ? `${label} for the next key` : "Tap for the next key, double-tap or hold to lock"}
-      className="font-semibold"
+      className={`font-semibold ${className}`}
       indicator={
         state === "locked" ? (
           <Lock data-testid="dock-modifier-locked" className="size-3" aria-hidden="true" />
@@ -567,6 +637,7 @@ function KeyButton({
   active,
   onClick,
   onPress,
+  onPointerMove,
   onRelease,
   className = "",
   title,
@@ -575,13 +646,16 @@ function KeyButton({
   dataState,
   testId,
   indicator,
+  fluid = false,
 }: {
   label?: string;
   icon?: React.ReactNode;
   active?: boolean;
   onClick: (event: React.MouseEvent<HTMLButtonElement>) => void;
   /** Pointer press, for hold-to-repeat and long-press; focus stays where it was either way. */
-  onPress?: () => void;
+  onPress?: (event: React.PointerEvent<HTMLButtonElement>) => void;
+  /** Pointer movement while pressed (e.g. swipe-up arrow shortcuts). */
+  onPointerMove?: (event: React.PointerEvent<HTMLButtonElement>) => void;
   /** Every way a press can end, so no repeat or long-press timer outlives the finger. */
   onRelease?: () => void;
   className?: string;
@@ -591,6 +665,8 @@ function KeyButton({
   dataState?: string;
   testId?: string;
   indicator?: React.ReactNode;
+  /** Let flex rows size the button without forcing a 44px minimum width that wraps narrow viewports. */
+  fluid?: boolean;
 }) {
   return (
     <button
@@ -598,8 +674,9 @@ function KeyButton({
       onClick={onClick}
       onPointerDown={(e) => {
         e.preventDefault();
-        onPress?.();
+        onPress?.(e);
       }}
+      onPointerMove={onPointerMove}
       // WebKit on iOS still moves focus on the compatibility mousedown it synthesizes after the
       // tap, even with pointerdown prevented. That blur closes the soft keyboard, the dock jumps
       // down with it, and the click lands on nothing, so the first key after typing was lost.
@@ -614,7 +691,9 @@ function KeyButton({
       aria-pressed={pressed}
       data-state={dataState}
       data-testid={testId}
-      className={`flex min-h-11 min-w-11 items-center justify-center gap-1 rounded border px-1 font-mono text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+      className={`flex min-h-11 items-center justify-center gap-0.5 whitespace-nowrap rounded border px-1 font-mono font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+        fluid ? "min-w-0 flex-auto" : "min-w-11 text-xs"
+      } ${
         active
           ? "border-chat-primary bg-chat-primary text-chat-primary-foreground"
           : "border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-surface-hover"

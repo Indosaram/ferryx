@@ -22,7 +22,7 @@ export function ChatHostRefusalBanner({ refusal, onRetry, onShowTerminal }: Chat
           type="button"
           data-testid="chat-host-refusal-retry"
           onClick={onRetry}
-          className="rounded border border-chat-border px-2 py-0.5 text-chat-foreground hover:bg-chat-surface-hover"
+          className="inline-flex min-h-10 items-center rounded-lg border border-chat-border px-3 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover"
         >
           Retry
         </button>
@@ -32,7 +32,7 @@ export function ChatHostRefusalBanner({ refusal, onRetry, onShowTerminal }: Chat
           type="button"
           data-testid="chat-host-refusal-terminal"
           onClick={onShowTerminal}
-          className="rounded border border-chat-border px-2 py-0.5 text-chat-foreground hover:bg-chat-surface-hover"
+          className="inline-flex min-h-10 items-center rounded-lg border border-chat-border px-3 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover"
         >
           View terminal
         </button>

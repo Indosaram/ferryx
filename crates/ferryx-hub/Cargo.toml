@@ -21,6 +21,10 @@ hub-telegram = ["dep:reqwest"]
 # Test seam: `chat::telegram::with_test_api` points the Bot API at a stand-in. Only the app's
 # dev-dependencies turn it on, so a shipped hub always talks to api.telegram.org.
 telegram-stub-api = []
+# Test seam: the hub env file is never read from its default `~/.ferryx/hub/env` path, as in this
+# crate's own tests. Only the app's dev-dependencies turn it on, so the app's tests on a machine
+# that runs the hub never see its live Slack token, home channel or FERRYX_HUB_WORKSPACE.
+test-env-isolation = []
 
 [dependencies]
 async-trait = "0.1"

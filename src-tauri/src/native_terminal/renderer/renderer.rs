@@ -152,6 +152,7 @@ impl NativeTerminalRenderer {
         {
             self.preparation_attempts = 1;
         }
+        atlas.atlas.begin_frame();
         match self.row_cache.update_and_flatten(
             snapshot,
             selection,
@@ -670,6 +671,16 @@ impl NativeTerminalRenderer {
     }
 
     #[cfg(test)]
+    fn reset_atlas_layers_for_test(&mut self, dimension: u32, layer_count: u32) {
+        self.atlas.lock().reset_layers_for_test(
+            &self.gpu.device,
+            &self.pipelines.atlas_layout,
+            dimension,
+            layer_count,
+        );
+    }
+
+    #[cfg(test)]
     fn atlas(&self) -> parking_lot::MappedMutexGuard<'_, super::atlas::GlyphAtlas> {
         parking_lot::MutexGuard::map(self.atlas.lock(), |shared| &mut shared.atlas)
     }
@@ -847,6 +858,7 @@ mod tests {
         let second_text = dense_snapshot(80, 23, 900, 900);
         let mut first = shared_surface_renderer(config);
         let mut second = shared_surface_renderer(config);
+        first.reset_atlas_layers_for_test(1024, 1);
         first.render_snapshot(&first_text, None).unwrap();
         assert_eq!(first.atlas().dimension, 1024);
 
@@ -951,7 +963,7 @@ mod tests {
             .all(|&(_, atlases, bytes)| atlases == 1 && bytes == totals[0].2));
         assert_eq!(
             totals[0].2,
-            1024 * 1024 * 5
+            1024 * 1024 * renderers[0].atlas().layer_count as usize * 5
                 + 60 * std::mem::size_of::<(
                     super::super::atlas::GlyphKey,
                     super::super::atlas::AtlasEntry,
@@ -1187,8 +1199,8 @@ mod tests {
         let second = renderer.render_snapshot(&snapshot, None).unwrap();
         save_frame("dense4000-f0", &first);
         save_frame("dense4000-f1", &second);
-        // Then: one allocation jumps directly to 4096, and every full tile is correct.
-        assert_eq!(renderer.atlas().dimension, 4096);
+        // Then: one allocation jumps directly to 2048 across the 4-layer D2Array atlas (4*992=3968 < 4000 <= 4*3968).
+        assert_eq!(renderer.atlas().dimension, 2048);
         assert_eq!(renderer.atlas().growth_count, 1);
         assert_eq!(renderer.glyph_atlas_stats().entry_count, 4000);
         assert_eq!((second.rebuilt_row_count, second.reused_row_count), (0, 50));
@@ -1270,6 +1282,7 @@ mod tests {
         // Given: full historical shelves and 1000 visible keys, only 992 with ink.
         let config = dense_config();
         let mut renderer = NativeTerminalRenderer::new(config).unwrap();
+        renderer.reset_atlas_layers_for_test(1024, 1);
         renderer.atlas().max_dimension = 1024;
         for i in 0..992 {
             assert!(renderer
@@ -1317,6 +1330,7 @@ mod tests {
         for second_pass_fault in [false, true] {
             // Given: either a true cap or an unexpected Full after a complete cached row.
             let mut renderer = NativeTerminalRenderer::new(dense_config()).unwrap();
+            renderer.reset_atlas_layers_for_test(1024, 1);
             if second_pass_fault {
                 renderer.fail_rebuild_after = Some(40);
             } else {
@@ -1357,6 +1371,7 @@ mod tests {
         // Given: fresh renderers, so each public surface entry must recover itself.
         for viewport_path in [false, true] {
             let mut renderer = NativeTerminalRenderer::new(dense_config()).unwrap();
+            renderer.reset_atlas_layers_for_test(1024, 1);
             let (x, y) = if viewport_path { (32, 64) } else { (0, 0) };
             let (width, height) = (1280 + x * 2, 800 + y * 2);
             let target = RenderTarget::new(&renderer.gpu.device, width, height);
@@ -1554,24 +1569,31 @@ mod tests {
         let config = renderer.config();
         let stats = renderer.glyph_atlas_stats();
         let atlas = renderer.atlas();
-        // R8 mask plus RGBA8 color.
+        // R8 mask plus RGBA8 color across all D2Array layers.
+        let mask_layers = atlas.mask_texture.depth_or_array_layers() as usize;
+        let color_layers = atlas.color_texture.depth_or_array_layers() as usize;
         let texture_bytes = atlas.mask_texture.width() as usize
             * atlas.mask_texture.height() as usize
-            + atlas.color_texture.width() as usize * atlas.color_texture.height() as usize * 4;
+            * mask_layers
+            + atlas.color_texture.width() as usize
+                * atlas.color_texture.height() as usize
+                * 4
+                * color_layers;
         let pair_bytes = std::mem::size_of::<(
             super::super::atlas::GlyphKey,
             super::super::atlas::AtlasEntry,
         )>();
         let limit = atlas.max_dimension as usize;
         let slots = (limit / config.cell_height_px as usize)
-            * ((limit + 1) / (config.cell_width_px as usize + 1));
+            * ((limit + 1) / (config.cell_width_px as usize + 1))
+            * mask_layers;
         assert_eq!(
             stats.allocated_bytes,
             texture_bytes + stats.entry_count * pair_bytes
         );
         assert_eq!(
             stats.max_capacity_bytes,
-            limit * limit * 5 + slots * pair_bytes
+            limit * limit * mask_layers * 5 + slots * pair_bytes
         );
         assert!(stats.allocated_bytes <= stats.max_capacity_bytes);
         println!("payload {label}: device_limit={limit} cells={}x{} pair_bytes={pair_bytes} texture_bytes={texture_bytes} {stats:?}", config.cell_width_px, config.cell_height_px);

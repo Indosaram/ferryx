@@ -1,5 +1,5 @@
 import { openRemoteTerminalView } from "./testOpenTerminal";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createRemoteHostStore, remoteHostKey, remoteHostStore, REMOTE_HOST_STORAGE_KEY } from "../state/remoteHostStore";
 import { hostTransportUrl, remoteSocketUrl, SocketTicketError } from "./remoteClient";

@@ -2,7 +2,7 @@
 // model that machine's desktop published. The remote adds only what the desktop cannot know:
 // which groups this browser folded and which row is being attached right now.
 import { isTauri } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle } from "lucide-react";
+import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle, SquarePen, Terminal } from "lucide-react";
 import { useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
 import { SidebarHoverCardProvider, sidebarActivityLabel, useSidebarHoverCardTrigger } from "../components/sidebar/SidebarHoverCard";
 
@@ -16,7 +16,10 @@ import { SidebarWorktreeRow, type SidebarDensity } from "../components/sidebar/S
 import { MachinePlatformMark } from "../components/sidebar/MachinePlatformMark";
 import { cn } from "../lib/cn";
 import { openExternalUrl } from "../lib/browserTauri";
-import { normalizeRemotePath } from "./remoteSessionInventory";
+import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
+import { agentDisplayNameForType } from "../lib/agentTitle";
+import { disambiguateTabTexts } from "../lib/tabTitle";
+import { normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { userFacingError } from "./userFacingError";
 import { useBoundedRead } from "./useBoundedRead";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
@@ -68,6 +71,10 @@ export type RemoteSidebarTarget = {
   readonly node: SidebarWorktreeNode;
 };
 
+export type RemoteSidebarSessionTarget = RemoteSidebarTarget & {
+  readonly session: RemoteSessionInventoryEntry;
+};
+
 /** The worktree being attached; `machineId` null matches the only machine of a direct link. */
 export type RemoteSidebarPending = {
   readonly machineId?: string | null;
@@ -82,6 +89,10 @@ export type RemoteSidebarProps = {
   readonly groupedTouch?: boolean;
   readonly pending: RemoteSidebarPending | null;
   readonly onSelect: (target: RemoteSidebarTarget) => void;
+  /** Phone home rows: opens a specific running session directly from a worktree. */
+  readonly onSelectSession?: (target: RemoteSidebarSessionTarget) => void;
+  /** Phone home rows: starts a new chat directly in a worktree. */
+  readonly onNewChat?: (target: RemoteSidebarTarget) => void;
   /** Phone home rows: offers Delete on managed worktrees (never the main checkout); absent hides it. */
   readonly onDeleteWorktree?: (target: RemoteSidebarTarget) => void;
   readonly onRetrySection?: (machineId: string) => void;
@@ -240,11 +251,48 @@ function projectMonogram(label: string): string {
   return trimmed ? trimmed[0]!.toUpperCase() : "P";
 }
 
-function shortWorktreePath(path: string | null | undefined): string | null {
-  if (!path) return null;
-  const parts = path.split(/[\\/]+/).filter(Boolean);
-  if (parts.length === 0) return null;
-  return parts.length >= 2 ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}` : parts[0]!;
+function worktreeSessionsForNode(
+  sessions: readonly RemoteSessionInventoryEntry[] | undefined,
+  node: SidebarWorktreeNode,
+): RemoteSessionInventoryEntry[] {
+  if (!sessions || sessions.length === 0) return [];
+  const nodePath = normalizeRemotePath(node.path);
+  const matched = sessions.filter((entry) => {
+    if (!entry.running) return false;
+    const entryPath = normalizeRemotePath(entry.cwd ?? null);
+    if (nodePath && entryPath) {
+      return entryPath === nodePath || entryPath.startsWith(`${nodePath}/`);
+    }
+    return entry.workspaceId === node.workspaceId && entry.worktreeSlug === node.worktreeSlug;
+  });
+  const rank = (entry: RemoteSessionInventoryEntry) => {
+    if (entry.activityState === "waiting") return 0;
+    if (entry.activityState === "working") return 1;
+    if (entry.agentType && entry.agentType.trim()) return 2;
+    return 3;
+  };
+  return matched.sort((a, b) => rank(a) - rank(b));
+}
+
+function worktreeSessionLabels(
+  sessions: readonly RemoteSessionInventoryEntry[],
+  worktreeLabel: string,
+): string[] {
+  return disambiguateTabTexts(
+    sessions.map((entry) => {
+      const raw = (entry.title ?? "").trim();
+      const looksLikeOscPath = raw.includes("@") && raw.includes(":");
+      const generic =
+        !raw ||
+        raw === "Terminal" ||
+        raw === worktreeLabel ||
+        raw === entry.worktreeLabel ||
+        looksLikeOscPath;
+      const agent = agentDisplayNameForType(entry.agentType ?? undefined);
+      if (generic) return agent ?? (raw && !looksLikeOscPath ? raw : "Terminal");
+      return raw;
+    }),
+  );
 }
 
 function touchSlotDotClass(slot: SidebarRowLive["slot"]): string | null {
@@ -308,6 +356,14 @@ function TouchWorktreeSection({
   const model = section.model;
   const locked = sidebar.pending !== null;
   const [collapsed, setCollapsed] = useState<string[] | null>(() => readCollapsed(section.machineId));
+  const [expandedSessions, setExpandedSessions] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleExpandedSessions = (nodeKey: string) => {
+    setExpandedSessions((current) => {
+      const next = new Set(current);
+      if (!next.delete(nodeKey)) next.add(nodeKey);
+      return next;
+    });
+  };
   const effectiveModel: SidebarModel | null = model
     ? { ...model, collapsedGroupIds: collapsed ?? model.collapsedGroupIds }
     : null;
@@ -345,53 +401,54 @@ function TouchWorktreeSection({
           </div>
         ) : (
           <div className="flex flex-col pb-6 pt-1">
+            {showMachineName ? (
+              <div className="mb-1 flex items-center gap-1.5 px-4 pt-1 text-[11px] font-medium uppercase tracking-wider text-chat-foreground-tertiary">
+                <MachinePlatformMark platform={section.platform} className="size-3 shrink-0" />
+                <span className="truncate">{section.label}</span>
+              </div>
+            ) : null}
             {entries.map(({ group: project, rows }, groupIdx) => {
               const isCollapsed = query.trim().length === 0 && collapsedSet.has(project.groupId);
               return (
                 <div key={project.groupId} className="flex flex-col">
-                  <div className={cn("mb-1 flex items-center justify-between gap-2 px-4", groupIdx === 0 ? "mt-1.5" : "mt-5")}>
+                  <div className={cn("mb-0.5 flex items-center justify-between gap-2 px-3", groupIdx === 0 ? "mt-1" : "mt-4")}>
                     <button
                       type="button"
                       aria-expanded={!isCollapsed}
                       data-testid="remote-sidebar-group-toggle"
                       onClick={() => toggleGroup(project.groupId)}
-                      className="flex min-w-0 items-center gap-2 py-1 text-left transition-colors hover:opacity-90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
+                      {isCollapsed ? (
+                        <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
+                      ) : (
+                        <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
+                      )}
                       <span
                         aria-hidden="true"
                         className={cn(
-                          "grid size-6 shrink-0 place-items-center rounded-md border text-[11px] font-semibold",
+                          "grid size-5 shrink-0 place-items-center rounded border text-[10px] font-semibold",
                           projectBadgeTone(project.label),
                         )}
                       >
                         {projectMonogram(project.label)}
                       </span>
-                      <span className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-chat-foreground">
+                      <span className="truncate text-[13px] font-semibold tracking-[-0.01em] text-chat-foreground">
                         {project.label}
                       </span>
                       <span className="shrink-0 font-mono text-[11px] text-chat-foreground-tertiary">
                         {rows.length}
                       </span>
-                      {isCollapsed ? (
-                        <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
-                      ) : (
-                        <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary/70" />
-                      )}
                     </button>
-                    {showMachineName ? (
-                      <span className="shrink-0 truncate font-mono text-[11px] text-chat-foreground-tertiary">
-                        {section.label}
-                      </span>
-                    ) : null}
                   </div>
                   {isCollapsed ? null : (
                   <div
                     role="list"
                     aria-label={`${project.groupId} worktrees`}
-                    className="flex flex-col gap-0.5 px-2.5"
+                    className="ml-4 flex flex-col gap-0.5 border-l border-chat-border/40 pl-2 pr-2.5"
                   >
                     {rows.length === 0 ? (
-                      <div role="status" className="px-3 py-2.5 text-sm text-chat-foreground-secondary">
+                      <div role="status" className="px-3 py-2 text-sm text-chat-foreground-secondary">
                         {project.worktreesEmptyHint ?? SIDEBAR_EMPTY_TEXT.noWorktrees}
                       </div>
                     ) : (
@@ -403,17 +460,6 @@ function TouchWorktreeSection({
                         const slot = touchSlotLabel(rowLive.slot);
                         const slotDot = touchSlotDotClass(rowLive.slot);
                         const outcomeInSlot = rowLive.outcome !== undefined && (rowLive.slot === "done" || rowLive.slot === "failed");
-                        const isMainBranch = node.worktreeSlug === null || node.worktreeSlug === "main";
-                        const pathTail = shortWorktreePath(node.path);
-                        const metaParts: string[] = [];
-                        metaParts.push(isMainBranch ? "default" : "worktree");
-                        if (pathTail && pathTail !== node.label) {
-                          metaParts.push(pathTail);
-                        }
-                        if (node.pullRequest && !node.pullRequest.url) {
-                          metaParts.push(`#${node.pullRequest.prNumber} ${node.pullRequest.state}`);
-                        }
-                        const metaLine = metaParts.join(" · ");
                         const canDelete = Boolean(
                           sidebar.onDeleteWorktree &&
                           node.worktreeSlug &&
@@ -421,6 +467,8 @@ function TouchWorktreeSection({
                           !node.stale &&
                           !locked,
                         );
+                        const childSessions = worktreeSessionsForNode(section.sessions, node);
+                        const childLabels = worktreeSessionLabels(childSessions, node.label);
 
                         return (
                           <div
@@ -441,108 +489,229 @@ function TouchWorktreeSection({
                                 : undefined
                             }
                             className={cn(
-                              "relative flex items-center rounded-xl transition-colors",
-                              rowLive.active && "bg-chat-surface-raised/85",
+                              "flex flex-col",
                               disabled && !(busy || statusText) && "opacity-60",
                             )}
                           >
-                            <GroupedTouchWorktreeButton
-                              node={node}
-                              live={rowLive}
-                              unavailable={disabled}
-                              type="button"
-                              onClick={() => { if (disabled) return; select(project, node); }}
-                              data-shortcut-worktree-path={node.path}
-                              aria-current={rowLive.active ? "true" : undefined}
-                              aria-disabled={disabled ? "true" : undefined}
-                              className="flex min-h-[54px] min-w-0 flex-1 items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-disabled:cursor-not-allowed"
+                            <div
+                              className={cn(
+                                "relative flex items-center rounded-lg transition-colors",
+                                rowLive.active && "bg-chat-surface-raised/90",
+                              )}
                             >
-                              <span className="grid size-5 shrink-0 place-items-center">
-                                {slotDot ? (
-                                  <span aria-hidden="true" className={cn("size-2 rounded-full", slotDot)} />
-                                ) : rowLive.active ? (
-                                  <span aria-hidden="true" className="size-2 rounded-full bg-chat-foreground" />
-                                ) : (
-                                  <GitBranch aria-hidden="true" className="size-3.5 text-chat-foreground-tertiary/75" />
-                                )}
-                              </span>
-                              <span className="min-w-0 flex-1">
-                                <span
-                                  id={`${rowIdBase}-${groupIdx}-${rowIdx}`}
-                                  className={cn(
-                                    "block truncate text-[15px] leading-snug text-chat-foreground",
-                                    rowLive.active ? "font-semibold" : "font-medium",
-                                  )}
-                                >
-                                  {node.label}
-                                </span>
-                                <span className="mt-0.5 flex min-w-0 items-center gap-1.5 truncate font-mono text-[11.5px] leading-4 text-chat-foreground-tertiary">
-                                  {node.hostLabel ? (
-                                    <>
-                                      <MachinePlatformMark platform={node.hostPlatform ?? "unknown"} className="size-3 shrink-0" />
-                                      <span className="truncate">{node.hostLabel}</span>
-                                      {metaLine ? <span aria-hidden="true">·</span> : null}
-                                    </>
-                                  ) : null}
-                                  <span className="truncate">{metaLine}</span>
-                                </span>
-                              </span>
-                              {rowLive.outcome && !outcomeInSlot && !rowLive.supervisorTyping && !(busy || statusText) ? (
-                                <span
-                                  data-testid="worktree-outcome-mark"
-                                  data-outcome={rowLive.outcome}
-                                  className={cn(
-                                    "shrink-0 rounded-full bg-chat-surface-raised px-2 py-0.5 text-[11px] font-medium",
-                                    rowLive.outcome === "error" ? "text-destructive" : "text-status-success",
-                                  )}
-                                >
-                                  {rowLive.outcome}
-                                </span>
-                              ) : null}
-                              {busy || statusText ? (
-                                <span
-                                  data-testid="worktree-row-reason"
-                                  className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground-secondary"
-                                >
-                                  {busy ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" /> : null}
-                                  <span>{busy ? "Opening…" : statusText}</span>
-                                </span>
-                              ) : rowLive.supervisorTyping ? (
-                                <span
-                                  data-testid="worktree-supervisor-slot"
-                                  className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground"
-                                >
-                                  <Eye aria-hidden="true" className="size-3.5" />
-                                  <span>Supervisor typing</span>
-                                </span>
-                              ) : slot ? (
-                                <span
-                                  data-testid="worktree-status-dot"
-                                  data-slot-state={rowLive.slot ?? undefined}
-                                  {...(outcomeInSlot ? { "data-outcome": rowLive.outcome } : {})}
-                                  className={cn("shrink-0 rounded-full bg-chat-surface-raised px-2 py-0.5 text-[11px] font-medium", slot.tone)}
-                                >
-                                  {slot.text}
-                                </span>
-                              ) : null}
-                            </GroupedTouchWorktreeButton>
-                            {node.pullRequest?.url ? (
-                              <a
-                                href={node.pullRequest.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  if (isTauri()) {
-                                    event.preventDefault();
-                                    void openExternalUrl(node.pullRequest!.url);
-                                  }
-                                }}
-                                className="mr-2 inline-flex min-h-9 shrink-0 items-center rounded-md px-2 py-1 font-mono text-xs font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              <GroupedTouchWorktreeButton
+                                node={node}
+                                live={rowLive}
+                                unavailable={disabled}
+                                type="button"
+                                onClick={() => { if (disabled) return; select(project, node); }}
+                                data-shortcut-worktree-path={node.path}
+                                aria-current={rowLive.active ? "true" : undefined}
+                                aria-disabled={disabled ? "true" : undefined}
+                                className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-disabled:cursor-not-allowed"
                               >
-                                #{node.pullRequest.prNumber}
-                              </a>
-                            ) : null}
+                                <span className="grid size-4 shrink-0 place-items-center">
+                                  {slotDot ? (
+                                    <span aria-hidden="true" className={cn("size-2 rounded-full", slotDot)} />
+                                  ) : rowLive.active ? (
+                                    <span aria-hidden="true" className="size-1.5 rounded-full bg-chat-foreground" />
+                                  ) : (
+                                    <GitBranch aria-hidden="true" className="size-3.5 text-chat-foreground-tertiary" />
+                                  )}
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span
+                                    id={`${rowIdBase}-${groupIdx}-${rowIdx}`}
+                                    className={cn(
+                                      "block truncate text-[14.5px] leading-snug text-chat-foreground",
+                                      rowLive.active ? "font-semibold" : "font-medium",
+                                    )}
+                                  >
+                                    {node.label}
+                                  </span>
+                                  {node.hostLabel || (node.pullRequest && !node.pullRequest.url) ? (
+                                    <span className="mt-0.5 flex min-w-0 items-center gap-1.5 truncate font-mono text-[11px] leading-tight text-chat-foreground-tertiary">
+                                      {node.hostLabel ? (
+                                        <>
+                                          <MachinePlatformMark platform={node.hostPlatform ?? "unknown"} className="size-3 shrink-0" />
+                                          <span className="truncate">{node.hostLabel}</span>
+                                        </>
+                                      ) : null}
+                                      {node.pullRequest && !node.pullRequest.url ? (
+                                        <>
+                                          {node.hostLabel ? <span aria-hidden="true">·</span> : null}
+                                          <span className="truncate">#{node.pullRequest.prNumber} {node.pullRequest.state}</span>
+                                        </>
+                                      ) : null}
+                                    </span>
+                                  ) : null}
+                                </span>
+                                {rowLive.outcome && !outcomeInSlot && !rowLive.supervisorTyping && !(busy || statusText) ? (
+                                  <span
+                                    data-testid="worktree-outcome-mark"
+                                    data-outcome={rowLive.outcome}
+                                    className={cn(
+                                      "shrink-0 rounded-full bg-chat-surface-raised px-2 py-0.5 text-[11px] font-medium",
+                                      rowLive.outcome === "error" ? "text-destructive" : "text-status-success",
+                                    )}
+                                  >
+                                    {rowLive.outcome}
+                                  </span>
+                                ) : null}
+                                {busy || statusText ? (
+                                  <span
+                                    data-testid="worktree-row-reason"
+                                    className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground-secondary"
+                                  >
+                                    {busy ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" /> : null}
+                                    <span>{busy ? "Opening…" : statusText}</span>
+                                  </span>
+                                ) : rowLive.supervisorTyping ? (
+                                  <span
+                                    data-testid="worktree-supervisor-slot"
+                                    className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground"
+                                  >
+                                    <Eye aria-hidden="true" className="size-3.5" />
+                                    <span>Supervisor typing</span>
+                                  </span>
+                                ) : slot ? (
+                                  <span
+                                    data-testid="worktree-status-dot"
+                                    data-slot-state={rowLive.slot ?? undefined}
+                                    {...(outcomeInSlot ? { "data-outcome": rowLive.outcome } : {})}
+                                    className={cn("shrink-0 rounded-full bg-chat-surface-raised px-2 py-0.5 text-[11px] font-medium", slot.tone)}
+                                  >
+                                    {slot.text}
+                                  </span>
+                                ) : null}
+                              </GroupedTouchWorktreeButton>
+                              {node.pullRequest?.url ? (
+                                <a
+                                  href={node.pullRequest.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    if (isTauri()) {
+                                      event.preventDefault();
+                                      void openExternalUrl(node.pullRequest!.url);
+                                    }
+                                  }}
+                                  className="mr-1 inline-flex min-h-9 shrink-0 items-center rounded-md px-1.5 py-1 font-mono text-xs font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                >
+                                  #{node.pullRequest.prNumber}
+                                </a>
+                              ) : null}
+                              {sidebar.onNewChat && !disabled ? (
+                                <button
+                                  type="button"
+                                  data-testid="remote-sidebar-worktree-new-chat"
+                                  aria-label={`New chat in ${node.label}`}
+                                  title={`New chat in ${node.label}`}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    sidebar.onNewChat?.({ machineId: section.machineId, project, node });
+                                  }}
+                                  className="mr-1 flex size-9 shrink-0 items-center justify-center rounded-lg text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                >
+                                  <SquarePen aria-hidden="true" className="size-3.5" />
+                                </button>
+                              ) : null}
+                            </div>
+
+                            {childSessions.length > 0 && sidebar.onSelectSession ? (() => {
+                              const isExpanded = expandedSessions.has(node.key);
+                              const agentIndices: number[] = [];
+                              const shellIndices: number[] = [];
+                              childSessions.forEach((entry, idx) => {
+                                if (entry.agentType && entry.agentType.trim()) agentIndices.push(idx);
+                                else shellIndices.push(idx);
+                              });
+                              const visibleIndices = isExpanded
+                                ? childSessions.map((_, idx) => idx)
+                                : agentIndices.slice(0, 3);
+                              const hiddenCount = childSessions.length - visibleIndices.length;
+                              const hiddenOnlyShells = !isExpanded && agentIndices.length <= 3 && shellIndices.length > 0;
+                              return (
+                                <div className="ml-4 mt-0.5 mb-1 flex flex-col gap-0.5 border-l border-chat-border/40 pl-2">
+                                  {visibleIndices.map((sIdx) => {
+                                    const session = childSessions[sIdx]!;
+                                    const logo = resolveAgentLogo(session.agentType);
+                                    const monochrome = isMonochromeAgentLogo(session.agentType);
+                                    const sessionStatus =
+                                      session.activityState === "working"
+                                        ? { text: "Working", tone: "text-status-working" }
+                                        : session.activityState === "waiting"
+                                          ? { text: "Waiting", tone: "text-status-warning" }
+                                          : null;
+                                    return (
+                                      <button
+                                        key={session.sessionId}
+                                        type="button"
+                                        data-testid="remote-sidebar-session-row"
+                                        data-session-id={session.sessionId}
+                                        disabled={disabled}
+                                        onClick={() => {
+                                          if (disabled) return;
+                                          sidebar.onSelectSession?.({
+                                            machineId: section.machineId,
+                                            project,
+                                            node,
+                                            session,
+                                          });
+                                        }}
+                                        className="flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground active:bg-chat-row-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                      >
+                                        {logo ? (
+                                          <img
+                                            src={logo}
+                                            alt=""
+                                            data-agent-type={session.agentType ?? undefined}
+                                            className={cn(
+                                              "size-3.5 shrink-0",
+                                              monochrome && "agent-tab-logo--monochrome opacity-80",
+                                            )}
+                                          />
+                                        ) : (
+                                          <Terminal aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
+                                        )}
+                                        <span className="min-w-0 flex-1 truncate">{childLabels[sIdx]}</span>
+                                        {sessionStatus ? (
+                                          <span className={cn("shrink-0 text-[11px] font-medium", sessionStatus.tone)}>
+                                            {sessionStatus.text}
+                                          </span>
+                                        ) : null}
+                                      </button>
+                                    );
+                                  })}
+                                  {hiddenCount > 0 || (isExpanded && (agentIndices.length > 3 || shellIndices.length > 0)) ? (
+                                    <button
+                                      type="button"
+                                      data-testid="remote-sidebar-sessions-expand"
+                                      aria-expanded={isExpanded}
+                                      onClick={() => toggleExpandedSessions(node.key)}
+                                      className="flex min-h-8 w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-xs text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                    >
+                                      {isExpanded ? (
+                                        <>
+                                          <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
+                                          <span>Show less</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
+                                          <span>
+                                            {hiddenOnlyShells
+                                              ? `${hiddenCount} ${hiddenCount === 1 ? "terminal" : "terminals"}`
+                                              : `Show ${hiddenCount} more ${hiddenCount === 1 ? "session" : "sessions"}`}
+                                          </span>
+                                        </>
+                                      )}
+                                    </button>
+                                  ) : null}
+                                </div>
+                              );
+                            })() : null}
                           </div>
                         );
                       })

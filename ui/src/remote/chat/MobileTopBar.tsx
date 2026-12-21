@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { ChevronDown, ChevronLeft, Ellipsis, MessageSquare, Server } from "lucide-react";
+import { ChevronDown, ChevronLeft, Ellipsis, MessageSquare, Server, SquarePen } from "lucide-react";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
 
@@ -56,6 +56,9 @@ export interface MobileTopBarProps {
   readonly hideControls?: boolean;
   /** Phone home: returns from the Session screen to the home destination it was opened from. */
   readonly onBack?: () => void;
+  /** Starts a new chat in the current worktree directly from the top bar. */
+  readonly onNewChat?: () => void;
+  readonly newChatDisabled?: boolean;
 }
 
 export function MobileTopBar({
@@ -77,10 +80,16 @@ export function MobileTopBar({
   onOpenMenu,
   hideControls = false,
   onBack,
+  onNewChat,
+  newChatDisabled = false,
 }: MobileTopBarProps) {
   const contextLabelId = useId();
   const logo = resolveAgentLogo(agentType);
   const monochrome = isMonochromeAgentLogo(agentType);
+  const trimmedContextLabel = contextLabel.trim();
+  const showContextLabel =
+    trimmedContextLabel.length > 0 && trimmedContextLabel.toLowerCase() !== title.trim().toLowerCase();
+  const showSubtitleRow = showContextLabel || Boolean(hostBadge);
 
   return (
     <header
@@ -155,33 +164,41 @@ export function MobileTopBar({
                 </>
               ) : null}
             </div>
-            <div className="flex w-full min-w-0 items-center gap-1.5 text-[0.8125rem] text-chat-foreground-secondary">
-              <span id={contextLabelId} className="sr-only">Current desktop context</span>
-              <span
-                aria-labelledby={contextLabelId}
-                data-testid="remote-context-label"
-                className="min-w-8 shrink truncate"
-              >
-                {contextLabel}
-              </span>
-              {hostBadge ? (
-                <>
-                  <span aria-hidden="true" className="shrink-0 text-chat-foreground-tertiary max-[374px]:hidden">·</span>
-                  {/* Cap the badge via max-w rather than shrinking so the host name stays legible (R1/IS-4). */}
-                  <span
-                    data-testid="remote-connection-badge"
-                    data-connection={hostBadge.transport}
-                    className="flex min-w-12 max-w-[50%] shrink-0 items-center gap-1"
-                  >
-                    <span className="sr-only">{hostBadge.ariaLabel}</span>
-                    <Server aria-hidden="true" className="size-3 shrink-0" />
-                    <span data-testid="remote-connection-badge-label" className="min-w-0 truncate">
-                      {hostBadge.label}
+            {showSubtitleRow ? (
+              <div className="flex w-full min-w-0 items-center gap-1.5 text-[0.8125rem] leading-tight text-chat-foreground-secondary">
+                {showContextLabel ? (
+                  <>
+                    <span id={contextLabelId} className="sr-only">Current desktop context</span>
+                    <span
+                      aria-labelledby={contextLabelId}
+                      data-testid="remote-context-label"
+                      className="min-w-8 shrink truncate"
+                    >
+                      {contextLabel}
                     </span>
-                  </span>
-                </>
-              ) : null}
-            </div>
+                  </>
+                ) : null}
+                {hostBadge ? (
+                  <>
+                    {showContextLabel ? (
+                      <span aria-hidden="true" className="shrink-0 text-chat-foreground-tertiary max-[374px]:hidden">·</span>
+                    ) : null}
+                    {/* Cap the badge via max-w rather than shrinking so the host name stays legible (R1/IS-4). */}
+                    <span
+                      data-testid="remote-connection-badge"
+                      data-connection={hostBadge.transport}
+                      className="flex min-w-12 max-w-[50%] shrink-0 items-center gap-1"
+                    >
+                      <span className="sr-only">{hostBadge.ariaLabel}</span>
+                      <Server aria-hidden="true" className="size-3 shrink-0" />
+                      <span data-testid="remote-connection-badge-label" className="min-w-0 truncate">
+                        {hostBadge.label}
+                      </span>
+                    </span>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
           </button>
         ) : (
         <div className="flex-1 min-w-12">
@@ -210,33 +227,41 @@ export function MobileTopBar({
               </>
             ) : null}
           </div>
-          <div className="flex min-w-0 items-center gap-1.5 text-[0.8125rem] text-chat-foreground-secondary">
-            <span id={contextLabelId} className="sr-only">Current desktop context</span>
-            <span
-              aria-labelledby={contextLabelId}
-              data-testid="remote-context-label"
-              className="min-w-8 shrink truncate"
-            >
-              {contextLabel}
-            </span>
-            {hostBadge ? (
-              <>
-                <span aria-hidden="true" className="shrink-0 text-chat-foreground-tertiary max-[374px]:hidden">·</span>
-                {/* Cap the badge via max-w rather than shrinking so the host name stays legible (R1/IS-4). */}
-                <span
-                  data-testid="remote-connection-badge"
-                  data-connection={hostBadge.transport}
-                  className="flex min-w-12 max-w-[50%] shrink-0 items-center gap-1"
-                >
-                  <span className="sr-only">{hostBadge.ariaLabel}</span>
-                  <Server aria-hidden="true" className="size-3 shrink-0" />
-                  <span data-testid="remote-connection-badge-label" className="min-w-0 truncate">
-                    {hostBadge.label}
+          {showSubtitleRow ? (
+            <div className="flex min-w-0 items-center gap-1.5 text-[0.8125rem] leading-tight text-chat-foreground-secondary">
+              {showContextLabel ? (
+                <>
+                  <span id={contextLabelId} className="sr-only">Current desktop context</span>
+                  <span
+                    aria-labelledby={contextLabelId}
+                    data-testid="remote-context-label"
+                    className="min-w-8 shrink truncate"
+                  >
+                    {contextLabel}
                   </span>
-                </span>
-              </>
-            ) : null}
-          </div>
+                </>
+              ) : null}
+              {hostBadge ? (
+                <>
+                  {showContextLabel ? (
+                    <span aria-hidden="true" className="shrink-0 text-chat-foreground-tertiary max-[374px]:hidden">·</span>
+                  ) : null}
+                  {/* Cap the badge via max-w rather than shrinking so the host name stays legible (R1/IS-4). */}
+                  <span
+                    data-testid="remote-connection-badge"
+                    data-connection={hostBadge.transport}
+                    className="flex min-w-12 max-w-[50%] shrink-0 items-center gap-1"
+                  >
+                    <span className="sr-only">{hostBadge.ariaLabel}</span>
+                    <Server aria-hidden="true" className="size-3 shrink-0" />
+                    <span data-testid="remote-connection-badge-label" className="min-w-0 truncate">
+                      {hostBadge.label}
+                    </span>
+                  </span>
+                </>
+              ) : null}
+            </div>
+          ) : null}
         </div>
         )}
 
@@ -276,7 +301,7 @@ export function MobileTopBar({
               </button>
             ) : null}
 
-            {viewMode !== "chat" ? (
+            {viewMode !== "chat" && !onBack ? (
               <button
                 type="button"
                 data-testid="remote-view-mode-chat"
@@ -286,6 +311,20 @@ export function MobileTopBar({
                 className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground")}
               >
                 <MessageSquare aria-hidden="true" className="size-4" />
+              </button>
+            ) : null}
+
+            {onNewChat ? (
+              <button
+                type="button"
+                data-testid="mobile-topbar-new-chat"
+                aria-label="New chat"
+                title="New chat"
+                disabled={newChatDisabled}
+                onClick={onNewChat}
+                className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground disabled:opacity-50")}
+              >
+                <SquarePen aria-hidden="true" className="size-4" />
               </button>
             ) : null}
 

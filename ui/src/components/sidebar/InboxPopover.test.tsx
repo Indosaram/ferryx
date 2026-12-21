@@ -5,7 +5,7 @@ import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
-import { selectUnifiedInboxItems } from "../../lib/attentionProjection";
+import { selectUnifiedInboxItems, type UnifiedInboxItem } from "../../lib/attentionProjection";
 import { isEpisodeOptimisticallyAcked, resetSessionStatusStoreForTests } from "../../lib/sessionStatusStore";
 import { InboxPopover } from "./InboxPopover";
 
@@ -245,5 +245,181 @@ describe("InboxPopover", () => {
       decision: { ...decision, prompt: { ...decision.prompt, promptId: "new-prompt" } } })));
     expect(await screen.findByRole("button", { name: "Allow" })).toBeInTheDocument();
     expect(screen.getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(1);
+  });
+
+  it("renders Stage with only urgent ToolApproval items and Center with snoozed and finished items", async () => {
+    const snapshot = emptyPanelSnapshot();
+    const makeItem = (overrides: Partial<UnifiedInboxItem> & Pick<UnifiedInboxItem, "key" | "title">): UnifiedInboxItem => ({
+      kind: "approval",
+      sessionRef: null,
+      backendSessionId: overrides.key,
+      workspaceId: "ws-1",
+      sessionId: overrides.key,
+      tabId: null,
+      worktreePath: null,
+      locationLabel: "repo / main",
+      hostLabel: null,
+      reason: null,
+      returnAtMs: 1_000,
+      episodeId: `ep-${overrides.key}`,
+      promptId: null,
+      decision: null,
+      ...overrides,
+    });
+    const items: UnifiedInboxItem[] = [
+      makeItem({
+        key: "s1",
+        title: "Approve bash",
+        promptAction: { type: "toolApproval", toolName: "bash", summary: "bun test" },
+      }),
+      makeItem({
+        key: "s2",
+        title: "Approve write",
+        promptAction: { type: "toolApproval", toolName: "write", summary: "edit config" },
+      }),
+      makeItem({
+        key: "s3",
+        title: "Snoozed review",
+        triageState: "snoozed",
+      }),
+      makeItem({
+        key: "s4",
+        title: "Finished build",
+        kind: "completed",
+      }),
+    ];
+    const onRespondPromptAction = vi.fn(async () => ({ ok: true as const }));
+
+    render(
+      <InboxPopover
+        onClose={vi.fn()}
+        onFocusSession={vi.fn()}
+        items={items}
+        onRespondPromptAction={onRespondPromptAction}
+        load={async () => snapshot}
+        subscribe={async () => () => undefined}
+        actionsFor={() => actions()}
+      />,
+    );
+
+    const stage = await screen.findByTestId("attention-shelf-stage");
+    const center = screen.getByTestId("attention-shelf-center");
+
+    expect(within(stage).getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(2);
+    expect(within(stage).getAllByRole("button", { name: "Approve" })).toHaveLength(2);
+    expect(within(stage).getAllByRole("button", { name: "Deny" })).toHaveLength(2);
+    expect(within(center).getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(2);
+    expect(within(center).getByText("Snoozed review")).toBeInTheDocument();
+    expect(within(center).getByText("Finished build")).toBeInTheDocument();
+
+    fireEvent.click(within(stage).getAllByRole("button", { name: "Approve" })[0]!);
+    await waitFor(() =>
+      expect(onRespondPromptAction).toHaveBeenCalledWith(
+        { episodeId: "ep-s1", actionChoice: "approve" },
+        expect.objectContaining({ sessionId: "s1" }),
+      ),
+    );
+
+    // Center shelf is collapsible.
+    fireEvent.click(within(center).getByRole("button", { name: /Center/ }));
+    expect(within(center).queryByText("Finished build")).toBeNull();
+  });
+
+  it("displays the CHATTY mute banner and toggles mute state on click", async () => {
+    const onMute = vi.fn(async () => undefined);
+    const snapshot = emptyPanelSnapshot();
+    const items: UnifiedInboxItem[] = [
+      {
+        key: "s-chatty",
+        kind: "approval",
+        sessionRef: null,
+        backendSessionId: "s-chatty",
+        workspaceId: "ws-1",
+        sessionId: "s-chatty",
+        tabId: null,
+        worktreePath: null,
+        title: "Chatty session",
+        locationLabel: "repo / main",
+        hostLabel: null,
+        reason: null,
+        returnAtMs: 1_000,
+        episodeId: "ep-chatty",
+        promptId: null,
+        decision: null,
+      },
+    ];
+
+    render(
+      <InboxPopover
+        onClose={vi.fn()}
+        onFocusSession={vi.fn()}
+        items={items}
+        chattyPrompt={{ sessionId: "s-chatty", count: 10, muted: false }}
+        onMuteSessionNotifications={onMute}
+        load={async () => snapshot}
+        subscribe={async () => () => undefined}
+        actionsFor={() => actions()}
+      />,
+    );
+
+    const banner = await screen.findByTestId("chatty-mute-banner");
+    expect(banner).toHaveTextContent("This session sent 10+ background alerts — Mute?");
+    expect(screen.getByTestId("attention-shelf-stage")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("chatty-mute-toggle"));
+    await waitFor(() => expect(onMute).toHaveBeenCalledWith("s-chatty", true));
+    expect(screen.getByTestId("chatty-mute-toggle")).toHaveTextContent("Unmute");
+    // Muting moves that session's background alerts from Stage to Center.
+    expect(screen.queryByTestId("attention-shelf-stage")).toBeNull();
+    expect(screen.getByTestId("attention-shelf-center")).toBeInTheDocument();
+  });
+
+  it("handles already-settled PromptAction with inline feedback and reconciles shelf state", async () => {
+    const load = vi.fn(async () => emptyPanelSnapshot());
+    const onRespondPromptAction = vi.fn(async () => ({
+      ok: false as const,
+      error: { reason: "episodeSettled" as const },
+    }));
+    const items: UnifiedInboxItem[] = [
+      {
+        key: "s-stale",
+        kind: "approval",
+        sessionRef: null,
+        backendSessionId: "s-stale",
+        workspaceId: "ws-1",
+        sessionId: "s-stale",
+        tabId: null,
+        worktreePath: null,
+        title: "Stale approval",
+        locationLabel: "repo / main",
+        hostLabel: null,
+        reason: null,
+        returnAtMs: 1_000,
+        episodeId: "ep-stale",
+        promptId: null,
+        decision: null,
+        promptAction: { type: "permissionOverlay", scope: "network" },
+      },
+    ];
+
+    render(
+      <InboxPopover
+        onClose={vi.fn()}
+        onFocusSession={vi.fn()}
+        items={items}
+        onRespondPromptAction={onRespondPromptAction}
+        load={load}
+        subscribe={async () => () => undefined}
+        actionsFor={() => actions()}
+      />,
+    );
+
+    const approve = await screen.findByRole("button", { name: "Approve" });
+    fireEvent.click(approve);
+
+    const notice = await screen.findByTestId("inbox-reconcile-notice");
+    expect(notice).toHaveTextContent("already settled");
+    expect(screen.getByTestId("inbox-empty")).toBeInTheDocument();
+    expect(load).toHaveBeenCalledTimes(2);
   });
 });

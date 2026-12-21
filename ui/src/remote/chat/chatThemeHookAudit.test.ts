@@ -4,7 +4,7 @@ import { assertChatThemeHooks, CHAT_THEME_HOOK_SELECTORS } from "./chatThemeHook
 
 describe("chatThemeHookAudit", () => {
   it("audits every conversation, message and composer hook the theme guide names", () => {
-    const known = new Set(THEME_CSS_HOOKS.map((hook) => hook.selector));
+    const known = new Set<string>(THEME_CSS_HOOKS.map((hook) => hook.selector));
     expect(CHAT_THEME_HOOK_SELECTORS.length).toBe(10);
     for (const selector of CHAT_THEME_HOOK_SELECTORS) expect(known.has(selector)).toBe(true);
     expect(CHAT_THEME_HOOK_SELECTORS).toContain("[data-user-message-bubble]");

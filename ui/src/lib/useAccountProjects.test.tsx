@@ -153,7 +153,8 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
   }
 
   it("does not resurrect duplicate local ssh:* when paired daemon:* is in the account document (even offline), while keeping unpaired SSH", async () => {
-    let latest: AccountProjects | null = null;
+    // Assigned from the render callback, so keep the declared type instead of narrowing to null.
+    let latest = null as AccountProjects | null;
     await act(async () => {
       render(
         <Harness
@@ -173,7 +174,8 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
   });
 
   it("preserves duplicate local ssh:* during live-PTY holdover when listed in liveSshWorkspaceIds", async () => {
-    let latest: AccountProjects | null = null;
+    // Assigned from the render callback, so keep the declared type instead of narrowing to null.
+    let latest = null as AccountProjects | null;
     await act(async () => {
       render(
         <Harness

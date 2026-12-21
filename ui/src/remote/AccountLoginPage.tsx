@@ -58,6 +58,7 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
   const [email, setEmail] = useState("");
   const [codeRequested, setCodeRequested] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [consuming, setConsuming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sentAt, setSentAt] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -171,6 +172,7 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
 
       stopPolling();
       setLoading(true);
+      setConsuming(true);
       setError(null);
       // The account API is not necessarily on the page origin (the desktop app
       // serves this client without an account router), so resolve it first.
@@ -181,7 +183,6 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
           if (window.history && typeof window.history.replaceState === "function") {
             window.history.replaceState(null, "", window.location.pathname);
           }
-          window.location.hash = "";
           onLoginSuccessRef.current(res.token, res.email);
         })
         .catch((err) => {
@@ -190,9 +191,9 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
           if (window.history && typeof window.history.replaceState === "function") {
             window.history.replaceState(null, "", window.location.pathname);
           }
-          window.location.hash = "";
         })
         .finally(() => {
+          setConsuming(false);
           setLoading(false);
         });
     }
@@ -222,7 +223,6 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
 
   const elapsed = sentAt === null ? 0 : now - sentAt;
   const canResend = (sentAt === null || elapsed >= RESEND_AFTER_MS) && !loading;
-  const consuming = loading && !codeRequested && !email.trim();
 
   return (
     <div className="remote-app-root flex min-h-dvh w-full flex-col bg-background text-foreground px-4 pt-[max(env(safe-area-inset-top),1.5rem)] pb-[max(env(safe-area-inset-bottom),1.5rem)] sm:items-center sm:justify-center sm:p-6">

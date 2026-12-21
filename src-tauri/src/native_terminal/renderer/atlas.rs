@@ -12,8 +12,16 @@ use crate::native_terminal::error::NativeTerminalError;
 use crate::native_terminal::snapshot::CellText;
 
 const BASE_DIMENSION: u32 = 1024;
+/// Maximum number of array layers allocated in the `D2Array` glyph atlas.
+pub const ATLAS_MAX_PAGES: u32 = 4;
 /// Mask texel (R8) plus color texel (RGBA8).
 const BYTES_PER_ATLAS_TEXEL: usize = 1 + 4;
+
+/// Clamps [`ATLAS_MAX_PAGES`] to the device's `max_texture_array_layers`,
+/// always yielding at least 1 page for safe single-layer fallback.
+pub fn effective_layer_count(max_texture_array_layers: u32) -> u32 {
+    ATLAS_MAX_PAGES.min(max_texture_array_layers.max(1))
+}
 
 /// Generations are unique across every atlas in the process, so a row cache that moves to a
 /// different shared atlas can never mistake that atlas's UVs for the ones it cached.
@@ -123,6 +131,7 @@ pub struct AtlasEntry {
     pub uv_max: [f32; 2],
     pub width: u32,
     pub height: u32,
+    pub layer: u32,
     pub is_color: bool,
 }
 
@@ -193,15 +202,18 @@ impl PreparedGlyphs {
         &self,
         current: u32,
         maximum: u32,
+        layer_count: u32,
     ) -> Result<u32, NativeTerminalError> {
+        let layers = layer_count.max(1) as usize;
         let mut candidate = current.min(maximum);
         loop {
-            let mut shelf = Shelf::default();
-            if self
-                .ordered
-                .iter()
-                .all(|g| g.raster.is_none() || shelf.place(g.width, g.height, candidate).is_some())
-            {
+            let mut shelves = vec![Shelf::default(); layers];
+            if self.ordered.iter().all(|g| {
+                g.raster.is_none()
+                    || shelves
+                        .iter_mut()
+                        .any(|shelf| shelf.place(g.width, g.height, candidate).is_some())
+            }) {
                 return Ok(candidate);
             }
             if candidate == maximum {
@@ -213,7 +225,7 @@ impl PreparedGlyphs {
 }
 
 /// Simulation and real uploads share this placement operation. Failure never mutates shelves.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Shelf {
     x: u32,
     y: u32,
@@ -242,6 +254,13 @@ impl Shelf {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct AtlasPage {
+    shelf: Shelf,
+    last_used_frame: u64,
+    entries: HashSet<GlyphKey>,
+}
+
 pub struct GlyphAtlas {
     pub mask_texture: wgpu::Texture,
     pub mask_view: wgpu::TextureView,
@@ -250,7 +269,9 @@ pub struct GlyphAtlas {
     pub sampler: wgpu::Sampler,
     pub generation: u64,
     entries: HashMap<GlyphKey, AtlasEntry>,
-    shelf: Shelf,
+    pages: Vec<AtlasPage>,
+    pub layer_count: u32,
+    current_frame: u64,
     pub dimension: u32,
     pub max_dimension: u32,
     upload_scratch: Vec<u8>,
@@ -268,19 +289,43 @@ fn subpixel_coverage_to_r8(rgba: &[u8], scratch: &mut Vec<u8>) {
 
 impl GlyphAtlas {
     pub fn new(device: &wgpu::Device) -> Self {
-        Self::with_dimension(
+        let layer_count = effective_layer_count(device.limits().max_texture_array_layers);
+        Self::with_dimension_and_layers(
             device,
             BASE_DIMENSION.min(device.limits().max_texture_dimension_2d),
+            layer_count,
         )
     }
 
-    fn with_dimension(device: &wgpu::Device, dimension: u32) -> Self {
+    #[cfg(test)]
+    fn new_with_layers(device: &wgpu::Device, dimension: u32, layer_count: u32) -> Self {
+        Self::with_dimension_and_layers(
+            device,
+            dimension.min(device.limits().max_texture_dimension_2d),
+            layer_count
+                .max(1)
+                .min(device.limits().max_texture_array_layers.max(1)),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn reset_layers_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        dimension: u32,
+        layer_count: u32,
+    ) {
+        *self = Self::new_with_layers(device, dimension, layer_count);
+    }
+
+    fn with_dimension_and_layers(device: &wgpu::Device, dimension: u32, layer_count: u32) -> Self {
+        let layers = layer_count.max(1);
         let descriptor = wgpu::TextureDescriptor {
             label: Some("Ferryx Glyph Atlas Mask Texture"),
             size: wgpu::Extent3d {
                 width: dimension,
                 height: dimension,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: layers,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -289,14 +334,19 @@ impl GlyphAtlas {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         };
+        let view_desc = wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            array_layer_count: Some(layers),
+            ..Default::default()
+        };
         let mask_texture = device.create_texture(&descriptor);
-        let mask_view = mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mask_view = mask_texture.create_view(&view_desc);
         let color_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Ferryx Glyph Atlas Color Texture"),
             format: wgpu::TextureFormat::Rgba8Unorm,
             ..descriptor
         });
-        let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let color_view = color_texture.create_view(&view_desc);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Ferryx Glyph Atlas Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -313,7 +363,9 @@ impl GlyphAtlas {
             sampler,
             generation: next_generation(),
             entries: HashMap::new(),
-            shelf: Shelf::default(),
+            pages: vec![AtlasPage::default(); layers as usize],
+            layer_count: layers,
+            current_frame: 1,
             dimension,
             max_dimension: device.limits().max_texture_dimension_2d,
             upload_scratch: Vec::new(),
@@ -324,11 +376,60 @@ impl GlyphAtlas {
         }
     }
 
+    /// Advances the atlas frame clock so pages untouched this frame become LRU-evictable
+    /// on overflow while pages used this frame remain protected mid-frame.
+    pub fn begin_frame(&mut self) {
+        self.current_frame = self.current_frame.saturating_add(1);
+    }
+
+    /// Marks `layer` as used during the current frame.
+    pub fn touch_layer(&mut self, layer: u32) {
+        if let Some(page) = self.pages.get_mut(layer as usize) {
+            page.last_used_frame = self.current_frame;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn page_last_used_frame(&self, layer: u32) -> Option<u64> {
+        self.pages.get(layer as usize).map(|p| p.last_used_frame)
+    }
+
+    #[cfg(test)]
+    pub fn page_entry_count(&self, layer: u32) -> Option<usize> {
+        self.pages.get(layer as usize).map(|p| p.entries.len())
+    }
+
+    /// Evicts only the least-recently-used non-active page (`last_used_frame < current_frame`).
+    ///
+    /// Returns `None` if every page was already touched during the current frame so mid-frame
+    /// callers never lose entries uploaded earlier in the same frame.
+    pub fn evict_lru_page(&mut self) -> Option<u32> {
+        let current = self.current_frame;
+        let victim = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.last_used_frame < current)
+            .min_by_key(|(_, page)| page.last_used_frame)
+            .map(|(idx, _)| idx)?;
+
+        let evicted_keys: Vec<GlyphKey> = self.pages[victim].entries.drain().collect();
+        for key in evicted_keys {
+            self.entries.remove(&key);
+        }
+        self.pages[victim].shelf = Shelf::default();
+        self.pages[victim].last_used_frame = current;
+        self.generation = next_generation();
+        Some(victim as u32)
+    }
+
     pub fn reset_for_rebuild(&mut self, device: &wgpu::Device, dimension: u32) {
         if dimension != self.dimension {
-            let mut replacement = Self::with_dimension(device, dimension);
+            let mut replacement =
+                Self::with_dimension_and_layers(device, dimension, self.layer_count);
             replacement.generation = self.generation;
             replacement.max_dimension = self.max_dimension;
+            replacement.current_frame = self.current_frame;
             replacement.upload_scratch = std::mem::take(&mut self.upload_scratch);
             #[cfg(test)]
             {
@@ -359,6 +460,7 @@ impl GlyphAtlas {
             return Ok(None);
         }
         if let Some(entry) = self.get_entry(text, bold, italic) {
+            self.touch_layer(entry.layer);
             return Ok(Some(entry));
         }
         let key = GlyphKey {
@@ -376,6 +478,7 @@ impl GlyphAtlas {
         queue: &wgpu::Queue,
     ) -> Result<Option<AtlasEntry>, NativeTerminalError> {
         if let Some(&entry) = self.entries.get(&glyph.key) {
+            self.touch_layer(entry.layer);
             return Ok(Some(entry));
         }
         let Some(rasterized) = &glyph.raster else {
@@ -389,10 +492,27 @@ impl GlyphAtlas {
             *remaining -= 1;
         }
         let (width, height) = (glyph.width, glyph.height);
-        let [x, y] = self
-            .shelf
-            .place(width, height, self.dimension)
-            .ok_or(NativeTerminalError::LimitExceeded)?;
+        let placed = self.pages.iter_mut().enumerate().find_map(|(layer, page)| {
+            page.shelf
+                .place(width, height, self.dimension)
+                .map(|origin| (layer as u32, origin))
+        });
+        let (layer, [x, y]) = match placed {
+            Some(slot) => slot,
+            None => {
+                // Evict only the least-recently-used non-active page. If every page
+                // is active in the current frame, return LimitExceeded without mutating.
+                let victim = self
+                    .evict_lru_page()
+                    .ok_or(NativeTerminalError::LimitExceeded)?;
+                let origin = self.pages[victim as usize]
+                    .shelf
+                    .place(width, height, self.dimension)
+                    .ok_or(NativeTerminalError::LimitExceeded)?;
+                (victim, origin)
+            }
+        };
+        self.pages[layer as usize].last_used_frame = self.current_frame;
         let is_color = rasterized.is_color();
         let (texture, bytes, bytes_per_texel) = match rasterized {
             RasterizedGlyph::Alpha(alpha) => (&self.mask_texture, alpha.as_slice(), 1),
@@ -406,7 +526,7 @@ impl GlyphAtlas {
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
+                origin: wgpu::Origin3d { x, y, z: layer },
                 aspect: wgpu::TextureAspect::All,
             },
             bytes,
@@ -432,15 +552,21 @@ impl GlyphAtlas {
             ],
             width,
             height,
+            layer,
             is_color,
         };
+        self.pages[layer as usize].entries.insert(glyph.key.clone());
         self.entries.insert(glyph.key.clone(), entry);
         Ok(Some(entry))
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.shelf = Shelf::default();
+        for page in &mut self.pages {
+            page.shelf = Shelf::default();
+            page.entries.clear();
+            page.last_used_frame = 0;
+        }
         self.generation = next_generation();
     }
 
@@ -450,14 +576,17 @@ impl GlyphAtlas {
         // device's bound exceeds the address space; current payload stays exact.
         let dimension = self.dimension as usize;
         let maximum = self.max_dimension as usize;
+        let layers = self.layer_count as usize;
         let max_entries = (maximum / config.cell_height_px as usize)
-            .saturating_mul(maximum.saturating_add(1) / (config.cell_width_px as usize + 1));
+            .saturating_mul(maximum.saturating_add(1) / (config.cell_width_px as usize + 1))
+            .saturating_mul(layers);
         GlyphAtlasStats {
             entry_count: self.entries.len(),
-            allocated_bytes: dimension * dimension * BYTES_PER_ATLAS_TEXEL
+            allocated_bytes: dimension * dimension * layers * BYTES_PER_ATLAS_TEXEL
                 + self.entries.len() * pair_bytes,
             max_capacity_bytes: maximum
                 .saturating_mul(maximum)
+                .saturating_mul(layers)
                 .saturating_mul(BYTES_PER_ATLAS_TEXEL)
                 .saturating_add(max_entries.saturating_mul(pair_bytes)),
         }
@@ -508,12 +637,13 @@ impl SharedGlyphAtlas {
         self.live_glyphs.values().flatten().copied().collect()
     }
 
-    /// Smallest dimension from the base whose worst-case slot count holds `glyphs`.
+    /// Smallest dimension from the base whose worst-case slot count across all array layers holds `glyphs`.
     fn dimension_for(&self, glyphs: usize, config: &RendererConfig) -> Option<u32> {
         let maximum = self.atlas.max_dimension;
+        let layers = self.atlas.layer_count.max(1) as usize;
         let mut candidate = self.base_dimension();
         loop {
-            if worst_case_slots(candidate, config) >= glyphs {
+            if worst_case_slots(candidate, config).saturating_mul(layers) >= glyphs {
                 return Some(candidate);
             }
             if candidate == maximum {
@@ -534,7 +664,11 @@ impl SharedGlyphAtlas {
         prepared: &PreparedGlyphs,
         config: &RendererConfig,
     ) -> Result<u32, NativeTerminalError> {
-        let own = prepared.fitting_dimension(self.base_dimension(), self.atlas.max_dimension)?;
+        let own = prepared.fitting_dimension(
+            self.base_dimension(),
+            self.atlas.max_dimension,
+            self.atlas.layer_count,
+        )?;
         self.record_live_glyphs(holder, |_, live| live.extend(prepared.slot_hashes()));
         let union = self.live_union().len();
         if union == self.live_glyphs[&holder].len() {
@@ -582,6 +716,19 @@ impl SharedGlyphAtlas {
         if resized {
             self.bind_group = atlas_bind_group(device, layout, &self.atlas);
         }
+    }
+    #[cfg(test)]
+    pub fn reset_layers_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        dimension: u32,
+        layer_count: u32,
+    ) {
+        self.atlas
+            .reset_layers_for_test(device, dimension, layer_count);
+        self.bind_group = atlas_bind_group(device, layout, &self.atlas);
+        self.live_glyphs.clear();
     }
 }
 
@@ -686,9 +833,10 @@ mod tests {
             .expect("first insert must succeed");
         let generation_after_first = atlas.generation;
 
-        // Insert unique narrow glyphs far beyond capacity (unique text keys, e.g. "a1".."a3000").
+        // Insert unique narrow glyphs far beyond 4-page capacity (1024/16 * 1024/32 * 4 ~= 8k).
+        // Stop on LimitExceeded (all pages touched in the current frame => no mid-frame eviction).
         let mut saw_overflow = false;
-        for i in 1..3000u32 {
+        for i in 1..20_000u32 {
             if atlas
                 .get_or_insert(&format!("a{i}"), false, false, false, &config, &gpu.queue)
                 .is_err()
@@ -699,7 +847,7 @@ mod tests {
         }
         assert!(
             saw_overflow,
-            "3000 unique 16x32 slots must exceed any atlas budget"
+            "unique 16x32 slots must exceed the 4-page atlas budget within a single frame"
         );
         assert_eq!(
             atlas.generation, generation_after_first,
@@ -800,5 +948,109 @@ mod tests {
             Some(&2)
         );
         assert_eq!(map.get(&("東", false, false) as &dyn GlyphKeyView), None);
+    }
+
+    #[test]
+    fn effective_layer_count_clamps_and_falls_back_to_one_page() {
+        assert_eq!(effective_layer_count(0), 1);
+        assert_eq!(effective_layer_count(1), 1);
+        assert_eq!(effective_layer_count(2), 2);
+        assert_eq!(effective_layer_count(4), 4);
+        assert_eq!(effective_layer_count(256), ATLAS_MAX_PAGES);
+    }
+
+    #[test]
+    fn d2array_lru_evicts_only_cold_page_and_preserves_hot_pages() {
+        let gpu = match GpuContext::new() {
+            Ok(g) => g,
+            Err(error) => {
+                eprintln!("FERRYX_GPU_TEST_UNAVAILABLE: {error}");
+                return;
+            }
+        };
+        eprintln!("FERRYX_GPU_TEST_READY");
+
+        // Small 32x32 dimension with 16x16 glyphs => 1 glyph per page (width 16 + 1px pad = 17,
+        // next glyph wraps to y=16, height 16 fits -> 2 glyphs/page; 4 pages => 8 glyphs max).
+        let _config = RendererConfig {
+            cell_width_px: 16,
+            cell_height_px: 16,
+            device_scale_factor: 1.0,
+            theme: RendererTheme::default(),
+        };
+        let mut atlas = GlyphAtlas::new_with_layers(&gpu.device, 32, ATLAS_MAX_PAGES);
+        assert_eq!(atlas.layer_count, ATLAS_MAX_PAGES);
+
+        // Frame 1: fill all 4 pages completely using synthetic non-empty keys.
+        let mut page_keys: [Vec<GlyphKey>; 4] = Default::default();
+        let make_glyph = |label: &str| PreparedGlyph {
+            key: GlyphKey {
+                text: CellText::from(label),
+                bold: false,
+                italic: false,
+            },
+            width: 16,
+            height: 16,
+            raster: Some(RasterizedGlyph::Alpha(vec![255; 16 * 16])),
+        };
+
+        for idx in 0..8usize {
+            let g = make_glyph(&format!("g{idx}"));
+            let entry = atlas
+                .insert_prepared(&g, &gpu.queue)
+                .expect("fill page")
+                .expect("entry present");
+            page_keys[entry.layer as usize].push(g.key);
+        }
+        assert!(
+            page_keys.iter().all(|k| !k.is_empty()),
+            "all 4 pages should be populated"
+        );
+        // Confirm atlas is completely full within frame 1 (cannot evict active pages).
+        assert!(matches!(
+            atlas.insert_prepared(&make_glyph("overflow_same_frame"), &gpu.queue),
+            Err(NativeTerminalError::LimitExceeded)
+        ));
+
+        // Frame 2: touch pages 0, 2, and 3, leaving page 1 cold.
+        atlas.begin_frame();
+        atlas.touch_layer(0);
+        atlas.touch_layer(2);
+        atlas.touch_layer(3);
+        let gen_before_evict = atlas.generation;
+
+        // Inserting a new glyph in Frame 2 must evict ONLY page 1.
+        let new_glyph = make_glyph("new_hot");
+        let new_entry = atlas
+            .insert_prepared(&new_glyph, &gpu.queue)
+            .expect("evict cold page 1")
+            .expect("new entry present");
+        assert_eq!(new_entry.layer, 1, "only cold page 1 must be evicted");
+        assert_ne!(
+            atlas.generation, gen_before_evict,
+            "eviction must bump generation so row cache drops stale references"
+        );
+
+        // Page 1's prior glyphs are gone; pages 0, 2, and 3 remain cached.
+        for key in &page_keys[1] {
+            assert!(
+                atlas
+                    .get_entry(key.text.as_str(), key.bold, key.italic)
+                    .is_none(),
+                "evicted page 1 glyph {} must be removed",
+                key.text
+            );
+        }
+        for hot_layer in [0usize, 2, 3] {
+            for key in &page_keys[hot_layer] {
+                assert!(
+                    atlas
+                        .get_entry(key.text.as_str(), key.bold, key.italic)
+                        .is_some(),
+                    "hot page {hot_layer} glyph {} must remain cached",
+                    key.text
+                );
+            }
+        }
     }
 }

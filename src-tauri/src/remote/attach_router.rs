@@ -5,14 +5,17 @@ use std::{
 };
 
 use axum::{
-    extract::{State, WebSocketUpgrade},
-    response::Response,
+    extract::{ConnectInfo, State, WebSocketUpgrade},
+    http::{Request, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
     Router,
 };
 use futures_util::{Sink as _, Stream as _};
+use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::remote::discovery::tailscale::{is_tailnet_ip, verify_tailscale_peer};
 use crate::remote::relay_client::DATA_HANDSHAKE_TIMEOUT;
 use crate::remote::session_transport::{
     connect_registered_gateway, establish_session, serve_secure_gateway, AttachPeerRegistry,
@@ -26,6 +29,8 @@ pub struct AttachRouterDeps {
     pub authorize: AttachAuthorizer,
     /// Where each attach session's gateway connections are registered with its device key.
     pub attach_peers: Arc<AttachPeerRegistry>,
+    /// When `true`, inbound Tailscale peers that are relayed over DERP are rejected.
+    pub require_direct_tailscale: bool,
 }
 
 pub fn attach_router(deps: Arc<AttachRouterDeps>) -> Router {
@@ -34,7 +39,24 @@ pub fn attach_router(deps: Arc<AttachRouterDeps>) -> Router {
         .with_state(deps)
 }
 
-async fn attach_ws(ws: WebSocketUpgrade, State(deps): State<Arc<AttachRouterDeps>>) -> Response {
+async fn attach_ws(
+    ws: WebSocketUpgrade,
+    State(deps): State<Arc<AttachRouterDeps>>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    if let Some(ConnectInfo(peer_addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        if is_tailnet_ip(peer_addr.ip()) {
+            if let Err(err) = verify_tailscale_peer(*peer_addr, deps.require_direct_tailscale).await
+            {
+                tracing::warn!(%peer_addr, "tailscale attach peer rejected: {err}");
+                return (
+                    StatusCode::FORBIDDEN,
+                    format!("tailscale peer rejected: {err}"),
+                )
+                    .into_response();
+            }
+        }
+    }
     ws.on_upgrade(move |socket| serve_direct_attach(socket, deps))
 }
 
@@ -247,6 +269,7 @@ mod tests {
             gateway_addr: gateway_addr.clone(),
             authorize: Arc::new(move |key| key == client_public),
             attach_peers: Arc::default(),
+            require_direct_tailscale: false,
         });
         let app = attach_router(deps);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

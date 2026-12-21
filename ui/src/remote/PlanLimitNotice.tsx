@@ -82,7 +82,7 @@ export const PlanLimitNotice: React.FC<PlanLimitNoticeProps> = ({
       data-code={state.code}
       data-plan={state.plan ?? ""}
       aria-labelledby="remote-plan-limit-title"
-      className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-3 overflow-y-auto bg-chat-screen px-4 py-6 text-center text-chat-foreground"
+      className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-3 overflow-y-auto bg-chat-screen pl-[max(env(safe-area-inset-left),1rem)] pr-[max(env(safe-area-inset-right),1rem)] pt-[max(env(safe-area-inset-top),1.5rem)] pb-[max(env(safe-area-inset-bottom),1.5rem)] text-center text-chat-foreground"
     >
       <AlertTriangle aria-hidden="true" className="size-6 shrink-0 text-status-warning" />
       <div className="flex w-full max-w-sm min-w-0 flex-col items-center gap-2">

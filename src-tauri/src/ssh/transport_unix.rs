@@ -693,7 +693,7 @@ mod own_executable_tests {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("ferryx");
         std::fs::copy("/bin/sleep", &program).unwrap();
-        let mut running = StdCommand::new(&program).arg("30").spawn().unwrap();
+        let mut running = spawn_fresh_copy(StdCommand::new(&program).arg("30"));
         let link = PathBuf::from(format!("/proc/{}/exe", running.id()));
         std::fs::remove_file(&program).unwrap();
         std::fs::write(&program, b"replacement bytes").unwrap();
@@ -705,5 +705,23 @@ mod own_executable_tests {
         assert!(status.success(), "{status:?}");
         running.kill().unwrap();
         running.wait().unwrap();
+    }
+
+    /// Execs a program this process has just written. Another test thread may fork while the
+    /// copy's write descriptor is still open; the child holds that descriptor (close-on-exec
+    /// closes it only at its own exec), and exec of the copy fails with ETXTBSY until then. The
+    /// window ends as soon as that child execs, so the spawn is retried only on ETXTBSY.
+    fn spawn_fresh_copy(command: &mut StdCommand) -> std::process::Child {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match command.spawn() {
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                result => return result.unwrap(),
+            }
+        }
     }
 }

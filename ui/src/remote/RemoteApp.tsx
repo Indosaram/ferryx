@@ -76,6 +76,7 @@ import {
 } from "../lib/structuredChatTypes";
 import { ChatDensityProvider } from "./chat/ChatDensityContext";
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
+import { agentDisplayNameForType } from "../lib/agentTitle";
 import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
@@ -150,6 +151,7 @@ import {
   referenceChatRoute,
   referenceIsOutcomeUnknown,
   referenceMentionFor,
+  canonicalReferenceRegistryId,
   referenceNativeKindFromRegistryId,
   referenceNativeKindIsNative,
   referencePromptNeedsConfirmation,
@@ -1709,7 +1711,7 @@ function referenceChatReadQuery(
   params.set("ownerId", ownerId);
   params.set("epoch", epoch);
   params.set("backendSessionId", backendSessionId);
-  params.set("registryId", registryId);
+  params.set("registryId", canonicalReferenceRegistryId(registryId));
   const providerSessionId = target.providerSessionId;
   if (typeof providerSessionId === "string" && providerSessionId.trim().length > 0) {
     params.set("providerSessionId", providerSessionId);
@@ -4782,10 +4784,10 @@ export const RemoteHostConnection: React.FC<{
   /* Platform back closes the topmost shell overlay before it walks the phone screens: an open
      sheet, drawer or picker owns one history entry, and a popstate while it is open closes it.
      Closing it any other way pops that entry so back never revisits a closed overlay. */
-  /* The worktree drawer, host drawer and Account sheet own their entries through useOverlayHistory;
-     counting them here too would push twice and pop twice on a button close. */
-  const overlayOpen = !desktopSidebar
-    && (switcherOpen || menuOpen || phoneAlertsOpen);
+  /* The worktree drawer, host drawer, Account sheet, overflow sheet, and session switcher all own
+     their entries through useOverlayHistory; counting them here too would push twice and pop an
+     incoming sheet (such as Actions -> Search) on the next tick. */
+  const overlayOpen = !desktopSidebar && phoneAlertsOpen;
   const overlayEntryRef = useRef(false);
   useEffect(() => {
     if (!overlayOpen) {
@@ -4803,8 +4805,6 @@ export const RemoteHostConnection: React.FC<{
     const onPop = (event: PopStateEvent) => {
       if ((event.state as Record<string, unknown> | null)?.[OVERLAY_HISTORY_KEY]) return;
       overlayEntryRef.current = false;
-      setSwitcherOpen(false);
-      setMenuOpen(false);
       setPhoneAlertsOpen(false);
     };
     window.addEventListener("popstate", onPop);
@@ -5903,7 +5903,7 @@ export const RemoteHostConnection: React.FC<{
         sessionId,
         token: bearer,
         target,
-        registryId: chatAgentTypeRef.current ?? "",
+        registryId: canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""),
         limit: CHAT_HISTORY_PAGE_LIMIT,
         cursor,
         signal,
@@ -5959,7 +5959,7 @@ export const RemoteHostConnection: React.FC<{
     (target: ReferenceTargetRef, params: unknown) => ({
       requestId: newChatRequestId(),
       target: target.target,
-      ...(chatAgentTypeRef.current ? { registryId: chatAgentTypeRef.current } : {}),
+      ...(chatAgentTypeRef.current ? { registryId: canonicalReferenceRegistryId(chatAgentTypeRef.current) } : {}),
       params,
     }),
     [],
@@ -6048,7 +6048,7 @@ export const RemoteHostConnection: React.FC<{
         {
           requestId,
           target: target.target,
-          ...(chatAgentTypeRef.current ? { registryId: chatAgentTypeRef.current } : {}),
+          ...(chatAgentTypeRef.current ? { registryId: canonicalReferenceRegistryId(chatAgentTypeRef.current) } : {}),
           params: payload,
         },
         undefined,
@@ -6643,8 +6643,26 @@ export const RemoteHostConnection: React.FC<{
     return "omo";
   });
   const [preferredModelId, setPreferredModelId] = useState<string | null>(null);
-  const [preferredEffort, setPreferredEffort] = useState<ReasoningEffortId>("standard");
-  const [preferredPermissionMode, setPreferredPermissionMode] = useState<StructuredPermissionMode>("full-access");
+  const [preferredEffort, setPreferredEffort] = useState<ReasoningEffortId>(() => {
+    try {
+      const saved = localStorage.getItem("ferryx.mobile.preferredEffort.v1");
+      if (saved && REASONING_EFFORTS.some((item) => item.id === saved)) return saved as ReasoningEffortId;
+    } catch {
+      // Ignore storage failures.
+    }
+    return "standard";
+  });
+  const [preferredPermissionMode, setPreferredPermissionMode] = useState<StructuredPermissionMode>(() => {
+    try {
+      const saved = localStorage.getItem("ferryx.mobile.preferredPermissionMode.v1");
+      if (saved === "full-access" || saved === "auto" || saved === "auto-accept-edits" || saved === "supervised") {
+        return saved;
+      }
+    } catch {
+      // Ignore storage failures.
+    }
+    return "full-access";
+  });
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [structuredLiveModels, setStructuredLiveModels] = useState<readonly StructuredModelInfo[]>([]);
   const [structuredModelsLoading, setStructuredModelsLoading] = useState(false);
@@ -7052,7 +7070,7 @@ export const RemoteHostConnection: React.FC<{
     bindReferencePayloadRoute({
       baseUrl: transportBaseUrl,
       token,
-      registryId: chatAgentType,
+      registryId: canonicalReferenceRegistryId(chatAgentType),
     });
     return () => bindReferencePayloadRoute(null);
   }, [chatAgentType, chatTargetKey, payloadCapable, token, transportBaseUrl, viewMode]);
@@ -8106,10 +8124,20 @@ export const RemoteHostConnection: React.FC<{
     isAccountMode &&
     (accountInventoryLoading || accountDiscovery.error || unlistedFailedMachineIds.length > 0 || accountEmptyReason || continuityNotice || !continuityLoaded) ? (
     <div data-testid="remote-account-inventory-status" className="space-y-1 pb-1">
-      {continuityNotice || !continuityLoaded ? <p role="status" className="px-2 py-1 text-sm text-chat-foreground">{continuityNotice ?? continuityRestoreMessages.loading}</p> : null}
-      {currentRead?.kind === "failed" ? (
-        <button type="button" aria-label="Retry session restore" onClick={() => retryPointerRead.current?.()}
-          className="h-11 px-3 text-sm font-medium">Retry session restore</button>
+      {continuityNotice || !continuityLoaded ? (
+        <div className="mx-3 mt-1 mb-2 space-y-2 rounded-xl border border-chat-border bg-chat-surface-raised/60 px-3.5 py-2.5">
+          <p role="status" className="text-sm leading-snug text-chat-foreground">{continuityNotice ?? continuityRestoreMessages.loading}</p>
+          {currentRead?.kind === "failed" ? (
+            <button
+              type="button"
+              aria-label="Retry session restore"
+              onClick={() => retryPointerRead.current?.()}
+              className="inline-flex min-h-11 items-center rounded-lg border border-chat-border bg-chat-surface px-3.5 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              Retry session restore
+            </button>
+          ) : null}
+        </div>
       ) : null}
       {accountInventoryLoading && accountInventoryRead !== "stalled" ? (
         <div role="status" aria-label="Loading worktrees" className="space-y-1.5 px-2 py-1">
@@ -8390,9 +8418,24 @@ export const RemoteHostConnection: React.FC<{
     (model.context.worktreePath ?? "").split(/[\\/]/).filter(Boolean).pop() ??
     null;
   const agentTitle = activeTerminalTab?.agentType ? activeTerminalTab.label : null;
-  const mobileTitle = checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
-  const mobileAgentType = activeTerminalTab?.agentType ?? null;
+  /* The header names the checkout, never a pane's own title: a plain shell titles itself with
+     user@host:path (a local path the phone must not show) and an agent often titles its pane with
+     the repo name. Which session is open is the Sessions sheet's job. */
+  const mobileTitle =
+    chatStructuredMode
+      ? (agentDisplayNameForType(activeStructuredProvider) ?? activeStructuredProvider)
+      : checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
+  const mobileContextLabel = checkoutName ?? contextName(model.context);
+  const mobileAgentType = chatStructuredMode ? activeStructuredProvider : (activeTerminalTab?.agentType ?? null);
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
+  const handleMobileNewChat = () => {
+    setViewMode("chat");
+    if (supportsRemoteStructured) {
+      void openRemoteStructuredChat(preferredNewChatProvider);
+    } else {
+      createTerminalHere();
+    }
+  };
   const mobileAttention = firstWaiting
     ? {
         label: firstWaiting.label,
@@ -8676,6 +8719,18 @@ export const RemoteHostConnection: React.FC<{
             if (ok) phoneNav.openSession();
           });
         }}
+        onNewChatInWorktree={(option) => {
+          const accountOpt = (option as Partial<AccountWorktreeOption>).machineId
+            ? (option as AccountWorktreeOption)
+            : null;
+          if (accountOpt) {
+            openPhoneSession(accountOpt, true);
+            return;
+          }
+          void selectContext(option, true).then((ok) => {
+            if (ok) phoneNav.openSession();
+          });
+        }}
         onCreateTerminal={() => {
           if (!phoneWorktreeTarget) return;
           if (isAccountMode && phoneWorktreeTarget.machineId && (!token || activeMachineId !== phoneWorktreeTarget.machineId)) {
@@ -8879,16 +8934,18 @@ export const RemoteHostConnection: React.FC<{
           title={mobileTitle}
           agentType={mobileAgentType}
           activityState={mobileActivityState}
-          contextLabel={contextName(model.context)}
+          contextLabel={mobileContextLabel}
           pickerOpen={selectorOpen}
           onTogglePicker={() => setSelectorOpen((open) => !open)}
-          attention={mobileAttention}
+          attention={phoneHome ? null : mobileAttention}
           viewMode={viewMode === "chat" || viewMode === "terminal" ? viewMode : null}
           onViewModeChange={setViewMode}
           sessionCount={phoneHome ? undefined : (sessionSheetTabs.length >= 1 ? sessionSheetTabs.length : undefined)}
-          canSwitchSessions={phoneHome && sessionSheetTabs.length > 1}
+          canSwitchSessions={phoneHome && sessionSheetTabs.length >= 1}
           switcherOpen={switcherOpen}
           onOpenSwitcher={() => setSwitcherOpen(true)}
+          onNewChat={phoneHome ? handleMobileNewChat : undefined}
+          newChatDisabled={chatStructuredOpening || pending !== null || !model.context.workspaceId}
           menuOpen={menuOpen}
           onOpenMenu={() => setMenuOpen(true)}
           hideControls={accountPreselection}
@@ -9232,12 +9289,15 @@ export const RemoteHostConnection: React.FC<{
                     aria-label={`Model and reasoning (${activeHarness.label})`}
                     title={`${activeHarness.label} · ${effortLabel}`}
                     onClick={() => {
-                      if (!chatStructuredMode && normalizedChatProvider) {
-                        setPreferredNewChatProvider(harnessDescriptor(normalizedChatProvider).id);
-                      }
+                      const activeId = chatStructuredMode && REMOTE_STRUCTURED_PROVIDERS.has(activeStructuredProvider)
+                        ? (activeStructuredProvider as HarnessId)
+                        : normalizedChatProvider
+                          ? harnessDescriptor(normalizedChatProvider).id
+                          : null;
+                      if (activeId) setPreferredNewChatProvider(activeId);
                       setModelSheetOpen(true);
                     }}
-                    className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="inline-flex h-11 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <HarnessIcon id={activeHarness.id} className="size-4" />
                     <ChevronDown aria-hidden="true" className="size-3.5 opacity-80" />
@@ -9255,7 +9315,7 @@ export const RemoteHostConnection: React.FC<{
                     onBack={() => setSelectorOpen(true)}
                     composerPlaceholder={`Message ${activeHarness.label}...`}
                     harnessTrigger={mobileHarnessTrigger}
-                    minimalEmptyState={!desktopSidebar}
+                    minimalEmptyState={false}
                     toolCallVisibility={paneChatPreferences.toolCallVisibility}
                     announceLevel={paneChatPreferences.announceLevel}
                     active={viewMode === "chat"}
@@ -9326,7 +9386,7 @@ export const RemoteHostConnection: React.FC<{
                 }
                 pageDisclosure={
                   !desktopSidebar &&
-                  (chatPage?.availability === "scrollback" ||
+                  ((chatPage?.availability === "scrollback" && (!normalizedChatProvider || chatTranscript.length > 0)) ||
                     (supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode))
                     ? null
                     : chatPageDisclosure
@@ -9375,7 +9435,7 @@ export const RemoteHostConnection: React.FC<{
                     : chatComposerPlaceholder
                 }
                 harnessTrigger={mobileHarnessTrigger}
-                minimalEmptyState={!desktopSidebar}
+                minimalEmptyState={false}
                 composerCapabilities={chatDerivedControls.capabilities}
                 chipSources={chatDerivedControls.chipSources}
                 permissionControl={chatDerivedControls.permissionControl}
@@ -9524,6 +9584,7 @@ export const RemoteHostConnection: React.FC<{
           if (option) selectMirrorOption(option);
           setSwitcherOpen(false);
         }}
+        onNewChat={phoneHome ? handleMobileNewChat : undefined}
         onNewTerminal={createTerminalHere}
       />
 
@@ -9531,12 +9592,12 @@ export const RemoteHostConnection: React.FC<{
         open={menuOpen}
         onOpenChange={setMenuOpen}
         onOpenSearch={historySearchAvailable ? () => setSearchOpen(true) : undefined}
-        onOpenSwitcher={phoneHome && sessionSheetTabs.length > 1 ? () => setSwitcherOpen(true) : undefined}
+        onOpenSwitcher={phoneHome && sessionSheetTabs.length >= 1 ? () => setSwitcherOpen(true) : undefined}
         onOpenChat={viewMode !== "chat" ? () => setViewMode("chat") : undefined}
         onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
         onNewTerminal={phoneHome ? undefined : createTerminalHere}
         onNewWorktree={phoneHome ? undefined : createWorktree}
-        onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}
+        onOpenMachines={phoneHome || isAccountMode ? undefined : () => setHostDrawerOpen(true)}
         onOpenBrowser={phoneHome ? undefined : (canOpenBrowser ? () => setViewMode("browser") : undefined)}
         onOpenPhoneAlerts={phoneHome ? undefined : token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
         onOpenPreview={phoneHome ? undefined : (token ? () => setPreviewOpen(true) : undefined)}
@@ -9560,7 +9621,7 @@ export const RemoteHostConnection: React.FC<{
               CONNECTION_SHORT[transport.type] ||
               transport.type
         }
-        buildStamp={phoneHome ? undefined : BUILD_STAMP}
+        buildStamp={!desktopSidebar ? undefined : BUILD_STAMP}
         disabled={pending !== null || !model.context.workspaceId}
       />
 
@@ -9600,11 +9661,7 @@ export const RemoteHostConnection: React.FC<{
       <ModelReasoningSheet
         open={modelSheetOpen}
         onClose={() => setModelSheetOpen(false)}
-        selectedHarness={
-          (chatStructuredMode && REMOTE_STRUCTURED_PROVIDERS.has(activeStructuredProvider)
-            ? activeStructuredProvider
-            : preferredNewChatProvider) as HarnessId
-        }
+        selectedHarness={preferredNewChatProvider}
         selectedModelId={preferredModelId ?? (!chatStructuredMode ? (chatPage?.composer?.models?.current ?? null) : null)}
         selectedEffort={preferredEffort}
         selectedPermissionMode={preferredPermissionMode}
@@ -9626,15 +9683,12 @@ export const RemoteHostConnection: React.FC<{
         }
         loadingModels={chatStructuredMode ? structuredModelsLoading : false}
         onSelectHarness={(nextHarness) => {
+          // Browsing harness tabs switches the viewed tab locally without spawning a session.
           setPreferredNewChatProvider(nextHarness);
-          setPreferredModelId(null);
           try {
             localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
           } catch {
             // Ignore storage failures.
-          }
-          if (chatStructuredMode && nextHarness !== activeStructuredProvider) {
-            void openRemoteStructuredChat(nextHarness);
           }
         }}
         onSelectModel={(nextHarness, nextModelId) => {
@@ -9647,6 +9701,11 @@ export const RemoteHostConnection: React.FC<{
           }
           if (chatStructuredMode && nextHarness !== activeStructuredProvider) {
             void openRemoteStructuredChat(nextHarness);
+          } else if (chatStructuredMode && chatStructuredSessionId) {
+            void remoteStructuredChatTransport()(
+              { op: "settings", sessionId: chatStructuredSessionId, body: { model: nextModelId } },
+              new AbortController().signal,
+            ).catch(() => undefined);
           } else if (!chatStructuredMode && nextModelId && chatPage?.composer?.models) {
             applyChatControl({
               controlId: "model",
@@ -9656,8 +9715,34 @@ export const RemoteHostConnection: React.FC<{
             });
           }
         }}
-        onSelectEffort={setPreferredEffort}
-        onSelectPermissionMode={setPreferredPermissionMode}
+        onSelectEffort={(nextEffort) => {
+          setPreferredEffort(nextEffort);
+          try {
+            localStorage.setItem("ferryx.mobile.preferredEffort.v1", nextEffort);
+          } catch {
+            // Ignore storage failures.
+          }
+          if (chatStructuredMode && chatStructuredSessionId) {
+            void remoteStructuredChatTransport()(
+              { op: "settings", sessionId: chatStructuredSessionId, body: { effort: nextEffort } },
+              new AbortController().signal,
+            ).catch(() => undefined);
+          }
+        }}
+        onSelectPermissionMode={(nextMode) => {
+          setPreferredPermissionMode(nextMode);
+          try {
+            localStorage.setItem("ferryx.mobile.preferredPermissionMode.v1", nextMode);
+          } catch {
+            // Ignore storage failures.
+          }
+          if (chatStructuredMode && chatStructuredSessionId) {
+            void remoteStructuredChatTransport()(
+              { op: "settings", sessionId: chatStructuredSessionId, body: { permissionMode: nextMode } },
+              new AbortController().signal,
+            ).catch(() => undefined);
+          }
+        }}
       />
 
       <MobileSheet open={chatPreferencesOpen} onOpenChange={setChatPreferencesOpen} title="Chat preferences" ariaLabel="Chat preferences" testId="remote-chat-preferences-sheet">
@@ -9754,6 +9839,7 @@ export const RemoteHostConnection: React.FC<{
           onOpenChange={setAccountSheetOpen}
           email={accountEmail}
           onOpenAppearance={() => setAppearanceOpen(true)}
+          onOpenPhoneAlerts={token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
           onSignOut={handleSignOut}
           onDelete={(confirmEmail) =>
             deleteAccount(getStoredAccountTokenOrigin() || relayUrl, accountSessionToken ?? "", confirmEmail)

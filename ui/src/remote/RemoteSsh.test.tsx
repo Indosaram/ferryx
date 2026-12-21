@@ -67,11 +67,10 @@ it("sends the backend session identity when selecting an SSH session", async () 
     (args) => String(args[0]).includes("/api/v1/workspace/select"),
   );
   expect(JSON.parse(String(call?.[1]?.body))).toEqual({ workspaceId: "ssh:build", worktreeLabel: "repo", sessionId: "ssh-two" });
-  // Chat is the default surface: the mirrored terminal is asked for explicitly.
-  // Timer-free readiness: flush the mocked state read, then read the switch synchronously.
+  // Picking a tab from the terminal keeps the phone in the terminal (the top bar offers the way
+  // back to chat), and the mirrored terminal follows the chosen session.
+  // Timer-free readiness: flush the mocked state read, then read the view synchronously.
   await act(async () => {});
-  await act(async () => {
-    openRemoteTerminalView();
-  });
+  expect(screen.getByTestId("remote-view-mode-chat")).toHaveAccessibleName("Back to chat");
   expect(screen.getByTestId("session").textContent).toBe("ssh-two");
 });

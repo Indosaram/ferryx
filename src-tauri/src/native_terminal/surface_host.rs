@@ -2317,7 +2317,17 @@ fn dispatch_owned_render_inner<R: Runtime>(
             coordinator.schedule_render();
         }
         let Some(frame) = slot.consume() else {
-            coordinator.abandon_render(owner);
+            drop(hosts_guard);
+            if coordinator.finish_owned_render(owner, false) {
+                defer_scheduled_render(
+                    follow_up_window,
+                    hosts,
+                    slot,
+                    session_id,
+                    coordinator,
+                    gpu_worker,
+                );
+            }
             return;
         };
         let layout = frame.layout;
@@ -2399,7 +2409,16 @@ fn dispatch_owned_render_inner<R: Runtime>(
 
         if render_input.synchronized_output {
             drop(hosts_guard);
-            coordinator.abandon_render(owner);
+            if coordinator.finish_owned_render(owner, false) {
+                defer_scheduled_render(
+                    follow_up_window,
+                    hosts,
+                    slot,
+                    session_id,
+                    coordinator,
+                    gpu_worker,
+                );
+            }
             return;
         }
 
@@ -2431,7 +2450,16 @@ fn dispatch_owned_render_inner<R: Runtime>(
                         );
                     }
                     drop(hosts_guard);
-                    coordinator.abandon_render(owner);
+                    if coordinator.finish_owned_render(owner, true) {
+                        defer_scheduled_render(
+                            follow_up_window,
+                            hosts,
+                            slot,
+                            session_id,
+                            coordinator,
+                            gpu_worker,
+                        );
+                    }
                     return;
                 };
                 #[cfg(feature = "local-split-qa")]
@@ -11456,6 +11484,65 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            *harness.events.lock(),
+            vec![FrameEvent::Acquire, FrameEvent::Presented]
+        );
+    }
+
+    #[tokio::test]
+    async fn synchronized_output_follow_up_during_in_flight_render_presents_without_extra_input() {
+        // Given a synchronized redraw whose opening chunk already built a mode-2026 frame.
+        let mut harness = DirectRenderHarness::new(vec![SimulatedAcquisition::Frame]);
+        harness
+            .window
+            .state::<RenderDispatch>()
+            .require_deferred
+            .store(false, Ordering::SeqCst);
+        let mut updates = harness
+            .state
+            .subscribe_session_update(&harness.request.session_id)
+            .unwrap();
+        harness
+            ._output
+            .send(DaemonStreamMessage::Output {
+                session_id: harness.request.session_id.clone().into(),
+                sequence: 2,
+                data: b"\x1b[?2026h\x1b[2J\x1b[Hpartial".to_vec().into(),
+                metrics_read_unix_micros: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), updates.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let first_task =
+            tokio::time::timeout(std::time::Duration::from_secs(5), harness.dispatched.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let slot = harness
+            .state
+            .session_snapshot_slot(&harness.request.session_id)
+            .unwrap();
+        assert!(slot.build_stale_frame());
+
+        // When the closing chunk marks the slot stale while the first render executes and sees synchronized_output.
+        let session = harness.state.test_session(&harness.request.session_id);
+        {
+            let mut guard = session.lock();
+            guard.terminal.feed_str("\rcomplete\x1b[?2026l").unwrap();
+            guard.snapshot_slot.mark_stale();
+            first_task();
+        }
+        assert!(
+            harness.events.lock().is_empty(),
+            "the unfinished synchronized snapshot must not present"
+        );
+
+        // Then the preserved follow-up presents the completed redraw with no further input.
+        harness.execute_dispatched().await;
         assert_eq!(
             *harness.events.lock(),
             vec![FrameEvent::Acquire, FrameEvent::Presented]

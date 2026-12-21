@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
+import { useOverlayHistory } from "../home/usePhoneNavigation";
 import type { StructuredModelInfo, StructuredPermissionMode } from "../../lib/structuredChatTypes";
 
 export type HarnessId = "omo" | "maho" | "claude" | "codex" | "opencode" | "cline" | "antigravity";
@@ -141,17 +142,26 @@ export function ModelReasoningSheet({
 
   const activeHarness = harnessDescriptor(selectedHarness);
 
+  useOverlayHistory(open, () => {
+    if (permissionMenuOpen) setPermissionMenuOpen(false);
+    else onClose();
+  });
+
   useEffect(() => {
     if (!open) {
       setPermissionMenuOpen(false);
       return;
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        if (permissionMenuOpen) setPermissionMenuOpen(false);
+        else onClose();
+      }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, onClose]);
+  }, [open, onClose, permissionMenuOpen]);
 
   const toggleFavorite = (key: string) => {
     setFavorites((current) => {
@@ -258,7 +268,7 @@ export function ModelReasoningSheet({
             aria-pressed={favoritesOnly}
             onClick={() => setFavoritesOnly((v) => !v)}
             className={cn(
-              "grid size-9 shrink-0 place-items-center rounded-xl border transition-colors",
+              "grid size-11 shrink-0 place-items-center rounded-xl border transition-colors",
               favoritesOnly
                 ? "border-chat-border bg-chat-surface-hover text-chat-foreground"
                 : "border-transparent text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground",
@@ -280,7 +290,7 @@ export function ModelReasoningSheet({
                   onSelectHarness(harness.id);
                 }}
                 className={cn(
-                  "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-sm font-medium transition-colors",
+                  "inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-sm font-medium transition-colors",
                   active
                     ? "border-chat-border/80 bg-chat-surface-hover text-chat-foreground"
                     : "border-transparent text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground",
@@ -302,14 +312,14 @@ export function ModelReasoningSheet({
               onChange={(event) => setSearch(event.target.value)}
               placeholder={`Search ${activeHarness.label} models`}
               aria-label={`Search ${activeHarness.label} models`}
-              className="min-w-0 flex-1 bg-transparent text-sm text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none"
+              className="min-h-10 min-w-0 flex-1 bg-transparent text-base text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none"
             />
             {search.length > 0 ? (
               <button
                 type="button"
                 aria-label="Clear model search"
                 onClick={() => setSearch("")}
-                className="grid size-6 place-items-center rounded-md text-chat-foreground-tertiary hover:text-chat-foreground"
+                className="grid size-10 place-items-center rounded-md text-chat-foreground-tertiary hover:text-chat-foreground"
               >
                 <X aria-hidden="true" className="size-3.5" />
               </button>
@@ -360,7 +370,7 @@ export function ModelReasoningSheet({
                       type="button"
                       aria-label={isFav ? `Unfavorite ${row.name}` : `Favorite ${row.name}`}
                       onClick={() => toggleFavorite(favKey)}
-                      className="mr-1.5 grid size-9 shrink-0 place-items-center rounded-lg text-chat-foreground-tertiary hover:bg-chat-row-hover hover:text-chat-foreground"
+                      className="mr-1.5 grid size-11 shrink-0 place-items-center rounded-lg text-chat-foreground-tertiary hover:bg-chat-row-hover hover:text-chat-foreground"
                     >
                       <Star aria-hidden="true" className={cn("size-4", isFav && "fill-current text-status-warning")} />
                     </button>
@@ -386,7 +396,7 @@ export function ModelReasoningSheet({
             <span className="truncate text-chat-foreground-secondary">{selectedModelLabel}</span>
             <span className="shrink-0 font-semibold text-chat-foreground">{currentEffort.label}</span>
           </div>
-          <div className="mt-2.5 flex items-center rounded-full border border-chat-border/50 bg-chat-screen px-2 py-1.5">
+          <div className="mt-2.5 flex min-h-11 items-center rounded-full border border-chat-border/50 bg-chat-screen px-3 py-2">
             <input
               type="range"
               min={0}
@@ -398,18 +408,25 @@ export function ModelReasoningSheet({
                 const next = REASONING_EFFORTS[Number(event.target.value)];
                 if (next) onSelectEffort(next.id);
               }}
-              className="h-4 w-full cursor-pointer accent-chat-foreground"
+              className="h-7 w-full cursor-pointer accent-chat-foreground"
             />
           </div>
         </div>
 
         <div className="relative mt-1 flex items-center justify-end border-t border-chat-border/50 px-4 pt-2.5 pb-[calc(env(safe-area-inset-bottom,0px)+12px)]">
           {permissionMenuOpen ? (
-            <div
-              role="menu"
-              aria-label="Permission mode"
-              className="absolute bottom-14 right-4 z-20 w-52 rounded-2xl border border-chat-border bg-chat-surface-raised p-1.5 shadow-2xl"
-            >
+            <>
+              <button
+                type="button"
+                aria-label="Close permission menu"
+                onClick={() => setPermissionMenuOpen(false)}
+                className="fixed inset-0 z-10 bg-transparent"
+              />
+              <div
+                role="menu"
+                aria-label="Permission mode"
+                className="absolute bottom-14 right-4 z-20 w-52 rounded-2xl border border-chat-border bg-chat-surface-raised p-1.5 shadow-2xl"
+              >
               {PERMISSION_OPTIONS.map((option) => (
                 <button
                   key={option.id}
@@ -428,13 +445,14 @@ export function ModelReasoningSheet({
                   ) : null}
                 </button>
               ))}
-            </div>
+              </div>
+            </>
           ) : null}
           <button
             type="button"
             data-testid="model-sheet-permission-button"
             onClick={() => setPermissionMenuOpen((v) => !v)}
-            className="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-medium text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-xl px-3 text-xs font-medium text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
           >
             <ShieldCheck aria-hidden="true" className="size-4" />
             <span>{currentPermission.label}</span>
