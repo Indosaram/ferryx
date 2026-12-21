@@ -81,7 +81,7 @@ export function groupOf(source: GroupSource): AttentionGroup {
   }
   if (!acknowledged && (source.failed || source.health?.type === "failed" || source.outcome === "error" || daemon?.failed || daemon?.outcome === "error")) return "needsYou";
   if (daemon) {
-    if (daemon.group === "seen" && (daemonAcknowledged || episodeMatchedRead)) return "seen";
+    if (daemon.group === "seen" && acknowledged) return "seen";
     const completedAtMs = daemon.completedAtMs ?? source.completedAtMs;
     const lastSeenAtMs = daemon.lastSeenAtMs ?? source.lastSeenAtMs;
     if (completedAtMs != null) {

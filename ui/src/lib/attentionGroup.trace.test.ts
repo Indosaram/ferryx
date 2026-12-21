@@ -165,7 +165,8 @@ function runScenario(): Record<string, unknown>[] {
     vi.advanceTimersByTime(step.atMs - Date.now());
     const ref = `${hostId}:${BACKEND}`;
     if (step.frame) {
-      sent.set(step.frame.stamp, step.frame);
+      // The store keeps the first frame of a stamp and drops a later repeat of it.
+      if (!sent.has(step.frame.stamp)) sent.set(step.frame.stamp, step.frame);
       applySessionStatusEvent({ type: "panel.session", sessionRef: ref, session: fleetSession(hostId, step.frame) } as never);
     }
     if (step.ack) recordOptimisticAck(ref, `ep-${step.truthEpisode}`);
@@ -277,6 +278,7 @@ describe("attention group trace", () => {
     const entry = attentionBySessionIdFor({ ...getSessionStatusSnapshot(), sessions: [fleetSession("local", frame)] }, [])[BACKEND];
     expect(withAttention(undefined, entry)).toBeUndefined();
     expect(groupOf({ attention: entry })).toBe("seen");
+    expect(groupOf({ ...local("done", { seen: true, source: undefined }), attention: entry })).toBe("seen");
   });
 
   it("lets fresh local work beat a stale failure and a remote read clear local waiting", () => {

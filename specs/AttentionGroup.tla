@@ -106,7 +106,7 @@ ShownOf(s, l, covers) ==
         ELSE IF s.present /\ s.group = "seen" /\ LiveLocal(l) /\ ~matched
              THEN IF srcState = "working" THEN "working" ELSE "needsYou"
         ELSE IF s.present
-        THEN IF s.group = "seen" /\ (daemonAck \/ matched) THEN "seen"
+        THEN IF s.group = "seen" /\ (srcSeen \/ daemonAck \/ matched) THEN "seen"
              ELSE IF s.compl # "none"
              THEN IF s.compl = "unseen" THEN "unread" ELSE "seen"
              ELSE IF s.group = "seen" THEN "seen"
