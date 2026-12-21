@@ -420,6 +420,9 @@ type SelectionFailureCode =
 /** Host capability: git writes may target the repository root checkout (no slug). */
 export const GIT_ROOT_CHECKOUT_CAPABILITY = "gitRootCheckout";
 
+/** Restore outcomes the phone home answers by itself (the list is the choice), so no notice is shown. */
+const SILENT_RESTORE_OUTCOMES: ReadonlySet<string> = new Set(["session-gone", "worktree-gone", "machine-unknown"]);
+
 /** A selection refusal with its cause as a code; the status stays for diagnostics only. */
 export class SelectionFailure extends Error {
   constructor(readonly code: SelectionFailureCode, readonly status?: number) {
@@ -2707,7 +2710,8 @@ export const RemoteHostConnection: React.FC<{
     if (!continuityLoaded || restoreAttemptedForTokenRef.current === accountSessionToken) return;
     const result = resolveAccountContinuity(continuityPointer, accountDiscovery);
     if (result.kind !== "session-alive") {
-      if (result.kind !== "absent") setContinuityNotice(continuityRestoreMessages[result.kind]);
+      // A last session that is simply gone needs no notice: the home list is the choice.
+      if (result.kind !== "absent" && !SILENT_RESTORE_OUTCOMES.has(result.kind)) setContinuityNotice(continuityRestoreMessages[result.kind]);
       /* Only a pointer that names a target this account can no longer reach justifies spending
          the attempt on the device-local target. A listing that is still in flight, a partial
          listing, or a transport error says nothing about the target being gone: falling back
@@ -3774,7 +3778,8 @@ export const RemoteHostConnection: React.FC<{
       if (pendingSelectionRef.current !== option) return;
       if (creationSessionsRef.current) {
         setCreationError("Your computer didn't confirm the new terminal. Check it before trying again.");
-      } else if (initialAccountTargetRef.current) {
+      } else if (initialAccountTargetRef.current && initialAccountTargetRef.current.continuitySource !== "restore") {
+        // An automatic restore that the computer never confirms is not the person's failed pick.
         setCreationError("Your computer didn't confirm this worktree. It may be asleep. Try again or go back.");
       }
       clearPendingSelection();
@@ -4176,7 +4181,7 @@ export const RemoteHostConnection: React.FC<{
       clearPendingSelection();
       if (source === "restore") {
         const failure = continuityRestoreFailureFor(error instanceof SelectionFailure ? error : null);
-        setContinuityNotice(continuityRestoreMessages[failure]);
+        if (!SILENT_RESTORE_OUTCOMES.has(failure)) setContinuityNotice(continuityRestoreMessages[failure]);
         // Only "the session this machine no longer lists" revokes the connection; a transient
         // refusal leaves it in place so the released marker can retry on the next change.
         if (failure === "session-gone") {
@@ -8280,6 +8285,11 @@ export const RemoteHostConnection: React.FC<{
     }
 
     if (!conn) {
+      if (source === "restore") {
+        // The last session's computer is not answering: say so in the status line, not as an error banner.
+        setContinuityNotice(continuityRestoreMessages["machine-offline"]);
+        return false;
+      }
       setCreationError(`Couldn't reach ${accountOpt.machineDisplayName || "your computer"}. Check that Ferryx is running on it, then try again.`);
       return false;
     }

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RemoteSidebar } from "./RemoteSidebar";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
+import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import { userFacingError } from "./userFacingError";
 
@@ -27,7 +28,11 @@ function renderSections(sections: readonly RemoteSidebarSection[], density: "com
   return Object.fromEntries(screen.getAllByTestId("remote-sidebar-section").map((el) => [el.dataset.machineId, el.className.split(/\s+/)]));
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  // Folds persist per machine id in session storage; never let one test's fold reach the next.
+  sessionStorage.clear();
+});
 
 describe("remote sidebar failure rows", () => {
   const failedSummary = {
@@ -172,19 +177,64 @@ describe("remote sidebar on a phone", () => {
     expect(screen.queryByText("No projects registered yet.")).toBeNull();
   });
 
-  it("names a hash-labeled project by its checkout folder and drops a host suffix the list already names", () => {
+  it("names a hash-labeled project by its checkout folder and splits a desktop host suffix off its heading", () => {
     const model = sidebarModelFixture([
       { workspaceId: "ws-hash", slug: null, projectLabel: "project-e239249ef3784055a0d362aef583" },
       { workspaceId: "ws-pt", slug: "main", projectLabel: "piratetalk (omarchy)" },
+      { workspaceId: "ws-toss", slug: "main", projectLabel: "apps-in-toss (https://relay.ferryx.dev/host/4fa4c0de)" },
+      { workspaceId: "ws-long", slug: "main", projectLabel: "noveling (an-unusually-long-host-name-here)" },
     ]);
     model.projects[0]!.worktrees[0]!.path = "/srv/code/ferryx-site";
     render(<RemoteSidebar sections={[{ ...section("omarchy", "ok", true), model }]} density="touch" groupedTouch
       pending={null} onSelect={() => undefined} view="worktrees" />);
-    const headings = screen.getAllByTestId("remote-sidebar-group-toggle").map((el) => el.textContent);
-    expect(headings).toEqual(["ferryx-site", "piratetalk"]);
+    const headings = screen.getAllByTestId("remote-sidebar-group-toggle")
+      .map((el) => [...el.querySelectorAll("span")].map((span) => span.textContent));
+    expect(headings).toEqual([["ferryx-site"], ["piratetalk", "omarchy"], ["apps-in-toss"], ["noveling"]]);
     expect(document.body).not.toHaveTextContent("project-e239249ef");
+    expect(document.body).not.toHaveTextContent("relay.ferryx.dev");
+    expect(screen.getByText("omarchy", { selector: "span" })).toHaveClass("text-[12px]", "text-chat-foreground-tertiary");
   });
 
+  it("filters project headings by their full desktop label", () => {
+    const model = sidebarModelFixture([
+      { workspaceId: "ws-pt", slug: "main", projectLabel: "piratetalk (omarchy)" },
+      { workspaceId: "ws-toss", slug: "main", projectLabel: "apps-in-toss (https://relay.ferryx.dev/host/4fa4c0de)" },
+    ]);
+    render(<RemoteSidebar sections={[{ ...section("omarchy", "ok", true), model }]} density="touch" groupedTouch
+      externalFilter={{ query: "relay.ferryx", selectedMachineId: "all" }}
+      pending={null} onSelect={() => undefined} view="worktrees" />);
+    expect(screen.getAllByTestId("remote-sidebar-group-toggle").map((el) => el.textContent)).toEqual(["apps-in-toss"]);
+  });
+
+  it("never says no agent runs on a row that shows a live status", () => {
+    const working = {
+      workingCount: 1, waitingCount: 0, doneCount: 0, runningCount: 1, hasWorking: true, hasWaiting: false,
+      hasDone: false, hasUnread: false, failedCount: 0, hasFailed: false,
+    };
+    const session = (sessionId: string): RemoteSessionInventoryEntry => ({
+      machineId: "this-mac", workspaceId: "ws-ferryx", worktreeSlug: "main", worktreeLabel: "main",
+      cwd: "/fixture/ws-ferryx/main", sessionId, daemonEpoch: "epoch-1", title: null, running: true,
+      agentType: null, providerSessionId: null, activityState: null,
+    });
+    const statusRow = (sessions: RemoteSessionInventoryEntry[]) => {
+      const model = sidebarModelFixture(ROWS);
+      const node = model.projects[0]!.worktrees[0]!;
+      const machine: RemoteSidebarSection = {
+        ...section("this-mac", "ok", true), model, sessions,
+        signals: { activityByWorktreeKey: { [`${node.workspaceId}\u0000${node.path}`]: working } },
+      };
+      render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+        onSelectSession={() => undefined} view="worktrees" />);
+      const row = screen.getByTestId("remote-sidebar-row");
+      expect(within(row).getByTestId("worktree-status-dot")).toHaveTextContent("Working");
+      expect(row).not.toHaveTextContent("No agent running");
+      return row;
+    };
+
+    expect(statusRow([]).textContent).toBe("mainWorking");
+    cleanup();
+    expect(statusRow([session("sess-shell-1"), session("sess-shell-2")])).toHaveTextContent("main2 terminalsWorking");
+  });
   it("shows an unlinked PR on the worktree row's second line", () => {
     const machine = section("remote-host", "ok", true);
     const row = machine.model?.projects[0]?.worktrees[0];
@@ -350,5 +400,66 @@ describe("remote sidebar on a phone", () => {
     fireEvent.click(newChatBtn);
     expect(onNewChat).toHaveBeenCalledTimes(1);
     expect(onNewChat.mock.calls[0]?.[0]?.node.workspaceId).toBe("ws-ferryx");
+  });
+  it("keeps a worktree with an agent thread reachable from a footer row that counts its shells", () => {
+    const model = sidebarModelFixture(ROWS);
+    const session = (sessionId: string, agentType: string | null): RemoteSessionInventoryEntry => ({
+      machineId: "sessions-mac", workspaceId: "ws-ferryx", worktreeSlug: "main", worktreeLabel: "main",
+      cwd: "/fixture/ws-ferryx/main", sessionId, daemonEpoch: "epoch-1", title: null, running: true,
+      agentType, providerSessionId: null, activityState: null,
+    });
+    const machine: RemoteSidebarSection = {
+      ...section("sessions-mac", "ok", true), model,
+      sessions: [session("sess-agent", "claude"), session("sess-shell-1", null), session("sess-shell-2", null)],
+    };
+    const onSelect = vi.fn();
+    const onNewChat = vi.fn();
+    render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={onSelect}
+      onSelectSession={() => undefined} onNewChat={onNewChat} view="worktrees" />);
+
+    expect(screen.getAllByTestId("remote-sidebar-session-row")).toHaveLength(1);
+    const footer = screen.getByTestId("remote-sidebar-worktree-footer");
+    expect(footer).toHaveTextContent("main · 2 terminals");
+    expect(screen.getByTestId("remote-sidebar-row")).toContainElement(footer);
+    fireEvent.click(footer);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ node: model.projects[0]!.worktrees[0] }));
+
+    fireEvent.click(screen.getByTestId("remote-sidebar-worktree-new-chat"));
+    expect(onNewChat).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ node: model.projects[0]!.worktrees[0] }));
+  });
+
+  it("starts new chats in the healthy worktree when the project's root is out of date", () => {
+    const model = sidebarModelFixture([
+      { workspaceId: "ws-ferryx", slug: null, label: "ferryx", projectLabel: "ferryx" },
+      { workspaceId: "ws-ferryx", slug: "feat", label: "feat", projectLabel: "ferryx" },
+    ]);
+    const [root, feat] = model.projects[0]!.worktrees;
+    root!.stale = true;
+    const onNewChat = vi.fn();
+    render(<RemoteSidebar sections={[{ ...section("this-mac", "ok", true), model }]} density="touch" groupedTouch
+      pending={null} onSelect={() => undefined} onNewChat={onNewChat} view="worktrees" />);
+
+    const rowPencils = screen.getAllByTestId("remote-sidebar-worktree-new-chat");
+    expect(rowPencils.map((el) => el.getAttribute("aria-label"))).toEqual(["New chat in feat"]);
+    fireEvent.click(screen.getByRole("button", { name: "New chat in ferryx" }));
+    fireEvent.click(rowPencils[0]!);
+    expect(onNewChat.mock.calls.map(([target]) => target.node)).toEqual([feat, feat]);
+  });
+
+  it("lists a failed computer whose cached list has no projects under Offline with its error and Retry", () => {
+    const failed: RemoteSidebarSection = {
+      ...section("Build box", "error", false), machineId: "build",
+      model: sidebarModelFixture([]), signals: {}, error: { code: "UNAUTHORIZED", message: "raw" },
+    };
+    const onRetrySection = vi.fn();
+    render(<RemoteSidebar sections={[failed, section("Laptop", "ok", true)]} density="touch" groupedTouch
+      pending={null} onSelect={() => undefined} onRetrySection={onRetrySection} view="worktrees" />);
+
+    fireEvent.click(screen.getByTestId("remote-sidebar-offline-group"));
+    const row = screen.getAllByTestId("remote-sidebar-section").find((el) => el.dataset.machineId === "build");
+    if (!row) throw new Error("expected the failed computer under Offline");
+    expect(within(row).getByRole("status").textContent).toBe(userFacingError(failed.error, { action: "load the worktrees" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Retry" }));
+    expect(onRetrySection).toHaveBeenCalledExactlyOnceWith("build");
   });
 });

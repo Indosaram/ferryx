@@ -316,18 +316,21 @@ function pathBasename(path: string): string {
 
 /**
  * The project heading a phone shows: a generated `project-<hash>` name becomes its checkout's
- * folder name, and a trailing " (<host>)" is dropped when that computer is named elsewhere.
+ * folder name, and a desktop's trailing " (<host>)" splits off as a quiet suffix. A long or URL
+ * suffix (a relay address) is dropped; filtering still matches the full label.
  */
 const GENERATED_PROJECT_LABEL = /^project-[0-9a-f]{12,}/i;
 
-function phoneProjectLabel(project: SidebarProjectNode, machineLabels: ReadonlySet<string>): string {
+function phoneProjectLabel(project: SidebarProjectNode): { readonly name: string; readonly host: string | null } {
   if (GENERATED_PROJECT_LABEL.test(project.label)) {
     const node = project.worktrees.find((row) => row.worktreeSlug === null) ?? project.worktrees[0];
     const folder = node ? pathBasename(node.path) : "";
-    if (folder) return folder;
+    if (folder) return { name: folder, host: null };
   }
-  const suffixed = /^(.*\S)\s+\(([^()]+)\)$/.exec(project.label);
-  return suffixed && machineLabels.has(suffixed[2]!.toLowerCase()) ? suffixed[1]! : project.label;
+  const suffixed = /^(.*?\S)\s+\(([^()]+)\)$/.exec(project.label);
+  if (!suffixed) return { name: project.label, host: null };
+  const host = suffixed[2]!.trim();
+  return { name: suffixed[1]!, host: host.includes("://") || host.length > 24 ? null : host };
 }
 
 /** A root worktree named after its generated project id reads as its checkout folder instead. */
@@ -339,9 +342,9 @@ function hasProjects(section: RemoteSidebarSection): boolean {
   return section.model !== null && section.model.emptyState !== "noProjects" && section.model.projects.length > 0;
 }
 
-/** Offline, or failed before any list loaded: listed only in the bottom Offline group. */
+/** Offline, or failed with no projects to show: listed only in the bottom Offline group. */
 function isOfflineSection(section: RemoteSidebarSection): boolean {
-  return section.state === "offline" || (section.state === "error" && section.model === null);
+  return section.state === "offline" || (section.state === "error" && !hasProjects(section));
 }
 
 function offlineReason(section: RemoteSidebarSection): string {
@@ -359,6 +362,7 @@ function Hairline() {
 function ThreadRowBody({ leading, title, subtitle, trailing, active }: {
   readonly leading: ReactNode;
   readonly title: string;
+  /** Empty draws a single-line row. */
   readonly subtitle: string;
   readonly trailing: ReactNode;
   readonly active: boolean;
@@ -370,7 +374,7 @@ function ThreadRowBody({ leading, title, subtitle, trailing, active }: {
         <span className={cn("block truncate text-[15px] leading-5 text-chat-foreground", active ? "font-semibold" : "font-medium")}>
           {title}
         </span>
-        <span className="mt-0.5 block truncate text-[13px] leading-[18px] text-chat-foreground-tertiary">{subtitle}</span>
+        {subtitle ? <span className="mt-0.5 block truncate text-[13px] leading-[18px] text-chat-foreground-tertiary">{subtitle}</span> : null}
       </span>
       {trailing}
     </>
@@ -461,7 +465,26 @@ function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, mach
     </span>
   ) : null;
   const terminals = running.length - agents.length;
+  const terminalsText = terminals > 0 ? `${terminals} ${terminals === 1 ? "terminal" : "terminals"}` : null;
   const slot = slotStatus(live.slot);
+  const select = () => { if (!disabled) sidebar.onSelect(target); };
+  const newChat = sidebar.onNewChat && !disabled ? (
+    <button
+      type="button"
+      data-testid="remote-sidebar-worktree-new-chat"
+      aria-label={`New chat in ${nodeLabel}`}
+      title={`New chat in ${nodeLabel}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        sidebar.onNewChat?.(target);
+      }}
+      className="mr-3 flex size-9 shrink-0 items-center justify-center rounded-lg text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      <SquarePen aria-hidden="true" className="size-4" />
+    </button>
+  ) : null;
+  // A worktree listed by its agent threads still opens itself (and its shells) from a footer row.
+  const footer = agents.length > 0 && (terminals > 0 || node.worktreeSlug !== null);
 
   return (
     <div
@@ -490,7 +513,7 @@ function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, mach
             live={live}
             unavailable={disabled}
             type="button"
-            onClick={() => { if (!disabled) sidebar.onSelect(target); }}
+            onClick={select}
             data-shortcut-worktree-path={node.path}
             aria-current={live.active ? "true" : undefined}
             aria-disabled={disabled ? "true" : undefined}
@@ -499,7 +522,7 @@ function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, mach
             <ThreadRowBody
               leading={<GitBranch aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />}
               title={nodeLabel}
-              subtitle={[terminals > 0 ? `${terminals} ${terminals === 1 ? "terminal" : "terminals"}` : "No agent running", prText].filter(Boolean).join(" · ")}
+              subtitle={[terminalsText ?? (slot ? null : "No agent running"), prText].filter(Boolean).join(" · ")}
               active={live.active}
               trailing={reason ?? (live.supervisorTyping ? (
                 <span data-testid="worktree-supervisor-slot" className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground">
@@ -512,63 +535,88 @@ function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, mach
             />
           </GroupedTouchWorktreeButton>
           {prLink}
+          {newChat}
         </div>
       ) : (
-        agents.map((session, index) => {
-          const status = sessionStatus(session);
-          const logo = resolveAgentLogo(session.agentType);
-          return (
-            <Fragment key={session.sessionId}>
-              {index > 0 ? <Hairline /> : null}
-              <div className="flex items-center">
-                <button
-                  type="button"
-                  data-testid="remote-sidebar-session-row"
-                  data-session-id={session.sessionId}
-                  aria-disabled={disabled ? "true" : undefined}
-                  onClick={() => { if (!disabled) sidebar.onSelectSession?.({ ...target, session }); }}
-                  className={THREAD_ROW_CLASS}
-                >
-                  <ThreadRowBody
-                    leading={status ? (
-                      <span aria-hidden="true" className={cn("size-2 rounded-full", status.dot)} />
-                    ) : logo ? (
-                      <img
-                        src={logo}
-                        alt=""
-                        data-agent-type={session.agentType ?? undefined}
-                        className={cn("size-4", isMonochromeAgentLogo(session.agentType) && "agent-tab-logo--monochrome opacity-80")}
-                      />
-                    ) : (
-                      <Terminal aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />
-                    )}
-                    title={labels[index]!}
-                    subtitle={[nodeLabel, index === 0 ? prText : null, machineSuffix].filter(Boolean).join(" · ")}
-                    active={live.active}
-                    trailing={(index === 0 ? reason : null) ?? (status ? (
-                      <StatusText status={status} />
-                    ) : session.activityObservedAt !== undefined ? (
-                      <span className="shrink-0 text-xs tabular-nums text-chat-foreground-tertiary">{compactAge(session.activityObservedAt, now)}</span>
-                    ) : null)}
-                  />
-                </button>
-                {index === 0 ? prLink : null}
-              </div>
-            </Fragment>
-          );
-        })
+        <>
+          {agents.map((session, index) => {
+            const status = sessionStatus(session);
+            const logo = resolveAgentLogo(session.agentType);
+            return (
+              <Fragment key={session.sessionId}>
+                {index > 0 ? <Hairline /> : null}
+                <div className="flex items-center">
+                  <button
+                    type="button"
+                    data-testid="remote-sidebar-session-row"
+                    data-session-id={session.sessionId}
+                    aria-disabled={disabled ? "true" : undefined}
+                    onClick={() => { if (!disabled) sidebar.onSelectSession?.({ ...target, session }); }}
+                    className={THREAD_ROW_CLASS}
+                  >
+                    <ThreadRowBody
+                      leading={status ? (
+                        <span aria-hidden="true" className={cn("size-2 rounded-full", status.dot)} />
+                      ) : logo ? (
+                        <img
+                          src={logo}
+                          alt=""
+                          data-agent-type={session.agentType ?? undefined}
+                          className={cn("size-4", isMonochromeAgentLogo(session.agentType) && "agent-tab-logo--monochrome opacity-80")}
+                        />
+                      ) : (
+                        <Terminal aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />
+                      )}
+                      title={labels[index]!}
+                      subtitle={[nodeLabel, index === 0 ? prText : null, machineSuffix].filter(Boolean).join(" · ")}
+                      active={live.active}
+                      trailing={(index === 0 ? reason : null) ?? (status ? (
+                        <StatusText status={status} />
+                      ) : session.activityObservedAt !== undefined ? (
+                        <span className="shrink-0 text-xs tabular-nums text-chat-foreground-tertiary">{compactAge(session.activityObservedAt, now)}</span>
+                      ) : null)}
+                    />
+                  </button>
+                  {index === 0 ? prLink : null}
+                </div>
+              </Fragment>
+            );
+          })}
+          {footer ? (
+            <div className="flex items-center">
+              <GroupedTouchWorktreeButton
+                node={node}
+                live={live}
+                unavailable={disabled}
+                type="button"
+                data-testid="remote-sidebar-worktree-footer"
+                onClick={select}
+                data-shortcut-worktree-path={node.path}
+                aria-disabled={disabled ? "true" : undefined}
+                className="flex min-h-11 w-full min-w-0 flex-1 items-center gap-3 py-2 pl-12 pr-5 text-left text-[13px] text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring aria-disabled:cursor-not-allowed"
+              >
+                {terminalsText ? (
+                  <Terminal aria-hidden="true" className="size-3.5 shrink-0" />
+                ) : (
+                  <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
+                )}
+                <span className="min-w-0 flex-1 truncate">{[nodeLabel, terminalsText].filter(Boolean).join(" · ")}</span>
+              </GroupedTouchWorktreeButton>
+              {newChat}
+            </div>
+          ) : null}
+        </>
       )}
     </div>
   );
 }
 
 /** One machine's projects as folder headings over flat thread rows; folds are this browser's. */
-function PhoneMachineProjects({ section, model, sidebar, query, machineLabels, machineSuffix, dimmed }: {
+function PhoneMachineProjects({ section, model, sidebar, query, machineSuffix, dimmed }: {
   readonly section: RemoteSidebarSection;
   readonly model: SidebarModel;
   readonly sidebar: RemoteSidebarProps;
   readonly query: string;
-  readonly machineLabels: ReadonlySet<string>;
   readonly machineSuffix: string | null;
   /** An offline machine's last list: shown for reference, nothing opens. */
   readonly dimmed: boolean;
@@ -591,8 +639,9 @@ function PhoneMachineProjects({ section, model, sidebar, query, machineLabels, m
     <>
       {filterSidebarModel(effectiveModel, query).map(({ group: project, rows }) => {
         const isCollapsed = query.trim().length === 0 && collapsedSet.has(project.groupId);
-        const label = phoneProjectLabel(project, machineLabels);
-        const chatNode = project.worktrees.find((row) => row.worktreeSlug === null) ?? project.worktrees[0];
+        const { name: label, host } = phoneProjectLabel(project);
+        const openable = project.worktrees.filter((row) => !row.stale);
+        const chatNode = openable.find((row) => row.worktreeSlug === null) ?? openable[0];
         return (
           <div key={project.groupId} className={cn("flex flex-col", dimmed && "opacity-60")}>
             <div className="flex items-end pr-3">
@@ -604,11 +653,12 @@ function PhoneMachineProjects({ section, model, sidebar, query, machineLabels, m
                 className="flex min-h-11 min-w-0 flex-1 items-end gap-1 pb-1 pl-5 pt-4 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
               >
                 <span className="truncate text-[13px] font-semibold text-chat-foreground-secondary">{label}</span>
+                {host ? <span className="shrink-0 text-[12px] text-chat-foreground-tertiary">{host}</span> : null}
                 {isCollapsed ? (
                   <ChevronRight aria-hidden="true" className="mb-0.5 size-3.5 shrink-0 text-chat-foreground-tertiary" />
                 ) : null}
               </button>
-              {sidebar.onNewChat && chatNode && !locked && !chatNode.stale ? (
+              {sidebar.onNewChat && chatNode && !locked ? (
                 <button
                   type="button"
                   aria-label={`New chat in ${label}`}
@@ -663,7 +713,6 @@ function PhoneThreadList({ sections, sidebar, query }: {
   const offline = sections.filter(isOfflineSection);
   const reachable = sections.filter((section) => section.state !== "loading" && !isOfflineSection(section));
   const listed = reachable.filter(hasProjects);
-  const machineLabels = new Set(sections.map((section) => section.label.toLowerCase()));
   const empty = reachable.length > 0 && listed.length === 0 && !sections.some((section) => section.state === "loading");
 
   return (
@@ -696,7 +745,6 @@ function PhoneThreadList({ sections, sidebar, query }: {
               model={section.model}
               sidebar={sidebar}
               query={query}
-              machineLabels={machineLabels}
               machineSuffix={reachable.length > 1 ? section.label : null}
               dimmed={false}
             />
@@ -744,7 +792,6 @@ function PhoneThreadList({ sections, sidebar, query }: {
                       model={section.model}
                       sidebar={sidebar}
                       query={query}
-                      machineLabels={machineLabels}
                       machineSuffix={null}
                       dimmed
                     />
