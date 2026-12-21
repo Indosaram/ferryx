@@ -601,6 +601,177 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
     .unwrap();
 }
 
+#[tokio::test]
+async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() {
+    use base64::Engine as _;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let overlong = "a".repeat(ferryx_hub::supervisor_home::MAX_SUPERVISOR_ID_LEN + 1);
+    for bad in [
+        json!(null),
+        json!(123),
+        json!(true),
+        json!(["work"]),
+        json!("../escape"),
+        json!(overlong),
+    ] {
+        let err = Operation::SupervisorPeerMemorySync {
+            exchange: json!({
+                "fromMachineId": "mach-a",
+                "pushed": [],
+                "pullSince": 0,
+                "supervisorId": bad,
+            }),
+        }
+        .route()
+        .unwrap_err();
+        assert_eq!(err.code, "INVALID_REQUEST", "must reject supervisorId={bad}");
+    }
+
+    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let alloc_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_route = Arc::clone(&alloc_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route(
+        "/api/v1/attach/session",
+        post(move || {
+            let hits_for_route = Arc::clone(&hits_for_route);
+            async move {
+                hits_for_route.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "TEST_E2E_REACHED", "message": "reached" } })),
+                )
+            }
+        }),
+    );
+    let server_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = service
+        .test_pair_attached(
+            super::super::inventory::Pairing {
+                relay_origin: origin,
+                machine_id: "a".into(),
+                display_label: "fixture".into(),
+                grant_scope: GrantScope::Machine,
+                device_token: "fixture-secret".into(),
+            },
+            super::super::inventory::HostAttach {
+                machine_attach_public_key: base64::engine::general_purpose::STANDARD
+                    .encode([7u8; 32]),
+                enrollment_epoch: "1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    store_cached_capabilities(
+        capabilities_cache_key(&host),
+        m::Capabilities {
+            api_version: 1,
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            platform: m::Platform::Linux,
+            access_scope: m::AccessScope::Machine,
+            permission: m::Permission::Control,
+            capabilities: vec![
+                crate::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY.into(),
+            ],
+            limits: m::Limits {
+                directory_entries: 1000,
+                terminal_sessions: 64,
+            },
+            schema_fingerprint: None,
+            schema_major: None,
+            published_origins: Vec::new(),
+            reference_host_id: None,
+        },
+    );
+
+    // Non-default bot still fails closed before touching E2E transport.
+    let work_err = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorPeerMemorySync {
+                    exchange: json!({
+                        "fromMachineId": "mach-a",
+                        "pushed": [],
+                        "pullSince": 0,
+                        "supervisorId": "work"
+                    }),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        work_err.code,
+        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+    );
+    assert_eq!(alloc_hits.load(Ordering::SeqCst), 0);
+
+    // Invalid supervisorId also fails locally before touching E2E transport.
+    let null_err = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorPeerMemorySync {
+                    exchange: json!({
+                        "fromMachineId": "mach-a",
+                        "pushed": [],
+                        "pullSince": 0,
+                        "supervisorId": null
+                    }),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(null_err.code, "INVALID_REQUEST");
+    assert_eq!(alloc_hits.load(Ordering::SeqCst), 0);
+
+    // Absent supervisorId and explicit "default" both pass MachineClient::execute capability
+    // routing and reach the peer without `supervisorBotsV1`.
+    for (idx, payload) in [
+        json!({ "fromMachineId": "mach-a", "pushed": [], "pullSince": 0 }),
+        json!({
+            "fromMachineId": "mach-a",
+            "pushed": [],
+            "pullSince": 0,
+            "supervisorId": "default"
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let err = MachineClient::new()
+            .execute(
+                &service,
+                request(&host, Operation::SupervisorPeerMemorySync { exchange: payload }),
+            )
+            .await
+            .unwrap_err();
+        assert_ne!(
+            err.code,
+            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+        );
+        assert_ne!(err.code, "PAIRED_HOST_CAPABILITY_UNAVAILABLE");
+        assert_ne!(err.code, "INVALID_REQUEST");
+        assert_eq!(alloc_hits.load(Ordering::SeqCst), idx + 1);
+    }
+
+    evict_capabilities_for_host(&host.host_id, host.generation);
+    cleanup(root, server_task).await;
+}
+
 /// A peer that does not advertise vaultRemoteLeaseV1 (an older build) is refused with the plan's
 /// stable code before any lease payload is sent: the fixture host lists no vault capability.
 #[tokio::test]

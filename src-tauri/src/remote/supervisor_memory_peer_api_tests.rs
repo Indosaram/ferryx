@@ -311,4 +311,28 @@ async fn a_malformed_or_foreign_bot_round_is_refused() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].from_machine_id, "mach-standby");
     assert_eq!(seen[0].supervisor_id.as_deref(), Some("work"));
+
+    let overlong = "a".repeat(ferryx_hub::supervisor_home::MAX_SUPERVISOR_ID_LEN + 1);
+    for bad in [
+        json!(null),
+        json!(7),
+        json!(false),
+        json!(["work"]),
+        json!("../escape"),
+        json!(overlong),
+    ] {
+        let payload = json!({
+            "fromMachineId": "mach-standby",
+            "pushed": [],
+            "pullSince": 0,
+            "supervisorId": bad,
+        })
+        .to_string()
+        .into_bytes();
+        let response = serve_peer_memory_sync(state, &bearer(&token), &payload, &backend).await;
+        let (status, answer) = json_body(response).await;
+        assert_eq!(status, 400, "bad={bad} answer={answer}");
+        assert_eq!(answer["error"]["code"], "INVALID_REQUEST");
+    }
+    assert!(backend.seen().is_empty());
 }

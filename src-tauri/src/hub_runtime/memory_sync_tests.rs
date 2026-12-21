@@ -165,6 +165,7 @@ impl Harness {
         let wake = Arc::new(Notify::new());
         let status = Arc::new(Mutex::new(SyncStatus::default()));
         let link = Arc::clone(&paired);
+        let (_stop_tx, stop) = watch::channel(false);
         let driver = Driver {
             channel: channel.clone(),
             ledger: Arc::clone(&ledger),
@@ -172,6 +173,7 @@ impl Harness {
             on_applied: Box::new(move |count| applied_tx.send(count).unwrap()),
             wake: Arc::clone(&wake),
             status: Arc::clone(&status),
+            stop,
         };
         let harness = Self {
             channel,
@@ -910,6 +912,7 @@ async fn driver_refuses_answer_from_another_bot_and_never_merges_it() {
         fallback: Mutex::new(Box::new(unreachable)),
         sent: sent_tx,
     });
+    let (_stop_tx, stop) = watch::channel(false);
     let driver = Driver {
         channel,
         ledger,
@@ -917,6 +920,7 @@ async fn driver_refuses_answer_from_another_bot_and_never_merges_it() {
         on_applied: Box::new(|_| {}),
         wake: Arc::new(Notify::new()),
         status: Arc::new(Mutex::new(SyncStatus::default())),
+        stop,
     };
 
     for _ in 0..2 {
@@ -958,4 +962,358 @@ async fn driver_skips_holder_that_refuses_peer_too_old() {
         harness.status.lock().unwrap().holder_outdated.as_deref(),
         Some("mach-holder")
     );
+}
+
+#[tokio::test]
+async fn driver_rejects_null_non_string_and_overlong_supervisor_id_responses() {
+    let overlong = "a".repeat(ferryx_hub::supervisor_home::MAX_SUPERVISOR_ID_LEN + 1);
+    for bad in [
+        json!(null),
+        json!(123),
+        json!(true),
+        json!(["default"]),
+        json!("../escape"),
+        json!(overlong),
+    ] {
+        let answer = json!({
+            "applied": 0,
+            "skipped": 0,
+            "rejectedSecrets": 0,
+            "rows": [],
+            "rowsThrough": 1,
+            "more": false,
+            "supervisorId": bad,
+        });
+        let (mut harness, driver) =
+            Harness::new(Some("mach-holder"), true, Box::new(move || Ok(answer.clone())));
+        let err = driver.round("mach-holder").await.unwrap_err();
+        assert!(
+            matches!(err, RoundError::Failed(ref f) if f.code == "INTERNAL"),
+            "bad={bad}: {err:?}"
+        );
+        assert!(harness.applied.try_recv().is_err());
+    }
+}
+
+fn write_supervisors(home: &Path, json: Value) {
+    let path = ferryx_hub::supervisor_home::supervisors_file_in(home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn switch_a_to_b_evicts_a_store_and_peer_exchange_for_a_gets_409_while_b_works() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let data = root.path().join("data");
+    use_test_paths(Some((home.clone(), data.clone())));
+    use_test_lease_machine_id(Some("mach-host"));
+
+    let alpha = bot("alpha");
+    let beta = bot("beta");
+    write_supervisors(&home, json!({ "hostedBot": "alpha" }));
+    reload_active_bot().await.unwrap();
+    assert_eq!(active_bot(), Some(alpha.clone()));
+
+    let backend = StoreMemoryBackend;
+    backend
+        .run(ChatOp::PutMemory {
+            memory_id: Some("mem-alpha".into()),
+            scope: MemoryScope::Owner,
+            project: None,
+            thread_id: None,
+            kind: None,
+            content: "alpha only memory".into(),
+        })
+        .await
+        .unwrap();
+    let alpha_store_before_switch = current_store_for(&alpha).unwrap();
+
+    // Switch alpha -> beta on disk and reload.
+    write_supervisors(&home, json!({ "hostedBot": "beta" }));
+    reload_active_bot().await.unwrap();
+    assert_eq!(active_bot(), Some(beta.clone()));
+    assert!(current_store_for(&alpha).is_none());
+    assert!(current_store_for(&beta).is_some());
+
+    backend
+        .run(ChatOp::PutMemory {
+            memory_id: Some("mem-beta".into()),
+            scope: MemoryScope::Owner,
+            project: None,
+            thread_id: None,
+            kind: None,
+            content: "beta only memory".into(),
+        })
+        .await
+        .unwrap();
+
+    // Peer exchange for the previous bot `alpha` fails closed with 409 SUPERVISOR_NOT_HOSTED.
+    let err = backend
+        .apply_exchange(MemoryExchangeRequest {
+            from_machine_id: "peer-alpha".into(),
+            pushed: Vec::new(),
+            pull_since: 0,
+            limit: None,
+            supervisor_id: Some("alpha".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, super::super::SUPERVISOR_NOT_HOSTED);
+    assert_eq!(err.status, 409);
+
+    // Peer exchange for `beta` succeeds and serves only `beta`.
+    let beta_answer = backend
+        .apply_exchange(MemoryExchangeRequest {
+            from_machine_id: "peer-beta".into(),
+            pushed: Vec::new(),
+            pull_since: 0,
+            limit: None,
+            supervisor_id: Some("beta".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(beta_answer.supervisor_id.as_deref(), Some("beta"));
+    let beta_ids: Vec<&str> = beta_answer
+        .rows
+        .iter()
+        .map(|row| row.memory_id.as_str())
+        .collect();
+    assert_eq!(beta_ids, ["mem-beta"]);
+
+    // An exchange already past the store lookup finishes into its own bot's store, never beta's.
+    let late_row = row("late-alpha", 9, "peer-alpha");
+    sync::apply_exchange(
+        &alpha_store_before_switch,
+        MemoryExchangeRequest {
+            from_machine_id: "peer-alpha".into(),
+            pushed: vec![late_row],
+            pull_since: 0,
+            limit: None,
+            supervisor_id: Some("alpha".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(sync::get_memory(&alpha_store_before_switch, "late-alpha")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(sync::get_memory(&current_store_for(&beta).unwrap(), "late-alpha")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Idempotent reload keeps beta active with its store intact.
+    reload_active_bot().await.unwrap();
+    assert_eq!(active_bot(), Some(beta.clone()));
+    assert!(current_store_for(&beta).is_some());
+
+    write_supervisors(&home, json!({ "hostedBot": null, "memorySyncGroup": null }));
+    reload_active_bot().await.unwrap();
+    use_test_lease_machine_id(None);
+    use_test_paths(None);
+}
+
+#[tokio::test]
+async fn switch_to_none_and_corrupt_file_fail_closed_after_default_was_open() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    use_test_paths(Some((home.clone(), data.clone())));
+
+    let default_bot = SupervisorId::default();
+    // Missing supervisors.json resolves to `default`.
+    reload_active_bot().await.unwrap();
+    assert_eq!(active_bot(), Some(default_bot.clone()));
+    assert!(current_store().is_some());
+    status_arc_for(&default_bot)
+        .lock()
+        .unwrap()
+        .holder_outdated = Some("mach-old".into());
+    assert_eq!(status().holder_outdated.as_deref(), Some("mach-old"));
+
+    // Switch to hostedBot=null, memorySyncGroup=null -> fails closed.
+    write_supervisors(&home, json!({ "hostedBot": null, "memorySyncGroup": null }));
+    reload_active_bot().await.unwrap();
+    assert_eq!(active_bot(), None);
+    assert!(current_store().is_none());
+    assert!(current_store_for(&default_bot).is_none());
+    assert_eq!(status(), SyncStatus::default());
+
+    let backend = StoreMemoryBackend;
+    assert!(backend
+        .run(ChatOp::QueryMemories {
+            query: None,
+            project: None,
+            limit: None,
+        })
+        .await
+        .is_err());
+    let refused = backend
+        .apply_exchange(MemoryExchangeRequest {
+            from_machine_id: "peer".into(),
+            pushed: Vec::new(),
+            pull_since: 0,
+            limit: None,
+            supervisor_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, super::super::SUPERVISOR_NOT_HOSTED);
+    assert_eq!(refused.status, 409);
+
+    let hub_pool = ferryx_hub::storage::memory().await.unwrap();
+    let gen_store = on_generation_open(&hub_pool).await;
+    assert!(sync::get_memory(&gen_store, "anything").await.is_err());
+
+    // Re-open default by deleting supervisors.json, set outdated status, then corrupt the file.
+    std::fs::remove_file(ferryx_hub::supervisor_home::supervisors_file_in(&home)).unwrap();
+    reload_active_bot().await.unwrap();
+    assert_eq!(active_bot(), Some(default_bot.clone()));
+    status_arc_for(&default_bot)
+        .lock()
+        .unwrap()
+        .holder_outdated = Some("mach-old".into());
+
+    let cfg = ferryx_hub::supervisor_home::supervisors_file_in(&home);
+    std::fs::write(&cfg, "{corrupt json").unwrap();
+    let err = reload_active_bot().await.unwrap_err();
+    assert_eq!(err.code, "SUPERVISORS_FILE_CORRUPT");
+    assert_eq!(active_bot(), None);
+    assert!(current_store().is_none());
+    assert!(current_store_for(&default_bot).is_none());
+    assert_eq!(status().holder_outdated, None);
+    assert_eq!(
+        status().store_error.as_ref().map(|e| e.code.as_str()),
+        Some("SUPERVISORS_FILE_CORRUPT")
+    );
+    let refused = backend
+        .apply_exchange(MemoryExchangeRequest {
+            from_machine_id: "peer".into(),
+            pushed: Vec::new(),
+            pull_since: 0,
+            limit: None,
+            supervisor_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, super::super::SUPERVISOR_NOT_HOSTED);
+    let gen_store = on_generation_open(&hub_pool).await;
+    assert!(sync::get_memory(&gen_store, "anything").await.is_err());
+
+    use_test_paths(None);
+}
+
+#[tokio::test]
+async fn bot_switch_stops_old_driver_before_starting_new_driver() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum DriverEvent {
+        Started(String),
+        Round(String),
+        Stopped(String),
+    }
+
+    struct BlockingChannel {
+        bot: String,
+        entered: mpsc::UnboundedSender<DriverEvent>,
+        gate: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl HolderChannel for BlockingChannel {
+        fn holder(&self) -> Option<Holder> {
+            Some(Holder {
+                machine_id: Some("mach-holder".into()),
+                label: None,
+            })
+        }
+
+        async fn send(&self, _call: HolderCall) -> Result<Value, RequestFailure> {
+            let _ = self.entered.send(DriverEvent::Round(self.bot.clone()));
+            self.gate.notified().await;
+            Ok(serde_json::to_value(MemoryExchangeResponse {
+                applied: 0,
+                skipped: 0,
+                rejected_secrets: 0,
+                rows: Vec::new(),
+                rows_through: 0,
+                more: false,
+                supervisor_id: Some(self.bot.clone()),
+            })
+            .unwrap())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let data = root.path().join("data");
+    use_test_paths(Some((home.clone(), data.clone())));
+
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let round_gate = Arc::new(Notify::new());
+    let starter: TestDriverStarter = Arc::new({
+        let events_tx = events_tx.clone();
+        let round_gate = Arc::clone(&round_gate);
+        move |bot_id, stop| {
+            let store =
+                current_store_for(&bot_id).expect("store must be open before driver starts");
+            let bot_name = bot_id.as_str().to_owned();
+            let events_tx = events_tx.clone();
+            let channel = Arc::new(BlockingChannel {
+                bot: bot_name.clone(),
+                entered: events_tx.clone(),
+                gate: Arc::clone(&round_gate),
+            });
+            let ledger = Arc::new(StoreLedger::over_bot(bot_id.clone(), store, "mach-self", 10));
+            let driver = Driver {
+                channel,
+                ledger,
+                paired: Box::new(|| true),
+                on_applied: Box::new(|_| {}),
+                wake: wake_for(&bot_id),
+                status: status_arc_for(&bot_id),
+                stop,
+            };
+            tokio::spawn(async move {
+                let _ = events_tx.send(DriverEvent::Started(bot_name.clone()));
+                driver.run().await;
+                let _ = events_tx.send(DriverEvent::Stopped(bot_name));
+            })
+        }
+    });
+    use_test_driver_starter(Some(starter));
+
+    let recv = |rx: &mut mpsc::UnboundedReceiver<DriverEvent>| async {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("driver signal must arrive promptly")
+            .expect("event channel open")
+    };
+
+    write_supervisors(&home, json!({ "hostedBot": "alpha" }));
+    reload_active_bot().await.unwrap();
+    assert_eq!(recv(&mut events_rx).await, DriverEvent::Started("alpha".into()));
+    // Wait until alpha's driver is actively blocked inside `channel.send`.
+    assert_eq!(recv(&mut events_rx).await, DriverEvent::Round("alpha".into()));
+
+    // Idempotent reload while alpha is active must not restart its driver.
+    reload_active_bot().await.unwrap();
+    assert!(events_rx.try_recv().is_err());
+
+    // Switch alpha -> beta while alpha is blocked in flight: alpha stops before beta starts.
+    write_supervisors(&home, json!({ "hostedBot": "beta" }));
+    reload_active_bot().await.unwrap();
+    assert_eq!(recv(&mut events_rx).await, DriverEvent::Stopped("alpha".into()));
+    assert_eq!(recv(&mut events_rx).await, DriverEvent::Started("beta".into()));
+    assert_eq!(recv(&mut events_rx).await, DriverEvent::Round("beta".into()));
+
+    // Switch beta -> none stops beta's driver cleanly.
+    write_supervisors(&home, json!({ "hostedBot": null, "memorySyncGroup": null }));
+    reload_active_bot().await.unwrap();
+    assert_eq!(recv(&mut events_rx).await, DriverEvent::Stopped("beta".into()));
+
+    use_test_driver_starter(None);
+    use_test_paths(None);
 }

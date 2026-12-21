@@ -1187,12 +1187,23 @@ impl Operation {
             Self::SupervisorPeerMemorySync { exchange: body } => {
                 r.method = Method::POST;
                 // A non-default bot exchange must never reach an older peer that would ignore
-                // `supervisorId` and merge rows into its `default` store (D20/D8).
-                if let Some(id) = body.get("supervisorId").filter(|value| !value.is_null()) {
-                    if id.as_str() != Some(ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID) {
-                        r.bots_capability =
-                            Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                // `supervisorId` and merge rows into its `default` store (D20/D8). Absent means
+                // `default`; explicit JSON `null`, non-strings, malformed, and over-long ids are
+                // refused before sending.
+                if !body.is_object() {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                match body.get("supervisorId") {
+                    None => {}
+                    Some(serde_json::Value::String(raw)) => {
+                        let bot = ferryx_hub::supervisor_home::SupervisorId::parse(raw)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                        if !bot.is_default() {
+                            r.bots_capability =
+                                Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                        }
                     }
+                    Some(_) => return Err(ClientError::local("INVALID_REQUEST")),
                 }
                 r.body = Some(
                     serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,

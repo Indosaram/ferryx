@@ -672,7 +672,19 @@ pub(super) async fn spawn_generation(
             None
         }
     };
-    let mhc_supervisor = mhc_config.map(|config| {
+    let hosted_bot = match super::read_hosted_bot().await {
+        super::HostedBot::Hosted(bot) => Some(bot),
+        super::HostedBot::Unhosted => None,
+        super::HostedBot::Unreadable { code, message } => {
+            tracing::warn!(
+                %code,
+                %message,
+                "supervisors.json cannot be read; mhc supervisor engine stays off"
+            );
+            None
+        }
+    };
+    let mhc_supervisor = mhc_config.zip(hosted_bot).map(|(config, bot)| {
         ferryx_hub::meta::mhc_supervisor::install_with(|| {
             let data_dir = ferryx_hub::meta::supervisor::default_state_dir().unwrap_or_else(|| {
                 ferryx_hub::supervisor_home::supervisor_home_in(
@@ -682,7 +694,7 @@ pub(super) async fn spawn_generation(
             });
             ferryx_hub::meta::mhc_supervisor::MhcSupervisor::new(
                 ferryx_hub::meta::mhc_profile::MhcProfile::new(&data_dir, config)
-                    .with_supervisor_id(crate::hub_runtime::hosted_bot()),
+                    .with_supervisor_id(bot),
                 std::sync::Arc::new(ferryx_hub::meta::mhc_supervisor::ProcessLauncher::new()),
             )
         })

@@ -842,4 +842,87 @@ async fn three_stores_converge_under_random_interleavings() {
         assert!(answer.matches_supervisor_id(&work_bot));
         assert!(!answer.matches_supervisor_id(&default_bot));
     }
+
+    #[test]
+    fn memory_exchange_request_and_response_reject_null_non_string_malformed_and_overlong_ids() {
+        let overlong = "a".repeat(crate::supervisor_home::MAX_SUPERVISOR_ID_LEN + 1);
+        let req_cases = [
+            serde_json::json!(null),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["work"]),
+            serde_json::json!({"id": "work"}),
+            serde_json::json!("../escape"),
+            serde_json::json!(""),
+            serde_json::json!(overlong),
+        ];
+        for bad in &req_cases {
+            let req_json = serde_json::json!({
+                "fromMachineId": "mach-a",
+                "pushed": [],
+                "pullSince": 0,
+                "supervisorId": bad,
+            });
+            assert!(
+                serde_json::from_value::<MemoryExchangeRequest>(req_json).is_err(),
+                "request must reject supervisorId={bad}"
+            );
+
+            let resp_json = serde_json::json!({
+                "applied": 0,
+                "skipped": 0,
+                "rejectedSecrets": 0,
+                "rows": [],
+                "rowsThrough": 0,
+                "more": false,
+                "supervisorId": bad,
+            });
+            assert!(
+                serde_json::from_value::<MemoryExchangeResponse>(resp_json).is_err(),
+                "response must reject supervisorId={bad}"
+            );
+        }
+
+        // Absent supervisorId still means `default`.
+        let absent_req: MemoryExchangeRequest = serde_json::from_value(serde_json::json!({
+            "fromMachineId": "mach-a",
+            "pushed": [],
+            "pullSince": 0,
+        }))
+        .unwrap();
+        assert_eq!(
+            absent_req.parse_supervisor_id().unwrap(),
+            crate::supervisor_home::SupervisorId::default()
+        );
+
+        let absent_resp: MemoryExchangeResponse = serde_json::from_value(serde_json::json!({
+            "applied": 0,
+            "skipped": 0,
+            "rejectedSecrets": 0,
+            "rows": [],
+            "rowsThrough": 0,
+            "more": false,
+        }))
+        .unwrap();
+        assert_eq!(
+            absent_resp.parse_supervisor_id().unwrap(),
+            crate::supervisor_home::SupervisorId::default()
+        );
+        assert!(absent_resp.matches_supervisor_id(&crate::supervisor_home::SupervisorId::default()));
+
+        // Manually constructed overlong/malformed response is also refused.
+        let manual_overlong = MemoryExchangeResponse {
+            applied: 0,
+            skipped: 0,
+            rejected_secrets: 0,
+            rows: Vec::new(),
+            rows_through: 0,
+            more: false,
+            supervisor_id: Some(overlong),
+        };
+        assert!(manual_overlong.parse_supervisor_id().is_err());
+        assert!(
+            !manual_overlong.matches_supervisor_id(&crate::supervisor_home::SupervisorId::default())
+        );
+    }
 }

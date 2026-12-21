@@ -43,11 +43,12 @@ use ferryx_hub::sync::{
     PreparedExchange,
 };
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
 use super::chat_seams::{HolderChannel, LinkHolderChannel, MemoryBackend};
 use super::holder_forward::HolderCall;
+use super::holder_link::Holder;
 use crate::remote::state::RemoteGatewayState;
 
 /// The one memory-op function the hub's `run_op` uses too; callers here pass the writer id.
@@ -96,8 +97,14 @@ fn memory_group_from(settings: Result<MachineSupervisors, SupervisorsFileError>)
 }
 
 async fn read_memory_group() -> MemoryGroup {
-    let read = crate::ipc::run_blocking(|| {
-        Ok(match ferryx_hub::hub_env::home_dir() {
+    #[cfg(test)]
+    let test_home = TEST_PATHS.with(|slot| slot.borrow().as_ref().map(|(home, _)| home.clone()));
+    #[cfg(not(test))]
+    let test_home: Option<PathBuf> = None;
+
+    let read = crate::ipc::run_blocking(move || {
+        let home = test_home.or_else(ferryx_hub::hub_env::home_dir);
+        Ok(match home {
             None => Ok(MachineSupervisors::default()),
             Some(home) => ferryx_hub::supervisor_home::load_supervisors_in(&home),
         })
@@ -112,26 +119,112 @@ async fn read_memory_group() -> MemoryGroup {
     }
 }
 
+struct RunningDriver {
+    bot: SupervisorId,
+    stop: watch::Sender<bool>,
+    done: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(test)]
+type TestDriverStarter = Arc<
+    dyn Fn(SupervisorId, watch::Receiver<bool>) -> tokio::task::JoinHandle<()> + Send + Sync,
+>;
+
 #[cfg(not(test))]
 static STORES: LazyLock<RwLock<BTreeMap<SupervisorId, MemoryStore>>> =
     LazyLock::new(RwLock::default);
 #[cfg(not(test))]
 static ACTIVE_BOT: LazyLock<RwLock<Option<SupervisorId>>> = LazyLock::new(RwLock::default);
+/// Serializes opening and bot switching: daemon start, generation open, and `reload_active_bot`.
+#[cfg(not(test))]
+static OPENING: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+/// Woken by every local memory write for a bot ([`StoreMemoryBackend`]).
+#[cfg(not(test))]
+static LOCAL_WRITES: LazyLock<Mutex<BTreeMap<SupervisorId, Arc<Notify>>>> =
+    LazyLock::new(Mutex::default);
+#[cfg(not(test))]
+static STATUSES: LazyLock<Mutex<BTreeMap<SupervisorId, Arc<Mutex<SyncStatus>>>>> =
+    LazyLock::new(Mutex::default);
+#[cfg(not(test))]
+static INACTIVE_STATUS: LazyLock<Mutex<SyncStatus>> = LazyLock::new(Mutex::default);
+#[cfg(not(test))]
+static DRIVER: LazyLock<Mutex<Option<RunningDriver>>> = LazyLock::new(Mutex::default);
+#[cfg(not(test))]
+static GATEWAY: LazyLock<RwLock<Option<std::sync::Weak<RemoteGatewayState>>>> =
+    LazyLock::new(RwLock::default);
+
 #[cfg(test)]
 thread_local! {
     static STORES: std::cell::RefCell<BTreeMap<SupervisorId, MemoryStore>> =
         const { std::cell::RefCell::new(BTreeMap::new()) };
     static ACTIVE_BOT: std::cell::RefCell<Option<SupervisorId>> =
         const { std::cell::RefCell::new(None) };
+    static OPENING: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
+    static LOCAL_WRITES: std::cell::RefCell<BTreeMap<SupervisorId, Arc<Notify>>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+    static STATUSES: std::cell::RefCell<BTreeMap<SupervisorId, Arc<Mutex<SyncStatus>>>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+    static INACTIVE_STATUS: std::cell::RefCell<SyncStatus> =
+        const { std::cell::RefCell::new(SyncStatus { holder_outdated: None, store_error: None }) };
+    static DRIVER: std::cell::RefCell<Option<RunningDriver>> =
+        const { std::cell::RefCell::new(None) };
+    static GATEWAY: std::cell::RefCell<Option<std::sync::Weak<RemoteGatewayState>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_PATHS: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_DRIVER_STARTER: std::cell::RefCell<Option<TestDriverStarter>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Serializes opening: the daemon start and a generation open may both ask for the store.
-static OPENING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
-/// Woken by every local memory write for a bot ([`StoreMemoryBackend`]).
-static LOCAL_WRITES: LazyLock<Mutex<BTreeMap<SupervisorId, Arc<Notify>>>> =
-    LazyLock::new(Mutex::default);
-static STATUSES: LazyLock<Mutex<BTreeMap<SupervisorId, Arc<Mutex<SyncStatus>>>>> =
-    LazyLock::new(Mutex::default);
+fn opening_lock() -> Arc<tokio::sync::Mutex<()>> {
+    #[cfg(not(test))]
+    {
+        Arc::clone(&OPENING)
+    }
+    #[cfg(test)]
+    {
+        OPENING.with(Arc::clone)
+    }
+}
+
+/// Registers the daemon's [`RemoteGatewayState`] so [`reload_active_bot`] can start the exchange
+/// driver whenever this machine hosts a bot.
+pub(crate) fn register_gateway(gateway: std::sync::Weak<RemoteGatewayState>) {
+    #[cfg(not(test))]
+    {
+        *GATEWAY.write().unwrap_or_else(|e| e.into_inner()) = Some(gateway);
+    }
+    #[cfg(test)]
+    {
+        GATEWAY.with(|slot| *slot.borrow_mut() = Some(gateway));
+    }
+}
+
+fn registered_gateway() -> Option<Arc<RemoteGatewayState>> {
+    #[cfg(not(test))]
+    {
+        GATEWAY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+    }
+    #[cfg(test)]
+    {
+        GATEWAY.with(|slot| slot.borrow().as_ref().and_then(std::sync::Weak::upgrade))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn use_test_paths(paths: Option<(PathBuf, PathBuf)>) {
+    TEST_PATHS.with(|slot| *slot.borrow_mut() = paths);
+}
+
+#[cfg(test)]
+pub(crate) fn use_test_driver_starter(starter: Option<TestDriverStarter>) {
+    TEST_DRIVER_STARTER.with(|slot| *slot.borrow_mut() = starter);
+}
 
 fn set_active_bot(bot: Option<SupervisorId>) {
     #[cfg(not(test))]
@@ -144,20 +237,17 @@ fn set_active_bot(bot: Option<SupervisorId>) {
     }
 }
 
-fn active_bot() -> SupervisorId {
+/// The bot whose memory store is active on this machine, or `None` when the machine neither
+/// hosts a bot nor joins a `memorySyncGroup`, or when `supervisors.json` cannot be read. Never
+/// falls back to `default`.
+pub(crate) fn active_bot() -> Option<SupervisorId> {
     #[cfg(not(test))]
     {
-        ACTIVE_BOT
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .unwrap_or_default()
+        ACTIVE_BOT.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
     #[cfg(test)]
     {
-        ACTIVE_BOT
-            .with(|slot| slot.borrow().clone())
-            .unwrap_or_default()
+        ACTIVE_BOT.with(|slot| slot.borrow().clone())
     }
 }
 
@@ -190,14 +280,200 @@ fn set_store_for(bot: &SupervisorId, store: Option<MemoryStore>) {
     }
 }
 
+fn retain_stores_for(keep: Option<&SupervisorId>) {
+    #[cfg(not(test))]
+    {
+        let mut stores = STORES.write().unwrap_or_else(|e| e.into_inner());
+        stores.retain(|bot, _| keep == Some(bot));
+    }
+    #[cfg(test)]
+    {
+        STORES.with(|stores| {
+            stores.borrow_mut().retain(|bot, _| keep == Some(bot));
+        });
+    }
+}
+
+fn only_store_is(expected: Option<&SupervisorId>) -> bool {
+    #[cfg(not(test))]
+    {
+        let stores = STORES.read().unwrap_or_else(|e| e.into_inner());
+        match expected {
+            None => stores.is_empty(),
+            Some(bot) => stores.len() == 1 && stores.contains_key(bot),
+        }
+    }
+    #[cfg(test)]
+    {
+        STORES.with(|stores| {
+            let stores = stores.borrow();
+            match expected {
+                None => stores.is_empty(),
+                Some(bot) => stores.len() == 1 && stores.contains_key(bot),
+            }
+        })
+    }
+}
+
 fn wake_for(bot: &SupervisorId) -> Arc<Notify> {
-    let mut wakes = LOCAL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(wakes.entry(bot.clone()).or_default())
+    #[cfg(not(test))]
+    {
+        let mut wakes = LOCAL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(wakes.entry(bot.clone()).or_default())
+    }
+    #[cfg(test)]
+    {
+        LOCAL_WRITES.with(|wakes| {
+            let mut wakes = wakes.borrow_mut();
+            Arc::clone(wakes.entry(bot.clone()).or_default())
+        })
+    }
 }
 
 fn status_arc_for(bot: &SupervisorId) -> Arc<Mutex<SyncStatus>> {
-    let mut statuses = STATUSES.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(statuses.entry(bot.clone()).or_default())
+    #[cfg(not(test))]
+    {
+        let mut statuses = STATUSES.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(statuses.entry(bot.clone()).or_default())
+    }
+    #[cfg(test)]
+    {
+        STATUSES.with(|statuses| {
+            let mut statuses = statuses.borrow_mut();
+            Arc::clone(statuses.entry(bot.clone()).or_default())
+        })
+    }
+}
+
+fn retain_statuses_for(keep: Option<&SupervisorId>) {
+    #[cfg(not(test))]
+    {
+        let mut statuses = STATUSES.lock().unwrap_or_else(|e| e.into_inner());
+        statuses.retain(|bot, _| keep == Some(bot));
+    }
+    #[cfg(test)]
+    {
+        STATUSES.with(|statuses| {
+            statuses.borrow_mut().retain(|bot, _| keep == Some(bot));
+        });
+    }
+}
+
+fn set_inactive_status(status: SyncStatus) {
+    #[cfg(not(test))]
+    {
+        *INACTIVE_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    }
+    #[cfg(test)]
+    {
+        INACTIVE_STATUS.with(|slot| *slot.borrow_mut() = status);
+    }
+}
+
+fn inactive_status() -> SyncStatus {
+    #[cfg(not(test))]
+    {
+        INACTIVE_STATUS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    #[cfg(test)]
+    {
+        INACTIVE_STATUS.with(|slot| slot.borrow().clone())
+    }
+}
+
+fn take_running_driver() -> Option<RunningDriver> {
+    #[cfg(not(test))]
+    {
+        DRIVER.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    #[cfg(test)]
+    {
+        DRIVER.with(|slot| slot.borrow_mut().take())
+    }
+}
+
+fn set_running_driver(driver: RunningDriver) {
+    #[cfg(not(test))]
+    {
+        *DRIVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(driver);
+    }
+    #[cfg(test)]
+    {
+        DRIVER.with(|slot| *slot.borrow_mut() = Some(driver));
+    }
+}
+
+fn driver_running_for(bot: Option<&SupervisorId>) -> bool {
+    #[cfg(not(test))]
+    {
+        let guard = DRIVER.lock().unwrap_or_else(|e| e.into_inner());
+        match (guard.as_ref(), bot) {
+            (None, None) => true,
+            (Some(driver), Some(bot)) => &driver.bot == bot && !driver.done.is_finished(),
+            _ => false,
+        }
+    }
+    #[cfg(test)]
+    {
+        DRIVER.with(|slot| {
+            let borrow = slot.borrow();
+            match (borrow.as_ref(), bot) {
+                (None, None) => true,
+                (Some(driver), Some(bot)) => &driver.bot == bot && !driver.done.is_finished(),
+                _ => false,
+            }
+        })
+    }
+}
+
+fn can_start_driver() -> bool {
+    if registered_gateway().is_some() {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        return TEST_DRIVER_STARTER.with(|slot| slot.borrow().is_some());
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+async fn stop_running_driver() {
+    let Some(driver) = take_running_driver() else {
+        return;
+    };
+    let _ = driver.stop.send(true);
+    let _ = driver.done.await;
+}
+
+fn start_driver_for(bot: &SupervisorId) {
+    if driver_running_for(Some(bot)) {
+        return;
+    }
+    #[cfg(test)]
+    if let Some(starter) = TEST_DRIVER_STARTER.with(|slot| slot.borrow().clone()) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let done = starter(bot.clone(), stop_rx);
+        set_running_driver(RunningDriver {
+            bot: bot.clone(),
+            stop: stop_tx,
+            done,
+        });
+        return;
+    }
+    let Some(state) = registered_gateway() else {
+        return;
+    };
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let done = spawn_driver_for(bot.clone(), state, stop_rx);
+    set_running_driver(RunningDriver {
+        bot: bot.clone(),
+        stop: stop_tx,
+        done,
+    });
 }
 
 /// The D23 store file name: `supervisor-memory.sqlite` for `default`,
@@ -215,50 +491,132 @@ pub(crate) fn store_path_in(data_dir: &Path, bot: &SupervisorId) -> PathBuf {
     data_dir.join(store_file_name(bot))
 }
 
-/// Opens this machine's active memory store (its hosted bot, or its `memorySyncGroup` when
-/// unhosted) and keeps it for [`current_store`]. Does not fall back to `default` when
-/// `supervisors.json` is unreadable or names no bot and no sync group.
-pub(crate) async fn open_daemon_store() -> Result<MemoryStore, RequestFailure> {
-    match read_memory_group().await {
-        MemoryGroup::Bot { bot, .. } => open_daemon_store_for(&bot).await,
+/// Reloads the active bot's memory store and exchange driver from `supervisors.json`.
+///
+/// Under `OPENING`, this reads machine settings, stops any running driver, removes every store
+/// that is not the new bot's from `STORES`, clears stale status entries of inactive bots,
+/// updates `ACTIVE_BOT`, opens the new bot's store, and starts the driver when this machine hosts
+/// that bot. Idempotent when the resolved group, open store, and driver state already match.
+///
+/// Used both at daemon startup (`spawn_chat_runtime`) and by the hub-only bot switch (`host` /
+/// `unhost` on `psl/t5`). Missing `supervisors.json` resolves to `default`; `hostedBot: null`
+/// with `memorySyncGroup: null` or an unreadable `supervisors.json` fails closed (`active_bot()`
+/// becomes `None` with no fallback to `default`).
+pub(crate) async fn reload_active_bot() -> Result<(), RequestFailure> {
+    let lock = opening_lock();
+    let _opening = lock.lock().await;
+    reload_active_bot_locked().await.map(|_| ())
+}
+
+async fn reload_active_bot_locked() -> Result<MemoryGroup, RequestFailure> {
+    let group = read_memory_group().await;
+    match &group {
+        MemoryGroup::Bot { bot, hosted } => {
+            let same_bot = active_bot().as_ref() == Some(bot)
+                && current_store_for(bot).is_some()
+                && only_store_is(Some(bot));
+            let driver_ok = if *hosted {
+                driver_running_for(Some(bot)) || !can_start_driver()
+            } else {
+                driver_running_for(None)
+            };
+            if same_bot && driver_ok {
+                return Ok(group);
+            }
+
+            if !*hosted || !driver_running_for(Some(bot)) {
+                stop_running_driver().await;
+            }
+            retain_stores_for(Some(bot));
+            retain_statuses_for(Some(bot));
+            set_inactive_status(SyncStatus::default());
+
+            if current_store_for(bot).is_none() {
+                let opened = match store_path_for(bot) {
+                    Some(path) => open_store_at(&path).await,
+                    None => Err(RequestFailure::new(
+                        "SUPERVISOR_UNAVAILABLE",
+                        "the Ferryx data directory cannot be resolved for the supervisor memory store",
+                    )),
+                };
+                match opened {
+                    Ok(store) => {
+                        set_store_for(bot, Some(store));
+                        set_store_error_for(bot, None);
+                    }
+                    Err(failure) => {
+                        retain_stores_for(None);
+                        retain_statuses_for(None);
+                        set_active_bot(None);
+                        set_inactive_status(SyncStatus {
+                            holder_outdated: None,
+                            store_error: Some(StoreError {
+                                code: failure.code.to_string(),
+                                message: failure.message.to_string(),
+                            }),
+                        });
+                        return Err(failure);
+                    }
+                }
+            } else {
+                set_store_error_for(bot, None);
+            }
+
+            set_active_bot(Some(bot.clone()));
+            if *hosted {
+                start_driver_for(bot);
+            } else {
+                tracing::info!(
+                    bot = %bot,
+                    "memory sync group store is open without a hosted bot; peer sync is active"
+                );
+            }
+            Ok(group)
+        }
         MemoryGroup::None => {
+            if active_bot().is_none()
+                && only_store_is(None)
+                && driver_running_for(None)
+                && inactive_status() == SyncStatus::default()
+            {
+                return Ok(group);
+            }
+            stop_running_driver().await;
+            retain_stores_for(None);
+            retain_statuses_for(None);
             set_active_bot(None);
-            Err(RequestFailure::new(
-                super::SUPERVISOR_NOT_HOSTED,
-                "this machine hosts no supervisor bot and joins no memory sync group",
-            ))
+            set_inactive_status(SyncStatus::default());
+            Ok(group)
         }
         MemoryGroup::Unreadable { code, message } => {
-            let failure = RequestFailure::new(code, message);
-            set_store_error_for(&SupervisorId::default(), Some(&failure));
+            stop_running_driver().await;
+            retain_stores_for(None);
+            retain_statuses_for(None);
             set_active_bot(None);
+            let failure = RequestFailure::new(*code, message.clone());
+            set_inactive_status(SyncStatus {
+                holder_outdated: None,
+                store_error: Some(StoreError {
+                    code: failure.code.to_string(),
+                    message: failure.message.to_string(),
+                }),
+            });
             Err(failure)
         }
     }
 }
 
-/// Opens `bot`'s memory store at its D23 path and registers it under `bot`. A store already
-/// open for `bot` is returned as it is. The outcome is kept in [`status_for`] (`storeError`).
-pub(crate) async fn open_daemon_store_for(
-    bot: &SupervisorId,
-) -> Result<MemoryStore, RequestFailure> {
-    let _opening = OPENING.lock().await;
-    if let Some(store) = current_store_for(bot) {
-        set_active_bot(Some(bot.clone()));
-        return Ok(store);
-    }
-    let opened = match store_path_for(bot) {
-        Some(path) => open_store_at(&path).await,
-        None => Err(RequestFailure::new(
-            "SUPERVISOR_UNAVAILABLE",
-            "the Ferryx data directory cannot be resolved for the supervisor memory store",
-        )),
-    };
-    set_store_error_for(bot, opened.as_ref().err());
-    let store = opened?;
-    set_store_for(bot, Some(store.clone()));
-    set_active_bot(Some(bot.clone()));
-    Ok(store)
+/// Opens this machine's active memory store (its hosted bot, or its `memorySyncGroup` when
+/// unhosted) and keeps it for [`current_store`]. Does not fall back to `default` when
+/// `supervisors.json` is unreadable or names no bot and no sync group.
+pub(crate) async fn open_daemon_store() -> Result<MemoryStore, RequestFailure> {
+    reload_active_bot().await?;
+    current_store().ok_or_else(|| {
+        RequestFailure::new(
+            super::SUPERVISOR_NOT_HOSTED,
+            "this machine hosts no supervisor bot and joins no memory sync group",
+        )
+    })
 }
 
 fn set_store_error_for(bot: &SupervisorId, failure: Option<&RequestFailure>) {
@@ -272,7 +630,7 @@ fn set_store_error_for(bot: &SupervisorId, failure: Option<&RequestFailure>) {
 
 /// The active memory store opened on this machine, if any.
 pub(crate) fn current_store() -> Option<MemoryStore> {
-    current_store_for(&active_bot())
+    active_bot().and_then(|bot| current_store_for(&bot))
 }
 
 /// The memory store opened for `bot`, if any.
@@ -292,13 +650,17 @@ pub(crate) fn current_store_for(bot: &SupervisorId) -> Option<MemoryStore> {
 }
 
 /// `<data dir>/supervisor-memory.sqlite` for `default` or
-/// `<data dir>/supervisor-memory-<id>.sqlite` otherwise (D23). Unit tests never open the
-/// machine's real store: a test that boots a hub generation gets `MemoryStore::unavailable`, and
-/// store tests use [`open_store_at`].
+/// `<data dir>/supervisor-memory-<id>.sqlite` otherwise (D23). Unit tests without [`TEST_PATHS`]
+/// never open the machine's real store: a test that boots a hub generation gets
+/// `MemoryStore::unavailable`, and store tests use [`open_store_at`] or [`use_test_paths`].
 fn store_path_for(bot: &SupervisorId) -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
+    #[cfg(test)]
+    {
+        return TEST_PATHS
+            .with(|slot| slot.borrow().as_ref().map(|(_, data)| data.clone()))
+            .map(|dir| store_path_in(&dir, bot));
     }
+    #[cfg(not(test))]
     crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
         .map(|dir| store_path_in(&dir, bot))
 }
@@ -341,29 +703,39 @@ pub(crate) fn prepare_owner_only(path: &Path) -> std::io::Result<()> {
 }
 
 /// The memory store a new hub generation serves its memory and chat routes from: this
-/// machine's store, after moving any rows left in `hub.sqlite` into it. Without a store (it
-/// cannot be opened) the generation gets `MemoryStore::unavailable`: every memory read and write
-/// fails, and [`status`] reports why. Memory is never served from `hub.sqlite`.
+/// machine's hosted bot store, after moving any rows left in `hub.sqlite` into it. Without a
+/// hosted bot or open store, the generation gets `MemoryStore::unavailable` (never falling back
+/// to `default`) and [`status`] reports why. Memory is never served from `hub.sqlite`.
 pub(crate) async fn on_generation_open(hub_pool: &ferryx_hub::goals::SqlitePool) -> MemoryStore {
-    on_generation_open_for(hub_pool, &super::hosted_bot()).await
-}
-
-/// [`on_generation_open`] for explicit supervisor bot `bot`.
-pub(crate) async fn on_generation_open_for(
-    hub_pool: &ferryx_hub::goals::SqlitePool,
-    bot: &SupervisorId,
-) -> MemoryStore {
-    let store = match open_daemon_store_for(bot).await {
-        Ok(store) => store,
-        Err(failure) => {
+    let lock = opening_lock();
+    let _opening = lock.lock().await;
+    let bot = match reload_active_bot_locked().await {
+        Ok(MemoryGroup::Bot { bot, hosted: true }) => bot,
+        Ok(MemoryGroup::Bot { bot, hosted: false }) => {
             tracing::warn!(
                 bot = %bot,
+                "this machine joins a memory sync group without hosting a bot; generation memory is unavailable"
+            );
+            return MemoryStore::unavailable();
+        }
+        Ok(MemoryGroup::None) => {
+            tracing::warn!(
+                "this machine hosts no supervisor bot; generation memory is unavailable"
+            );
+            return MemoryStore::unavailable();
+        }
+        Ok(MemoryGroup::Unreadable { .. }) => return MemoryStore::unavailable(),
+        Err(failure) => {
+            tracing::warn!(
                 code = %failure.code,
                 message = %failure.message,
                 "the supervisor memory store is not open; memory is unavailable in this generation"
             );
             return MemoryStore::unavailable();
         }
+    };
+    let Some(store) = current_store_for(&bot) else {
+        return MemoryStore::unavailable();
     };
     match sync::import_from_hub(hub_pool, &store).await {
         Ok(moved) if moved.applied > 0 => {
@@ -385,37 +757,64 @@ pub(crate) async fn on_generation_open_for(
     store
 }
 
-/// Starts the memory exchange driver for the daemon's lifetime, scoped to the machine's hosted
-/// bot. A non-hosting machine with a `memorySyncGroup` keeps its store and peer route live; its
-/// `SupervisorHolderLookup` exchange loop lands with todo 12 without touching `holder_link::LINK`.
-pub(crate) fn spawn_driver(state: Arc<RemoteGatewayState>) -> tokio::task::JoinHandle<()> {
+struct BotBoundHolderChannel {
+    bot: SupervisorId,
+}
+
+#[async_trait]
+impl HolderChannel for BotBoundHolderChannel {
+    fn holder(&self) -> Option<Holder> {
+        if active_bot().as_ref() != Some(&self.bot) {
+            return None;
+        }
+        LinkHolderChannel.holder()
+    }
+
+    async fn send(&self, call: HolderCall) -> Result<Value, RequestFailure> {
+        if active_bot().as_ref() != Some(&self.bot) {
+            return Err(RequestFailure::new(
+                super::SUPERVISOR_NOT_HOSTED,
+                format!("bot {} is no longer active on this machine", self.bot),
+            ));
+        }
+        let answer = LinkHolderChannel.send(call).await?;
+        if active_bot().as_ref() != Some(&self.bot) {
+            return Err(RequestFailure::new(
+                super::SUPERVISOR_NOT_HOSTED,
+                format!(
+                    "bot {} switched while a memory exchange was in flight",
+                    self.bot
+                ),
+            ));
+        }
+        Ok(answer)
+    }
+}
+
+/// Starts the memory exchange driver for `bot`, bound to `bot` and cancellable via `stop`.
+fn spawn_driver_for(
+    bot: SupervisorId,
+    state: Arc<RemoteGatewayState>,
+    stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     let gateway = Arc::downgrade(&state);
-    tokio::spawn(async move {
-        let bot = match read_memory_group().await {
-            MemoryGroup::Bot { bot, hosted: true } => bot,
-            MemoryGroup::Bot { bot, hosted: false } => {
-                tracing::info!(
-                    bot = %bot,
-                    "memory sync group store is open without a hosted bot; peer sync is active"
-                );
-                return;
+    let paired_bot = bot.clone();
+    let driver = Driver {
+        channel: Arc::new(BotBoundHolderChannel { bot: bot.clone() }),
+        ledger: Arc::new(StoreLedger::for_bot(bot.clone())),
+        paired: Box::new(move || {
+            active_bot().as_ref() == Some(&paired_bot) && super::holder_link::LINK.holder_paired()
+        }),
+        on_applied: Box::new(move |applied| {
+            if let Some(state) = gateway.upgrade() {
+                emit_memory_changed(&state, applied);
             }
-            MemoryGroup::None | MemoryGroup::Unreadable { .. } => return,
-        };
-        let driver = Driver {
-            channel: Arc::new(LinkHolderChannel),
-            ledger: Arc::new(StoreLedger::for_bot(bot.clone())),
-            paired: Box::new(|| super::holder_link::LINK.holder_paired()),
-            on_applied: Box::new(move |applied| {
-                if let Some(state) = gateway.upgrade() {
-                    emit_memory_changed(&state, applied);
-                }
-            }),
-            wake: wake_for(&bot),
-            status: status_arc_for(&bot),
-        };
-        driver.run().await;
-    })
+        }),
+        wake: wake_for(&bot),
+        status: status_arc_for(&bot),
+        stop,
+    };
+    tokio::spawn(driver.run())
 }
 
 /// What the exchange driver reports beyond the store's `memory_sync_peers` (last sync, last
@@ -436,9 +835,13 @@ pub(crate) struct StoreError {
     pub message: String,
 }
 
-/// The daemon driver's [`SyncStatus`] for its active bot.
+/// The daemon driver's [`SyncStatus`] for its active bot, or the inactive/error status when no
+/// bot is active (never a previous bot's status).
 pub(crate) fn status() -> SyncStatus {
-    status_for(&active_bot())
+    match active_bot() {
+        Some(bot) => status_for(&bot),
+        None => inactive_status(),
+    }
 }
 
 /// The [`SyncStatus`] for `bot`.
@@ -451,8 +854,10 @@ pub(crate) fn status_for(bot: &SupervisorId) -> SyncStatus {
 
 /// The supervisor snapshot's `hub.memorySync`: [`status`] and this store's sync peers.
 pub(crate) async fn snapshot() -> Value {
-    let bot = active_bot();
-    snapshot_of(status_for(&bot), current_store_for(&bot).as_ref()).await
+    match active_bot() {
+        Some(bot) => snapshot_of(status_for(&bot), current_store_for(&bot).as_ref()).await,
+        None => snapshot_of(inactive_status(), None).await,
+    }
 }
 
 /// `{status, peers}` for `status` and `store` (no store, or peers that cannot be read: `[]`).
@@ -530,7 +935,12 @@ pub(crate) struct StoreMemoryBackend;
 #[async_trait]
 impl MemoryBackend for StoreMemoryBackend {
     async fn run(&self, op: ChatOp) -> Result<Value, RequestFailure> {
-        let bot = active_bot();
+        let Some(bot) = active_bot() else {
+            return Err(RequestFailure::new(
+                "SUPERVISOR_UNAVAILABLE",
+                "the supervisor memory store is not open on this machine",
+            ));
+        };
         let store = current_store_for(&bot).ok_or_else(|| {
             RequestFailure::new(
                 "SUPERVISOR_UNAVAILABLE",
@@ -707,9 +1117,22 @@ enum RoundError {
     Failed(RequestFailure),
     /// Nothing to do with this holder until it changes (no `supervisorMemorySyncV1`).
     Skipped,
+    /// The driver was stopped (e.g. bot switch / unhost).
+    Stopped,
 }
 
-/// The standby's exchange driver. Built by [`spawn_driver`]; tests build it with fakes.
+async fn wait_stop(stop: &mut watch::Receiver<bool>) {
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        if stop.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The standby's exchange driver. Built by [`spawn_driver_for`]; tests build it with fakes.
 pub(crate) struct Driver<L: ExchangeLedger> {
     pub channel: Arc<dyn HolderChannel>,
     pub ledger: Arc<L>,
@@ -719,6 +1142,7 @@ pub(crate) struct Driver<L: ExchangeLedger> {
     pub on_applied: Box<dyn Fn(usize) + Send + Sync>,
     pub wake: Arc<Notify>,
     pub status: Arc<Mutex<SyncStatus>>,
+    pub stop: watch::Receiver<bool>,
 }
 
 impl<L: ExchangeLedger> Driver<L> {
@@ -733,8 +1157,12 @@ impl<L: ExchangeLedger> Driver<L> {
             .holder_outdated = holder.map(str::to_owned);
     }
 
-    /// Runs until the daemon ends.
+    /// Runs until the daemon ends or `stop` is signalled.
     pub(crate) async fn run(self) {
+        if *self.stop.borrow() {
+            return;
+        }
+        let mut stop = self.stop.clone();
         let mut followed = self.holder();
         let mut paired = (self.paired)();
         // A holder followed at start is exchanged with at once.
@@ -743,6 +1171,9 @@ impl<L: ExchangeLedger> Driver<L> {
         let mut next_watch = Instant::now() + WATCH;
         let mut next_tick = Instant::now() + TICK;
         loop {
+            if *self.stop.borrow() {
+                return;
+            }
             let wait_until = due;
             let round_due = async move {
                 match wait_until {
@@ -751,6 +1182,8 @@ impl<L: ExchangeLedger> Driver<L> {
                 }
             };
             tokio::select! {
+                biased;
+                () = wait_stop(&mut stop) => return,
                 () = self.wake.notified() => {
                     if backoff.is_none() && followed.is_some() {
                         let at = Instant::now() + DEBOUNCE;
@@ -785,6 +1218,7 @@ impl<L: ExchangeLedger> Driver<L> {
                     if let Some(holder) = followed.clone() {
                         match self.round(&holder).await {
                             Ok(_) | Err(RoundError::Skipped) => backoff = None,
+                            Err(RoundError::Stopped) => return,
                             Err(RoundError::Failed(failure)) => {
                                 let delay = backoff.map_or(BACKOFF_FIRST, |last| (last * 2).min(BACKOFF_MAX));
                                 tracing::debug!(code = %failure.code, ?delay, "memory exchange with the holder failed");
@@ -801,6 +1235,9 @@ impl<L: ExchangeLedger> Driver<L> {
 
     /// One round with `holder`: pages until neither side has more. Returns the rows applied here.
     async fn round(&self, holder: &str) -> Result<usize, RoundError> {
+        if *self.stop.borrow() {
+            return Err(RoundError::Stopped);
+        }
         let outdated = self
             .status
             .lock()
@@ -812,14 +1249,28 @@ impl<L: ExchangeLedger> Driver<L> {
             return Err(RoundError::Skipped);
         }
         let mut applied = 0;
+        let mut stop = self.stop.clone();
         for _ in 0..MAX_PAGES_PER_ROUND {
+            if *stop.borrow() {
+                break;
+            }
             let round = self
                 .ledger
                 .prepare(holder)
                 .await
                 .map_err(RoundError::Failed)?;
             let call = HolderCall::MemorySync(L::request(&round).clone());
-            let answer = match self.channel.send(call).await {
+            let send_result = tokio::select! {
+                biased;
+                () = wait_stop(&mut stop) => {
+                    if applied > 0 {
+                        (self.on_applied)(applied);
+                    }
+                    return Err(RoundError::Stopped);
+                }
+                res = self.channel.send(call) => res,
+            };
+            let answer = match send_result {
                 Ok(answer) => answer,
                 Err(failure)
                     if failure.code == ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED
@@ -863,7 +1314,7 @@ impl<L: ExchangeLedger> Driver<L> {
                 .await
                 .map_err(RoundError::Failed)?;
             applied += record.applied;
-            if !record.more {
+            if !record.more || *stop.borrow() {
                 break;
             }
         }
