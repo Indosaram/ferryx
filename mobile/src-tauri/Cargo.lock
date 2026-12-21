@@ -1097,6 +1097,7 @@ dependencies = [
 name = "ferryx-mobile"
 version = "1.4.0"
 dependencies = [
+ "aes-gcm",
  "base64 0.22.1",
  "block2",
  "chacha20poly1305",
