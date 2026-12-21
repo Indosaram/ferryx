@@ -3,6 +3,8 @@
 //! time is simulated, so each run is bit-for-bit repeatable and nothing sleeps.
 
 use std::f64::consts::{PI, TAU};
+use std::ops::Range;
+use std::sync::OnceLock;
 
 use ferryx_rd_voice::{
     EncodedTick, FrameKind, PushOutcome, VoiceDecoder, VoiceEncoder, VoiceStats, FRAME_SAMPLES,
@@ -195,65 +197,138 @@ fn playout_snr(ideal: &[Option<[f32; FRAME_SAMPLES]>], pulls: &[Pull], from_seq:
     })
 }
 
-/// The high-pass libopus runs on VOIP input before encoding (`hp_cutoff` in
-/// `opus_encoder.c`; the cutoff follows the talker's pitch between 60 and
-/// 100 Hz). Removing that band is what the encoder means to send, so the
-/// reference passes through the same filter instead of counting its phase
-/// shift as codec error.
-fn opus_voip_highpass(input: &[f32], cutoff_hz: f64) -> Vec<f32> {
-    let fc = 1.5 * PI * cutoff_hz / f64::from(SAMPLE_RATE);
-    let r = 1.0 - 0.92 * fc;
-    let (b0, b1, b2) = (r, -2.0 * r, r);
-    let (a1, a2) = (-r * (2.0 - fc * fc), r * r);
-    let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
-    input
-        .iter()
-        .map(|&x| {
-            let x = f64::from(x);
-            let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-            (x2, x1, y2, y1) = (x1, x, y1, y);
-            y as f32
-        })
-        .collect()
+/// Each played frame at its `frame_seq`; frames that never played stay zero.
+fn played_by_seq(pulls: &[Pull], frames: usize) -> Vec<f32> {
+    let mut played = vec![0.0; frames * FRAME_SAMPLES];
+    for pull in pulls {
+        let seq = pull.stats.last_pull_seq.map(|seq| seq as usize);
+        if let Some(seq) = seq.filter(|&seq| seq < frames) {
+            played[seq * FRAME_SAMPLES..(seq + 1) * FRAME_SAMPLES].copy_from_slice(&pull.pcm);
+        }
+    }
+    played
 }
 
-/// The played frames against the input each one carried `delay` samples earlier.
-fn input_snr(reference: &[f32], pulls: &[Pull], from_seq: u32, delay: usize) -> f64 {
-    snr_db(pulls, from_seq, |seq| {
-        let start = (seq * FRAME_SAMPLES).checked_sub(delay)?;
-        reference.get(start..start + FRAME_SAMPLES)
+const SPEECH_FRAMES: usize = 600;
+/// Frames the input-referenced SNR covers: the second half of the clip.
+const MEASURED: Range<usize> = 300..600;
+/// The equalizer spans +-4 ms around the encoder lookahead: 385 taps.
+const EQUALIZER_HALF_SPAN: usize = 192;
+
+/// Input-referenced fidelity with every linear time-invariant difference
+/// between input and output removed (delay, the resampler's fractional delay,
+/// the VOIP high-pass): a least-squares FIR from input to output, fitted once
+/// on the clean link. What it leaves is coding noise and, on an impaired
+/// link, concealment error.
+struct Equalizer {
+    taps: Vec<f64>,
+    /// Input delay of `taps[0]` in samples.
+    first_lag: usize,
+}
+
+impl Equalizer {
+    fn fit(input: &[f32], output: &[f32], frames: Range<usize>, center: usize) -> Self {
+        let first_lag = center - EQUALIZER_HALF_SPAN;
+        let n = 2 * EQUALIZER_HALF_SPAN + 1;
+        let (a, b) = (frames.start * FRAME_SAMPLES, frames.end * FRAME_SAMPLES);
+        let x = |t: usize, lag: usize| f64::from(input[t - first_lag - lag]);
+        // Normal equations r * taps = p, r[i][j] = sum over t of x(t, i) * x(t, j).
+        // Each diagonal of r is the one above it with the window slid by one sample.
+        let mut r = vec![0.0; n * n];
+        for (j, cell) in r[..n].iter_mut().enumerate() {
+            *cell = (a..b).map(|t| x(t, 0) * x(t, j)).sum();
+        }
+        for i in 0..n - 1 {
+            for j in i..n - 1 {
+                r[(i + 1) * n + j + 1] =
+                    r[i * n + j] + x(a - 1, i) * x(a - 1, j) - x(b - 1, i) * x(b - 1, j);
+            }
+        }
+        for i in 0..n {
+            for j in 0..i {
+                r[i * n + j] = r[j * n + i];
+            }
+        }
+        let ridge = 1e-6 * (0..n).map(|i| r[i * n + i]).sum::<f64>() / n as f64;
+        for i in 0..n {
+            r[i * n + i] += ridge;
+        }
+        let p: Vec<f64> = (0..n)
+            .map(|i| (a..b).map(|t| f64::from(output[t]) * x(t, i)).sum())
+            .collect();
+        Self {
+            taps: solve_positive_definite(r, &p),
+            first_lag,
+        }
+    }
+
+    fn snr(&self, input: &[f32], output: &[f32], frames: Range<usize>) -> f64 {
+        let (a, b) = (frames.start * FRAME_SAMPLES, frames.end * FRAME_SAMPLES);
+        let (mut signal, mut error) = (0.0f64, 0.0f64);
+        for (t, &got) in (a..b).zip(&output[a..b]) {
+            let want: f64 = self
+                .taps
+                .iter()
+                .enumerate()
+                .map(|(lag, tap)| tap * f64::from(input[t - self.first_lag - lag]))
+                .sum();
+            signal += want * want;
+            error += (f64::from(got) - want).powi(2);
+        }
+        10.0 * (signal / error).log10()
+    }
+}
+
+/// Solves `a * x = b` for a symmetric positive definite row-major `a` (Cholesky).
+fn solve_positive_definite(mut a: Vec<f64>, b: &[f64]) -> Vec<f64> {
+    let n = b.len();
+    for j in 0..n {
+        let d = (a[j * n + j] - (0..j).map(|k| a[j * n + k].powi(2)).sum::<f64>()).sqrt();
+        a[j * n + j] = d;
+        for i in j + 1..n {
+            let s = a[i * n + j] - (0..j).map(|k| a[i * n + k] * a[j * n + k]).sum::<f64>();
+            a[i * n + j] = s / d;
+        }
+    }
+    let mut z = Vec::with_capacity(n);
+    for (i, &bi) in b.iter().enumerate() {
+        let s: f64 = a[i * n..i * n + i].iter().zip(&z).map(|(l, z)| l * z).sum();
+        z.push((bi - s) / a[i * n + i]);
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let s: f64 = (i + 1..n).map(|k| a[k * n + i] * x[k]).sum();
+        x[i] = (z[i] - s) / a[i * n + i];
+    }
+    x
+}
+
+struct CleanLink {
+    input: Vec<f32>,
+    ticks: Vec<EncodedTick>,
+    ideal: Vec<Option<[f32; FRAME_SAMPLES]>>,
+    pulls: Vec<Pull>,
+    equalizer: Equalizer,
+}
+
+/// The speech clip over an unimpaired link, and the equalizer fitted on it.
+fn clean_link() -> &'static CleanLink {
+    static LINK: OnceLock<CleanLink> = OnceLock::new();
+    LINK.get_or_init(|| {
+        let input = speech_like(SPEECH_FRAMES);
+        let ticks = encode(&input);
+        let pulls = simulate(&ticks, |_| Some(0), 3);
+        let played = played_by_seq(&pulls, SPEECH_FRAMES);
+        let equalizer = Equalizer::fit(&input, &played, MEASURED, codec_delay());
+        CleanLink {
+            ideal: ideal_decode(&ticks),
+            input,
+            ticks,
+            pulls,
+            equalizer,
+        }
     })
 }
-
-/// Codec fidelity: [`input_snr`] with the reference through the VOIP high-pass
-/// at its best-fitting cutoff, then at the best lag within 8 samples of the
-/// encoder lookahead (resampling inside SILK leaves a fractional delay).
-///
-/// SILK at 32 kb/s spends about two bits per 16 kHz sample, part of them on
-/// FEC, which holds its waveform SNR near 12 dB however faithful it sounds. So
-/// the 20 dB and 12 dB bars apply to [`playout_snr`], what this crate controls,
-/// and codec fidelity gets its own floor.
-fn codec_snr(input: &[f32], pulls: &[Pull], from_seq: u32) -> (f64, u32, usize) {
-    let lookahead = codec_delay();
-    let (_, cutoff) = (60..=100)
-        .step_by(5)
-        .map(|cutoff| {
-            let reference = opus_voip_highpass(input, f64::from(cutoff));
-            (input_snr(&reference, pulls, from_seq, lookahead), cutoff)
-        })
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .unwrap();
-    let reference = opus_voip_highpass(input, f64::from(cutoff));
-    let (snr, lag) = (lookahead - 8..=lookahead + 8)
-        .map(|lag| (input_snr(&reference, pulls, from_seq, lag), lag))
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .unwrap();
-    (snr, cutoff, lag)
-}
-
-/// Waveform SNR the codec keeps against the input on a clean link (measured
-/// 11.6 dB), less a margin.
-const CODEC_SNR_FLOOR_DB: f64 = 10.0;
 
 fn kinds(pulls: &[Pull]) -> impl Iterator<Item = FrameKind> + '_ {
     pulls.iter().map(|pull| pull.stats.last_pull)
@@ -273,23 +348,32 @@ fn peak(pulls: &[Pull]) -> f32 {
 }
 
 #[test]
-fn clean_round_trip_of_speech_is_transparent_above_20_db() {
-    let input = speech_like(600);
-    let ticks = encode(&input);
+fn clean_round_trip_keeps_speech_above_20_db() {
+    let link = clean_link();
     assert!(
-        ticks.iter().all(|tick| tick.opus.is_some()),
+        link.ticks.iter().all(|tick| tick.opus.is_some()),
         "DTX cut into speech"
     );
-    let pulls = simulate(&ticks, |_| Some(0), 3);
-    let playout = playout_snr(&ideal_decode(&ticks), &pulls, 1);
-    let raw = input_snr(&input, &pulls, 300, codec_delay());
-    let (codec, cutoff, lag) = codec_snr(&input, &pulls, 300);
-    let stats = pulls.last().unwrap().stats;
-    eprintln!(
-        "clean: playout snr {playout:.1} dB, codec snr {codec:.1} dB (high-pass {cutoff} Hz, lag {lag}), raw {raw:.1} dB, {stats:?}"
-    );
-    assert!(playout >= 20.0, "playout SNR {playout:.1} dB");
-    assert!(codec >= CODEC_SNR_FLOOR_DB, "codec SNR {codec:.1} dB");
+    let order: Vec<u32> = link
+        .pulls
+        .iter()
+        .filter_map(|pull| pull.stats.last_pull_seq)
+        .collect();
+    assert_eq!(order, (0..SPEECH_FRAMES as u32).collect::<Vec<_>>());
+    // Past the first frame's fade-in, playout is the ideal decode bit for bit.
+    for pull in &link.pulls {
+        if let Some(seq) = pull.stats.last_pull_seq.filter(|&seq| seq > 0) {
+            assert!(
+                Some(pull.pcm) == link.ideal[seq as usize],
+                "frame {seq} differs from an ideal decode"
+            );
+        }
+    }
+    let played = played_by_seq(&link.pulls, SPEECH_FRAMES);
+    let snr = link.equalizer.snr(&link.input, &played, MEASURED);
+    let stats = link.pulls.last().unwrap().stats;
+    eprintln!("clean: input-referenced snr {snr:.1} dB, {stats:?}");
+    assert!(snr >= 20.0, "input-referenced SNR {snr:.1} dB");
     assert_eq!(
         (stats.fec_frames, stats.plc_frames, stats.late_packets),
         (0, 0, 0)
@@ -298,12 +382,11 @@ fn clean_round_trip_of_speech_is_transparent_above_20_db() {
 
 #[test]
 fn five_percent_random_loss_stays_continuous_with_fec() {
-    let input = speech_like(600);
-    let ticks = encode(&input);
+    let link = clean_link();
     let mut rng = Rng(0x5EED_0005);
     let mut lost = 0;
     let pulls = simulate(
-        &ticks,
+        &link.ticks,
         |_| {
             let keep = rng.unit() >= 0.05;
             lost += usize::from(!keep);
@@ -312,24 +395,26 @@ fn five_percent_random_loss_stays_continuous_with_fec() {
         3,
     );
     let start = first_decoded(&pulls);
-    let silent = kinds(&pulls[start..ticks.len()])
+    let silent = kinds(&pulls[start..SPEECH_FRAMES])
         .filter(|&kind| kind == FrameKind::Silence)
         .count();
-    let playout = playout_snr(&ideal_decode(&ticks), &pulls, 1);
-    let (codec, cutoff, lag) = codec_snr(&input, &pulls, 300);
+    let playout = playout_snr(&link.ideal, &pulls, 1);
+    let played = played_by_seq(&pulls, SPEECH_FRAMES);
+    let snr = link.equalizer.snr(&link.input, &played, MEASURED);
     let stats = pulls.last().unwrap().stats;
     eprintln!(
-        "5% loss: {lost} packets lost, playout snr {playout:.1} dB, codec snr {codec:.1} dB (high-pass {cutoff} Hz, lag {lag}), {stats:?}"
+        "5% loss: {lost} packets lost, input-referenced snr {snr:.1} dB, playout snr {playout:.1} dB, {stats:?}"
     );
     assert_eq!(silent, 0, "a pull came back without audio mid-speech");
     assert!(stats.fec_frames > 0, "FEC never used");
+    assert!(stats.loss_permille > 0, "loss not reported");
+    assert!(
+        snr >= 12.0,
+        "input-referenced SNR under 5 % loss {snr:.1} dB"
+    );
     assert!(
         playout >= 12.0,
         "playout SNR under 5 % loss {playout:.1} dB"
-    );
-    assert!(
-        codec >= CODEC_SNR_FLOOR_DB,
-        "codec SNR under 5 % loss {codec:.1} dB"
     );
 }
 
@@ -428,6 +513,12 @@ fn dtx_pause_plays_silence_without_plc() {
         "only {silent} pulls of the pause were silence"
     );
     assert_eq!((stats.plc_frames, stats.fec_frames), (0, 0));
+    // The stream's own ticks; the tail after its last packet is a dead link.
+    let reported = pulls[..ticks.len()]
+        .iter()
+        .map(|pull| pull.stats.loss_permille)
+        .max();
+    assert_eq!(reported, Some(0), "a DTX pause was reported as loss");
     assert!(resumed >= 90, "speech came back in {resumed} of 100 pulls");
 }
 
@@ -498,7 +589,30 @@ fn half_a_second_of_total_loss_conceals_then_goes_silent_then_recovers() {
         "the silence was not silent"
     );
     assert!(recovered <= 2, "took {recovered} pulls to recover");
-    assert!(stats.loss_permille > 0);
+    let dead: Vec<u16> = pulls[100..150]
+        .iter()
+        .map(|pull| pull.stats.loss_permille)
+        .collect();
+    assert!(
+        dead.windows(2).all(|pair| pair[1] > pair[0]),
+        "loss did not climb while the link was dead: {dead:?}"
+    );
+    // Once packets flow again the dead ticks resolve into the 50 lost frames:
+    // 100 played, 50 lost, 11 played.
+    assert_eq!(stats.loss_permille, (50 * 1000 / 161) as u16);
+}
+
+#[test]
+fn loss_reaches_1000_permille_while_the_link_stays_dead() {
+    let input = speech_like(300);
+    let ticks = encode(&input);
+    let pulls = simulate(&ticks, |tick| (tick < 100).then_some(0), 200);
+    let dead: Vec<u16> = pulls[100..]
+        .iter()
+        .map(|pull| pull.stats.loss_permille)
+        .collect();
+    assert!(dead.windows(2).all(|pair| pair[1] >= pair[0]), "{dead:?}");
+    assert_eq!(dead.last(), Some(&1000));
 }
 
 #[test]

@@ -12,7 +12,10 @@ const MAX_BUFFER_FRAMES: usize = 12;
 const CATCH_UP_MARGIN_FRAMES: usize = 2;
 /// Frames the decoder may extrapolate while the buffer is empty before the
 /// output goes silent and the buffer refills to its target.
-const MAX_EXPAND_FRAMES: u8 = 6;
+const MAX_EXPAND_FRAMES: u16 = 6;
+/// Opus DTX sends a keepalive frame at least every 400 ms. A dry buffer that
+/// follows silence and outlasts this many ticks is an outage, not a DTX pause.
+const DTX_KEEPALIVE_GAP_FRAMES: u16 = 50;
 /// A decoded frame quieter than this RMS (about -50 dBFS) is silence: catch-up
 /// may drop it without an audible cut.
 const SILENT_RMS: f32 = 0.003_16;
@@ -52,7 +55,7 @@ pub enum FrameKind {
     Fec,
     /// Concealed by the decoder's PLC; this frame's packet was lost.
     Plc,
-    /// The buffer ran dry mid-talkspurt: the decoder extrapolated 10 ms
+    /// The buffer ran dry while playing: the decoder extrapolated 10 ms
     /// without consuming a `frame_seq`, adding 10 ms of buffering. Whether the
     /// packet is late, lost or the talker paused is not known yet.
     Expand,
@@ -61,8 +64,11 @@ pub enum FrameKind {
 /// A snapshot for the host's `MicStats` and diagnostics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VoiceStats {
-    /// Lost frames per 1000 among the last 2 s of played frames (FEC and PLC
-    /// frames are lost ones; DTX pauses do not count).
+    /// Lost frames per 1000 over the last 2 s of playout ticks. FEC and PLC
+    /// frames are lost, and so are frames skipped by the 120 ms cap or a
+    /// restart; DTX pauses are not. While the buffer is dry after speech (or
+    /// for longer than a DTX keepalive gap) every tick counts as lost, until
+    /// the next packet shows which frames were really lost, late or a pause.
     pub loss_permille: u16,
     pub fec_frames: u32,
     pub plc_frames: u32,
@@ -150,7 +156,10 @@ pub struct VoiceDecoder {
     /// One entry per frame from `next_seq` on; the last entry always holds a packet.
     slots: VecDeque<Option<Packet>>,
     jitter: JitterEstimator,
-    expand_run: u8,
+    /// Consecutive pulls that found the buffer empty.
+    dry_run: u16,
+    /// The last frame decoded from a packet carried sound, not silence.
+    talking: bool,
     far_behind_run: u8,
     /// The previous output frame came straight from the decoder and no audio
     /// was skipped since.
@@ -169,7 +178,8 @@ impl VoiceDecoder {
             next_index: 0,
             slots: VecDeque::with_capacity(MAX_BUFFER_FRAMES + 1),
             jitter: JitterEstimator::new(),
-            expand_run: 0,
+            dry_run: 0,
+            talking: false,
             far_behind_run: 0,
             continuous: false,
             last_sample: 0.0,
@@ -209,6 +219,7 @@ impl VoiceDecoder {
                 if packet.starts_talkspurt() || self.far_behind_run >= RESYNC_AFTER_FAR_BEHIND {
                     // A new timeline, not late packets: the viewer turned its
                     // mic off and on, so a new encoder counts from 0 again.
+                    self.loss.resolve();
                     self.jitter.clear();
                     self.restart(frame_seq, 0, packet);
                     self.jitter.record(arrival_us, 0);
@@ -228,6 +239,7 @@ impl VoiceDecoder {
         if offset >= buffered + MAX_BUFFER_FRAMES {
             // Nothing buffered within 120 ms of this packet: a long DTX pause
             // or a long outage. Start over from it instead of concealing the gap.
+            self.loss.resolve();
             if !packet.starts_talkspurt() {
                 self.loss.record_lost(offset - buffered);
             }
@@ -244,11 +256,9 @@ impl VoiceDecoder {
             self.slots.resize_with(offset, || None);
             self.slots.push_back(Some(packet));
         }
+        self.loss.resolve();
         while self.slots.len() > MAX_BUFFER_FRAMES {
-            if self.pop_slot().flatten().is_some() {
-                bump(&mut self.stats.dropped_frames);
-                self.continuous = false;
-            }
+            self.discard_front();
         }
         PushOutcome::Accepted
     }
@@ -286,29 +296,21 @@ impl VoiceDecoder {
     }
 
     fn produce(&mut self, out: &mut [f32; FRAME_SAMPLES]) -> Played {
-        match self.phase {
-            Phase::Idle => return Played::SILENCE,
-            Phase::Prefetch if self.slots.len() < self.jitter.target_frames() => {
-                return Played::SILENCE;
-            }
-            Phase::Prefetch | Phase::Playing => self.phase = Phase::Playing,
-        }
-        if self.slots.is_empty() {
-            if self.expand_run < MAX_EXPAND_FRAMES {
-                self.expand_run += 1;
-                conceal(&mut self.decoder, out);
-                bump(&mut self.stats.expand_frames);
-                return Played {
-                    kind: FrameKind::Expand,
-                    ..Played::SILENCE
-                };
-            }
-            self.phase = Phase::Prefetch;
+        if self.phase == Phase::Idle {
             return Played::SILENCE;
         }
-        self.expand_run = 0;
+        if self.slots.is_empty() {
+            return self.ride_out_dry_buffer(out);
+        }
+        if self.phase == Phase::Prefetch {
+            if self.slots.len() < self.jitter.target_frames() {
+                return Played::SILENCE;
+            }
+            self.phase = Phase::Playing;
+        }
+        self.dry_run = 0;
         let catch_up = self.slots.len() > self.jitter.target_frames() + CATCH_UP_MARGIN_FRAMES;
-        let played = self.play_slot(out);
+        let mut played = self.play_slot(out);
         let droppable = match played.kind {
             FrameKind::Plc => true,
             FrameKind::Decoded => rms(out) < SILENT_RMS,
@@ -318,9 +320,31 @@ impl VoiceDecoder {
             bump(&mut self.stats.dropped_frames);
             self.continuous = false;
             out.fill(0.0);
-            return self.play_slot(out);
+            played = self.play_slot(out);
+        }
+        if matches!(played.kind, FrameKind::Decoded | FrameKind::Fec) {
+            self.talking = rms(out) >= SILENT_RMS;
         }
         played
+    }
+
+    /// The buffer is empty: the link stalled or is losing frames, or the
+    /// guest's encoder is in a DTX pause.
+    fn ride_out_dry_buffer(&mut self, out: &mut [f32; FRAME_SAMPLES]) -> Played {
+        self.dry_run = self.dry_run.saturating_add(1);
+        if self.talking || self.dry_run > DTX_KEEPALIVE_GAP_FRAMES {
+            self.loss.record_unresolved();
+        }
+        if self.phase == Phase::Playing && self.dry_run <= MAX_EXPAND_FRAMES {
+            conceal(&mut self.decoder, out);
+            bump(&mut self.stats.expand_frames);
+            return Played {
+                kind: FrameKind::Expand,
+                ..Played::SILENCE
+            };
+        }
+        self.phase = Phase::Prefetch;
+        Played::SILENCE
     }
 
     /// Plays `slots[0]`, which must exist.
@@ -342,12 +366,7 @@ impl VoiceDecoder {
             };
         }
         // The last slot always holds a packet, so a later one exists.
-        let Some((distance, next)) = self
-            .slots
-            .iter()
-            .enumerate()
-            .find_map(|(i, slot)| slot.as_ref().map(|packet| (i, packet)))
-        else {
+        let Some((distance, next)) = first_packet(&self.slots) else {
             return self.conceal_lost(out, seq);
         };
         if next.starts_talkspurt() {
@@ -379,9 +398,28 @@ impl VoiceDecoder {
         Some(front)
     }
 
+    /// Skips `slots[0]` without playing it: a buffered packet counts as
+    /// dropped, a missing one as lost unless it was a DTX tick.
+    fn discard_front(&mut self) {
+        match self.pop_slot() {
+            Some(Some(_)) => {
+                bump(&mut self.stats.dropped_frames);
+                self.continuous = false;
+            }
+            Some(None) if !self.front_gap_is_dtx() => self.loss.record(true),
+            _ => {}
+        }
+    }
+
+    /// The missing frames at the front of the buffer were DTX ticks, not
+    /// losses: the packet after them starts a talkspurt.
+    fn front_gap_is_dtx(&self) -> bool {
+        first_packet(&self.slots).is_some_and(|(_, next)| next.starts_talkspurt())
+    }
+
     fn restart(&mut self, frame_seq: u32, index: i64, packet: Packet) {
-        for _ in self.slots.drain(..).flatten() {
-            bump(&mut self.stats.dropped_frames);
+        while !self.slots.is_empty() {
+            self.discard_front();
         }
         self.next_seq = frame_seq;
         self.next_index = index;
@@ -396,6 +434,9 @@ impl VoiceDecoder {
 struct LossWindow {
     lost_flags: VecDeque<bool>,
     lost: usize,
+    /// Trailing entries recorded while the buffer was dry, before the next
+    /// packet showed what the gap was.
+    unresolved: usize,
 }
 
 impl LossWindow {
@@ -413,12 +454,35 @@ impl LossWindow {
         }
     }
 
+    fn record_unresolved(&mut self) {
+        self.record(true);
+        self.unresolved += 1;
+    }
+
+    /// A packet arrived: withdraw the dry-buffer entries, which the frame
+    /// accounting of that packet's gap replaces.
+    fn resolve(&mut self) {
+        for _ in 0..self.unresolved.min(self.lost_flags.len()) {
+            if self.lost_flags.pop_back() == Some(true) {
+                self.lost -= 1;
+            }
+        }
+        self.unresolved = 0;
+    }
+
     fn permille(&self) -> u16 {
         if self.lost_flags.is_empty() {
             return 0;
         }
         (self.lost * 1000 / self.lost_flags.len()) as u16
     }
+}
+
+fn first_packet(slots: &VecDeque<Option<Packet>>) -> Option<(usize, &Packet)> {
+    slots
+        .iter()
+        .enumerate()
+        .find_map(|(i, slot)| slot.as_ref().map(|packet| (i, packet)))
 }
 
 fn is_single_10ms_packet(packet: &[u8]) -> bool {
@@ -462,6 +526,103 @@ fn bump(counter: &mut u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FRAME_US;
+
+    /// `n` consecutive 10 ms packets of a 300 Hz tone.
+    fn packets(n: usize, amplitude: f32) -> Vec<Vec<u8>> {
+        let mut encoder =
+            opus::Encoder::new(SAMPLE_RATE, Channels::Mono, opus::Application::Voip).unwrap();
+        (0..n)
+            .map(|frame| {
+                let pcm: [f32; FRAME_SAMPLES] = std::array::from_fn(|i| {
+                    let t = (frame * FRAME_SAMPLES + i) as f32 / SAMPLE_RATE as f32;
+                    amplitude * (std::f32::consts::TAU * 300.0 * t).sin()
+                });
+                encoder.encode_vec_float(&pcm, MAX_OPUS_BYTES).unwrap()
+            })
+            .collect()
+    }
+
+    /// A decoder that has played frames 0 and 1 of `packets`.
+    fn playing(packets: &[Vec<u8>]) -> VoiceDecoder {
+        let mut decoder = VoiceDecoder::new().unwrap();
+        for seq in 0..2u32 {
+            let packet = packets[seq as usize].clone();
+            let outcome = decoder.push(seq, 0, 0, packet, u64::from(seq) * FRAME_US);
+            assert_eq!(outcome, PushOutcome::Accepted);
+            decoder.pull_10ms();
+            assert_eq!(decoder.stats().last_pull, FrameKind::Decoded);
+        }
+        assert_eq!(decoder.stats().loss_permille, 0);
+        decoder
+    }
+
+    #[test]
+    fn missing_frames_skipped_by_the_cap_count_as_lost() {
+        let tone = packets(16, 0.2);
+        let mut decoder = playing(&tone);
+        decoder.push(4, 0, 0, tone[4].clone(), 40_000);
+        decoder.push(15, 0, 0, tone[15].clone(), 150_000);
+        let stats = decoder.stats();
+        // Frames 0 and 1 played, 2 and 3 never arrived and fell off the cap.
+        assert_eq!(stats.loss_permille, 500);
+        assert_eq!((stats.dropped_frames, stats.buffered_ms), (0, 120));
+    }
+
+    #[test]
+    fn missing_frames_discarded_by_a_restart_count_as_lost() {
+        let tone = packets(5, 0.2);
+        let mut decoder = playing(&tone);
+        decoder.push(4, 0, 0, tone[4].clone(), 40_000);
+        let flags = MIC_FLAG_TALKSPURT_START;
+        decoder.push(40, flags, 0, tone[0].clone(), 400_000);
+        let stats = decoder.stats();
+        // 2 and 3 lost; 4 arrived and is dropped, not lost; 5..40 is a DTX gap.
+        assert_eq!(stats.loss_permille, 500);
+        assert_eq!(stats.dropped_frames, 1);
+    }
+
+    #[test]
+    fn dtx_ticks_skipped_by_the_cap_or_a_restart_are_not_lost() {
+        let tone = packets(16, 0.2);
+        let flags = MIC_FLAG_TALKSPURT_START;
+        let mut capped = playing(&tone);
+        capped.push(4, flags, 0, tone[4].clone(), 40_000);
+        capped.push(15, 0, 0, tone[15].clone(), 150_000);
+        assert_eq!(capped.stats().loss_permille, 0);
+        let mut restarted = playing(&tone);
+        restarted.push(4, flags, 0, tone[4].clone(), 40_000);
+        restarted.push(40, flags, 0, tone[0].clone(), 400_000);
+        assert_eq!(restarted.stats().loss_permille, 0);
+    }
+
+    #[test]
+    fn a_stall_while_talking_counts_as_loss_until_the_late_packet_lands() {
+        let tone = packets(3, 0.2);
+        let mut decoder = playing(&tone);
+        decoder.pull_10ms();
+        assert_eq!(decoder.stats().last_pull, FrameKind::Expand);
+        assert_eq!(decoder.stats().loss_permille, 333);
+        decoder.push(2, 0, 0, tone[2].clone(), 30_000);
+        assert_eq!(decoder.stats().loss_permille, 0, "late is not lost");
+        decoder.pull_10ms();
+        assert_eq!(decoder.stats().last_pull_seq, Some(2));
+        assert_eq!(decoder.stats().loss_permille, 0);
+    }
+
+    #[test]
+    fn a_dry_buffer_after_silence_counts_only_past_a_dtx_keepalive_gap() {
+        let silence = packets(3, 0.0);
+        let mut decoder = playing(&silence);
+        for _ in 0..DTX_KEEPALIVE_GAP_FRAMES {
+            decoder.pull_10ms();
+        }
+        assert_eq!(decoder.stats().loss_permille, 0);
+        decoder.pull_10ms();
+        assert_eq!(decoder.stats().loss_permille, 333);
+        decoder.push(2, 0, 0, silence[2].clone(), 600_000);
+        assert_eq!(decoder.stats().loss_permille, 0);
+    }
 
     #[test]
     fn loss_window_forgets_after_two_seconds() {

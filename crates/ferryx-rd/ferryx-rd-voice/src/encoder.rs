@@ -20,7 +20,7 @@ pub struct EncodedTick {
     pub opus: Option<Vec<u8>>,
 }
 
-/// Mono 48 kHz VoIP Opus encoder: 10 ms frames, 32 kb/s, in-band FEC tuned
+/// Mono 48 kHz VoIP Opus encoder: 10 ms frames, 64 kb/s, in-band FEC tuned
 /// for 10 % loss, DTX on.
 pub struct VoiceEncoder {
     encoder: Encoder,
@@ -32,7 +32,7 @@ pub struct VoiceEncoder {
 impl VoiceEncoder {
     pub fn new() -> Result<Self, opus::Error> {
         let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip)?;
-        encoder.set_bitrate(Bitrate::Bits(32_000))?;
+        encoder.set_bitrate(Bitrate::Bits(64_000))?;
         encoder.set_inband_fec(true)?;
         encoder.set_packet_loss_perc(10)?;
         encoder.set_dtx(true)?;
