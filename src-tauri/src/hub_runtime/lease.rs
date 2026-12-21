@@ -197,19 +197,20 @@ impl HostedBot {
 /// Status code of a machine that hosts no supervisor bot: it follows no lease.
 pub(crate) const SUPERVISOR_NOT_HOSTED: &str = "SUPERVISOR_NOT_HOSTED";
 
-/// The bot this machine hosts, as the last boot read it (`default` before any read). Every
+/// The bot this machine hosts, as the last boot read it (`None` before any read). Every
 /// per-bot path of this daemon (lease file, checkpoint store) follows it.
-static HOSTED_BOT: std::sync::RwLock<Option<ferryx_hub::supervisor_home::SupervisorId>> =
-    std::sync::RwLock::new(None);
+static HOSTED_BOT: std::sync::RwLock<Option<HostedBot>> = std::sync::RwLock::new(None);
 
-/// The bot this daemon hosts; `default` until boot read `supervisors.json` and on a machine
-/// that hosts none (whose lease gate never runs a generation).
-pub(crate) fn hosted_bot() -> ferryx_hub::supervisor_home::SupervisorId {
+/// The bot this daemon hosts; `None` until boot read `supervisors.json`, when the machine
+/// hosts no bot (`Unhosted`), or when `supervisors.json` cannot be read (`Unreadable`).
+/// A missing `supervisors.json` resolves to `Some("default")`.
+pub(crate) fn hosted_bot() -> Option<ferryx_hub::supervisor_home::SupervisorId> {
     HOSTED_BOT
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .unwrap_or_default()
+        .as_ref()
+        .and_then(HostedBot::bot)
+        .cloned()
 }
 
 /// Reads the hosted bot from `<home>/.ferryx/supervisors.json` (blocking file I/O). No home
@@ -234,11 +235,11 @@ pub(crate) fn read_hosted_bot_in(home: Option<&std::path::Path>) -> HostedBot {
 /// Reads the hosted bot from `<home>/.ferryx/supervisors.json` (blocking file I/O on a
 /// blocking thread). No home directory hosts `default`, as a missing file does.
 pub(crate) async fn read_hosted_bot() -> HostedBot {
-    let read = crate::ipc::run_blocking(|| {
-        let home = ferryx_hub::hub_env::home_dir();
-        Ok(read_hosted_bot_in(home.as_deref()))
-    })
-    .await;
+    read_hosted_bot_for_home(ferryx_hub::hub_env::home_dir()).await
+}
+
+pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -> HostedBot {
+    let read = crate::ipc::run_blocking(move || Ok(read_hosted_bot_in(home.as_deref()))).await;
     let hosted = match read {
         Ok(hosted) => hosted,
         Err(error) => {
@@ -246,10 +247,13 @@ pub(crate) async fn read_hosted_bot() -> HostedBot {
             HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE")
         }
     };
-    if let Some(bot) = hosted.bot() {
-        *HOSTED_BOT.write().unwrap_or_else(|e| e.into_inner()) = Some(bot.clone());
-    }
+    *HOSTED_BOT.write().unwrap_or_else(|e| e.into_inner()) = Some(hosted.clone());
     hosted
+}
+
+#[cfg(test)]
+pub(super) fn clear_hosted_bot_for_test() {
+    *HOSTED_BOT.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Reads [`BootLeaseFacts`] from this machine's data directory: the hosted bot first, then

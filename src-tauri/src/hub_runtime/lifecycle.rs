@@ -561,6 +561,34 @@ pub fn retire_for_handover() {
     }
 }
 
+pub(super) async fn seed_local_checkpoint_for_boot() {
+    seed_local_checkpoint_for_boot_in(
+        ferryx_hub::hub_env::home_dir(),
+        crate::remote::auth::canonical_remote_dir(),
+    )
+    .await;
+}
+
+pub(super) async fn seed_local_checkpoint_for_boot_in(
+    home: Option<std::path::PathBuf>,
+    remote_dir: Option<std::path::PathBuf>,
+) {
+    // Resolve the hosted bot before reading the checkpoint store so a non-default bot is never
+    // seeded with `default`'s checkpoint (and unhosted/unreadable settings clear any local seed).
+    let _ = read_hosted_bot_for_home(home).await;
+    let dir = crate::supervisor_checkpoint::checkpoint_dir_with(remote_dir.as_deref());
+    let newest = if let Some(dir) = dir {
+        let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
+        tokio::task::spawn_blocking(move || store.newest())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    crate::supervisor_checkpoint::shared().set_local(newest);
+}
+
 /// Opens the hub after the daemon has announced ready. Failures are returned to the caller,
 /// which logs them and leaves the daemon up. A hub the owner stopped is parked: only the
 /// control listener runs, and nothing else (login PATH, database, checkpoint publisher, lease
@@ -570,14 +598,7 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
         return Ok(());
     }
     let config = HubConfig::load().map_err(|error| error.to_string())?;
-    if let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() {
-        let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
-        let newest = tokio::task::spawn_blocking(move || store.newest())
-            .await
-            .ok()
-            .flatten();
-        crate::supervisor_checkpoint::shared().set_local(newest);
-    }
+    seed_local_checkpoint_for_boot().await;
     // This daemon owns the hub from here; a later handover commit ends it again.
     server.handover_manager.on_commit(retire_for_handover);
     let database = hub_database(&config);
