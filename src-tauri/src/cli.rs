@@ -26,6 +26,12 @@ pub mod supervisor_request;
 pub mod theme;
 pub mod why;
 
+pub const MCP_SUBCOMMAND: &str = "mcp";
+
+pub fn run_mcp_cli(args: &[String]) -> i32 {
+    crate::mcp::stdio::run_mcp_stdio_cli(args)
+}
+
 pub use billing::AccountCliError;
 pub use direct_trust::{
     parse_direct_trust_cli, run_direct_trust_cli, DirectTrustCliCommand, DIRECT_TRUST_USAGE,
