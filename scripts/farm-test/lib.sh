@@ -109,7 +109,13 @@ ensure_zig() {
     mkdir -p "$dir"
     if [ "$(os)" = windows ]; then
       curl -sSLo /tmp/zig.zip "https://ziglang.org/download/$v/zig-$key-$v.zip"
-      unzip -q -o /tmp/zig.zip -d /tmp/zig-x && mv /tmp/zig-x/*/* "$dir/"
+      # Current windows-latest images ship no unzip; Python's zipfile is always there.
+      if command -v unzip >/dev/null; then
+        unzip -q -o /tmp/zig.zip -d /tmp/zig-x
+      else
+        python -m zipfile -e /tmp/zig.zip /tmp/zig-x
+      fi
+      mv /tmp/zig-x/*/* "$dir/"
     else
       curl -sSL "https://ziglang.org/download/$v/zig-$key-$v.tar.xz" | tar -xJ -C "$dir" --strip-components=1
     fi
@@ -137,6 +143,44 @@ ensure_ferryx_linux_deps() {
     b=$(basename "$d")
     [ -e "/usr/include/$b" ] || as_root ln -s "$d" "/usr/include/$b"
   done
+}
+
+# meson + ninja build the bundled libwebrtc-audio-processing (ferryx-rd-render feature
+# `voice-processing`, meson >= 0.63); rust-objcopy comes from the llvm-tools component that
+# rust-toolchain.toml lists. Linux: apt, macOS: Homebrew, Windows: pip plus the MSVC environment.
+ensure_voice_build_tools() {
+  if [ "$(os)" = windows ]; then ensure_msvc_env; fi
+  command -v meson >/dev/null && command -v ninja >/dev/null && return 0
+  case "$(os)" in
+    linux) apt_install meson ninja-build;;
+    macos) brew install meson ninja >/dev/null;;
+    windows) python -m pip install --quiet meson ninja;;
+  esac
+  meson --version && ninja --version
+}
+
+# MSVC targets: meson has to find cl.exe, or it compiles the bundled C++ with whatever MinGW gcc
+# is on PATH and the MSVC link cannot use the result. Imports the vcvars64 environment; under
+# GitHub Actions also into $GITHUB_ENV so later steps keep it.
+ensure_msvc_env() {
+  command -v cl.exe >/dev/null && return 0
+  local vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" vs bat name value
+  vs=$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+    -property installationPath | tr -d '\r')
+  [ -n "$vs" ] || { echo "ensure_msvc_env: no Visual Studio C++ build tools found" >&2; return 1; }
+  bat="$(mktemp -d)/msvc-env.bat"
+  printf '@call "%s\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul || exit /b 1\r\n@set\r\n' "$vs" >"$bat"
+  while IFS='=' read -r name value; do
+    case "$name" in
+      Path|PATH) name=PATH; export PATH="$(cygpath -u -p "$value")";;
+      INCLUDE|LIB|LIBPATH|VCINSTALLDIR|VCToolsInstallDir|VSINSTALLDIR|WindowsSdkDir|WindowsSDKVersion|UniversalCRTSdkDir|UCRTVersion)
+        export "$name=$value";;
+      *) continue;;
+    esac
+    if [ -n "${GITHUB_ENV:-}" ]; then printf '%s=%s\n' "$name" "$value" >>"$GITHUB_ENV"; fi
+  done < <(cmd //c "$(cygpath -w "$bat")" | tr -d '\r')
+  command -v cl.exe >/dev/null || { echo "ensure_msvc_env: cl.exe is still not on PATH" >&2; return 1; }
+  echo "MSVC environment: $vs"
 }
 
 # Shared S3 compilation cache. Activates only when SCCACHE_ENDPOINT and AWS credentials are set.

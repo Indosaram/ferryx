@@ -24,6 +24,8 @@ use cpal::{
 };
 #[cfg(feature = "cpal-output")]
 use rubato::{FastFixedIn, PolynomialDegree, Resampler};
+#[cfg(feature = "voice-processing")]
+use std::{ptr::null_mut, sync::atomic::AtomicPtr};
 use thiserror::Error;
 
 /// Wire PCM sample rate (little-endian f32 stereo).
@@ -76,6 +78,9 @@ struct Ring {
     dropped_samples: AtomicU64,
     /// Serialises producers only; the consumer never touches it.
     producer: Mutex<()>,
+    /// Far-end tap handed to whichever renderer plays this queue.
+    #[cfg(feature = "voice-processing")]
+    tap: TapSlot,
 }
 
 impl Default for AudioQueue {
@@ -92,6 +97,8 @@ impl Default for AudioQueue {
                 underrun_samples: AtomicU64::new(0),
                 dropped_samples: AtomicU64::new(0),
                 producer: Mutex::new(()),
+                #[cfg(feature = "voice-processing")]
+                tap: TapSlot::default(),
             }),
         }
     }
@@ -297,6 +304,172 @@ impl AudioQueue {
     }
 }
 
+/// Far-end tap ring: mono samples at the output rate (~680 ms at 48 kHz).
+#[cfg(feature = "voice-processing")]
+const TAP_RING_SAMPLES: usize = 1 << 15;
+
+/// State the renderer holding the tap shares with the tap's reader.
+#[cfg(feature = "voice-processing")]
+#[derive(Debug, Default)]
+struct TapShared {
+    /// Bumped by every renderer (output stream) that takes the tap.
+    generation: AtomicU32,
+    /// Output rate of that renderer, stored before `generation` is bumped.
+    sample_rate: AtomicU32,
+    /// Device callback-to-playback latency in microseconds; 0 = unknown.
+    playback_latency_us: AtomicU32,
+    /// Rendered samples lost because the reader fell behind.
+    dropped_samples: AtomicU64,
+}
+
+#[cfg(feature = "voice-processing")]
+#[derive(Debug)]
+struct TapProducer {
+    producer: rtrb::Producer<f32>,
+    shared: Arc<TapShared>,
+}
+
+/// Hand-over slots between the tap's reader and the renderer. The renderer
+/// takes `pending` and parks every tap it lets go of in `retired`, so the
+/// real-time thread never frees memory; the next attach (or the queue's drop)
+/// frees both.
+#[cfg(feature = "voice-processing")]
+#[derive(Debug, Default)]
+struct TapSlot {
+    pending: AtomicPtr<TapProducer>,
+    retired: AtomicPtr<TapProducer>,
+}
+
+#[cfg(feature = "voice-processing")]
+impl TapSlot {
+    fn take(slot: &AtomicPtr<TapProducer>) -> Option<Box<TapProducer>> {
+        let raw = slot.swap(null_mut(), Ordering::AcqRel);
+        // SAFETY: the slots only ever hold pointers from `Box::into_raw`, and
+        // the swap made this caller their only owner.
+        (!raw.is_null()).then(|| unsafe { Box::from_raw(raw) })
+    }
+
+    /// Store `tap` in an empty slot, or give it back if the slot is occupied.
+    fn park(slot: &AtomicPtr<TapProducer>, tap: Box<TapProducer>) -> Result<(), Box<TapProducer>> {
+        let raw = Box::into_raw(tap);
+        slot.compare_exchange(null_mut(), raw, Ordering::AcqRel, Ordering::Relaxed)
+            .map(|_| ())
+            // SAFETY: the exchange failed, so `raw` was never published.
+            .map_err(|_| unsafe { Box::from_raw(raw) })
+    }
+}
+
+#[cfg(feature = "voice-processing")]
+impl Drop for TapSlot {
+    fn drop(&mut self) {
+        drop(Self::take(&self.pending));
+        drop(Self::take(&self.retired));
+    }
+}
+
+/// What [`FarEndTap::read`] found.
+#[cfg(feature = "voice-processing")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TapRead {
+    /// Samples of the current output stream, possibly none, were appended.
+    Samples,
+    /// Another output stream (a device switch) feeds the tap from now on, at
+    /// `sample_rate`; whatever the previous stream left queued was discarded.
+    StreamChanged { sample_rate: u32 },
+}
+
+/// Reader half of the far-end tap: what the renderer of an [`AudioQueue`]
+/// played, after volume and mute, downmixed to mono at the output rate,
+/// silence included.
+#[cfg(feature = "voice-processing")]
+#[derive(Debug)]
+pub(crate) struct FarEndTap {
+    consumer: rtrb::Consumer<f32>,
+    shared: Arc<TapShared>,
+    generation: u32,
+}
+
+#[cfg(feature = "voice-processing")]
+impl FarEndTap {
+    /// Append everything played since the last read to `out`.
+    pub(crate) fn read(&mut self, out: &mut Vec<f32>) -> TapRead {
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        if generation != self.generation {
+            // Everything the previous stream pushed happened before the new
+            // one bumped the generation, so it is all queued now.
+            self.discard_queued();
+            self.generation = generation;
+            return TapRead::StreamChanged {
+                sample_rate: self.shared.sample_rate.load(Ordering::Relaxed),
+            };
+        }
+        let available = self.consumer.slots();
+        if available > 0 {
+            let start = out.len();
+            let chunk = self
+                .consumer
+                .read_chunk(available)
+                .expect("the only consumer can read every slot slots() reported");
+            let (first, second) = chunk.as_slices();
+            out.extend_from_slice(first);
+            out.extend_from_slice(second);
+            chunk.commit_all();
+            if self.shared.generation.load(Ordering::Acquire) != generation {
+                // A new stream took over while reading: these samples may
+                // be its own, at another rate. The next read reports it.
+                out.truncate(start);
+            }
+        }
+        TapRead::Samples
+    }
+
+    /// Latest callback-to-playback latency of the output device, if known.
+    pub(crate) fn playback_latency(&self) -> Option<Duration> {
+        let micros = self.shared.playback_latency_us.load(Ordering::Relaxed);
+        (micros > 0).then(|| Duration::from_micros(u64::from(micros)))
+    }
+
+    pub(crate) fn dropped_samples(&self) -> u64 {
+        self.shared.dropped_samples.load(Ordering::Relaxed)
+    }
+
+    fn discard_queued(&mut self) {
+        let queued = self.consumer.slots();
+        if queued > 0 {
+            self.consumer
+                .read_chunk(queued)
+                .expect("the only consumer can read every slot slots() reported")
+                .commit_all();
+        }
+    }
+}
+
+#[cfg(feature = "voice-processing")]
+impl AudioQueue {
+    /// Attach a new far-end tap, replacing any earlier one. The renderer that
+    /// plays this queue, now or after an output device switch, feeds it.
+    pub(crate) fn attach_far_end_tap(&self) -> FarEndTap {
+        let slot = &self.inner.tap;
+        drop(TapSlot::take(&slot.retired));
+        let (producer, consumer) = rtrb::RingBuffer::new(TAP_RING_SAMPLES);
+        let shared = Arc::new(TapShared::default());
+        let tap = Box::new(TapProducer {
+            producer,
+            shared: shared.clone(),
+        });
+        let previous = slot.pending.swap(Box::into_raw(tap), Ordering::AcqRel);
+        if !previous.is_null() {
+            // SAFETY: a tap no renderer took yet; the swap transferred it here.
+            drop(unsafe { Box::from_raw(previous) });
+        }
+        FarEndTap {
+            consumer,
+            shared,
+            generation: 0,
+        }
+    }
+}
+
 /// Per-render accounting returned by [`AudioRenderer::render`].
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct RenderStats {
@@ -328,6 +501,11 @@ pub struct AudioRenderer {
     primed: bool,
     smoothed_occupancy: f64,
     adjustment: f64,
+    #[cfg(feature = "voice-processing")]
+    output_sample_rate: u32,
+    /// The far-end tap while this renderer feeds it.
+    #[cfg(feature = "voice-processing")]
+    tap: Option<Box<TapProducer>>,
 }
 
 impl AudioRenderer {
@@ -345,6 +523,10 @@ impl AudioRenderer {
             primed: false,
             smoothed_occupancy: 0.0,
             adjustment: 0.0,
+            #[cfg(feature = "voice-processing")]
+            output_sample_rate,
+            #[cfg(feature = "voice-processing")]
+            tap: None,
         }
     }
 
@@ -402,6 +584,8 @@ impl AudioRenderer {
     /// Fill `output` (interleaved, `output_channels` wide; a trailing partial
     /// frame is zeroed) and report consumption.
     pub fn render(&mut self, output: &mut [f32]) -> RenderStats {
+        #[cfg(feature = "voice-processing")]
+        self.poll_tap();
         self.update_drift();
         let step = self.nominal_step * (1.0 + self.adjustment);
         let mut consumed = 0usize;
@@ -462,6 +646,8 @@ impl AudioRenderer {
             }
         }
         frames.into_remainder().fill(0.0);
+        #[cfg(feature = "voice-processing")]
+        self.feed_tap(output);
         let underrun_samples = underrun_frames * self.channels;
         self.queue.record_underrun(underrun_samples as u64);
         RenderStats {
@@ -470,6 +656,114 @@ impl AudioRenderer {
             drift_ppm: (self.adjustment * 1e6).round() as i32,
         }
     }
+}
+
+/// The far-end tap side of the renderer. Runs inside the device callback, so
+/// it never locks, allocates or frees.
+#[cfg(feature = "voice-processing")]
+impl AudioRenderer {
+    /// Callback-to-playback latency reported by the device, forwarded to the
+    /// tap as part of the echo canceller's delay hint.
+    pub(crate) fn note_playback_latency(&self, latency: Duration) {
+        if let Some(tap) = &self.tap {
+            tap.shared
+                .playback_latency_us
+                .store(micros_u32(latency), Ordering::Relaxed);
+        }
+    }
+
+    /// Adopt a newly attached tap and let go of one whose reader is gone.
+    fn poll_tap(&mut self) {
+        if self
+            .tap
+            .as_ref()
+            .is_some_and(|tap| tap.producer.is_abandoned())
+            && !self.retire_tap()
+        {
+            return;
+        }
+        if self
+            .queue
+            .inner
+            .tap
+            .pending
+            .load(Ordering::Relaxed)
+            .is_null()
+            || !self.retire_tap()
+        {
+            return;
+        }
+        if let Some(tap) = TapSlot::take(&self.queue.inner.tap.pending) {
+            tap.shared
+                .sample_rate
+                .store(self.output_sample_rate, Ordering::Relaxed);
+            tap.shared.generation.fetch_add(1, Ordering::Release);
+            self.tap = Some(tap);
+        }
+    }
+
+    /// Park the held tap for freeing off this thread; false while the
+    /// parking slot is still occupied (retried on the next callback).
+    fn retire_tap(&mut self) -> bool {
+        let Some(tap) = self.tap.take() else {
+            return true;
+        };
+        match TapSlot::park(&self.queue.inner.tap.retired, tap) {
+            Ok(()) => true,
+            Err(tap) => {
+                self.tap = Some(tap);
+                false
+            }
+        }
+    }
+
+    /// Mirror the frames just written to the device, as mono.
+    fn feed_tap(&mut self, output: &[f32]) {
+        let channels = self.channels;
+        let Some(tap) = self.tap.as_mut() else {
+            return;
+        };
+        let frames = output.len() / channels;
+        let fit = frames.min(tap.producer.slots());
+        if fit < frames {
+            tap.shared
+                .dropped_samples
+                .fetch_add((frames - fit) as u64, Ordering::Relaxed);
+        }
+        if fit == 0 {
+            return;
+        }
+        let speakers = channels.min(2);
+        tap.producer
+            .write_chunk_uninit(fit)
+            .expect("slots() reported room for the chunk")
+            .fill_from_iter(
+                output
+                    .chunks_exact(channels)
+                    .map(|frame| frame[..speakers].iter().sum::<f32>() / speakers as f32),
+            );
+    }
+}
+
+#[cfg(feature = "voice-processing")]
+impl Drop for AudioRenderer {
+    /// Hand a live tap back to the queue, so the stream that replaces this one
+    /// (an output device switch) keeps feeding it.
+    fn drop(&mut self) {
+        if let Some(tap) = self.tap.take() {
+            if !tap.producer.is_abandoned() {
+                if let Err(superseded) = TapSlot::park(&self.queue.inner.tap.pending, tap) {
+                    // A newer tap is already waiting for the next renderer.
+                    drop(superseded);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cpal-output")]
+fn micros_u32(duration: Duration) -> u32 {
+    u32::try_from(duration.as_micros()).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, Error)]
@@ -499,6 +793,9 @@ pub enum AudioError {
     Poisoned,
     #[error("audio device error: {0}")]
     Device(String),
+    #[cfg(feature = "voice-processing")]
+    #[error("voice processing failed: {0}")]
+    VoiceProcessing(String),
 }
 
 /// An enumerated device handle, not a name-based identifier. Keep this handle for
@@ -656,6 +953,8 @@ pub struct AudioOutputStatus {
     pub dropped_samples: u64,
     /// Drift correction currently applied to the resampling ratio, ppm.
     pub drift_correction_ppm: i32,
+    /// Latest device callback-to-playback latency, microseconds (0 = unknown).
+    pub playback_latency_us: u32,
 }
 
 /// Lock-free callback telemetry: everything the real-time callback writes is an
@@ -674,6 +973,7 @@ struct CallbackState {
     output_sample_rate: AtomicU32,
     output_channels: AtomicU32,
     buffer_frames: AtomicU32,
+    playback_latency_us: AtomicU32,
     last_error: Mutex<Option<String>>,
     events: Option<SyncSender<AudioOutputEvent>>,
 }
@@ -694,9 +994,16 @@ impl CallbackState {
             output_sample_rate: AtomicU32::new(0),
             output_channels: AtomicU32::new(0),
             buffer_frames: AtomicU32::new(0),
+            playback_latency_us: AtomicU32::new(0),
             last_error: Mutex::new(None),
             events,
         }
+    }
+
+    #[cfg(feature = "cpal-output")]
+    fn record_playback_latency(&self, latency: Duration) {
+        self.playback_latency_us
+            .store(micros_u32(latency), Ordering::Relaxed);
     }
 
     fn notify(&self, event: AudioOutputEvent) {
@@ -762,6 +1069,7 @@ impl CallbackState {
             queue_occupancy_samples: queue.inner.queued(),
             dropped_samples: queue.dropped_samples(),
             drift_correction_ppm: self.drift_ppm.load(Ordering::Relaxed),
+            playback_latency_us: self.playback_latency_us.load(Ordering::Relaxed),
         }
     }
 }
@@ -784,7 +1092,13 @@ where
     let error_callbacks = callbacks.clone();
     device.build_output_stream(
         config,
-        move |output: &mut [T], _| {
+        move |output: &mut [T], info: &cpal::OutputCallbackInfo| {
+            let timestamp = info.timestamp();
+            if let Some(latency) = timestamp.playback.duration_since(&timestamp.callback) {
+                render_callbacks.record_playback_latency(latency);
+                #[cfg(feature = "voice-processing")]
+                renderer.note_playback_latency(latency);
+            }
             if scratch.len() < output.len() {
                 scratch.resize(output.len(), 0.0);
             }
@@ -1027,6 +1341,8 @@ pub struct AudioInputStatus {
     pub input_channels: u16,
     /// Requested device buffer in frames (0 = device default).
     pub buffer_frames: u32,
+    /// Latest device capture-to-callback latency, microseconds (0 = unknown).
+    pub capture_latency_us: u32,
 }
 
 /// Capture ring length: 200 ms of device audio.
@@ -1054,6 +1370,7 @@ struct InputState {
     input_sample_rate: AtomicU32,
     input_channels: AtomicU32,
     buffer_frames: AtomicU32,
+    capture_latency_us: AtomicU32,
     last_error: Mutex<Option<String>>,
     events: Option<SyncSender<AudioInputEvent>>,
 }
@@ -1102,6 +1419,7 @@ impl InputState {
             input_sample_rate: self.input_sample_rate.load(Ordering::Relaxed),
             input_channels: self.input_channels.load(Ordering::Relaxed) as u16,
             buffer_frames: self.buffer_frames.load(Ordering::Relaxed),
+            capture_latency_us: self.capture_latency_us.load(Ordering::Relaxed),
         }
     }
 }
@@ -1118,6 +1436,12 @@ struct CaptureWriter {
 
 #[cfg(feature = "cpal-output")]
 impl CaptureWriter {
+    fn note_capture_latency(&self, latency: Duration) {
+        self.state
+            .capture_latency_us
+            .store(micros_u32(latency), Ordering::Relaxed);
+    }
+
     fn write(&mut self, data: &[f32]) {
         let state = &self.state;
         state.callback_count.fetch_add(1, Ordering::Relaxed);
@@ -1153,16 +1477,77 @@ impl CaptureWriter {
     }
 }
 
+/// Device-rate mono to 48 kHz conversion (cubic), off the real-time thread.
+/// Used for the microphone and for the echo canceller's far-end reference.
+#[cfg(feature = "cpal-output")]
+pub(crate) struct MonoTo48k {
+    resampler: Option<FastFixedIn<f32>>,
+    /// Device-rate samples not yet converted; callers append to it.
+    pub(crate) pending: Vec<f32>,
+    resampled: Vec<Vec<f32>>,
+}
+
+#[cfg(feature = "cpal-output")]
+impl MonoTo48k {
+    pub(crate) fn new(sample_rate: u32, capacity: usize) -> Result<Self, AudioError> {
+        let rate = sample_rate.max(1);
+        let resampler = if rate == AUDIO_SAMPLE_RATE {
+            None
+        } else {
+            Some(
+                FastFixedIn::new(
+                    f64::from(AUDIO_SAMPLE_RATE) / f64::from(rate),
+                    1.0,
+                    PolynomialDegree::Cubic,
+                    (rate as usize / 100).max(1),
+                    1,
+                )
+                .map_err(|error| AudioError::Device(error.to_string()))?,
+            )
+        };
+        let resampled = resampler
+            .as_ref()
+            .map_or_else(Vec::new, |resampler| resampler.output_buffer_allocate(true));
+        Ok(Self {
+            resampler,
+            pending: Vec::with_capacity(capacity),
+            resampled,
+        })
+    }
+
+    /// Convert every whole resampler chunk of `pending`, handing each run of
+    /// 48 kHz samples to `emit`; a partial chunk waits for more input.
+    pub(crate) fn convert(&mut self, mut emit: impl FnMut(&[f32])) -> Result<(), AudioError> {
+        match &mut self.resampler {
+            None => {
+                emit(&self.pending);
+                self.pending.clear();
+            }
+            Some(resampler) => {
+                let chunk = resampler.input_frames_next();
+                let mut offset = 0;
+                while self.pending.len() - offset >= chunk {
+                    let input = [&self.pending[offset..offset + chunk]];
+                    let (_, produced) = resampler
+                        .process_into_buffer(&input[..], self.resampled.as_mut_slice(), None)
+                        .map_err(|error| AudioError::Device(error.to_string()))?;
+                    emit(&self.resampled[0][..produced]);
+                    offset += chunk;
+                }
+                self.pending.drain(..offset);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Non-real-time half: downmixes device frames to mono, resamples to 48 kHz
 /// when the device runs at another rate, and emits exact 480-sample frames.
 #[cfg(feature = "cpal-output")]
 struct InputFramer {
     consumer: rtrb::Consumer<f32>,
     channels: usize,
-    resampler: Option<FastFixedIn<f32>>,
-    /// Device-rate mono samples not yet resampled.
-    mono: Vec<f32>,
-    resampled: Vec<Vec<f32>>,
+    mono: MonoTo48k,
     frame: [f32; MIC_FRAME_SAMPLES],
     filled: usize,
 }
@@ -1186,7 +1571,7 @@ impl InputFramer {
                 sum += sample;
                 channel += 1;
                 if channel == self.channels {
-                    self.mono.push(sum * scale);
+                    self.mono.pending.push(sum * scale);
                     sum = 0.0;
                     channel = 0;
                 }
@@ -1194,33 +1579,13 @@ impl InputFramer {
             chunk.commit_all();
         }
         let Self {
-            resampler,
             mono,
-            resampled,
             frame,
             filled,
             ..
         } = self;
         let mut delivered = 0;
-        match resampler {
-            None => {
-                delivered += emit_frames(frame, filled, &mono[..], sink);
-                mono.clear();
-            }
-            Some(resampler) => {
-                let chunk = resampler.input_frames_next();
-                let mut offset = 0;
-                while mono.len() - offset >= chunk {
-                    let input = [&mono[offset..offset + chunk]];
-                    let (_, produced) = resampler
-                        .process_into_buffer(&input[..], resampled.as_mut_slice(), None)
-                        .map_err(|error| AudioError::Device(error.to_string()))?;
-                    delivered += emit_frames(frame, filled, &resampled[0][..produced], sink);
-                    offset += chunk;
-                }
-                mono.drain(..offset);
-            }
-        }
+        mono.convert(|samples| delivered += emit_frames(frame, filled, samples, sink))?;
         Ok(delivered)
     }
 }
@@ -1259,23 +1624,7 @@ fn capture_ring(
     let rate = sample_rate.max(1);
     let ring_frames = (rate as usize * CAPTURE_RING_MS / 1000).max(MIC_FRAME_SAMPLES);
     let (producer, consumer) = rtrb::RingBuffer::new(ring_frames * channels);
-    let resampler = if rate == AUDIO_SAMPLE_RATE {
-        None
-    } else {
-        Some(
-            FastFixedIn::new(
-                f64::from(AUDIO_SAMPLE_RATE) / f64::from(rate),
-                1.0,
-                PolynomialDegree::Cubic,
-                (rate as usize / 100).max(1),
-                1,
-            )
-            .map_err(|error| AudioError::Device(error.to_string()))?,
-        )
-    };
-    let resampled = resampler
-        .as_ref()
-        .map_or_else(Vec::new, |resampler| resampler.output_buffer_allocate(true));
+    let mono = MonoTo48k::new(rate, ring_frames)?;
     Ok((
         CaptureWriter {
             producer,
@@ -1286,9 +1635,7 @@ fn capture_ring(
         InputFramer {
             consumer,
             channels,
-            resampler,
-            mono: Vec::with_capacity(ring_frames),
-            resampled,
+            mono,
             frame: [0.0; MIC_FRAME_SAMPLES],
             filled: 0,
         },
@@ -1402,7 +1749,11 @@ where
     let mut scratch = vec![0.0f32; 8192];
     device.build_input_stream(
         config,
-        move |input: &[T], _| {
+        move |input: &[T], info: &cpal::InputCallbackInfo| {
+            let timestamp = info.timestamp();
+            if let Some(latency) = timestamp.callback.duration_since(&timestamp.capture) {
+                writer.note_capture_latency(latency);
+            }
             if scratch.len() < input.len() {
                 scratch.resize(input.len(), 0.0);
             }
@@ -2298,5 +2649,70 @@ mod tests {
             select_input_plan([range(2, 44_100, 44_100, SampleFormat::F32, unknown)]).unwrap();
         assert_eq!((plan.channels, plan.sample_rate), (2, 44_100));
         assert!(select_input_plan([]).is_none());
+    }
+
+    #[cfg(feature = "voice-processing")]
+    #[test]
+    fn far_end_tap_follows_whichever_renderer_holds_it() {
+        let queue = AudioQueue::default();
+        queue.set_volume(0.5).unwrap();
+        let mut tap = queue.attach_far_end_tap();
+        let mut played = Vec::new();
+        let mut first = AudioRenderer::new(queue.clone(), 48_000, 2);
+        queue.push_samples([0.4, 0.4].repeat(480)).unwrap();
+        first.render(&mut [0.0; 960]);
+        assert_eq!(
+            tap.read(&mut played),
+            TapRead::StreamChanged {
+                sample_rate: 48_000
+            }
+        );
+        queue.push_samples([0.4, 0.4].repeat(480)).unwrap();
+        first.render(&mut [0.0; 960]);
+        assert_eq!(tap.read(&mut played), TapRead::Samples);
+        assert_eq!(played.len(), 480);
+        assert!(
+            played.iter().all(|sample| (sample - 0.2).abs() < 1e-6),
+            "the tap carries post-volume mono"
+        );
+
+        // RdAudioPlayer::set_output_device starts the new stream first.
+        let mut second = AudioRenderer::new(queue.clone(), 44_100, 2);
+        second.render(&mut [0.0; 882]);
+        played.clear();
+        assert_eq!(tap.read(&mut played), TapRead::Samples);
+        assert!(played.is_empty(), "only the holder feeds the tap");
+        drop(first);
+        second.render(&mut [0.0; 882]);
+        assert_eq!(
+            tap.read(&mut played),
+            TapRead::StreamChanged {
+                sample_rate: 44_100
+            }
+        );
+        second.render(&mut [0.0; 882]);
+        assert_eq!(tap.read(&mut played), TapRead::Samples);
+        assert_eq!(played.len(), 441, "played silence is tapped too");
+    }
+
+    #[cfg(feature = "voice-processing")]
+    #[test]
+    fn abandoned_far_end_tap_is_freed_off_the_render_thread() {
+        let queue = AudioQueue::default();
+        let mut renderer = renderer(&queue);
+        let tap = queue.attach_far_end_tap();
+        renderer.render(&mut [0.0; 960]);
+        drop(tap);
+        renderer.render(&mut [0.0; 960]);
+        assert!(!queue.inner.tap.retired.load(Ordering::Acquire).is_null());
+        let mut tap = queue.attach_far_end_tap();
+        assert!(queue.inner.tap.retired.load(Ordering::Acquire).is_null());
+        renderer.render(&mut [0.0; 960]);
+        assert_eq!(
+            tap.read(&mut Vec::new()),
+            TapRead::StreamChanged {
+                sample_rate: 48_000
+            }
+        );
     }
 }
