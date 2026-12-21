@@ -298,7 +298,9 @@ impl cp::MoveImport for HubMoveImport {
         let options = || ferryx_hub::checkpoint_import::ImportOptions {
             memory_root: home.join(".omo").join("memory").join("agents"),
             env_file: ferryx_hub::hub_env::env_file_path()
-                .unwrap_or_else(|| home.join(".ferryx/hub/env")),
+                .unwrap_or_else(|| {
+                    ferryx_hub::supervisor_home::supervisor_home_in(&home, &ferryx_hub::supervisor_home::SupervisorId::default()).join("env")
+                }),
             profile_omo_jsonc: None,
             now_ts: crate::hub_runtime::unix_now() as i64,
             write_private: ferryx_hub::checkpoint_import::default_private_writer(),

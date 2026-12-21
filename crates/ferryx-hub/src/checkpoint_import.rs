@@ -105,7 +105,7 @@ pub struct ImportOptions {
     /// `~/.omo/memory/agents`: the repo lands in `<root>/<agent>-<h8>/repo`
     /// ([`memory_agent_dir`]) for the manifest's `memory_agent`.
     pub memory_root: PathBuf,
-    /// Hub env file (`~/.ferryx/hub/env`) the exported keys are merged into, owner-only.
+    /// Hub env file (`env` in the bot's home) the exported keys are merged into, owner-only.
     pub env_file: PathBuf,
     /// The mhc profile `.omo/omo.jsonc` to restore from the checkpoint; `None` keeps the
     /// target's profile untouched.

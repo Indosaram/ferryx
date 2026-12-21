@@ -553,12 +553,8 @@ pub fn default_database_path() -> PathBuf {
     if let Ok(path) = crate::hub_env::var("FERRYX_HUB_DB") {
         return PathBuf::from(path);
     }
-    let home = crate::hub_env::var_os("HOME").or_else(|| crate::hub_env::var_os("USERPROFILE"));
-    match home {
-        Some(home) => PathBuf::from(home)
-            .join(".ferryx")
-            .join("hub")
-            .join("hub.sqlite"),
+    match crate::meta::supervisor::default_state_dir() {
+        Some(dir) => dir.join("hub.sqlite"),
         None => PathBuf::from("ferryx-hub.sqlite"),
     }
 }

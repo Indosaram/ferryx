@@ -486,7 +486,7 @@ pub(crate) mod generation {
     /// QA-named job (`FERRYX_DAEMON_SUPERVISOR_NAME` set) forwards anything; every other job keeps
     /// a plist with no `EnvironmentVariables` at all. Same keys as the Windows watchdog's
     /// `FORWARDED_ENV`. `FERRYX_HUB` travels too: a QA run sets it to `off`, and without it the
-    /// job's daemon opened the user's hub in `~/.ferryx/hub`.
+    /// job's daemon opened the user's hub in their default bot home.
     pub(crate) const QA_JOB_ENV: [&str; 5] = [
         "FERRYX_DATA_DIR",
         "FERRYX_RUNTIME_DIR",

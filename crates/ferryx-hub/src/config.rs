@@ -273,7 +273,7 @@ pub fn normalize_channel_home(raw: &str) -> Option<String> {
     (!channel.is_empty()).then_some(channel)
 }
 
-/// Token from `NAME_FILE`, then `NAME`, then `~/.ferryx/hub/secrets/<name>` for the known
+/// Token from `NAME_FILE`, then `NAME`, then `secrets/<name>` in the default bot's home for the known
 /// gateway files. A `*_FILE` value wins so a secret file is not ignored in favor of an
 /// empty env var. The value itself is never logged.
 pub fn secret_from_env(name: &str) -> Option<String> {
@@ -309,7 +309,7 @@ pub fn secret_from_lookup(
     }
     let file = omon_secret_name(name)?;
     let home = home?;
-    let text = read(&home.join(".ferryx").join("hub").join("secrets").join(file))?;
+    let text = read(&secrets_dir(home).join(file))?;
     let trimmed = text.trim().to_owned();
     if trimmed.is_empty() || !omon_prefix_ok(name, &trimmed) {
         return None;
@@ -361,11 +361,19 @@ pub fn secret_home() -> Option<PathBuf> {
         .or_else(crate::hub_env::home_dir)
 }
 
-/// `<home>/.ferryx/hub/secrets/<file>`: the file [`secret_from_env`] reads for the secret
+/// `secrets/<file>` in the default bot's home under `home`: the file [`secret_from_env`] reads for the secret
 /// `name`. `None` for a name without a secret file.
 pub fn secret_file_path(name: &str, home: &Path) -> Option<PathBuf> {
     let file = omon_secret_name(name)?;
-    Some(home.join(".ferryx").join("hub").join("secrets").join(file))
+    Some(secrets_dir(home).join(file))
+}
+
+fn secrets_dir(home: &Path) -> PathBuf {
+    crate::supervisor_home::supervisor_home_in(
+        home,
+        &crate::supervisor_home::SupervisorId::default(),
+    )
+    .join("secrets")
 }
 
 /// Stores `value` as the hub secret `name` in its secret file ([`secret_file_path`]): the

@@ -83,6 +83,7 @@ pub mod spend_guard;
 pub mod storage;
 pub mod supervisor;
 pub mod supervisor_chat;
+pub mod supervisor_home;
 pub mod sync;
 pub mod table_image;
 pub mod tools;

@@ -75,10 +75,11 @@ pub fn installed_mhc_in(dir: &Path) -> Option<PathBuf> {
     (named("mhc") && named("bun")).then_some(binary)
 }
 
-/// `<home>/.ferryx/hub/runtime/mhc`: where hub setup installs the pinned mhc and bun on demand
-/// (`src-tauri/src/mhc_install.rs`), in the same `<triple>/{mhc,bun}` layout as the bundle.
+/// `runtime/mhc` in the default bot's home ([`crate::supervisor_home::supervisor_home`]): where
+/// hub setup installs the pinned mhc and bun on demand (`src-tauri/src/mhc_install.rs`), in the
+/// same `<triple>/{mhc,bun}` layout as the bundle. One install serves every bot of the machine.
 pub fn installed_mhc_dir() -> Option<PathBuf> {
-    Some(state_dir_from_home()?.join("runtime").join(BUNDLED_MHC_DIR))
+    Some(default_state_dir()?.join("runtime").join(BUNDLED_MHC_DIR))
 }
 
 /// mhc binary for hub turns, in order: `FERRYX_HUB_MHC_BIN`, the mhc bundled next to the running
@@ -190,7 +191,7 @@ pub fn rpc_command() -> Vec<String> {
 /// it is [`mhc_bin`] itself.
 pub fn supervisor_pane_command() -> Vec<String> {
     let binary = mhc_bin();
-    let Some(state_dir) = state_dir_from_home() else {
+    let Some(state_dir) = default_state_dir() else {
         return vec![binary];
     };
     match install_pane_launcher(&state_dir, Path::new(&binary)) {
@@ -246,9 +247,9 @@ pub fn pane_launcher_script(binary: &Path, bun_dir: &Path, windows: bool) -> Str
     }
 }
 
-pub fn state_dir_from_home() -> Option<PathBuf> {
-    let home = crate::hub_env::var_os("HOME").or_else(|| crate::hub_env::var_os("USERPROFILE"))?;
-    Some(Path::new(&home).join(".ferryx").join("hub"))
+/// The hub directory of bot `default`, which callers resolve until a machine hosts another bot.
+pub fn default_state_dir() -> Option<PathBuf> {
+    crate::supervisor_home::supervisor_home(&crate::supervisor_home::SupervisorId::default())
 }
 
 /// `launchctl` wrapper for RPC children that refuses to restart the retired gateway.

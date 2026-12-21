@@ -55,7 +55,6 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::catalog::STATE_DIR;
 use super::provider::{ExecResult, SandboxError, SandboxProvider};
 use super::slots::{SlotError, SlotLease, IDENTITY_FILE};
 use crate::ssh::direct::quote_posix;
@@ -98,8 +97,7 @@ pub fn exit_code_for_error_code(code: &str) -> i32 {
 
 /// Where the Mac keeps its account session token.
 pub fn account_session_token_path(home: &Path) -> PathBuf {
-    home.join(STATE_DIR)
-        .join("hub")
+    ferryx_hub::supervisor_home::supervisor_home_in(home, &ferryx_hub::supervisor_home::SupervisorId::default())
         .join("secrets")
         .join(ACCOUNT_SESSION_TOKEN_FILE)
 }
