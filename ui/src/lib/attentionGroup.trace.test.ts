@@ -279,6 +279,12 @@ describe("attention group trace", () => {
     expect(withAttention(undefined, entry)).toBeUndefined();
     expect(groupOf({ attention: entry })).toBe("seen");
     expect(groupOf({ ...local("done", { seen: true, source: undefined }), attention: entry })).toBe("seen");
+
+    const ref = `local:${BACKEND}`;
+    applySessionStatusEvent({ type: "panel.session", sessionRef: ref, session: fleetSession("local", frame) } as never);
+    recordOptimisticAck(ref, "ep-2");
+    const acked = attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND];
+    expect(groupOf({ ...local("working", { seen: false, source: undefined }), attention: acked })).toBe("seen");
   });
 
   it("lets fresh local work beat a stale failure and a remote read clear local waiting", () => {

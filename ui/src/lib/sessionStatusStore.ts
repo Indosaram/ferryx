@@ -75,7 +75,11 @@ function createStore(source: SessionStatusSource = {}) {
       const acked = effectiveGroup !== "working"
         && isAcked(session.sessionRef, session.episodeId, session.pendingPrompt?.promptId);
       const group = acked ? "seen" : effectiveGroup;
-      if (group === groupOf(session)) return session;
+      // An acknowledged completion is marked seen even when the group was already seen (the
+      // supervisor handles it), so a later turn on the pane cannot draw it as unread again.
+      const ackedCompletion = acked && session.completedAtMs != null
+        && (session.lastSeenAtMs ?? 0) < session.completedAtMs;
+      if (group === groupOf(session) && !ackedCompletion) return session;
       return {
         ...session,
         ...(acked && session.completedAtMs != null

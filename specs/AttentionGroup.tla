@@ -69,7 +69,7 @@ DeriveOf(s, isAcked) ==
     LET eff == IF s.lease = "expired" /\ s.group \in {"working", "needsYou"} THEN "seen" ELSE s.group
         ack == isAcked /\ eff # "working"
         g == IF ack THEN "seen" ELSE eff
-    IN  IF g = s.group THEN s
+    IN  IF g = s.group /\ ~(ack /\ s.compl = "unseen") THEN s
         ELSE [s EXCEPT !.group = g,
                        !.read = IF ack \/ g = "seen" THEN TRUE ELSE @,
                        !.compl = IF ack /\ @ = "unseen" THEN "seen" ELSE @]
