@@ -19820,27 +19820,22 @@ mod tests {
         assert_eq!(snapshot["isSnapshot"], true);
     }
 
-    /// Agent reports through the real ingress (`resolve_agent_state_report`, then the hub) mixed
-    /// with the daemon's own releases and sightings, recorded for `specs/AgentStateTrace.tla`.
+    /// Agent reports through the real ingress (`ingest_agent_state_report`, which resolves them
+    /// with `resolve_agent_state_report` and publishes them on the hub) mixed with the daemon's own
+    /// releases and sightings. The records are the hub's own decisions, for
+    /// `specs/AgentStateTrace.tla`.
     #[tokio::test]
     async fn trace_export_agent_state_ingress() {
-        use ferryx_core::protocol_kernels::{agent_state_trace_record, AgentStateInput as Input};
         const ID: &str = "trace-ingress";
-
         let server = Arc::new(DaemonServer::new());
         let states = Arc::clone(&server.agent_states);
         let sessions = server.session_service.clone();
         let epoch = crate::scoped_contracts::Epoch(server.epoch);
-        let mut lines = Vec::new();
-        let record = |lines: &mut Vec<String>, input: Input, incoming: Option<&AgentState>| {
-            let after = states.current(ID).map(|state| state.activity());
-            lines.push(agent_state_trace_record(
-                lines.len() as u64 + 1,
-                input,
-                incoming.map(AgentState::activity).as_ref(),
-                None,
-                after.as_ref(),
-            ));
+        let mut lines: Vec<String> = Vec::new();
+        let step = |lines: &mut Vec<String>| {
+            let records = states.take_trace_records(lines.len() as u64 + 1);
+            assert_eq!(records.len(), 1, "one kernel decision per publication");
+            lines.extend(records);
         };
 
         assert_eq!(
@@ -19855,35 +19850,20 @@ mod tests {
                 r#"{{"type":"agentState","sessionId":"{ID}","state":"{word}","agent":"omo"}}"#
             ))
             .expect("an admitted report");
-            let (_, resolved) = server
-                .resolve_agent_state_report(
-                    &sessions,
-                    epoch,
-                    report.clone(),
-                    crate::daemon::protocol::AgentStateOrigin::Agent,
-                    None,
-                )
-                .await
-                .expect("a local pane's report resolves");
             server
                 .ingest_agent_state_report(&states, &sessions, epoch, report, None)
                 .await;
-            record(&mut lines, Input::Report, Some(&resolved));
-            assert_eq!(states.current(ID).as_ref(), Some(&resolved));
+            step(&mut lines);
+            assert_eq!(states.current(ID).map(|state| state.state), Some(word.to_string()));
             if release {
                 states.release_foreground(ID);
-                record(&mut lines, Input::ForegroundRelease, None);
+                step(&mut lines);
                 states.observe_foreground_agent(ID, Some("omo"), false);
-                let observed = Input::ForegroundObserved {
-                    sighted: true,
-                    other_agent: false,
-                    replaced: false,
-                };
-                record(&mut lines, observed, None);
+                step(&mut lines);
             }
         }
         states.release_manual(ID);
-        record(&mut lines, Input::ManualReset, None);
+        step(&mut lines);
 
         let current = states.current(ID).expect("retained state");
         assert_eq!(

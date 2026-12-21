@@ -235,6 +235,34 @@ impl AgentStateOrigin {
         matches!(self, AgentStateOrigin::Agent | AgentStateOrigin::Protocol)
     }
 
+    /// Whether the daemon itself ended the session's activity (a manual reset or a process
+    /// release), so a turn still in flight was interrupted rather than finished.
+    pub fn interrupts_turn(&self) -> bool {
+        matches!(
+            self,
+            AgentStateOrigin::ManualReset | AgentStateOrigin::ProcessReleased
+        )
+    }
+
+    /// Whether a frame of this origin settles which agent runs in the pane. The daemon's process
+    /// walk (a sighting, a release that keeps the agent that just exited, a provider session read
+    /// from the agent's own process) and the agent's own report are proof; an OSC 7501 `app` is
+    /// whatever string the program chose and a manual reset says nothing about the program. An
+    /// engine name (`engine_owned`) is the hosted agent's container, so only a fresh sighting of
+    /// the engine process itself settles it.
+    pub fn settles_identity(&self, engine_owned: bool) -> bool {
+        if engine_owned {
+            return *self == AgentStateOrigin::ProcessObserved;
+        }
+        match self {
+            AgentStateOrigin::ProcessObserved
+            | AgentStateOrigin::ProcessReleased
+            | AgentStateOrigin::ProcessDiscovered
+            | AgentStateOrigin::Agent => true,
+            AgentStateOrigin::Protocol | AgentStateOrigin::ManualReset => false,
+        }
+    }
+
     /// Whether a frame of this origin claims the session's activity, which suppresses screen
     /// inference on the consumer: the agent's own report (for as long as it lives) and a process
     /// release (the exited agent's screen must not resurrect its activity), and a protocol report.
@@ -280,9 +308,14 @@ impl AgentStateWord {
         }
     }
 
-    /// Reads a retained word, tolerating the case and whitespace a foreign producer may have left.
+    /// Reads a retained or presented word, tolerating the case and whitespace a foreign producer
+    /// may have left and the presentation words (`waiting` is blocked, `done` is idle).
     pub fn parse(word: &str) -> Option<Self> {
-        Self::admit(word.trim().to_ascii_lowercase().as_str())
+        match word.trim().to_ascii_lowercase().as_str() {
+            "waiting" => Some(AgentStateWord::Blocked),
+            "done" => Some(AgentStateWord::Idle),
+            word => Self::admit(word),
+        }
     }
 }
 
@@ -473,11 +506,13 @@ pub fn resolve_agent_state(
             }
         }
         AgentStateInput::ManualReset => idle(Origin::ManualReset),
+        // Only the release's own exact word counts as already released: a predecessor frame that
+        // spells it otherwise is re-released, so the session is left in the canonical form.
         AgentStateInput::RemoteRelease => match previous {
             None => AgentStateEffect::Ignore,
             Some(previous)
                 if previous.origin == Origin::ProcessReleased
-                    && previous.word_is(AgentStateWord::Idle) =>
+                    && previous.word == AgentStateWord::Idle.as_str() =>
             {
                 AgentStateEffect::Ignore
             }
@@ -561,13 +596,13 @@ impl TraceInput {
 }
 
 /// One NDJSON record of `specs/AgentStateTrace.tla`: the input, the incoming frame (if any), the
-/// effect (`None` when the recorder cannot see it, written as `*`) and the activity retained
-/// after it (`None` for a session with no state).
+/// effect [`resolve_agent_state`] chose and the activity retained after it (`None` for a session
+/// with no state).
 pub fn agent_state_trace_record(
     step: u64,
     input: AgentStateInput,
     incoming: Option<&AgentActivity>,
-    effect: Option<&AgentStateEffect>,
+    effect: &AgentStateEffect,
     after: Option<&AgentActivity>,
 ) -> String {
     let fields = match input {
@@ -613,12 +648,11 @@ pub fn agent_state_trace_record(
         Some(ProgramReportState::Idle) => "idle",
     };
     let effect = match effect {
-        None => "*",
-        Some(AgentStateEffect::Ignore) => "ignore",
-        Some(AgentStateEffect::PublishIncoming { baseline: true }) => "baseline",
-        Some(AgentStateEffect::PublishIncoming { baseline: false }) => "incoming",
-        Some(AgentStateEffect::Relabel { .. }) => "relabel",
-        Some(AgentStateEffect::Replace(_)) => "replace",
+        AgentStateEffect::Ignore => "ignore",
+        AgentStateEffect::PublishIncoming { baseline: true } => "baseline",
+        AgentStateEffect::PublishIncoming { baseline: false } => "incoming",
+        AgentStateEffect::Relabel { .. } => "relabel",
+        AgentStateEffect::Replace(_) => "replace",
     };
     format!(
         "{{\"step\":{step},\"event\":\"{}\",\"snapshot\":{},\"unchanged\":{},\"report\":\"{report}\",\"rkind\":\"{}\",\"sighted\":{},\"other\":{},\"replaced\":{},\"live\":{},{},\"effect\":\"{effect}\",\"present\":{},{}}}",
@@ -899,6 +933,55 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exact_released_word_skips_a_remote_release() {
+        let exact = activity("idle", AgentStateOrigin::ProcessReleased);
+        assert_eq!(
+            resolve_agent_state(Some(&exact), AgentStateInput::RemoteRelease),
+            AgentStateEffect::Ignore
+        );
+        let foreign = activity("IDLE", AgentStateOrigin::ProcessReleased);
+        assert_eq!(
+            resolve_agent_state(Some(&foreign), AgentStateInput::RemoteRelease)
+                .apply(Some(&foreign), None),
+            Some(exact)
+        );
+    }
+
+    #[test]
+    fn origins_that_interrupt_and_settle_identity() {
+        let interrupting: Vec<_> = ALL_ORIGINS
+            .into_iter()
+            .filter(AgentStateOrigin::interrupts_turn)
+            .collect();
+        assert_eq!(
+            interrupting,
+            [AgentStateOrigin::ProcessReleased, AgentStateOrigin::ManualReset]
+        );
+        for origin in ALL_ORIGINS {
+            assert_eq!(
+                origin.settles_identity(true),
+                origin == AgentStateOrigin::ProcessObserved
+            );
+            assert_eq!(
+                origin.settles_identity(false),
+                !matches!(
+                    origin,
+                    AgentStateOrigin::Protocol | AgentStateOrigin::ManualReset
+                )
+            );
+        }
+    }
+
+    const ALL_ORIGINS: [AgentStateOrigin; 6] = [
+        AgentStateOrigin::Agent,
+        AgentStateOrigin::ProcessReleased,
+        AgentStateOrigin::ProcessObserved,
+        AgentStateOrigin::ProcessDiscovered,
+        AgentStateOrigin::ManualReset,
+        AgentStateOrigin::Protocol,
+    ];
+
+    #[test]
     fn discovery_names_the_session_and_keeps_a_manual_reset() {
         let discovered = AgentStateInput::Discovered {
             holds_live_provider: false,
@@ -933,6 +1016,8 @@ mod tests {
             AgentStateWord::parse(" Working "),
             Some(AgentStateWord::Working)
         );
+        assert_eq!(AgentStateWord::parse("waiting"), Some(AgentStateWord::Blocked));
+        assert_eq!(AgentStateWord::parse(" Done"), Some(AgentStateWord::Idle));
         assert_eq!(sanitize_activity_state(" Blocked "), Some("waiting"));
         assert_eq!(sanitize_activity_state("idle"), None);
     }

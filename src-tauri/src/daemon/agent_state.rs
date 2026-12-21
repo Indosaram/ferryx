@@ -50,7 +50,7 @@ impl AgentState {
         }
     }
 
-    pub(crate) fn activity(&self) -> AgentActivity {
+    fn activity(&self) -> AgentActivity {
         AgentActivity {
             word: self.state.clone(),
             origin: self.origin,
@@ -70,23 +70,20 @@ impl AgentState {
     }
 }
 
-/// Runs one input through the precedence kernel (`ferryx_core::protocol_kernels`) and returns
-/// what it does and the activity it leaves, or `None` when it changes nothing.
-fn decide(
-    previous: Option<&AgentState>,
+/// Every kernel decision a hub made, as `specs/AgentStateTrace.tla` records, for trace export.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct AgentStateDecision {
     input: AgentStateInput,
-    incoming: Option<&AgentState>,
-) -> Option<(AgentStateEffect, AgentActivity)> {
-    let previous = previous.map(AgentState::activity);
-    let effect = resolve_agent_state(previous.as_ref(), input);
-    if effect == AgentStateEffect::Ignore {
-        return None;
-    }
-    let activity = effect.apply(
-        previous.as_ref(),
-        incoming.map(AgentState::activity).as_ref(),
-    )?;
-    Some((effect, activity))
+    incoming: Option<AgentActivity>,
+    effect: AgentStateEffect,
+    after: Option<AgentActivity>,
+}
+
+/// Whether a session's state word says its agent is mid-turn.
+pub(crate) fn is_working(word: &str) -> bool {
+    ferryx_core::protocol_kernels::AgentStateWord::parse(word)
+        == Some(ferryx_core::protocol_kernels::AgentStateWord::Working)
 }
 
 /// The kernel's view of an OSC 7501 summary; `None` once its records are cleared.
@@ -145,6 +142,8 @@ pub(crate) struct AgentStateHub {
     /// `retained` is held, so a broadcast always carries the action current at its state.
     last_actions: Mutex<HashMap<String, String>>,
     tx: broadcast::Sender<AgentStateUpdate>,
+    #[cfg(test)]
+    decisions: Mutex<Vec<AgentStateDecision>>,
 }
 
 impl Default for AgentStateHub {
@@ -160,7 +159,53 @@ impl AgentStateHub {
             protocol_revisions: Mutex::new(HashMap::new()),
             last_actions: Mutex::new(HashMap::new()),
             tx: broadcast::channel(capacity).0,
+            #[cfg(test)]
+            decisions: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Runs one input through the precedence kernel (`ferryx_core::protocol_kernels`) and returns
+    /// what it does and the activity it leaves, or `None` when it changes nothing.
+    fn decide(
+        &self,
+        previous: Option<&AgentState>,
+        input: AgentStateInput,
+        incoming: Option<&AgentState>,
+    ) -> Option<(AgentStateEffect, AgentActivity)> {
+        let previous = previous.map(AgentState::activity);
+        let incoming = incoming.map(AgentState::activity);
+        let effect = resolve_agent_state(previous.as_ref(), input);
+        let after = effect.apply(previous.as_ref(), incoming.as_ref());
+        #[cfg(test)]
+        self.decisions.lock().push(AgentStateDecision {
+            input,
+            incoming: incoming.clone(),
+            effect: effect.clone(),
+            after: after.clone(),
+        });
+        if effect == AgentStateEffect::Ignore {
+            return None;
+        }
+        Some((effect, after?))
+    }
+
+    /// The decisions made since the last call, as `specs/AgentStateTrace.tla` records numbered
+    /// from `first_step`.
+    #[cfg(test)]
+    pub(crate) fn take_trace_records(&self, first_step: u64) -> Vec<String> {
+        std::mem::take(&mut *self.decisions.lock())
+            .into_iter()
+            .zip(first_step..)
+            .map(|(decision, step)| {
+                ferryx_core::protocol_kernels::agent_state_trace_record(
+                    step,
+                    decision.input,
+                    decision.incoming.as_ref(),
+                    &decision.effect,
+                    decision.after.as_ref(),
+                )
+            })
+            .collect()
     }
 
     /// Sends one update with the session's current last action. Callers hold `retained`.
@@ -187,7 +232,7 @@ impl AgentStateHub {
         let mut retained = self.retained.lock();
         self.note_last_action_locked(&state.session_id, last_action);
         let previous = retained.get(&state.session_id);
-        let Some((_, activity)) = decide(previous, AgentStateInput::Report, Some(&state)) else {
+        let Some((_, activity)) = self.decide(previous, AgentStateInput::Report, Some(&state)) else {
             return;
         };
         let state = state.with_activity(activity);
@@ -270,7 +315,7 @@ impl AgentStateHub {
         let input = AgentStateInput::Discovered {
             holds_live_provider: holds_live_provider(previous, baseline),
         };
-        let Some((_, activity)) = decide(previous, input, Some(&state)) else {
+        let Some((_, activity)) = self.decide(previous, input, Some(&state)) else {
             return false;
         };
         if let Some(previous) = previous {
@@ -312,7 +357,7 @@ impl AgentStateHub {
         }
         let previous = retained.get(session_id);
         let report = program_report(summary);
-        let Some((_, activity)) = decide(previous, AgentStateInput::Protocol(report), None) else {
+        let Some((_, activity)) = self.decide(previous, AgentStateInput::Protocol(report), None) else {
             return false;
         };
         // A report names its own program and question; a clear hands the session back to screen
@@ -340,7 +385,7 @@ impl AgentStateHub {
     pub(crate) fn release_manual(&self, session_id: &str) {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
-        let Some((_, activity)) = decide(previous.as_ref(), AgentStateInput::ManualReset, None)
+        let Some((_, activity)) = self.decide(previous.as_ref(), AgentStateInput::ManualReset, None)
         else {
             return;
         };
@@ -363,7 +408,7 @@ impl AgentStateHub {
         let Some(previous) = retained.get(session_id).cloned() else {
             return;
         };
-        let Some((_, activity)) = decide(Some(&previous), AgentStateInput::RemoteRelease, None)
+        let Some((_, activity)) = self.decide(Some(&previous), AgentStateInput::RemoteRelease, None)
         else {
             return;
         };
@@ -391,7 +436,7 @@ impl AgentStateHub {
         // finished its turn: a finished or stopped turn reports `idle` first. The kernel carries
         // that killed or crashed agent's telemetry as `Error` on the released frame.
         let Some((_, activity)) =
-            decide(previous.as_ref(), AgentStateInput::ForegroundRelease, None)
+            self.decide(previous.as_ref(), AgentStateInput::ForegroundRelease, None)
         else {
             return;
         };
@@ -447,7 +492,7 @@ impl AgentStateHub {
             other_agent,
             replaced,
         };
-        let Some((effect, activity)) = decide(previous.as_ref(), input, None) else {
+        let Some((effect, activity)) = self.decide(previous.as_ref(), input, None) else {
             return;
         };
         let state = match (effect, previous) {
@@ -483,7 +528,7 @@ impl AgentStateHub {
             is_snapshot,
             unchanged: previous == Some(&state),
         };
-        let Some((effect, activity)) = decide(previous, input, Some(&state)) else {
+        let Some((effect, activity)) = self.decide(previous, input, Some(&state)) else {
             return false;
         };
         let baseline = effect == AgentStateEffect::PublishIncoming { baseline: true };
@@ -1569,65 +1614,45 @@ mod tests {
         std::fs::write(dir.join(name), content).expect("write ndjson trace");
     }
 
-    /// Drives every producer through the hub's real publication methods and records the state
-    /// each one leaves, so TLC checks the daemon (not a copy of its rules) against the model.
+    #[test]
+    fn a_remote_release_re_releases_a_predecessors_differently_spelled_release() {
+        let hub = AgentStateHub::new(8);
+        hub.publish_legacy(
+            AgentState {
+                origin: AgentStateOrigin::ProcessReleased,
+                ..state("s1", "IDLE")
+            },
+            false,
+        );
+        let mut subscription = hub.subscribe("s1");
+        hub.release_remote("s1");
+        let update = subscription.receiver.try_recv().expect("a re-release broadcast");
+        assert_eq!(update.state.state, "idle");
+        assert_eq!(update.state.origin, AgentStateOrigin::ProcessReleased);
+        hub.release_remote("s1");
+        assert!(matches!(
+            subscription.receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// Drives every producer through the hub's real publication methods. The records are the
+    /// decisions the hub itself made (input, effect, resulting state), so TLC checks the daemon,
+    /// not a copy of its rules, against the model.
     #[test]
     fn trace_export_agent_state_hub() {
-        use ferryx_core::protocol_kernels::{agent_state_trace_record, AgentStateInput as Input};
         const ID: &str = "trace";
-
-        fn record(
-            lines: &mut Vec<String>,
-            hub: &AgentStateHub,
-            input: Input,
-            incoming: Option<&AgentState>,
-        ) {
-            let after = hub.current(ID).map(|state| state.activity());
-            lines.push(agent_state_trace_record(
-                lines.len() as u64 + 1,
-                input,
-                incoming.map(AgentState::activity).as_ref(),
-                None,
-                after.as_ref(),
-            ));
+        fn step(hub: &AgentStateHub, lines: &mut Vec<String>) {
+            let records = hub.take_trace_records(lines.len() as u64 + 1);
+            assert_eq!(records.len(), 1, "one kernel decision per publication");
+            lines.extend(records);
         }
-        fn legacy(hub: &AgentStateHub, frame: &AgentState) -> Input {
-            let unchanged = hub.current(ID).as_ref() == Some(frame);
-            hub.publish_legacy(frame.clone(), true);
-            Input::Legacy {
-                is_snapshot: true,
-                unchanged,
-            }
-        }
-        fn program(hub: &AgentStateHub, summary: Option<ProgramStatusSummary>) -> Input {
-            protocol(hub, ID, summary.as_ref());
-            Input::Protocol(program_report(summary.as_ref()))
-        }
-        fn discover(
-            hub: &AgentStateHub,
-            agent: &str,
-            provider_id: &str,
-            own_baseline: bool,
-        ) -> (Input, AgentState) {
-            let frame = discovered(ID, agent, provider_id);
-            let current = hub.current(ID);
-            let baseline = current
-                .as_ref()
-                .and_then(|state| state.provider_session.clone())
+        fn discover(hub: &AgentStateHub, agent: &str, provider_id: &str, own_baseline: bool) {
+            let baseline = hub
+                .current(ID)
+                .and_then(|state| state.provider_session)
                 .filter(|_| own_baseline);
-            let live = holds_live_provider(current.as_ref(), baseline.as_ref());
-            hub.publish_discovered(frame.clone(), baseline.as_ref());
-            let input = Input::Discovered {
-                holds_live_provider: live,
-            };
-            (input, frame)
-        }
-        fn observed(other_agent: bool) -> Input {
-            Input::ForegroundObserved {
-                sighted: true,
-                other_agent,
-                replaced: false,
-            }
+            hub.publish_discovered(discovered(ID, agent, provider_id), baseline.as_ref());
         }
 
         let hub = AgentStateHub::new(64);
@@ -1636,67 +1661,109 @@ mod tests {
             agent: Some("claude".into()),
             ..state(ID, "working")
         };
-        let input = legacy(&hub, &claude);
-        record(&mut lines, &hub, input, Some(&claude));
-        let input = legacy(&hub, &claude);
-        record(&mut lines, &hub, input, Some(&claude));
+        hub.publish_legacy(claude.clone(), true);
+        step(&hub, &mut lines);
+        hub.publish_legacy(claude.clone(), true);
+        step(&hub, &mut lines);
         let protocol_over_agent = lines.len();
-        let input = program(&hub, Some(summary(ProgramState::Working)));
-        record(&mut lines, &hub, input, None);
+        protocol(&hub, ID, Some(&summary(ProgramState::Working)));
+        step(&hub, &mut lines);
         hub.observe_foreground_agent(ID, Some("claude"), false);
-        record(&mut lines, &hub, observed(false), None);
-        let (input, frame) = discover(&hub, "claude", "id-1", false);
-        record(&mut lines, &hub, input, Some(&frame));
+        step(&hub, &mut lines);
+        discover(&hub, "claude", "id-1", false);
+        step(&hub, &mut lines);
         hub.release_foreground(ID);
-        record(&mut lines, &hub, Input::ForegroundRelease, None);
+        step(&hub, &mut lines);
         hub.release_remote(ID);
-        record(&mut lines, &hub, Input::RemoteRelease, None);
+        step(&hub, &mut lines);
         hub.observe_foreground_agent(ID, Some("claude"), false);
-        record(&mut lines, &hub, observed(false), None);
-        let input = program(&hub, Some(summary(ProgramState::Blocked)));
-        record(&mut lines, &hub, input, None);
-        let input = program(&hub, Some(summary(ProgramState::Done)));
-        record(&mut lines, &hub, input, None);
-        let (input, frame) = discover(&hub, "claude", "id-1", true);
-        record(&mut lines, &hub, input, Some(&frame));
-        let input = program(&hub, None);
-        record(&mut lines, &hub, input, None);
+        step(&hub, &mut lines);
+        protocol(&hub, ID, Some(&summary(ProgramState::Blocked)));
+        step(&hub, &mut lines);
+        protocol(&hub, ID, Some(&summary(ProgramState::Done)));
+        step(&hub, &mut lines);
+        discover(&hub, "claude", "id-1", true);
+        step(&hub, &mut lines);
+        protocol(&hub, ID, None);
+        step(&hub, &mut lines);
+        let manual_reset = lines.len();
         hub.release_manual(ID);
-        record(&mut lines, &hub, Input::ManualReset, None);
-        let (input, frame) = discover(&hub, "claude", "id-1", true);
-        record(&mut lines, &hub, input, Some(&frame));
+        step(&hub, &mut lines);
+        discover(&hub, "claude", "id-1", true);
+        step(&hub, &mut lines);
         hub.observe_foreground_agent(ID, Some("codex"), false);
-        record(&mut lines, &hub, observed(true), None);
-        let codex = AgentState {
+        step(&hub, &mut lines);
+        hub.publish_canonical(AgentState {
             agent: Some("codex".into()),
             ..state(ID, "working")
-        };
-        hub.publish_canonical(codex.clone());
-        record(&mut lines, &hub, Input::Report, Some(&codex));
+        });
+        step(&hub, &mut lines);
         hub.release_remote(ID);
-        record(&mut lines, &hub, Input::RemoteRelease, None);
-        let (input, frame) = discover(&hub, "codex", "id-2", false);
-        record(&mut lines, &hub, input, Some(&frame));
+        step(&hub, &mut lines);
+        discover(&hub, "codex", "id-2", false);
+        step(&hub, &mut lines);
 
         let current = hub.current(ID).unwrap();
         assert_eq!(current.origin, AgentStateOrigin::ProcessDiscovered);
         assert_eq!(current.provider_session, Some(provider("id-2")));
+        for (index, expected) in [
+            (0, "baseline"),
+            (1, "ignore"),
+            (protocol_over_agent, "ignore"),
+            (manual_reset, "replace"),
+        ] {
+            assert!(
+                lines[index].contains(&format!("\"effect\":\"{expected}\"")),
+                "{}",
+                lines[index]
+            );
+        }
         write_trace("agent_state.hub.ndjson", &lines);
 
+        let rewrite = |index: usize, effect: AgentStateEffect, after: Option<AgentActivity>| {
+            let mut value: serde_json::Value = serde_json::from_str(&lines[index]).unwrap();
+            let record = ferryx_core::protocol_kernels::agent_state_trace_record(
+                0,
+                AgentStateInput::Report,
+                None,
+                &effect,
+                after.as_ref(),
+            );
+            let replacement: serde_json::Value = serde_json::from_str(&record).unwrap();
+            for field in ["effect", "present", "origin", "word", "outcome", "kind"] {
+                value[field] = replacement[field].clone();
+            }
+            let mut negative = lines.clone();
+            negative[index] = value.to_string();
+            assert_ne!(negative, lines);
+            negative
+        };
         // Negative: the OSC 7501 report is recorded as replacing the live extension report.
         let protocol_working = AgentState {
             origin: AgentStateOrigin::Protocol,
             ..state(ID, "working")
-        };
-        let mut negative = lines.clone();
-        negative[protocol_over_agent] = agent_state_trace_record(
-            protocol_over_agent as u64 + 1,
-            Input::Protocol(program_report(Some(&summary(ProgramState::Working)))),
-            None,
-            None,
-            Some(&protocol_working.activity()),
+        }
+        .activity();
+        write_trace(
+            "agent_state.hub.negative.ndjson",
+            &rewrite(
+                protocol_over_agent,
+                AgentStateEffect::Replace(protocol_working.clone()),
+                Some(protocol_working),
+            ),
         );
-        assert_ne!(negative, lines);
-        write_trace("agent_state.hub.negative.ndjson", &negative);
+        // Negative: the manual reset is recorded as ignored.
+        let before: serde_json::Value = serde_json::from_str(&lines[manual_reset - 1]).unwrap();
+        let kept = AgentActivity {
+            word: before["word"].as_str().unwrap().to_string(),
+            origin: AgentStateOrigin::ProcessObserved,
+            outcome: None,
+            kind: None,
+        };
+        assert_eq!(before["origin"], "ProcessObserved");
+        write_trace(
+            "agent_state.hub.negative_manual_reset.ndjson",
+            &rewrite(manual_reset, AgentStateEffect::Ignore, Some(kept)),
+        );
     }
 }

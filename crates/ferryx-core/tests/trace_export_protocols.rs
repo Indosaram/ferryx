@@ -262,7 +262,7 @@ fn trace_export_agent_state() {
             step,
             input,
             incoming.as_ref(),
-            Some(&effect),
+            &effect,
             after.as_ref(),
         );
         assert!(
@@ -296,7 +296,7 @@ fn trace_export_agent_state() {
         protocol_over_agent as u64 + 1,
         protocol(ProgramReportState::Working, None),
         None,
-        Some(&AgentStateEffect::Replace(protocol_working.clone())),
+        &AgentStateEffect::Replace(protocol_working.clone()),
         Some(&protocol_working),
     );
     assert_ne!(neg_lines[protocol_over_agent], lines[protocol_over_agent]);
@@ -311,10 +311,10 @@ fn trace_export_agent_state() {
         discovery_over_manual_reset as u64 + 1,
         discovered,
         Some(&lifted),
-        Some(&AgentStateEffect::Relabel {
+        &AgentStateEffect::Relabel {
             origin: AgentStateOrigin::ProcessDiscovered,
             clear_outcome: false,
-        }),
+        },
         Some(&lifted),
     );
     assert!(lines[discovery_over_manual_reset].contains("\"origin\":\"ManualReset\""));
