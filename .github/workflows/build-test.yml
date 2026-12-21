@@ -802,8 +802,19 @@ jobs:
           AgentStateTrace agent_state.negative_sanitize.ndjson PresentedWhitelist
           AgentStateTrace agent_state.hub.negative.ndjson ProtocolNeverOverridesAgent
           AgentStateTrace agent_state.hub.negative_manual_reset.ndjson ManualResetReleases
-          AttentionGroupTrace attention_group.rust.negative.ndjson -
-          AttentionGroupTrace attention_group.ui.negative.ndjson -
+          AttentionGroupTrace attention_group.rust.negative.DemandWakes.ndjson DemandWakes
+          AttentionGroupTrace attention_group.rust.negative.JudgmentsMatchModel.ndjson JudgmentsMatchModel
+          AttentionGroupTrace attention_group.rust.negative.NeedsYouLeavesOnlyByResolution.ndjson NeedsYouLeavesOnlyByResolution
+          AttentionGroupTrace attention_group.rust.negative.RunningTurnIsWorking.ndjson RunningTurnIsWorking
+          AttentionGroupTrace attention_group.rust.negative.SupervisorOwnedNeverNeedsYou.ndjson SupervisorOwnedNeverNeedsYou
+          AttentionGroupTrace attention_group.rust.negative.TriageHidesOnlyUnread.ndjson TriageHidesOnlyUnread
+          AttentionGroupTrace attention_group.ui.negative.ExpiredLeaseNotWorking.ndjson ExpiredLeaseNotWorking
+          AttentionGroupTrace attention_group.ui.negative.JudgmentsMatchModel.ndjson JudgmentsMatchModel
+          AttentionGroupTrace attention_group.ui.negative.LocalWorkBeatsOldSeen.ndjson LocalWorkBeatsOldSeen
+          AttentionGroupTrace attention_group.ui.negative.NoResurrectedSeen.ndjson NoResurrectedSeen
+          AttentionGroupTrace attention_group.ui.negative.NoStaleFrameAccepted.ndjson NoStaleFrameAccepted
+          AttentionGroupTrace attention_group.ui.negative.StaleNeverLive.ndjson StaleNeverLive
+          AttentionGroupTrace attention_group.ui.negative.SummaryMatchesModel.ndjson SummaryMatchesModel
           PAIRS
           [ "$fail" -eq 0 ] || exit 1
           echo "All negative traces rejected as expected."
