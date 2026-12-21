@@ -3939,9 +3939,11 @@ impl HostServer {
         &self.mic_hub
     }
 
-    #[cfg(test)]
-    fn set_mic_hub(&mut self, hub: MicMixerHub) {
-        self.mic_hub = Arc::new(hub);
+    /// Makes every session of this host feed `hub` instead of its own. A
+    /// host that is restarted keeps one hub, so its guests, sink state and
+    /// change listener survive the restart. Call before serving.
+    pub fn set_mic_hub(&mut self, hub: Arc<MicMixerHub>) {
+        self.mic_hub = hub;
     }
 
     pub fn kick_session(&self, id: &str) -> bool {
@@ -6228,7 +6230,7 @@ impl HostServer {
                         if peer_caps.contains(Capabilities::MIC_UPLINK)
                             && host_caps.contains(Capabilities::MIC_UPLINK)
                         {
-                            mic = Some(self.mic_hub.join());
+                            mic = Some(self.mic_hub.join(guest.name.clone()));
                         }
                         if peer_caps.contains(Capabilities::PAIRING_TRUST) {
                             let (media_tx, media_rx) =

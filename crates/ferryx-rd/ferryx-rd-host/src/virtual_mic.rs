@@ -72,3 +72,220 @@ pub fn probe_virtual_mic() -> MicSinkState {
         MicSinkState::Unsupported
     }
 }
+
+/// The driver contract version this host needs, on hosts whose virtual
+/// microphone is a driver the owner installs (macOS, Windows).
+pub fn required_driver_version() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(crate::virtual_mic_macos::DRIVER_VERSION)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(crate::virtual_mic_windows::contract::DRIVER_VERSION)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// The installed driver's contract version, if a driver is loaded. Creates
+/// nothing.
+pub fn installed_driver_version() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::virtual_mic_macos::installed_version()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match crate::virtual_mic_windows::probe() {
+            crate::virtual_mic_windows::MicDriverProbe::Installed { version } => Some(version),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Why installing, updating or removing the virtual microphone failed. Each
+/// kind gets its own message in host settings, and crosses the elevation
+/// boundary as the elevated helper's exit status ([`Self::exit_code`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicInstallError {
+    /// The owner dismissed the administrator prompt.
+    Cancelled,
+    /// The step ran without the administrator rights it needs.
+    NeedsAdministrator,
+    /// The OS refused the driver's signature.
+    SignatureRejected(String),
+    /// This build carries no virtual microphone package.
+    PackageMissing(String),
+    /// This host cannot install a virtual microphone from here.
+    Unsupported(String),
+    /// Anything else, with what the OS said.
+    Failed(String),
+}
+
+impl MicInstallError {
+    /// The typed error code the GUI matches on.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "MIC_INSTALL_CANCELLED",
+            Self::NeedsAdministrator => "MIC_INSTALL_NEEDS_ADMIN",
+            Self::SignatureRejected(_) => "MIC_INSTALL_SIGNATURE_REJECTED",
+            Self::PackageMissing(_) => "MIC_INSTALL_PACKAGE_MISSING",
+            Self::Unsupported(_) => "MIC_INSTALL_UNSUPPORTED",
+            Self::Failed(_) => "MIC_INSTALL_FAILED",
+        }
+    }
+
+    /// Exit status of a `--install-mic-driver` / `--uninstall-mic-driver` run
+    /// that failed this way. 1 stays the generic failure; 2 is clap's usage
+    /// error, so the typed kinds start above it.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Failed(_) => 1,
+            Self::NeedsAdministrator => 20,
+            Self::SignatureRejected(_) => 21,
+            Self::PackageMissing(_) => 22,
+            Self::Unsupported(_) => 23,
+            Self::Cancelled => 24,
+        }
+    }
+
+    /// The kind an elevated helper reported through its exit status.
+    pub fn from_exit_code(code: i32, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        match code {
+            20 => Self::NeedsAdministrator,
+            21 => Self::SignatureRejected(detail),
+            22 => Self::PackageMissing(detail),
+            23 => Self::Unsupported(detail),
+            24 => Self::Cancelled,
+            _ => Self::Failed(detail),
+        }
+    }
+
+    /// Classifies a Windows failure: a Win32 code, an `HRESULT`, or a raw
+    /// SetupAPI code (`0xE0000xxx`) from SetupAPI, newdev or `ShellExecuteEx`.
+    pub fn from_windows_code(code: i32, detail: impl Into<String>) -> Self {
+        const FACILITY_WIN32: u32 = 0x8007_0000;
+        const FACILITY_SETUPAPI: u32 = 0x800F_0000;
+        let detail = detail.into();
+        let raw = code as u32;
+        // SetupAPI reports `0xE0000xxx`; `HRESULT_FROM_SETUPAPI` is `0x800F0xxx`.
+        let hresult = if raw & 0xFFFF_F000 == 0xE000_0000 {
+            FACILITY_SETUPAPI | (raw & 0xFFF)
+        } else {
+            raw
+        };
+        let win32 = if hresult & 0xFFFF_0000 == FACILITY_WIN32 {
+            Some(hresult & 0xFFFF)
+        } else if hresult <= 0xFFFF {
+            Some(hresult)
+        } else {
+            None
+        };
+        match win32 {
+            // ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED
+            Some(5 | 740) => return Self::NeedsAdministrator,
+            // ERROR_CANCELLED
+            Some(1223) => return Self::Cancelled,
+            // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+            Some(2 | 3) => return Self::PackageMissing(detail),
+            // ERROR_INVALID_IMAGE_HASH
+            Some(577) => return Self::SignatureRejected(detail),
+            _ => {}
+        }
+        match hresult {
+            // TRUST_E_* and CERT_E_*: WinVerifyTrust refused the catalog.
+            0x800B_0000..=0x800B_01FF
+            // SPAPI_E_NO_AUTHENTICODE_CATALOG ..= SPAPI_E_ONLY_VALIDATE_VIA_AUTHENTICODE
+            | 0x800F_0223..=0x800F_0229
+            // SPAPI_E_NO_CATALOG_FOR_OEM_INF, SPAPI_E_FILE_HASH_NOT_IN_CATALOG
+            | 0x800F_022F
+            | 0x800F_024B => Self::SignatureRejected(detail),
+            _ => Self::Failed(detail),
+        }
+    }
+}
+
+impl std::fmt::Display for MicInstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => write!(
+                f,
+                "The administrator prompt was dismissed, so the virtual microphone was not changed."
+            ),
+            Self::NeedsAdministrator => write!(
+                f,
+                "Changing the virtual microphone needs administrator rights."
+            ),
+            Self::SignatureRejected(detail) => write!(
+                f,
+                "The system refused the virtual microphone driver's signature: {detail}"
+            ),
+            Self::PackageMissing(detail) => write!(
+                f,
+                "This Ferryx build does not include the virtual microphone driver ({detail})."
+            ),
+            Self::Unsupported(detail) => write!(f, "{detail}"),
+            Self::Failed(detail) => write!(f, "Changing the virtual microphone failed: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for MicInstallError {}
+
+#[cfg(test)]
+mod tests {
+    use super::MicInstallError;
+
+    #[test]
+    fn mic_install_errors_survive_the_exit_status_round_trip() {
+        for error in [
+            MicInstallError::Cancelled,
+            MicInstallError::NeedsAdministrator,
+            MicInstallError::SignatureRejected("d".into()),
+            MicInstallError::PackageMissing("d".into()),
+            MicInstallError::Unsupported("d".into()),
+            MicInstallError::Failed("d".into()),
+        ] {
+            assert_eq!(
+                MicInstallError::from_exit_code(error.exit_code(), "d"),
+                error,
+                "{}",
+                error.code()
+            );
+        }
+        assert_eq!(
+            MicInstallError::from_exit_code(2, "usage"),
+            MicInstallError::Failed("usage".into())
+        );
+    }
+
+    #[test]
+    fn mic_install_errors_classify_windows_codes() {
+        let kind = |code: u32| MicInstallError::from_windows_code(code as i32, "x").code();
+        assert_eq!(kind(5), "MIC_INSTALL_NEEDS_ADMIN");
+        assert_eq!(kind(0x8007_0005), "MIC_INSTALL_NEEDS_ADMIN");
+        assert_eq!(kind(740), "MIC_INSTALL_NEEDS_ADMIN");
+        assert_eq!(kind(1223), "MIC_INSTALL_CANCELLED");
+        assert_eq!(kind(0x8007_04C7), "MIC_INSTALL_CANCELLED");
+        assert_eq!(kind(2), "MIC_INSTALL_PACKAGE_MISSING");
+        assert_eq!(kind(0x8007_0241), "MIC_INSTALL_SIGNATURE_REJECTED");
+        // TRUST_E_NOSIGNATURE, CERT_E_UNTRUSTEDROOT
+        assert_eq!(kind(0x800B_0100), "MIC_INSTALL_SIGNATURE_REJECTED");
+        assert_eq!(kind(0x800B_0109), "MIC_INSTALL_SIGNATURE_REJECTED");
+        // SPAPI_E_NO_AUTHENTICODE_CATALOG, raw and as an HRESULT
+        assert_eq!(kind(0xE000_0223), "MIC_INSTALL_SIGNATURE_REJECTED");
+        assert_eq!(kind(0x800F_0223), "MIC_INSTALL_SIGNATURE_REJECTED");
+        assert_eq!(kind(0x800F_024B), "MIC_INSTALL_SIGNATURE_REJECTED");
+        // SPAPI_E_NO_SUCH_DEVINST is not a signature problem.
+        assert_eq!(kind(0xE000_020B), "MIC_INSTALL_FAILED");
+        assert_eq!(kind(0x8000_4005), "MIC_INSTALL_FAILED");
+    }
+}

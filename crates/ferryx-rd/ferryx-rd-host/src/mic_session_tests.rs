@@ -93,7 +93,7 @@ impl MicRig {
         };
         let log = Log::new();
         let mut server = HostServer::bind_with_media(config, Arc::new(IdleMedia)).unwrap();
-        server.set_mic_hub(recording_hub(&log, MicSinkState::Ready));
+        server.set_mic_hub(Arc::new(recording_hub(&log, MicSinkState::Ready)));
         let tcp_addr = server.tcp_addr().unwrap();
         let host_udp = server.udp_addr().unwrap();
         let server = thread::spawn(move || server.serve_n(1));
