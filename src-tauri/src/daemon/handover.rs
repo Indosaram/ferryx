@@ -2600,14 +2600,20 @@ impl HandoverManager {
 
     /// Atomically creates `handover.inprogress` inside `runtime_dir` so a stuck
     /// handover (> 20s) can be claimed by a single `daemon::rescue` caller.
-    pub fn mark_handover_in_progress(&self, runtime_dir: &std::path::Path) -> std::io::Result<PathBuf> {
+    pub fn mark_handover_in_progress(
+        &self,
+        runtime_dir: &std::path::Path,
+    ) -> std::io::Result<PathBuf> {
         let marker = crate::daemon::rescue::handover_marker_path(runtime_dir);
         crate::daemon::rescue::create_handover_marker(&marker)?;
         Ok(marker)
     }
 
     /// Clears `handover.inprogress` inside `runtime_dir` once handover completes or aborts.
-    pub fn clear_handover_in_progress(&self, runtime_dir: &std::path::Path) -> std::io::Result<bool> {
+    pub fn clear_handover_in_progress(
+        &self,
+        runtime_dir: &std::path::Path,
+    ) -> std::io::Result<bool> {
         let marker = crate::daemon::rescue::handover_marker_path(runtime_dir);
         crate::daemon::rescue::remove_handover_marker(&marker)
     }

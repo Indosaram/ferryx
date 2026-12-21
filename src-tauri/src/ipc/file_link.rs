@@ -780,10 +780,7 @@ pub fn normalize_wsl_and_windows_path(raw: &str, host_os: HostOs) -> Result<Stri
     // 4. WSL /mnt/<drive>/... path
     if let Some(rest) = token.strip_prefix("/mnt/") {
         let rest_bytes = rest.as_bytes();
-        if rest_bytes.len() >= 2
-            && rest_bytes[0].is_ascii_alphabetic()
-            && rest_bytes[1] == b'/'
-        {
+        if rest_bytes.len() >= 2 && rest_bytes[0].is_ascii_alphabetic() && rest_bytes[1] == b'/' {
             let drive = rest_bytes[0] as char;
             let segments = split_and_validate_segments(&rest[2..])?;
             return Ok(match host_os {
@@ -792,11 +789,7 @@ pub fn normalize_wsl_and_windows_path(raw: &str, host_os: HostOs) -> Result<Stri
                     if segments.is_empty() {
                         format!("/mnt/{}", drive.to_ascii_lowercase())
                     } else {
-                        format!(
-                            "/mnt/{}/{}",
-                            drive.to_ascii_lowercase(),
-                            segments.join("/")
-                        )
+                        format!("/mnt/{}/{}", drive.to_ascii_lowercase(), segments.join("/"))
                     }
                 }
             });
@@ -825,11 +818,7 @@ fn format_drive_path(drive: char, segments: &[&str], host_os: HostOs) -> String 
             if segments.is_empty() {
                 format!("/mnt/{}", drive.to_ascii_lowercase())
             } else {
-                format!(
-                    "/mnt/{}/{}",
-                    drive.to_ascii_lowercase(),
-                    segments.join("/")
-                )
+                format!("/mnt/{}/{}", drive.to_ascii_lowercase(), segments.join("/"))
             }
         }
     }
@@ -1071,11 +1060,10 @@ mod wsl_and_pathlink_worker_tests {
             HostOs::Linux
         )
         .is_err());
-        assert!(normalize_wsl_and_windows_path(
-            r"\\wsl.localhost\..\etc\passwd",
-            HostOs::Linux
-        )
-        .is_err());
+        assert!(
+            normalize_wsl_and_windows_path(r"\\wsl.localhost\..\etc\passwd", HostOs::Linux)
+                .is_err()
+        );
         assert!(
             normalize_wsl_and_windows_path(r"\\wsl.localhost\\home\user", HostOs::Linux).is_err()
         );
@@ -1085,8 +1073,7 @@ mod wsl_and_pathlink_worker_tests {
         )
         .is_err());
         assert!(
-            normalize_wsl_and_windows_path("/C:/Users/../Windows/System32", HostOs::Linux)
-                .is_err()
+            normalize_wsl_and_windows_path("/C:/Users/../Windows/System32", HostOs::Linux).is_err()
         );
         assert!(
             normalize_wsl_and_windows_path("https://example.com/file.rs", HostOs::Linux).is_err()
@@ -1137,7 +1124,10 @@ mod wsl_and_pathlink_worker_tests {
         }
 
         assert!(cancelled > 0, "expected stale flood requests to cancel");
-        assert!(resolved >= 1, "expected at least the final request to resolve");
+        assert!(
+            resolved >= 1,
+            "expected at least the final request to resolve"
+        );
         match last_outcome.expect("last outcome") {
             PathlinkOutcome::Resolved {
                 generation,

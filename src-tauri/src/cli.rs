@@ -5251,7 +5251,9 @@ fn parse_session_id_only(args: &[String], verb: &str) -> Result<(String, bool), 
     Ok((require_session_id(id)?, json))
 }
 
-fn parse_session_signal(raw: &str) -> Result<crate::terminal::session::TerminalSignal, SessionCliError> {
+fn parse_session_signal(
+    raw: &str,
+) -> Result<crate::terminal::session::TerminalSignal, SessionCliError> {
     use crate::terminal::session::TerminalSignal;
     match raw.trim().to_ascii_uppercase().as_str() {
         "INT" | "SIGINT" => Ok(TerminalSignal::Interrupt),
@@ -5452,8 +5454,7 @@ where
                     cwd = Some(std::path::PathBuf::from(raw_cwd));
                     continue;
                 }
-                if let Some(raw_ws) =
-                    take_session_value_flag(&args, &mut index, "--workspace-id")?
+                if let Some(raw_ws) = take_session_value_flag(&args, &mut index, "--workspace-id")?
                 {
                     if workspace_id.is_some() {
                         return Err(format!("duplicate --workspace-id flag\n{SESSION_USAGE}"));
@@ -5585,8 +5586,9 @@ where
                     }
                 }
             }
-            let direction = direction
-                .ok_or_else(|| format!("missing required --direction <horizontal|vertical>\n{SESSION_USAGE}"))?;
+            let direction = direction.ok_or_else(|| {
+                format!("missing required --direction <horizontal|vertical>\n{SESSION_USAGE}")
+            })?;
             Ok(SessionCliCommand::Split {
                 id: require_session_id(id)?,
                 direction,
@@ -13728,10 +13730,28 @@ mod tests {
     fn session_cli_rejects_invalid_scripting_verb_arguments() {
         for bad in [
             vec!["ferryx", "session", "capture"],
-            vec!["ferryx", "session", "capture", "--id", "s1", "--lines", "abc"],
-            vec!["ferryx", "session", "wait", "--id", "s1", "--timeout-ms", "-1"],
+            vec![
+                "ferryx", "session", "capture", "--id", "s1", "--lines", "abc",
+            ],
+            vec![
+                "ferryx",
+                "session",
+                "wait",
+                "--id",
+                "s1",
+                "--timeout-ms",
+                "-1",
+            ],
             vec!["ferryx", "session", "split", "--id", "s1"],
-            vec!["ferryx", "session", "split", "--id", "s1", "--direction", "diag"],
+            vec![
+                "ferryx",
+                "session",
+                "split",
+                "--id",
+                "s1",
+                "--direction",
+                "diag",
+            ],
             vec!["ferryx", "session", "kill", "--id", "s1", "--signal", ""],
             vec!["ferryx", "session", "run", "--cwd", ""],
             vec!["ferryx", "session", "focus"],

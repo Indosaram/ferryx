@@ -310,9 +310,7 @@ mod tests {
             assert!(!g2.recovery_mode());
             assert_eq!(g2.state().previous_gpu.as_deref(), Some("VendorX GPU"));
             // Elapsed < HEALTHY_MS must NOT reset state.
-            assert!(!g2
-                .mark_healthy_if_elapsed(5_000 + HEALTHY_MS - 1)
-                .unwrap());
+            assert!(!g2.mark_healthy_if_elapsed(5_000 + HEALTHY_MS - 1).unwrap());
             assert_eq!(g2.state().consecutive_early_deaths, 1);
         }
 
@@ -333,9 +331,7 @@ mod tests {
             assert_eq!(g3.state().previous_gpu.as_deref(), Some("VendorX GPU"));
 
             // Healthy tick at >= HEALTHY_MS resets counter and exits recovery mode.
-            assert!(g3
-                .mark_healthy_if_elapsed(10_000 + HEALTHY_MS)
-                .unwrap());
+            assert!(g3.mark_healthy_if_elapsed(10_000 + HEALTHY_MS).unwrap());
             assert_eq!(g3.state().consecutive_early_deaths, 0);
             assert!(!g3.recovery_mode());
             assert!(g3.state().previous_gpu.is_none());

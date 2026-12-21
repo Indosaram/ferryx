@@ -302,20 +302,23 @@ impl GlyphAtlas {
         Self::with_dimension_and_layers(
             device,
             dimension.min(device.limits().max_texture_dimension_2d),
-            layer_count.max(1).min(device.limits().max_texture_array_layers.max(1)),
+            layer_count
+                .max(1)
+                .min(device.limits().max_texture_array_layers.max(1)),
         )
     }
 
     #[cfg(test)]
-    pub fn reset_layers_for_test(&mut self, device: &wgpu::Device, dimension: u32, layer_count: u32) {
-        *self = Self::new_with_layers(device, dimension, layer_count);
-    }
-
-    fn with_dimension_and_layers(
+    pub fn reset_layers_for_test(
+        &mut self,
         device: &wgpu::Device,
         dimension: u32,
         layer_count: u32,
-    ) -> Self {
+    ) {
+        *self = Self::new_with_layers(device, dimension, layer_count);
+    }
+
+    fn with_dimension_and_layers(device: &wgpu::Device, dimension: u32, layer_count: u32) -> Self {
         let layers = layer_count.max(1);
         let descriptor = wgpu::TextureDescriptor {
             label: Some("Ferryx Glyph Atlas Mask Texture"),
@@ -489,15 +492,11 @@ impl GlyphAtlas {
             *remaining -= 1;
         }
         let (width, height) = (glyph.width, glyph.height);
-        let placed = self
-            .pages
-            .iter_mut()
-            .enumerate()
-            .find_map(|(layer, page)| {
-                page.shelf
-                    .place(width, height, self.dimension)
-                    .map(|origin| (layer as u32, origin))
-            });
+        let placed = self.pages.iter_mut().enumerate().find_map(|(layer, page)| {
+            page.shelf
+                .place(width, height, self.dimension)
+                .map(|origin| (layer as u32, origin))
+        });
         let (layer, [x, y]) = match placed {
             Some(slot) => slot,
             None => {
@@ -726,7 +725,8 @@ impl SharedGlyphAtlas {
         dimension: u32,
         layer_count: u32,
     ) {
-        self.atlas.reset_layers_for_test(device, dimension, layer_count);
+        self.atlas
+            .reset_layers_for_test(device, dimension, layer_count);
         self.bind_group = atlas_bind_group(device, layout, &self.atlas);
         self.live_glyphs.clear();
     }

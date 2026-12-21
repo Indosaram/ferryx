@@ -9,8 +9,8 @@ use ferryx_core::handover::{
     HandoverTransaction, SessionInventoryEntry,
 };
 use ferryx_core::protocol_kernels::{
-    resolve_agent_state_origin_transition, resolve_legacy_baseline_transition,
-    AgentStateOrigin, AgentStateTransitionDecision, EpochFenceError, RemoteDesktopLock,
+    resolve_agent_state_origin_transition, resolve_legacy_baseline_transition, AgentStateOrigin,
+    AgentStateTransitionDecision, EpochFenceError, RemoteDesktopLock,
     SessionLifecycleRegistryKernel, SessionProcessState,
 };
 use ferryx_core::ring_buffer::{
@@ -26,11 +26,21 @@ use proptest::prelude::*;
 #[derive(Debug, Clone)]
 enum HandoverOp {
     Prepare,
-    Freeze { digest: Option<u8> },
+    Freeze {
+        digest: Option<u8>,
+    },
     StartTransfer,
-    RecordFrame { seq_offset: i64, digest_tag: u8, role_idx: u8 },
-    MarkCommitReady { valid_nonce: bool },
-    Commit { use_matching_nonce: bool },
+    RecordFrame {
+        seq_offset: i64,
+        digest_tag: u8,
+        role_idx: u8,
+    },
+    MarkCommitReady {
+        valid_nonce: bool,
+    },
+    Commit {
+        use_matching_nonce: bool,
+    },
     Rollback,
     TransitionTo(HandoverState),
 }
@@ -542,7 +552,8 @@ fn arb_lifecycle_op() -> impl Strategy<Value = LifecycleOp> {
         (0u8..5, 0u64..1000).prop_map(|(id, ts)| LifecycleOp::MarkIdleAt(id, ts)),
         (0u8..5).prop_map(LifecycleOp::MarkBusy),
         (0u8..5).prop_map(LifecycleOp::Remove),
-        (0u64..1000, 0u64..500).prop_map(|(now, timeout)| LifecycleOp::QueryCandidates { now, timeout }),
+        (0u64..1000, 0u64..500)
+            .prop_map(|(now, timeout)| LifecycleOp::QueryCandidates { now, timeout }),
     ]
 }
 

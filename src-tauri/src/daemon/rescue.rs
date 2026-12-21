@@ -343,8 +343,7 @@ impl ProcessInspector for SystemProcessInspector {
                 return Vec::new();
             };
             let mut pids: Vec<libc::c_int> = vec![0; count + 64];
-            let Ok(bytes) =
-                libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::c_int>())
+            let Ok(bytes) = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::c_int>())
             else {
                 return Vec::new();
             };
@@ -423,10 +422,7 @@ mod tests {
     }
 
     impl MockInspector {
-        fn new(
-            children: HashMap<u32, Vec<u32>>,
-            start_times: HashMap<u32, u64>,
-        ) -> Self {
+        fn new(children: HashMap<u32, Vec<u32>>, start_times: HashMap<u32, u64>) -> Self {
             Self {
                 children,
                 start_times: Mutex::new(start_times),
@@ -475,8 +471,16 @@ mod tests {
         let bound = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let handed = bound + Duration::from_secs(60);
 
-        assert!(!is_marker_stuck(handed, handed + Duration::from_secs(19), STUCK_HANDOVER_TIMEOUT));
-        assert!(is_marker_stuck(handed, handed + STUCK_HANDOVER_TIMEOUT, STUCK_HANDOVER_TIMEOUT));
+        assert!(!is_marker_stuck(
+            handed,
+            handed + Duration::from_secs(19),
+            STUCK_HANDOVER_TIMEOUT
+        ));
+        assert!(is_marker_stuck(
+            handed,
+            handed + STUCK_HANDOVER_TIMEOUT,
+            STUCK_HANDOVER_TIMEOUT
+        ));
         // Clock went backward.
         assert!(!is_marker_stuck(handed, bound, STUCK_HANDOVER_TIMEOUT));
         // Stale marker older than freshly bound socket must not trigger rescue.
@@ -703,7 +707,13 @@ mod tests {
             .iter()
             .filter(|r| matches!(r, RescueOutcome::AlreadyClaimed | RescueOutcome::NotStuck))
             .count();
-        assert_eq!(rescued_count, 1, "exactly one caller must win rescue: {results:?}");
-        assert_eq!(claimed_count, 1, "the second caller must lose claim: {results:?}");
+        assert_eq!(
+            rescued_count, 1,
+            "exactly one caller must win rescue: {results:?}"
+        );
+        assert_eq!(
+            claimed_count, 1,
+            "the second caller must lose claim: {results:?}"
+        );
     }
 }

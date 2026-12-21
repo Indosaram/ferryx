@@ -74,19 +74,39 @@ pub enum SessionKind {
 /// Logical role of a file descriptor transferred across the handover socket via `SCM_RIGHTS`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(all(feature = "serde", not(kani)), derive(Serialize, Deserialize))]
-#[cfg_attr(all(feature = "serde", not(kani)), serde(tag = "role", rename_all = "snake_case"))]
+#[cfg_attr(
+    all(feature = "serde", not(kani)),
+    serde(tag = "role", rename_all = "snake_case")
+)]
 pub enum FdRole {
     CanonicalListener,
     LegacyDaemonLock,
     PersistentDaemonLock,
-    PtyMaster { session_id: String },
-    SshControlStdin { session_id: String },
-    SshControlStdout { session_id: String },
-    SshControlStderr { session_id: String },
-    SshReaderStdin { session_id: String },
-    SshReaderStdout { session_id: String },
-    SshReaderStderr { session_id: String },
-    Custom { name: String, session_id: Option<String> },
+    PtyMaster {
+        session_id: String,
+    },
+    SshControlStdin {
+        session_id: String,
+    },
+    SshControlStdout {
+        session_id: String,
+    },
+    SshControlStderr {
+        session_id: String,
+    },
+    SshReaderStdin {
+        session_id: String,
+    },
+    SshReaderStdout {
+        session_id: String,
+    },
+    SshReaderStderr {
+        session_id: String,
+    },
+    Custom {
+        name: String,
+        session_id: Option<String>,
+    },
 }
 
 impl FdRole {
@@ -266,7 +286,10 @@ pub struct FrameAck {
 /// Outcome of processing an incoming frame against the ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(all(feature = "serde", not(kani)), derive(Serialize, Deserialize))]
-#[cfg_attr(all(feature = "serde", not(kani)), serde(tag = "outcome", rename_all = "snake_case"))]
+#[cfg_attr(
+    all(feature = "serde", not(kani)),
+    serde(tag = "outcome", rename_all = "snake_case")
+)]
 pub enum FrameReceiptOutcome {
     /// Newly accepted frame; caller should stage received descriptors and send this ACK.
     Accepted(FrameAck),
@@ -853,8 +876,9 @@ impl HandoverTransaction {
             return Err(HandoverError::InvalidTransition {
                 from: self.state,
                 to: target,
-                reason: "direct transition to Retired is forbidden; use commit() with a verified nonce"
-                    .to_string(),
+                reason:
+                    "direct transition to Retired is forbidden; use commit() with a verified nonce"
+                        .to_string(),
             });
         }
 
@@ -893,7 +917,10 @@ impl HandoverTransaction {
 /// Registration outcome for idempotent transactions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(all(feature = "serde", not(kani)), derive(Serialize, Deserialize))]
-#[cfg_attr(all(feature = "serde", not(kani)), serde(tag = "status", rename_all = "snake_case"))]
+#[cfg_attr(
+    all(feature = "serde", not(kani)),
+    serde(tag = "status", rename_all = "snake_case")
+)]
 pub enum IdempotentResult {
     /// Transaction newly registered.
     New,
@@ -1028,7 +1055,10 @@ impl HandoverIdempotencyLedger {
 /// Errors originating from handover state transitions, ledger tracking, or protocol mismatches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(all(feature = "serde", not(kani)), derive(Serialize, Deserialize))]
-#[cfg_attr(all(feature = "serde", not(kani)), serde(tag = "error", rename_all = "snake_case"))]
+#[cfg_attr(
+    all(feature = "serde", not(kani)),
+    serde(tag = "error", rename_all = "snake_case")
+)]
 pub enum HandoverError {
     InvalidTransition {
         from: HandoverState,
@@ -1169,7 +1199,6 @@ impl fmt::Display for HandoverError {
 
 impl std::error::Error for HandoverError {}
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1208,7 +1237,10 @@ mod tests {
         tx.mark_commit_ready("nonce-1").unwrap();
         tx.commit("nonce-1").unwrap();
         assert!(tx.state().is_terminal());
-        assert_eq!(tx.rollback("too late"), Err(HandoverError::AlreadyCommitted));
+        assert_eq!(
+            tx.rollback("too late"),
+            Err(HandoverError::AlreadyCommitted)
+        );
     }
 
     #[test]
@@ -1221,7 +1253,13 @@ mod tests {
         assert!(dup.is_duplicate());
         assert_eq!(dup.ack().status, FrameAckStatus::DuplicateReplayed);
 
-        let conflict = FrameId::new("t-3", 0, Some(0), vec![FdRole::canonical_listener()], "d-bad");
+        let conflict = FrameId::new(
+            "t-3",
+            0,
+            Some(0),
+            vec![FdRole::canonical_listener()],
+            "d-bad",
+        );
         assert!(matches!(
             ledger.record_frame_with_timestamp(conflict, 300),
             Err(HandoverError::FrameConflict { sequence: 0, .. })

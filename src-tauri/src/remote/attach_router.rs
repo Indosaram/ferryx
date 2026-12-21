@@ -49,7 +49,10 @@ async fn attach_ws(
             if let Err(err) = verify_tailscale_peer(*peer_addr, deps.require_direct_tailscale).await
             {
                 tracing::warn!(%peer_addr, "tailscale attach peer rejected: {err}");
-                return (StatusCode::FORBIDDEN, format!("tailscale peer rejected: {err}"))
+                return (
+                    StatusCode::FORBIDDEN,
+                    format!("tailscale peer rejected: {err}"),
+                )
                     .into_response();
             }
         }
