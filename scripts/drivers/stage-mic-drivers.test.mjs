@@ -5,11 +5,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { REPO_ROOT, SIGNED_MANIFEST, driverTarget, stageMicDrivers } from "./stage-mic-drivers.mjs";
+import { REPO_ROOT, SIGNED_MANIFEST, defaultVerifiers, driverTarget, stageMicDrivers } from "./stage-mic-drivers.mjs";
 
 const STAGE_BIN = join(REPO_ROOT, "scripts/drivers/stage-mic-drivers.mjs");
 const TREE = "1111111111111111111111111111111111111111";
-const accept = { windows() {}, macos() {} };
+const accept = { windows() {}, windowsCatalog() {}, macos() {} };
 const quiet = () => {};
 
 function tempDir(t) {
@@ -85,12 +85,41 @@ test("a verified Windows package stages only the target architecture, flat", (t)
   const payload = payloadWithStale(root);
   signedPackage(join(root, "signed"), "windows", windowsFiles);
   const checked = [];
-  const result = stage(root, "aarch64-pc-windows-msvc", { verifiers: { windows: (p) => checked.push(p), macos() {} } });
+  const members = [];
+  const verifiers = {
+    windows: (p) => checked.push(p),
+    windowsCatalog: (cat, file) => members.push([cat, file]),
+    macos() {},
+  };
+  const result = stage(root, "aarch64-pc-windows-msvc", { verifiers });
   assert.deepEqual(result, { staged: true, reason: "signed" });
   assert.deepEqual(readdirSync(payload).sort(), [".gitkeep", "FerryxMic.cat", "FerryxMic.inf", "ferryxmic.sys"]);
   assert.equal(readFileSync(join(payload, "ferryxmic.sys"), "utf8"), "sys-arm64");
   // .cat and .sys are checked in the signed package and again after the copy.
   assert.equal(checked.length, 4);
+  // The .inf and .sys must be members of the catalog next to them, in both places.
+  const signedArm64 = join(root, "signed/arm64");
+  assert.deepEqual(members, [
+    [join(signedArm64, "FerryxMic.cat"), join(signedArm64, "FerryxMic.inf")],
+    [join(signedArm64, "FerryxMic.cat"), join(signedArm64, "ferryxmic.sys")],
+    [join(payload, "FerryxMic.cat"), join(payload, "FerryxMic.inf")],
+    [join(payload, "FerryxMic.cat"), join(payload, "ferryxmic.sys")],
+  ]);
+});
+
+test("an INF the signed catalog does not cover is never staged", (t) => {
+  const root = tempDir(t);
+  const payload = payloadWithStale(root);
+  signedPackage(join(root, "signed"), "windows", windowsFiles);
+  const verifiers = {
+    windows() {},
+    windowsCatalog(cat, file) {
+      if (file.endsWith(".inf")) throw new Error(`${file} is not covered by the signed catalog ${cat}`);
+    },
+    macos() {},
+  };
+  assert.throws(() => stage(root, "x86_64-pc-windows-msvc", { verifiers }), /FerryxMic\.inf is not covered by the signed catalog/);
+  assert.deepEqual(readdirSync(payload), [".gitkeep"]);
 });
 
 test("an unsigned driver is never staged: a failing signature check stops the build", (t) => {
@@ -101,6 +130,7 @@ test("an unsigned driver is never staged: a failing signature check stops the bu
     windows(p) {
       throw new Error(`${p} is not Microsoft-signed (signature status NotSigned)`);
     },
+    windowsCatalog() {},
     macos() {},
   };
   assert.throws(() => stage(root, "x86_64-pc-windows-msvc", { verifiers: reject }), /not Microsoft-signed/);
@@ -150,7 +180,7 @@ test("a verified macOS driver is staged with its install scripts", (t) => {
     "FerryxMic.driver/Contents/_CodeSignature/CodeResources": "seal",
   });
   const checked = [];
-  const result = stage(root, "aarch64-apple-darwin", { verifiers: { windows() {}, macos: (p) => checked.push(p) } });
+  const result = stage(root, "aarch64-apple-darwin", { verifiers: { windows() {}, windowsCatalog() {}, macos: (p) => checked.push(p) } });
   assert.equal(result.staged, true);
   assert.deepEqual(readdirSync(payload).sort(), [".gitkeep", "FerryxMic.driver", "install.sh", "uninstall.sh"]);
   assert.ok(existsSync(join(payload, "FerryxMic.driver/Contents/MacOS/FerryxMic")));
@@ -189,6 +219,75 @@ test("Windows: the real Authenticode check rejects an unsigned package", { skip:
   assert.throws(() => stage(root, "x86_64-pc-windows-msvc", { verifiers: undefined }), /is not Microsoft-signed \(signature status \w+\)/);
   assert.deepEqual(readdirSync(payload), [".gitkeep"]);
 });
+
+// A driver catalog made with makecat and signed by a throwaway code-signing certificate that is
+// trusted as a root only for this test. Trusting a root changes the machine, so this runs only on a
+// GitHub Actions runner (an ephemeral VM).
+const CATALOG_FIXTURE = String.raw`
+$ErrorActionPreference = 'Stop'
+$dir = $env:FERRYXMIC_FIXTURE
+$kits = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+$bin = Get-ChildItem (Join-Path $kits 'bin') -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'x64\makecat.exe') } |
+  Sort-Object Name -Descending | Select-Object -First 1
+if (-not $bin) { throw "makecat.exe not found under $kits" }
+$cdf = @('[CatalogHeader]', 'Name=FerryxMic.cat', 'PublicVersion=0x0000001', 'EncodingType=0x00010001',
+  'CATATTR1=0x10010001:OSAttr:2:10.0', '[CatalogFiles]', '<hash>FerryxMic.inf=FerryxMic.inf')
+Set-Content -LiteralPath (Join-Path $dir 'FerryxMic.cdf') -Value $cdf -Encoding Ascii
+Push-Location $dir
+try {
+  & (Join-Path $bin.FullName 'x64\makecat.exe') FerryxMic.cdf | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "makecat failed: $LASTEXITCODE" }
+} finally { Pop-Location }
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Ferryx catalog test signer' -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
+$rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
+$rootStore.Open('ReadWrite')
+$rootStore.Add([System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cert.RawData))
+$rootStore.Close()
+Write-Output $cert.Thumbprint
+& (Join-Path $bin.FullName 'x64\signtool.exe') sign /sha1 $cert.Thumbprint /s My /fd sha256 (Join-Path $dir 'FerryxMic.cat') | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "signtool sign failed: $LASTEXITCODE" }
+`;
+
+const REMOVE_TEST_CERT = String.raw`
+$ErrorActionPreference = 'Stop'
+foreach ($location in @(@('My', 'CurrentUser'), @('Root', 'LocalMachine'))) {
+  $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($location[0], $location[1])
+  $store.Open('ReadWrite')
+  foreach ($found in @($store.Certificates.Find('FindByThumbprint', $env:FERRYXMIC_THUMBPRINT, $false))) { $store.Remove($found) }
+  $store.Close()
+}
+`;
+
+test(
+  "Windows: catalog membership is checked with signtool against a real signed catalog",
+  { skip: process.platform !== "win32" || process.env.GITHUB_ACTIONS !== "true" },
+  (t) => {
+    const dir = tempDir(t);
+    writeFile(join(dir, "FerryxMic.inf"), "[Version]\r\nSignature=\"$WINDOWS NT$\"\r\nCatalogFile=FerryxMic.cat\r\n");
+    const fixture = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", CATALOG_FIXTURE], {
+      encoding: "utf8",
+      env: { ...process.env, FERRYXMIC_FIXTURE: dir },
+    });
+    const thumbprint = fixture.stdout.trim().split(/\r?\n/)[0] ?? "";
+    if (/^[0-9A-F]{40}$/.test(thumbprint)) {
+      t.after(() => {
+        const removed = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", REMOVE_TEST_CERT], {
+          encoding: "utf8",
+          env: { ...process.env, FERRYXMIC_THUMBPRINT: thumbprint },
+        });
+        assert.equal(removed.status, 0, removed.stderr);
+      });
+    }
+    assert.equal(fixture.status, 0, fixture.stderr);
+    const catalog = join(dir, "FerryxMic.cat");
+
+    defaultVerifiers.windowsCatalog(catalog, join(dir, "FerryxMic.inf"));
+
+    const mismatched = join(dir, "mismatched", "FerryxMic.inf");
+    writeFile(mismatched, "[Version]\r\nSignature=\"$WINDOWS NT$\"\r\n; edited after signing\r\n");
+    assert.throws(() => defaultVerifiers.windowsCatalog(catalog, mismatched), /FerryxMic\.inf is not covered by the signed catalog/);
+  },
+);
 
 test("macOS: the real check rejects an ad-hoc signed driver bundle", { skip: process.platform !== "darwin" }, (t) => {
   const root = tempDir(t);

@@ -60,6 +60,13 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Never on CI. Checked before anything else, so no CI run reaches the inputs, the certificate store
+# or Partner Center.
+if (($env:GITHUB_ACTIONS -eq 'true') -or [bool]$env:CI) {
+  [Console]::Error.WriteLine('sign-windows-mic: refusing to sign or submit on CI: attestation signing runs only on the owner''s machine (LOCAL_RELEASE_RUNBOOK.md)')
+  exit 1
+}
+
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $driverSource = Join-Path $repoRoot 'drivers\windows\FerryxMic'
 if (-not $DriverOut) { $DriverOut = Join-Path $driverSource 'out' }
@@ -136,8 +143,6 @@ function Assert-MicrosoftSigned([string]$path) {
 }
 
 # --- 1. inputs ---------------------------------------------------------------------------------
-$onCi = ($env:GITHUB_ACTIONS -eq 'true') -or [bool]$env:CI
-
 $inputs = @{}
 if (-not $SignedCabDir) {
   foreach ($arch in $architectures) {
@@ -194,8 +199,6 @@ if (-not $CabOnly) {
     Fail 'Partner Center API credentials missing: set FERRYX_PC_TENANT_ID, FERRYX_PC_CLIENT_ID and FERRYX_PC_CLIENT_SECRET (an Entra app with the Manager role; see the runbook)'
   }
 }
-
-if ($onCi) { Fail 'refusing to sign or submit on CI: attestation signing runs only on the owner''s machine (LOCAL_RELEASE_RUNBOOK.md)' }
 
 # --- 3. CABs -----------------------------------------------------------------------------------
 $cabs = @{}

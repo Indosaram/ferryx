@@ -6,7 +6,12 @@
 .DESCRIPTION
   Needs no certificate, WDK or Partner Center access, so it runs on any Windows machine or CI
   runner. Fake driver outputs are written to a temporary directory (minimal PE headers with the
-  right machine type) and passed with -DriverOut.
+  right machine type) and passed with -DriverOut. The script refuses to run on CI before anything
+  else, so every child except the CI case runs with the CI variables removed from its environment.
+
+  The non-EV case creates a throwaway code-signing certificate and trusts it in LocalMachine\Root
+  for the duration of the case. That only happens on a GitHub Actions runner (an ephemeral VM);
+  elsewhere the case is reported as SKIP.
 #>
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -16,6 +21,8 @@ $shell = (Get-Process -Id $PID).Path
 $root = Join-Path ([System.IO.Path]::GetTempPath()) ("ferryxmic-sign-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null
 $failures = 0
+$onEphemeralRunner = $env:GITHUB_ACTIONS -eq 'true'
+$clearedVariables = 'CI', 'GITHUB_ACTIONS', 'FERRYX_EV_CERT_THUMBPRINT', 'FERRYX_PC_TENANT_ID', 'FERRYX_PC_CLIENT_ID', 'FERRYX_PC_CLIENT_SECRET'
 
 function New-FakePe([string]$path, [uint16]$machine) {
   $bytes = New-Object byte[] 256
@@ -37,9 +44,37 @@ function New-FakeDriverOut([string]$dir, [hashtable]$machines) {
   $dir
 }
 
+function Find-SignTool {
+  $kitsRoot = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+  $tool = Get-ChildItem (Join-Path $kitsRoot 'bin') -Recurse -Filter signtool.exe |
+    Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+  if (-not $tool) { throw "signtool.exe not found under $kitsRoot" }
+  $tool.FullName
+}
+
+# A self-signed code-signing certificate without the EV policy, trusted as a root for the case.
+function New-TrustedNonEvCert {
+  $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Ferryx non-EV test signer' `
+    -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 2048 -NotAfter (Get-Date).AddDays(1)
+  $root = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
+  $root.Open('ReadWrite')
+  try { $root.Add([System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cert.RawData)) } finally { $root.Close() }
+  $cert
+}
+
+function Remove-TestCert([string]$thumbprint) {
+  foreach ($location in @(@('My', 'CurrentUser'), @('Root', 'LocalMachine'))) {
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($location[0], $location[1])
+    $store.Open('ReadWrite')
+    try {
+      foreach ($found in @($store.Certificates.Find('FindByThumbprint', $thumbprint, $false))) { $store.Remove($found) }
+    } finally { $store.Close() }
+  }
+}
+
 function Invoke-Case([string]$name, [string[]]$arguments, [string]$expected, [hashtable]$environment = @{}) {
   $saved = @{}
-  foreach ($key in 'FERRYX_EV_CERT_THUMBPRINT', 'FERRYX_PC_TENANT_ID', 'FERRYX_PC_CLIENT_ID', 'FERRYX_PC_CLIENT_SECRET') {
+  foreach ($key in $clearedVariables) {
     $saved[$key] = [Environment]::GetEnvironmentVariable($key)
     [Environment]::SetEnvironmentVariable($key, $null)
   }
@@ -63,6 +98,8 @@ function Invoke-Case([string]$name, [string[]]$arguments, [string]$expected, [ha
 }
 
 try {
+  Invoke-Case 'refuses to run on CI' @('-DriverOut', (Join-Path $root 'absent')) 'refusing to sign or submit on CI' @{ CI = '1' }
+  Invoke-Case 'refuses to run on GitHub Actions' @('-DriverOut', (Join-Path $root 'absent')) 'refusing to sign or submit on CI' @{ GITHUB_ACTIONS = 'true' }
   Invoke-Case 'missing driver build output' @('-DriverOut', (Join-Path $root 'absent')) 'missing driver build output'
 
   $wrongArch = New-FakeDriverOut (Join-Path $root 'wrong-arch') @{ x64 = [uint16]0xAA64; arm64 = [uint16]0xAA64 }
@@ -86,6 +123,28 @@ try {
   foreach ($arch in 'x64', 'arm64') { Set-Content -LiteralPath (Join-Path $junk "FerryxMic-$arch.cab") -Value 'not a cabinet' }
   Invoke-Case 'corrupt attestation CAB' @('-SignedCabDir', $junk) 'Partner Center accepts only EV-signed attestation CABs'
   Invoke-Case 'missing attestation CAB' @('-SignedCabDir', (Join-Path $root 'no-cabs')) 'missing CAB'
+
+  if ($onEphemeralRunner) {
+    $nonEv = Join-Path $root 'non-ev-cabs'
+    New-Item -ItemType Directory -Path $nonEv | Out-Null
+    foreach ($arch in 'x64', 'arm64') { Copy-Item -LiteralPath (Join-Path $cabs "FerryxMic-$arch.cab") -Destination $nonEv }
+    $signer = New-TrustedNonEvCert
+    try {
+      $signtool = Find-SignTool
+      foreach ($arch in 'x64', 'arm64') {
+        $cab = Join-Path $nonEv "FerryxMic-$arch.cab"
+        & $signtool sign /sha1 $signer.Thumbprint /s My /fd sha256 $cab | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "signtool could not sign the $arch test CAB" }
+        $status = (Get-AuthenticodeSignature -LiteralPath $cab).Status
+        if ($status -ne 'Valid') { throw "the $arch test CAB signature is $status, not Valid: the case would not test the EV check" }
+      }
+      Invoke-Case 'CAB validly signed by a non-EV certificate' @('-SignedCabDir', $nonEv) 'which is not an EV code-signing certificate'
+    } finally {
+      Remove-TestCert $signer.Thumbprint
+    }
+  } else {
+    Write-Host 'CASE SKIP CAB validly signed by a non-EV certificate (trusts a test root; runs only on a GitHub Actions runner)'
+  }
 } finally {
   Remove-Item -LiteralPath $root -Recurse -Force
 }

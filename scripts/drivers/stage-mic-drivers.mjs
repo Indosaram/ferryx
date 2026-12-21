@@ -11,7 +11,8 @@
  * source it was built from). This script empties the payload directory the platform's tauri
  * config bundles (tauri.windows.conf.json / tauri.macos.conf.json), then copies the package in
  * only when the manifest matches the files byte for byte, the source tree matches HEAD, and the
- * OS signature check passes:
+ * OS signature checks pass (on Windows: the .sys and .cat are Microsoft-signed, and the .inf and
+ * .sys are both members of that signed catalog):
  *   Windows: <resources>/drivers/windows/{FerryxMic.inf,ferryxmic.sys,FerryxMic.cat} for the
  *            target architecture (NSIS/MSI; the MSIX build never copies it)
  *   macOS:   <resources>/drivers/macos/{FerryxMic.driver,install.sh,uninstall.sh}
@@ -113,6 +114,33 @@ export const defaultVerifiers = {
       throw new Error(`${path} is signed by '${subject}', not '${MICROSOFT_SIGNER}'`);
     }
   },
+  /**
+   * `file` must be listed in the signed driver catalog `catalog`. A driver package is installed
+   * from its INF, and PnP checks the INF and every file it copies against the catalog hashes, so an
+   * INF that is not in the catalog could never install. `signtool verify /pa /c` looks the file's
+   * hash up in the catalog and validates the catalog's signature chain with the default Authenticode
+   * policy (the Microsoft signer itself is checked by `windows` above).
+   */
+  windowsCatalog(catalog, file) {
+    if (process.platform !== "win32") {
+      throw new Error(`catalog membership of ${file} can only be checked on Windows; build Windows bundles on Windows`);
+    }
+    const script =
+      "$kits = (Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots' -ErrorAction SilentlyContinue).KitsRoot10; " +
+      "if (-not $kits) { [Console]::Error.WriteLine('Windows Kits 10 is not installed: signtool.exe is needed'); exit 3 }; " +
+      "$tool = Get-ChildItem (Join-Path $kits 'bin') -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue | " +
+      "Where-Object { $_.FullName -match '\\\\x64\\\\' } | Sort-Object FullName -Descending | Select-Object -First 1; " +
+      "if (-not $tool) { [Console]::Error.WriteLine(\"signtool.exe not found under $kits\"); exit 3 }; " +
+      "& $tool.FullName verify /pa /c $env:FERRYXMIC_CATALOG $env:FERRYXMIC_MEMBER 2>&1 | Out-String | Write-Output; exit $LASTEXITCODE";
+    const result = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+      env: { ...process.env, FERRYXMIC_CATALOG: catalog, FERRYXMIC_MEMBER: file },
+    });
+    if (result.error) throw result.error;
+    const output = `${result.stdout}${result.stderr}`.trim();
+    if (result.status === 3) throw new Error(`cannot check catalog membership of ${file}: ${output}`);
+    if (result.status !== 0) throw new Error(`${file} is not covered by the signed catalog ${catalog}: ${output}`);
+  },
   macos(path) {
     if (process.platform !== "darwin") {
       throw new Error(`the Developer ID signature of ${path} can only be checked on macOS; build macOS bundles on macOS`);
@@ -195,9 +223,14 @@ function stageSigned({ driver, repoRoot, signedDir, payloadDir, verifiers, sourc
     for (const file of sources) {
       if (!existsSync(file)) throw new Error(`the signed package has no ${driver.arch}/${file.split(sep).pop()}`);
     }
-    for (const file of sources.filter((f) => !f.endsWith(".inf"))) verifiers.windows(file);
+    const checkPackage = (dir) => {
+      const at = (name) => join(dir, name);
+      for (const name of WINDOWS_DRIVER_FILES.filter((n) => !n.endsWith(".inf"))) verifiers.windows(at(name));
+      for (const name of WINDOWS_DRIVER_FILES.filter((n) => !n.endsWith(".cat"))) verifiers.windowsCatalog(at("FerryxMic.cat"), at(name));
+    };
+    checkPackage(join(signedDir, driver.arch));
     for (const file of sources) cpSync(file, join(payloadDir, file.split(sep).pop()));
-    for (const name of WINDOWS_DRIVER_FILES.filter((n) => !n.endsWith(".inf"))) verifiers.windows(join(payloadDir, name));
+    checkPackage(payloadDir);
   } else {
     const bundle = join(signedDir, "FerryxMic.driver");
     if (!existsSync(join(bundle, "Contents/Info.plist"))) throw new Error(`the signed package has no FerryxMic.driver bundle`);
