@@ -1212,6 +1212,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         LeaseCommand::Query { reply } => {
                             let query = SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                                 request_id: request_id(),
+                                supervisor_id: None,
                                 no_holder_reported: self.state.no_holder_delivered(),
                             });
                             let ack = self.transport.call(query).await.ok();
@@ -1355,6 +1356,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                     let query =
                         SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                             request_id: request_id(),
+                            supervisor_id: None,
                             no_holder_reported: self.state.no_holder_delivered(),
                         });
                     match self.transport.call(query).await {
@@ -1372,6 +1374,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 Action::SendAcquire { force } => (
                     SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
                         request_id: request_id(),
+                        supervisor_id: None,
                         // The relay grants a takeover only against the checkpoint it recorded.
                         checkpoint_id: self.checkpoints.local().map(|local| local.id),
                         force,
@@ -1384,6 +1387,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                     let renew =
                         SupervisorLeaseRequest::SupervisorLeaseRenew(SupervisorLeaseRenew {
                             request_id: request_id(),
+                            supervisor_id: None,
                             fence,
                             checkpoint_id: reported.clone(),
                         });
@@ -1397,6 +1401,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                     let release =
                         SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
                             request_id: request_id(),
+                            supervisor_id: None,
                             fence,
                             checkpoint_id: self.checkpoints.published(),
                             reserved_for: None,
@@ -1487,6 +1492,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         };
         let release = SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
             request_id: request_id(),
+            supervisor_id: None,
             fence,
             checkpoint_id: self.checkpoints.published(),
             reserved_for: Some(target),
@@ -1590,6 +1596,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 let acquire =
                     SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
                         request_id: request_id(),
+                        supervisor_id: None,
                         checkpoint_id: checkpoint.map(str::to_owned),
                         force: false,
                     });
@@ -1620,6 +1627,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         for _ in 0..release_attempts {
             let release = SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
                 request_id: request_id(),
+                supervisor_id: None,
                 fence,
                 checkpoint_id: checkpoint.map(str::to_owned),
                 reserved_for: Some(to.to_owned()),
@@ -1704,6 +1712,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         }
         let query = SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
             request_id: request_id(),
+            supervisor_id: None,
             no_holder_reported: self.state.no_holder_delivered(),
         });
         match self.transport.call(query).await {
@@ -3882,7 +3891,7 @@ mod tests {
         }
 
         fn row(&self) -> crate::account::store::SupervisorLeaseRecord {
-            lease::current_in(self.dir.path(), STORE_USER)
+            lease::current_in(self.dir.path(), STORE_USER, lease::DEFAULT_SUPERVISOR_ID)
                 .unwrap()
                 .expect("a lease row")
         }
@@ -3891,7 +3900,15 @@ mod tests {
         fn seed(&self, machine: &str, checkpoint: Option<&str>) -> u64 {
             let now = self.now();
             lease::lease_transaction(self.dir.path(), |tx| {
-                lease::acquire(tx, STORE_USER, machine, now, checkpoint, false)
+                lease::acquire(
+                    tx,
+                    STORE_USER,
+                    lease::DEFAULT_SUPERVISOR_ID,
+                    machine,
+                    now,
+                    checkpoint,
+                    false,
+                )
             })
             .unwrap()
             .fence
@@ -3916,7 +3933,15 @@ mod tests {
         fn release(&self, machine: &str, fence: u64, checkpoint: &str) {
             let now = self.now();
             let released = lease::lease_transaction(self.dir.path(), |tx| {
-                lease::release(tx, STORE_USER, machine, fence, now, Some(checkpoint))
+                lease::release(
+                    tx,
+                    STORE_USER,
+                    lease::DEFAULT_SUPERVISOR_ID,
+                    machine,
+                    fence,
+                    now,
+                    Some(checkpoint),
+                )
             })
             .unwrap();
             assert!(released);
@@ -3936,8 +3961,15 @@ mod tests {
         fn span(&self) -> crate::remote::protocol::SupervisorLeaseNoHolder {
             let now = self.now();
             lease::lease_read(self.dir.path(), |conn| {
-                let row = lease::current(conn, STORE_USER)?;
-                lease::no_holder_span(conn, STORE_USER, row.as_ref(), now, None)
+                let row = lease::current(conn, STORE_USER, lease::DEFAULT_SUPERVISOR_ID)?;
+                lease::no_holder_span(
+                    conn,
+                    STORE_USER,
+                    lease::DEFAULT_SUPERVISOR_ID,
+                    row.as_ref(),
+                    now,
+                    None,
+                )
             })
             .unwrap()
         }
@@ -3968,7 +4000,7 @@ mod tests {
         fn answer(&self, me: &str, request: &SupervisorLeaseRequest) -> SupervisorLeaseAck {
             let now = self.now();
             let dir = self.dir.path();
-            let row = lease::current_in(dir, STORE_USER).unwrap();
+            let row = lease::current_in(dir, STORE_USER, lease::DEFAULT_SUPERVISOR_ID).unwrap();
             let epoch = lease::lease_read(dir, lease::relay_epoch).unwrap();
             let read_only = *self.read_only.lock();
             let quarantined = !read_only
@@ -4030,7 +4062,15 @@ mod tests {
                 SupervisorLeaseRequest::SupervisorLeaseAcquire(acquire) => {
                     let checkpoint = acquire.checkpoint_id.as_deref();
                     match lease::lease_transaction(dir, |tx| {
-                        lease::acquire(tx, STORE_USER, me, now, checkpoint, acquire.force)
+                        lease::acquire(
+                            tx,
+                            STORE_USER,
+                            lease::DEFAULT_SUPERVISOR_ID,
+                            me,
+                            now,
+                            checkpoint,
+                            acquire.force,
+                        )
                     }) {
                         Ok(granted) => {
                             describe(SupervisorLeaseOutcome::Granted, None, Some(&granted))
@@ -4068,7 +4108,15 @@ mod tests {
                 SupervisorLeaseRequest::SupervisorLeaseRenew(renew) => {
                     let checkpoint = renew.checkpoint_id.as_deref();
                     match lease::lease_transaction(dir, |tx| {
-                        lease::renew(tx, STORE_USER, me, renew.fence, now, checkpoint)
+                        lease::renew(
+                            tx,
+                            STORE_USER,
+                            lease::DEFAULT_SUPERVISOR_ID,
+                            me,
+                            renew.fence,
+                            now,
+                            checkpoint,
+                        )
                     }) {
                         Ok(renewed) => {
                             describe(SupervisorLeaseOutcome::Renewed, None, Some(&renewed))
@@ -4087,15 +4135,22 @@ mod tests {
                             Some(target) => lease::release_to(
                                 tx,
                                 STORE_USER,
+                                lease::DEFAULT_SUPERVISOR_ID,
                                 me,
                                 release.fence,
                                 now,
                                 checkpoint,
                                 target,
                             ),
-                            None => {
-                                lease::release(tx, STORE_USER, me, release.fence, now, checkpoint)
-                            }
+                            None => lease::release(
+                                tx,
+                                STORE_USER,
+                                lease::DEFAULT_SUPERVISOR_ID,
+                                me,
+                                release.fence,
+                                now,
+                                checkpoint,
+                            ),
                         })
                         .unwrap();
                     if !released {
@@ -4105,7 +4160,8 @@ mod tests {
                             row.as_ref(),
                         );
                     }
-                    let row = lease::current_in(dir, STORE_USER).unwrap();
+                    let row =
+                        lease::current_in(dir, STORE_USER, lease::DEFAULT_SUPERVISOR_ID).unwrap();
                     describe(SupervisorLeaseOutcome::Released, None, row.as_ref())
                 }
                 SupervisorLeaseRequest::SupervisorLeaseQuery(query) => {
@@ -4129,8 +4185,16 @@ mod tests {
                         let report = (query.no_holder_reported && !read_only).then_some(me);
                         ack.no_holder = Some(
                             lease::lease_transaction(dir, |tx| {
-                                let row = lease::current(tx, STORE_USER)?;
-                                lease::no_holder_span(tx, STORE_USER, row.as_ref(), now, report)
+                                let row =
+                                    lease::current(tx, STORE_USER, lease::DEFAULT_SUPERVISOR_ID)?;
+                                lease::no_holder_span(
+                                    tx,
+                                    STORE_USER,
+                                    lease::DEFAULT_SUPERVISOR_ID,
+                                    row.as_ref(),
+                                    now,
+                                    report,
+                                )
                             })
                             .unwrap(),
                         );
@@ -5151,6 +5215,7 @@ mod tests {
             lease::acquire(
                 tx,
                 STORE_USER,
+                lease::DEFAULT_SUPERVISOR_ID,
                 "mach-b",
                 now,
                 Some(b_state.id.as_str()),
@@ -5163,6 +5228,7 @@ mod tests {
             lease::release(
                 tx,
                 STORE_USER,
+                lease::DEFAULT_SUPERVISOR_ID,
                 "mach-b",
                 taken.fence,
                 now,

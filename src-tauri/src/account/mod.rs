@@ -12,6 +12,7 @@ pub mod peer_record;
 pub mod service;
 pub mod sidebar_doc;
 pub mod store;
+pub mod supervisor_bots;
 pub mod supervisor_lease;
 
 #[cfg(test)]

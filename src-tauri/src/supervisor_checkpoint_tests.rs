@@ -52,7 +52,7 @@ impl Relay {
     }
 
     fn row(&self) -> crate::account::store::SupervisorLeaseRecord {
-        lease::current_in(self.dir.path(), USER)
+        lease::current_in(self.dir.path(), USER, lease::DEFAULT_SUPERVISOR_ID)
             .unwrap()
             .expect("a lease row")
     }
@@ -63,14 +63,24 @@ impl Relay {
         checkpoint: Option<&str>,
         force: bool,
     ) -> Result<u64, lease::LeaseError> {
-        self.tx(|tx, now| lease::acquire(tx, USER, machine, now, checkpoint, force))
-            .map(|row| row.fence)
+        self.tx(|tx, now| {
+            lease::acquire(
+                tx,
+                USER,
+                lease::DEFAULT_SUPERVISOR_ID,
+                machine,
+                now,
+                checkpoint,
+                force,
+            )
+        })
+        .map(|row| row.fence)
     }
 
     /// The relay's query answer, as `query_outcome` + `describe_lease` give it.
     fn query(&self, machine: &str) -> SupervisorLeaseAck {
         let now = *self.now.lock();
-        let row = lease::current_in(self.dir.path(), USER).unwrap();
+        let row = lease::current_in(self.dir.path(), USER, lease::DEFAULT_SUPERVISOR_ID).unwrap();
         let epoch = lease::lease_read(self.dir.path(), lease::relay_epoch).unwrap();
         let (outcome, reason) = match &row {
             Some(row) if !row.released && now < row.expires_at + lease::GRACE_SECS => {
@@ -162,7 +172,18 @@ impl MoveLease for Lease<'_> {
             return false;
         };
         self.relay
-            .tx(|tx, now| lease::release_to(tx, USER, self.me, fence, now, checkpoint, previous))
+            .tx(|tx, now| {
+                lease::release_to(
+                    tx,
+                    USER,
+                    lease::DEFAULT_SUPERVISOR_ID,
+                    self.me,
+                    fence,
+                    now,
+                    checkpoint,
+                    previous,
+                )
+            })
             .unwrap()
     }
 }
@@ -200,7 +221,16 @@ impl MovePeer for Holder<'_> {
         let released = self
             .relay
             .tx(|tx, now| {
-                lease::release_to(tx, USER, A, self.fence, now, Some(id.as_str()), target)
+                lease::release_to(
+                    tx,
+                    USER,
+                    lease::DEFAULT_SUPERVISOR_ID,
+                    A,
+                    self.fence,
+                    now,
+                    Some(id.as_str()),
+                    target,
+                )
             })
             .unwrap();
         assert!(released);
@@ -345,7 +375,8 @@ async fn a_move_with_a_live_holder_transfers_the_checkpoint_and_the_lease() {
     assert_eq!(*lease.acquires.lock(), vec![false], "never forced");
     assert!(lease.hand_backs.lock().is_empty());
     // The old holder is a standby now: its renew is refused.
-    let renew = relay.tx(|tx, now| lease::renew(tx, USER, A, fence, now, None));
+    let renew = relay
+        .tx(|tx, now| lease::renew(tx, USER, lease::DEFAULT_SUPERVISOR_ID, A, fence, now, None));
     assert_eq!(renew.unwrap_err(), lease::LeaseError::NotHolder);
     assert_eq!(relay.query(A).outcome, SupervisorLeaseOutcome::Refused);
 }
@@ -386,7 +417,7 @@ async fn a_checkpoint_the_target_would_refuse_is_refused_before_the_holder_relea
     assert_eq!((row.holder_machine_id.as_str(), row.fence), (A, fence));
     assert!(
         relay
-            .tx(|tx, now| lease::renew(tx, USER, A, fence, now, None))
+            .tx(|tx, now| lease::renew(tx, USER, lease::DEFAULT_SUPERVISOR_ID, A, fence, now, None))
             .is_ok(),
         "A still holds"
     );
@@ -678,7 +709,16 @@ async fn a_move_release_from_an_older_relay_epoch_is_imported_as_a_restore() {
     let (holder, lease) = (holder(&relay, fence, true), lease(&relay, &state));
     let id = holder.newest();
     assert!(relay
-        .tx(|tx, now| lease::release_to(tx, USER, A, fence, now, Some(id.as_str()), B))
+        .tx(|tx, now| lease::release_to(
+            tx,
+            USER,
+            lease::DEFAULT_SUPERVISOR_ID,
+            A,
+            fence,
+            now,
+            Some(id.as_str()),
+            B
+        ))
         .unwrap());
     relay.tx(|tx, _| lease::bump_relay_epoch(tx)).unwrap();
     assert_eq!(
@@ -707,7 +747,18 @@ fn a_running_move_reservation_blocks_auto_promotion_of_every_other_machine() {
     let relay = Relay::new();
     let fence = relay.acquire(A, None, false).unwrap();
     relay
-        .tx(|tx, now| lease::release_to(tx, USER, A, fence, now, None, B))
+        .tx(|tx, now| {
+            lease::release_to(
+                tx,
+                USER,
+                lease::DEFAULT_SUPERVISOR_ID,
+                A,
+                fence,
+                now,
+                None,
+                B,
+            )
+        })
         .unwrap();
     let state = CheckpointState::default();
 
