@@ -1,5 +1,5 @@
 import { openRemoteChatView, openRemoteSessionSwitcher, openRemoteTerminalView, hasRemoteWorkspaceHeader } from "./testOpenTerminal";
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import { findSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { RemoteApp } from "./RemoteApp";
@@ -697,11 +697,44 @@ describe("RemoteApp machine inventory selection", () => {
       });
     });
 
-    it("keeps the terminal when the computer refuses the other worktree", async () => {
+    it("says on the phone why the other worktree did not open and offers another try", async () => {
+      const harness = await attachMainInTerminal([session(SID_FIRST, "alpha-shell")]);
+      harness.setSessions([session(SID_FIRST, "alpha-shell")], "partial");
+      await openWorkspacePicker();
+      const feature = await findSidebarRow("ws-ferryx", "feature");
+      await act(async () => { fireEvent.click(feature); });
+      await screen.findByText(/still listing its terminals/);
+      expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+      expect(screen.queryByTestId("mobile-chat-workspace")).toBeNull();
+      expect(harness.sessionCreatePosts()).toEqual([]);
+    });
+
+    it("keeps the open terminal on a wide screen when the computer refuses the other worktree", async () => {
+      const listeners = new Set<(event: MediaQueryListEvent) => void>();
+      let wide = false;
+      const matchMedia = vi.fn((query: string) => ({
+        media: query,
+        get matches() { return wide && query === "(min-width: 768px)"; },
+        addEventListener: (_: string, listener: (event: MediaQueryListEvent) => void) => {
+          if (query === "(min-width: 768px)") listeners.add(listener);
+        },
+        removeEventListener: (_: string, listener: (event: MediaQueryListEvent) => void) => { listeners.delete(listener); },
+        addListener: () => {},
+        removeListener: () => {},
+      }));
+      const previousMatchMedia = window.matchMedia;
+      Object.defineProperty(window, "matchMedia", { configurable: true, writable: true, value: matchMedia });
+      onTestFinished(() => {
+        Object.defineProperty(window, "matchMedia", { configurable: true, writable: true, value: previousMatchMedia });
+      });
+      const widen = () => {
+        wide = true;
+        listeners.forEach((listener) => listener({ matches: true } as MediaQueryListEvent));
+      };
       const harness = await attachMainInTerminal([session(SID_FIRST, "alpha-shell")]);
       // No running session there and a partial listing: the open is refused, not attached.
       harness.setSessions([session(SID_FIRST, "alpha-shell")], "partial");
-      await openWorkspacePicker();
+      act(() => widen());
       const feature = await findSidebarRow("ws-ferryx", "feature");
       await act(async () => { fireEvent.click(feature); });
       await screen.findByText(/still listing its terminals/);
