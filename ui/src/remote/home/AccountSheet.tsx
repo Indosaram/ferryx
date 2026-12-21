@@ -6,7 +6,6 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { AccountSessionError } from "../accountSession";
 import { MobileSheet, MobileSheetItem } from "../chat/MobileSheet";
 import { userFacingError } from "../userFacingError";
-import { useOverlayHistory } from "./usePhoneNavigation";
 
 const ACCOUNT_EMAIL_KEY = "ferryx.account.email";
 
@@ -66,7 +65,6 @@ export function AccountSheet({ open, onOpenChange, email, onOpenAppearance, onOp
   const deleteOpenRef = useRef<HTMLButtonElement | null>(null);
   // The step swap unmounts the focused control; hand focus to its replacement inside the sheet.
   const focusAfterSwapRef = useRef(false);
-  useOverlayHistory(open, () => onOpenChange(false));
 
   useEffect(() => {
     if (!focusAfterSwapRef.current) return;

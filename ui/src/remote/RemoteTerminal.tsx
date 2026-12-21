@@ -19,7 +19,6 @@ import {
   REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY,
 } from "../lib/storageKeys";
 import { MobileSheet } from "./chat/MobileSheet";
-import { useOverlayHistory } from "./home/usePhoneNavigation";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { parseInputControlMessage, type InputAckMessage, type InputResetMessage } from "../lib/terminalProtocol";
 import type { TransportPreference } from "../lib/directPathUpgrade";
@@ -977,7 +976,6 @@ export function RemoteTerminal({
   }, []);
   const [terminalMenuOpen, setTerminalMenuOpen] = useState(false);
   const hostedOptions = optionsContainer !== undefined;
-  useOverlayHistory(showKeyDock && terminalMenuOpen, () => setTerminalMenuOpen(false));
   const [keepScreenOn, setKeepScreenOnState] = useState(readStoredKeepScreenOn);
   const wakeLockSupported = isScreenWakeLockSupported();
   const setKeepScreenOn = useCallback((next: boolean) => {

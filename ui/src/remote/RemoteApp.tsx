@@ -4808,42 +4808,13 @@ export const RemoteHostConnection: React.FC<{
     }
   };
   const phoneBack = phoneNav.back;
-  // A selection backed out of on the Session screen ("Back to Worktrees") leaves no session to
-  // show, so the screen returns to the home it came from.
-  /* Platform back closes the topmost shell overlay before it walks the phone screens: an open
-     sheet, drawer or picker owns one history entry, and a popstate while it is open closes it.
-     Closing it any other way pops that entry so back never revisits a closed overlay. */
-  /* The worktree drawer, host drawer, Account sheet, overflow sheet, and session switcher all own
-     their entries through useOverlayHistory; counting them here too would push twice and pop an
-     incoming sheet (such as Actions -> Search) on the next tick. */
-  const overlayOpen = !desktopSidebar && phoneAlertsOpen;
-  const overlayEntryRef = useRef(false);
-  useEffect(() => {
-    if (!overlayOpen) {
-      if (overlayEntryRef.current) {
-        overlayEntryRef.current = false;
-        if (window.history.state?.[OVERLAY_HISTORY_KEY]) window.history.back();
-      }
-      return;
-    }
-    if (!overlayEntryRef.current) {
-      overlayEntryRef.current = true;
-      const base = window.history.state && typeof window.history.state === "object" ? window.history.state : {};
-      window.history.pushState({ ...base, [OVERLAY_HISTORY_KEY]: true }, "");
-    }
-    const onPop = (event: PopStateEvent) => {
-      if ((event.state as Record<string, unknown> | null)?.[OVERLAY_HISTORY_KEY]) return;
-      overlayEntryRef.current = false;
-      setPhoneAlertsOpen(false);
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, [overlayOpen]);
   /** The worktree a phone tap is opening while its tunnel is acquired; shown at once on the Session screen. */
   const [phoneOpening, setPhoneOpening] = useState<string | null>(null);
   const openPhoneSessionRef = useRef<(option: AccountWorktreeOption) => void>(() => {});
   const openPanelSessionRef = useRef<(sessionRef: string) => void>(() => {});
   const phoneSessionLost = phoneHome && phoneNav.screen.kind === "session" && !token && !initialAccountTarget && phoneOpening === null;
+  // A selection backed out of on the Session screen ("Back to Worktrees") leaves no session to
+  // show, so the screen returns to the home it came from.
   useEffect(() => {
     if (phoneSessionLost) phoneBack();
   }, [phoneBack, phoneSessionLost]);

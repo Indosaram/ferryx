@@ -11,7 +11,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Switch } from "../components/ui/switch";
 import { cn } from "../lib/cn";
 import { MobileSheet } from "./chat/MobileSheet";
-import { useOverlayHistory } from "./home/usePhoneNavigation";
 import {
   AGENT_HISTORY_PROVIDERS,
   agentHistoryProviderLabel,
@@ -177,7 +176,6 @@ function Snippet({ hit }: { readonly hit: RemoteHistoryHit }) {
 }
 
 export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose }: RemoteSearchSheetProps) {
-  useOverlayHistory(open, onClose);
   const onOpenChange = useCallback((next: boolean) => {
     if (!next) onClose();
   }, [onClose]);

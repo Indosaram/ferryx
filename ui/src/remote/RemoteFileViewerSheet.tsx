@@ -10,7 +10,6 @@ import { splitPreviewLines } from "../lib/previewMarkdown";
 import { highlightLinesSync, isCodeBlockTooLarge, loadHighlight } from "./chat/messages/codeHighlight";
 import { MobileSheet } from "./chat/MobileSheet";
 import { useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
-import { useOverlayHistory } from "./home/usePhoneNavigation";
 import { userFacingError } from "./userFacingError";
 
 export const WORKTREE_FILE_READ_ROUTE = "/api/v1/workspace/worktree-file-read";
@@ -182,7 +181,6 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
   const open = target !== null;
 
   // Back (Android, the browser) and the edge swipe close the sheet, never the session under it.
-  useOverlayHistory(open, onClose);
   const edgeRef = useEdgeSwipeBack({ enabled: edgeSwipe && open, onBack: onClose });
 
   useEffect(() => {

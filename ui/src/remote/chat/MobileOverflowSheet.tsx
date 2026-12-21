@@ -19,7 +19,6 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import { GIT_ACTION_LABEL, type GitLandingAction } from "../../lib/gitWriteTypes";
-import { useOverlayHistory } from "../home/usePhoneNavigation";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 import { formatMailUnread, remoteMailLabels } from "../RemoteMailSurface";
 
@@ -103,7 +102,6 @@ export function MobileOverflowSheet({
     if (!next) setConfirmingSignOut(false);
     onOpenChange(next);
   };
-  useOverlayHistory(open, () => changeOpen(false));
   const mailLabels = remoteMailLabels();
 
   return (

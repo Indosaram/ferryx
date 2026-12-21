@@ -13,7 +13,6 @@ import { cn } from "../../lib/cn";
 import type { ThemeDocumentV1 } from "../../lib/themeDocument";
 import { CURATED_THEMES } from "../../lib/themePalettes";
 import { MobileSheet } from "../chat/MobileSheet";
-import { useOverlayHistory } from "../home/usePhoneNavigation";
 
 const CONTROL = "min-h-11 w-full rounded-lg border border-chat-border bg-chat-surface px-3 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const THEMES: AppearanceTheme[] = ["charcoal", "dark", "light", "system"];
@@ -147,11 +146,11 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
 
 export function RemoteAppearanceSheet({ open, onOpenChange, compact = false }: { open: boolean; onOpenChange: (open: boolean) => void; compact?: boolean }) {
   const [importOpen, setImportOpen] = useState(false);
-  useOverlayHistory(open && !importOpen, () => onOpenChange(false));
   return (
     <MobileSheet open={open} onOpenChange={(next) => {
-      // The portalled import dialog owns Escape while it is open.
-      if (!importOpen) onOpenChange(next);
+      // The portalled import dialog is on top: back and Escape close it first.
+      if (importOpen) setImportOpen(false);
+      else onOpenChange(next);
     }} title="Appearance" ariaLabel="Appearance" testId="remote-appearance-sheet">
       {open ? <AppearanceControls importOpen={importOpen} setImportOpen={setImportOpen} compact={compact} /> : null}
     </MobileSheet>

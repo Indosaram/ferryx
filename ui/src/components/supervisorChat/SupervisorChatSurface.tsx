@@ -890,7 +890,7 @@ export function SupervisorChatSurface({
   );
 
   const topBar = (
-    <div className={cn("flex shrink-0 items-center gap-2 border-b border-chat-border", mobile ? "px-2 py-1.5" : "h-12 px-4")}>
+    <div className={cn("flex shrink-0 items-center gap-2 border-b border-chat-border", mobile ? cn("py-1.5 pr-2.5", selectedId ? "pl-2" : "pl-5") : "h-12 px-4")}>
       {mobile && selectedId ? (
         <button
           type="button"
