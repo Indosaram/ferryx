@@ -708,7 +708,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: './crates/ferryx-core -> target'
+          workspaces: |
+            ./crates/ferryx-core -> target
+            ./crates/ferryx-hub -> target
 
       - name: Run TLC runner self-tests
         run: bun test specs/tests/run-tlc.test.mjs
@@ -719,7 +721,17 @@ jobs:
       - name: Export Rust NDJSON traces
         env:
           FERRYX_TRACE_OUT_DIR: /tmp/ferryx-traces
-        run: cargo test --manifest-path crates/ferryx-core/Cargo.toml -- trace_export
+        run: |
+          cargo test --manifest-path crates/ferryx-core/Cargo.toml -- trace_export
+          cargo test --manifest-path crates/ferryx-hub/Cargo.toml --lib -- trace_export_attention_group
+
+      - name: Export UI NDJSON traces
+        env:
+          FERRYX_TRACE_OUT_DIR: /tmp/ferryx-traces
+        working-directory: ui
+        run: |
+          bun install --frozen-lockfile
+          bun run test src/lib/attentionGroup.trace
 
       - name: Validate positive NDJSON traces against TLA+ trace specs
         run: |
@@ -728,6 +740,8 @@ jobs:
           bun scripts/run-tlc.mjs --trace SessionReplayGapTrace /tmp/ferryx-traces/session_replay_gap.valid.ndjson
           bun scripts/run-tlc.mjs --trace AgentStateTrace /tmp/ferryx-traces/agent_state.valid.ndjson
           bun scripts/run-tlc.mjs --trace RemoteDesktopLockTrace /tmp/ferryx-traces/remote_desktop_lock.valid.ndjson
+          bun scripts/run-tlc.mjs --trace AttentionGroupTrace /tmp/ferryx-traces/attention_group.rust.valid.ndjson
+          bun scripts/run-tlc.mjs --trace AttentionGroupTrace /tmp/ferryx-traces/attention_group.ui.valid.ndjson
 
       - name: Verify negative NDJSON traces are rejected
         run: |
@@ -736,7 +750,9 @@ jobs:
             "DaemonHandoverTrace:/tmp/ferryx-traces/invalid_active_to_retired.ndjson" \
             "SessionReplayGapTrace:/tmp/ferryx-traces/session_replay_gap.negative.ndjson" \
             "AgentStateTrace:/tmp/ferryx-traces/agent_state.negative.ndjson" \
-            "RemoteDesktopLockTrace:/tmp/ferryx-traces/remote_desktop_lock.negative.ndjson"; do
+            "RemoteDesktopLockTrace:/tmp/ferryx-traces/remote_desktop_lock.negative.ndjson" \
+            "AttentionGroupTrace:/tmp/ferryx-traces/attention_group.rust.negative.ndjson" \
+            "AttentionGroupTrace:/tmp/ferryx-traces/attention_group.ui.negative.ndjson"; do
             spec="${pair%%:*}"
             trace="${pair#*:}"
             echo "Expecting rejection: ${spec} <- ${trace}"
@@ -745,7 +761,7 @@ jobs:
               exit 1
             fi
           done
-          echo "All 4 negative traces rejected as expected."
+          echo "All negative traces rejected as expected."
 
   # =========================================================================
   # 4. KANI BOUNDED MODEL CHECKING (ferryx-core)
