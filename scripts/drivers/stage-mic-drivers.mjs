@@ -1,0 +1,237 @@
+#!/usr/bin/env bun
+/**
+ * Stages the signed FerryxMic virtual microphone driver into the bundle payload, or omits it.
+ *
+ * The bundle never carries an unsigned driver. The signing scripts write the only accepted input:
+ *   Windows: scripts/drivers/sign-windows-mic.ps1 -> src-tauri/resources/drivers/windows/signed/
+ *            {x64,arm64}/{FerryxMic.inf,ferryxmic.sys,FerryxMic.cat} (Microsoft attestation-signed)
+ *   macOS:   scripts/drivers/build-macos-mic.sh -> src-tauri/resources/drivers/macos/signed/
+ *            FerryxMic.driver (Developer ID, hardened runtime, notarized and stapled)
+ * each with a ferryxmic-signed.json manifest (sha256 of every file, the git tree of the driver
+ * source it was built from). This script empties the payload directory the platform's tauri
+ * config bundles (tauri.windows.conf.json / tauri.macos.conf.json), then copies the package in
+ * only when the manifest matches the files byte for byte, the source tree matches HEAD, and the
+ * OS signature check passes:
+ *   Windows: <resources>/drivers/windows/{FerryxMic.inf,ferryxmic.sys,FerryxMic.cat} for the
+ *            target architecture (NSIS/MSI; the MSIX build never copies it)
+ *   macOS:   <resources>/drivers/macos/{FerryxMic.driver,install.sh,uninstall.sh}
+ * No signed package means the payload stays empty (only .gitkeep), the bundle has no driver and
+ * the host reports the virtual microphone as unavailable. A package that is present but fails a
+ * check stops the build. Linux has no driver: the host publishes a PipeWire source instead.
+ *
+ * Usage: bun scripts/drivers/stage-mic-drivers.mjs [--target <rust triple>]
+ *          [--signed-dir <dir>] [--payload-dir <dir>]
+ * The target defaults to TAURI_ENV_TARGET_TRIPLE, then the host triple.
+ */
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+export const SIGNED_MANIFEST = "ferryxmic-signed.json";
+export const WINDOWS_DRIVER_FILES = ["FerryxMic.cat", "FerryxMic.inf", "ferryxmic.sys"];
+export const MICROSOFT_SIGNER = "CN=Microsoft Windows Hardware Compatibility Publisher";
+const KEEP = ".gitkeep";
+
+/** The git paths whose tree a signed package is paired with. */
+export const DRIVER_SOURCE = {
+  windows: "drivers/windows/FerryxMic",
+  macos: "drivers/macos",
+};
+
+/** Which driver a rust target triple bundles. */
+export function driverTarget(triple) {
+  if (/-pc-windows-/.test(triple)) {
+    if (triple.startsWith("x86_64-")) return { platform: "windows", arch: "x64" };
+    if (triple.startsWith("aarch64-")) return { platform: "windows", arch: "arm64" };
+    throw new Error(`no FerryxMic driver build for ${triple} (x64 and ARM64 only)`);
+  }
+  if (/-apple-darwin$/.test(triple)) {
+    if (!triple.startsWith("aarch64-")) throw new Error(`macOS is arm64 only; refusing ${triple}`);
+    return { platform: "macos" };
+  }
+  return { platform: "none" };
+}
+
+export function hostTriple(platform = process.platform, arch = process.arch) {
+  const cpu = arch === "arm64" ? "aarch64" : "x86_64";
+  if (platform === "darwin") return `${cpu}-apple-darwin`;
+  if (platform === "win32") return `${cpu}-pc-windows-msvc`;
+  return `${cpu}-unknown-linux-gnu`;
+}
+
+function sha256(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+/** Every regular file under `dir`, as `/`-separated paths relative to it. */
+function listFiles(dir) {
+  const out = [];
+  const walk = (current) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isSymbolicLink()) throw new Error(`symbolic link in signed package: ${full}`);
+      else out.push(relative(dir, full).split(sep).join("/"));
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
+
+function clearPayload(payloadDir) {
+  mkdirSync(payloadDir, { recursive: true });
+  for (const name of readdirSync(payloadDir)) {
+    if (name !== KEEP) rmSync(join(payloadDir, name), { recursive: true, force: true });
+  }
+}
+
+export function gitSourceTree(repoRoot, path) {
+  return execFileSync("git", ["-C", repoRoot, "rev-parse", `HEAD:${path}`], { encoding: "utf8" }).trim();
+}
+
+/** Default signature checks; each throws with the reason the file is not acceptable. */
+export const defaultVerifiers = {
+  windows(path) {
+    if (process.platform !== "win32") {
+      throw new Error(`the Microsoft signature of ${path} can only be checked on Windows; build Windows bundles on Windows`);
+    }
+    const script =
+      "$s = Get-AuthenticodeSignature -LiteralPath $env:FERRYXMIC_VERIFY_PATH; " +
+      "[pscustomobject]@{ status = [string]$s.Status; subject = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { '' } } | ConvertTo-Json -Compress";
+    const result = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+      env: { ...process.env, FERRYXMIC_VERIFY_PATH: path },
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`Get-AuthenticodeSignature failed for ${path}: ${result.stderr.trim()}`);
+    const { status, subject } = JSON.parse(result.stdout.trim());
+    if (status !== "Valid") throw new Error(`${path} is not Microsoft-signed (signature status ${status})`);
+    if (!subject.startsWith(MICROSOFT_SIGNER)) {
+      throw new Error(`${path} is signed by '${subject}', not '${MICROSOFT_SIGNER}'`);
+    }
+  },
+  macos(path) {
+    if (process.platform !== "darwin") {
+      throw new Error(`the Developer ID signature of ${path} can only be checked on macOS; build macOS bundles on macOS`);
+    }
+    const run = (cmd, args) => spawnSync(cmd, args, { encoding: "utf8" });
+    const verify = run("codesign", ["--verify", "--strict", "--deep", path]);
+    if (verify.status !== 0) throw new Error(`codesign --verify rejected ${path}: ${verify.stderr.trim()}`);
+    const details = run("codesign", ["-dv", "--verbose=4", path]);
+    const text = `${details.stdout}${details.stderr}`;
+    if (!/^Authority=Developer ID Application: /m.test(text)) throw new Error(`${path} is not signed with a Developer ID Application identity`);
+    if (!/^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime[^)]*\)/m.test(text)) throw new Error(`${path} is not signed with the hardened runtime`);
+    const staple = run("xcrun", ["stapler", "validate", path]);
+    if (staple.status !== 0) throw new Error(`${path} has no valid stapled notarization ticket: ${`${staple.stdout}${staple.stderr}`.trim()}`);
+  },
+};
+
+/**
+ * Empties `payloadDir` and stages the verified signed package into it.
+ * Returns `{ staged, reason }`; throws when a signed package is present but not acceptable.
+ */
+export function stageMicDrivers({
+  target,
+  repoRoot = REPO_ROOT,
+  signedDir,
+  payloadDir,
+  verifiers = defaultVerifiers,
+  sourceTree = (path) => gitSourceTree(repoRoot, path),
+  log = (line) => console.log(`stage-mic-drivers: ${line}`),
+}) {
+  const driver = driverTarget(target);
+  if (driver.platform === "none") {
+    log(`${target} bundles no virtual microphone driver (Linux publishes a PipeWire source)`);
+    return { staged: false, reason: "no-driver-platform" };
+  }
+  const base = join(repoRoot, "src-tauri/resources/drivers", driver.platform);
+  signedDir ??= join(base, "signed");
+  payloadDir ??= join(base, "payload");
+  clearPayload(payloadDir);
+  try {
+    return stageSigned({ driver, repoRoot, signedDir, payloadDir, verifiers, sourceTree, log });
+  } catch (error) {
+    clearPayload(payloadDir);
+    throw error;
+  }
+}
+
+function stageSigned({ driver, repoRoot, signedDir, payloadDir, verifiers, sourceTree, log }) {
+  const manifestPath = join(signedDir, SIGNED_MANIFEST);
+  if (!existsSync(manifestPath)) {
+    if (existsSync(signedDir) && readdirSync(signedDir).some((name) => name !== KEEP)) {
+      throw new Error(`${signedDir} holds files but no ${SIGNED_MANIFEST}; only the signing script may write there`);
+    }
+    log(`no signed ${driver.platform} package in ${signedDir}: the bundle omits the virtual microphone driver`);
+    return { staged: false, reason: "no-signed-package" };
+  }
+
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  if (manifest.schema !== 1 || manifest.platform !== driver.platform) {
+    throw new Error(`${manifestPath} is not a schema 1 ${driver.platform} manifest`);
+  }
+  const expectedTree = sourceTree(DRIVER_SOURCE[driver.platform]);
+  if (manifest.sourceTree !== expectedTree) {
+    throw new Error(
+      `the signed ${driver.platform} package was built from ${DRIVER_SOURCE[driver.platform]} tree ${manifest.sourceTree}, ` +
+        `but HEAD has ${expectedTree}; sign the current driver again`,
+    );
+  }
+  const listed = Object.keys(manifest.files ?? {}).sort();
+  const present = listFiles(signedDir).filter((name) => name !== SIGNED_MANIFEST && name !== KEEP);
+  if (JSON.stringify(listed) !== JSON.stringify(present)) {
+    throw new Error(`${signedDir} does not match its manifest: listed [${listed.join(", ")}], present [${present.join(", ")}]`);
+  }
+  for (const name of listed) {
+    const actual = sha256(join(signedDir, name));
+    if (actual !== manifest.files[name]) throw new Error(`${name} sha256 ${actual} does not match the manifest (${manifest.files[name]})`);
+  }
+
+  if (driver.platform === "windows") {
+    const sources = WINDOWS_DRIVER_FILES.map((name) => join(signedDir, driver.arch, name));
+    for (const file of sources) {
+      if (!existsSync(file)) throw new Error(`the signed package has no ${driver.arch}/${file.split(sep).pop()}`);
+    }
+    for (const file of sources.filter((f) => !f.endsWith(".inf"))) verifiers.windows(file);
+    for (const file of sources) cpSync(file, join(payloadDir, file.split(sep).pop()));
+    for (const name of WINDOWS_DRIVER_FILES.filter((n) => !n.endsWith(".inf"))) verifiers.windows(join(payloadDir, name));
+  } else {
+    const bundle = join(signedDir, "FerryxMic.driver");
+    if (!existsSync(join(bundle, "Contents/Info.plist"))) throw new Error(`the signed package has no FerryxMic.driver bundle`);
+    verifiers.macos(bundle);
+    const staged = join(payloadDir, "FerryxMic.driver");
+    cpSync(bundle, staged, { recursive: true });
+    for (const script of ["install.sh", "uninstall.sh"]) {
+      const src = join(repoRoot, "drivers/macos/FerryxMic", script);
+      if (!statSync(src).isFile()) throw new Error(`missing ${src}`);
+      cpSync(src, join(payloadDir, script));
+    }
+    verifiers.macos(staged);
+  }
+  log(`staged the signed ${driver.platform}${driver.arch ? ` ${driver.arch}` : ""} driver (source tree ${expectedTree}) into ${payloadDir}`);
+  return { staged: true, reason: "signed" };
+}
+
+function parseArgs(argv) {
+  const args = {};
+  for (let i = 0; i < argv.length; i += 2) {
+    const key = { "--target": "target", "--signed-dir": "signedDir", "--payload-dir": "payloadDir" }[argv[i]];
+    if (!key || argv[i + 1] === undefined) throw new Error(`usage: stage-mic-drivers.mjs [--target <triple>] [--signed-dir <dir>] [--payload-dir <dir>]`);
+    args[key] = key === "target" ? argv[i + 1] : resolve(argv[i + 1]);
+  }
+  return args;
+}
+
+if (import.meta.main) {
+  try {
+    const args = parseArgs(process.argv.slice(2));
+    args.target ??= process.env.TAURI_ENV_TARGET_TRIPLE || hostTriple();
+    stageMicDrivers(args);
+  } catch (error) {
+    console.error(`stage-mic-drivers: ${error.message}`);
+    process.exit(1);
+  }
+}

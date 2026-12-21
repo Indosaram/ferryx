@@ -15,5 +15,10 @@
         "visible": false
       }
     ]
+  },
+  "bundle": {
+    "resources": {
+      "resources/drivers/windows/payload": "drivers/windows"
+    }
   }
 }

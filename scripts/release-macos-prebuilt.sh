@@ -102,6 +102,9 @@ export FERRYX_ENGINE_STAGED=1
 for engine_platform in macos-aarch64 linux-x86_64 linux-aarch64 windows-x86_64; do
   bun scripts/browser-engine/stage-engine.mjs --target "$engine_platform"
 done
+# The FerryxMic driver ships only from the verified, notarized package; without one the payload is
+# emptied and the app carries no driver (scripts/drivers/stage-mic-drivers.mjs).
+bun scripts/drivers/stage-mic-drivers.mjs --target "$triple"
 rm -rf "$rel/bundle/macos/Ferryx.app"
 bun tauri build --target "$triple" --bundles app -c "$bundle_overlay"
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features remote-desktop --target "$triple" --bin ferryx-cli
