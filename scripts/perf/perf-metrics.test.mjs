@@ -9,6 +9,9 @@ import {
   METRICS,
   REGRESS_FLOORS,
   WAVE2_GATE_ROWS,
+  WAVE2_GUI_HEAVY_SHOWN_LINES,
+  WAVE2_GUI_FOOTPRINT_LOAD_LIMIT,
+  WAVE2_GUI_HIDDEN_LOAD_LIMIT,
   WEBVIEW_METRICS,
   aggregateWebviewSample,
   baselineMismatches,
@@ -20,6 +23,7 @@ import {
   evaluateIsGates,
   evaluateWave2Gates,
   formatRegression,
+  guiHiddenTabLoad,
   isRegression,
   isWebviewExempt,
   isWebviewProcessName,
@@ -372,6 +376,18 @@ describe('baseline compatibility', () => {
     expect(baselineMismatches(shape({ scenario: 'busy' }), shape())).toEqual(['scenario busy != idle']);
     expect(baselineMismatches(null, shape()).length).toBeGreaterThan(0);
   });
+
+  test('a gui baseline must carry the same hidden-tab load; an absent key is the light default', () => {
+    const gui = (params = {}) => shape({ scenario: 'gui', params: { sessions: 24, minutes: 3, bytesPerTick: 4096, keeper: 'off', ...params } });
+    expect(baselineMismatches(gui({ guiShownOutputLines: 0 }), gui())).toEqual([]);
+    expect(baselineMismatches(gui({ guiStreamHiddenOnly: false }), gui())).toEqual([]);
+    expect(baselineMismatches(gui({ guiShownOutputLines: 500 }), gui({ guiShownOutputLines: 5000, guiStreamHiddenOnly: true }))).toEqual([
+      'params.guiShownOutputLines 500 != 5000',
+      'params.guiStreamHiddenOnly false != true',
+    ]);
+    // Outside gui the keys do not exist and are never compared.
+    expect(baselineMismatches(shape({ params: { sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off', guiShownOutputLines: 9 } }), shape())).toEqual([]);
+  });
 });
 
 describe('Success-criteria gate preconditions', () => {
@@ -613,6 +629,115 @@ describe('--gates wave2', () => {
     expect(verdict(heavier, baseline).exitCode).toBe(EXIT.regressed);
     // A regression outranks a vacuous hibernation row.
     expect(verdict(gui('linux-x64', { initialDesktopChunkBytes: 950_000, hibernatedCount: 0 }), baseline).exitCode).toBe(EXIT.regressed);
+  });
+
+  describe('gui under hidden-tab load', () => {
+    const heavyGui = (guiMetrics = {}, params = {}) => {
+      const run = gui('linux-x64', {
+        params: { sessions: 24, minutes: 3, bytesPerTick: 4096, keeper: 'off', guiShownThenHidden: 22, guiShownOutputLines: 5000, guiStreamHiddenOnly: true, ...params },
+      });
+      run.processes.gui = { ...run.processes.gui, cpuPctAvg: 4, footprintMiBP50: 400, wakeupsPerSec: 1000, ...guiMetrics };
+      return run;
+    };
+    const loadGates = (gates) => {
+      const found = gates.filter((gate) => gate.gate.endsWith('under hidden-tab load'));
+      expect(found.map((gate) => gate.gate)).toEqual([
+        'W2 gui footprintMiBP50 <= 97% of baseline under hidden-tab load',
+        'W2 gui cpuPctAvg or wakeupsPerSec <= 95% of baseline under hidden-tab load',
+      ]);
+      return { footprint: found[0], cpu: found[1] };
+    };
+    const baseline = heavyGui();
+
+    test('hidden-tab load: hidden panes that stream output or printed heavy scrollback while shown', () => {
+      expect(WAVE2_GUI_HEAVY_SHOWN_LINES).toBe(2000);
+      expect(WAVE2_GUI_HIDDEN_LOAD_LIMIT).toBe(0.95);
+      expect(WAVE2_GUI_FOOTPRINT_LOAD_LIMIT).toBe(0.97);
+      expect(guiHiddenTabLoad({})).toBeNull();
+      expect(guiHiddenTabLoad(undefined)).toBeNull();
+      // No hidden panes (no --gui-cycle-tabs) carry no hidden-tab load, however busy the run.
+      expect(guiHiddenTabLoad({ bytesPerTick: 4096, guiShownOutputLines: 5000 })).toBeNull();
+      // The Todo 15 workload: idle hidden panes with 500 shown lines each.
+      expect(guiHiddenTabLoad({ bytesPerTick: 0, guiShownThenHidden: 10, guiShownOutputLines: 500 })).toBeNull();
+      expect(guiHiddenTabLoad({ bytesPerTick: 0, guiShownThenHidden: 10, guiShownOutputLines: 1999 })).toBeNull();
+      expect(guiHiddenTabLoad({ bytesPerTick: 0, guiShownThenHidden: 10, guiShownOutputLines: 2000 })).toEqual({
+        hiddenPanes: 10, bytesPerTick: 0, shownLines: 2000, streaming: false, heavyScrollback: true, streamHiddenOnly: false,
+      });
+      expect(guiHiddenTabLoad(heavyGui().params)).toEqual({
+        hiddenPanes: 22, bytesPerTick: 4096, shownLines: 5000, streaming: true, heavyScrollback: true, streamHiddenOnly: true,
+      });
+    });
+
+    test('happy: less GUI footprint and less cpu or fewer wakeups than the baseline exit 0', () => {
+      const run = heavyGui({ footprintMiBP50: 300, cpuPctAvg: 3, wakeupsPerSec: 800 });
+      const { footprint, cpu } = loadGates(evaluateWave2Gates(run, baseline));
+      expect(footprint).toMatchObject({ status: 'pass', detail: 'footprintMiBP50 300 vs baseline 400' });
+      expect(cpu).toMatchObject({ status: 'pass', detail: 'cpuPctAvg 3 vs baseline 4; wakeupsPerSec 800 vs baseline 1000' });
+      expect(decideVerdict({ gates: evaluateWave2Gates(run, baseline) })).toEqual({ exitCode: EXIT.pass, verdict: 'pass' });
+      // Exactly 97% footprint and 95% wakeups are the targets, not misses.
+      expect(loadGates(evaluateWave2Gates(heavyGui({ footprintMiBP50: 388, wakeupsPerSec: 950 }), baseline))).toMatchObject({
+        footprint: { status: 'pass' }, cpu: { status: 'pass' },
+      });
+    });
+
+    test('the measured heavy Linux A/B shape passes: -4.3% footprint, -32% cpu, -21% wakeups', () => {
+      const before = heavyGui({ footprintMiBP50: 236.15, cpuPctAvg: 2.3889, wakeupsPerSec: 1072.989 });
+      const after = heavyGui({ footprintMiBP50: 225.92, cpuPctAvg: 1.6333, wakeupsPerSec: 848.672 });
+      const { footprint, cpu } = loadGates(evaluateWave2Gates(after, before));
+      expect(footprint).toMatchObject({ status: 'pass', detail: 'footprintMiBP50 225.92 vs baseline 236.15' });
+      expect(cpu.status).toBe('pass');
+      // Two runs of the same baseline binary differ by 0.86%: noise, not a reduction.
+      const rerun = heavyGui({ footprintMiBP50: 238.19, cpuPctAvg: 2.2667, wakeupsPerSec: 1045.389 });
+      expect(loadGates(evaluateWave2Gates(before, rerun)).footprint.status).toBe('fail');
+    });
+
+    test('either cpu or wakeups dropping by 5% is a measured cpu reduction', () => {
+      const slim = { footprintMiBP50: 300 };
+      expect(loadGates(evaluateWave2Gates(heavyGui({ ...slim, wakeupsPerSec: 900 }), baseline)).cpu.status).toBe('pass');
+      expect(loadGates(evaluateWave2Gates(heavyGui({ ...slim, cpuPctAvg: 3.6 }), baseline)).cpu.status).toBe('pass');
+      // Only one measured: that one decides.
+      expect(loadGates(evaluateWave2Gates(heavyGui({ ...slim, cpuPctAvg: null, wakeupsPerSec: 900 }), baseline)).cpu.status).toBe('pass');
+    });
+
+    test('failure: a flat GUI footprint, or flat cpu and wakeups, under hidden-tab load fails (exit 1)', () => {
+      const flatCpu = heavyGui({ footprintMiBP50: 300, cpuPctAvg: 3.9, wakeupsPerSec: 990 });
+      expect(loadGates(evaluateWave2Gates(flatCpu, baseline)).cpu).toMatchObject({
+        status: 'fail', detail: 'cpuPctAvg 3.9 vs baseline 4; wakeupsPerSec 990 vs baseline 1000',
+      });
+      expect(decideVerdict({ gates: evaluateWave2Gates(flatCpu, baseline) }).exitCode).toBe(EXIT.regressed);
+      // The F4 shape: +1.75% footprint, flat wakeups, though panes hibernated.
+      const flat = heavyGui({ footprintMiBP50: 407, cpuPctAvg: 3, wakeupsPerSec: 999 });
+      const gates = evaluateWave2Gates(flat, baseline);
+      expect(loadGates(gates).footprint).toMatchObject({ status: 'fail', detail: 'footprintMiBP50 407 vs baseline 400' });
+      expect(gates.find((gate) => gate.gate === 'W2 gui hibernatedCount > 0').status).toBe('pass');
+      expect(decideVerdict({ gates }).exitCode).toBe(EXIT.regressed);
+      // Just above 97% is not yet a measured reduction.
+      expect(loadGates(evaluateWave2Gates(heavyGui({ footprintMiBP50: 388.5, cpuPctAvg: 3 }), baseline)).footprint.status).toBe('fail');
+    });
+
+    test('a metric missing from the run or the baseline is UNVERIFIED (exit 4), never a pass', () => {
+      const blind = heavyGui({ footprintMiBP50: null, cpuPctAvg: null, wakeupsPerSec: null });
+      const { footprint, cpu } = loadGates(evaluateWave2Gates(heavyGui({ footprintMiBP50: 300, cpuPctAvg: 3 }), blind));
+      expect(footprint).toMatchObject({ status: 'unverified', detail: 'footprintMiBP50 300 vs baseline null: not measured in both' });
+      expect(cpu.status).toBe('unverified');
+      expect(decideVerdict({ gates: evaluateWave2Gates(heavyGui({ footprintMiBP50: 300, cpuPctAvg: 3 }), blind) }).exitCode).toBe(EXIT.unverified);
+      // A smaller run than the row stays unverified as every other wave-2 row.
+      const small = heavyGui({ footprintMiBP50: 300, cpuPctAvg: 3 }, { minutes: 2 });
+      expect(loadGates(evaluateWave2Gates(small, baseline)).footprint.status).toBe('unverified');
+    });
+
+    test('without hidden-tab load or without a baseline both rows are skipped, so idle gui A/Bs judge as before', () => {
+      // The light Todo 15 fixture: no hidden-tab load, judged exactly as before against a baseline.
+      const light = gui('linux-x64');
+      const lightGates = loadGates(evaluateWave2Gates(light, gui('linux-x64')));
+      expect(lightGates.footprint).toMatchObject({ status: 'skipped' });
+      expect(lightGates.cpu.detail).toContain('no hidden-tab load');
+      expect(verdict(light, gui('linux-x64'))).toEqual({ exitCode: EXIT.pass, verdict: 'pass' });
+      // A loaded run with no --compare: nothing to measure the reduction against.
+      const alone = loadGates(evaluateWave2Gates(heavyGui()));
+      expect(alone.footprint).toMatchObject({ status: 'skipped', detail: 'needs --compare <gui baseline.json> measured under the same hidden-tab load' });
+      expect(decideVerdict({ gates: evaluateWave2Gates(heavyGui()) }).exitCode).toBe(EXIT.pass);
+    });
   });
 
   test('idle: valid metrics and no regression against the baseline exit 0; no baseline is UNVERIFIED', () => {
