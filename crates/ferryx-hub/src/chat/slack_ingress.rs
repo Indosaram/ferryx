@@ -740,8 +740,13 @@ async fn run_bounded(
 /// `OMON_WHISPER_MODEL` (default `models/ggml-large-v3-turbo.bin` in the default bot's home).
 pub async fn transcribe_audio(input: &Path) -> Result<String, String> {
     let model = crate::hub_env::var("OMON_WHISPER_MODEL").unwrap_or_else(|_| {
+        // An unset HOME keeps the absolute `/.ferryx/...` default the model path always had.
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .unwrap_or_else(|| "/".to_owned());
         crate::supervisor_home::supervisor_home_in(
-            Path::new(&std::env::var("HOME").unwrap_or_default()),
+            Path::new(&home),
             &crate::supervisor_home::SupervisorId::default(),
         )
         .join("models")

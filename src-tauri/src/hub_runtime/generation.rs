@@ -674,14 +674,12 @@ pub(super) async fn spawn_generation(
     };
     let mhc_supervisor = mhc_config.map(|config| {
         ferryx_hub::meta::mhc_supervisor::install_with(|| {
-            let default_bot = ferryx_hub::supervisor_home::SupervisorId::default();
-            let data_dir = ferryx_hub::supervisor_home::supervisor_home(&default_bot)
-                .unwrap_or_else(|| {
-                    ferryx_hub::supervisor_home::supervisor_home_in(
-                        std::path::Path::new(""),
-                        &default_bot,
-                    )
-                });
+            let data_dir = ferryx_hub::meta::supervisor::default_state_dir().unwrap_or_else(|| {
+                ferryx_hub::supervisor_home::supervisor_home_in(
+                    std::path::Path::new(""),
+                    &ferryx_hub::supervisor_home::SupervisorId::default(),
+                )
+            });
             ferryx_hub::meta::mhc_supervisor::MhcSupervisor::new(
                 ferryx_hub::meta::mhc_profile::MhcProfile::new(&data_dir, config),
                 std::sync::Arc::new(ferryx_hub::meta::mhc_supervisor::ProcessLauncher::new()),

@@ -1511,10 +1511,13 @@ fn normalize_target(raw: &str) -> String {
         .strip_prefix("/private/tmp")
         .map(|rest| format!("/tmp{rest}"))
         .unwrap_or_else(|| trimmed.to_string());
-    if let Some((start, end)) = crate::supervisor_home::hub_workspace_span(&trimmed) {
+    let mut from = 0;
+    while let Some((start, end)) = crate::supervisor_home::hub_workspace_span(&trimmed[from..]) {
+        let (start, end) = (from + start, from + end);
         if trimmed[end..].starts_with("/agents/") {
             return format!("~/{}", &trimmed[start + 1..]);
         }
+        from = start + 1;
     }
     trimmed
 }
@@ -2448,5 +2451,17 @@ mod tests {
             "/Users/me/.ferryx/hubs/../workspace/x.md",
             None
         ));
+    }
+
+    #[test]
+    fn normalize_target_uses_the_first_workspace_followed_by_agents() {
+        assert_eq!(
+            normalize_target("/a/.ferryx/hub/workspace/x/.ferryx/hubs/w/workspace/agents/b"),
+            "~/.ferryx/hubs/w/workspace/agents/b"
+        );
+        assert_eq!(
+            normalize_target("/a/.ferryx/hub/workspace/x/y"),
+            "/a/.ferryx/hub/workspace/x/y"
+        );
     }
 }
