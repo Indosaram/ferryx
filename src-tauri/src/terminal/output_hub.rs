@@ -6,6 +6,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
@@ -967,8 +968,8 @@ pub struct SessionHub {
     /// after a gap until the next logged chunk.
     pub(crate) log_offset: Option<u64>,
     /// Headless parser fed with every published chunk. `None` only when the parser could not be
-    /// created, in which case full attaches fall back to retained replay. Shared so the output path
-    /// can compress it inline after releasing this hub's lock.
+    /// created, in which case full attaches fall back to retained replay. Shared so the hub's
+    /// compression driver can compress it without taking this hub's lock.
     pub(crate) screen: Option<Arc<parking_lot::Mutex<super::screen_mirror::ScreenMirror>>>,
     /// True when this daemon owns the PTY (local, keeper, adopted, or SSH bridge) and therefore
     /// answers VT queries through `screen` whenever `native_query_owners == 0`.
@@ -1075,106 +1076,195 @@ impl SessionHub {
     }
 }
 
-/// Starts idle scrollback compression for `hub`'s screen mirror on the current tokio runtime.
-///
-/// One task per hub, holding only a weak reference: it sleeps until the mirror's scheduler is
-/// due, or waits for the mirror's activity signal when nothing is scheduled, and exits once the
-/// hub is gone or compression is unsupported here. Without a runtime (synchronous callers) the
-/// mirror is simply not compressed.
-///
-/// The current runtime must have its time driver enabled: tokio offers no non-panicking probe
-/// for it, and the driver's sleep would panic in the spawned task on an IO-only runtime. Every
-/// caller registers sessions from the daemon's `enable_all` runtime or the Tauri runtime.
-fn spawn_screen_compression(hub: &Arc<RwLock<SessionHub>>) -> Option<tokio::task::JoinHandle<()>> {
-    let runtime = tokio::runtime::Handle::try_current().ok()?;
-    let activity = hub.read().screen.as_ref()?.lock().activity_signal();
-    Some(runtime.spawn(drive_screen_compression(Arc::downgrade(hub), activity)))
+type SessionMap = RwLock<HashMap<String, Arc<RwLock<SessionHub>>>>;
+
+/// Compression steps one wakeup of the hub's driver runs on a due mirror while its pass stays
+/// pending. A step compresses at most one page; 64 finish a busy session's pass in one wakeup.
+const SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP: usize = 64;
+
+/// How far past the earliest due mirror the hub's driver sleeps, so mirrors armed shortly after
+/// it are compressed in the same wakeup instead of each waking the driver.
+const SCREEN_MIRROR_COALESCING_SLACK: Duration = Duration::from_millis(250);
+
+/// Waits shorter than this (a pass still pending, a mirror due right after a scan) are not
+/// stretched by [`SCREEN_MIRROR_COALESCING_SLACK`].
+const SCREEN_MIRROR_COALESCING_MIN_WAIT: Duration = Duration::from_secs(1);
+
+/// State shared between a hub's screen mirrors and its one idle scrollback compression driver.
+#[derive(Default)]
+struct CompressionDriverState {
+    /// Wakes the driver when a mirror arms a deadline earlier than the driver sleeps for, and
+    /// when the hub is dropped.
+    notify: tokio::sync::Notify,
+    inner: parking_lot::Mutex<CompressionDriverInner>,
 }
 
-/// Compression steps one wakeup of the mirror's driver runs while the pass stays pending. A step
-/// compresses at most one page, so a batch holds the mirror's lock only briefly, and a pass over
-/// a busy session's scrollback costs a few wakeups instead of one per page.
-const SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP: usize = 16;
+#[derive(Default)]
+struct CompressionDriverInner {
+    /// The driver task, once spawned on a tokio runtime.
+    task: Option<tokio::task::JoinHandle<()>>,
+    /// Set when the last clone of the hub is dropped; the driver exits.
+    stopped: bool,
+    /// When the driver wakes next: `None` while it scans the mirrors or is parked until a
+    /// mirror arms a deadline, so every arm wakes it.
+    wake_at: Option<Instant>,
+}
 
-/// Compression steps one published chunk runs inline on the output path. Smaller than a driver
-/// batch: the publisher runs on a runtime worker, and a long burst there stalls it long enough for
-/// the runtime to unpark idle workers to drain other sessions. A pass still pending afterwards is
-/// continued by the next chunk.
-const SCREEN_MIRROR_INLINE_COMPRESSION_STEPS: usize = 8;
+impl CompressionDriverState {
+    /// A mirror armed idle compression due at `due`. Wakes the driver only when it would
+    /// otherwise sleep past `due` by more than [`SCREEN_MIRROR_COALESCING_SLACK`], so sessions
+    /// armed in one burst cost one wakeup. Returns whether the driver was woken.
+    fn notify_armed(&self, due: Instant) -> bool {
+        {
+            let mut inner = self.inner.lock();
+            let latest_coalesced = due + SCREEN_MIRROR_COALESCING_SLACK;
+            if inner.wake_at.is_some_and(|wake_at| latest_coalesced >= wake_at) {
+                return false;
+            }
+            inner.wake_at = Some(due);
+        }
+        self.notify.notify_one();
+        true
+    }
+}
 
-async fn drive_screen_compression(
-    hub: Weak<RwLock<SessionHub>>,
-    activity: Arc<tokio::sync::Notify>,
+/// The hub's handle on its compression driver. Dropped with the last clone of the hub, which
+/// stops the driver.
+#[derive(Default)]
+struct ScreenCompressionDriver {
+    state: Arc<CompressionDriverState>,
+}
+
+impl ScreenCompressionDriver {
+    /// Points `mirror`'s armed deadlines at this driver; a deadline the mirror already carries
+    /// (a seeded mirror) is handed over at once.
+    fn attach(&self, mirror: &mut super::screen_mirror::ScreenMirror) {
+        let state = Arc::clone(&self.state);
+        let notifier: super::screen_mirror::CompressionArmedNotifier = Arc::new(move |due| {
+            state.notify_armed(due);
+        });
+        mirror.set_compression_armed_notifier(notifier);
+    }
+
+    /// Starts the driver on the current tokio runtime unless it already runs. Without a runtime
+    /// (synchronous callers) nothing starts, and the next registration on one starts it.
+    ///
+    /// The current runtime must have its time driver enabled: tokio offers no non-panicking probe
+    /// for it, and the driver's sleep would panic in the spawned task on an IO-only runtime. Every
+    /// caller registers sessions from the daemon's `enable_all` runtime or the Tauri runtime.
+    fn ensure_started(&self, sessions: &Arc<SessionMap>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut inner = self.state.inner.lock();
+        if inner.task.is_none() && !inner.stopped {
+            let sessions = Arc::downgrade(sessions);
+            let driver = drive_hub_screen_compression(sessions, Arc::clone(&self.state));
+            inner.task = Some(runtime.spawn(driver));
+        }
+    }
+}
+
+impl Drop for ScreenCompressionDriver {
+    fn drop(&mut self) {
+        self.state.inner.lock().stopped = true;
+        self.state.notify.notify_one();
+    }
+}
+
+/// Idle scrollback compression for every screen mirror of one hub.
+///
+/// One task per hub instead of one per session: it sleeps until the earliest mirror is due plus
+/// [`SCREEN_MIRROR_COALESCING_SLACK`], runs every mirror due by then, and parks when nothing is
+/// scheduled until a mirror arms a deadline earlier than its sleep. It holds the session map only
+/// weakly and exits once the hub is dropped. The output path never compresses.
+async fn drive_hub_screen_compression(
+    sessions: Weak<SessionMap>,
+    driver: Arc<CompressionDriverState>,
 ) {
     loop {
-        // The wall clock the mirror's activity marks also use. A sleep may end slightly before
-        // the step is due; the scheduler then reports the remainder. Every guard is released
-        // before the next await.
-        let now = std::time::Instant::now();
-        let wakeup = {
-            let Some(hub) = hub.upgrade() else { return };
-            let hub = hub.read();
-            let Some(screen) = hub.screen.as_ref() else {
-                return;
-            };
-            let screen = screen.lock();
-            if !screen.compression_supported() {
-                // Nothing will ever be scheduled again; waking on every feed would only
-                // contend with publishers for the hub and screen locks.
+        {
+            let mut inner = driver.inner.lock();
+            if inner.stopped {
                 return;
             }
-            screen.compression_wakeup(now)
+            // Mirrors armed while the scan below runs must wake the driver again.
+            inner.wake_at = None;
+        }
+        let Some(session_map) = sessions.upgrade() else {
+            return;
         };
-        let wakeup = if wakeup == Some(std::time::Duration::ZERO) {
-            // A pass is due. The preference is read with no hub or screen lock held, and only
-            // here, so a wakeup that finds nothing due never touches the preferences lock.
-            let enabled = super::cached_terminal_preferences().scrollback_compression;
-            let Some(hub) = hub.upgrade() else { return };
-            let hub = hub.read();
-            let Some(screen) = hub.screen.as_ref() else {
+        // Hubs are read after the map's lock is released.
+        let hubs: Vec<Arc<RwLock<SessionHub>>> = session_map.read().values().cloned().collect();
+        drop(session_map);
+        let mut mirrors = Vec::with_capacity(hubs.len());
+        for hub in hubs {
+            if let Some(screen) = hub.read().screen.as_ref() {
+                mirrors.push(Arc::clone(screen));
+            }
+        }
+        let wait = compress_due_screen_mirrors(&mirrors).map(|wait| {
+            if wait >= SCREEN_MIRROR_COALESCING_MIN_WAIT {
+                wait + SCREEN_MIRROR_COALESCING_SLACK
+            } else {
+                wait
+            }
+        });
+        drop(mirrors);
+        let notified = driver.notify.notified();
+        tokio::pin!(notified);
+        {
+            let mut inner = driver.inner.lock();
+            if inner.stopped {
                 return;
-            };
-            let mut screen = screen.lock();
-            if let Err(error) = screen.run_due_compression_batch(
+            }
+            inner.wake_at = wait.map(|wait| Instant::now() + wait);
+            // Registered before the lock is released, so an arm or a drop after it cannot be
+            // missed.
+            notified.as_mut().enable();
+        }
+        match wait {
+            None => notified.await,
+            Some(Duration::ZERO) => tokio::task::yield_now().await,
+            Some(wait) => {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = notified => {}
+                }
+            }
+        }
+    }
+}
+
+/// Runs a batch on every mirror due now and returns the time until the earliest mirror is due
+/// next, or `None` when none is scheduled (an unsupported platform never is). The preference is
+/// read with no mirror lock held, and only when a mirror is due.
+fn compress_due_screen_mirrors(
+    mirrors: &[Arc<parking_lot::Mutex<super::screen_mirror::ScreenMirror>>],
+) -> Option<Duration> {
+    let now = Instant::now();
+    let due: Vec<_> = mirrors
+        .iter()
+        .filter(|mirror| mirror.lock().compression_wakeup(now) == Some(Duration::ZERO))
+        .collect();
+    if !due.is_empty() {
+        let enabled = super::cached_terminal_preferences().scrollback_compression;
+        for mirror in due {
+            let mut mirror = mirror.lock();
+            if let Err(error) = mirror.run_due_compression_batch(
                 now,
                 enabled,
                 SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP,
             ) {
                 tracing::warn!(%error, "screen mirror scrollback compression step failed");
             }
-            if !screen.compression_supported() {
-                return;
-            }
-            screen.compression_wakeup(now)
-        } else {
-            wakeup
-        };
-        match wakeup {
-            Some(wait) => tokio::time::sleep(wait).await,
-            // Output, a resize, or the mirror's drop wakes this.
-            None => activity.notified().await,
         }
     }
-}
-
-/// Runs a streaming compression pass on a session's mirror from the output path, after the
-/// publish released the hub's write lock. Output that never pauses would otherwise have its pass
-/// run by [`drive_screen_compression`], which contends with the publisher for the hub and screen
-/// locks and is woken again after every pass; here the pass starts shortly before the driver's
-/// deadline and re-arms the next window, so the driver stays asleep while output keeps coming.
-/// The preference is read with no hub or screen lock held.
-fn compress_streaming_screen_inline(
-    screen: &parking_lot::Mutex<super::screen_mirror::ScreenMirror>,
-) {
-    let enabled = super::cached_terminal_preferences().scrollback_compression;
-    let mut screen = screen.lock();
-    if let Err(error) = screen.run_streaming_inline_compression_batch(
-        std::time::Instant::now(),
-        enabled,
-        SCREEN_MIRROR_INLINE_COMPRESSION_STEPS,
-    ) {
-        tracing::warn!(%error, "screen mirror inline scrollback compression failed");
-    }
+    let now = Instant::now();
+    mirrors
+        .iter()
+        .filter_map(|mirror| mirror.lock().compression_wakeup(now))
+        .min()
 }
 
 #[derive(Clone)]
@@ -1214,6 +1304,8 @@ pub struct TerminalOutputHub {
     bell_events: broadcast::Sender<SessionBell>,
     /// Monotonic count of every BEL published through [`Self::bell_events`].
     bells_published: Arc<std::sync::atomic::AtomicU64>,
+    /// The one idle scrollback compression driver for every session's screen mirror.
+    compression_driver: Arc<ScreenCompressionDriver>,
 }
 
 /// BELs one published chunk rang on its session's screen ([`TerminalOutputHub::subscribe_session_bells`]).
@@ -1338,6 +1430,7 @@ impl TerminalOutputHub {
             budget_enforced_at: Arc::new(parking_lot::Mutex::new(None)),
             bell_events: broadcast::channel(256).0,
             bells_published: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            compression_driver: Arc::default(),
         }
     }
 
@@ -1978,18 +2071,26 @@ impl TerminalOutputHub {
             remote_host_answers_vt_queries: false,
             native_query_owners: 0,
         };
-        let hub = Arc::new(RwLock::new(hub));
-        {
-            let registered = hub.read();
-            if let Some(screen) = registered.screen.as_ref() {
-                screen.lock().set_scrollback_limit_bytes(mirror_limit);
-            }
+        if let Some(screen) = hub.screen.as_ref() {
+            screen.lock().set_scrollback_limit_bytes(mirror_limit);
         }
-        spawn_screen_compression(&hub);
-        self.sessions.write().insert(session_id.to_string(), hub);
+        self.insert_session_hub(session_id, hub);
         // Survivors whose ceiling the new session just lowered are brought down now.
         self.enforce_budget();
         rx
+    }
+
+    /// Adds `hub` to the session map and hands its screen mirror to the compression driver.
+    /// The mirror is attached after the insert, so the driver's next scan finds the session, and
+    /// a deadline armed before the attach is reported by it.
+    fn insert_session_hub(&self, session_id: &str, hub: SessionHub) {
+        let screen = hub.screen.clone();
+        let hub = Arc::new(RwLock::new(hub));
+        self.sessions.write().insert(session_id.to_string(), hub);
+        if let Some(screen) = screen {
+            self.compression_driver.attach(&mut screen.lock());
+        }
+        self.compression_driver.ensure_started(&self.sessions);
     }
 
     pub fn publish(&self, session_id: &str, chunk_bytes: impl Into<Bytes>) -> Option<OutputChunk> {
@@ -2088,13 +2189,9 @@ impl TerminalOutputHub {
         let chunk = hub
             .buffer
             .push_with_read_timestamp(chunk_bytes, metrics_read_unix_micros)?;
-        let mut inline_screen = None;
         let ingest = hub.screen.as_ref().map(|screen| {
             let mut guard = screen.lock();
             guard.feed(&chunk.bytes);
-            if guard.is_streaming_compression_inline_due(std::time::Instant::now()) {
-                inline_screen = Some(Arc::clone(screen));
-            }
             (guard.take_program_status(), guard.take_bell_count())
         });
         hub.replay_gap = None;
@@ -2116,9 +2213,6 @@ impl TerminalOutputHub {
         // number `retained_bytes` would return, without a second map lookup and session lock.
         let retained = hub.buffer.retained.retained_bytes();
         drop(hub);
-        if let Some(screen) = inline_screen {
-            compress_streaming_screen_inline(&screen);
-        }
         let (ingest, bells) = ingest.unwrap_or_default();
         if bells > 0 {
             self.bells_published
@@ -2738,9 +2832,7 @@ impl TerminalOutputHub {
             native_query_owners: 0,
         };
 
-        let hub = Arc::new(RwLock::new(hub));
-        spawn_screen_compression(&hub);
-        self.sessions.write().insert(session_id.to_string(), hub);
+        self.insert_session_hub(session_id, hub);
 
         if is_transport_owner {
             self.transport_owners.write().insert(session_id.to_string());
@@ -4773,38 +4865,95 @@ mod tests {
     #[tokio::test]
     async fn screen_compression_driver_stops_when_the_hub_is_dropped() {
         let hub = TerminalOutputHub::new(4096);
-        // Registered off the runtime, so registration spawns no driver: the one below is the
-        // only one.
-        let registering = hub.clone();
-        let _output = std::thread::spawn(move || registering.register_session("compressed"))
-            .join()
-            .expect("register off the runtime");
+        let state = Arc::clone(&hub.compression_driver.state);
+        assert!(
+            state.inner.lock().task.is_none(),
+            "a hub with no session runs no driver"
+        );
+        hub.register_session("one");
+        hub.register_session("two");
+        hub.register_session("three");
+        // The hub's handle, the three mirrors' notifiers, this test and exactly one driver.
+        assert_eq!(
+            Arc::strong_count(&state),
+            6,
+            "every session shares one driver"
+        );
+        let driver = state.inner.lock().task.take();
+        let driver = driver.expect("registration on a runtime starts the driver");
+        // No output yet, so nothing is scheduled and the driver parks until a mirror arms a
+        // deadline or the hub is dropped.
+        tokio::task::yield_now().await;
+        assert!(!driver.is_finished(), "the driver lives while the hub does");
+
+        let clone = hub.clone();
+        drop(hub);
+        tokio::task::yield_now().await;
+        assert!(!driver.is_finished(), "a clone keeps the driver alive");
+        drop(clone);
+        tokio::time::timeout(Duration::from_secs(10), driver)
+            .await
+            .expect("the driver must exit once the hub is gone")
+            .expect("driver task");
+    }
+
+    #[test]
+    fn screen_compression_driver_coalesces_a_burst_of_armed_deadlines() {
+        let state = CompressionDriverState::default();
+        let start = Instant::now();
+        let woken = (0..5u64)
+            .filter(|&i| state.notify_armed(start + Duration::from_millis(40 * i)))
+            .count();
+        assert_eq!(
+            woken, 1,
+            "five sessions armed in one burst wake the driver once"
+        );
+        assert_eq!(state.inner.lock().wake_at, Some(start));
+        assert!(
+            state.notify_armed(start - Duration::from_secs(1)),
+            "an earlier deadline still wakes the driver"
+        );
+        assert!(!state.notify_armed(start));
+    }
+
+    #[test]
+    fn screen_mirrors_hand_their_first_armed_deadline_to_the_hub_driver() {
+        // Off a runtime no driver runs, so the deadline the mirrors reported stays observable.
+        let hub = TerminalOutputHub::new(4096);
+        let sessions = ["a", "b", "c", "d", "e"];
+        for session in sessions {
+            hub.register_session(session);
+        }
+        let state = Arc::clone(&hub.compression_driver.state);
+        assert!(state.inner.lock().task.is_none());
+        assert_eq!(
+            state.inner.lock().wake_at,
+            None,
+            "registering a session arms nothing"
+        );
+        let before = Instant::now();
+        for session in sessions {
+            hub.publish(session, &b"output"[..]).expect("publish");
+        }
         let session = hub
             .sessions
             .read()
-            .get("compressed")
+            .get("a")
             .cloned()
             .expect("session hub");
-        // No output yet, so nothing is scheduled and the driver waits on the activity signal,
-        // which only the mirror's drop can wake.
-        let scheduled = session
+        let wait = session
             .read()
             .screen
             .as_ref()
             .expect("screen mirror")
             .lock()
-            .compression_wakeup(std::time::Instant::now());
-        assert_eq!(scheduled, None);
-        let driver = spawn_screen_compression(&session).expect("driver on a tokio runtime");
-        tokio::task::yield_now().await;
-        assert!(!driver.is_finished(), "the driver lives while the hub does");
-
-        hub.remove_session("compressed");
-        drop(session);
-        tokio::time::timeout(std::time::Duration::from_secs(10), driver)
-            .await
-            .expect("the driver must exit once the hub is gone")
-            .expect("driver task");
+            .compression_wakeup(before)
+            .expect("output arms compression");
+        assert_eq!(
+            state.inner.lock().wake_at,
+            Some(before + wait),
+            "later sessions of the burst must not move the driver's wakeup"
+        );
     }
 
     // ---- Scrollback budget: deterministic pressure, no clock involved ----
