@@ -88,6 +88,10 @@ LegacyReplayKeepsState == AS!LegacyReplayKeepsStateStep(prev, last, st)
 ProtocolClearReleasesOwn == AS!ProtocolClearReleasesOwnStep(prev, last, st)
 ManualResetReleases == AS!ManualResetReleasesStep(prev, last, st)
 SightingCarriesNoActivity == AS!SightingCarriesNoActivityStep(prev, last, st)
+MidTurnReleaseIsError == AS!MidTurnReleaseIsErrorStep(prev, last, st)
+DiscoveryKeepsLiveIdentity == AS!DiscoveryKeepsLiveIdentityStep(prev, last, st)
+OtherSightingKeepsLiveReport == AS!OtherSightingKeepsLiveReportStep(prev, last, st)
+ReportAlwaysApplies == AS!ReportAlwaysAppliesStep(prev, last, st)
 
 \* ---- Conformance: the step is exactly what the kernel computes ----
 TraceMatchesKernel == conforms

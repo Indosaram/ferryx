@@ -249,7 +249,31 @@ fn trace_export_agent_state() {
             "incoming",
         ),
         (AgentStateInput::RemoteRelease, None, "replace"),
-        (discovered, Some(discovered_frame), "relabel"),
+        (discovered, Some(discovered_frame.clone()), "relabel"),
+        (AgentStateInput::ManualReset, None, "replace"),
+        (
+            AgentStateInput::Report,
+            Some(frame("working", AgentStateOrigin::Agent)),
+            "incoming",
+        ),
+        (
+            AgentStateInput::ForegroundObserved {
+                sighted: true,
+                other_agent: true,
+                replaced: false,
+            },
+            None,
+            "ignore",
+        ),
+        (AgentStateInput::ForegroundRelease, None, "replace"),
+        (same_agent, None, "relabel"),
+        (
+            AgentStateInput::Discovered {
+                holds_live_provider: true,
+            },
+            Some(discovered_frame),
+            "ignore",
+        ),
     ];
 
     let mut retained: Option<AgentActivity> = None;
@@ -275,7 +299,11 @@ fn trace_export_agent_state() {
         step += 1;
     }
     let protocol_over_agent = 2;
+    let foreground_release_working = 5;
     let discovery_over_manual_reset = 13;
+    let report_after_manual_reset = 20;
+    let other_sighting_over_agent = 21;
+    let discovery_live_identity = 24;
     for raw in SANITIZE_INPUTS {
         lines.push(agent_state_sanitize_record(step, raw));
         step += 1;
@@ -324,6 +352,71 @@ fn trace_export_agent_state() {
         sanitize_index + 1
     );
     let neg_path = write_ndjson("agent_state.negative_sanitize.ndjson", &neg_lines);
+    assert!(neg_path.exists());
+
+    // Negative: a mid-turn foreground release drops outcome "error".
+    let mut neg_lines = lines.clone();
+    let released_no_error = frame("idle", AgentStateOrigin::ProcessReleased);
+    neg_lines[foreground_release_working] = agent_state_trace_record(
+        foreground_release_working as u64 + 1,
+        AgentStateInput::ForegroundRelease,
+        None,
+        &AgentStateEffect::Replace(released_no_error.clone()),
+        Some(&released_no_error),
+    );
+    assert!(lines[foreground_release_working].contains("\"outcome\":\"error\""));
+    let neg_path = write_ndjson("agent_state.negative_release_error.ndjson", &neg_lines);
+    assert!(neg_path.exists());
+
+    // Negative: discovery overwrites a session that holds a live provider identity.
+    let mut neg_lines = lines.clone();
+    let live_discovered = frame("idle", AgentStateOrigin::ProcessDiscovered);
+    neg_lines[discovery_live_identity] = agent_state_trace_record(
+        discovery_live_identity as u64 + 1,
+        AgentStateInput::Discovered {
+            holds_live_provider: true,
+        },
+        Some(&live_discovered),
+        &AgentStateEffect::Relabel {
+            origin: AgentStateOrigin::ProcessDiscovered,
+            clear_outcome: false,
+        },
+        Some(&live_discovered),
+    );
+    assert!(lines[discovery_live_identity].contains("\"origin\":\"ProcessObserved\""));
+    let neg_path = write_ndjson("agent_state.negative_discovery_live.ndjson", &neg_lines);
+    assert!(neg_path.exists());
+
+    // Negative: a non-replacing sighting of another agent overwrites a live Agent report.
+    let mut neg_lines = lines.clone();
+    let observed_idle = frame("idle", AgentStateOrigin::ProcessObserved);
+    neg_lines[other_sighting_over_agent] = agent_state_trace_record(
+        other_sighting_over_agent as u64 + 1,
+        AgentStateInput::ForegroundObserved {
+            sighted: true,
+            other_agent: true,
+            replaced: false,
+        },
+        None,
+        &AgentStateEffect::Replace(observed_idle.clone()),
+        Some(&observed_idle),
+    );
+    assert!(lines[other_sighting_over_agent].contains("\"origin\":\"Agent\""));
+    let neg_path = write_ndjson("agent_state.negative_other_sighting.ndjson", &neg_lines);
+    assert!(neg_path.exists());
+
+    // Negative: an agent report after ManualReset is ignored.
+    let mut neg_lines = lines.clone();
+    let manual_reset_kept = frame("idle", AgentStateOrigin::ManualReset);
+    neg_lines[report_after_manual_reset] = agent_state_trace_record(
+        report_after_manual_reset as u64 + 1,
+        AgentStateInput::Report,
+        Some(&frame("working", AgentStateOrigin::Agent)),
+        &AgentStateEffect::Ignore,
+        Some(&manual_reset_kept),
+    );
+    assert!(lines[report_after_manual_reset].contains("\"origin\":\"Agent\""));
+    let neg_path = write_ndjson("agent_state.negative_report_after_reset.ndjson", &neg_lines);
     assert!(neg_path.exists());
 }
 

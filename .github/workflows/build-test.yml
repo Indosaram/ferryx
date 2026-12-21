@@ -800,6 +800,10 @@ jobs:
           AgentStateTrace agent_state.negative.ndjson ProtocolNeverOverridesAgent
           AgentStateTrace agent_state.negative_discovery.ndjson NoClobberAuthoritative
           AgentStateTrace agent_state.negative_sanitize.ndjson PresentedWhitelist
+          AgentStateTrace agent_state.negative_release_error.ndjson MidTurnReleaseIsError
+          AgentStateTrace agent_state.negative_discovery_live.ndjson DiscoveryKeepsLiveIdentity
+          AgentStateTrace agent_state.negative_other_sighting.ndjson OtherSightingKeepsLiveReport
+          AgentStateTrace agent_state.negative_report_after_reset.ndjson ReportAlwaysApplies
           AgentStateTrace agent_state.hub.negative.ndjson ProtocolNeverOverridesAgent
           AgentStateTrace agent_state.hub.negative_manual_reset.ndjson ManualResetReleases
           AttentionGroupTrace attention_group.rust.negative.DemandWakes.ndjson DemandWakes

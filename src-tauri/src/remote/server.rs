@@ -686,10 +686,10 @@ pub(crate) struct WorkspaceSnapshotCache {
 }
 
 fn activity_rank(state: &str) -> u8 {
-    match state {
-        "waiting" | "blocked" => 3,
-        "done" => 2,
-        "working" => 1,
+    match ferryx_core::protocol_kernels::sanitize_activity_state(state) {
+        Some("waiting") => 3,
+        Some("done") => 2,
+        Some("working") => 1,
         _ => 0,
     }
 }
@@ -777,6 +777,11 @@ mod attention_inventory_tests {
             compute_attention_rollup(["working", "done"]).as_deref(),
             Some("done")
         );
+        assert_eq!(
+            compute_attention_rollup(["working", " Blocked ", "done"]).as_deref(),
+            Some("waiting")
+        );
+        assert_eq!(compute_attention_rollup(["idle", "unknown"]), None);
     }
 }
 

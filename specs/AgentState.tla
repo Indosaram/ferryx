@@ -33,6 +33,10 @@
  *      SightingCarriesNoActivity: a predecessor's replay never replaces a state, an OSC 7501
  *      clear releases only what the protocol installed, a manual reset is never ignored, and a
  *      sighting never carries activity (no origin but ProcessObserved, no outcome).
+ *   9. MidTurnReleaseIsError, DiscoveryKeepsLiveIdentity, OtherSightingKeepsLiveReport,
+ *      ReportAlwaysApplies: a foreground release mid-turn records outcome "error", discovery on a
+ *      live provider identity keeps the state unchanged, a non-replacing sighting of another agent
+ *      keeps a live provider report, and an agent's own report always applies.
  *)
 EXTENDS Naturals, TLC
 
@@ -231,6 +235,31 @@ SightingCarriesNoActivityStep(s, l, s2) ==
     (l.input.event = "observed" /\ s2 # s) =>
         (s2.origin = "ProcessObserved" /\ s2.outcome = "none")
 
+\* A foreground release while a provider reported `working` ends in `idle` with outcome "error".
+MidTurnReleaseIsErrorStep(s, l, s2) ==
+    (/\ l.input.event = "foreground_release"
+     /\ s.present
+     /\ s.word = "working"
+     /\ ProviderReport(s.origin))
+    => s2 = Act("ProcessReleased", "idle", "error", "none")
+
+\* Discovery on a session that already holds a live provider identity leaves the state unchanged.
+DiscoveryKeepsLiveIdentityStep(s, l, s2) ==
+    (l.input.event = "discovered" /\ s.present /\ l.input.live) => s2 = s
+
+\* A non-replacing sighting of another agent must not overwrite a live provider report.
+OtherSightingKeepsLiveReportStep(s, l, s2) ==
+    (/\ l.input.event = "observed"
+     /\ s.present
+     /\ ProviderReport(s.origin)
+     /\ l.input.other
+     /\ ~l.input.replaced)
+    => s2 = s
+
+\* An agent's own report always becomes the retained state (including after ManualReset).
+ReportAlwaysAppliesStep(s, l, s2) ==
+    (l.input.event = "report") => s2 = l.input.frame
+
 \* ---- Action properties ----
 
 ProtocolNeverOverridesAgent == [][ProtocolNeverOverridesAgentStep(st, last', st')]_vars
@@ -242,5 +271,9 @@ LegacyReplayKeepsState == [][LegacyReplayKeepsStateStep(st, last', st')]_vars
 ProtocolClearReleasesOwn == [][ProtocolClearReleasesOwnStep(st, last', st')]_vars
 ManualResetReleases == [][ManualResetReleasesStep(st, last', st')]_vars
 SightingCarriesNoActivity == [][SightingCarriesNoActivityStep(st, last', st')]_vars
+MidTurnReleaseIsError == [][MidTurnReleaseIsErrorStep(st, last', st')]_vars
+DiscoveryKeepsLiveIdentity == [][DiscoveryKeepsLiveIdentityStep(st, last', st')]_vars
+OtherSightingKeepsLiveReport == [][OtherSightingKeepsLiveReportStep(st, last', st')]_vars
+ReportAlwaysApplies == [][ReportAlwaysAppliesStep(st, last', st')]_vars
 
 ====
