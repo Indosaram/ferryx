@@ -934,7 +934,8 @@ describe("Remote UI Components", () => {
       );
     });
     // Another worktree opens in Chat; the terminal stays one explicit switch away.
-    expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "true");
+    // On a phone the terminal's tab strip shows only in the terminal view.
+    expect(screen.queryByTestId("remote-terminal-tab-strip")).toBeNull();
     await switchToTerminalMode();
     expect(screen.queryByTestId("remote-terminal")).not.toBeInTheDocument();
     expect(screen.getByText("No focused terminal")).toBeInTheDocument();

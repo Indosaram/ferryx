@@ -1644,6 +1644,11 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     // Given a selected worktree on a live tunnel
     await pickWorktree();
     await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    // The phone opens the worktree in place and ignores a second open until the first settles,
+    // so the first selection must finish its session lookup before the relay drops the tunnel.
+    await waitFor(() => {
+      expect(transports.some((t) => t.fetchLike.mock.calls.some((c: any[]) => c[0] === "/api/v1/sessions"))).toBe(true);
+    });
     const activeBefore = transports.filter((t) => !t.isClosed);
     expect(activeBefore.length).toBeGreaterThan(0);
 
@@ -2493,10 +2498,13 @@ describe("RemoteApp - Account Session Phone Flow", () => {
         { status: 502, headers: { "content-type": "application/json" } },
       ),
     );
-    const alert = await waitFor(() => within(picker).getByRole("alert"));
-    expect(alert.textContent).not.toContain("GRANT_DELIVERY_FAILED");
-    expect(alert.textContent).toMatch(/Couldn't (load|reach)/);
-    expect(within(picker).getByRole("button", { name: "Retry loading worktrees" })).toBeDefined();
+    // The failed machine keeps its own section in the phone list, which words the failure plainly
+    // and offers Retry there.
+    const section = await within(picker).findByTestId("remote-sidebar-section");
+    const notice = await waitFor(() => within(section).getByText(/Couldn't (load|reach)|Can't reach/));
+    expect(notice.textContent).not.toContain("GRANT_DELIVERY_FAILED");
+    expect(picker.textContent).not.toContain("GRANT_DELIVERY_FAILED");
+    expect(within(section).getByRole("button", { name: "Retry" })).toBeDefined();
     expect(picker.textContent).not.toContain("No selectable desktop worktrees");
   });
 });

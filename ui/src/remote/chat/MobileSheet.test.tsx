@@ -247,10 +247,12 @@ describe("MobileSheet", () => {
 
     fireEvent.click(screen.getByTestId("external-close"));
 
-    expect(screen.getByRole("dialog", { name: "Actions" })).toBeInTheDocument();
-    expect(screen.getByRole("dialog", { name: "Actions" })).toHaveClass("animate-sheet-out");
+    expect(screen.getByRole("dialog", { name: "Actions", hidden: true })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Actions", hidden: true })).toHaveClass("animate-sheet-out");
+    // A sheet on its way out is already dismissed: it is not announced or found by role.
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
-    fireEvent.animationEnd(screen.getByRole("dialog", { name: "Actions" }));
+    fireEvent.animationEnd(screen.getByRole("dialog", { name: "Actions", hidden: true }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
@@ -260,7 +262,7 @@ describe("MobileSheet", () => {
     expect(dialog).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("external-close"));
-    expect(screen.getByRole("dialog", { name: "Actions" })).toHaveClass("animate-sheet-out");
+    expect(screen.getByRole("dialog", { name: "Actions", hidden: true })).toHaveClass("animate-sheet-out");
 
     fireEvent.click(screen.getByTestId("external-open"));
     expect(screen.getByRole("dialog", { name: "Actions" })).toHaveClass("animate-sheet-in");
@@ -343,14 +345,14 @@ describe("MobileSheet", () => {
     fireEvent.click(screen.getByTestId("external-close"));
 
     // Immediately after close, dialog is still in exit transition
-    expect(screen.getByRole("dialog", { name: "Actions" })).toBeInTheDocument();
-    expect(screen.getByRole("dialog", { name: "Actions" })).toHaveClass("animate-sheet-out");
+    expect(screen.getByRole("dialog", { name: "Actions", hidden: true })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Actions", hidden: true })).toHaveClass("animate-sheet-out");
 
     // Advance timers before fallback deadline (200ms duration + 0ms delay + 100ms margin = 300ms)
     act(() => {
       vi.advanceTimersByTime(250);
     });
-    expect(screen.getByRole("dialog", { name: "Actions" })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Actions", hidden: true })).toBeInTheDocument();
 
     // Advance past fallback deadline
     act(() => {
@@ -379,7 +381,7 @@ describe("MobileSheet", () => {
     expect(screen.getByRole("dialog", { name: "Actions" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("external-close"));
-    expect(screen.getByRole("dialog", { name: "Actions" })).toHaveClass("animate-sheet-out");
+    expect(screen.getByRole("dialog", { name: "Actions", hidden: true })).toHaveClass("animate-sheet-out");
 
     // Advance 100ms into the exit animation
     act(() => {

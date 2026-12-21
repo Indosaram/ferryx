@@ -1,4 +1,4 @@
-import { openRemoteTerminalView, hasRemoteWorkspaceHeader } from "./testOpenTerminal";
+import { openRemoteChatView, openRemoteSessionSwitcher, openRemoteTerminalView, hasRemoteWorkspaceHeader } from "./testOpenTerminal";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { findSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -370,13 +370,16 @@ async function openContextPicker(): Promise<void> {
    selected first when nothing is attached yet. */
 async function ensureSessionRowsVisible(): Promise<void> {
   if (screen.queryByRole("dialog", { name: "Sessions" })) return;
-  if (!screen.queryByRole("button", { name: /^Sessions \(/ })) {
+  if (!screen.queryByTestId("phone-session-screen")) {
     await openWorkspacePicker();
     const row = await findSidebarRow("ws-ferryx", "main");
     await act(async () => { fireEvent.click(row); });
   }
-  const sessions = await screen.findByRole("button", { name: /^Sessions \(/ });
-  await act(async () => { fireEvent.click(sessions); });
+  await screen.findByTestId("phone-session-screen");
+  // The phone offers the Sessions sheet once the worktree lists more than one session.
+  await screen.findByTestId("mobile-topbar-session-switcher");
+  await act(async () => { openRemoteSessionSwitcher(); });
+  await screen.findByRole("dialog", { name: "Sessions" });
 }
 
 function terminalStripTabs(): HTMLElement[] {
@@ -401,6 +404,9 @@ function sessionRow(needle: RegExp): HTMLElement | null {
 /* Rows are identified by their session id suffix: the title is display data that can
    change or be replaced by "Terminal", the id cannot. */
 const SID_SECOND_ROW = new RegExp(SID_SECOND.slice(0, 8));
+/* An idle extra session for tests that otherwise list one: the phone offers its Sessions sheet only
+   once a worktree lists more than one session. */
+const SID_IDLE = "s-idle-0001";
 const SID_FOREIGN_TEXT = "s-shared".slice(0, 8);
 
 function awaitSignal<T>(promise: Promise<T>, description: string, timeoutMs = 2000): Promise<T> {
@@ -486,7 +492,8 @@ describe("RemoteApp machine inventory selection", () => {
     const write = vi.spyOn(accountSessionModule, "putAccountContinuity").mockReturnValue(publication.promise);
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
     const terminalReady = deferred<RecordingSocket>();
-    const harness = await mountAccountHarness([session(SID_SECOND, "shell")], {
+    // A second, idle session keeps the phone's Sessions sheet on offer (it needs more than one).
+    const harness = await mountAccountHarness([session(SID_SECOND, "shell"), session(SID_IDLE, "idle-shell")], {
       request: () => undefined,
       terminalReady: (socket) => terminalReady.resolve(socket),
     });
@@ -517,22 +524,13 @@ describe("RemoteApp machine inventory selection", () => {
     expect(publishedTargets[publishedTargets.length - 1]).toMatchObject({ machineId: MACHINE_ID, sessionId: SID_SECOND });
     const terminal = screen.getByTestId("remote-terminal-grid");
     const paths = [...harness.terminalPaths()];
-    // The notice lives in the context picker; expose it before subscribing to its change.
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Change workspace context/i })));
-    const noticeBefore = screen.queryByTestId("remote-account-inventory-status")?.textContent ?? "";
-    const unsupported = code === "CONTINUITY_UNSUPPORTED";
-    const noticeChanged = unsupported ? null : r25State(() =>
-      (screen.queryByTestId("remote-account-inventory-status")?.textContent ?? "") !== noticeBefore);
     warning.mockClear();
 
     await act(async () => {
       publication.reject(new accountSessionModule.AccountSessionError(code, "fixture error", status));
     });
-    if (noticeChanged) await noticeChanged;
-    if (unsupported) {
-      expect(screen.queryByTestId("remote-account-inventory-status")?.textContent ?? "").toBe(noticeBefore);
-    }
 
+    // The attached terminal survives the failed publication untouched.
     expect(screen.getByTestId("remote-terminal-grid")).toBe(terminal);
     expect(socket.readyState).toBe(RecordingSocket.OPEN);
     expect(harness.terminalPaths()).toEqual(paths);
@@ -541,6 +539,21 @@ describe("RemoteApp machine inventory selection", () => {
       expect(warning).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ code, status }));
     } else {
       expect(warning).not.toHaveBeenCalled();
+    }
+
+    // The account notice lives with the worktree list (the phone's Worktrees home or the context
+    // drawer), so it is read there once the terminal has been checked: a conflict asks for a fresh
+    // pick, an older server without continuity says nothing, any other failure says it wasn't saved.
+    const conflictCopy = "Another device selected a newer session. Choose a session to publish fresh intent.";
+    const unsavedCopy = "Couldn't save this selection to your account.";
+    await openWorkspacePicker();
+    if (code === "CONTINUITY_CONFLICT") {
+      await waitFor(() => expect(screen.getByText(conflictCopy)).toBeInTheDocument());
+    } else if (code === "CONTINUITY_UNSUPPORTED") {
+      expect(screen.queryByText(conflictCopy)).toBeNull();
+      expect(screen.queryByText(unsavedCopy)).toBeNull();
+    } else {
+      await waitFor(() => expect(screen.getByText(unsavedCopy)).toBeInTheDocument());
     }
   });
 
@@ -576,7 +589,7 @@ describe("RemoteApp machine inventory selection", () => {
       }
       return Promise.resolve(new Response(JSON.stringify({ files: [] })));
     };
-    const harness = await mountAccountHarness([session(SID_SECOND, "native-agent", { agentType: initialAgent })], {
+    const harness = await mountAccountHarness([session(SID_SECOND, "native-agent", { agentType: initialAgent }), session(SID_IDLE, "idle-shell")], {
       request,
       terminalReady: (socket) => terminalRead?.resolve(socket),
     });
@@ -614,7 +627,7 @@ describe("RemoteApp machine inventory selection", () => {
       const refresh = harness.expectSessionsQuery();
       const refreshArrived = r25Signal<void>();
       void refresh.arrived.then(() => refreshArrived.resolve());
-      const releaseRefresh = () => refresh.answer(payload([session(SID_SECOND, "native-agent", { agentType: initialAgent })]));
+      const releaseRefresh = () => refresh.answer(payload([session(SID_SECOND, "native-agent", { agentType: initialAgent }), session(SID_IDLE, "idle-shell")]));
       r25Cleanups.add(releaseRefresh);
       act(() => { window.dispatchEvent(new Event("online")); });
       await refreshArrived.promise;
@@ -643,7 +656,7 @@ describe("RemoteApp machine inventory selection", () => {
     const controls = r25State(() => screen.queryByTestId(expectedState === "working" ? "stop-button" : "send-button") !== null);
     promptRead = r25Signal<string>();
     historyRead = r25Signal<string>();
-    await act(async () => { fireEvent.click(screen.getByTestId("remote-view-mode-chat")); });
+    await act(async () => { openRemoteChatView(); });
     const [prompt, history] = await Promise.all([promptRead.promise, historyRead.promise]);
     expect(new URL(prompt, window.location.origin).searchParams.get("registryId")).toBe(expectedAgent);
     expect(new URL(history, window.location.origin).searchParams.get("registryId")).toBe(expectedAgent);
@@ -669,7 +682,8 @@ describe("RemoteApp machine inventory selection", () => {
       await act(async () => { fireEvent.click(main); });
       await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
       openRemoteTerminalView();
-      await screen.findByTestId("remote-view-mode-chat");
+      // The phone shows the terminal's tab strip only in the terminal view.
+      await screen.findByTestId("remote-terminal-tab-strip");
       return harness;
     }
 
@@ -680,7 +694,7 @@ describe("RemoteApp machine inventory selection", () => {
       await act(async () => { fireEvent.click(feature); });
       await waitFor(() => {
         expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
-        expect(screen.queryByTestId("remote-view-mode-chat")).toBeNull();
+        expect(screen.queryByTestId("remote-terminal-tab-strip")).toBeNull();
       });
     });
 
@@ -692,7 +706,7 @@ describe("RemoteApp machine inventory selection", () => {
       const feature = await findSidebarRow("ws-ferryx", "feature");
       await act(async () => { fireEvent.click(feature); });
       await screen.findByText(/still listing its terminals/);
-      expect(screen.getByTestId("remote-view-mode-chat")).toBeInTheDocument();
+      expect(screen.getByTestId("remote-terminal-tab-strip")).toBeInTheDocument();
       expect(screen.queryByTestId("mobile-chat-workspace")).toBeNull();
       expect(harness.sessionCreatePosts()).toEqual([]);
     });
@@ -785,6 +799,7 @@ describe("RemoteApp machine inventory selection", () => {
     const harness = await mountAccountHarness([
       session(SID_FIRST, "alpha-shell", { workspaceId: "ws-aaa", worktree: null }),
       session(SID_SECOND, "beta-agent"),
+      session(SID_IDLE, "idle-shell"),
     ]);
     await waitFor(() => {
       expect(harness.sessionsQueryCount()).toBeGreaterThan(0);
@@ -888,6 +903,7 @@ describe("RemoteApp machine inventory selection", () => {
       session("s-shared", "foreign-shell", {
         target: { machineId: OTHER_MACHINE_ID, sessionId: "s-shared", daemonEpoch: "55" },
       }),
+      session(SID_IDLE, "idle-shell"),
     ]);
     await waitFor(() => {
       expect(harness.sessionsQueryCount()).toBeGreaterThan(0);

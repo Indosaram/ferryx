@@ -144,7 +144,11 @@ describe("RemoteFileViewerSheet", () => {
     const send = vi.fn<FileReadSend>(async () => ok({ relPath: "a.ts", text: "a\n", language: "ts", line: null }));
     render(<Harness initial={{ sessionId: SESSION, path: "a.ts" }} send={send} />);
     await screen.findByText("a");
-    fireEvent.click(screen.getByRole("button", { name: "Close file" }));
+    // The entry is popped a microtask after the sheet unmounts, so a sheet that replaces it can
+    // take the entry over instead; act() flushes that microtask.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Close file" }));
+    });
     expect(screen.getByTestId("harness-open")).toHaveTextContent("closed");
     expect(back).toHaveBeenCalledTimes(1);
   });

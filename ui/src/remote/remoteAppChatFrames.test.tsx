@@ -238,7 +238,7 @@ describe("remoteAppChatFrames", () => {
     expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("B_DRAFT_MARKER");
   });
 
-  it("a non-native page is disclosed rather than rendered as native history", async () => {
+  it("a non-native page is never rendered as native history, and the phone keeps its canvas clean", async () => {
     setWidth(390);
     installFetch((url) => {
       if (url.includes("/api/v1/workspace/state")) return jsonResponse(sessionState("sess-main"));
@@ -248,9 +248,10 @@ describe("remoteAppChatFrames", () => {
     });
     render(<RemoteApp />);
 
-    await waitFor(() => {
-      expect(screen.getByTestId("reference-disclosure")).toHaveTextContent(/terminal output/i);
-    });
+    // The phone opens a blank chat canvas for a scrollback page: no history, no banner, no warning
+    // (the "terminal output" disclosure is for the desktop layout).
+    await screen.findByTestId("chat-empty-state");
+    expect(screen.queryByTestId("reference-disclosure")).not.toBeInTheDocument();
     expect(screen.queryByTestId("chat-history-warning")).not.toBeInTheDocument();
     expect(screen.queryByTestId("assistant-message-body")).not.toBeInTheDocument();
   });

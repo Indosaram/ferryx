@@ -1847,18 +1847,14 @@ describe("remote terminal grid contract", () => {
     expect(socket().send).toHaveBeenCalledWith(new TextEncoder().encode("ㄱ "));
   });
 
-  it("shows the build stamp in the options sheet, not in the phone header", () => {
+  it("keeps the build stamp out of the terminal's header and options sheet", () => {
+    // The version is app chrome (the desktop sidebar shows it), not terminal debug output.
     vi.stubGlobal("WebSocket", MockWebSocket);
     render(<RemoteTerminal sessionId="session-123" token="token-abc" />);
     expect(screen.queryByTestId("remote-terminal-build-stamp")).toBeNull();
     fireEvent.click(screen.getByTestId("remote-terminal-menu-button"));
-    expect(screen.getByTestId("remote-terminal-build-stamp").textContent).not.toBe("");
-  });
-
-  it("keeps the build stamp in the header of the desktop compatibility renderer", () => {
-    vi.stubGlobal("WebSocket", MockWebSocket);
-    render(<RemoteTerminal sessionId="session-123" token="token-abc" showKeyDock={false} />);
-    expect(screen.getByTestId("remote-terminal-build-stamp").textContent).not.toBe("");
+    expect(screen.getByRole("dialog", { name: "Terminal options" })).toBeInTheDocument();
+    expect(screen.queryByTestId("remote-terminal-build-stamp")).toBeNull();
   });
 
   it("sends non-composing sink input as text without keydown duplication", () => {

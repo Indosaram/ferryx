@@ -929,7 +929,9 @@ const MobileChatWorkspaceBody: React.FC<
         className="messages-timeline-scroll flex-1 min-h-0 overflow-y-auto px-3 pt-4 pb-3 overscroll-contain select-text sm:px-5"
       >
         <div className="mx-auto flex min-h-full w-full max-w-[780px] flex-col space-y-3.5">
-        {warnings && warnings.length > 0 && (hasMessages || !warnings.some((w) => /no chat to show/i.test(w))) ? (
+        {/* The empty-state hero carries the "no chat to show" warning; the minimal phone canvas has
+            no hero, so the warning stays here or the reason the chat is empty is never shown. */}
+        {warnings && warnings.length > 0 && (hasMessages || minimalEmptyState || !warnings.some((w) => /no chat to show/i.test(w))) ? (
           <div
             data-testid="chat-history-warning"
             role="status"
