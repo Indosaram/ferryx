@@ -109,7 +109,12 @@ ensure_zig() {
     mkdir -p "$dir"
     if [ "$(os)" = windows ]; then
       curl -sSLo /tmp/zig.zip "https://ziglang.org/download/$v/zig-$key-$v.zip"
-      unzip -q -o /tmp/zig.zip -d /tmp/zig-x && mv /tmp/zig-x/*/* "$dir/"
+      # Some windows-latest images ship without unzip; Expand-Archive is always there.
+      if command -v unzip >/dev/null; then
+        unzip -q -o /tmp/zig.zip -d /tmp/zig-x
+      else
+        powershell.exe -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w /tmp/zig.zip)' -DestinationPath '$(cygpath -w /tmp/zig-x)'"
+      fi && mv /tmp/zig-x/*/* "$dir/"
     else
       curl -sSL "https://ziglang.org/download/$v/zig-$key-$v.tar.xz" | tar -xJ -C "$dir" --strip-components=1
     fi
