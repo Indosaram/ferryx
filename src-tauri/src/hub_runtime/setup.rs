@@ -1054,7 +1054,10 @@ async fn setup_via_daemon(
         action,
         crate::daemon::protocol::SupervisorSetupAction::Status
     );
-    let request = DaemonRequest::SupervisorSetup { request: action };
+    let request = DaemonRequest::SupervisorSetup {
+        request: action,
+        supervisor_id: None,
+    };
     match crate::cli::supervisor_goal::exchange_once(
         super::SUPERVISOR_SETUP_CAPABILITY,
         request,

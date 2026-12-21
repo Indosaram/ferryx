@@ -75,6 +75,7 @@ impl Standby {
         let answer = standby
             .respond(&DaemonRequest::SupervisorReadV1 {
                 request: SupervisorReadAction::Snapshot,
+                supervisor_id: None,
             })
             .await;
         assert!(
@@ -136,8 +137,14 @@ fn answer_op(session_id: &str) -> AgentControlOp {
 #[tokio::test]
 async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
     let standby = Standby::seeded().await;
-    let read = |request| DaemonRequest::SupervisorReadV1 { request };
-    let setup = |request| DaemonRequest::SupervisorSetup { request };
+    let read = |request| DaemonRequest::SupervisorReadV1 {
+        request,
+        supervisor_id: None,
+    };
+    let setup = |request| DaemonRequest::SupervisorSetup {
+        request,
+        supervisor_id: None,
+    };
     let rows: Vec<(&str, DaemonRequest, &str, &str)> = vec![
         ("panel", read(SupervisorReadAction::Panel), "read", "panel"),
         ("prs", read(SupervisorReadAction::Prs), "read", "prs"),
@@ -169,6 +176,7 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
                 mentions: Vec::new(),
                 request_id: "r1".into(),
                 question_id: None,
+                supervisor_id: None,
             },
             "converse",
             "",
@@ -178,13 +186,17 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
             DaemonRequest::SupervisorSetPaused {
                 lane_key: "l1".into(),
                 paused: true,
+                supervisor_id: None,
             },
             "control",
             "setPaused",
         ),
         (
             "global pause",
-            DaemonRequest::SupervisorGlobalPause { paused: true },
+            DaemonRequest::SupervisorGlobalPause {
+                paused: true,
+                supervisor_id: None,
+            },
             "control",
             "globalPause",
         ),
@@ -194,6 +206,7 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
                 request: SupervisorGoalAction::Show {
                     lane_key: "l1".into(),
                 },
+                supervisor_id: None,
             },
             "control",
             "goal",
@@ -204,6 +217,7 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
                 host_id: pro(),
                 session_id: "s1".into(),
                 instruction: "finish it".into(),
+                supervisor_id: None,
             },
             "control",
             "handOver",
@@ -241,7 +255,10 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
         ),
         (
             "undo",
-            DaemonRequest::SupervisorActionUndo { id: 3 },
+            DaemonRequest::SupervisorActionUndo {
+                id: 3,
+                supervisor_id: None,
+            },
             "control",
             "undo",
         ),
@@ -285,6 +302,7 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
             "settings",
             DaemonRequest::SupervisorSettings {
                 enabled: Some(true),
+                supervisor_id: None,
             },
             "control",
             "settings",
@@ -293,6 +311,7 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
             "engine",
             DaemonRequest::SupervisorEngine {
                 request: SupervisorEngineAction::Status,
+                supervisor_id: None,
             },
             "control",
             "engine",
@@ -303,6 +322,7 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
                 request: SupervisorDispatchAction::Status {
                     goal_id: "g1".into(),
                 },
+                supervisor_id: None,
             },
             "control",
             "dispatch",
@@ -391,9 +411,11 @@ async fn local_rows_stay_local_on_a_standby() {
     let local = [
         DaemonRequest::SupervisorReadV1 {
             request: SupervisorReadAction::Fleet,
+            supervisor_id: None,
         },
         DaemonRequest::SupervisorReadV1 {
             request: SupervisorReadAction::Role,
+            supervisor_id: None,
         },
         agent_control(None, answer_op("air-pane")),
         agent_control(
@@ -407,11 +429,13 @@ async fn local_rows_stay_local_on_a_standby() {
         DaemonRequest::LaneLifecycle {
             operation: "read".into(),
             body: json!({}),
+            supervisor_id: None,
         },
         DaemonRequest::SupervisorRequestV1 {
             envelope: json!({}),
             cli: true,
             mcp: false,
+            supervisor_id: None,
         },
     ];
     for request in local {
@@ -424,7 +448,10 @@ async fn local_rows_stay_local_on_a_standby() {
 #[tokio::test]
 async fn a_holder_or_unleased_daemon_answers_every_request_itself() {
     let server = DaemonServer::new();
-    let request = DaemonRequest::SupervisorGlobalPause { paused: true };
+    let request = DaemonRequest::SupervisorGlobalPause {
+        paused: true,
+        supervisor_id: None,
+    };
     set_lease_gate(None);
     assert!(
         holder_response(server.remote_state(), &request, false)
@@ -448,6 +475,7 @@ async fn a_holder_or_unleased_daemon_answers_every_request_itself() {
     let pause = DaemonRequest::SupervisorSetPaused {
         lane_key: "l1".into(),
         paused: true,
+        supervisor_id: None,
     };
     assert!(
         holder_response(server.remote_state(), &pause, true)
@@ -654,6 +682,7 @@ async fn hand_over_names_the_pane_host_the_way_the_holder_does() {
         host_id,
         session_id: "s1".into(),
         instruction: "go".into(),
+        supervisor_id: None,
     };
     for host in [pro(), "local".to_owned(), win_on_air()] {
         standby
@@ -690,6 +719,7 @@ async fn hand_over_of_a_local_pane_the_holder_cannot_name_is_refused_unsent() {
         host_id: "local".into(),
         session_id: "s1".into(),
         instruction: "go".into(),
+        supervisor_id: None,
     };
     let answer = standby.respond(&hand).await;
     let Some(DaemonResponse::Error { code, details, .. }) = answer else {
@@ -721,6 +751,7 @@ async fn a_holder_hand_over_refusal_keeps_its_code_on_the_standby() {
         host_id: "local".into(),
         session_id: "s1".into(),
         instruction: "go".into(),
+        supervisor_id: None,
     };
     let answer = standby.respond(&hand).await;
     let Some(DaemonResponse::Error { code, details, .. }) = answer else {
@@ -744,6 +775,7 @@ async fn converse_mentions_and_holder_answers_are_translated() {
         mentions: vec![format!("{}:p1", pro()), "local:a1".into()],
         request_id: "r2".into(),
         question_id: Some("q1".into()),
+        supervisor_id: None,
     };
     let answer = standby.respond(&converse).await;
     let Some(DaemonResponse::SupervisorConverseV1Ok { value }) = answer else {
@@ -815,7 +847,10 @@ async fn an_unpaired_standby_still_answers_supervisor_standby() {
     };
     standby.hosts.hosts.lock().clear();
     let answer = standby
-        .respond(&DaemonRequest::SupervisorGlobalPause { paused: true })
+        .respond(&DaemonRequest::SupervisorGlobalPause {
+            paused: true,
+            supervisor_id: None,
+        })
         .await;
     let Some(DaemonResponse::Error { code, details, .. }) = answer else {
         panic!("{answer:?}")
@@ -847,7 +882,10 @@ async fn an_outdated_holder_is_reported_as_such() {
             "PAIRED_HOST_CAPABILITY_UNAVAILABLE",
         )));
     let answer = standby
-        .respond(&DaemonRequest::SupervisorGlobalPause { paused: true })
+        .respond(&DaemonRequest::SupervisorGlobalPause {
+            paused: true,
+            supervisor_id: None,
+        })
         .await;
     let Some(DaemonResponse::Error { code, .. }) = answer else {
         panic!("{answer:?}")
@@ -871,7 +909,10 @@ async fn an_outdated_holder_is_reported_as_such() {
     );
     seeded.hosts.replies.lock().push_back(Err(untyped));
     let answer = seeded
-        .respond(&DaemonRequest::SupervisorSettings { enabled: None })
+        .respond(&DaemonRequest::SupervisorSettings {
+            enabled: None,
+            supervisor_id: None,
+        })
         .await;
     let Some(DaemonResponse::Error { code, .. }) = answer else {
         panic!("{answer:?}")
@@ -959,7 +1000,10 @@ async fn a_holder_change_mid_flight_applies_nothing_twice() {
     );
     standby.hosts.replies.lock().push_back(Err(moved));
     let answer = standby
-        .respond(&DaemonRequest::SupervisorGlobalPause { paused: true })
+        .respond(&DaemonRequest::SupervisorGlobalPause {
+            paused: true,
+            supervisor_id: None,
+        })
         .await;
     let Some(DaemonResponse::Error { code, details, .. }) = answer else {
         panic!("{answer:?}")
@@ -1005,6 +1049,7 @@ async fn an_unreadable_inventory_fails_the_holder_view_instead_of_caching_broken
     let answer = standby
         .respond(&DaemonRequest::SupervisorReadV1 {
             request: SupervisorReadAction::Snapshot,
+            supervisor_id: None,
         })
         .await;
     let Some(DaemonResponse::Error { code, .. }) = answer else {
@@ -1031,6 +1076,7 @@ async fn a_holder_missing_from_the_inventory_is_refused_not_named_empty() {
     let answer = standby
         .respond(&DaemonRequest::SupervisorReadV1 {
             request: SupervisorReadAction::Snapshot,
+            supervisor_id: None,
         })
         .await;
     let Some(DaemonResponse::Error { code, details, .. }) = answer else {
@@ -1060,6 +1106,7 @@ async fn an_undecodable_holder_answer_is_internal_not_a_default() {
         .respond(&DaemonRequest::SupervisorSetPaused {
             lane_key: "l1".into(),
             paused: true,
+            supervisor_id: None,
         })
         .await;
     assert!(
@@ -1075,6 +1122,7 @@ async fn an_undecodable_holder_answer_is_internal_not_a_default() {
         host_id: pro(),
         session_id: "s1".into(),
         instruction: "go".into(),
+        supervisor_id: None,
     };
     let answer = standby.respond(&hand).await;
     assert!(

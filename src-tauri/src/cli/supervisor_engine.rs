@@ -148,7 +148,10 @@ pub async fn request_engine(action: SupervisorEngineAction) -> (Value, i32) {
     match exchange(
         &mut reader,
         &mut write_half,
-        &DaemonRequest::SupervisorEngine { request: action },
+        &DaemonRequest::SupervisorEngine {
+            request: action,
+            supervisor_id: None,
+        },
     )
     .await
     {

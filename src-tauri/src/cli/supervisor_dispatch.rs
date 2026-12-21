@@ -264,7 +264,10 @@ pub async fn request_dispatch(action: SupervisorDispatchAction) -> (Value, i32) 
     match exchange(
         &mut reader,
         &mut write_half,
-        &DaemonRequest::SupervisorDispatch { request: action },
+        &DaemonRequest::SupervisorDispatch {
+            request: action,
+            supervisor_id: None,
+        },
     )
     .await
     {

@@ -74,7 +74,7 @@ pub(crate) async fn holder_response_via(
             return None;
         }
     }
-    if matches!(request, DaemonRequest::SupervisorSnapshot) {
+    if matches!(request, DaemonRequest::SupervisorSnapshot { .. }) {
         let local = supervisor_snapshot(state).await;
         return Some(DaemonResponse::SupervisorSnapshotOk {
             snapshot: holder_snapshot(route, local).await,
@@ -160,8 +160,9 @@ pub(crate) async fn respond(
     let (call, answer): (HolderCall, fn(Value) -> DaemonResponse) = match request {
         R::SupervisorReadV1 {
             request: SupervisorReadAction::Fleet | SupervisorReadAction::Role,
+            ..
         } => return None,
-        R::SupervisorReadV1 { request } => (HolderCall::Read(request.clone()), |value| {
+        R::SupervisorReadV1 { request, .. } => (HolderCall::Read(request.clone()), |value| {
             DaemonResponse::SupervisorReadV1Ok { value }
         }),
         R::SupervisorConverseV1 {
@@ -169,6 +170,7 @@ pub(crate) async fn respond(
             mentions,
             request_id,
             question_id,
+            ..
         } => (
             HolderCall::Converse {
                 text: text.clone(),
@@ -178,7 +180,9 @@ pub(crate) async fn respond(
             },
             |value| DaemonResponse::SupervisorConverseV1Ok { value },
         ),
-        R::SupervisorSetPaused { lane_key, paused } => (
+        R::SupervisorSetPaused {
+            lane_key, paused, ..
+        } => (
             HolderCall::Control(C::SetPaused {
                 lane_key: lane_key.clone(),
                 paused: *paused,
@@ -188,11 +192,11 @@ pub(crate) async fn respond(
                 None => undecodable("paused"),
             },
         ),
-        R::SupervisorGlobalPause { paused } => (
+        R::SupervisorGlobalPause { paused, .. } => (
             HolderCall::Control(C::GlobalPause { paused: *paused }),
             |result| DaemonResponse::SupervisorControlOk { result },
         ),
-        R::SupervisorGoal { request } => (
+        R::SupervisorGoal { request, .. } => (
             HolderCall::Control(C::Goal {
                 request: request.clone(),
             }),
@@ -202,6 +206,7 @@ pub(crate) async fn respond(
             host_id,
             session_id,
             instruction,
+            ..
         } => (
             HolderCall::Control(C::HandOver {
                 host_id: host_id.clone(),
@@ -215,26 +220,26 @@ pub(crate) async fn respond(
                 None => undecodable("goalId"),
             },
         ),
-        R::SupervisorActionUndo { id } => (HolderCall::Control(C::Undo { id: *id }), |result| {
+        R::SupervisorActionUndo { id, .. } => (HolderCall::Control(C::Undo { id: *id }), |result| {
             DaemonResponse::SupervisorControlOk { result }
         }),
-        R::SupervisorSetup { request } => (
+        R::SupervisorSetup { request, .. } => (
             HolderCall::Control(C::Setup {
                 request: request.clone(),
             }),
             |value| DaemonResponse::SupervisorSetupOk { value },
         ),
-        R::SupervisorSettings { enabled } => (
+        R::SupervisorSettings { enabled, .. } => (
             HolderCall::Control(C::Settings { enabled: *enabled }),
             |result| DaemonResponse::SupervisorControlOk { result },
         ),
-        R::SupervisorEngine { request } => (
+        R::SupervisorEngine { request, .. } => (
             HolderCall::Control(C::Engine {
                 request: request.clone(),
             }),
             |snapshot| DaemonResponse::SupervisorEngineOk { snapshot },
         ),
-        R::SupervisorDispatch { request } => (
+        R::SupervisorDispatch { request, .. } => (
             HolderCall::Control(C::Dispatch {
                 request: request.clone(),
             }),

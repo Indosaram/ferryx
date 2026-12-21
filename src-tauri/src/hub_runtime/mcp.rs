@@ -15,6 +15,7 @@ pub(super) async fn ask_daemon_role() -> Option<Value> {
     use crate::daemon::protocol::SupervisorReadAction;
     let request = DaemonRequest::SupervisorReadV1 {
         request: SupervisorReadAction::Role,
+        supervisor_id: None,
     };
     let exchange =
         crate::cli::supervisor_goal::exchange_once(SUPERVISOR_READ_CAPABILITY, request, false);
@@ -156,6 +157,7 @@ pub(super) async fn forward_to_daemon(
             envelope,
             cli: true,
             mcp,
+            supervisor_id: None,
         };
         let exchange = crate::cli::supervisor_goal::exchange_once(
             SUPERVISOR_REQUEST_CAPABILITY,

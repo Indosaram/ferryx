@@ -611,6 +611,7 @@ pub(super) fn hub_move_here_cli(args: &[String]) -> i32 {
     let request = DaemonRequest::SupervisorMoveHere {
         force: force && confirm,
         replace_local,
+        supervisor_id: None,
     };
     match runtime.block_on(DaemonClient::new().send_request(request)) {
         Ok(DaemonResponse::SupervisorMoveHereOk { moved: true }) => {
