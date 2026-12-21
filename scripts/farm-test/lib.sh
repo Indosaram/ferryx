@@ -124,11 +124,13 @@ ensure_tauri_linux_deps() {
     libayatana-appindicator3-dev librsvg2-dev patchelf libasound2-dev pkg-config cmake
 }
 
-# Extra native deps ferryx needs beyond the Tauri baseline: libspa-sys (pipewire),
+# Extra native deps ferryx needs beyond the Tauri baseline: libspa-sys (pipewire), a
+# PipeWire session for the virtual-mic test (tests/support/with-pipewire.sh),
 # bindgen (libclang), and ffmpeg-sys-next. Symlink multiarch headers into /usr/include.
 ensure_ferryx_linux_deps() {
   [ "$(os)" = linux ] || return 0
   apt_install libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang \
+    pipewire pipewire-bin wireplumber pipewire-pulse \
     libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev \
     libswscale-dev libswresample-dev libavdevice-dev
   local d b

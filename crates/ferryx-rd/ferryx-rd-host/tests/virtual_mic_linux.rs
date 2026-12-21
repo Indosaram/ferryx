@@ -8,14 +8,17 @@ use std::{
     env,
     io::Read,
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use ferryx_rd_host::{
     virtual_mic::{open_virtual_mic, probe_virtual_mic, VirtualMicSink, MIC_BLOCK_SAMPLES},
-    virtual_mic_linux::NODE_NAME,
+    virtual_mic_linux::{PipeWireMicSink, NODE_NAME},
 };
 use ferryx_rd_proto::MicSinkState;
 use pipewire as pw;
@@ -202,11 +205,11 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn start(samples: usize) -> Self {
+    fn start(node_name: &str, samples: usize) -> Self {
         let mut child = Command::new("pw-record")
             .args([
                 "--target",
-                NODE_NAME,
+                node_name,
                 "--rate",
                 "48000",
                 "--channels",
@@ -314,10 +317,17 @@ fn pw_dump_excerpt(node: u32) -> serde_json::Value {
         .unwrap_or_else(|| panic!("pw-dump has no object {node}"))
 }
 
-fn open_ready(watcher: &GraphWatcher) -> (Box<dyn VirtualMicSink>, u32) {
-    let sink = open_virtual_mic();
+/// A node name no other test, test process or live host shares.
+fn unique_node_name() -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{NODE_NAME}_test_{}_{n}", std::process::id())
+}
+
+fn open_ready(watcher: &GraphWatcher, node_name: &str) -> (Box<dyn VirtualMicSink>, u32) {
+    let sink: Box<dyn VirtualMicSink> = Box::new(PipeWireMicSink::open_with_node_name(node_name));
     assert_eq!(sink.state(), MicSinkState::Ready);
-    let (node, class) = watcher.wait_added(NODE_NAME);
+    let (node, class) = watcher.wait_added(node_name);
     assert_eq!(class, "Audio/Source");
     (sink, node)
 }
@@ -331,9 +341,10 @@ fn pipewire_virtual_mic_lifecycle() {
         "PipeWire is unreachable on this Linux host"
     );
     let watcher = GraphWatcher::start();
+    let node_name = unique_node_name();
 
-    // When: the sink opens. Then: pw-dump shows ferryx_mic as an Audio/Source.
-    let (sink, node) = open_ready(&watcher);
+    // When: the sink opens. Then: pw-dump shows its node as an Audio/Source.
+    let (sink, node) = open_ready(&watcher, &node_name);
     let object = pw_dump_excerpt(node);
     let props = &object["info"]["props"];
     println!(
@@ -357,13 +368,13 @@ fn pipewire_virtual_mic_lifecycle() {
         }))
         .unwrap()
     );
-    assert_eq!(props["node.name"], NODE_NAME);
+    assert_eq!(props["node.name"], node_name.as_str());
     assert_eq!(props["media.class"], "Audio/Source");
     assert_eq!(props["node.description"], "Ferryx Microphone");
 
     // When: a 1 kHz tone is written. Then: pw-record hears 1 kHz for 1 s.
     let writer = ToneWriter::start(sink);
-    let mut recorder = Recorder::start(RATE);
+    let mut recorder = Recorder::start(&node_name, RATE);
     let take = recorder.collect(RATE, Instant::now() + RECORD_TIMEOUT);
     drop(recorder);
     assert_tone(&take, "first open");
@@ -375,9 +386,9 @@ fn pipewire_virtual_mic_lifecycle() {
 
     // When: the sink drops mid-stream with a recorder attached. Then: the node
     // goes away and the recorder is bounded by its deadline, never hung.
-    let (sink, node) = open_ready(&watcher);
+    let (sink, node) = open_ready(&watcher, &node_name);
     let writer = ToneWriter::start(sink);
-    let mut recorder = Recorder::start(RATE * 10);
+    let mut recorder = Recorder::start(&node_name, RATE * 10);
     let head = recorder.collect(RATE / 10, Instant::now() + RECORD_TIMEOUT);
     assert_eq!(head.len(), RATE / 10, "recorder never started streaming");
     drop(writer.finish());
@@ -388,9 +399,9 @@ fn pipewire_virtual_mic_lifecycle() {
     drop(recorder);
 
     // When: the sink reopens after that. Then: it works like the first time.
-    let (sink, node) = open_ready(&watcher);
+    let (sink, node) = open_ready(&watcher, &node_name);
     let writer = ToneWriter::start(sink);
-    let mut recorder = Recorder::start(RATE);
+    let mut recorder = Recorder::start(&node_name, RATE);
     let take = recorder.collect(RATE, Instant::now() + RECORD_TIMEOUT);
     drop(recorder);
     assert_tone(&take, "reopened");

@@ -55,6 +55,13 @@ impl PipeWireMicSink {
     /// PipeWire being unreachable yields `Unsupported`; a node that errors or
     /// is not exported within [`OPEN_TIMEOUT`] yields `Failed`.
     pub fn open() -> Self {
+        Self::open_with_node_name(NODE_NAME)
+    }
+
+    /// [`open`](Self::open) under another `node.name`, so tests can run beside
+    /// each other and beside a live host without sharing one node.
+    pub fn open_with_node_name(node_name: &str) -> Self {
+        let node_name = node_name.to_owned();
         let (producer, consumer) = RingBuffer::new(RING_SAMPLES);
         let state = Arc::new(AtomicU8::new(MicSinkState::Failed as u8));
         let (quit, quit_rx) = pw::channel::channel();
@@ -63,7 +70,7 @@ impl PipeWireMicSink {
         let spawned = thread::Builder::new()
             .name("ferryx-mic-pw".into())
             .spawn(move || {
-                if let Err(error) = run_node(consumer, &thread_state, quit_rx, &ready_tx) {
+                if let Err(error) = run_node(&node_name, consumer, &thread_state, quit_rx, &ready_tx) {
                     tracing::warn!(%error, "PipeWire unreachable for the virtual microphone");
                     thread_state.store(MicSinkState::Unsupported as u8, Ordering::Release);
                     let _ = ready_tx.try_send(MicSinkState::Unsupported);
@@ -150,6 +157,7 @@ fn connect_once() -> Result<(), pw::Error> {
 /// Runs the node until `quit` fires or PipeWire fails. Returns `Err` only
 /// when PipeWire cannot be reached at all.
 fn run_node(
+    node_name: &str,
     consumer: Consumer<f32>,
     state: &Arc<AtomicU8>,
     quit: pw::channel::Receiver<()>,
@@ -184,11 +192,11 @@ fn run_node(
 
     let stream = pw::stream::StreamBox::new(
         &core,
-        NODE_NAME,
+        node_name,
         properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CLASS => "Audio/Source",
-            *pw::keys::NODE_NAME => NODE_NAME,
+            *pw::keys::NODE_NAME => node_name,
             *pw::keys::NODE_DESCRIPTION => NODE_DESCRIPTION,
             *pw::keys::NODE_LATENCY => format!("{MIC_BLOCK_SAMPLES}/{MIC_SAMPLE_RATE}"),
             *pw::keys::NODE_VIRTUAL => "true",

@@ -17,6 +17,7 @@ $SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl gi
   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
   libxdo-dev libasound2-dev protobuf-compiler clang libclang-dev \
   libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libva-dev libdrm-dev \
+  pipewire pipewire-bin wireplumber pipewire-pulse \
   libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
   libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev \
   libxrandr-dev libxfixes-dev libxtst-dev libxi-dev \

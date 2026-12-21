@@ -69,7 +69,7 @@ PACMAN_PKGS=(
   base-devel curl wget file git rsync unzip xz zstd jq patchelf pkgconf cmake
   clang llvm
   gtk3 webkit2gtk-4.1 libayatana-appindicator librsvg
-  alsa-lib pipewire libpipewire dbus libva libdrm mesa
+  alsa-lib pipewire libpipewire wireplumber pipewire-pulse dbus libva libdrm mesa
   libxcb libx11 libxext libxrandr libxfixes libxtst libxi libevdev systemd-libs
   sqlite openssl xdotool
   mold
@@ -85,6 +85,7 @@ APT_PKGS=(
   libwebkit2gtk-4.1-dev libxdo-dev libssl-dev
   libayatana-appindicator3-dev librsvg2-dev
   libasound2-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev
+  pipewire pipewire-bin wireplumber pipewire-pulse
   libva-dev libdrm-dev libgbm-dev libegl-dev libgl-dev
   libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev
   libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev libxi-dev
