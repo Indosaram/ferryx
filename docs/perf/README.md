@@ -317,6 +317,17 @@ All five wave-2 GUI gates passed, including the two hidden-tab-load gates:
 - `gui` footprintMiBP50 at most 97% of the baseline.
 - `gui` cpuPctAvg or wakeupsPerSec at most 95% of the baseline.
 
+**Linux verification after the `ReplayGap` resync fix (`29b7490a4` / `7772d4ee0`).** On a
+`linux-x64` host, the cross-platform `ReplayGap` active-viewport resync fix (`29b7490a4`) and
+its tree-identical merge (`7772d4ee0`) passed `cargo fmt --manifest-path src-tauri/Cargo.toml
+--all -- --check` (exit 0), `cargo check --manifest-path src-tauri/Cargo.toml` (exit 0 on
+`7772d4ee0`), and targeted `cargo test --manifest-path src-tauri/Cargo.toml --lib --
+native_terminal::surface_host:: ipc::native_terminal::` (**255 passed, 0 failed, 0 ignored**,
+exit 0 on both revisions, including all three new `ReplayGap` resync unit tests). Together with
+the Linux `57314aaee` heavy hidden-tab-load GUI A/B above (5/5 wave-2 GUI gates pass) and the
+macOS and Windows heavy GUI runs below, all three desktop platforms pass all five wave-2 GUI
+gates.
+
 **Cross-OS verification**, all on `b286c0a95b9cdf62c98ff0c10caf53c5acb4e09f`:
 
 | Check | `linux-x64` | `darwin-arm64` | `win32-x64` |
@@ -415,6 +426,63 @@ base and head:
 - The 11 shared failures are environment failures, not Wave 2 changes. For example, the
   `daemon::keeper_adopt` tests find no built `ferryx-ptykeeper` binary, and
   `remote::api_catalog::tests::router_and_catalog_mount_the_same_routes` fails.
+
+**GUI under hidden-tab load and ablations (Task 20).** Heavy hidden-tab-load runs on one
+`darwin-arm64` host with `release` builds (`phys_footprint`) used the same 24-session, 3-minute
+workload as Linux Todo 17 (`--settle-s 30 --gui-cycle-tabs --gui-shown-output-lines 5000
+--gui-stream-hidden-only --bytes-per-tick 4096 --gui-hidden-settle-s 45 --gui-show-check`; 24
+panes restored, 22 shown then hidden). Both `795a047ee` and the post-`ReplayGap`-fix head
+`7772d4ee0` ran with `--gui-hibernate-delay-s 30` and were compared against the same-host
+`663641109` baseline using `--compare <before result.json> --gates wave2`. A heavy ablation ran
+`795a047ee` with `--gui-hibernate-delay-s 0`.
+
+| Role | Metric | before (`663641109`) | after (`795a047ee`) | after (`7772d4ee0`) | after, no hibernation (`795a047ee`) |
+|---|---|---|---|---|---|
+| - | hibernatedCount | `null` | 23 | 23 | 0 |
+| - | initialDesktopChunkBytes | 507885 | 365894 (-27.96%) | 365894 (-27.96%) | 365894 |
+| `gui` | footprintMiBP50 | 117 | 98 (-16.24%) | 98 (-16.24%) | 103 (-11.97%) |
+| `gui` | footprintMiBMax | 122 | 98 (-19.67%) | 98 (-19.67%) | 121 (-0.82%) |
+| `gui` | cpuPctAvg | 3.7389 | 2.4444 (-34.62%) | 3.0222 (-19.17%) | 4.1611 (+11.29%) |
+| `gui` | wakeupsPerSec | 1779.358 | 1095.559 (-38.43%) | 1086.689 (-38.93%) | 1795.704 (+0.92%) |
+| `gui` | threadsMax | 29 | 32 | 31 | 28 |
+| `gui` | childForks | 0 | 0 | 0 | 0 |
+| `daemon` | footprintMiBP50 | 157 | 105 (-33.12%) | 105 (-33.12%) | 109 (-30.57%) |
+| `daemon` | footprintMiBMax | 184 | 124 | 123 | 128 |
+| `daemon` | cpuPctAvg | 3.2889 | 3.15 (-4.22%) | 3.4777 (+5.74%) | 3.6833 (+11.99%) |
+| `daemon` | wakeupsPerSec | 1470.525 | 1451.788 | 1429.611 | 1500.022 |
+| `webview` | platformUnsupported | `macos-xpc` | `macos-xpc` | `macos-xpc` | `macos-xpc` |
+| - | outBytes (0 gaps) | 16489974 | 16489635 | 16488468 | 16488564 |
+| - | GUI terminal memory after the window | 24 live, 21873816 B | 1 live, 409600 B; 23 hibernated, 631524 B | 1 live, 409600 B; 23 hibernated, 631524 B | 24 live, 21876635 B |
+| - | Wave 2 GUI gates | - | 5/5 pass | 5/5 pass | 3/5 pass (1 unverified, 1 fail) |
+| - | exit | 0 | 1 | 1 | 1 |
+
+- **Gates and show-check:** both `795a047ee` and `7772d4ee0` passed all five wave-2 GUI gates.
+  `--gui-show-check` passed in all four runs (`perf-tab-2`, line `0000001` once at row 6 and
+  line `0005000` once at row 5005; elapsed 186 ms before, 203 ms on `795a047ee`, 191 ms on
+  `7772d4ee0`, 222 ms without hibernation).
+- **Why the compared heavy runs exited 1:** both exits came from generic 5% `--compare` noise
+  outside the wave-2 gates (`795a047ee`: `gui.threadsMax` 29 -> 32, +10.34%; `7772d4ee0`:
+  `daemon.cpuPctAvg` 3.2889 -> 3.4777, +5.74%, and `daemon.cpuSecPerMiBOut` 0.376445 ->
+  0.398102, +5.75%).
+- **Heavy and light no-hibernation ablations:** turning hibernation off under heavy load left
+  `hibernatedCount` 0 (`unverified`) and failed the hidden-load CPU/wakeup gate (`gui`
+  `cpuPctAvg` 4.1611%, `wakeupsPerSec` 1795.704/s), confirming that hibernation produces the
+  CPU, wakeup and footprint reductions. A light no-hibernation run on `795a047ee` (12 sessions,
+  3 minutes, `bytesPerTick` 0, 500 lines, `--gui-hibernate-delay-s 0`, exit 0, show-check rows 6
+  and 505 in 92 ms) measured `gui.footprintMiBP50` 100 MiB (max 100 MiB), `gui.cpuPctAvg`
+  2.2667, `gui.wakeupsPerSec` 1094.978 and `daemon.footprintMiBP50` 49 MiB. That sits at the
+  Task 18 base level (98-100 MiB), showing that the +4 to +6 MiB light-load delta in Task 18
+  came from macOS allocator high-water retention during hibernation/LZ4 capture when idle panes
+  had almost no scrollback to free.
+- **Task 20 checks and `--lib` parity:**
+  - `795a047ee`: `cargo check --manifest-path src-tauri/Cargo.toml` exited 0; targeted
+    `--lib -- native_terminal:: ipc::` passed **1501/1501** (2 ignored, exit 0); full `--lib`
+    gave **10365 passed, 12 failed, 25 ignored**. Rerunning all 12 failures with `--exact` on
+    both `663641109` and `795a047ee` gave the identical **9 failed, 3 passed** split on both
+    builds (**0 Wave 2 regressions**).
+  - `7772d4ee0`: `cargo check --manifest-path src-tauri/Cargo.toml` exited 0; targeted
+    `--lib -- native_terminal::surface_host:: ipc::native_terminal::` passed **255/255** (0
+    failed, 0 ignored, exit 0), including all three new `ReplayGap` resync unit tests.
 
 #### Wave 2 on Windows (`win32-x64`)
 
@@ -545,6 +613,85 @@ head `7ad49f886` gave 9096 passed, 29 failed and 27 ignored. The 29 failures wer
   fails on base.
 - `bun test` of the perf scripts gave 122 passed and 1 skipped.
 - `workspaceStore.test.tsx` passed 90/90, and `cargo fmt --all -- --check` was clean.
+
+**GUI under hidden-tab load, `ReplayGap` active-viewport resync fix, and ablation (Task 20).**
+Heavy hidden-tab-load runs on one `win32-x64` host in the interactive console session used
+`release` builds (`footprintSource: privateWorkingSet`) with 12 sessions for 3 minutes
+(`--settle-s 30 --gui-cycle-tabs --gui-shown-output-lines 5000 --gui-stream-hidden-only
+--bytes-per-tick 4096 --gui-hidden-settle-s 45 --gui-show-check`; 12 panes restored, 10 shown
+then hidden). As in Task 18, the `663641109` baseline used the base binary with only the
+surgical `SET_WORKTREES` path-spelling fix (`ui/src/state/workspaceStore.ts`, +11/-3 lines) so
+restored Windows panes attach cleanly.
+
+- **Bug discovery (`795a047ee`):** the first heavy hidden-tab-load run on `795a047ee` with
+  hibernation enabled (`hibernatedCount` 11) exited 4 with `GUI_SHOW_CHECK_FAILED`: line
+  `0000001` matched once at row 4, while line `0005000` had 0 matches (`rows: []`). Both the
+  `663641109` baseline and `795a047ee` without hibernation (`--gui-hibernate-delay-s 0`) passed
+  `--gui-show-check` at rows 4 and 5003.
+- **Root cause and fix (`29b7490a4`, merged tree-identically into `7772d4ee0`):** under 4096 B/s
+  hidden-pane output on Windows ConPTY, cold reattach and hibernated search hit a same-epoch
+  `ReplayGap` whose post-gap resync stream started with screen-clear/home sequences
+  (`\x1b[2J\x1b[1;1H` / `\x1b[H`), overwriting the tail lines still sitting in the kept active
+  viewport (including line `0005000`). Commit `29b7490a4` added
+  `prepare_terminal_for_resync_replay` in `src-tauri/src/native_terminal/surface_host.rs` and
+  updated `search_native_terminal_session` in `src-tauri/src/ipc/native_terminal.rs` so
+  same-epoch gaps keep the hibernated seed and scroll every populated pre-gap active row into
+  scrollback (after returning the VT parser to ground, closing synchronized output, resizing to
+  replay dimensions, and resetting scroll margins/origin mode) before homing the cursor and
+  replaying post-gap bytes. Three deterministic unit tests cover the fix:
+  `hibernated_reattach_with_gap_preserves_active_rows_across_clear_and_seed` and
+  `lagged_rebuild_with_screen_clear_preserves_active_viewport_rows` (Linux, macOS and Windows),
+  plus `search_on_a_hibernated_pane_preserves_kept_scrollback_across_same_epoch_gap` (Unix
+  socket harness on Linux and macOS).
+
+Heavy hidden-tab-load A/B on `29b7490a4` (tree-identical to `7772d4ee0`), with both after runs
+using `--compare <before result.json> --gates wave2`:
+
+| Role | Metric | before (`663641109`) | after (`29b7490a4`) | after, no hibernation (`29b7490a4`) |
+|---|---|---|---|---|
+| - | hibernatedCount | `null` | 11 | 0 |
+| - | initialDesktopChunkBytes | 507891 | 365894 (-27.96%) | 365894 |
+| `gui` | footprintMiBP50 | 84.66 | 80.17 (-5.30%) | 86.52 (+2.20%) |
+| `gui` | footprintMiBMax | 140.79 | 133.73 (-5.01%) | 141.68 (+0.63%) |
+| `gui` | commitMiBP50 (reported only) | 512.54 | 415.15 (-19.00%) | 512.25 (-0.06%) |
+| `gui` | cpuPctAvg | 2.7431 | 2.4826 (-9.50%) | 3.342 (+21.83%) |
+| `gui` | wakeupsPerSec | 3704.957 | 2940.644 (-20.63%) | 4011.857 (+8.28%) |
+| `gui` | childForks | 0 | 0 | 0 |
+| `webview` | processCount | 6 | 6 | 6 |
+| `webview` | footprintMiBP50 | 173.75 | 148.06 (-14.79%) | 174.63 (+0.51%) |
+| `webview` | rssBytes | 487477248 | 487456768 | 482099200 |
+| `webview` | cpuPctAvg | 1.0417 | 0.3819 (-63.34%) | 1.9444 (+86.66%) |
+| `daemon` | footprintMiBP50 | 57.78 | 40.80 (-29.39%) | 42.70 (-26.10%) |
+| `daemon` | commitMiBP50 (reported only) | 94.91 | 88.94 | 91.26 |
+| `daemon` | cpuPctAvg | 1.9705 | 3.8194 | 3.8542 |
+| `daemon` | wakeupsPerSec | 1442.761 | 1395.672 | 1417.302 |
+| - | outBytes (0 gaps) | 8354314 | 8356756 | 8355579 |
+| - | GUI terminal memory after the window | 12 live, 6279972 B | 1 live, 401408 B; 11 hibernated, 287786 B | 12 live, 6279574 B |
+| - | Wave 2 GUI gates | - | 5/5 pass | 2/5 pass (1 unverified, 2 fail) |
+| - | exit | 0 | 1 | 1 |
+
+- **Gates and show-check:** `29b7490a4` passed all **5/5** wave-2 GUI gates. `--gui-show-check`
+  passed in all three runs (`perf-tab-2`, line `0000001` once at row 4 and line `0005000` once
+  at row 5003; elapsed 306 ms before, 190 ms after, 288 ms without hibernation).
+- **Ablation (`--gui-hibernate-delay-s 0`):** turning hibernation off reverted `gui` footprint
+  (86.52 MiB), commit charge (512.25 MiB), CPU (3.342%), wakeups (4011.857/s), and `webview`
+  footprint/CPU (174.63 MiB / 1.9444%), failing both hidden-tab-load gates and confirming that
+  hibernation drives the Windows GUI and WebView savings.
+- **Why the compared after run exited 1:** the exit came only from generic 5% `--compare` on
+  `daemon.cpuPctAvg` (1.9705 -> 3.8194, +93.83%) and `daemon.cpuSecPerMiBOut` (0.445179 ->
+  0.862651, +93.78%), matching the Windows host daemon CPU variance documented in Task 18 (the
+  no-hibernation run likewise measured 3.8542%).
+- **Task 20 checks and `--lib` parity:**
+  - `795a047ee`: `cargo check --manifest-path src-tauri/Cargo.toml` exited 0; full `--lib` gave
+    **9101 passed, 27 failed, 27 ignored**. Rerunning all 27 failures with `--exact` on both
+    `663641109` and `795a047ee` gave the identical **26 failed, 1 passed** result on both builds
+    (**0 head-only failures**, 0 Wave 2 regressions). Targeted `--lib -- native_terminal:: ipc::`
+    gave 1377 passed and 5 failed, all 5 among those shared pre-existing Session-0 / SSH / RD
+    environment failures.
+  - `29b7490a4` (tree-identical to `7772d4ee0`): `cargo check --manifest-path src-tauri/Cargo.toml`
+    exited 0; targeted `--lib -- native_terminal::surface_host:: ipc::native_terminal::` passed
+    **247/247** (0 failed, 0 ignored, exit 0), including both cross-platform `ReplayGap` resync
+    unit tests.
 
 #### The `--gates wave2` profile and GUI sampling
 
