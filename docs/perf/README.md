@@ -184,3 +184,147 @@ wakeups/s 544 vs 540.
 `/proc/self/stat`, host `bb0cbcf0d1d3`, todo 25 head `0b7b15f0c`: **0.08 s** cached vs
 **0.89 s** uncached (on `nirvana-build`: 0.13 s vs 1.28 s). It was not measured against a live
 daemon over HTTP.
+
+### Wave 2 (cpu-mem-optimization-wave2-20261220)
+
+Wave 2 landed on the integration branch `perf/cpu-mem-wave2-20261220`:
+
+- LZ4 compression of sealed `RetainedHistory` text records
+  (`src-tauri/src/terminal/retained_history.rs`).
+- One coalesced idle-compression driver per output hub for every session's screen mirror
+  (`src-tauri/src/terminal/output_hub.rs`).
+- Unchanged-marker backoff in the foreground observer (`src-tauri/src/daemon/server.rs`).
+- Tier-2 hibernation of long-hidden local panes in the GUI
+  (`src-tauri/src/native_terminal/surface_host.rs`).
+- A lazy-split desktop frontend bundle.
+
+All numbers come from the plan's task 15 `result.json` artifacts, which are kept with the plan's
+evidence outside this repository.
+
+Conditions:
+
+- Platform `linux-x64`, `release` builds. Each scenario's before and after ran on one host; the
+  daemon scenarios and the GUI scenario ran on two different hosts, so do not compare numbers
+  across those two groups.
+- Before: base `6636411093b0b8a48c4fa5967523d5c2921f7bdb`.
+- After, daemon scenarios: Wave 2 head `302101e1dd9831cfd46e2f76158d77722aeaea90`.
+- After, GUI scenario: `b286c0a95b9cdf62c98ff0c10caf53c5acb4e09f`, the `--no-ff` merge of
+  `302101e1d` with an identical tree.
+- Every after run used `--compare <before result.json> --gates wave2`.
+
+**Daemon, busy:** 50 sessions, 3 minutes, 12288 B/tick, keeper off, `--settle-s 30`.
+
+| Metric | before (`663641109`) | after (`302101e1d`) |
+|---|---|---|
+| footprintMiBP50 | 278.92 | 190.02 (68.13% of baseline, -31.87%) |
+| footprintMiBMax | 348.98 | 237.13 |
+| cpuPctAvg | 3.8333 | 3.5667 |
+| cpuSecPerMiBOut | 0.061911 | 0.057604 |
+| wakeupsPerSec | 753.772 | 731.544 |
+| threadsMax | 9 | 9 |
+| childForks | 0 | 0 |
+| outBytes | 116865012 | 116865000 |
+| verdict | pass (exit 0) | pass (exit 0) |
+
+All three wave-2 busy gates passed: footprint P50 at most 75% of the baseline, and
+`cpuSecPerMiBOut` and `wakeupsPerSec` not regressed.
+
+**Daemon, idle:** 20 sessions, 3 minutes, keeper off, `--settle-s 30`.
+
+| Metric | before (`663641109`) | after (`302101e1d`) |
+|---|---|---|
+| cpuPctAvg | 0.0111 | 0.0167 |
+| footprintMiBP50 | 83.6 | 82.18 |
+| footprintMiBMax | 83.62 | 82.21 |
+| wakeupsPerSec | 3.794 | 3.839 |
+| threadsMax | 8 | 8 |
+| childForks | 0 | 0 |
+| verdict | pass (exit 0) | pass (exit 0) |
+
+All five wave-2 idle gates passed. The `cpuPctAvg` change is within the 0.02 regression floor.
+
+**GUI:** 12 sessions, 3 minutes, `--settle-s 30`, under Xvfb with a Vulkan driver. Flags:
+`--gui-cycle-tabs --gui-hibernate-delay-s 30 --gui-hidden-settle-s 45 --gui-shown-output-lines 500
+--gui-show-check`. Twelve panes were restored, and 10 of them were shown and then hidden.
+
+| Role | Metric | before (`663641109`) | after (`b286c0a95`) |
+|---|---|---|---|
+| - | hibernatedCount | `null` (not reported) | 11 |
+| - | initialDesktopChunkBytes | 507885 | 365894 (-27.96%) |
+| `webview` | processCount | 2 | 2 |
+| `webview` | rssBytes | 551358464 | 545509376 |
+| `webview` | footprintMiBP50 | 419.16 | 413.69 |
+| `webview` | cpuPctAvg | 0.2389 | 0.2333 |
+| `gui` | cpuPctAvg | 1.6722 | 1.6278 |
+| `gui` | footprintMiBP50 | 219.5 | 223.35 |
+| `gui` | wakeupsPerSec | 845.732 | 844.711 |
+| `gui` | childForks | 0 | 0 |
+| `daemon` | footprintMiBP50 | 102.32 | 105.21 |
+| - | verdict | pass (exit 0) | pass (exit 0) |
+
+`--gui-show-check` passed on both builds. After the window it showed tab `perf-tab-2` again, and
+the pane search found each of its first and last shown lines exactly once: line `0000001` at
+row 2 and line `0000500` at row 501. This took 87 ms before and 111 ms after. With 11 panes
+hibernated, that pane came back whole. All three wave-2 GUI gates passed:
+
+- `hibernatedCount > 0`.
+- The `webview` role was measured.
+- `initialDesktopChunkBytes` stayed at or below the baseline.
+
+**Cross-OS verification**, all on `b286c0a95b9cdf62c98ff0c10caf53c5acb4e09f`:
+
+| Check | `linux-x64` | `darwin-arm64` | `win32-x64` |
+|---|---|---|---|
+| `cargo fmt --all -- --check` | 15/15 crates, exit 0 | - | - |
+| `cargo check --no-default-features --bin ferryx-cli` | exit 0 | exit 0 | exit 0 |
+| `--test terminal_throughput_regression` | 3/3 | 3/3 | 3/3 |
+| Wave 2 `--lib` modules | 655/655 | 654/654 | 639/640 |
+| `bun test scripts/perf/*.test.mjs` | 120/120 | 119/119, 1 skipped | 119/119, 1 skipped |
+
+- The one Windows `--lib` failure is
+  `native_terminal::platform::windows::pointer_tests::presented_terminal_yields_cross_thread_pointer_hit_testing_to_input`
+  (`windows_pointer_tests.rs`, which Wave 2 does not touch). It needs an interactive desktop,
+  and the run had none: it was in the non-interactive SSH Session 0.
+- The skipped perf test is the Linux-only `/proc` WebView sampling test.
+
+#### The `--gates wave2` profile and GUI sampling
+
+- `--gates wave2` replaces the `is` success-criteria rows with `evaluateWave2Gates`
+  (`scripts/perf/perf-metrics.mjs`). Its minimum runs (`WAVE2_GATE_ROWS`) are idle 20 x 3 min,
+  busy 50 x 3 min and gui 12 x 3 min. A run smaller than its row is `unverified`, and idle and
+  busy need `--compare`.
+- **busy:** daemon `footprintMiBP50` at most 75% of the baseline (`WAVE2_FOOTPRINT_LIMIT`), with
+  `cpuSecPerMiBOut` and `wakeupsPerSec` not regressed.
+- **idle:** nothing regressed.
+- **gui:**
+  - `hibernatedCount > 0`.
+  - The `webview` role is measured. macOS is exempt as `macos-xpc`.
+  - `initialDesktopChunkBytes` is at or below the baseline.
+  - A run with no hibernated panes or no WebView measurement off macOS exits 4 (unverified),
+    never 0.
+- **`webview` role:** the GUI's WebView helpers, summed. Only descendants of the GUI process are
+  counted:
+  - Linux: `WebKitWebProcess` / `WebKitNetworkProcess` from `/proc`, with Pss and Rss.
+  - Windows: `msedgewebview2.exe`, with private bytes and working set.
+  - macOS: WKWebView helpers are XPC services that cannot be attributed to one GUI, so the role
+    reports `platformUnsupported: "macos-xpc"`.
+  - The `gui` role is the Tauri host process alone.
+- **`--gui-show-check`:** needs a `local-split-qa` GUI and `--gui-shown-output-lines`. After the
+  window it shows tab 2 again, and the pane search must find that pane's first and last shown
+  lines once each.
+- **`hibernatedCount`:** taken from the GUI's QA receipt. It is `null` when the GUI does not
+  report one.
+- **`--gui-hibernate-delay-s S`:** sets `FERRYX_HIDDEN_HIBERNATE_DELAY_SECS` for the GUI child
+  only. With `--gui-cycle-tabs`, the hidden settle must be at least `S + 15` s.
+
+#### Rollback toggles
+
+Each toggle is an environment variable read by the process named below. Nothing persists, so
+unsetting the variable restores the default.
+
+| Variable | Read by | Default | Rollback value | Scope |
+|---|---|---|---|---|
+| `FERRYX_RETAINED_COMPRESSION` | the process that owns the output hub (the daemon), once per process | compression on | `0` or `false` (case-insensitive) | Every new `RetainedHistory` stores its text records raw, with no LZ4. Any other value, or none, leaves compression on. |
+| `FERRYX_FOREGROUND_UNCHANGED_MARKER_SECS` | daemon, when the foreground observer starts | 15 s | `2` | The least time between two listings for a Unix pane that keeps streaming with an unchanged foreground group. Accepts positive whole seconds, capped at 3600. Anything else logs a warning and keeps 15 s. `2` matches `FOREGROUND_LISTING_INTERVAL`, the cadence every other pane keeps. |
+| `FERRYX_HIDDEN_HIBERNATE_DELAY_SECS` | GUI, at surface-host start | 120 s | `0` | How long a hidden local pane stays warm before Tier-2 hibernation. `0` turns off both delay-based and warm-cap hibernation. An empty or unparsable value keeps 120 s. |
+| `FERRYX_HIDDEN_WARM_CAP` | GUI, at surface-host start | 6 | a value larger than the number of hidden panes | The number of eligible hidden local panes kept warm. Beyond it, the panes hidden longest hibernate without waiting for the delay. An empty or unparsable value keeps 6. To turn hibernation off entirely, use `FERRYX_HIDDEN_HIBERNATE_DELAY_SECS=0`. |
