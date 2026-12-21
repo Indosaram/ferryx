@@ -279,3 +279,31 @@ export function selectUnifiedAttentionCounts(items: readonly UnifiedInboxItem[],
   const supervisorNeedsYouCount = items.filter((item) => item.kind === "question" || item.kind === "approval" || item.kind === "failed").length;
   return { inboxCount: items.length, worktreesBadge: items.length, dockBadge: items.length, supervisorDecisionCount, supervisorNeedsYouCount };
 }
+
+/**
+ * Runs the badge leader's Dock writes one at a time, keeping only the newest waiting write.
+ * Each `cmd_notification_set_badge_count` invoke runs on its own blocking thread, so two writes in
+ * flight can finish in either order and an older count could be applied last and stay on the
+ * Dock. A waiting write is dropped once `isLeader` turns false: the new leader writes its own
+ * count. Checked by specs/BadgeConsistency.tla.
+ */
+export function createBadgeWriteQueue(
+  isLeader: () => boolean,
+  onError: (error: unknown) => void,
+): (write: () => Promise<unknown>) => void {
+  let inFlight = false;
+  let waiting: (() => Promise<unknown>) | null = null;
+  const run = (write: () => Promise<unknown>) => {
+    inFlight = true;
+    void write().catch(onError).finally(() => {
+      const next = waiting;
+      waiting = null;
+      if (next && isLeader()) run(next);
+      else inFlight = false;
+    });
+  };
+  return (write) => {
+    if (inFlight) waiting = write;
+    else run(write);
+  };
+}

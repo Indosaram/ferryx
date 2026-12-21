@@ -93,7 +93,7 @@ import { loadRevealOnWorktreeCreate, useGeneralSettings } from "./lib/generalSet
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
 import { startSupervisorFeed } from "./lib/supervisor";
 import { startDaemonAttentionFeed } from "./lib/attentionFeed";
-import { selectUnifiedAttentionCounts, selectUnifiedInboxItems, type UnifiedInboxItem, type UnifiedWorkspaceAttention } from "./lib/attentionProjection";
+import { createBadgeWriteQueue, selectUnifiedAttentionCounts, selectUnifiedInboxItems, type UnifiedInboxItem, type UnifiedWorkspaceAttention } from "./lib/attentionProjection";
 import { getSessionStatusSnapshot, recordOptimisticAck } from "./lib/sessionStatusStore";
 import { getSetupStatus, setupFinished, setupProjectsFrom } from "./lib/supervisorSetup";
 import { DesktopSupervisorSetupBanner } from "./components/supervisor/DesktopSupervisorSetupBanner";
@@ -1455,6 +1455,7 @@ function UnifiedAttentionEffects({
 }): null {
   const localItems = useUnifiedAttention(attention, projects, activeWorkspaceId, selectLocalInboxItems);
   const unifiedCounts = useUnifiedAttention(attention, projects, activeWorkspaceId, selectUnifiedCounts);
+  const [queueBadgeWrite] = useState(() => createBadgeWriteQueue(isAppStateLeader, (error) => reportRuntimeErrorRef.current(error)));
   useEffect(() => {
     publishWindowAttentionItems(localItems);
   }, [localItems]);
@@ -1462,8 +1463,8 @@ function UnifiedAttentionEffects({
   // by canonical item.key. Only the badge leader (focused window, else primary) writes the dock.
   useEffect(() => {
     if (!isAppStateLeader()) return;
-    void setBadgeCount(unifiedCounts.dockBadge).catch((error) => reportRuntimeErrorRef.current(error));
-  }, [isAppStateLeader, unifiedCounts.dockBadge, windowStateVersion, reportRuntimeErrorRef]);
+    queueBadgeWrite(() => setBadgeCount(unifiedCounts.dockBadge));
+  }, [isAppStateLeader, queueBadgeWrite, unifiedCounts.dockBadge, windowStateVersion]);
   return null;
 }
 
