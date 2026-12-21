@@ -61,6 +61,10 @@ mod sleep_inhibit;
 pub mod virtual_mic;
 #[cfg(target_os = "linux")]
 pub mod virtual_mic_linux;
+// The driver contract and its tests build everywhere; SetupAPI and the IOCTL
+// client inside are Windows-only.
+#[cfg(any(target_os = "windows", test))]
+pub mod virtual_mic_windows;
 pub mod windows_logic;
 pub mod windows_session;
 pub mod worker_control;

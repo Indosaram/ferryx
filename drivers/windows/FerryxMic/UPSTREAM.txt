@@ -1,0 +1,25 @@
+FerryxMic is derived from the SysVAD virtual audio sample.
+
+Upstream repository : https://github.com/microsoft/Windows-driver-samples
+Upstream path       : audio/sysvad
+Upstream commit     : bc620750290b6bd463a8168ade5e54255ab9cac7 (2026-12-02T12:34:41-08:00)
+Upstream license    : Microsoft Public License (MS-PL), copied verbatim to LICENSE-MS-PL.txt
+
+Derived files and their upstream sources:
+  src/adapter.cpp     adapter.cpp (DriverEntry, AddDevice, StartDevice, PnpHandler),
+                      common.cpp (CAdapterCommon::InstallSubdevice, ConnectTopologies)
+  src/minwavert.cpp   EndpointsCommon/minwavert.cpp, EndpointsCommon/minwavertstream.cpp,
+                      TabletAudioSample/micinwavtable.h
+  src/minwavert.h     EndpointsCommon/minwavert.h, EndpointsCommon/minwavertstream.h
+  src/mintopo.cpp     EndpointsCommon/mintopo.cpp, TabletAudioSample/micintoptable.h
+  src/ferryxmic.h     sysvad.h, common.h
+  src/NewDelete.*     EndpointsCommon/NewDelete.*
+  FerryxMic.inx       TabletAudioSample/ComponentizedAudioSample.inx
+
+Removed relative to upstream: every render endpoint, offload, loopback, keyword
+detector, audio modules, APOs, Bluetooth HFP/A2DP and USB sideband devices,
+PoFx power states, the tone generator, WDF and the registry-driven test knobs.
+
+Added by Ferryx (MS-PL as well): inc/ferryxmic_ioctl.h, src/micring.cpp, the
+IOCTL control interface in src/adapter.cpp, FerryxMic.vcxproj and build.ps1.
+Upstream copyright headers are kept in every derived file.
