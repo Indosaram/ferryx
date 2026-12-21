@@ -21,7 +21,12 @@ if [ -n "${GITHUB_ACTIONS:-}" ] && [ "$(os)" = linux ] && ! swapon --show 2>/dev
     && as_root mkswap /bf-swap >/dev/null && as_root swapon /bf-swap || echo "swap: setup failed" >&2
 fi
 diag start
-need_tools curl unzip git xz
+if [ "$(os)" = windows ]; then
+  need_tools curl git
+else
+  need_tools curl unzip git xz
+fi
+ensure_windows_toolchain_env
 ensure_rustup
 ensure_bun
 ensure_zig 0.17.0
@@ -34,8 +39,13 @@ if [ "$(os)" = linux ]; then
   [ -f src-tauri/Cargo.toml ] && sed -i 's/^crate-type = .*/crate-type = ["rlib"]/' src-tauri/Cargo.toml
 fi
 # tauri::generate_context! needs ui/dist (frontendDist) to exist at compile time.
+bun install --frozen-lockfile || bun install
 bun install --cwd ui --frozen-lockfile || bun install --cwd ui
 bun run --cwd ui build
+if [ "$(os)" != linux ]; then
+  bun scripts/fetch-ffmpeg.mjs
+  ensure_windows_toolchain_env
+fi
 echo "== farm-test ref=$(git rev-parse HEAD) jobs=$(build_jobs) rustc=$(rustc --version 2>/dev/null || echo missing)"
 echo "== farm-test cmd: $BF_CMD"
 "${RUSTC_WRAPPER:-true}" --zero-stats >/dev/null 2>&1 || true
