@@ -3,7 +3,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { assignSessionsToWorktrees, RemoteSidebar } from "./RemoteSidebar";
+import { assignSessionsToWorktrees, listedWorktreeSessions, RemoteSidebar } from "./RemoteSidebar";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
@@ -499,8 +499,8 @@ describe("remote sidebar on a phone", () => {
       />,
     );
 
-    const headings = screen.getAllByRole("heading", { level: 2 });
-    expect(headings.map((h) => h.textContent)).toEqual(["Indo MacBook Air"]);
+    // One listed computer needs no heading.
+    expect(screen.queryAllByRole("heading", { level: 2 })).toHaveLength(0);
     const rows = screen.getAllByTestId("remote-sidebar-session-row");
     expect(rows).toHaveLength(3);
     for (const row of rows) {
@@ -586,6 +586,19 @@ describe("phone home session ownership", () => {
     expect(owned.get(app.key)?.map((e) => e.sessionId)).toEqual(["in-app", "relative"]);
     expect(owned.get(home.key)?.map((e) => e.sessionId)).toEqual(["in-home"]);
     expect(owned.get(feat.key)?.map((e) => e.sessionId)).toEqual(["in-feat"]);
+  });
+
+  it("lists for the open worktree the sessions its home row counts, whichever workspace reported them", () => {
+    const { model, home } = homeAndApp();
+    const machine: RemoteSidebarSection = {
+      ...section("home-mac", "ok", true), model,
+      sessions: [entry("other-ws", { workspaceId: "ws-gone", cwd: "/home/u/notes" }), entry("in-app", { cwd: "/home/u/code/app" })],
+    };
+    const listed = listedWorktreeSessions(machine, { workspaceId: "ws-home", worktreeSlug: null });
+    expect(listed?.target.node).toBe(home);
+    expect(listed?.sessions.map((e) => e.sessionId)).toEqual(["other-ws"]);
+    expect([...(listed?.elsewhere ?? [])]).toEqual(["in-app"]);
+    expect(listedWorktreeSessions(machine, { workspaceId: "ws-gone", worktreeSlug: null })).toBeNull();
   });
 
   it("lists an agent thread under its worktree by its first prompt and opens that session", () => {

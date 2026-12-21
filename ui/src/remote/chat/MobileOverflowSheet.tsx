@@ -44,6 +44,8 @@ export interface MobileOverflowSheetProps {
   onOpenSwitcher?: () => void;
   onOpenChat?: () => void;
   onOpenTerminal?: () => void;
+  /** Receives the element the open terminal draws its own options into; absent outside the terminal. */
+  terminalOptionsRef?: (element: HTMLDivElement | null) => void;
   onNewTerminal?: () => void;
   onNewWorktree?: () => void;
   onOpenMachines?: () => void;
@@ -76,6 +78,7 @@ export function MobileOverflowSheet({
   onOpenSwitcher,
   onOpenChat,
   onOpenTerminal,
+  terminalOptionsRef,
   onNewTerminal,
   onNewWorktree,
   onOpenMachines,
@@ -158,6 +161,8 @@ export function MobileOverflowSheet({
           testId="overflow-action-open-terminal"
         />
       ) : null}
+
+      {terminalOptionsRef ? <div ref={terminalOptionsRef} data-testid="overflow-terminal-options" /> : null}
 
       {onNewTerminal ? (
         <MobileSheetItem

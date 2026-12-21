@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ChevronLeft, ClipboardCopy, EllipsisVertical, Keyboard, SendHorizontal, Sun, Type } from "lucide-react";
 
 import {
@@ -127,6 +128,13 @@ type RemoteTerminalProps = {
   /** Dials a local transport instead of a gateway socket (desktop compatibility renderer). */
   readonly createLocalSocket?: (sessionId: string) => WebSocketLike;
   readonly connectionNoticeShown?: boolean;
+  /**
+   * Where the page's own menu shows this terminal's options (null while that menu is closed).
+   * Omitted, the terminal keeps its own options button and sheet.
+   */
+  readonly optionsContainer?: HTMLElement | null;
+  /** Closes the page's menu after an option that hands focus back to the terminal. */
+  readonly onOptionsClose?: () => void;
   /** Paired host the attach belongs to; keys the failed-route memory (defaults to the transport URL). */
   readonly hostId?: string;
   /**
@@ -910,6 +918,8 @@ export function RemoteTerminal({
   showKeyDock = true,
   createLocalSocket,
   connectionNoticeShown = false,
+  optionsContainer,
+  onOptionsClose,
   hostId,
   attachRoutes,
 }: RemoteTerminalProps) {
@@ -966,6 +976,7 @@ export function RemoteTerminal({
     storePreference(REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY, next);
   }, []);
   const [terminalMenuOpen, setTerminalMenuOpen] = useState(false);
+  const hostedOptions = optionsContainer !== undefined;
   useOverlayHistory(showKeyDock && terminalMenuOpen, () => setTerminalMenuOpen(false));
   const [keepScreenOn, setKeepScreenOnState] = useState(readStoredKeepScreenOn);
   const wakeLockSupported = isScreenWakeLockSupported();
@@ -3176,9 +3187,87 @@ export function RemoteTerminal({
     terminalOutcome?.state === "blocked" &&
     terminalOutcome.blockedReason === "CONTROL_CONFLICT";
 
+  const terminalOptions = (
+    <>
+        <button
+          type="button"
+          data-testid="remote-terminal-copy-screen"
+          disabled={!grid}
+          onClick={copyScreen}
+          className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+        >
+          <ClipboardCopy className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-base leading-5">Copy screen</span>
+            <span role="status" className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">
+              {copyState === "copied" ? "Copied" : copyState === "failed" ? "This browser blocked copying" : "Copy the visible terminal text"}
+            </span>
+          </span>
+        </button>
+        <button
+          type="button"
+          data-testid="remote-terminal-reset-text-size"
+          disabled={userFontSize === null}
+          onClick={() => setUserFontSize(null)}
+          className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+        >
+          <Type className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-base leading-5">Reset text size</span>
+            <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">Pinch the terminal to change it; now {activeFontSize}</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          data-testid="remote-terminal-show-keyboard"
+          onClick={() => {
+            setTerminalMenuOpen(false);
+            onOptionsClose?.();
+            focusInput();
+          }}
+          className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <Keyboard className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-base leading-5">Show keyboard</span>
+            <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">Or tap the terminal to type</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={keepScreenOn && wakeLockSupported}
+          disabled={!wakeLockSupported}
+          data-testid="remote-terminal-keep-screen-on"
+          onClick={() => setKeepScreenOn(!keepScreenOn)}
+          className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+        >
+          <Sun className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-base leading-5">Keep screen on</span>
+            <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">
+              {wakeLockSupported ? "Stop the phone from dimming while this terminal is open" : "This browser can't keep the screen on"}
+            </span>
+          </span>
+          <span
+            aria-hidden="true"
+            className={`relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors ${keepScreenOn && wakeLockSupported ? "bg-chat-primary" : "bg-chat-foreground-secondary/40"}`}
+          >
+            <span className={`inline-block size-5 rounded-full bg-chat-primary-foreground transition-transform motion-reduce:transition-none ${keepScreenOn && wakeLockSupported ? "translate-x-[18px]" : "translate-x-0.5"}`} />
+          </span>
+        </button>
+    </>
+  );
+  const statusHidden = connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null);
+  const canRetryNow = !connected && !outcomeVisible && retryInSeconds !== null;
+  // With its options hosted elsewhere and nothing to report, the header takes no row at all.
+  const headerRow = showTitleBar || (showKeyDock && !hostedOptions) || !statusHidden || canRetryNow;
+
   return (
     <div className={`flex min-h-0 flex-col overflow-hidden bg-terminal text-chat-foreground ${embedded ? "h-full flex-1" : "h-[100dvh]"}`}>
-      <div className={`flex shrink-0 items-center border-b border-chat-header-border bg-chat-header px-2 ${showTitleBar ? "h-11 justify-between" : "min-h-7 justify-end"} ${showKeyDock && !showTitleBar ? "[@media(pointer:coarse)]:min-h-11" : ""}`}>
+      <div className={headerRow
+        ? `flex shrink-0 items-center border-b border-chat-header-border bg-chat-header px-2 ${showTitleBar ? "h-11 justify-between" : "min-h-7 justify-end"} ${showKeyDock && !showTitleBar ? "[@media(pointer:coarse)]:min-h-11" : ""}`
+        : "contents"}>
         {showTitleBar ? (
           <div className="flex min-w-0 items-center gap-2">
             {onBack ? (
@@ -3204,12 +3293,12 @@ export function RemoteTerminal({
           <span
             data-testid="remote-terminal-connection-status"
             role="status"
-            className={connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null) ? "sr-only" : `${chip} text-chat-foreground-secondary`}
+            className={statusHidden ? "sr-only" : `${chip} text-chat-foreground-secondary`}
           >
             {connected ? null : <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />}
             {connectionLabel}
           </span>
-          {!connected && !outcomeVisible && retryInSeconds !== null ? (
+          {canRetryNow ? (
             <button
               type="button"
               data-testid="remote-terminal-retry-now"
@@ -3219,7 +3308,7 @@ export function RemoteTerminal({
               Retry now
             </button>
           ) : null}
-          {showKeyDock ? (
+          {showKeyDock && !hostedOptions ? (
             <button
               type="button"
               data-testid="remote-terminal-menu-button"
@@ -3823,7 +3912,9 @@ export function RemoteTerminal({
           }}
         />
       ) : null}
-      {showKeyDock ? (
+      {!showKeyDock ? null : hostedOptions ? (
+        optionsContainer ? createPortal(terminalOptions, optionsContainer) : null
+      ) : (
         <MobileSheet
           open={terminalMenuOpen}
           onOpenChange={setTerminalMenuOpen}
@@ -3831,74 +3922,9 @@ export function RemoteTerminal({
           ariaLabel="Terminal options"
           testId="remote-terminal-menu"
         >
-          <button
-            type="button"
-            data-testid="remote-terminal-copy-screen"
-            disabled={!grid}
-            onClick={copyScreen}
-            className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-          >
-            <ClipboardCopy className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-base leading-5">Copy screen</span>
-              <span role="status" className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">
-                {copyState === "copied" ? "Copied" : copyState === "failed" ? "This browser blocked copying" : "Copy the visible terminal text"}
-              </span>
-            </span>
-          </button>
-          <button
-            type="button"
-            data-testid="remote-terminal-reset-text-size"
-            disabled={userFontSize === null}
-            onClick={() => setUserFontSize(null)}
-            className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-          >
-            <Type className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-base leading-5">Reset text size</span>
-              <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">Pinch the terminal to change it; now {activeFontSize}</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            data-testid="remote-terminal-show-keyboard"
-            onClick={() => {
-              setTerminalMenuOpen(false);
-              focusInput();
-            }}
-            className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <Keyboard className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-base leading-5">Show keyboard</span>
-              <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">Or tap the terminal to type</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={keepScreenOn && wakeLockSupported}
-            disabled={!wakeLockSupported}
-            data-testid="remote-terminal-keep-screen-on"
-            onClick={() => setKeepScreenOn(!keepScreenOn)}
-            className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-          >
-            <Sun className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-base leading-5">Keep screen on</span>
-              <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">
-                {wakeLockSupported ? "Stop the phone from dimming while this terminal is open" : "This browser can't keep the screen on"}
-              </span>
-            </span>
-            <span
-              aria-hidden="true"
-              className={`relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors ${keepScreenOn && wakeLockSupported ? "bg-chat-primary" : "bg-chat-foreground-secondary/40"}`}
-            >
-              <span className={`inline-block size-5 rounded-full bg-chat-primary-foreground transition-transform motion-reduce:transition-none ${keepScreenOn && wakeLockSupported ? "translate-x-[18px]" : "translate-x-0.5"}`} />
-            </span>
-          </button>
+          {terminalOptions}
         </MobileSheet>
-      ) : null}
+      )}
     </div>
   );
 }

@@ -27,18 +27,18 @@ export function WorktreesFilterButton({ open, hasActiveFilter, onToggle }: Workt
       aria-haspopup="dialog"
       onClick={onToggle}
       className={cn(
-        "relative grid size-10 shrink-0 place-items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        "relative grid size-11 shrink-0 place-items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
         open || hasActiveFilter
           ? "bg-chat-surface-raised text-chat-foreground"
           : "text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground",
       )}
     >
-      <SlidersHorizontal aria-hidden="true" className="size-[18px]" />
+      <SlidersHorizontal aria-hidden="true" className="size-[19px]" />
       {hasActiveFilter ? (
         <span
           aria-hidden="true"
           data-testid="worktrees-filter-active-dot"
-          className="absolute right-2 top-2 size-2 rounded-full bg-status-working ring-2 ring-chat-screen"
+          className="absolute right-2.5 top-2.5 size-2 rounded-full bg-status-working ring-2 ring-chat-screen"
         />
       ) : null}
     </button>

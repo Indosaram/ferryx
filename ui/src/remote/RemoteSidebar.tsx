@@ -259,6 +259,28 @@ export function assignSessionsToWorktrees(
   return owned;
 }
 
+/**
+ * The open worktree as the home lists it: its row and the sessions that row counts, plus the ids
+ * the home places under another worktree. Null while no list names the worktree.
+ */
+export function listedWorktreeSessions(
+  section: RemoteSidebarSection | undefined,
+  open: { readonly workspaceId: string | null; readonly worktreeSlug: string | null; readonly worktreePath?: string | null },
+): { readonly target: RemoteSidebarTarget; readonly sessions: readonly RemoteSessionInventoryEntry[]; readonly elsewhere: ReadonlySet<string> } | null {
+  if (!section?.model || !section.sessions) return null;
+  const targets = section.model.projects.flatMap((project) => project.worktrees.map((node) => ({ machineId: section.machineId, project, node })));
+  const rows = targets.filter(({ node }) => node.workspaceId === open.workspaceId && node.worktreeSlug === (open.worktreeSlug ?? null));
+  const path = normalizeRemotePath(open.worktreePath ?? null);
+  const target = rows.find(({ node }) => path !== null && normalizeRemotePath(node.path) === path) ?? rows[0];
+  if (!target) return null;
+  const owned = assignSessionsToWorktrees(section.sessions, targets.map(({ node }) => node));
+  const elsewhere = new Set<string>();
+  for (const [key, sessions] of owned) {
+    if (key !== target.node.key) for (const session of sessions) elsewhere.add(session.sessionId);
+  }
+  return { target, sessions: owned.get(target.node.key) ?? [], elsewhere };
+}
+
 type PhoneStatus = { readonly dot: string; readonly text: string; readonly tone: string };
 
 const PHONE_STATUS = {
@@ -486,7 +508,7 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
         event.stopPropagation();
         sidebar.onNewChat?.(target);
       }}
-      className="mr-3 flex size-9 shrink-0 items-center justify-center rounded-lg text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className="mr-2.5 flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
       <SquarePen aria-hidden="true" className="size-4" />
     </button>
@@ -604,14 +626,14 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
                 onClick={selectFooter}
                 data-shortcut-worktree-path={node.path}
                 aria-disabled={disabled ? "true" : undefined}
-                className="flex min-h-11 w-full min-w-0 flex-1 items-center gap-3 py-2 pl-12 pr-5 text-left text-[13px] text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring aria-disabled:cursor-not-allowed"
+                className={cn(THREAD_ROW_CLASS, "text-[13px] text-chat-foreground-tertiary")}
               >
                 {terminalsText ? (
-                  <Terminal aria-hidden="true" className="size-3.5 shrink-0" />
+                  <Terminal aria-hidden="true" className="size-4 shrink-0" />
                 ) : (
-                  <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
+                  <GitBranch aria-hidden="true" className="size-4 shrink-0" />
                 )}
-                <span className="min-w-0 flex-1 truncate">{[nodeLabel, terminalsText].filter(Boolean).join(" · ")}</span>
+                <span className="min-w-0 flex-1 truncate">{[terminalsText && nodeLabel === projectLabel ? null : nodeLabel, terminalsText].filter(Boolean).join(" · ")}</span>
               </GroupedTouchWorktreeButton>
               {newChat}
             </div>
@@ -654,19 +676,21 @@ function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
         const openable = project.worktrees.filter((row) => !row.stale);
         const chatNode = openable.find((row) => row.worktreeSlug === null) ?? openable[0];
         return (
-          <div key={project.groupId} className={cn("flex flex-col", dimmed && "opacity-60")}>
-            <div className="flex items-end pr-3">
+          <div key={project.groupId} className={cn("flex flex-col pb-2", dimmed && "opacity-60")}>
+            <div className="flex items-center pr-2.5">
               <button
                 type="button"
                 aria-expanded={!isCollapsed}
                 data-testid="remote-sidebar-group-toggle"
                 onClick={() => toggleGroup(project.groupId)}
-                className="flex min-h-11 min-w-0 flex-1 items-end gap-1 pb-1 pl-5 pt-4 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                className="flex min-h-11 min-w-0 flex-1 items-center gap-1.5 pl-5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
               >
-                <span className="truncate text-[13px] font-semibold text-chat-foreground-secondary">{label}</span>
-                {host ? <span className="shrink-0 text-[12px] text-chat-foreground-tertiary">{host}</span> : null}
+                <span className="flex min-w-0 items-baseline gap-1.5 leading-5">
+                  <span className="truncate text-[13px] font-semibold text-chat-foreground-secondary">{label}</span>
+                  {host ? <span className="shrink-0 text-xs text-chat-foreground-tertiary">{host}</span> : null}
+                </span>
                 {isCollapsed ? (
-                  <ChevronRight aria-hidden="true" className="mb-0.5 size-3.5 shrink-0 text-chat-foreground-tertiary" />
+                  <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
                 ) : null}
               </button>
               {sidebar.onNewChat && chatNode && !locked ? (
@@ -675,7 +699,7 @@ function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
                   aria-label={`New chat in ${label}`}
                   title={`New chat in ${label}`}
                   onClick={() => sidebar.onNewChat?.({ machineId: section.machineId, project, node: chatNode })}
-                  className="flex size-9 shrink-0 items-center justify-center rounded-lg text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
                   <SquarePen aria-hidden="true" className="size-4" />
                 </button>
@@ -742,7 +766,10 @@ function PhoneThreadList({ sections, sidebar, query }: {
         if (!listed.includes(section) || !section.model) return null;
         return (
           <section key={section.machineId} data-sidebar-boundary="true" data-testid="remote-sidebar-section" data-machine-id={section.machineId} aria-label={section.label} className="flex flex-col">
-            <h2 className="truncate px-5 pt-5 text-[11px] font-medium uppercase tracking-wider text-chat-foreground-tertiary">{section.label}</h2>
+            {/* One computer needs no heading; the filter names it. */}
+            {listed.length > 1 ? (
+              <h2 className="truncate px-5 pt-5 text-[11px] font-medium uppercase tracking-wider text-chat-foreground-tertiary">{section.label}</h2>
+            ) : null}
             {section.state === "error" ? (
               <div className="flex items-center gap-2 pl-5 pr-3 pt-2">
                 <p role="status" className="min-w-0 flex-1 text-xs text-chat-foreground-tertiary">
@@ -949,7 +976,7 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
   if (groupedTouch) {
     return (
       <SidebarHoverCardProvider>
-        <div data-testid="remote-sidebar-scroller" className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden pb-4 scrollbar-sleek">
+        <div data-testid="remote-sidebar-scroller" className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden pb-4 scrollbar-none">
           <PhoneThreadList sections={visibleSections} sidebar={sidebar} query={query} />
         </div>
       </SidebarHoverCardProvider>

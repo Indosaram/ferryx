@@ -4,7 +4,7 @@
 // is simply on standby says nothing: that is the normal state, not news.
 import type { ReactNode } from "react";
 
-import { leaseButton, MOVE_HERE_HINT, useStandbyLease, type LeaseAdoptResult } from "../../components/supervisorPanel/LeaseStatus";
+import { MOVE_HERE_HINT, useStandbyLease, type LeaseAdoptResult } from "../../components/supervisorPanel/LeaseStatus";
 import { isOpaqueMachineId, relayHostMachineId } from "../../lib/machineLabel";
 import { computersText, isStandbyRole, leaseNotices, type ArchivedGoal, type HostNamer } from "../../lib/supervisorModel";
 import type { PhoneSupervisor } from "../home/usePhoneSupervisor";
@@ -35,7 +35,7 @@ function AdoptableGoals({ goals, adopt }: { goals: readonly ArchivedGoal[]; adop
         {goals.length === 1 ? "A goal from an earlier supervisor is still open." : `${goals.length} goals from an earlier supervisor are still open.`} Adopt
         {goals.length === 1 ? " it" : " the ones"} you want me to carry on.
       </p>
-      <ul className="flex flex-col gap-1">
+      <ul className="flex flex-col">
         {goals.map((goal) => (
           <li key={goal.goalId} data-testid="supervisor-adoptable-goal" data-goal-id={goal.goalId} className="flex min-w-0 items-center gap-2">
             <span className={`min-w-0 flex-1 truncate ${TEXT}`}>{goal.title}</span>
@@ -46,9 +46,11 @@ function AdoptableGoals({ goals, adopt }: { goals: readonly ArchivedGoal[]; adop
               aria-busy={lease.adopting.has(goal.goalId) || undefined}
               disabled={lease.adopting.has(goal.goalId)}
               onClick={() => void lease.adopt(goal.goalId)}
-              className={leaseButton(true)}
+              className="group inline-flex min-h-11 shrink-0 items-center focus-visible:outline-none disabled:opacity-50"
             >
-              Adopt
+              <span className="inline-flex h-8 items-center rounded-full bg-chat-surface-raised px-3.5 text-[13px] font-medium text-chat-foreground transition-colors group-hover:bg-chat-surface-hover group-focus-visible:ring-1 group-focus-visible:ring-ring">
+                Adopt
+              </span>
             </button>
           </li>
         ))}

@@ -682,8 +682,7 @@ describe("RemoteApp machine inventory selection", () => {
       await act(async () => { fireEvent.click(main); });
       await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
       openRemoteTerminalView();
-      // The phone shows the terminal's tab strip only in the terminal view.
-      await screen.findByTestId("remote-terminal-tab-strip");
+      await screen.findByTestId("remote-terminal-connection-status");
       return harness;
     }
 
@@ -694,7 +693,7 @@ describe("RemoteApp machine inventory selection", () => {
       await act(async () => { fireEvent.click(feature); });
       await waitFor(() => {
         expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
-        expect(screen.queryByTestId("remote-terminal-tab-strip")).toBeNull();
+        expect(screen.queryByTestId("remote-terminal-connection-status")).toBeNull();
       });
     });
 
@@ -706,7 +705,7 @@ describe("RemoteApp machine inventory selection", () => {
       const feature = await findSidebarRow("ws-ferryx", "feature");
       await act(async () => { fireEvent.click(feature); });
       await screen.findByText(/still listing its terminals/);
-      expect(screen.getByTestId("remote-terminal-tab-strip")).toBeInTheDocument();
+      expect(screen.getByTestId("remote-terminal-connection-status")).toBeInTheDocument();
       expect(screen.queryByTestId("mobile-chat-workspace")).toBeNull();
       expect(harness.sessionCreatePosts()).toEqual([]);
     });

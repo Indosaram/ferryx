@@ -48,6 +48,7 @@ import {
   paneSelectionOption,
   RemoteWorkspaceMirror,
   sidebarRowOption,
+  sidebarSessionOption,
   sshOwnerTarget,
   useRemoteDesktopSidebar,
   workspaceDisplayLabel,
@@ -83,7 +84,7 @@ import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
 import { RemoteWorktreeDeleteSheet, WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
 import { RemoteFileViewerSheet, WORKTREE_FILE_READ_ROUTE, type FileViewerTarget } from "./RemoteFileViewerSheet";
-import type { RemoteSidebarTarget } from "./RemoteSidebar";
+import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
@@ -345,6 +346,7 @@ import {
 import { directSidebarInventory } from "./directSidebarInventory";
 import { useRemoteSidebarModel } from "./useRemoteSidebarModel";
 import { AccountButton } from "./home/AccountButton";
+import { HOME_HEADER_ICON } from "./home/PhoneHomeHeader";
 import { optionForSession } from "./home/phoneHomeModel";
 import { PhoneHomeView } from "./home/PhoneHomeView";
 import { SupervisorSessionStrip } from "./home/SupervisorSessionStrip";
@@ -2165,6 +2167,8 @@ export const RemoteHostConnection: React.FC<{
   const [selectorOpen, setSelectorOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  /** Where the open Actions sheet shows the terminal's own options. */
+  const [terminalOptionsSlot, setTerminalOptionsSlot] = useState<HTMLDivElement | null>(null);
   const [phoneAlertsOpen, setPhoneAlertsOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [chatPreferencesOpen, setChatPreferencesOpen] = useState(false);
@@ -8386,9 +8390,7 @@ export const RemoteHostConnection: React.FC<{
 
   const terminalTabs =
     effectiveModel.context.terminalTabs ?? model.context.terminalTabs ?? [];
-  // The Sessions sheet lists exactly what the terminal tab strip lists - every desktop pane plus
-  // the running sessions of this worktree no pane shows - so the phone can hide the strip in Chat
-  // without losing a session, and a pick resolves to the same option either way.
+  // Every desktop pane plus the running sessions of this worktree no pane shows.
   const sessionStripTabs = stripTabs(mirrorInventory(effectiveModel, activeMachineId), model.context.activeTabId ?? null, {
     workspaceId: model.context.workspaceId,
     worktreeSlug: model.context.worktreeSlug,
@@ -8396,15 +8398,37 @@ export const RemoteHostConnection: React.FC<{
     activeMachineId,
     activeSessionId: effectiveSessionId,
   });
-  const sessionSheetTabs: RemoteTerminalTabInfo[] = sessionStripTabs.map((tab) => tab.pane ?? {
+  // The phone's Sessions sheet lists what its home counts under this worktree: the home places a
+  // session by its folder, so the strip alone misses shells another workspace id reported.
+  const listedSessions = phoneHome
+    ? listedWorktreeSessions(sidebarSections.find((section) => section.machineId === activeMachineId), model.context)
+    : null;
+  const sheetStripTabs = listedSessions
+    ? sessionStripTabs.filter((tab) =>
+        tab.pane
+          ? tab.active || !tab.sessionId || !listedSessions.elsewhere.has(tab.sessionId)
+          : tab.active && !listedSessions.sessions.some((session) => session.sessionId === tab.sessionId))
+    : sessionStripTabs;
+  const sheetOnlySessions = listedSessions
+    ? listedSessions.sessions.filter((session) => !sheetStripTabs.some((tab) => tab.sessionId === session.sessionId))
+    : [];
+  const sessionSheetTabs: RemoteTerminalTabInfo[] = [...sheetStripTabs.map((tab) => tab.pane ?? {
     id: tab.key,
     label: tab.label,
     ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
     ...(tab.agentType ? { agentType: tab.agentType } : {}),
     ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),
-  });
-  const activeSessionSheetTab = sessionStripTabs.find((tab) => tab.active);
-  const activeSessionSheetId = activeSessionSheetTab ? (activeSessionSheetTab.pane?.id ?? activeSessionSheetTab.key) : null;
+  }), ...sheetOnlySessions.map((session) => ({
+    id: `session:${session.sessionId}`,
+    label: sessionLabel(session, model.context.worktreeLabel),
+    sessionId: session.sessionId,
+    ...(session.agentType ? { agentType: session.agentType } : {}),
+    ...(session.activityState ? { activityState: session.activityState } : {}),
+  }))];
+  const activeSessionSheetTab = sheetStripTabs.find((tab) => tab.active);
+  const activeSessionSheetId = activeSessionSheetTab
+    ? (activeSessionSheetTab.pane?.id ?? activeSessionSheetTab.key)
+    : sessionSheetTabs.find((tab) => tab.sessionId && tab.sessionId === effectiveSessionId)?.id ?? null;
   /** New terminal in the open worktree. An SSH project's checkout is started on the paired
       machine that hosts it when that machine is online here (the computer reaching it over SSH
       cannot spawn there); otherwise the refusal names the computer. */
@@ -8696,7 +8720,7 @@ export const RemoteHostConnection: React.FC<{
   const phoneWorktrees = (
     <WorktreesHome
       headerAction={
-        <div className="flex items-center gap-0.5">
+        <>
           <WorktreesFilterButton
             open={worktreeFilterOpen}
             hasActiveFilter={hasWorktreeFilter}
@@ -8708,14 +8732,13 @@ export const RemoteHostConnection: React.FC<{
             title="New worktree"
             disabled={pending !== null || !phoneWorktreeTarget}
             onClick={() => openWorktreeDialogFor(phoneWorktreeTarget)}
-            className="grid size-10 shrink-0 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+            className={HOME_HEADER_ICON}
           >
-            <Plus aria-hidden="true" className="size-5" />
+            <Plus aria-hidden="true" className="size-[21px]" />
           </button>
           <AccountButton onOpen={() => setAccountSheetOpen(true)} />
-        </div>
+        </>
       }
-      contextTitle={model.context.workspaceId && contextWorktreeListed ? contextName(model.context) : null}
       loading={isAccountMode && accountInventoryLoading}
     >
       <WorktreesFilterPopover
@@ -9210,9 +9233,8 @@ export const RemoteHostConnection: React.FC<{
         onCreateWorktree={createWorktree}
         // No terminal to mirror: the mirror draws its own empty state with these actions.
         onBackToChat={() => setViewMode("chat")}
-        // The phone switches panes from the top bar's session switcher; the strip stays only
-        // beside the terminal, where a tab bar is the terminal's own.
-        showTabStrip={desktopSidebar || viewMode === "terminal"}
+        // The phone switches sessions from the top bar's Sessions sheet only.
+        showTabStrip={desktopSidebar}
         creationError={initialAccountTarget || accountPreselection ? null : creationError}
       >
         {planLimitNotice ? (
@@ -9587,6 +9609,8 @@ export const RemoteHostConnection: React.FC<{
                 ? { ...current, takeoverSessionId: null } : current)}
               onTakeOver={() => handleTakeOverTerminal(effectiveSessionId)}
               connectionNoticeShown={Boolean(connectionStripModel && token)}
+              optionsContainer={desktopSidebar ? undefined : terminalOptionsSlot}
+              onOptionsClose={() => setMenuOpen(false)}
             />
           ) : null}
       </RemoteWorkspaceMirror>
@@ -9614,7 +9638,12 @@ export const RemoteHostConnection: React.FC<{
         disabled={pending !== null || !model.context.workspaceId}
         onSelectTab={(picked) => {
           const tab = sessionStripTabs.find((candidate) => (candidate.pane?.id ?? candidate.key) === picked.id);
-          const option = tab ? (tab.pane ? paneSelectionOption(effectiveModel, tab.pane) : tab.option) : null;
+          const session = sheetOnlySessions.find((candidate) => `session:${candidate.sessionId}` === picked.id);
+          const option = tab
+            ? (tab.pane ? paneSelectionOption(effectiveModel, tab.pane) : tab.option)
+            : session && listedSessions
+              ? sidebarSessionOption(effectiveModel, sidebarSections, { ...listedSessions.target, session })
+              : null;
           if (option) selectMirrorOption(option);
           setSwitcherOpen(false);
         }}
@@ -9629,6 +9658,7 @@ export const RemoteHostConnection: React.FC<{
         onOpenSwitcher={phoneHome && sessionSheetTabs.length >= 1 ? () => setSwitcherOpen(true) : undefined}
         onOpenChat={viewMode !== "chat" ? () => setViewMode("chat") : undefined}
         onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
+        terminalOptionsRef={!desktopSidebar && viewMode === "terminal" ? setTerminalOptionsSlot : undefined}
         onNewTerminal={phoneHome ? undefined : createTerminalHere}
         onNewWorktree={phoneHome ? undefined : createWorktree}
         onOpenMachines={phoneHome || isAccountMode ? undefined : () => setHostDrawerOpen(true)}

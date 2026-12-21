@@ -8,7 +8,7 @@ import type { DictationSubmit, HostSttOption } from "./chat/useMultiDictation";
 import { IconButton } from "../components/ui/IconButton";
 import { buildRemoteInventory, declaresOwnProperty, type RemoteInventoryModel } from "./remoteInventoryView";
 import { normalizeRemotePath } from "./remoteSessionInventory";
-import { RemoteSidebar, type RemoteSidebarTarget } from "./RemoteSidebar";
+import { RemoteSidebar, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import { useOverlayHistory } from "./home/usePhoneNavigation";
@@ -818,6 +818,22 @@ export function sidebarRowOption(model: RemoteWorkspaceModel, target: RemoteSide
  * owner is the sidebar's `ownerMachineId` on the SSH member (never a hostname guess), and it is
  * used only while the owner's own section is loaded and online; the row is matched by its path.
  */
+/** The option that opens one session a sidebar row lists; a plain shell opens in the terminal. */
+export function sidebarSessionOption(
+  model: RemoteWorkspaceModel,
+  sections: Parameters<typeof sshOwnerTarget>[0],
+  target: RemoteSidebarSessionTarget,
+): RemoteContextOption {
+  const { session, node } = target;
+  const owned = sshOwnerTarget(sections, target.machineId, node.workspaceId, node.worktreeSlug, node.path);
+  return {
+    ...sidebarRowOption(model, owned ?? target),
+    sessionId: session.sessionId,
+    ...(session.daemonEpoch ? { daemonEpoch: session.daemonEpoch } : {}),
+    ...(session.agentType?.trim() ? { agentType: session.agentType } : { preferTerminal: true }),
+  };
+}
+
 export function sshOwnerTarget(
   sections: readonly RemoteSidebarSection[],
   sectionMachineId: string,
@@ -1045,17 +1061,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           }}
           onSelectSession={(target) => {
             onSelectorOpenChange(false);
-            const owned = sidebarSections
-              ? sshOwnerTarget(sidebarSections, target.machineId, target.node.workspaceId, target.node.worktreeSlug, target.node.path)
-              : null;
-            const base = sidebarRowOption(model, owned ?? target);
-            const isShell = !target.session.agentType?.trim();
-            selectOption({
-              ...base,
-              sessionId: target.session.sessionId,
-              ...(target.session.daemonEpoch ? { daemonEpoch: target.session.daemonEpoch } : {}),
-              ...(isShell ? { preferTerminal: true } : { agentType: target.session.agentType }),
-            });
+            selectOption(sidebarSessionOption(model, sidebarSections ?? [], target));
           }}
           {...(onNewChatInWorktree ? {
             onNewChat: (target) => {
