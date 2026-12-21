@@ -2608,6 +2608,36 @@ describe("canonicalWorktreeKey and SET_WORKTREES verbatim prefix tolerance", () 
     });
     expect(next.sessions["session-1"]?.backendSessionId).toBe("backend-1");
     expect(next.layout.tabs).toHaveLength(1);
+    // The active row takes the listing's spelling, so the exact lookup the terminal view is gated
+    // on (App.tsx activeWorktree) still finds it and the restored panes stay mounted.
+    expect(next.activeWorktreePath).toBe(winVerbatim);
+    expect(next.worktrees.find((candidate) => candidate.path === next.activeWorktreePath)).toBeDefined();
+  });
+
+  it("re-keys parked layouts and unread rows to the listed spelling", () => {
+    const winPlain = "C:\\Users\\sook\\ferryx-wt\\qaruns\\repo";
+    const otherPlain = "C:\\Users\\sook\\ferryx-wt\\qaruns\\other";
+    const verbatim = (path: string) => "\\\\?\\" + path;
+    const restored = restoredSplitState();
+    const base = {
+      ...restored,
+      workspaceId: "ws-win",
+      repoRoot: winPlain,
+      activeWorktreePath: winPlain,
+      worktrees: [{ ...worktree, path: winPlain }, { ...worktree, path: otherPlain }],
+      worktreeLayouts: { [otherPlain]: restored.layout },
+      unreadWorktreePaths: { [otherPlain]: true },
+      sessions: {
+        "session-1": { ...restored.sessions["session-1"], worktreePath: otherPlain, cwd: otherPlain, backendSessionId: "backend-1" },
+      },
+    };
+    const next = workspaceReducer(base, {
+      type: "SET_WORKTREES",
+      worktrees: [{ ...worktree, path: verbatim(winPlain) }, { ...worktree, path: verbatim(otherPlain) }],
+    });
+    expect(next.activeWorktreePath).toBe(verbatim(winPlain));
+    expect(Object.keys(next.worktreeLayouts ?? {})).toEqual([verbatim(otherPlain)]);
+    expect(Object.keys(next.unreadWorktreePaths)).toEqual([verbatim(otherPlain)]);
   });
 });
 
