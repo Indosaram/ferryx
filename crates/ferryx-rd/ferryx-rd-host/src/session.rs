@@ -3854,7 +3854,16 @@ fn host_guest_capabilities() -> Capabilities {
     if crate::clipboard_linux::ClipboardBackend::detect().is_ok() {
         capabilities |= Capabilities::CLIPBOARD_IMAGE;
     }
+    if mic_uplink_advertised() {
+        capabilities |= Capabilities::MIC_UPLINK;
+    }
     capabilities
+}
+
+/// Whether this host advertises `Capabilities::MIC_UPLINK`. Stays off until the
+/// host can receive and play `MicFrame`s.
+pub fn mic_uplink_advertised() -> bool {
+    false
 }
 
 fn send_session_end(

@@ -53,6 +53,8 @@ impl Capabilities {
     pub const HOST_OS_MACOS: Self = Self(1 << 29);
     pub const HOST_OS_WINDOWS: Self = Self(1 << 30);
     pub const HOST_OS_LINUX: Self = Self(1 << 31);
+    /// Client-to-host microphone uplink (`PacketType::MicFrame`, `Mic*` control messages).
+    pub const MIC_UPLINK: Self = Self(1 << 32);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -121,7 +123,8 @@ impl Capabilities {
                 | Self::INPUT_ECHO.0
                 | Self::CLIPBOARD_TEXT_CHUNK.0
                 | Self::UNICODE_TEXT.0
-                | Self::WHEEL_UNIT.0,
+                | Self::WHEEL_UNIT.0
+                | Self::MIC_UPLINK.0,
         )
     }
 

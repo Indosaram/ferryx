@@ -76,7 +76,7 @@ pub struct SessionConfig {
 
 impl SessionConfig {
     pub fn implemented_capabilities() -> Capabilities {
-        Capabilities::STREAM_CONFIGURATION
+        let capabilities = Capabilities::STREAM_CONFIGURATION
             | Capabilities::TEXT_CLIPBOARD_SYNC
             | Capabilities::AUTHENTICATED_UDP_REGISTRATION
             | Capabilities::STREAM_OPTIONS
@@ -99,7 +99,12 @@ impl SessionConfig {
             | Capabilities::DISPLAY_MODE
             | Capabilities::CLIPBOARD_TEXT_CHUNK
             | Capabilities::UNICODE_TEXT
-            | Capabilities::WHEEL_UNIT
+            | Capabilities::WHEEL_UNIT;
+        if mic_uplink_advertised() {
+            capabilities | Capabilities::MIC_UPLINK
+        } else {
+            capabilities
+        }
     }
 
     pub fn direct(host: impl Into<String>, client_name: impl Into<String>) -> Self {
@@ -114,6 +119,12 @@ impl SessionConfig {
             handshake_ack_timeout: HANDSHAKE_ACK_TIMEOUT,
         }
     }
+}
+
+/// Whether this client advertises `Capabilities::MIC_UPLINK`. Stays off until
+/// the viewer can capture and send `MicFrame`s.
+pub fn mic_uplink_advertised() -> bool {
+    false
 }
 
 #[derive(Debug, Clone)]

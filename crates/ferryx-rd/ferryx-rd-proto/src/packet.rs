@@ -24,10 +24,12 @@ pub enum PacketType {
     FrameNack = 13,
     InputBatch = 14,
     CursorShape = 15,
+    /// Client-to-host Opus microphone frame; requires `Capabilities::MIC_UPLINK`.
+    MicFrame = 16,
 }
 
 impl PacketType {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Handshake,
         Self::HandshakeAck,
         Self::FrameHeader,
@@ -44,6 +46,7 @@ impl PacketType {
         Self::FrameNack,
         Self::InputBatch,
         Self::CursorShape,
+        Self::MicFrame,
     ];
 }
 
@@ -68,6 +71,7 @@ impl TryFrom<u8> for PacketType {
             13 => Ok(Self::FrameNack),
             14 => Ok(Self::InputBatch),
             15 => Ok(Self::CursorShape),
+            16 => Ok(Self::MicFrame),
             unknown => Err(CodecError::UnknownPacketType(unknown)),
         }
     }
