@@ -13,8 +13,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Ticks a fed guest gets to make its tone audible at the sink.
 const MAX_FEED_TICKS: usize = 300;
 
+/// Media that never produces a frame. The handle keeps the event channel
+/// open: a closed one reads as the media pipeline stopping.
 struct IdleMedia;
-struct IdleHandle;
+struct IdleHandle(Option<SyncSender<MediaEvent>>);
 
 impl MediaHandle for IdleHandle {
     fn force_key_frame(&self) -> Result<(), SessionError> {
@@ -23,16 +25,18 @@ impl MediaHandle for IdleHandle {
     fn update_bitrate(&self, _bitrate: u32) -> Result<(), SessionError> {
         Ok(())
     }
-    fn stop(&mut self) {}
+    fn stop(&mut self) {
+        self.0 = None;
+    }
 }
 
 impl MediaSource for IdleMedia {
     fn start_with_capabilities(
         &self,
-        _sender: SyncSender<MediaEvent>,
+        sender: SyncSender<MediaEvent>,
         _peer: Capabilities,
     ) -> Result<Box<dyn MediaHandle>, SessionError> {
-        Ok(Box::new(IdleHandle))
+        Ok(Box::new(IdleHandle(Some(sender))))
     }
 }
 
@@ -217,7 +221,11 @@ impl MicRig {
     /// Sends one frame per mixed block until the tone is audible at the sink.
     fn feed_until_audible(&mut self, frames: &[MicFrame], send: impl Fn(&mut Self, &MicFrame)) {
         for (tick, frame) in frames.iter().enumerate().take(MAX_FEED_TICKS) {
-            if self.server.as_ref().is_some_and(|server| server.is_finished()) {
+            if self
+                .server
+                .as_ref()
+                .is_some_and(|server| server.is_finished())
+            {
                 self.host_ended("the session ended while feeding");
             }
             send(self, frame);
