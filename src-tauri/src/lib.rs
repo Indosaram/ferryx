@@ -36,6 +36,7 @@ pub mod native_terminal;
 pub mod notification;
 pub mod paired_host;
 pub mod permissions;
+pub mod platform_accent;
 pub mod power;
 /// Front end of the remote desktop host, reached as `ferryx rd-host`.
 #[cfg(feature = "remote-desktop")]
@@ -2686,6 +2687,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_theme_set_environment,
         cmd_theme_clear_environment,
         cmd_theme_read_background,
+        cmd_platform_get_accent,
         cmd_native_terminal_attach,
         cmd_native_terminal_attach_viewer,
         cmd_native_terminal_detach,
