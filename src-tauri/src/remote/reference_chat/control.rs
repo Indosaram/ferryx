@@ -1501,7 +1501,8 @@ async fn discover(provider: &str, cwd: Option<&str>, probe: &dyn DiscoveryProbe)
 }
 
 async fn run_host_probe(spec: ProbeSpec) -> ProbeRaw {
-    let mut command = crate::structured_chat::provider_command(spec.program).await;
+    crate::structured_chat::await_provider_path().await;
+    let mut command = crate::structured_chat::provider_command(spec.program);
     command
         .args(spec.args)
         .stdin(std::process::Stdio::piped())
