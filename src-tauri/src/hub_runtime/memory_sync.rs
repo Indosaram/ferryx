@@ -29,9 +29,9 @@
 //! `memory_sync_peers`, and rows pulled from the holder are never pushed back to it.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(not(test))]
 use std::sync::RwLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -665,9 +665,15 @@ impl ExchangeLedger for StoreLedger {
             Some(id) => id.clone(),
             None => writer_machine_id().await,
         };
-        sync::prepare_exchange_for(&self.store()?, &self.bot, &machine_id, holder, self.page_rows)
-            .await
-            .map_err(hub_failure)
+        sync::prepare_exchange_for(
+            &self.store()?,
+            &self.bot,
+            &machine_id,
+            holder,
+            self.page_rows,
+        )
+        .await
+        .map_err(hub_failure)
     }
 
     async fn complete(

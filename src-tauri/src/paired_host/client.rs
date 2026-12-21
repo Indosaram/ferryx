@@ -1188,7 +1188,7 @@ impl Operation {
                 r.method = Method::POST;
                 // A non-default bot exchange must never reach an older peer that would ignore
                 // `supervisorId` and merge rows into its `default` store (D20/D8).
-                if let Some(id) = body.get("supervisorId") {
+                if let Some(id) = body.get("supervisorId").filter(|value| !value.is_null()) {
                     if id.as_str() != Some(ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID) {
                         r.bots_capability =
                             Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);

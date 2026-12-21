@@ -334,7 +334,12 @@ pub(crate) async fn seed_omo_memory(
     pool: &ferryx_hub::goals::SqlitePool,
     home: PathBuf,
 ) -> Result<OmoMemoryReport, SupervisorError> {
-    seed_omo_memory_for(pool, home, OmoMemoryScope::for_group(SupervisorId::default())).await
+    seed_omo_memory_for(
+        pool,
+        home,
+        OmoMemoryScope::for_group(SupervisorId::default()),
+    )
+    .await
 }
 
 /// One pass filtered by `scope`: indexes the reference files and mirrors the core files into
@@ -347,7 +352,7 @@ pub(crate) async fn seed_omo_memory_for(
 ) -> Result<OmoMemoryReport, SupervisorError> {
     let started_at = ferryx_hub::storage::now_rfc3339();
     let scan_scope = scope.clone();
-    let scan = tokio::task::spawn_blocking(move || scan_for(&home, &scan_scope))
+    let scan = crate::ipc::run_blocking(move || Ok(scan_for(&home, &scan_scope)))
         .await
         .map_err(|error| {
             tracing::warn!(%error, "reading the agent memory failed");
@@ -392,7 +397,10 @@ async fn resolve_scope(home: PathBuf) -> Option<OmoMemoryScope> {
     match settings {
         Ok(Ok(settings)) => {
             let bot = settings.hosted_bot?;
-            let include_projects = settings.memory_sync_group.as_ref().is_none_or(|g| g == &bot);
+            let include_projects = settings
+                .memory_sync_group
+                .as_ref()
+                .is_none_or(|g| g == &bot);
             Some(OmoMemoryScope::for_bot(bot, include_projects))
         }
         Ok(Err(error)) => {
@@ -843,10 +851,22 @@ mod tests {
         .unwrap();
         let work_rows = rows(&work_pool).await;
         let work_texts: Vec<String> = work_rows.into_iter().map(|(_, t, _)| t).collect();
-        assert!(work_texts.contains(&"work identity fact".to_owned()), "{work_texts:?}");
-        assert!(work_texts.contains(&"shared project fact".to_owned()), "{work_texts:?}");
-        assert!(!work_texts.contains(&"default identity fact".to_owned()), "{work_texts:?}");
-        assert!(!work_texts.contains(&"home identity fact".to_owned()), "{work_texts:?}");
+        assert!(
+            work_texts.contains(&"work identity fact".to_owned()),
+            "{work_texts:?}"
+        );
+        assert!(
+            work_texts.contains(&"shared project fact".to_owned()),
+            "{work_texts:?}"
+        );
+        assert!(
+            !work_texts.contains(&"default identity fact".to_owned()),
+            "{work_texts:?}"
+        );
+        assert!(
+            !work_texts.contains(&"home identity fact".to_owned()),
+            "{work_texts:?}"
+        );
         assert_eq!(report.index.indexed, 1);
 
         let work_only_pool = store().await;
@@ -878,10 +898,22 @@ mod tests {
             .into_iter()
             .map(|(_, t, _)| t)
             .collect();
-        assert!(default_texts.contains(&"default identity fact".to_owned()), "{default_texts:?}");
-        assert!(default_texts.contains(&"shared project fact".to_owned()), "{default_texts:?}");
-        assert!(!default_texts.contains(&"work identity fact".to_owned()), "{default_texts:?}");
-        assert!(!default_texts.contains(&"home identity fact".to_owned()), "{default_texts:?}");
+        assert!(
+            default_texts.contains(&"default identity fact".to_owned()),
+            "{default_texts:?}"
+        );
+        assert!(
+            default_texts.contains(&"shared project fact".to_owned()),
+            "{default_texts:?}"
+        );
+        assert!(
+            !default_texts.contains(&"work identity fact".to_owned()),
+            "{default_texts:?}"
+        );
+        assert!(
+            !default_texts.contains(&"home identity fact".to_owned()),
+            "{default_texts:?}"
+        );
 
         // Corrupt supervisors.json refuses to fall back to `default`.
         let cfg = ferryx_hub::supervisor_home::supervisors_file_in(home.path());

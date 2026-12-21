@@ -479,8 +479,13 @@ async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
 }
 
 /// D8/D20: a non-default bot memory exchange never goes to a peer without `supervisorBotsV1`.
+/// When the pairing itself lacks an attach key, the E2E-only guard refuses first with
+/// `REPAIR_REQUIRED`; once E2E-paired, a peer without `supervisorBotsV1` (even when it advertises
+/// `supervisorMemorySyncV1`) is refused `SUPERVISOR_PEER_TOO_OLD` before anything is sent.
 #[tokio::test]
 async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old() {
+    use base64::Engine as _;
+
     let default_route = Operation::SupervisorPeerMemorySync {
         exchange: json!({ "fromMachineId": "mach-a", "pushed": [], "pullSince": 0 }),
     }
@@ -500,6 +505,7 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
     .unwrap();
     assert_eq!(work_route.bots_capability, Some("supervisorBotsV1"));
 
+    // Unattached pairing refuses before probing capabilities (E2E-only invariant).
     let (root, service, host, task) = fixture(Router::new()).await;
     let error = MachineClient::new()
         .execute(
@@ -518,11 +524,81 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
         )
         .await
         .unwrap_err();
+    assert_eq!(error.code, "REPAIR_REQUIRED");
+    cleanup(root, task).await;
+
+    // E2E-attached pairing without `supervisorBotsV1` refuses with `SUPERVISOR_PEER_TOO_OLD`.
+    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = service
+        .test_pair_attached(
+            super::super::inventory::Pairing {
+                relay_origin: "https://relay.example".into(),
+                machine_id: "a".into(),
+                display_label: "fixture".into(),
+                grant_scope: GrantScope::Machine,
+                device_token: "fixture-secret".into(),
+            },
+            super::super::inventory::HostAttach {
+                machine_attach_public_key: base64::engine::general_purpose::STANDARD
+                    .encode([7u8; 32]),
+                enrollment_epoch: "1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    store_cached_capabilities(
+        capabilities_cache_key(&host),
+        m::Capabilities {
+            api_version: 1,
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            platform: m::Platform::Linux,
+            access_scope: m::AccessScope::Machine,
+            permission: m::Permission::Control,
+            capabilities: vec![
+                crate::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY.into(),
+            ],
+            limits: m::Limits {
+                directory_entries: 1000,
+                terminal_sessions: 64,
+            },
+            schema_fingerprint: None,
+            schema_major: None,
+            published_origins: Vec::new(),
+            reference_host_id: None,
+        },
+    );
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorPeerMemorySync {
+                    exchange: json!({
+                        "fromMachineId": "mach-a",
+                        "pushed": [],
+                        "pullSince": 0,
+                        "supervisorId": "work"
+                    }),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    evict_capabilities_for_host(&host.host_id, host.generation);
     assert_eq!(
         error.code,
         crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
     );
-    cleanup(root, task).await;
+    crate::ipc::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 /// A peer that does not advertise vaultRemoteLeaseV1 (an older build) is refused with the plan's

@@ -275,4 +275,40 @@ async fn a_malformed_or_foreign_bot_round_is_refused() {
     let (status, answer) = json_body(response).await;
     assert_eq!(status, 409, "{answer}");
     assert_eq!(answer["error"]["code"], "SUPERVISOR_NOT_HOSTED");
+
+    struct EchoBotBackend(Mutex<Vec<MemoryExchangeRequest>>);
+    #[async_trait::async_trait]
+    impl MemoryBackend for EchoBotBackend {
+        async fn run(
+            &self,
+            op: ferryx_hub::supervisor_chat::ops::ChatOp,
+        ) -> Result<Value, RequestFailure> {
+            panic!("unexpected memory op: {}", op.name());
+        }
+        async fn apply_exchange(
+            &self,
+            request: MemoryExchangeRequest,
+        ) -> Result<MemoryExchangeResponse, RequestFailure> {
+            let supervisor_id = Some(request.parse_supervisor_id().unwrap().as_str().to_owned());
+            self.0.lock().unwrap().push(request);
+            Ok(MemoryExchangeResponse {
+                applied: 1,
+                skipped: 0,
+                rejected_secrets: 0,
+                rows: Vec::new(),
+                rows_through: 10,
+                more: false,
+                supervisor_id,
+            })
+        }
+    }
+    let echo = EchoBotBackend(Mutex::default());
+    let response = serve_peer_memory_sync(state, &bearer(&token), &work, &echo).await;
+    let (status, answer) = json_body(response).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["supervisorId"], "work");
+    let seen = echo.0.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].from_machine_id, "mach-standby");
+    assert_eq!(seen[0].supervisor_id.as_deref(), Some("work"));
 }
