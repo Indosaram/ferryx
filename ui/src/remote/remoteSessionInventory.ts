@@ -18,6 +18,8 @@
  * prune what the UI already knows.
  */
 
+import type { SessionForeground } from "./sessionLabel";
+
 export type SessionActivityState = "working" | "waiting" | "done";
 
 /** How a reported turn ended; only ever set alongside `done`. */
@@ -39,6 +41,10 @@ export type RemoteSessionInventoryEntry = {
   readonly sessionId: string;
   readonly daemonEpoch: string | null;
   readonly title: string | null;
+  /** The agent conversation's first prompt, one line; absent from older hosts. */
+  readonly threadTitle?: string;
+  /** The program in the pane's foreground when it is no agent; absent from older hosts. */
+  readonly foreground?: SessionForeground;
   readonly running: boolean;
   readonly agentType: string | null;
   readonly providerSessionId: string | null;
@@ -297,6 +303,9 @@ export function parseSessionsPayload(
     const worktree = record(row.worktree);
     const worktreeSlug = text(worktree?.slug);
     const cwd = text(row.cwd);
+    const threadTitle = text(row.threadTitle);
+    const foregroundRow = record(row.foreground);
+    const foregroundName = text(foregroundRow?.name);
     entries.push({
       machineId,
       workspaceId,
@@ -306,6 +315,8 @@ export function parseSessionsPayload(
       sessionId,
       daemonEpoch,
       title: text(row.title),
+      ...(threadTitle ? { threadTitle } : {}),
+      ...(foregroundName ? { foreground: { name: foregroundName, shell: foregroundRow?.shell === true } } : {}),
       running: row.running,
       agentType: text(row.agentType ?? row.agent_type),
       providerSessionId: text(record(row.providerSession ?? row.provider_session)?.id),

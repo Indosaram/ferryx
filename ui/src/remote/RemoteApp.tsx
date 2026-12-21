@@ -76,6 +76,7 @@ import {
 } from "../lib/structuredChatTypes";
 import { ChatDensityProvider } from "./chat/ChatDensityContext";
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
+import { sessionLabel } from "./sessionLabel";
 import { agentDisplayNameForType } from "../lib/agentTitle";
 import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
@@ -2086,7 +2087,7 @@ export function machineTabsFromInventory(
     }
     return [{
       id: entry.sessionId,
-      label: entry.title ?? "Terminal",
+      label: sessionLabel(entry, worktreeLabel),
       sessionId: entry.sessionId,
       ...(worktreeSlug ? { worktreeSlug } : {}),
       ...(worktreeLabel ? { worktreeLabel } : {}),

@@ -2245,9 +2245,10 @@ impl DaemonSessionService {
     }
 
     /// Fill the labels an inventory listing reads live and never journals: the screen's OSC
-    /// title where the record has none, an agent conversation's first prompt, and the program in
-    /// the pane's foreground. Every source that cannot answer leaves its field empty, so a client
-    /// falls back exactly as it does for an older host. One process listing serves the pass.
+    /// title where the record has none, the agent or program in the pane's foreground, and an
+    /// agent conversation's first prompt. Every source that cannot answer leaves its field empty,
+    /// so a client falls back exactly as it does for an older host. One process listing serves the
+    /// pass.
     pub(crate) fn label_inventory_sessions(
         &self,
         sessions: &mut [crate::remote::machine_protocol::Session],
@@ -2263,17 +2264,27 @@ impl DaemonSessionService {
                     .map(|(_, title)| title.trim().to_owned())
                     .filter(|title| !title.is_empty());
             }
-            if let Some(agent) = session.agent_type.clone() {
-                session.thread_title = self.agent_thread_title(session, &agent);
-            }
             if let Some(pty) = self.terminal_service.get_session(&id) {
                 let snapshot = listing.get_or_insert_with(|| {
                     crate::terminal::foreground::capture_process_snapshot().ok()
                 });
-                if let Some(snapshot) = snapshot.as_ref() {
-                    session.foreground =
-                        crate::terminal::foreground::foreground_program(&pty, snapshot);
+                match snapshot
+                    .as_ref()
+                    .and_then(|snapshot| crate::terminal::foreground::foreground_label(&pty, snapshot))
+                {
+                    // The listing is positive process evidence: an agent pane the observer has
+                    // not sampled since this daemon started (an idle pane) is still that agent.
+                    Some(crate::terminal::foreground::ForegroundLabel::Agent(agent)) => {
+                        session.agent_type.get_or_insert(agent);
+                    }
+                    Some(crate::terminal::foreground::ForegroundLabel::Program(program)) => {
+                        session.foreground = Some(program);
+                    }
+                    None => {}
                 }
+            }
+            if let Some(agent) = session.agent_type.clone() {
+                session.thread_title = self.agent_thread_title(session, &agent);
             }
         }
     }

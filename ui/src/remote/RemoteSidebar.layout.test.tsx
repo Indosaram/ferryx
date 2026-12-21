@@ -3,7 +3,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { RemoteSidebar } from "./RemoteSidebar";
+import { assignSessionsToWorktrees, RemoteSidebar } from "./RemoteSidebar";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
@@ -466,5 +466,64 @@ describe("remote sidebar on a phone", () => {
     expect(within(row).getByRole("status").textContent).toBe(userFacingError(failed.error, { action: "load the worktrees" }));
     fireEvent.click(within(row).getByRole("button", { name: "Retry" }));
     expect(onRetrySection).toHaveBeenCalledExactlyOnceWith("build");
+  });
+});
+
+describe("phone home session ownership", () => {
+  const entry = (sessionId: string, fields: Partial<RemoteSessionInventoryEntry>): RemoteSessionInventoryEntry => ({
+    machineId: "home-mac", workspaceId: "ws-app", worktreeSlug: null, worktreeLabel: null, sessionId,
+    daemonEpoch: "epoch-1", title: null, running: true, agentType: null, providerSessionId: null, activityState: null,
+    ...fields,
+  });
+  const homeAndApp = () => {
+    const model = sidebarModelFixture([
+      { workspaceId: "ws-home", slug: null, label: "indo", projectLabel: "indo" },
+      { workspaceId: "ws-app", slug: null, label: "app", projectLabel: "app" },
+      { workspaceId: "ws-app", slug: "feat", label: "feat", projectLabel: "app" },
+    ]);
+    const [home] = model.projects[0]!.worktrees;
+    const [app, feat] = model.projects[1]!.worktrees;
+    home!.path = "/home/u";
+    app!.path = "/home/u/code/app";
+    feat!.path = "/home/u/code/app/.ferryx-worktrees/ws-app/feat";
+    return { model, home: home!, app: app!, feat: feat! };
+  };
+
+  it("gives a session to the deepest worktree holding its cwd, never also to a project at the home folder", () => {
+    const { model, home, app, feat } = homeAndApp();
+    const owned = assignSessionsToWorktrees([
+      entry("in-app", { cwd: "/home/u/code/app/src" }),
+      entry("in-home", { workspaceId: "ws-home", cwd: "/home/u/notes" }),
+      entry("in-feat", { worktreeSlug: "feat", cwd: "/home/u/code/app/.ferryx-worktrees/ws-app/feat/ui" }),
+      // A host reports a pane's cwd relative to its worktree: only the workspace places it.
+      entry("relative", { cwd: "." }),
+      entry("exited", { cwd: "/home/u/code/app", running: false }),
+    ], model.projects.flatMap((project) => project.worktrees));
+    expect(owned.get(app.key)?.map((e) => e.sessionId)).toEqual(["in-app", "relative"]);
+    expect(owned.get(home.key)?.map((e) => e.sessionId)).toEqual(["in-home"]);
+    expect(owned.get(feat.key)?.map((e) => e.sessionId)).toEqual(["in-feat"]);
+  });
+
+  it("lists an agent thread under its worktree by its first prompt and opens that session", () => {
+    const { model, app } = homeAndApp();
+    const machine: RemoteSidebarSection = {
+      ...section("home-mac", "ok", true), model,
+      sessions: [
+        entry("agent", { cwd: ".", agentType: "claude", title: "✳ Claude Code", threadTitle: "add a retry to the uploader" }),
+        entry("shell", { workspaceId: "ws-home", cwd: "/home/u", foreground: { name: "zsh", shell: true } }),
+      ],
+    };
+    const onSelectSession = vi.fn();
+    render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+      onSelectSession={onSelectSession} view="worktrees" />);
+
+    const [thread] = screen.getAllByTestId("remote-sidebar-session-row");
+    expect(screen.getAllByTestId("remote-sidebar-session-row")).toHaveLength(1);
+    expect(thread).toHaveTextContent("add a retry to the uploader");
+    expect(thread!.querySelector("img[data-agent-type='claude']")).not.toBeNull();
+    const homeRow = screen.getAllByTestId("remote-sidebar-row").find((row) => row.dataset.workspaceId === "ws-home");
+    expect(homeRow).toHaveTextContent(/1 terminal$/);
+    fireEvent.click(thread!);
+    expect(onSelectSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ node: app, session: expect.objectContaining({ sessionId: "agent" }) }));
   });
 });

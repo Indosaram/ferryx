@@ -936,20 +936,30 @@ fn program_label(command: &str) -> Option<String> {
     Some(label.chars().take(PROGRAM_LABEL_CHARS).collect())
 }
 
+/// What holds a pane's foreground, as the session inventory labels it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ForegroundLabel {
+    /// An agent, by the id it is published under: the pane is titled by its conversation.
+    Agent(String),
+    Program(crate::remote::machine_protocol::ForegroundProgram),
+}
+
 /// The program holding a pane's foreground, labelled for the session inventory. `None` when the
-/// listing cannot say, and for an agent: an agent pane is titled by its conversation instead.
-pub(crate) fn foreground_program(
+/// listing cannot say.
+pub(crate) fn foreground_label(
     session: &PtySession,
     snapshot: &ProcessSnapshot,
-) -> Option<crate::remote::machine_protocol::ForegroundProgram> {
+) -> Option<ForegroundLabel> {
     let (command, own_shell) = platform::foreground_command(session, snapshot)?;
-    if agent_identity(&command).is_some() {
-        return None;
+    if let Some(agent) = agent_identity(&command) {
+        return Some(ForegroundLabel::Agent(published_agent_id(agent)));
     }
-    Some(crate::remote::machine_protocol::ForegroundProgram {
-        name: program_label(&command)?,
-        shell: own_shell && is_shell(&command),
-    })
+    Some(ForegroundLabel::Program(
+        crate::remote::machine_protocol::ForegroundProgram {
+            name: program_label(&command)?,
+            shell: own_shell && is_shell(&command),
+        },
+    ))
 }
 
 #[cfg(unix)]

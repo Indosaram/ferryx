@@ -16,9 +16,8 @@ import { SidebarWorktreeRow, type SidebarDensity } from "../components/sidebar/S
 import { cn } from "../lib/cn";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
-import { agentDisplayNameForType } from "../lib/agentTitle";
-import { disambiguateTabTexts } from "../lib/tabTitle";
-import { normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
+import { isAbsoluteRemotePath, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
+import { sessionLabels } from "./sessionLabel";
 import { HOST_UNKNOWN, userFacingError } from "./userFacingError";
 import { useBoundedRead } from "./useBoundedRead";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
@@ -219,48 +218,45 @@ type SectionProps = {
 
 const IDLE_TOUCH_ROW: SidebarRowLive = { active: false, slot: null, supervisorTyping: false };
 
-function worktreeSessionsForNode(
+/**
+ * Gives every running session of a machine to exactly one worktree row: the row of its own
+ * worktree when the session names one, else the deepest row whose folder holds the session's cwd
+ * (a project rooted at the home folder must not claim every session under it), else the row of its
+ * workspace. A host reports a pane's cwd relative to its worktree, which only the workspace places.
+ * Within a row, sessions that need the person come first, then agents.
+ */
+export function assignSessionsToWorktrees(
   sessions: readonly RemoteSessionInventoryEntry[] | undefined,
-  node: SidebarWorktreeNode,
-): RemoteSessionInventoryEntry[] {
-  if (!sessions || sessions.length === 0) return [];
-  const nodePath = normalizeRemotePath(node.path);
-  const matched = sessions.filter((entry) => {
-    if (!entry.running) return false;
-    const entryPath = normalizeRemotePath(entry.cwd ?? null);
-    if (nodePath && entryPath) {
-      return entryPath === nodePath || entryPath.startsWith(`${nodePath}/`);
+  nodes: readonly SidebarWorktreeNode[],
+): Map<string, RemoteSessionInventoryEntry[]> {
+  const owned = new Map<string, RemoteSessionInventoryEntry[]>();
+  const rows = nodes.map((node) => ({ node, path: normalizeRemotePath(node.path) }));
+  const ownRow = (entry: RemoteSessionInventoryEntry) =>
+    rows.find(({ node }) => node.workspaceId === entry.workspaceId && node.worktreeSlug === (entry.worktreeSlug ?? null));
+  for (const entry of sessions ?? []) {
+    if (!entry.running) continue;
+    let owner = entry.worktreeSlug !== null ? ownRow(entry) : undefined;
+    if (!owner && isAbsoluteRemotePath(entry.cwd)) {
+      for (const row of rows) {
+        if (row.path && isPathWithinWorktree(entry.cwd, row.path) && (!owner?.path || row.path.length > owner.path.length)) {
+          owner = row;
+        }
+      }
     }
-    return entry.workspaceId === node.workspaceId && entry.worktreeSlug === node.worktreeSlug;
-  });
+    owner ??= ownRow(entry);
+    if (!owner) continue;
+    const list = owned.get(owner.node.key) ?? [];
+    list.push(entry);
+    owned.set(owner.node.key, list);
+  }
   const rank = (entry: RemoteSessionInventoryEntry) => {
     if (entry.activityState === "waiting") return 0;
     if (entry.activityState === "working") return 1;
-    if (entry.agentType && entry.agentType.trim()) return 2;
+    if (isAgentSession(entry)) return 2;
     return 3;
   };
-  return matched.sort((a, b) => rank(a) - rank(b));
-}
-
-function worktreeSessionLabels(
-  sessions: readonly RemoteSessionInventoryEntry[],
-  worktreeLabel: string,
-): string[] {
-  return disambiguateTabTexts(
-    sessions.map((entry) => {
-      const raw = (entry.title ?? "").trim();
-      const looksLikeOscPath = raw.includes("@") && raw.includes(":");
-      const generic =
-        !raw ||
-        raw === "Terminal" ||
-        raw === worktreeLabel ||
-        raw === entry.worktreeLabel ||
-        looksLikeOscPath;
-      const agent = agentDisplayNameForType(entry.agentType ?? undefined);
-      if (generic) return agent ?? (raw && !looksLikeOscPath ? raw : "Terminal");
-      return raw;
-    }),
-  );
+  for (const list of owned.values()) list.sort((a, b) => rank(a) - rank(b));
+  return owned;
 }
 
 type PhoneStatus = { readonly dot: string; readonly text: string; readonly tone: string };
@@ -437,11 +433,13 @@ function GroupedTouchWorktreeButton({ node, live, unavailable, children, ...prop
  * One worktree on the phone: a row per agent session in it, or one worktree row when no agent
  * runs there. The `remote-sidebar-row` element wraps either, and owns the long-press Delete.
  */
-function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, machineSuffix, now, projectChatKey }: {
+function PhoneWorktreeRows({ section, sidebar, project, node, running, live, locked, machineSuffix, now, projectChatKey }: {
   readonly section: RemoteSidebarSection;
   readonly sidebar: RemoteSidebarProps;
   readonly project: SidebarProjectNode;
   readonly node: SidebarWorktreeNode;
+  /** The running sessions this row owns (`assignSessionsToWorktrees`). */
+  readonly running: readonly RemoteSessionInventoryEntry[];
   readonly live: SidebarRowLive;
   readonly locked: boolean;
   readonly machineSuffix: string | null;
@@ -453,10 +451,9 @@ function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, mach
   const busy = isPendingRow(sidebar.pending, section.machineId, node);
   const disabled = locked || node.stale;
   const canDelete = Boolean(sidebar.onDeleteWorktree && node.worktreeSlug && node.worktreeSlug !== "main" && !node.stale && !locked);
-  const running = worktreeSessionsForNode(section.sessions, node);
   const agents = sidebar.onSelectSession ? running.filter(isAgentSession) : [];
   const nodeLabel = phoneWorktreeLabel(node);
-  const labels = worktreeSessionLabels(agents, nodeLabel);
+  const labels = sessionLabels(agents, nodeLabel);
   const pullRequest = node.pullRequest;
   const prText = pullRequest && !pullRequest.url ? `#${pullRequest.prNumber} ${pullRequest.state}` : null;
   const prLink = pullRequest?.url ? <PullRequestLink url={pullRequest.url} prNumber={pullRequest.prNumber} /> : null;
@@ -637,6 +634,7 @@ function PhoneMachineProjects({ section, model, sidebar, query, machineSuffix, d
   if (!live) return null;
   const locked = sidebar.pending !== null || dimmed;
   const now = Date.now();
+  const owned = assignSessionsToWorktrees(section.sessions, effectiveModel.projects.flatMap((project) => project.worktrees));
 
   return (
     <>
@@ -687,6 +685,7 @@ function PhoneMachineProjects({ section, model, sidebar, query, machineSuffix, d
                       sidebar={sidebar}
                       project={project}
                       node={node}
+                      running={owned.get(node.key) ?? []}
                       live={live.rows[node.key] ?? IDLE_TOUCH_ROW}
                       locked={locked}
                       machineSuffix={machineSuffix}
