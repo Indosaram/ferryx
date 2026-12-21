@@ -195,6 +195,29 @@ describe('parseGateArgs', () => {
     expect(stderr).toContain('GUARD --gui-hidden-settle-s 60 must be >= --gui-hibernate-delay-s 90 + 15');
   });
 
+  test('--gui-stream-hidden-only: only a busy gui run with --gui-cycle-tabs has hidden tabs to stream into', () => {
+    const base = ['gui', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '24'];
+    expect(parseGateArgs(base, {}).guiStreamHiddenOnly).toBe(false);
+    expect(parseGateArgs([...base, '--gui-cycle-tabs', '--bytes-per-tick', '4096', '--gui-stream-hidden-only'], {}))
+      .toMatchObject({ guiStreamHiddenOnly: true, bytesPerTick: 4096, guiCycleTabs: true });
+    const refused = /--gui-stream-hidden-only needs gui --gui-cycle-tabs --bytes-per-tick > 0 and --sessions > 2/;
+    expect(() => parseGateArgs([...base, '--bytes-per-tick', '4096', '--gui-stream-hidden-only'], {})).toThrow(refused);
+    expect(() => parseGateArgs([...base, '--gui-cycle-tabs', '--gui-stream-hidden-only'], {})).toThrow(refused);
+    expect(() => parseGateArgs(['gui', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '2', '--gui-cycle-tabs', '--bytes-per-tick', '4096', '--gui-stream-hidden-only'], {})).toThrow(refused);
+    expect(() => parseGateArgs(['busy', '--daemon-bin', daemon, '--out', '/tmp/o', '--gui-cycle-tabs', '--gui-stream-hidden-only'], {})).toThrow(refused);
+  });
+
+  test('a gui baseline with another hidden-tab load is refused before anything is spawned', async () => {
+    const baselineFile = path.join(dir, 'gui-baseline.json');
+    writeFileSync(baselineFile, JSON.stringify({
+      scenario: 'gui', platform: `${process.platform}-${process.arch}`,
+      params: { sessions: 24, minutes: 3, bytesPerTick: 4096, keeper: 'off', guiShownOutputLines: 500 },
+    }));
+    const argv = ['gui', '--daemon-bin', daemon, '--out', path.join(dir, 'out'), '--sessions', '24', '--minutes', '3', '--bytes-per-tick', '4096',
+      '--gui-cycle-tabs', '--gui-shown-output-lines', '5000', '--gui-stream-hidden-only', '--compare', baselineFile, '--gates', 'wave2'];
+    await expect(main(argv)).rejects.toThrow(/not comparable.*params\.guiShownOutputLines 500 != 5000; params\.guiStreamHiddenOnly false != true/);
+  });
+
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 });
 

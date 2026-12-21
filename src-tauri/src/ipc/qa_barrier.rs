@@ -2387,9 +2387,10 @@ pub fn start_gui_boot_channel<R: tauri::Runtime>(
 }
 
 /// The `memory: true` part of an activate-tab receipt: each live native session's terminal memory,
-/// then each hibernated pane as `{ "session", "hibernated": true }` (it holds no terminal in the
-/// GUI), and how many panes are hibernated: the receipt's top-level `hibernatedCount`, which
-/// `scripts/perf/perf-gate.mjs` (`hibernatedCountFromReceipt`) reads.
+/// then each hibernated pane as `{ "session", "hibernated": true, "keptBytes" }` (it holds no
+/// terminal in the GUI, only its compressed kept scrollback), and how many panes are hibernated:
+/// the receipt's top-level `hibernatedCount`, which `scripts/perf/perf-gate.mjs`
+/// (`hibernatedCountFromReceipt`) reads.
 #[cfg(all(feature = "native-terminal", any(test, feature = "local-split-qa")))]
 pub(crate) fn activate_tab_memory_receipt(
     state: &NativeTerminalSurfaceHostState,
@@ -2408,7 +2409,11 @@ pub(crate) fn activate_tab_memory_receipt(
     }
     let hibernated = state.hibernated_session_ids();
     for session in &hibernated {
-        memory.push(json!({ "session": session, "hibernated": true }));
+        let kept = state
+            .hibernated_record(session)
+            .and_then(|record| record.scrollback)
+            .map_or(0, |scrollback| scrollback.compressed_bytes());
+        memory.push(json!({ "session": session, "hibernated": true, "keptBytes": kept }));
     }
     (memory, hibernated.len())
 }
@@ -4730,6 +4735,7 @@ mod tests {
                     daemon_epoch: 1,
                     last_sequence: Some(4),
                     hibernated_at: std::time::Instant::now(),
+                    scrollback: None,
                 },
             );
         }
@@ -4744,7 +4750,7 @@ mod tests {
         assert!(live["usage"].get("hibernated").is_none(), "{live}");
         for id in ["hib-a", "hib-b"] {
             assert!(
-                memory.contains(&json!({ "session": id, "hibernated": true })),
+                memory.contains(&json!({ "session": id, "hibernated": true, "keptBytes": 0 })),
                 "{memory:?}"
             );
         }

@@ -597,6 +597,16 @@ export function baselineMismatches(baseline, current) {
     const now = current.params?.[key];
     if (before !== now) problems.push(`params.${key} ${JSON.stringify(before)} != ${JSON.stringify(now)}`);
   }
+  // A gui run's hidden panes carry the scrollback they printed while shown and, with
+  // --gui-stream-hidden-only, all of the streamed output: a baseline with another hidden-tab load
+  // measured another workload.
+  if (current.scenario === 'gui') {
+    for (const [key, absent] of [['guiShownOutputLines', 0], ['guiStreamHiddenOnly', false]]) {
+      const before = baseline?.params?.[key] ?? absent;
+      const now = current.params?.[key] ?? absent;
+      if (before !== now) problems.push(`params.${key} ${JSON.stringify(before)} != ${JSON.stringify(now)}`);
+    }
+  }
   return problems;
 }
 
@@ -713,7 +723,12 @@ export function evaluateIsGates(result, baseline = null) {
  *   W2 gui:  hibernatedCount > 0 (--gui-cycle-tabs --gui-show-check: the QA `memory` receipt);
  *            the webview role measured on Linux/Windows (only the metrics it records, never
  *            wakeups/childForks) or the macos-xpc exemption on macOS; initialDesktopChunkBytes
- *            <= the baseline's when both runs carry one (the baseline is the budget)
+ *            <= the baseline's when both runs carry one (the baseline is the budget); under
+ *            hidden-tab load (guiHiddenTabLoad) with a baseline, gui footprintMiBP50 at most
+ *            WAVE2_GUI_FOOTPRINT_LOAD_LIMIT and gui cpuPctAvg or wakeupsPerSec at most
+ *            WAVE2_GUI_HIDDEN_LOAD_LIMIT of the baseline's, so
+ *            hibernating busy or heavy hidden panes has to show up as less GUI memory and cpu
+ *            (skipped without hidden-tab load or a baseline, so an idle gui A/B is judged as before)
  *   W2 idle: every role's required metrics present; daemon cpuPctAvg, footprintMiBP50,
  *            wakeupsPerSec and childForks not regressed
  * The targets are relative, so a busy/idle row with no baseline is unverified, never skipped. A
@@ -728,6 +743,39 @@ export const WAVE2_GATE_ROWS = Object.freeze({
 });
 /** The busy daemon's P50 footprint must be at most this fraction of the baseline's. */
 export const WAVE2_FOOTPRINT_LIMIT = 0.75;
+/** Lines each hidden pane prints while shown for a gui run to carry heavy hidden scrollback. */
+export const WAVE2_GUI_HEAVY_SHOWN_LINES = 2000;
+/**
+ * Under hidden-tab load the GUI's cpuPctAvg or wakeupsPerSec must be at most this fraction of the
+ * baseline's: 5% is above the run-to-run noise of an idle gui A/B on one host (-0.1% wakeups), so a
+ * pass is a measured reduction, not noise.
+ */
+export const WAVE2_GUI_HIDDEN_LOAD_LIMIT = 0.95;
+/**
+ * Under hidden-tab load the GUI's P50 footprint must be at most this fraction of the baseline's.
+ * Hibernation can release only what the hidden panes' terminals hold: in the heavy Linux A/B
+ * (24 sessions, 5000 shown lines, 4096 B/s into every hidden pane) that is 12.7 MB of a 236 MiB
+ * process, about 5%, so a 5% bar would demand all of it back with no overhead at all. 3% is still
+ * above the footprint noise measured on one host: +1.75% in an idle gui A/B and 0.86% between two
+ * runs of the same baseline binary under the heavy load.
+ */
+export const WAVE2_GUI_FOOTPRINT_LOAD_LIMIT = 0.97;
+
+/**
+ * The load a gui run put on its hidden tabs, from its params; null when it put none. Hidden panes
+ * exist only with --gui-cycle-tabs (params.guiShownThenHidden > 0); they are loaded when the window
+ * streams output into them (bytesPerTick > 0) or when each printed at least
+ * WAVE2_GUI_HEAVY_SHOWN_LINES lines of scrollback while it was shown.
+ */
+export function guiHiddenTabLoad(params = {}) {
+  const hiddenPanes = Number(params.guiShownThenHidden) || 0;
+  const bytesPerTick = Number(params.bytesPerTick) || 0;
+  const shownLines = Number(params.guiShownOutputLines) || 0;
+  const streaming = bytesPerTick > 0;
+  const heavyScrollback = shownLines >= WAVE2_GUI_HEAVY_SHOWN_LINES;
+  if (!(hiddenPanes > 0) || (!streaming && !heavyScrollback)) return null;
+  return { hiddenPanes, bytesPerTick, shownLines, streaming, heavyScrollback, streamHiddenOnly: params.guiStreamHiddenOnly === true };
+}
 
 export function evaluateWave2Gates(result, baseline = null, { maxRegressPct = DEFAULT_MAX_REGRESS_PCT } = {}) {
   const gates = [];
@@ -790,6 +838,35 @@ export function evaluateWave2Gates(result, baseline = null, { maxRegressPct = DE
     if (!Number.isFinite(chunk)) add(chunkGate, 'skipped', 'not measured (needs --gui-serve-dist)');
     else if (!Number.isFinite(budget)) add(chunkGate, 'skipped', `${chunk}: no budget, the baseline carries no initialDesktopChunkBytes`);
     else add(chunkGate, chunk <= budget ? 'pass' : 'fail', `${chunk} vs baseline ${budget}`);
+
+    const footprintPct = Math.round(WAVE2_GUI_FOOTPRINT_LOAD_LIMIT * 100);
+    const cpuPct = Math.round(WAVE2_GUI_HIDDEN_LOAD_LIMIT * 100);
+    const footprintGate = `W2 gui footprintMiBP50 <= ${footprintPct}% of baseline under hidden-tab load`;
+    const cpuGate = `W2 gui cpuPctAvg or wakeupsPerSec <= ${cpuPct}% of baseline under hidden-tab load`;
+    const load = guiHiddenTabLoad(result.params);
+    if (!load) {
+      const detail = `no hidden-tab load (needs --gui-cycle-tabs with --bytes-per-tick > 0 or --gui-shown-output-lines >= ${WAVE2_GUI_HEAVY_SHOWN_LINES})`;
+      add(footprintGate, 'skipped', detail);
+      add(cpuGate, 'skipped', detail);
+    } else if (!baseline) {
+      add(footprintGate, 'skipped', 'needs --compare <gui baseline.json> measured under the same hidden-tab load');
+      add(cpuGate, 'skipped', 'needs --compare <gui baseline.json> measured under the same hidden-tab load');
+    } else {
+      const reduced = (metric, limit) => {
+        const before = value(baseline, 'gui', metric);
+        const now = value(result, 'gui', metric);
+        if (!Number.isFinite(before) || !Number.isFinite(now)) return { ok: null, detail: `${metric} ${now} vs baseline ${before}: not measured in both` };
+        return { ok: now <= before * limit, detail: `${metric} ${now} vs baseline ${before}` };
+      };
+      const footprint = reduced('footprintMiBP50', WAVE2_GUI_FOOTPRINT_LOAD_LIMIT);
+      add(footprintGate, footprint.ok === null ? 'unverified' : footprint.ok ? 'pass' : 'fail', footprint.detail);
+      const cpu = reduced('cpuPctAvg', WAVE2_GUI_HIDDEN_LOAD_LIMIT);
+      const wake = reduced('wakeupsPerSec', WAVE2_GUI_HIDDEN_LOAD_LIMIT);
+      const detail = `${cpu.detail}; ${wake.detail}`;
+      if (cpu.ok === true || wake.ok === true) add(cpuGate, 'pass', detail);
+      else if (cpu.ok === null && wake.ok === null) add(cpuGate, 'unverified', detail);
+      else add(cpuGate, 'fail', detail);
+    }
   }
   return gates;
 }

@@ -271,6 +271,45 @@ hibernated, that pane came back whole. All three wave-2 GUI gates passed:
 - The `webview` role was measured.
 - `initialDesktopChunkBytes` stayed at or below the baseline.
 
+That workload left the hidden panes idle (`bytesPerTick` 0, 500 lines in 10 panes), so it could
+not show what hibernation saves. The `gui` footprint was 219.5 -> 223.35 MiB, and the
+wakeups were flat.
+
+**GUI under hidden-tab load (Todo 17).** This run used 24 sessions for 3 minutes, with
+`--settle-s 30`, under Xvfb with Vulkan lavapipe. Every hidden pane printed 5000 lines while it
+was shown (`--gui-shown-output-lines 5000`). During the window, 4096 B/s went into each of the
+22 hidden panes only (`--bytes-per-tick 4096 --gui-stream-hidden-only`). The other flags were
+`--gui-cycle-tabs --gui-hibernate-delay-s 30 --gui-hidden-settle-s 45 --gui-show-check`. Both
+sides ran on one host, and the after run used `--compare <before result.json> --gates wave2`.
+
+| Role | Metric | before (`663641109`) | after (`57314aaee`) |
+|---|---|---|---|
+| - | hibernatedCount | `null` (not reported) | 23 |
+| - | initialDesktopChunkBytes | 507885 | 365894 |
+| `gui` | footprintMiBP50 | 237.17 | 225.24 (-5.03%) |
+| `gui` | cpuPctAvg | 2.3833 | 1.5889 (-33.33%) |
+| `gui` | wakeupsPerSec | 1068.728 | 843.25 (-21.10%) |
+| `gui` | childForks | 0 | 0 |
+| `webview` | processCount | 2 | 2 |
+| `webview` | footprintMiBP50 | 442.91 | 446.77 |
+| `webview` | cpuPctAvg | 1.9278 | 0.3611 |
+| `daemon` | footprintMiBP50 | 192.08 | 147.71 |
+| - | GUI terminal memory after the window | 24 live terminals, 12729480 B | 1 live, 401408 B; 23 hibernated holding 628707 B |
+| - | verdict | pass (exit 0) | pass (exit 0) |
+
+`--gui-show-check` passed on both builds. Line `0000001` was found once at row 2 and line
+`0005000` once at row 5001.
+
+The first run of this workload failed the show-check after hibernation, because Tier-2
+hibernation then kept only the daemon's retained history (5000 lines). Hibernation now keeps
+the dropped terminal's reconstruction bytes, LZ4-compressed, in the hibernated record. A cold
+reattach rebuilds the pane from them and asks the daemon only for later output.
+
+All five wave-2 GUI gates passed, including the two hidden-tab-load gates:
+
+- `gui` footprintMiBP50 at most 97% of the baseline.
+- `gui` cpuPctAvg or wakeupsPerSec at most 95% of the baseline.
+
 **Cross-OS verification**, all on `b286c0a95b9cdf62c98ff0c10caf53c5acb4e09f`:
 
 | Check | `linux-x64` | `darwin-arm64` | `win32-x64` |
@@ -300,6 +339,16 @@ hibernated, that pane came back whole. All three wave-2 GUI gates passed:
   - `hibernatedCount > 0`.
   - The `webview` role is measured. macOS is exempt as `macos-xpc`.
   - `initialDesktopChunkBytes` is at or below the baseline.
+  - Under hidden-tab load with `--compare`, `gui` footprintMiBP50 must be at most 97% of the
+    baseline (`WAVE2_GUI_FOOTPRINT_LOAD_LIMIT`). In addition, `gui` cpuPctAvg or wakeupsPerSec
+    must be at most 95% (`WAVE2_GUI_HIDDEN_LOAD_LIMIT`).
+    - Hidden-tab load means `--gui-cycle-tabs` with `--bytes-per-tick > 0` or with
+      `--gui-shown-output-lines >= 2000`.
+    - Both rows are skipped without that load or without a baseline.
+    - The baseline must carry the same `guiShownOutputLines` and `guiStreamHiddenOnly`.
+    - The footprint bar is 3% because hibernation can release only the hidden panes'
+      terminals: 12.7 MB, about 5% of the GUI, in the run above. Same-host footprint noise
+      stayed below 2%.
   - A run with no hibernated panes or no WebView measurement off macOS exits 4 (unverified),
     never 0.
 - **`webview` role:** the GUI's WebView helpers, summed. Only descendants of the GUI process are

@@ -174,19 +174,20 @@ pub struct NativeTerminalMemoryReceipt {
     pub compressed_bytes: u64,
     /// Bytes held by Kitty images (not part of `resident_bytes`).
     pub image_bytes: u64,
-    /// The pane is hibernated (Tier-2): the GUI holds no terminal for it, so every byte count is
-    /// zero and its history lives only in the daemon. Omitted from the wire when false.
+    /// The pane is hibernated (Tier-2): the GUI holds no terminal for it, only the LZ4-compressed
+    /// scrollback it kept (counted in both `resident_bytes` and `compressed_bytes`, zero when it
+    /// kept none). Omitted from the wire when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hibernated: bool,
 }
 
 impl NativeTerminalMemoryReceipt {
-    /// What a hibernated pane holds in the GUI: nothing.
-    pub fn hibernated() -> Self {
+    /// What a hibernated pane holds in the GUI: its kept, compressed scrollback.
+    pub fn hibernated(kept_bytes: u64) -> Self {
         Self {
             compression_supported: false,
-            resident_bytes: 0,
-            compressed_bytes: 0,
+            resident_bytes: kept_bytes,
+            compressed_bytes: kept_bytes,
             image_bytes: 0,
             hibernated: true,
         }
@@ -1332,13 +1333,22 @@ async fn native_terminal_attach<R: Runtime>(
             session_id,
         )));
     }
-    let was_hibernated = state.clear_hibernated_session(&session_id).is_some();
+    // A failed cold reattach puts the record back below, so the pane is never left neither
+    // attached nor hibernated.
+    let hibernated = state.clear_hibernated_session(&session_id);
+    let was_hibernated = hibernated.is_some();
     if was_hibernated {
         state.reset_replay_settled(&session_id);
     }
     let after_sequence = if was_hibernated { None } else { after_sequence };
-    let is_new_reservation =
-        attach_tuple.is_some() && state.session_attempt_generation(&session_id).is_none();
+    // A hibernated pane that kept its scrollback gets its terminal back before the daemon is
+    // asked, so the attach requests only the output after the record's cursor. Any other cold
+    // pane with a binding reserves an empty VT, as before.
+    let resume = hibernated
+        .as_ref()
+        .filter(|record| record.scrollback.is_some());
+    let is_new_reservation = (attach_tuple.is_some() || resume.is_some())
+        && state.session_attempt_generation(&session_id).is_none();
     if is_new_reservation {
         // Reserve a resident VT before awaiting the daemon, so even the first two concurrent
         // attaches have a generation and binding against which their completions are checked.
@@ -1349,15 +1359,21 @@ async fn native_terminal_attach<R: Runtime>(
             height: 480.0,
             scale_factor: 1.0,
         });
-        state
-            .prepare_session_layout(
-                NativeTerminalBoundsRequest {
-                    session_id: session_id.clone(),
-                    bounds,
-                },
-                font_metrics_for_bounds(bounds),
-            )
-            .map_err(IpcError::from)?;
+        let request = NativeTerminalBoundsRequest {
+            session_id: session_id.clone(),
+            bounds,
+        };
+        let metrics = font_metrics_for_bounds(bounds);
+        let reserved = match resume {
+            Some(record) => state.prepare_hibernated_session_layout(request, metrics, record),
+            None => state.prepare_session_layout(request, metrics),
+        };
+        if let Err(error) = reserved {
+            if let Some(record) = hibernated {
+                state.restore_hibernated_session(record);
+            }
+            return Err(IpcError::from(error));
+        }
     }
 
     let initial_attach_tuple = attach_tuple.clone();
@@ -1478,6 +1494,9 @@ async fn native_terminal_attach<R: Runtime>(
         {
             crate::window_registry::release_owner(&rollback_app, &session_id);
         }
+    }
+    if let (Err(_), Some(record)) = (&result, hibernated) {
+        state.restore_hibernated_session(record);
     }
     result
 }
@@ -2066,13 +2085,16 @@ pub fn cursor_for_attached_native_terminal(
 }
 
 /// Memory usage of an attached native session's terminal. A hibernated pane holds no terminal in
-/// the GUI and reports so instead of failing as detached.
+/// the GUI and reports what it kept instead of failing as detached.
 pub fn memory_for_attached_native_terminal(
     state: &NativeTerminalSurfaceHostState,
     session_id: &str,
 ) -> Result<NativeTerminalMemoryReceipt, NativeTerminalError> {
-    if state.is_hibernated(session_id) {
-        return Ok(NativeTerminalMemoryReceipt::hibernated());
+    if let Some(record) = state.hibernated_record(session_id) {
+        let kept = record
+            .scrollback
+            .map_or(0, |scrollback| scrollback.compressed_bytes() as u64);
+        return Ok(NativeTerminalMemoryReceipt::hibernated(kept));
     }
     require_attached_surface(state, session_id)?;
     state.with_session_terminal(session_id, |term| Ok(term.memory_usage()?.into()))
@@ -2112,11 +2134,13 @@ pub fn search_attached_native_terminal(
     })
 }
 
-/// Search a native session's whole scrollback. A hibernated pane has no terminal in the GUI, so its
-/// history is read once from the daemon: a plain attach (the daemon keeps answering VT queries),
-/// fed into a throwaway terminal with PTY writes suppressed, searched, and dropped with the stream.
-/// The pane stays hibernated and no surface or attach tuple changes. Any other session must own an
-/// attached surface; a closed or unknown one fails with `SessionNotFound`.
+/// Search a native session's whole scrollback. A hibernated pane has no terminal in the GUI, so it
+/// is rebuilt in a throwaway terminal with PTY writes suppressed: from the scrollback the pane kept
+/// plus the daemon's output after it, or, without kept scrollback or once that tail is gone, from
+/// the daemon's whole history (a plain attach, so the daemon keeps answering VT queries). It is
+/// searched and dropped with the stream. The pane stays hibernated and no surface or attach tuple
+/// changes. Any other session must own an attached surface; a closed or unknown one fails with
+/// `SessionNotFound`.
 pub(crate) async fn search_native_terminal_session(
     state: &NativeTerminalSurfaceHostState,
     daemon_client: &DaemonClient,
@@ -2124,15 +2148,29 @@ pub(crate) async fn search_native_terminal_session(
     query: &str,
     case_sensitive: bool,
 ) -> Result<NativeTerminalSearchResult, IpcError> {
-    use crate::native_terminal::surface_host::terminal_from_attachment_history;
+    use crate::native_terminal::surface_host::{
+        terminal_from_attachment_history, terminal_from_hibernated_scrollback,
+    };
     let Some(record) = state.hibernated_record(session_id) else {
         return search_attached_native_terminal(state, session_id, query, case_sensitive)
             .map_err(IpcError::from);
     };
-    let attachment = daemon_client
-        .attach(&record.backend_session_id, None)
+    let mut seed = record.scrollback.clone();
+    let mut attachment = daemon_client
+        .attach(
+            &record.backend_session_id,
+            seed.as_ref().and(record.last_sequence),
+        )
         .await?;
-    // The answer carries the whole history; the live stream after it is not needed.
+    if seed.is_some() && (attachment.gap.is_some() || attachment.epoch != record.daemon_epoch) {
+        // The kept scrollback no longer continues into what the daemon has.
+        seed = None;
+        attachment.stream_task.abort();
+        attachment = daemon_client
+            .attach(&record.backend_session_id, None)
+            .await?;
+    }
+    // The answer carries the history; the live stream after it is not needed.
     attachment.stream_task.abort();
     drop(attachment.messages);
     let cols = attachment.pty_cols.unwrap_or(80);
@@ -2141,7 +2179,10 @@ pub(crate) async fn search_native_terminal_session(
     let segments = attachment.history_segments;
     let query = query.to_string();
     crate::ipc::run_blocking(move || {
-        let terminal = terminal_from_attachment_history(cols, rows, &history, &segments)?;
+        let terminal = match seed {
+            Some(seed) => terminal_from_hibernated_scrollback(&seed, &history, &segments)?,
+            None => terminal_from_attachment_history(cols, rows, &history, &segments)?,
+        };
         Ok(search_terminal_grid(&terminal, &query, case_sensitive)?)
     })
     .await
@@ -4948,6 +4989,7 @@ mod tests {
             daemon_epoch: 7,
             last_sequence: Some(3),
             hibernated_at: std::time::Instant::now(),
+            scrollback: None,
         }
     }
 
@@ -4956,7 +4998,7 @@ mod tests {
         let state = NativeTerminalSurfaceHostState::default();
         state.insert_hibernated_session_for_test(hibernated_record("hib", "hib"));
         let receipt = memory_for_attached_native_terminal(&state, "hib").unwrap();
-        assert_eq!(receipt, NativeTerminalMemoryReceipt::hibernated());
+        assert_eq!(receipt, NativeTerminalMemoryReceipt::hibernated(0));
         assert_eq!(
             serde_json::to_value(receipt).unwrap(),
             serde_json::json!({
@@ -4970,6 +5012,66 @@ mod tests {
             matches!(error, NativeTerminalError::SessionDetached(_)),
             "{error:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_cold_reattach_leaves_the_pane_hibernated() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("silent-daemon");
+        // Connections are queued and never answered, so every attach fails at its deadline.
+        let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(Arc::new(DaemonClient::new_with_socket(path)))
+            .manage(NativeTerminalSurfaceHostState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<NativeTerminalSurfaceHostState>();
+        let bound = crate::daemon::protocol::PaneAttachTuple {
+            backend_session_id: "hib-bound".into(),
+            incarnation: None,
+            daemon_epoch: "7".into(),
+            frontend_session_id: "hib-bound".into(),
+            pane_identity: "pane".into(),
+            binding_key: "binding".into(),
+            attempt_generation: 1,
+        };
+        // Unbound, and bound (which reserves a resident VT first and rolls it back on failure).
+        for (session_id, attach_tuple) in [("hib-plain", None), ("hib-bound", Some(bound))] {
+            let record = hibernated_record(session_id, session_id);
+            state.insert_hibernated_session_for_test(record.clone());
+
+            native_terminal_attach(
+                app.handle().clone(),
+                app.state::<Arc<DaemonClient>>(),
+                app.state::<NativeTerminalSurfaceHostState>(),
+                NativeTerminalAttachParams {
+                    session_id: session_id.into(),
+                    bounds: None,
+                    scale_factor: None,
+                    after_sequence: None,
+                    attach_tuple,
+                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(4),
+                },
+            )
+            .await
+            .expect_err("a daemon that never answers cannot attach");
+
+            assert_eq!(
+                state.hibernated_record(session_id),
+                Some(record),
+                "{session_id}"
+            );
+            assert!(!state.has_session(session_id), "{session_id}");
+        }
+
+        // A session that is live again keeps its terminal; a stale record is not put back.
+        state
+            .attach_test_session_for_liveness("hib-live", 1, None)
+            .unwrap();
+        assert!(!state.restore_hibernated_session(hibernated_record("hib-live", "hib-live")));
+        assert!(!state.is_hibernated("hib-live"));
+        state.teardown();
     }
 
     /// A fake daemon on a real socket: every connection is handshaken with `capabilities`, its one
@@ -5109,6 +5211,69 @@ mod tests {
             2,
             "a closed session never reaches the daemon"
         );
+        daemon.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_on_a_hibernated_pane_reads_the_kept_scrollback_and_the_daemon_tail() {
+        use crate::native_terminal::surface_host::HibernatedScrollback;
+        use crate::native_terminal::{NativeTerminal, TerminalEngine};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("hibernated-kept-search");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (seen, daemon) = spawn_fake_daemon(listener, Vec::new(), |request| {
+            // Only the output after the record's cursor is asked for.
+            assert!(
+                matches!(
+                    request,
+                    crate::daemon::DaemonRequest::Attach {
+                        session_id,
+                        after_sequence: Some(3),
+                        ..
+                    } if session_id == "backend-hib"
+                ),
+                "{request:?}"
+            );
+            vec![
+                serde_json::to_string(&crate::daemon::DaemonResponse::AttachOk {
+                    epoch: 7,
+                    session_id: "backend-hib".into(),
+                    start_sequence: Some(4),
+                    end_sequence: Some(4),
+                    gap: None,
+                    history: b"TAIL-MARKER\r\n".to_vec().into(),
+                    pty_cols: Some(80),
+                    pty_rows: Some(24),
+                    history_segments: Vec::new(),
+                    remote_generation: None,
+                    binary_output: false,
+                    vt_query_ownership: Default::default(),
+                })
+                .unwrap(),
+            ]
+        });
+        let client = DaemonClient::new_with_socket(path);
+        let state = NativeTerminalSurfaceHostState::default();
+        let mut terminal = NativeTerminal::new(80, 24).unwrap();
+        let kept: String = (0..300).map(|i| format!("kept line {i:04}\r\n")).collect();
+        terminal.feed(kept.as_bytes()).unwrap();
+        state.insert_hibernated_session_for_test(
+            crate::native_terminal::surface_host::HibernatedSessionRecord {
+                scrollback: HibernatedScrollback::capture(&terminal).map(Arc::new),
+                ..hibernated_record("front-hib", "backend-hib")
+            },
+        );
+
+        for query in ["kept line 0000", "kept line 0299", "TAIL-MARKER"] {
+            let found = search_native_terminal_session(&state, &client, "front-hib", query, true)
+                .await
+                .unwrap();
+            assert_eq!(found.total_matches, 1, "{query}: {found:?}");
+        }
+        assert!(state.is_hibernated("front-hib"));
+        assert!(!state.has_session("front-hib"));
+        assert_eq!(seen.lock().len(), 3);
         daemon.abort();
     }
 

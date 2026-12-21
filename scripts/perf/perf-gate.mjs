@@ -22,7 +22,12 @@
 //   prints L lines while shown), --gui-hidden-settle-s S (75), --gui-show-check (after the window,
 //   show tab 2 again; its first and last shown lines must each be found once by the pane search;
 //   its QA receipt's top-level `hibernatedCount` is recorded as result.hibernatedCount, null when
-//   the GUI does not report one).
+//   the GUI does not report one), --gui-stream-hidden-only (with --bytes-per-tick: the window
+//   streams into the hidden tabs only, recorded as params.guiStreamHiddenOnly). Hidden-tab load is
+//   --bytes-per-tick > 0 (output streamed into hidden panes through the window) or
+//   --gui-shown-output-lines >= 2000 (heavy scrollback in every hidden pane), e.g.
+//   `gui --sessions 24 --bytes-per-tick 4096 --gui-cycle-tabs --gui-shown-output-lines 5000
+//   --gui-stream-hidden-only --gui-show-check`.
 //   gui: --gui-hibernate-delay-s S (unset: the GUI's own default) is passed to the GUI child only,
 //   as FERRYX_HIDDEN_HIBERNATE_DELAY_SECS (an integer >= 0; 0 turns hibernation off). With
 //   --gui-cycle-tabs the hidden settle must outlast it by 15 s (HIBERNATE_SETTLE_BUFFER_S): a
@@ -95,8 +100,10 @@
 //   20 x 3 min, busy 50 x 3 min, gui 12 x 3 min): busy daemon footprintMiBP50 <= 75% of the
 //   baseline with cpuSecPerMiBOut and wakeupsPerSec not regressed; gui hibernatedCount > 0, the
 //   webview role measured (macOS: the macos-xpc exemption) and initialDesktopChunkBytes <= the
-//   baseline's; idle not regressed. A vacuous gui run (0 or no hibernated panes, no webview off
-//   macOS) is UNVERIFIED (exit 4), never a pass.
+//   baseline's; under hidden-tab load with a baseline (same params.guiShownOutputLines and
+//   guiStreamHiddenOnly, else exit 2) gui footprintMiBP50 <= 97% and gui cpuPctAvg or
+//   wakeupsPerSec <= 95% of the baseline's; idle not regressed. A vacuous gui run (0 or no
+//   hibernated panes, no webview off macOS) is UNVERIFIED (exit 4), never a pass.
 //
 // Exit codes: 0 pass; 1 regression or failed gate; 2 usage/guard/incomparable baseline; 3 a
 //   measured process exited mid-run; 4 unverified (a required metric is null, the output was not
@@ -258,6 +265,7 @@ export function parseGateArgs(argv, env = process.env) {
     guiPrefillLines: 0,
     guiShownOutputLines: 0,
     guiShowCheck: false,
+    guiStreamHiddenOnly: false,
     guiServeDist: null,
     guiHibernateDelayS: null,
     binGitSha: env.FERRYX_PERF_BIN_GIT_SHA ?? null,
@@ -299,6 +307,7 @@ export function parseGateArgs(argv, env = process.env) {
       case '--gui-hidden-settle-s': options.guiHiddenSettleS = number(take(++i, flag), flag, { min: 0 }); break;
       case '--gui-shown-output-lines': options.guiShownOutputLines = number(take(++i, flag), flag, { integer: true, min: 0 }); break;
       case '--gui-show-check': options.guiShowCheck = true; break;
+      case '--gui-stream-hidden-only': options.guiStreamHiddenOnly = true; break;
       case '--gui-hibernate-delay-s': {
         // Forwarded verbatim to the GUI, which reads whole seconds: digits only, so '', '1e2' or
         // '-1' never reach it as some other number.
@@ -351,6 +360,10 @@ export function parseGateArgs(argv, env = process.env) {
   }
   if (options.guiHibernateDelayS !== null && options.scenario !== 'gui') {
     throw new GuardError('--gui-hibernate-delay-s needs the gui scenario');
+  }
+  // Only --gui-cycle-tabs leaves hidden tabs (all but 0 and 1), and only a busy window streams.
+  if (options.guiStreamHiddenOnly && !(options.scenario === 'gui' && options.guiCycleTabs && options.bytesPerTick > 0 && options.sessions > 2)) {
+    throw new GuardError('--gui-stream-hidden-only needs gui --gui-cycle-tabs --bytes-per-tick > 0 and --sessions > 2');
   }
   // Sampling starts after the hidden settle; if hibernation has not fired by then, the window
   // measures panes that are merely hidden and hibernatedCount is 0.
@@ -1095,6 +1108,11 @@ async function main(argv = process.argv.slice(2)) {
         // Every PTY is opened by the daemon, so a run is always the keeper-off workload; a baseline
         // measured with the keeper running (`on`) is refused as incomparable.
         keeper: 'off',
+        // The hidden-tab load, as the run records it (only --gui-cycle-tabs prints shown lines).
+        ...(options.scenario === 'gui' ? {
+          guiShownOutputLines: options.guiCycleTabs ? options.guiShownOutputLines : 0,
+          guiStreamHiddenOnly: options.guiStreamHiddenOnly,
+        } : {}),
       },
     });
     if (mismatches.length > 0) {
@@ -1528,6 +1546,10 @@ async function main(argv = process.argv.slice(2)) {
     let sidecarKey = tunnelSidecarKey(sidecar);
     let sidecarWrites = 0;
     const ticks = Math.max(1, Math.round((options.minutes * 60_000) / options.sampleMs));
+    // --gui-stream-hidden-only: the window's output goes only to the tabs --gui-cycle-tabs left
+    // hidden, so the GUI's share of it is what its hidden panes cost.
+    const streamedSessionIds = options.guiStreamHiddenOnly ? sessionIds.slice(2) : sessionIds;
+    if (options.guiStreamHiddenOnly) result.params.guiStreamHiddenOnly = true;
     const startedAt = Date.now();
     let writeFailures = 0;
     let writesOk = 0;
@@ -1548,7 +1570,7 @@ async function main(argv = process.argv.slice(2)) {
       sidecarKey = key;
       // Output is produced between samples, so the last sample closes the measured window.
       if (tick < ticks && options.bytesPerTick > 0) {
-        for (const sessionId of sessionIds) {
+        for (const sessionId of streamedSessionIds) {
           if (await writeOutputCommand(data, sessionId, options.bytesPerTick)) writesOk += 1;
           else writeFailures += 1;
         }

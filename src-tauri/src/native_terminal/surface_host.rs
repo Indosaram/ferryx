@@ -305,6 +305,71 @@ pub struct HibernatedSessionRecord {
     pub daemon_epoch: u64,
     pub last_sequence: Option<u64>,
     pub hibernated_at: std::time::Instant,
+    /// The dropped terminal's screen and scrollback as of `last_sequence`, so a cold reattach
+    /// rebuilds the pane the user left and asks the daemon only for what came after. `None` (an
+    /// alternate screen, Kitty images, or a reattach that won the race) falls back to the daemon's
+    /// full replay, which keeps only its own shorter retained history.
+    pub scrollback: Option<Arc<HibernatedScrollback>>,
+}
+
+/// A hibernated terminal's reconstruction bytes ([`NativeTerminal::reconstruction_bytes`]),
+/// LZ4-compressed, with the size they rebuild at.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HibernatedScrollback {
+    cols: u16,
+    rows: u16,
+    compressed: Vec<u8>,
+}
+
+impl HibernatedScrollback {
+    /// `None` when the formatter cannot carry the terminal: an alternate screen (its primary
+    /// scrollback is not what the formatter emits) or Kitty images (text only). The daemon's
+    /// replay rebuilds those.
+    pub(crate) fn capture(terminal: &NativeTerminal) -> Option<Self> {
+        if terminal.is_alternate_screen().ok()? {
+            return None;
+        }
+        let usage = terminal.memory_usage().ok()?;
+        if usage.primary_image_bytes > 0 || usage.alternate_image_bytes > 0 {
+            return None;
+        }
+        let (cols, rows) = terminal.dimensions().ok()?;
+        let bytes = match terminal.reconstruction_bytes() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "hibernation scrollback capture failed; reattach replays from the daemon"
+                );
+                return None;
+            }
+        };
+        Some(Self {
+            cols,
+            rows,
+            compressed: lz4_flex::compress_prepend_size(&bytes),
+        })
+    }
+
+    /// Bytes the record holds in the GUI.
+    pub fn compressed_bytes(&self) -> usize {
+        self.compressed.len()
+    }
+
+    /// A terminal holding the captured screen and scrollback, with the preferences' scrollback
+    /// limit set before anything is fed. PTY writes stay suppressed and buffered ones are dropped:
+    /// the program already saw this output, so a query in it must not be answered again.
+    pub(crate) fn terminal(&self) -> Result<NativeTerminal, NativeTerminalError> {
+        let bytes = lz4_flex::decompress_size_prepended(&self.compressed).map_err(|error| {
+            NativeTerminalError::InvalidValue(format!("hibernated scrollback: {error}"))
+        })?;
+        let mut terminal = NativeTerminal::new(self.cols, self.rows)?;
+        let _ = terminal.set_scrollback_limit_lines(Some(cached_terminal_preferences().scrollback));
+        terminal.set_pty_writes_suppressed(true);
+        terminal.feed(&bytes)?;
+        terminal.discard_buffered_pty_writes();
+        Ok(terminal)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1312,7 +1377,9 @@ fn try_hibernate_session(
         daemon_epoch: session.daemon_epoch,
         last_sequence: session.last_sequence,
         hibernated_at: std::time::Instant::now(),
+        scrollback: None,
     };
+    let hibernated_at = record.hibernated_at;
 
     {
         let mut map = sessions.lock();
@@ -1340,9 +1407,24 @@ fn try_hibernate_session(
         .insert(session_id.to_string(), record);
     reset_replay_settled_in(replay_settlement, session_id);
 
-    drop(session);
-    drop(handle);
+    // The formatter pass and the VT teardown both run after the hosts lock is released: the
+    // main-thread render path takes it. The session is out of the map and its tasks are gone, so
+    // nothing else changes the terminal meanwhile.
     drop(hosts_guard);
+    if let Some(scrollback) = HibernatedScrollback::capture(&session.terminal) {
+        // A cold reattach that took the record in between already replayed from the daemon.
+        if let Some(record) = hibernated_sessions
+            .lock()
+            .get_mut(session_id)
+            .filter(|record| record.hibernated_at == hibernated_at)
+        {
+            record.scrollback = Some(Arc::new(scrollback));
+        }
+    }
+    drop(session);
+    // `handle` is the last reference to the session, so dropping it tears down the whole VT and its
+    // scrollback.
+    drop(handle);
 
     Some(NativeTerminalHibernatedPayload {
         session_id: session_id.to_string(),
@@ -1398,6 +1480,24 @@ impl NativeTerminalSurfaceHostState {
 
     pub fn clear_hibernated_session(&self, session_id: &str) -> Option<HibernatedSessionRecord> {
         self.hibernated_sessions.lock().remove(session_id)
+    }
+
+    /// Puts back the record a cold reattach took with [`Self::clear_hibernated_session`] when that
+    /// attach failed, so the pane stays hibernated (daemon bell relay, memory receipt, search
+    /// fallback) instead of being neither attached nor hibernated. A session that is live again
+    /// (a concurrent attach won) keeps its terminal and the record is dropped. Returns whether the
+    /// record was restored.
+    pub fn restore_hibernated_session(&self, record: HibernatedSessionRecord) -> bool {
+        // Checked and inserted under the sessions map lock, so an attach that registers the
+        // session cannot slip in between and end up live and hibernated at once.
+        let sessions = self.sessions.lock();
+        if sessions.contains_key(&record.session_id) {
+            return false;
+        }
+        self.hibernated_sessions
+            .lock()
+            .insert(record.session_id.clone(), record);
+        true
     }
 
     /// Relays a daemon-wide `SubscribeSessionBells` BEL to the pane of a hibernated session, the
@@ -4998,6 +5098,19 @@ pub(crate) fn terminal_from_attachment_history(
     Ok(terminal)
 }
 
+/// [`terminal_from_attachment_history`] for a hibernated pane that kept its scrollback: the kept
+/// screen and scrollback, then the daemon's output after the record's cursor.
+pub(crate) fn terminal_from_hibernated_scrollback(
+    scrollback: &HibernatedScrollback,
+    history: &[u8],
+    segments: &[HistorySegment],
+) -> Result<NativeTerminal, NativeTerminalError> {
+    let mut terminal = scrollback.terminal()?;
+    feed_attachment_history(&mut terminal, history, segments)?;
+    terminal.discard_buffered_pty_writes();
+    Ok(terminal)
+}
+
 fn feed_attachment_history(
     terminal: &mut NativeTerminal,
     history: &[u8],
@@ -5356,7 +5469,20 @@ impl NativeTerminalSurfaceHostState {
         request: NativeTerminalBoundsRequest,
         cell_metrics: CellMetrics,
     ) -> Result<SurfaceCompositionLayout, NativeTerminalError> {
-        self.prepare_session_layout_fenced(request, cell_metrics, None)
+        self.prepare_session_layout_fenced(request, cell_metrics, None, None)
+    }
+
+    /// [`Self::prepare_session_layout`] for a cold reattach of a hibernated pane: a pane that is
+    /// not live yet gets its terminal back from the record's captured scrollback, with the replay
+    /// cursor and epoch it was hibernated at, so the attach asks the daemon only for later output.
+    /// Without captured scrollback this is a plain reservation and the attach replays in full.
+    pub fn prepare_hibernated_session_layout(
+        &self,
+        request: NativeTerminalBoundsRequest,
+        cell_metrics: CellMetrics,
+        record: &HibernatedSessionRecord,
+    ) -> Result<SurfaceCompositionLayout, NativeTerminalError> {
+        self.prepare_session_layout_fenced(request, cell_metrics, None, Some(record))
     }
 
     fn prepare_session_layout_fenced(
@@ -5364,6 +5490,7 @@ impl NativeTerminalSurfaceHostState {
         request: NativeTerminalBoundsRequest,
         cell_metrics: CellMetrics,
         token: Option<&ReplayRequestToken>,
+        resume: Option<&HibernatedSessionRecord>,
     ) -> Result<SurfaceCompositionLayout, NativeTerminalError> {
         let layout = request.layout(cell_metrics)?;
         let mut sessions = self.sessions.lock();
@@ -5377,15 +5504,26 @@ impl NativeTerminalSurfaceHostState {
                 return Err(NativeTerminalError::SessionDetached(request.session_id));
             }
             None => {
-                let mut terminal = NativeTerminal::new(layout.cols, layout.rows)?;
                 let prefs = cached_terminal_preferences();
+                let seed = resume.and_then(|record| record.scrollback.as_deref());
+                let (mut terminal, last_sequence, daemon_epoch) = match (resume, seed) {
+                    (Some(record), Some(seed)) => {
+                        let terminal = seed.terminal()?;
+                        terminal.set_pty_writes_suppressed(false);
+                        (terminal, record.last_sequence, record.daemon_epoch)
+                    }
+                    _ => {
+                        let mut terminal = NativeTerminal::new(layout.cols, layout.rows)?;
+                        let _ = terminal.set_scrollback_limit_lines(Some(prefs.scrollback));
+                        (terminal, None, 0)
+                    }
+                };
                 if let Err(error) = terminal.apply_theme_preferences(&prefs.theme) {
                     tracing::warn!(
                         ?error,
                         "ghostty theme injection failed; using built-in palette"
                     );
                 }
-                let _ = terminal.set_scrollback_limit_lines(Some(prefs.scrollback));
                 let (update_sender, _) = tokio::sync::watch::channel(());
                 let render_coordinator = Arc::new(RenderScheduleCoordinator::new());
                 let handle = Arc::new(Mutex::new(NativeTerminalSession {
@@ -5400,8 +5538,8 @@ impl NativeTerminalSurfaceHostState {
                     pty_write_task: None,
                     is_remote: false,
                     remote_generation: None,
-                    last_sequence: None,
-                    daemon_epoch: 0,
+                    last_sequence,
+                    daemon_epoch,
                     pump_generation: 0,
                     active_attach_tuple: None,
                     attempt_generation: 0,
@@ -5585,6 +5723,7 @@ impl NativeTerminalSurfaceHostState {
                         },
                         metrics,
                         token.as_ref(),
+                        None,
                     )
                 });
             if let Err(error) = layout {
@@ -12736,6 +12875,99 @@ mod tests {
         let after = state.snapshot_for_session(session_id).unwrap().unwrap();
         assert_eq!(*resizes.lock(), vec![(before.cols, before.rows)]);
         assert_eq!(before, after);
+        state.teardown();
+    }
+
+    #[test]
+    fn hibernated_scrollback_rebuilds_every_row_of_the_dropped_terminal() {
+        let mut terminal = NativeTerminal::new(80, 24).unwrap();
+        terminal.set_scrollback_limit_lines(Some(50_000)).unwrap();
+        let output: String = (1..=6_000)
+            .map(|n| format!("kept line {n:05}\r\n"))
+            .collect();
+        terminal.feed(output.as_bytes()).unwrap();
+        terminal.feed(b"\x1b[1mprompt$ ").unwrap();
+
+        let scrollback = HibernatedScrollback::capture(&terminal).unwrap();
+        assert!(scrollback.compressed_bytes() < output.len());
+        let rebuilt = scrollback.terminal().unwrap();
+
+        let rows = terminal.scrollback_rows().unwrap() + 24;
+        assert!(rows > 6_000, "more rows than the daemon retains: {rows}");
+        assert_eq!(rebuilt.scrollback_rows().unwrap() + 24, rows);
+        let first_row = rebuilt.screen_row_text(0).unwrap();
+        assert!(first_row.starts_with("kept line 00001"), "{first_row:?}");
+        for row in 0..rows {
+            assert_eq!(
+                rebuilt.screen_row_text(row).unwrap(),
+                terminal.screen_row_text(row).unwrap(),
+                "row {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_alternate_screen_is_left_to_the_daemon_replay() {
+        let mut terminal = NativeTerminal::new(80, 24).unwrap();
+        terminal
+            .feed(b"primary\r\n\x1b[?1049hfull-screen app")
+            .unwrap();
+        assert_eq!(HibernatedScrollback::capture(&terminal), None);
+    }
+
+    #[test]
+    fn a_hibernated_reattach_reserves_the_kept_scrollback_and_its_cursor() {
+        let state = NativeTerminalSurfaceHostState::default();
+        let metrics = font_manager::derived_cell_metrics();
+        let request = |session_id: &str| NativeTerminalBoundsRequest {
+            session_id: session_id.into(),
+            bounds: LogicalBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 480.0,
+                scale_factor: 1.0,
+            },
+        };
+        let mut terminal = NativeTerminal::new(80, 24).unwrap();
+        terminal.feed(b"kept before hibernation\r\n").unwrap();
+        let record = |session_id: &str, scrollback| HibernatedSessionRecord {
+            session_id: session_id.into(),
+            backend_session_id: session_id.into(),
+            daemon_epoch: 9,
+            last_sequence: Some(42),
+            hibernated_at: std::time::Instant::now(),
+            scrollback,
+        };
+        let kept = HibernatedScrollback::capture(&terminal).map(Arc::new);
+        assert!(kept.is_some());
+
+        let resumed = record("resumed", kept);
+        state
+            .prepare_hibernated_session_layout(request("resumed"), metrics, &resumed)
+            .unwrap();
+        let token = state
+            .begin_replay_request_with_tuple("resumed", None)
+            .unwrap();
+        // The attach asks only for what the daemon produced after the kept grid.
+        assert_eq!((token.last_sequence, token.epoch), (Some(42), 9));
+        let first_row = state
+            .with_session_history("resumed", |terminal| terminal.screen_row_text(0))
+            .unwrap();
+        assert!(
+            first_row.starts_with("kept before hibernation"),
+            "{first_row:?}"
+        );
+
+        // Without kept scrollback the reservation is empty and the attach replays in full.
+        let replayed = record("replayed", None);
+        state
+            .prepare_hibernated_session_layout(request("replayed"), metrics, &replayed)
+            .unwrap();
+        let token = state
+            .begin_replay_request_with_tuple("replayed", None)
+            .unwrap();
+        assert_eq!((token.last_sequence, token.epoch), (None, 0));
         state.teardown();
     }
 
