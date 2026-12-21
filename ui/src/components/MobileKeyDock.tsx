@@ -398,10 +398,11 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   }
 
   const showNavigationRow = !compact || isExpanded;
-  const repeatKey = (action: string, ariaLabel: string, icon: React.ReactNode) => (
+  const repeatKey = (action: string, ariaLabel: string, icon: React.ReactNode, fluid = false) => (
     <KeyButton
       icon={icon}
       ariaLabel={ariaLabel}
+      fluid={fluid}
       onClick={(event) => {
         // A pointer press already sent the key; only keyboard activation (detail 0) sends here.
         if (event.detail === 0) triggerKey(action);
@@ -411,10 +412,11 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
     />
   );
 
-  const arrowKey = (action: ArrowAction, ariaLabel: string, icon: React.ReactNode) => (
+  const arrowKey = (action: ArrowAction, ariaLabel: string, icon: React.ReactNode, fluid = false) => (
     <KeyButton
       icon={icon}
       ariaLabel={ariaLabel}
+      fluid={fluid}
       title={`${ariaLabel} (swipe up for ${
         action === "left" ? "Home" : action === "right" ? "End" : action === "up" ? "Page Up" : "Page Down"
       })`}
@@ -518,24 +520,27 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
         </div>
       ) : null}
 
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 px-2 pt-1.5">
-        <KeyButton label="Esc" onClick={() => triggerKey("esc")} />
-        <KeyButton label="Tab" onClick={() => triggerKey("tab")} />
+      <div data-testid="mobile-key-dock-primary" className="flex flex-nowrap gap-1 px-1.5 pt-1.5">
+        <KeyButton label="Esc" fluid className="text-[11px]" onClick={() => triggerKey("esc")} />
+        <KeyButton label="Tab" fluid className="text-[11px]" onClick={() => triggerKey("tab")} />
         {(["ctrl", "alt", "shift"] as const).map((name) => (
           <ModifierButton
             key={name}
             label={name === "ctrl" ? "Ctrl" : name === "alt" ? "Alt" : "Shift"}
             state={modifiers[name]}
+            fluid
+            className="text-[11px]"
             onClick={() => toggleModifier(name)}
             onPress={() => startModifierLongPress(name)}
             onRelease={stopGestureTimers}
           />
         ))}
-        <KeyButton label="Ctrl-C" onClick={() => triggerKey("ctrl-c")} className="font-bold text-chat-danger" />
+        <KeyButton label="Ctrl-C" fluid onClick={() => triggerKey("ctrl-c")} className="font-bold text-[11px] text-chat-danger" />
         <KeyButton
           icon={<SlidersHorizontal className="size-4" aria-hidden="true" />}
           active={isExpanded}
           pressed={isExpanded}
+          fluid
           onClick={() => setIsExpanded(!isExpanded)}
           title="More keys"
           ariaLabel="More keys"
@@ -548,6 +553,8 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
             label="Line"
             active={inputMode === "line"}
             pressed={inputMode === "line"}
+            fluid
+            className="text-[11px]"
             title={inputMode === "line" ? "Line input: edit a whole line, then send it" : "Direct input: every key goes straight to the terminal"}
             testId="remote-terminal-input-mode-toggle"
             onClick={() => onInputModeChange(inputMode === "line" ? "direct" : "line")}
@@ -556,16 +563,17 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
       </div>
 
       {showNavigationRow ? (
-        <div data-testid="mobile-key-dock-navigation" className="grid grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 px-2 pt-1">
-          {arrowKey("left", "Left", <ArrowLeft className={ARROW_ICON} aria-hidden="true" />)}
-          {arrowKey("up", "Up", <ArrowUp className={ARROW_ICON} aria-hidden="true" />)}
-          {arrowKey("down", "Down", <ArrowDown className={ARROW_ICON} aria-hidden="true" />)}
-          {arrowKey("right", "Right", <ArrowRight className={ARROW_ICON} aria-hidden="true" />)}
-          {repeatKey("backspace", "Backspace", <Delete className={ARROW_ICON} aria-hidden="true" />)}
+        <div data-testid="mobile-key-dock-navigation" className="flex flex-nowrap gap-1 px-1.5 pt-1">
+          {arrowKey("left", "Left", <ArrowLeft className={ARROW_ICON} aria-hidden="true" />, true)}
+          {arrowKey("up", "Up", <ArrowUp className={ARROW_ICON} aria-hidden="true" />, true)}
+          {arrowKey("down", "Down", <ArrowDown className={ARROW_ICON} aria-hidden="true" />, true)}
+          {arrowKey("right", "Right", <ArrowRight className={ARROW_ICON} aria-hidden="true" />, true)}
+          {repeatKey("backspace", "Backspace", <Delete className={ARROW_ICON} aria-hidden="true" />, true)}
           <KeyButton
             icon={<CornerDownLeft className={ARROW_ICON} aria-hidden="true" />}
             ariaLabel="Enter"
             title="Enter"
+            fluid
             onClick={() => triggerKey("enter")}
           />
           <KeyButton
@@ -573,6 +581,7 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
             ariaLabel="Hide keyboard"
             title="Hide keyboard"
             testId="mobile-key-dock-hide-keyboard"
+            fluid
             onClick={hideKeyboard}
           />
         </div>
@@ -588,12 +597,16 @@ function ModifierButton({
   onClick,
   onPress,
   onRelease,
+  fluid,
+  className = "",
 }: {
   label: string;
   state: DockModifierState;
   onClick: () => void;
   onPress?: () => void;
   onRelease?: () => void;
+  fluid?: boolean;
+  className?: string;
 }) {
   return (
     <KeyButton
@@ -601,11 +614,12 @@ function ModifierButton({
       active={state !== "off"}
       pressed={state !== "off"}
       dataState={state}
+      fluid={fluid}
       onClick={onClick}
       onPress={onPress}
       onRelease={onRelease}
       title={state === "locked" ? `${label} locked` : state === "oneshot" ? `${label} for the next key` : "Tap for the next key, double-tap or hold to lock"}
-      className="font-semibold"
+      className={`font-semibold ${className}`}
       indicator={
         state === "locked" ? (
           <Lock data-testid="dock-modifier-locked" className="size-3" aria-hidden="true" />
@@ -632,6 +646,7 @@ function KeyButton({
   dataState,
   testId,
   indicator,
+  fluid = false,
 }: {
   label?: string;
   icon?: React.ReactNode;
@@ -650,6 +665,8 @@ function KeyButton({
   dataState?: string;
   testId?: string;
   indicator?: React.ReactNode;
+  /** Let flex rows size the button without forcing a 44px minimum width that wraps narrow viewports. */
+  fluid?: boolean;
 }) {
   return (
     <button
@@ -674,7 +691,9 @@ function KeyButton({
       aria-pressed={pressed}
       data-state={dataState}
       data-testid={testId}
-      className={`flex min-h-11 min-w-11 items-center justify-center gap-1 rounded border px-1 font-mono text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+      className={`flex min-h-11 items-center justify-center gap-0.5 whitespace-nowrap rounded border px-1 font-mono font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+        fluid ? "min-w-0 flex-auto" : "min-w-11 text-xs"
+      } ${
         active
           ? "border-chat-primary bg-chat-primary text-chat-primary-foreground"
           : "border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-surface-hover"
