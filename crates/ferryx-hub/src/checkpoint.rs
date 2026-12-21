@@ -694,8 +694,7 @@ fn profile_memory(profile: Option<&[u8]>) -> (Option<String>, Option<String>) {
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
-    let agent = text_at("/memory/agent")
-        .filter(|agent| agent != "auto");
+    let agent = text_at("/memory/agent").filter(|agent| agent != "auto");
     let enabled = value
         .as_ref()
         .and_then(|value| value.pointer("/memory/sync/enabled"))
