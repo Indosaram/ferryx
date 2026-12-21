@@ -1231,6 +1231,37 @@ mod tests {
         FrameId::new("transfer-alpha-001", seq, Some(0), roles, digest)
     }
 
+    fn record_all_expected_fd_roles(tx: &mut HandoverTransaction) {
+        let f0 = sample_frame(
+            0,
+            vec![
+                FdRole::canonical_listener(),
+                FdRole::legacy_daemon_lock(),
+                FdRole::persistent_daemon_lock(),
+            ],
+            "digest-f0",
+        );
+        tx.record_frame(f0).expect("frame 0 should succeed");
+
+        let f1 = sample_frame(1, vec![FdRole::pty_master("pty-sess-1")], "digest-f1");
+        tx.record_frame(f1).expect("frame 1 should succeed");
+
+        let f2 = sample_frame(
+            2,
+            vec![
+                FdRole::ssh_control_stdin("ssh-sess-2"),
+                FdRole::ssh_control_stdout("ssh-sess-2"),
+                FdRole::ssh_control_stderr("ssh-sess-2"),
+                FdRole::ssh_reader_stdin("ssh-sess-2"),
+                FdRole::ssh_reader_stdout("ssh-sess-2"),
+                FdRole::ssh_reader_stderr("ssh-sess-2"),
+            ],
+            "digest-f2",
+        );
+        tx.record_frame(f2).expect("frame 2 should succeed");
+        assert!(tx.are_all_expected_roles_received());
+    }
+
     #[test]
     fn test_happy_lifecycle_through_every_state() {
         // Initial state: Active
@@ -1256,8 +1287,16 @@ mod tests {
         assert_eq!(tx.state(), HandoverState::Transferring);
         assert!(tx.state().is_pre_commit());
 
-        // Send frames during Transferring
-        let f0 = sample_frame(0, vec![FdRole::canonical_listener()], "digest-f0");
+        // Send frames during Transferring covering all expected FD roles
+        let f0 = sample_frame(
+            0,
+            vec![
+                FdRole::canonical_listener(),
+                FdRole::legacy_daemon_lock(),
+                FdRole::persistent_daemon_lock(),
+            ],
+            "digest-f0",
+        );
         let out0 = tx.record_frame(f0).expect("frame 0 should succeed");
         assert!(!out0.is_duplicate());
         assert_eq!(out0.ack().frame_sequence, 0);
@@ -1267,6 +1306,22 @@ mod tests {
         let out1 = tx.record_frame(f1).expect("frame 1 should succeed");
         assert!(!out1.is_duplicate());
         assert_eq!(out1.ack().frame_sequence, 1);
+
+        let f2 = sample_frame(
+            2,
+            vec![
+                FdRole::ssh_control_stdin("ssh-sess-2"),
+                FdRole::ssh_control_stdout("ssh-sess-2"),
+                FdRole::ssh_control_stderr("ssh-sess-2"),
+                FdRole::ssh_reader_stdin("ssh-sess-2"),
+                FdRole::ssh_reader_stdout("ssh-sess-2"),
+                FdRole::ssh_reader_stderr("ssh-sess-2"),
+            ],
+            "digest-f2",
+        );
+        let out2 = tx.record_frame(f2).expect("frame 2 should succeed");
+        assert!(!out2.is_duplicate());
+        assert_eq!(out2.ack().frame_sequence, 2);
 
         // 4. Transferring -> CommitReady
         let nonce = "commit-nonce-xyz-777";
@@ -1280,7 +1335,7 @@ mod tests {
         let result = tx.commit(nonce).expect("commit should succeed");
         assert_eq!(tx.state(), HandoverState::Retired);
         assert_eq!(result.state, HandoverState::Retired);
-        assert_eq!(result.frames_received, 2);
+        assert_eq!(result.frames_received, 3);
         assert_eq!(result.sessions_count, 3);
         assert_eq!(result.manifest_digest, digest);
         assert_eq!(result.commit_nonce, Some(nonce.to_string()));
@@ -1301,12 +1356,12 @@ mod tests {
 
         for &from in &all_states {
             for &to in &all_states {
+                // Direct transition_to(Retired) is intentionally forbidden; callers must use commit(nonce).
                 let allowed = match (from, to) {
                     (HandoverState::Active, HandoverState::Preparing) => true,
                     (HandoverState::Preparing, HandoverState::Frozen) => true,
                     (HandoverState::Frozen, HandoverState::Transferring) => true,
                     (HandoverState::Transferring, HandoverState::CommitReady) => true,
-                    (HandoverState::CommitReady, HandoverState::Retired) => true,
                     // Rollbacks
                     (HandoverState::Preparing, HandoverState::Active) => true,
                     (HandoverState::Frozen, HandoverState::Active) => true,
@@ -1381,6 +1436,7 @@ mod tests {
         tx_ready.prepare().expect("prepare");
         tx_ready.freeze(None).expect("freeze");
         tx_ready.start_transfer().expect("transfer");
+        record_all_expected_fd_roles(&mut tx_ready);
         tx_ready.mark_commit_ready("nonce-1").expect("ready");
         assert_eq!(tx_ready.state(), HandoverState::CommitReady);
         tx_ready
@@ -1399,6 +1455,7 @@ mod tests {
         tx.prepare().unwrap();
         tx.freeze(None).unwrap();
         tx.start_transfer().unwrap();
+        record_all_expected_fd_roles(&mut tx);
         tx.mark_commit_ready("nonce-term").unwrap();
         tx.commit("nonce-term").unwrap();
         assert_eq!(tx.state(), HandoverState::Retired);
@@ -1445,6 +1502,7 @@ mod tests {
             .freeze(Some("digest-manifest".to_string()))
             .unwrap();
         stored_tx.start_transfer().unwrap();
+        record_all_expected_fd_roles(stored_tx);
         stored_tx.mark_commit_ready("nonce-idemp").unwrap();
         let expected_result = stored_tx.commit("nonce-idemp").unwrap();
 
@@ -1668,6 +1726,7 @@ mod tests {
         tx.prepare().unwrap();
         tx.freeze(None).unwrap();
         tx.start_transfer().unwrap();
+        record_all_expected_fd_roles(&mut tx);
 
         // Empty nonce rejected
         let empty_err = tx
@@ -1783,5 +1842,189 @@ mod tests {
                 deadline_unix_ms: 42
             })
         );
+    }
+
+    mod proptest_handover {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+
+        #[derive(Debug, Clone)]
+        enum TxOp {
+            Prepare,
+            Freeze(Option<u8>),
+            StartTransfer,
+            RecordFrame { seq_offset: i64, digest_tag: u8, role_idx: u8 },
+            MarkCommitReady(bool),
+            Commit(bool),
+            Rollback,
+        }
+
+        fn arb_tx_op() -> impl Strategy<Value = TxOp> {
+            prop_oneof![
+                Just(TxOp::Prepare),
+                any::<Option<u8>>().prop_map(TxOp::Freeze),
+                Just(TxOp::StartTransfer),
+                (-2i64..=3i64, 0u8..4u8, 0u8..3u8).prop_map(|(seq_offset, digest_tag, role_idx)| {
+                    TxOp::RecordFrame {
+                        seq_offset,
+                        digest_tag,
+                        role_idx,
+                    }
+                }),
+                any::<bool>().prop_map(TxOp::MarkCommitReady),
+                any::<bool>().prop_map(TxOp::Commit),
+                Just(TxOp::Rollback),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn proptest_handover_transaction_sequences(
+                ops in prop::collection::vec(arb_tx_op(), 1..80)
+            ) {
+                let mut tx = sample_transaction("req-proptest", "fp-proptest");
+                let mut model_state = HandoverState::Active;
+                let mut model_nonce: Option<String> = None;
+                let mut frames: BTreeMap<u64, FrameId> = BTreeMap::new();
+                let mut next_seq = 0u64;
+                let mut retired = false;
+
+                for op in ops {
+                    prop_assert_eq!(tx.state(), model_state);
+                    match op {
+                        TxOp::Prepare => {
+                            let res = tx.prepare();
+                            if model_state.can_transition_to(HandoverState::Preparing) {
+                                prop_assert!(res.is_ok());
+                                model_state = HandoverState::Preparing;
+                            } else {
+                                prop_assert!(res.is_err());
+                            }
+                        }
+                        TxOp::Freeze(tag) => {
+                            let digest = tag.map(|b| format!("sha-{b:02x}"));
+                            let res = tx.freeze(digest.clone());
+                            if model_state.can_transition_to(HandoverState::Frozen) {
+                                prop_assert!(res.is_ok());
+                                prop_assert_eq!(tx.manifest_digest(), digest.as_deref());
+                                model_state = HandoverState::Frozen;
+                            } else {
+                                prop_assert!(res.is_err());
+                            }
+                        }
+                        TxOp::StartTransfer => {
+                            let res = tx.start_transfer();
+                            if model_state.can_transition_to(HandoverState::Transferring) {
+                                prop_assert!(res.is_ok());
+                                model_state = HandoverState::Transferring;
+                            } else {
+                                prop_assert!(res.is_err());
+                            }
+                        }
+                        TxOp::RecordFrame { seq_offset, digest_tag, role_idx } => {
+                            let seq = if seq_offset < 0 {
+                                next_seq.saturating_sub(seq_offset.unsigned_abs())
+                            } else {
+                                next_seq.saturating_add(seq_offset as u64)
+                            };
+                            let roles = match role_idx % 3 {
+                                0 => vec![
+                                    FdRole::canonical_listener(),
+                                    FdRole::legacy_daemon_lock(),
+                                    FdRole::persistent_daemon_lock(),
+                                ],
+                                1 => vec![FdRole::pty_master("pty-sess-1")],
+                                _ => vec![
+                                    FdRole::ssh_control_stdin("ssh-sess-2"),
+                                    FdRole::ssh_control_stdout("ssh-sess-2"),
+                                    FdRole::ssh_control_stderr("ssh-sess-2"),
+                                    FdRole::ssh_reader_stdin("ssh-sess-2"),
+                                    FdRole::ssh_reader_stdout("ssh-sess-2"),
+                                    FdRole::ssh_reader_stderr("ssh-sess-2"),
+                                ],
+                            };
+                            let frame = sample_frame(seq, roles, &format!("d-{digest_tag}"));
+                            let res = tx.record_frame(frame.clone());
+                            if model_state != HandoverState::Transferring {
+                                prop_assert!(matches!(res, Err(HandoverError::InvalidState { .. })), "expected InvalidState, got {:?}", res);
+                            } else if let Some(existing) = frames.get(&seq) {
+                                if existing == &frame {
+                                    let out = res.expect("duplicate frame should replay ACK");
+                                    prop_assert!(out.is_duplicate());
+                                    prop_assert_eq!(out.ack().status, FrameAckStatus::DuplicateReplayed);
+                                } else {
+                                    prop_assert!(matches!(res, Err(HandoverError::FrameConflict { .. })), "expected FrameConflict, got {:?}", res);
+                                }
+                            } else if frames.is_empty() && next_seq == 0 && (seq == 0 || seq == 1) {
+                                let out = res.expect("initial frame 0 or 1 accepted");
+                                prop_assert!(!out.is_duplicate());
+                                frames.insert(seq, frame);
+                                next_seq = seq + 1;
+                            } else if seq == next_seq {
+                                let out = res.expect("in-order frame accepted");
+                                prop_assert!(!out.is_duplicate());
+                                frames.insert(seq, frame);
+                                next_seq = seq + 1;
+                            } else {
+                                prop_assert!(matches!(res, Err(HandoverError::FrameOutOfOrder { .. })), "expected FrameOutOfOrder, got {:?}", res);
+                            }
+                        }
+                        TxOp::MarkCommitReady(valid) => {
+                            let nonce = if valid {
+                                format!("nonce-{}", frames.len())
+                            } else {
+                                "  ".to_string()
+                            };
+                            let res = tx.mark_commit_ready(nonce.clone());
+                            if !model_state.can_transition_to(HandoverState::CommitReady) {
+                                prop_assert!(res.is_err());
+                            } else if !valid {
+                                prop_assert!(matches!(res, Err(HandoverError::EmptyCommitNonce)));
+                            } else {
+                                prop_assert!(res.is_ok());
+                                model_nonce = Some(nonce);
+                                model_state = HandoverState::CommitReady;
+                            }
+                        }
+                        TxOp::Commit(matching) => {
+                            let candidate = match (&model_nonce, matching) {
+                                (Some(n), true) => n.as_str(),
+                                _ => "invalid-nonce",
+                            };
+                            let res = tx.commit(candidate);
+                            if !model_state.can_transition_to(HandoverState::Retired) {
+                                prop_assert!(res.is_err());
+                            } else if model_nonce.as_deref() == Some(candidate) {
+                                let committed = res.expect("matching commit nonce should succeed");
+                                prop_assert_eq!(committed.state, HandoverState::Retired);
+                                prop_assert_eq!(committed.frames_received, frames.len());
+                                model_state = HandoverState::Retired;
+                                retired = true;
+                            } else {
+                                prop_assert!(res.is_err());
+                            }
+                        }
+                        TxOp::Rollback => {
+                            let res = tx.rollback("proptest rollback");
+                            if model_state == HandoverState::Retired {
+                                prop_assert!(matches!(res, Err(HandoverError::AlreadyCommitted)));
+                            } else if model_state == HandoverState::Active {
+                                prop_assert!(res.is_err());
+                            } else {
+                                prop_assert!(res.is_ok());
+                                model_state = HandoverState::Active;
+                            }
+                        }
+                    }
+
+                    if retired {
+                        prop_assert_eq!(tx.state(), HandoverState::Retired);
+                    }
+                    prop_assert_eq!(tx.frame_receipt_ledger().len(), frames.len());
+                    prop_assert_eq!(tx.frame_receipt_ledger().next_expected_sequence(), next_seq);
+                }
+            }
+        }
     }
 }

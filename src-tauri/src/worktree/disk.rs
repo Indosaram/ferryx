@@ -252,11 +252,16 @@ pub fn scan_path(
 /// Existing paths use the manager's canonical check; missing paths validate their
 /// nearest existing ancestor so a symlinked parent cannot escape the repository.
 fn allowed_listing_path(manager: &WorktreeManager, path: &Path) -> Result<PathBuf, IpcError> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|part| matches!(part, Component::ParentDir))
-    {
+    let valid = match path.to_str() {
+        Some(path_str) => ferryx_core::worktree_jail::validate_lexical_components(path_str).is_ok(),
+        None => {
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir))
+        }
+    };
+    if !valid {
         return Err(
             IpcError::new(IpcErrorCode::InvalidPath, "Invalid worktree listing path")
                 .with_details(json!({"path": path})),

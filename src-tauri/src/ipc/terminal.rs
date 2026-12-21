@@ -21,21 +21,12 @@ pub const TERMINAL_LIFECYCLE_EVENT: &str = "terminal_lifecycle";
 const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 const BATCH_MAX_BYTES: usize = 32 * 1024;
 const CWD_CACHE_TTL: Duration = Duration::from_millis(500);
-const TERMINAL_OUTPUT_FRAME_VERSION: u8 = 1;
-const TERMINAL_OUTPUT_FRAME_VERSION_V2: u8 = 2;
-const TERMINAL_OUTPUT_FRAME_FIXED_BYTES: usize = 20;
-const TERMINAL_OUTPUT_FRAME_HAS_SEQUENCE: u8 = 1 << 0;
-const TERMINAL_OUTPUT_FRAME_HAS_DAEMON_EPOCH: u8 = 1 << 1;
-const TERMINAL_OUTPUT_FRAME_HAS_GAP: u8 = 1 << 2;
-const TERMINAL_OUTPUT_FRAME_GAP_BYTES: usize = 32;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TerminalReplayGapFields {
-    pub requested_after_sequence: u64,
-    pub available_from_sequence: u64,
-    pub start_sequence: u64,
-    pub end_sequence: u64,
-}
+pub use ferryx_core::framing::{
+    encode_terminal_output_frame, TerminalReplayGapFields, TERMINAL_OUTPUT_FRAME_FIXED_BYTES,
+    TERMINAL_OUTPUT_FRAME_GAP_BYTES, TERMINAL_OUTPUT_FRAME_HAS_DAEMON_EPOCH,
+    TERMINAL_OUTPUT_FRAME_HAS_GAP, TERMINAL_OUTPUT_FRAME_HAS_SEQUENCE,
+    TERMINAL_OUTPUT_FRAME_VERSION, TERMINAL_OUTPUT_FRAME_VERSION_V2,
+};
 
 static CWD_CACHE: Mutex<Option<HashMap<String, (Instant, PathBuf)>>> = Mutex::new(None);
 #[cfg(feature = "desktop")]
@@ -922,56 +913,6 @@ impl From<TerminalSignalRequest> for TerminalSignal {
             TerminalSignalRequest::Continue => TerminalSignal::Continue,
         }
     }
-}
-
-fn encode_terminal_output_frame(
-    session_id: &str,
-    data: &[u8],
-    sequence: Option<u64>,
-    daemon_epoch: Option<u64>,
-    gap: Option<TerminalReplayGapFields>,
-) -> Option<Vec<u8>> {
-    let session_id = session_id.as_bytes();
-    let session_id_len = u16::try_from(session_id.len()).ok()?;
-    let mut flags = 0u8;
-    if sequence.is_some() {
-        flags |= TERMINAL_OUTPUT_FRAME_HAS_SEQUENCE;
-    }
-    if daemon_epoch.is_some() {
-        flags |= TERMINAL_OUTPUT_FRAME_HAS_DAEMON_EPOCH;
-    }
-    if gap.is_some() {
-        flags |= TERMINAL_OUTPUT_FRAME_HAS_GAP;
-    }
-
-    let version = if gap.is_some() {
-        TERMINAL_OUTPUT_FRAME_VERSION_V2
-    } else {
-        TERMINAL_OUTPUT_FRAME_VERSION
-    };
-    let gap_len = if gap.is_some() {
-        TERMINAL_OUTPUT_FRAME_GAP_BYTES
-    } else {
-        0
-    };
-
-    let mut frame = Vec::with_capacity(
-        TERMINAL_OUTPUT_FRAME_FIXED_BYTES + session_id.len() + gap_len + data.len(),
-    );
-    frame.push(version);
-    frame.push(flags);
-    frame.extend_from_slice(&session_id_len.to_le_bytes());
-    frame.extend_from_slice(&sequence.unwrap_or_default().to_le_bytes());
-    frame.extend_from_slice(&daemon_epoch.unwrap_or_default().to_le_bytes());
-    frame.extend_from_slice(session_id);
-    if let Some(gap) = gap {
-        frame.extend_from_slice(&gap.requested_after_sequence.to_le_bytes());
-        frame.extend_from_slice(&gap.available_from_sequence.to_le_bytes());
-        frame.extend_from_slice(&gap.start_sequence.to_le_bytes());
-        frame.extend_from_slice(&gap.end_sequence.to_le_bytes());
-    }
-    frame.extend_from_slice(data);
-    Some(frame)
 }
 
 #[cfg(feature = "desktop")]

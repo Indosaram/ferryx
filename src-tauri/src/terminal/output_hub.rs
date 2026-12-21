@@ -185,11 +185,7 @@ pub struct OutputChunk {
     pub replay_gap: Option<ReplayGap>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReplayGap {
-    pub requested_after_sequence: u64,
-    pub available_from_sequence: u64,
-}
+pub use ferryx_core::ring_buffer::ReplayGap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentSnapshot {
@@ -5325,5 +5321,168 @@ mod tests {
              is the ~4x blowup the compact encoding removes",
             legacy.len()
         );
+    }
+
+    #[test]
+    fn oversized_chunk_emits_replay_gap_when_ring_emptied() {
+        let mut buffer = BoundedBuffer::new(16);
+        let c1 = buffer.push(b"hi".to_vec()).expect("chunk 1");
+        assert_eq!(c1.sequence, 1);
+        let c2 = buffer.push(vec![b'x'; 32]).expect("oversized chunk 2");
+        assert_eq!(c2.sequence, 2);
+        assert!(buffer.chunks().is_empty());
+        assert_eq!(buffer.start_sequence(), None);
+        assert_eq!(buffer.next_sequence(), 3);
+
+        // Requesting strictly before the evicted oversized chunk must emit a ReplayGap.
+        let (hist0, _start0, _end0, gap0) = buffer.snapshot_after(Some(0));
+        assert!(hist0.is_empty());
+        assert_eq!(
+            gap0,
+            Some(ReplayGap {
+                requested_after_sequence: 0,
+                available_from_sequence: 3,
+            })
+        );
+
+        let (hist1, _start1, _end1, gap1) = buffer.snapshot_after(Some(1));
+        assert!(hist1.is_empty());
+        assert_eq!(
+            gap1,
+            Some(ReplayGap {
+                requested_after_sequence: 1,
+                available_from_sequence: 3,
+            })
+        );
+
+        // Requesting at the last published sequence is caught up (no gap).
+        let (hist2, _start2, _end2, gap2) = buffer.snapshot_after(Some(2));
+        assert!(hist2.is_empty());
+        assert_eq!(gap2, None);
+
+        // Same behavior through TerminalOutputHub::subscribe_with_sequence.
+        let hub = TerminalOutputHub::new(16);
+        let sid = "sess-oversized";
+        let _rx = hub.register_session(sid);
+        hub.publish(sid, b"hi".to_vec()).expect("chunk 1");
+        hub.publish(sid, vec![b'x'; 32]).expect("oversized chunk 2");
+        let att = hub
+            .subscribe_with_sequence(sid, Some(0))
+            .expect("subscribe succeeds");
+        assert_eq!(
+            att.snapshot.gap,
+            Some(ReplayGap {
+                requested_after_sequence: 0,
+                available_from_sequence: 3,
+            })
+        );
+        assert_eq!(hub.export_session_state(sid).unwrap().validate(), Ok(()));
+    }
+
+    mod proptest_output_hub {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone)]
+        enum HubOp {
+            Publish(Vec<u8>),
+            Resize { cols: u16, rows: u16 },
+            Subscribe(Option<u64>),
+        }
+
+        fn arb_hub_op() -> impl Strategy<Value = HubOp> {
+            prop_oneof![
+                // Allow chunks up to 140 bytes so oversized chunks (> capacity 32..128)
+                // that empty the ring are exercised directly.
+                prop::collection::vec(any::<u8>(), 1..=140).prop_map(HubOp::Publish),
+                (20u16..200u16, 10u16..80u16).prop_map(|(cols, rows)| HubOp::Resize { cols, rows }),
+                prop::option::of(0u64..80u64).prop_map(HubOp::Subscribe),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn proptest_output_hub_replay_gap_and_history(
+                // Exercise capacities smaller than max generated chunk length (140)
+                // so oversized-chunk eviction and ReplayGap emission are verified.
+                capacity in 32usize..128usize,
+                ops in prop::collection::vec(arb_hub_op(), 1..60)
+            ) {
+                let hub = TerminalOutputHub::new(capacity);
+                let sid = "sess-proptest";
+                let _rx = hub.register_session(sid);
+                hub.record_initial_size(sid, 80, 24);
+
+                let mut history: Vec<(u64, Vec<u8>)> = Vec::new();
+                let mut total_bytes_published = 0usize;
+
+                for op in ops {
+                    match op {
+                        HubOp::Publish(bytes) => {
+                            total_bytes_published += bytes.len();
+                            let chunk = hub.publish(sid, bytes.clone()).expect("non-empty chunk");
+                            if let Some((prev_seq, _)) = history.last() {
+                                prop_assert!(chunk.sequence > *prev_seq);
+                            }
+                            history.push((chunk.sequence, bytes));
+
+                            // Exported snapshot must always validate cleanly
+                            let exported = hub.export_session_state(sid).expect("session exists");
+                            prop_assert_eq!(exported.validate(), Ok(()));
+                        }
+                        HubOp::Resize { cols, rows } => {
+                            let seq = hub.record_resize(sid, cols, rows).expect("session exists");
+                            let next = hub.session_next_sequence(sid).expect("next seq");
+                            prop_assert!(seq < next);
+                        }
+                        HubOp::Subscribe(after_seq) => {
+                            let att = hub
+                                .subscribe_with_sequence(sid, after_seq)
+                                .expect("subscribe succeeds");
+                            let snap = att.snapshot;
+
+                            // History segments concatenate to exactly snapshot.history
+                            let seg_bytes: Vec<u8> = snap
+                                .history_segments
+                                .iter()
+                                .flat_map(|s| s.bytes.iter().copied())
+                                .collect();
+                            prop_assert_eq!(&seg_bytes, &snap.history);
+
+                            if let Some(ref gap) = snap.gap {
+                                prop_assert!(gap.requested_after_sequence < gap.available_from_sequence);
+                                if let Some(after) = after_seq {
+                                    prop_assert_eq!(gap.requested_after_sequence, after);
+                                }
+                            } else if let Some(after) = after_seq {
+                                // Without a ReplayGap, replayed history matches every chunk strictly after `after`
+                                let expected: Vec<u8> = history
+                                    .iter()
+                                    .filter(|(s, _)| *s > after)
+                                    .flat_map(|(_, b)| b.iter().copied())
+                                    .collect();
+                                prop_assert_eq!(&snap.history, &expected);
+                            } else if total_bytes_published <= capacity
+                                && history.iter().all(|(_, b)| {
+                                    b.iter().all(|&byte| {
+                                        (0x20..=0x7e).contains(&byte)
+                                            || matches!(byte, b'\n' | b'\r' | b'\t')
+                                    })
+                                })
+                            {
+                                // Full replay with no eviction matches entire published plain-text
+                                // history byte-for-byte (VT control/ESC sequences may be rewritten
+                                // by `retained` reconstruction).
+                                let expected: Vec<u8> = history
+                                    .iter()
+                                    .flat_map(|(_, b)| b.iter().copied())
+                                    .collect();
+                                prop_assert_eq!(&snap.history, &expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

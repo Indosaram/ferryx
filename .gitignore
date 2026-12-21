@@ -4,6 +4,7 @@ src-tauri/target/
 **/*.rs.bk
 Cargo.lock
 !/src-tauri/Cargo.lock
+!/crates/ferryx-core/Cargo.lock
 !/crates/ferryx-rd/Cargo.lock
 !/crates/ferryx-ptykeeper/Cargo.lock
 
@@ -86,3 +87,6 @@ keystore.properties
 .senpi/review/
 .senpi/html-pages/
 hostmux-check.sh
+
+# Cached verification tooling (TLC & CommunityModules JARs)
+.cache/

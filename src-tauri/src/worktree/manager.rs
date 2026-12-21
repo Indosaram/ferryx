@@ -491,6 +491,14 @@ impl WorktreeManager {
     }
 
     fn validate_path_components(&self, path: &Path) -> Result<(), WorktreeError> {
+        if let Some(path_str) = path.to_str() {
+            return ferryx_core::worktree_jail::validate_lexical_components(path_str).map_err(
+                |err| WorktreeError::InvalidPath {
+                    path: path.to_path_buf(),
+                    reason: err.to_string(),
+                },
+            );
+        }
         if !path.is_absolute() {
             return Err(WorktreeError::InvalidPath {
                 path: path.to_path_buf(),
@@ -528,7 +536,13 @@ impl WorktreeManager {
         original: &Path,
         canonical: PathBuf,
     ) -> Result<PathBuf, WorktreeError> {
-        if canonical == self.repo_root || canonical.starts_with(&self.repo_root) {
+        let inside = match (self.repo_root.to_str(), canonical.to_str()) {
+            (Some(root), Some(cand)) => {
+                ferryx_core::worktree_jail::is_within_root(root, cand).unwrap_or(false)
+            }
+            _ => canonical == self.repo_root || canonical.starts_with(&self.repo_root),
+        };
+        if inside {
             Ok(canonical)
         } else {
             Err(WorktreeError::PathOutsideWorkspace {
