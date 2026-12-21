@@ -231,6 +231,11 @@ fn main() {
                 ferryx_lib::run();
                 return;
             }
+            if is_demo_launch(&args) {
+                let _ = raised_limit;
+                ferryx_lib::run_with_options(ferryx_lib::GuiRunOptions { demo: true });
+                return;
+            }
             // The app binary only opens a window when launched bare. Anything else is a command
             // typed into a terminal: starting the whole app runtime there spawns SSH supervisors and
             // shells under that terminal and never returns it.
