@@ -123,7 +123,7 @@ Axes(t) ==
      read |-> t.read, ownership |-> t.ownership]
 
 Group == GroupOf(Axes(truth))
-Effective == EffectiveOf(Axes(truth), truth.settled, truth.snoozed)
+Effective == EffectiveOf(Axes(truth), FALSE, FALSE)
 
 FrameOf(t, stamp) ==
     [present |-> TRUE, stamp |-> stamp, group |-> GroupOf(Axes(t)), read |-> t.read = "read",
@@ -155,7 +155,7 @@ TypeOK ==
 Init ==
     /\ truth = [demand |-> "none", activity |-> "stopped", completion |-> "none", read |-> "read",
                 ownership |-> "owner", ep |-> 1, compl |-> "none", lastSeenEp |-> 0,
-                lease |-> "none", settled |-> FALSE, snoozed |-> FALSE]
+                lease |-> "none"]
     /\ clock = 0
     /\ inflight = {}
     /\ snap = NoFrame
@@ -165,21 +165,24 @@ Init ==
     /\ ghost = [uiReadEp |-> 0]
 
 \* The pane follows the agent at once; a new attention state starts a local episode.
+\* ("screen", "undef") and ("screen", "no") behave identically in every operator.
 SetLocal(state, seens) ==
     IF env.pane
-    THEN \E src \in {"agent", "screen"}, sn \in seens :
-            local' = [present |-> TRUE, source |-> src, state |-> state, seen |-> sn, ep |-> 0,
+    THEN \E pair \in ({"screen"} \X {"no"}) \cup ({"agent"} \X seens) :
+            local' = [present |-> TRUE, source |-> pair[1], state |-> state, seen |-> pair[2], ep |-> 0,
                       sinceEp |-> IF state \in {"waiting", "done"}
                                   THEN (IF local.present /\ local.state = state THEN local.sinceEp
                                         ELSE truth'.ep)
-                                  ELSE local.sinceEp]
+                                  ELSE 0]
     ELSE UNCHANGED local
+
+LiveLease == IF env.host = "paired" THEN "none" ELSE "live"
 
 \* A turn runs or renews its lease; a reported completion stays until the next episode.
 AgentWorks ==
     /\ truth.demand = "none"
-    /\ ~(truth.activity = "working" /\ truth.lease = "live")
-    /\ truth' = [truth EXCEPT !.activity = "working", !.lease = "live"]
+    /\ ~(truth.activity = "working" /\ (truth.lease = "live" \/ env.host = "paired"))
+    /\ truth' = [truth EXCEPT !.activity = "working", !.lease = LiveLease]
     /\ SetLocal("working", {"undef", "no"})
     /\ UNCHANGED <<clock, inflight, snap, acked, env, ghost>>
 
@@ -192,19 +195,19 @@ AgentCompletes ==
     /\ truth.ep < MaxEpisode
     /\ truth.demand = "none"
     /\ truth' = [truth EXCEPT !.ep = @ + 1, !.activity = "stopped", !.completion = "reported",
-                              !.read = "unread", !.compl = "unseen", !.lease = "none",
-                              !.settled = FALSE, !.snoozed = FALSE]
+                              !.read = "unread", !.compl = "unseen", !.lease = "none"]
     /\ SetLocal("done", {"undef", "no"})
-    /\ UNCHANGED <<clock, inflight, snap, acked, env, ghost>>
+    /\ ghost' = [uiReadEp |-> 0]
+    /\ UNCHANGED <<clock, inflight, snap, acked, env>>
 
 AgentAsks ==
     /\ truth.ep < MaxEpisode
     /\ truth.demand = "none"
     /\ truth' = [truth EXCEPT !.ep = @ + 1, !.demand = "question", !.activity = "stopped",
-                              !.read = "unread", !.lease = "live", !.settled = FALSE,
-                              !.snoozed = FALSE]
+                              !.read = "unread", !.lease = LiveLease]
     /\ SetLocal("waiting", {"undef", "no"})
-    /\ UNCHANGED <<clock, inflight, snap, acked, env, ghost>>
+    /\ ghost' = [uiReadEp |-> 0]
+    /\ UNCHANGED <<clock, inflight, snap, acked, env>>
 
 ReadTruth(t) == [t EXCEPT !.read = "read", !.lastSeenEp = t.ep,
                           !.compl = IF @ = "unseen" THEN "seen" ELSE @]
@@ -226,15 +229,9 @@ UserReadsElsewhere ==
 
 UserAnswers ==
     /\ truth.demand # "none"
-    /\ truth' = [truth EXCEPT !.demand = "none", !.activity = "working", !.lease = "live"]
+    /\ truth' = [truth EXCEPT !.demand = "none", !.activity = "working", !.lease = LiveLease]
     /\ SetLocal("working", {"undef", "no"})
     /\ UNCHANGED <<clock, inflight, snap, acked, env, ghost>>
-
-Triage ==
-    /\ \E settled, snoozed \in BOOLEAN :
-         /\ <<settled, snoozed>> # <<truth.settled, truth.snoozed>>
-         /\ truth' = [truth EXCEPT !.settled = settled, !.snoozed = snoozed]
-    /\ UNCHANGED <<clock, inflight, snap, local, acked, env, ghost>>
 
 Ownership ==
     /\ truth' = [truth EXCEPT !.ownership = IF @ = "owner" THEN "supervisor" ELSE "owner"]
@@ -242,6 +239,7 @@ Ownership ==
 
 \* Time passes a lease the daemon holds; the frames already out carry their own deadline.
 LeaseExpires ==
+    /\ env.host = "local"
     /\ truth.lease = "live"
     /\ truth' = [truth EXCEPT !.lease = "expired"]
     /\ UNCHANGED <<clock, inflight, snap, local, acked, env, ghost>>
@@ -284,7 +282,7 @@ HostReconnect ==
 
 Next ==
     \/ AgentWorks \/ AgentIdles \/ AgentCompletes \/ AgentAsks
-    \/ UserReadsHere \/ UserReadsElsewhere \/ UserAnswers \/ Triage \/ Ownership
+    \/ UserReadsHere \/ UserReadsElsewhere \/ UserAnswers \/ Ownership
     \/ LeaseExpires \/ FrameLeaseExpires
     \/ Publish \/ Deliver \/ HostLoss \/ HostReconnect
 
@@ -316,12 +314,16 @@ LocalWorkBeatsOldSeen ==
 
 SupervisorOwnedNeverNeedsYou == truth.ownership = "supervisor" => Group \in {"working", "seen"}
 
-DemandWakes == truth.demand # "none" => Effective = "needsYou"
+DemandWakes ==
+    \A settled, snoozed \in BOOLEAN :
+        truth.demand # "none" => EffectiveOf(Axes(truth), settled, snoozed) = "needsYou"
 
 \* Triage hides only an unread completion, and only while settled or snoozed.
 TriageHidesOnlyUnread ==
-    truth.demand = "none" =>
-        Effective = IF Group = "unread" /\ (truth.settled \/ truth.snoozed) THEN "seen" ELSE Group
+    \A settled, snoozed \in BOOLEAN :
+        truth.demand = "none" =>
+            EffectiveOf(Axes(truth), settled, snoozed) =
+                IF Group = "unread" /\ (settled \/ snoozed) THEN "seen" ELSE Group
 
 \* A running turn of an owner's session is working whatever its last completion.
 RunningTurnIsWorking ==
