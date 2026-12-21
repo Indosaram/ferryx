@@ -9,8 +9,9 @@ use ferryx_core::handover::{
     HandoverTransaction, SessionInventoryEntry,
 };
 use ferryx_core::protocol_kernels::{
-    resolve_agent_state_origin_transition, resolve_legacy_baseline_transition, AgentStateOrigin,
-    AgentStateTransitionDecision, EpochFenceError, RemoteDesktopLock,
+    resolve_agent_state, sanitize_activity_state, AgentActivity, AgentBlockedKind,
+    AgentOutcome, AgentStateEffect, AgentStateInput, AgentStateOrigin, AgentStateWord,
+    EpochFenceError, ProgramReport, ProgramReportState, RemoteDesktopLock,
     SessionLifecycleRegistryKernel, SessionProcessState,
 };
 use ferryx_core::ring_buffer::{
@@ -526,7 +527,7 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// 5. SessionLifecycleRegistryKernel, AgentStateOrigin, RemoteDesktopLock
+// 5. SessionLifecycleRegistryKernel, AgentState kernel, RemoteDesktopLock
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -562,8 +563,102 @@ fn arb_origin() -> impl Strategy<Value = AgentStateOrigin> {
         Just(AgentStateOrigin::Agent),
         Just(AgentStateOrigin::ProcessReleased),
         Just(AgentStateOrigin::ProcessObserved),
+        Just(AgentStateOrigin::ProcessDiscovered),
         Just(AgentStateOrigin::ManualReset),
+        Just(AgentStateOrigin::Protocol),
     ]
+}
+
+fn arb_kind() -> impl Strategy<Value = Option<AgentBlockedKind>> {
+    prop_oneof![
+        Just(None),
+        Just(Some(AgentBlockedKind::Permission)),
+        Just(Some(AgentBlockedKind::Question)),
+        Just(Some(AgentBlockedKind::Auth)),
+    ]
+}
+
+/// A frame another well-formed producer could publish: an outcome only on `idle`, a kind only on
+/// `blocked`, and a release or manual reset always `idle`.
+fn arb_frame() -> impl Strategy<Value = AgentActivity> {
+    (
+        arb_origin(),
+        prop_oneof![
+            Just(AgentStateWord::Working),
+            Just(AgentStateWord::Blocked),
+            Just(AgentStateWord::Idle)
+        ],
+        prop_oneof![
+            Just(None),
+            Just(Some(AgentOutcome::Done)),
+            Just(Some(AgentOutcome::Error))
+        ],
+        arb_kind(),
+    )
+        .prop_map(|(origin, word, outcome, kind)| {
+            let word = if matches!(
+                origin,
+                AgentStateOrigin::ProcessReleased | AgentStateOrigin::ManualReset
+            ) {
+                AgentStateWord::Idle
+            } else {
+                word
+            };
+            AgentActivity {
+                word: word.as_str().to_string(),
+                origin,
+                outcome: outcome.filter(|_| word == AgentStateWord::Idle),
+                kind: kind.filter(|_| word == AgentStateWord::Blocked),
+            }
+        })
+}
+
+fn arb_agent_state_step() -> impl Strategy<Value = (AgentStateInput, AgentActivity)> {
+    let report_state = prop_oneof![
+        Just(ProgramReportState::Working),
+        Just(ProgramReportState::Blocked),
+        Just(ProgramReportState::Done),
+        Just(ProgramReportState::Error),
+        Just(ProgramReportState::Idle),
+    ];
+    let input = prop_oneof![
+        Just(AgentStateInput::Report),
+        (any::<bool>(), any::<bool>()).prop_map(|(is_snapshot, unchanged)| {
+            AgentStateInput::Legacy {
+                is_snapshot,
+                unchanged,
+            }
+        }),
+        prop::option::of((report_state, arb_kind()))
+            .prop_map(|report| AgentStateInput::Protocol(
+                report.map(|(state, kind)| ProgramReport { state, kind })
+            )),
+        Just(AgentStateInput::ManualReset),
+        Just(AgentStateInput::RemoteRelease),
+        Just(AgentStateInput::ForegroundRelease),
+        (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
+            |(sighted, other_agent, replaced)| AgentStateInput::ForegroundObserved {
+                sighted,
+                other_agent: sighted && other_agent,
+                replaced: sighted && other_agent && replaced,
+            }
+        ),
+        any::<bool>().prop_map(|holds_live_provider| AgentStateInput::Discovered {
+            holds_live_provider
+        }),
+    ];
+    (input, arb_frame())
+}
+
+fn well_formed(activity: &AgentActivity) -> bool {
+    let word = AgentStateWord::admit(&activity.word);
+    word.is_some()
+        && (activity.outcome.is_none() || word == Some(AgentStateWord::Idle))
+        && (activity.kind.is_none() || word == Some(AgentStateWord::Blocked))
+        && (!matches!(
+            activity.origin,
+            AgentStateOrigin::ProcessReleased | AgentStateOrigin::ManualReset
+        ) || word == Some(AgentStateWord::Idle))
 }
 
 #[derive(Debug, Clone)]
@@ -678,37 +773,94 @@ proptest! {
     }
 
     #[test]
-    fn proptest_agent_state_origin_precedence(
-        ops in prop::collection::vec((arb_origin(), any::<bool>()), 1..60)
+    fn proptest_agent_state_precedence(
+        steps in prop::collection::vec(arb_agent_state_step(), 1..60),
+        raw in "[ A-Za-z]{0,10}"
     ) {
-        let mut current: Option<AgentStateOrigin> = None;
-
-        for (origin, is_legacy) in ops {
-            if is_legacy {
-                let decision = resolve_legacy_baseline_transition(current.is_some(), origin);
-                if current.is_some() {
-                    prop_assert_eq!(decision, AgentStateTransitionDecision::Ignore);
-                } else {
-                    prop_assert_eq!(decision, AgentStateTransitionDecision::Accept(origin));
-                    current = Some(origin);
+        let mut retained: Option<AgentActivity> = None;
+        for (input, frame) in steps {
+            // The calling contracts the daemon keeps: an unchanged legacy frame equals the
+            // retained one, a replacing sighting follows a release, a live provider needs a state.
+            let input = match input {
+                AgentStateInput::Legacy { is_snapshot, unchanged } => AgentStateInput::Legacy {
+                    is_snapshot,
+                    unchanged: unchanged && retained.as_ref() == Some(&frame),
+                },
+                AgentStateInput::ForegroundObserved { sighted, other_agent, replaced } => {
+                    AgentStateInput::ForegroundObserved {
+                        sighted,
+                        other_agent,
+                        replaced: replaced
+                            && retained.as_ref().is_some_and(|previous| {
+                                previous.origin == AgentStateOrigin::ProcessReleased
+                            }),
+                    }
                 }
-            } else {
-                let decision = resolve_agent_state_origin_transition(current, origin);
-                match origin {
-                    AgentStateOrigin::ProcessObserved => {
-                        if current == Some(AgentStateOrigin::ProcessReleased) {
-                            prop_assert_eq!(decision, AgentStateTransitionDecision::Accept(origin));
-                            current = Some(origin);
-                        } else {
-                            prop_assert_eq!(decision, AgentStateTransitionDecision::Ignore);
+                AgentStateInput::Discovered { holds_live_provider } => AgentStateInput::Discovered {
+                    holds_live_provider: holds_live_provider && retained.is_some(),
+                },
+                other => other,
+            };
+            let incoming = match input {
+                AgentStateInput::Discovered { .. } => AgentActivity {
+                    word: "idle".to_string(),
+                    origin: AgentStateOrigin::ProcessDiscovered,
+                    outcome: None,
+                    kind: None,
+                },
+                _ => frame,
+            };
+            let previous = retained.clone();
+            let effect = resolve_agent_state(previous.as_ref(), input);
+            let next = effect.apply(previous.as_ref(), Some(&incoming));
+            if effect == AgentStateEffect::Ignore {
+                prop_assert_eq!(&next, &previous);
+            }
+            if let Some(after) = next.as_ref() {
+                prop_assert!(well_formed(after), "{after:?} after {input:?}");
+            }
+            let authoritative = previous.as_ref().is_some_and(|previous| {
+                matches!(previous.origin, AgentStateOrigin::Agent | AgentStateOrigin::ManualReset)
+            });
+            match input {
+                AgentStateInput::Protocol(_)
+                    if previous.as_ref().is_some_and(|p| p.origin == AgentStateOrigin::Agent) =>
+                {
+                    prop_assert_eq!(&next, &previous);
+                }
+                AgentStateInput::ForegroundObserved { other_agent: false, .. } if authoritative => {
+                    prop_assert_eq!(&next, &previous);
+                }
+                AgentStateInput::Discovered { .. } => {
+                    let after = next.as_ref().expect("discovery leaves a state");
+                    prop_assert!(after.origin == incoming.origin
+                        || previous.as_ref().is_some_and(|p| p.origin == after.origin)
+                        || !after.origin.claims_activity());
+                    if let Some(previous) = previous.as_ref() {
+                        prop_assert_eq!(&after.word, &previous.word);
+                        prop_assert_eq!(after.outcome, previous.outcome);
+                        prop_assert_eq!(after.kind, previous.kind);
+                        if authoritative {
+                            prop_assert_eq!(after.origin, previous.origin);
                         }
                     }
-                    canonical => {
-                        prop_assert_eq!(decision, AgentStateTransitionDecision::Accept(canonical));
-                        current = Some(canonical);
-                    }
                 }
+                _ => {}
             }
+            let became_working = next.as_ref().is_some_and(|after| after.word == "working")
+                && !previous.as_ref().is_some_and(|before| before.word == "working");
+            if became_working {
+                prop_assert!(matches!(
+                    input,
+                    AgentStateInput::Report
+                        | AgentStateInput::Legacy { .. }
+                        | AgentStateInput::Protocol(_)
+                ));
+            }
+            retained = next;
+        }
+        if let Some(presented) = sanitize_activity_state(&raw) {
+            prop_assert!(["working", "waiting", "done"].contains(&presented));
         }
     }
 

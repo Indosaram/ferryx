@@ -7053,9 +7053,7 @@ impl DaemonServer {
 
     /// Rejects states the UI cannot render and drops a provider session the agent cannot resume.
     fn admit_agent_state_report(report: AgentStateReport) -> Option<AgentStateIngressReport> {
-        if !matches!(report.state.as_str(), "working" | "blocked" | "idle") {
-            return None;
-        }
+        ferryx_core::protocol_kernels::AgentStateWord::admit(&report.state)?;
         let provider_session = report.provider_session.filter(|provider| {
             report.agent.as_deref().is_some_and(|agent| {
                 crate::terminal::shell::resolve_agent_resume_plan(agent, provider).is_ok()
@@ -19820,6 +19818,85 @@ mod tests {
         assert_eq!(snapshot["sessionId"], session_id);
         assert_eq!(snapshot["state"], "working");
         assert_eq!(snapshot["isSnapshot"], true);
+    }
+
+    /// Agent reports through the real ingress (`resolve_agent_state_report`, then the hub) mixed
+    /// with the daemon's own releases and sightings, recorded for `specs/AgentStateTrace.tla`.
+    #[tokio::test]
+    async fn trace_export_agent_state_ingress() {
+        use ferryx_core::protocol_kernels::{agent_state_trace_record, AgentStateInput as Input};
+        const ID: &str = "trace-ingress";
+
+        let server = Arc::new(DaemonServer::new());
+        let states = Arc::clone(&server.agent_states);
+        let sessions = server.session_service.clone();
+        let epoch = crate::scoped_contracts::Epoch(server.epoch);
+        let mut lines = Vec::new();
+        let record = |lines: &mut Vec<String>, input: Input, incoming: Option<&AgentState>| {
+            let after = states.current(ID).map(|state| state.activity());
+            lines.push(agent_state_trace_record(
+                lines.len() as u64 + 1,
+                input,
+                incoming.map(AgentState::activity).as_ref(),
+                None,
+                after.as_ref(),
+            ));
+        };
+
+        assert_eq!(
+            DaemonServer::parse_agent_state_report(&format!(
+                r#"{{"type":"agentState","sessionId":"{ID}","state":"Working","agent":"omo"}}"#
+            )),
+            None,
+            "a state word outside the whitelist is never admitted"
+        );
+        for (word, release) in [("working", true), ("blocked", false), ("idle", false)] {
+            let report = DaemonServer::parse_agent_state_report(&format!(
+                r#"{{"type":"agentState","sessionId":"{ID}","state":"{word}","agent":"omo"}}"#
+            ))
+            .expect("an admitted report");
+            let (_, resolved) = server
+                .resolve_agent_state_report(
+                    &sessions,
+                    epoch,
+                    report.clone(),
+                    crate::daemon::protocol::AgentStateOrigin::Agent,
+                    None,
+                )
+                .await
+                .expect("a local pane's report resolves");
+            server
+                .ingest_agent_state_report(&states, &sessions, epoch, report, None)
+                .await;
+            record(&mut lines, Input::Report, Some(&resolved));
+            assert_eq!(states.current(ID).as_ref(), Some(&resolved));
+            if release {
+                states.release_foreground(ID);
+                record(&mut lines, Input::ForegroundRelease, None);
+                states.observe_foreground_agent(ID, Some("omo"), false);
+                let observed = Input::ForegroundObserved {
+                    sighted: true,
+                    other_agent: false,
+                    replaced: false,
+                };
+                record(&mut lines, observed, None);
+            }
+        }
+        states.release_manual(ID);
+        record(&mut lines, Input::ManualReset, None);
+
+        let current = states.current(ID).expect("retained state");
+        assert_eq!(
+            current.origin,
+            crate::daemon::protocol::AgentStateOrigin::ManualReset
+        );
+        let dir = std::env::var_os("FERRYX_TRACE_OUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ferryx-t5-traces"));
+        std::fs::create_dir_all(&dir).expect("create trace output dir");
+        let mut content = lines.join("\n");
+        content.push('\n');
+        std::fs::write(dir.join("agent_state.ingress.ndjson"), content).expect("write trace");
     }
 
     #[test]
