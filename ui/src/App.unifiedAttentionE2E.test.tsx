@@ -904,7 +904,8 @@ describe("App unified attention E2E", () => {
     // 4. Prompt resolved -> completion (unread + completedAtMs + episodeId) -> Sidebar shows "done",
     // Inbox renders card, all 3 badges match, and 2s banner grace is respected via fake timers.
     native.dispatchNotification.mockClear();
-    const completedAt = Date.now();
+    // The daemon stamps every read uniquely; the completion is read after the prompt frame.
+    const completedAt = promptSession.updatedAtMs + 1;
     const doneSession = makeFleetSession({
       ...promptSession,
       state: "idle",

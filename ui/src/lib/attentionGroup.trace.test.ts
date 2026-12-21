@@ -188,7 +188,8 @@ function runScenario(): Record<string, unknown>[] {
       step: index + 1, kind: "ui",
       truthEp: step.truthEpisode, truthRead: step.truthRead ? "read" : "unread",
       ackedTruth: isEpisodeOptimisticallyAcked(ref, `ep-${step.truthEpisode}`),
-      stamp: step.frame?.stamp ?? 0, heldStamp,
+      // TLC integers are 32-bit: stamps travel as offsets from T0.
+      stamp: step.frame ? step.frame.stamp - T0 : 0, heldStamp: heldStamp ? heldStamp - T0 : 0,
       snapPresent: raw !== undefined,
       ...ax,
       group: groupOfAxes(ax),
@@ -233,8 +234,8 @@ describe("attention group trace", () => {
     const lines = runScenario();
     const ui = lines.filter((line) => line.kind === "ui");
     // The late frame and the repeated stamp were both dropped.
-    expect(ui[6]).toMatchObject({ stamp: at(9) + 500, heldStamp: at(10) });
-    expect(ui[7]).toMatchObject({ stamp: at(10), heldStamp: at(10) });
+    expect(ui[6]).toMatchObject({ stamp: 9_500, heldStamp: 10_000 });
+    expect(ui[7]).toMatchObject({ stamp: 10_000, heldStamp: 10_000 });
     for (const line of lines.filter((row) => row.stale === true)) {
       expect(line).toMatchObject({ sumWorking: 0, sumWaiting: 0 });
     }

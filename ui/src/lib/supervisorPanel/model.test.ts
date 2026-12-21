@@ -538,7 +538,11 @@ describe("supervisor panel events", () => {
   it("upserts a session by ref", () => {
     const next = applyPanelEvent(panelSnapshotFixture, {
       type: "panel.session",
-      session: fleetSession({ sessionRef: "mac:wtlist", state: "working" }),
+      session: fleetSession({
+        sessionRef: "mac:wtlist",
+        state: "working",
+        updatedAtMs: panelSnapshotFixture.sessions.find((s) => s.sessionRef === "mac:wtlist")!.updatedAtMs + 1,
+      }),
     });
 
     expect(next.sessions.filter((s) => s.sessionRef === "mac:wtlist")).toHaveLength(1);
