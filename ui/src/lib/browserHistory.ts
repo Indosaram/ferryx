@@ -221,6 +221,42 @@ export function recordBrowserHistory(
   return next;
 }
 
+function decodeUriSafe(value: string): string {
+  try {
+    return decodeURI(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Returns true when `query` is a purposeful URL/host prefix for `url` (after stripping scheme and
+ * optional `www.`), rather than a loose substring, title, or subsequence hit.
+ */
+export function isStrongUrlMatch(query: string, url: string): boolean {
+  const q = query.trim().normalize("NFC").toLowerCase();
+  if (!q || /\s/.test(q)) return false;
+
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(q);
+  const candidates = [url, decodeUriSafe(url)];
+  for (const candidate of candidates) {
+    const raw = candidate.normalize("NFC").toLowerCase();
+    const noScheme = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/^file:\/\/\/?/i, "");
+    const noSchemeWww = noScheme.replace(/^www\./i, "");
+    const withRootSlash = (value: string) => (value.includes("/") ? value : `${value}/`);
+    if (hasScheme) {
+      const qAfterScheme = q.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+      const rawWithRoot = noScheme.includes("/") ? raw : `${raw}/`;
+      if (qAfterScheme.length > 0 && (raw.startsWith(q) || rawWithRoot.startsWith(q))) return true;
+    } else if (q.startsWith("www.")) {
+      if (q.length > 4 && withRootSlash(noScheme).startsWith(q)) return true;
+    } else if (withRootSlash(noSchemeWww).startsWith(q)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Computes a fuzzy relevance score for matching an omnibox query against a candidate string.
  * Higher scores reflect closer matches:
@@ -232,8 +268,8 @@ export function recordBrowserHistory(
  * - 0: no match
  */
 export function fuzzyMatchScore(query: string, candidate: string): number {
-  const q = query.trim().toLowerCase();
-  const c = candidate.toLowerCase();
+  const q = query.trim().normalize("NFC").toLowerCase();
+  const c = candidate.normalize("NFC").toLowerCase();
   if (!q) return 1;
   if (!c) return 0;
   if (c === q) return 100;
@@ -264,7 +300,7 @@ export function searchBrowserHistory(
   query: string,
   limit = 8,
 ): BrowserHistoryEntry[] {
-  const q = query.trim().toLowerCase();
+  const q = query.trim().normalize("NFC").toLowerCase();
   if (!q) {
     return entries.slice(0, limit);
   }
@@ -273,11 +309,13 @@ export function searchBrowserHistory(
 
   for (const entry of entries) {
     const url = entry.url;
+    const decodedUrl = decodeUriSafe(url);
     const compactUrl = url.replace(/^https?:\/\//i, "").replace(/^file:\/\/\/?/i, "");
+    const decodedCompactUrl = decodedUrl.replace(/^https?:\/\//i, "").replace(/^file:\/\/\/?/i, "");
     const title = entry.title ?? "";
 
-    const urlScore = fuzzyMatchScore(q, url);
-    const compactScore = fuzzyMatchScore(q, compactUrl);
+    const urlScore = Math.max(fuzzyMatchScore(q, url), fuzzyMatchScore(q, decodedUrl));
+    const compactScore = Math.max(fuzzyMatchScore(q, compactUrl), fuzzyMatchScore(q, decodedCompactUrl));
     const titleScore = title ? fuzzyMatchScore(q, title) : 0;
 
     const maxScore = Math.max(urlScore, compactScore, titleScore);

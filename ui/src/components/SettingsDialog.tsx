@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -19,6 +19,9 @@ import {
 
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
+import { listBrowsers } from "../lib/browserTauri";
+import { listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
+import { useBrowserStore } from "../state/browserStore";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import { DEFAULT_TERMINAL_SETTINGS, useTerminalSettings } from "../lib/terminalSettings";
 import { getConfiguredAccountOrigin, getStoredAccountSessionToken } from "../remote/accountSession";
@@ -102,6 +105,18 @@ function resolvePlanAuth(accountOrigin?: string): PlanAuth {
   return { origin, token: getStoredAccountSessionToken(origin) };
 }
 
+function hasWorktreeBrowserSession(): boolean {
+  for (const [, state] of listWorkspaceSnapshots()) {
+    if (state.layout.tabs.some((tab) => tab.kind === "browser")) return true;
+    for (const tabLayout of Object.values(state.layout.layoutsByTabId)) {
+      for (const content of Object.values(tabLayout.contentsByLeafId ?? {})) {
+        if (content?.kind === "browser") return true;
+      }
+    }
+  }
+  return false;
+}
+
 function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenMachineProject, onOpenRemoteDesktop, remoteContext, accountOrigin, globalHotkeyStatus }: SettingsDialogBodyProps) {
   const { settings, localSettings, nativePreferences, updateSettings, refreshNativePreferences } = useTerminalSettings();
   const [planAuth, setPlanAuth] = useState<PlanAuth>(() => resolvePlanAuth(accountOrigin));
@@ -112,11 +127,46 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
   );
   const isMac = isMacShortcutPlatform();
   const advancedFeatures = useAdvancedFeatures();
+  const hasStoreBrowser = useBrowserStore(
+    (state) =>
+      Object.keys(state.tabs).length > 0 ||
+      state.miniBrowserId !== null ||
+      Object.keys(state.splitAttachments).length > 0,
+  );
+  const hasWorktreeBrowser = useSyncExternalStore(
+    subscribeWorkspaceSnapshots,
+    hasWorktreeBrowserSession,
+    hasWorktreeBrowserSession,
+  );
+  const [hasHostBrowserSession, setHasHostBrowserSession] = useState(false);
+  useEffect(() => {
+    let disposed = false;
+    void Promise.resolve()
+      .then(() => listBrowsers())
+      .then((sessions) => {
+        if (!disposed) setHasHostBrowserSession(Array.isArray(sessions) && sessions.length > 0);
+      })
+      .catch(() => {
+        if (!disposed) setHasHostBrowserSession(false);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, []);
+  const allowBrowserSection =
+    advancedFeatures ||
+    initialSection === "browser" ||
+    section === "browser" ||
+    hasStoreBrowser ||
+    hasWorktreeBrowser ||
+    hasHostBrowserSession;
   const [navQuery, setNavQuery] = useState("");
   const isNavItemDisabled = useCallback(
     (id: SectionId) =>
-      ((id === "browser" || id === "notifications") && !advancedFeatures) || (id === "plan" && !planAvailable),
-    [advancedFeatures, planAvailable],
+      (id === "browser" && !allowBrowserSection) ||
+      (id === "notifications" && !advancedFeatures) ||
+      (id === "plan" && !planAvailable),
+    [advancedFeatures, allowBrowserSection, planAvailable],
   );
   const filteredNavGroups = useMemo(() => {
     const query = navQuery.trim().toLowerCase();

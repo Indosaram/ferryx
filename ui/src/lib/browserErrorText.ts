@@ -5,28 +5,105 @@ export const VAULT_UNAVAILABLE_CODE = "BROWSER_VAULT_UNAVAILABLE";
 export const VAULT_UNAVAILABLE_TEXT =
   "Saved passwords need the system keyring (Keychain, Credential Manager, or Secret Service/KWallet). It isn't available in this session.";
 
-// Codes the browser UI can name in plain words. Anything else is shown as the code itself, so an
-// unexpected failure stays identifiable in a bug report.
+// Codes the browser UI can name in plain words. Unknown codes collapse to a generic readable
+// sentence so raw backend/IPC identifiers never reach the user; callers needing the raw code for
+// logs should call `extractBrowserErrorCode` directly.
+const RAW_CODE_PATTERN = /^(?:[A-Z][A-Z0-9_.:-]*|[a-z0-9]+(?:[_-][a-z0-9]+)+)$/;
+
 const READABLE: Record<string, string> = {
   BROWSER_FIND_FAILED: "This page can't be searched.",
   BROWSER_NOT_FOUND: "This tab is no longer open.",
+  BROWSER_NO_TAB: "This tab is no longer open.",
+  BROWSER_TAB_NOT_FOUND: "This tab is no longer open.",
+  WEBVIEW_NOT_FOUND: "This tab is no longer open.",
   BROWSER_CREATE_FAILED: "This tab's page could not be started.",
   BROWSER_HOST_UNAVAILABLE: "The browser engine for this tab stopped.",
+  BROWSER_UNAVAILABLE: "The browser engine isn't available.",
   BROWSER_PROFILE_ENGINE_UNAVAILABLE:
     "This site is set to open in the system engine, which can't use this browser profile here. Open it in the Default profile, or let the site use Chromium.",
+  BROWSER_NAVIGATION_FAILED: "This page couldn't complete that action.",
+  BROWSER_HISTORY_FAILED: "This tab's history could not be updated.",
+  BROWSER_COOKIE_IMPORT_FAILED: "Cookies could not be imported.",
+  BROWSER_CLOSE_FAILED: "This tab could not be closed.",
+  BROWSER_STALE_REF: "The page changed before that action could run. Try again.",
+  BROWSER_INVALID_REFERENCE: "That page item is no longer valid.",
+  BROWSER_URL_INVALID: "That address isn't valid.",
+  BROWSER_URL_SCHEME_DENIED: "This link uses an address type that isn't allowed.",
+  BROWSER_BOUNDS_INVALID: "The browser view size couldn't be updated.",
+  BROWSER_DIALOG_NOT_FOUND: "That page dialog is already closed.",
+  BROWSER_DIALOG_BLOCKING: "A dialog on this page is blocking that action.",
+  BROWSER_ZOOM_FAILED: "Zoom couldn't be changed on this page.",
+  BROWSER_FORBIDDEN: "This action isn't allowed on this page.",
   BROWSER_DOWNLOAD_FAILED: "The download failed.",
   BROWSER_DOWNLOAD_CANCELLED: "The download was cancelled.",
+  DOWNLOAD_ALREADY_FINISHED: "That download has already finished.",
+  BROWSER_AUTOMATION_SNAPSHOT_STALE: "The page changed before that action could run. Try again.",
+  BROWSER_AUTOMATION_TARGET_NOT_FOUND: "That page element could not be found.",
+  BROWSER_AUTOMATION_FAILED: "That page action could not be completed.",
+  BROWSER_CLI_UNAVAILABLE: "Browser automation isn't available right now.",
+  BROWSER_WAIT_TIMEOUT: "Timed out waiting for the page.",
+  BROWSER_SCREENSHOT_FAILED: "Couldn't capture a picture of this page.",
+  BROWSER_ENGINE_INSTALL_FAILED: "The browser engine update could not finish.",
+  BROWSER_IMPORT_FAILED: "Browser data could not be imported.",
+  BROWSER_SESSION_SUPERSEDED: "This tab session was replaced by a newer one.",
+  BROWSER_CREDENTIAL_BLOCKED: "Sign-in filling was blocked for this page.",
+  BROWSER_FOCUS_REDIRECTED: "Focus moved away from the page field before typing.",
+  BROWSER_DRIVER_BUSY: "The browser is busy with another request. Try again.",
+  BROWSER_INVALID_SNAPSHOT: "The page snapshot is no longer valid.",
+  BROWSER_INVALID_REQUEST: "That browser request isn't valid.",
+  BROWSER_STALE_GENERATION: "This browser tab updated before the request finished.",
+  BROWSER_ZOOM_UNSUPPORTED: "Zoom isn't supported for this view.",
+  GEOLOCATION_UNAVAILABLE: "Location services aren't available here.",
+  OPEN_EXTERNAL_FAILED: "Couldn't open this link in your default browser.",
+  EVENT_LISTEN_FAILED: "Live updates couldn't start.",
+  PATH_NOT_FOUND: "That file could not be found.",
+  INVALID_PATH: "That file path isn't valid.",
+  INVALID_ARGUMENT: "One of the provided details isn't valid.",
+  INVALID_REQUEST: "That request isn't valid.",
+  IO_ERROR: "Couldn't read or write the saved browser data.",
+  INTERNAL_ERROR: "An internal browser error occurred.",
+  NOT_FOUND: "That item could not be found.",
+  PERMISSION_DENIED: "Permission was denied for that action.",
+  TIMEOUT: "That action timed out.",
+  PARSE_ERROR: "The page returned an unreadable response.",
+  UNSUPPORTED: "This action isn't supported on this platform.",
+  UNSUPPORTED_CAPABILITY: "This browser capability isn't supported here.",
+  HOST_UNAVAILABLE: "The host connection isn't available.",
+  PAYLOAD_TOO_LARGE: "That data is too large to process.",
+  RATE_LIMITED: "Too many requests right now. Wait a moment and try again.",
+  UNAUTHORIZED: "You aren't signed in for this action.",
+  SYNC_NOT_SIGNED_IN: "Sign in to sync your browser data.",
+  SYNC_DISABLED: "Browser sync is turned off.",
+  SYNC_NEEDS_KEY: "Enter your recovery key to unlock browser sync.",
+  SYNC_KEY_CHANGED: "Your browser sync key changed. Re-enter it to continue syncing.",
+  SYNC_ACCOUNT_CHANGED: "Your signed-in account changed. Review sync settings.",
+  SYNC_INVALID_RECOVERY_SECRET: "That sync recovery key isn't valid.",
+  SYNC_RECOVERY_MISMATCH: "That recovery key doesn't match this sync account.",
+  SYNC_CONFLICT: "Browser sync hit a conflict. Try syncing again.",
+  SYNC_KEY_CONFLICT: "Browser sync key conflict. Review your sync key.",
+  SYNC_QUOTA_EXCEEDED: "Your browser sync storage limit was reached.",
+  SYNC_VAULT_UNAVAILABLE: VAULT_UNAVAILABLE_TEXT,
+  SYNC_NETWORK: "Couldn't reach the sync server. Check your connection.",
+  SYNC_LOCAL_STORAGE: "Couldn't access local sync storage.",
+  SYNC_BAD_RESPONSE: "The sync server sent an unexpected response.",
+  SYNC_SERVER_ERROR: "The sync server encountered an error.",
   [VAULT_UNAVAILABLE_CODE]: VAULT_UNAVAILABLE_TEXT,
   BROWSER_VAULT_CORRUPTED: "The saved passwords file is damaged and can't be read.",
   BROWSER_VAULT_NOT_FOUND: "That saved login no longer exists.",
   BROWSER_VAULT_PROMPT_EXPIRED: "This offer expired. Sign in again to save the password.",
   BROWSER_VAULT_PRESENCE_REFUSED: "The save wasn't confirmed. Try again to save the password.",
+  BROWSER_VAULT_REAUTH_FAILED: "Couldn't verify your identity for saved passwords.",
   UNKNOWN_ERROR: "Something went wrong.",
 };
 
-/** Plain-words text for a browser error code, or the code itself when it has none. */
+/** Plain-words text for a browser error code, collapsing unknown raw codes to a safe sentence
+ * while leaving already-translated user prose untouched. */
 export function browserErrorText(code: string): string {
-  return READABLE[code] ?? code;
+  const trimmed = code.trim();
+  if (!trimmed) return READABLE.UNKNOWN_ERROR;
+  if (trimmed in READABLE) return READABLE[trimmed];
+  if (RAW_CODE_PATTERN.test(trimmed)) return READABLE.UNKNOWN_ERROR;
+  return trimmed;
 }
 
 /** Plain-words text for a rejected browser IPC call. */

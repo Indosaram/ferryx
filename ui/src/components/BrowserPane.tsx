@@ -14,6 +14,7 @@ import { useEngineDrawsChrome } from "./browser/useEngineDrawsChrome";
 import {
   BROWSER_SHORTCUT_EVENT,
   browserDownloadErrorRegistered,
+  captureBrowserStill,
   clearBrowserFind,
   downloadBrowserUrlToFolder,
   downloadBrowserUrlWithSession,
@@ -148,6 +149,8 @@ function extractDroppedHttpUrl(dataTransfer: DataTransfer): string | null {
   }
 }
 
+const MASK_CAPTURE_TIMEOUT_MS = 120;
+
 function parseErrorCode(err: unknown): string {
   return extractBrowserErrorCode(err);
 }
@@ -267,10 +270,46 @@ export function BrowserPane({
   const failedRestoreAttemptRef = useRef<{ browserId: string; attempt: number } | null>(null);
   // The reader view, like the Library, replaces the page view while open (per tab).
   const readerOpen = useBrowserReaderOpen(tab.browserId);
+  const maskedByOverlay =
+    visible &&
+    !surfaceVisible &&
+    !pageFailed &&
+    !sessionFailure &&
+    !readerOpen &&
+    libraryView === null &&
+    !sessionPending &&
+    !storeSuspended;
   const maskAwareVisible = visible && surfaceVisible && libraryView === null && !readerOpen && !sessionPending;
+  // Local-only still frame captured right before an overlay hides the native surface; never
+  // written to shared stores or disk so private tabs stay in this pane's memory alone.
+  const [maskFrame, setMaskFrame] = useState<{ browserId: string; url: string; dataUrl: string } | null>(null);
+  const hadShownNativeSurfaceRef = useRef(false);
+  const liveUrlRef = useRef(liveTab.url);
+  liveUrlRef.current = liveTab.url;
+  const activeMaskFrame =
+    maskFrame && maskFrame.browserId === tab.browserId && maskFrame.url === liveTab.url ? maskFrame.dataUrl : null;
+
+  useEffect(() => {
+    hadShownNativeSurfaceRef.current = false;
+  }, [tab.browserId]);
+
+  useEffect(() => {
+    setMaskFrame(null);
+  }, [tab.browserId, liveTab.url]);
+
+  useEffect(() => {
+    if (!visible || pageFailed || sessionFailure || readerOpen || libraryView !== null || sessionPending || storeSuspended) {
+      setMaskFrame(null);
+    }
+  }, [visible, pageFailed, sessionFailure, readerOpen, libraryView, sessionPending, storeSuspended]);
   const showBrandedChrome = chromeMode !== "maho-minimal";
   const showBrandedChromeRef = useRef(showBrandedChrome);
   showBrandedChromeRef.current = showBrandedChrome;
+  const hasFerryxToolbar = !chromiumDrawsChrome && showBrandedChrome;
+  const hasFerryxToolbarRef = useRef(hasFerryxToolbar);
+  hasFerryxToolbarRef.current = hasFerryxToolbar;
+  const onReloadRef = useRef(onReload);
+  onReloadRef.current = onReload;
   const toggleBookmarkRef = useRef(async () => undefined as void);
   toggleBookmarkRef.current = async () => {
     if (!/^(https?|file):/i.test(liveTab.url)) return;
@@ -278,6 +317,7 @@ export function BrowserPane({
     try {
       if (existing) await deleteBookmark(existing.id);
       else await addBookmark(liveTab.title?.trim() || liveTab.url, liveTab.url);
+      setPaneAlert((current) => (current?.action === "Bookmark" ? null : current));
     } catch (error) {
       setPaneAlert({ action: "Bookmark", code: parseErrorCode(error) });
     }
@@ -286,8 +326,6 @@ export function BrowserPane({
   // After a restart that history is empty, so the tab's saved stack is offered here and the
   // back/forward shortcuts (which the hidden Ferryx toolbar would handle) are served by the pane.
   const chromiumEngine = chromiumDrawsChrome;
-  const chromiumEngineRef = useRef(chromiumEngine);
-  chromiumEngineRef.current = chromiumEngine;
   const navigation = useBrowserTabNavigation(tab.browserId, Boolean(liveTab.canGoBack), Boolean(liveTab.canGoForward));
   // The reader shows the page it was opened on: navigating the tab closes it.
   const readerPageRef = useRef({ browserId: tab.browserId, url: liveTab.url });
@@ -296,10 +334,31 @@ export function BrowserPane({
     readerPageRef.current = { browserId: tab.browserId, url: liveTab.url };
     if (previous.browserId === tab.browserId && previous.url !== liveTab.url) setBrowserReaderOpen(tab.browserId, false);
   }, [tab.browserId, liveTab.url]);
+  const runReload = (options?: BrowserReloadOptions) => {
+    try {
+      const result = onReloadRef.current(options);
+      void Promise.resolve(result)
+        .then(() => {
+          setPaneAlert((current) => (current?.action === "Reload" ? null : current));
+        })
+        .catch((error: unknown) => {
+          setPaneAlert({ action: "Reload", code: parseErrorCode(error) });
+        });
+    } catch (error) {
+      setPaneAlert({ action: "Reload", code: parseErrorCode(error) });
+    }
+  };
+  const runReloadRef = useRef(runReload);
+  runReloadRef.current = runReload;
   const runHistoryStep = (forward: boolean) => {
-    void (forward ? goForwardInBrowserTab(tab.browserId) : goBackInBrowserTab(tab.browserId)).catch((error: unknown) => {
-      setPaneAlert({ action: forward ? "Forward" : "Back", code: parseErrorCode(error) });
-    });
+    const action = forward ? "Forward" : "Back";
+    void (forward ? goForwardInBrowserTab(tab.browserId) : goBackInBrowserTab(tab.browserId))
+      .then(() => {
+        setPaneAlert((current) => (current?.action === action ? null : current));
+      })
+      .catch((error: unknown) => {
+        setPaneAlert({ action, code: parseErrorCode(error) });
+      });
   };
   const runHistoryStepRef = useRef(runHistoryStep);
   runHistoryStepRef.current = runHistoryStep;
@@ -439,9 +498,17 @@ export function BrowserPane({
   useEffect(() => {
     const openFind = (action: BrowserShortcutAction) => {
       if (!ownsChords()) return;
-      if ((action === "back" || action === "forward") && chromiumEngineRef.current) {
-        runHistoryStepRef.current(action === "forward");
-        return;
+      // When the Ferryx toolbar is not mounted (maho-minimal chrome, Chromium engine chrome, or
+      // mini pane), the pane answers reload and history-step chords once for its own browserId.
+      if (!hasFerryxToolbarRef.current) {
+        if (action === "reload" || action === "reload-hard") {
+          runReloadRef.current(action === "reload-hard" ? { ignoreCache: true } : undefined);
+          return;
+        }
+        if (action === "back" || action === "forward") {
+          runHistoryStepRef.current(action === "forward");
+          return;
+        }
       }
       if (action === "reader-toggle") {
         toggleBrowserReader(tab.browserId);
@@ -464,9 +531,13 @@ export function BrowserPane({
       // card focuses its own Address field outside it.
       if (!showBrandedChromeRef.current) return;
       if (!isChromiumRef.current) return;
-      void focusBrowser(tab.browserId, { address: true }).catch((error: unknown) => {
-        setPaneAlert({ action: "Focus address bar", code: parseErrorCode(error) });
-      });
+      void focusBrowser(tab.browserId, { address: true })
+        .then(() => {
+          setPaneAlert((current) => (current?.action === "Focus address bar" ? null : current));
+        })
+        .catch((error: unknown) => {
+          setPaneAlert({ action: "Focus address bar", code: parseErrorCode(error) });
+        });
     };
     const handleDomShortcut = (event: Event) => {
       const detail = (event as BrowserShortcutDomEvent).detail;
@@ -680,7 +751,50 @@ export function BrowserPane({
     };
 
     if (!maskAwareVisible || pageFailed) {
+      if (maskedByOverlay && ownsSurface && hadShownNativeSurfaceRef.current) {
+        let hidden = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const hideOnce = () => {
+          if (hidden || disposed) return;
+          hidden = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          hadShownNativeSurfaceRef.current = false;
+          const handle = viewportRef.current;
+          if (handle) void handle.hide(reportFailure);
+        };
+        updateBoundsRef.current = hideOnce;
+        const captureId = tab.browserId;
+        const captureUrl = liveUrlRef.current;
+        // Read before the promise: the box can change once the overlay settles.
+        const { width, height } = el.getBoundingClientRect();
+        const scale = window.devicePixelRatio || 1;
+        timer = setTimeout(hideOnce, MASK_CAPTURE_TIMEOUT_MS);
+        void Promise.resolve()
+          .then(() => captureBrowserStill(captureId, Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))))
+          .then((dataUrl) => {
+            if (disposed) return;
+            if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
+              setMaskFrame({ browserId: captureId, url: captureUrl, dataUrl });
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            hideOnce();
+          });
+        return () => {
+          disposed = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          updateBoundsRef.current = () => undefined;
+        };
+      }
       const hideCurrent = () => {
+        hadShownNativeSurfaceRef.current = false;
         const handle = viewportRef.current;
         if (handle) void handle.hide(reportFailure);
       };
@@ -737,6 +851,8 @@ export function BrowserPane({
             if (lastSentBounds === nextBounds) lastSentBounds = null;
             return;
           }
+          hadShownNativeSurfaceRef.current = true;
+          setMaskFrame(null);
           setDisplayError(null);
         });
     };
@@ -768,7 +884,7 @@ export function BrowserPane({
       // Hiding is the owner's release, not this effect's cleanup: an effect re-run must never
       // hide a surface another pane already claimed.
     };
-  }, [pageFailed, tab.browserId, maskAwareVisible, ownsSurface]);
+  }, [pageFailed, tab.browserId, maskAwareVisible, maskedByOverlay, ownsSurface]);
 
   // `ensureBrowser`, not a plain create: the host refuses to create an id it still has, and a
   // failure can outlive the session it described.
@@ -952,9 +1068,9 @@ export function BrowserPane({
         ) : null}
         {/* A Chromium tab draws its own toolbar (address bar, extensions, menu) inside the pane;
             a minimal-chrome host draws its own chrome around it. */}
-        {chromiumDrawsChrome || !showBrandedChrome ? null : (
+        {hasFerryxToolbar ? (
           <BrowserToolbar tab={liveTab} onNavigate={onNavigate} onReload={onReload} designFeedbackTargets={designFeedbackTargets} openTabs={openTabs} ownsChords={ownsChords} />
-        )}
+        ) : null}
         {chromiumDrawsChrome || !showBrandedChrome || !browserSettings.showBookmarkBar ? null : (
           <BrowserBookmarkBar tree={bookmarkTree} onOpen={onNavigate} />
         )}
@@ -1154,6 +1270,14 @@ export function BrowserPane({
             <span className="min-w-0 flex-1 truncate">
               {paneAlert.action} failed: {browserErrorText(paneAlert.code)}
             </span>
+            <button
+              type="button"
+              aria-label="Dismiss"
+              onClick={() => setPaneAlert(null)}
+              className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <X className="size-3" aria-hidden="true" />
+            </button>
           </div>
         ) : null}
         {displayError ? (
@@ -1200,6 +1324,25 @@ export function BrowserPane({
         }}
       >
         {offscreen ? <BrowserOffscreenInput browserId={tab.browserId} /> : null}
+        {maskedByOverlay ? (
+          activeMaskFrame ? (
+            <img
+              src={activeMaskFrame}
+              alt={liveTab.title?.trim() || liveTab.url || "Browser page"}
+              data-testid="browser-mask-frame"
+              className="pointer-events-none absolute inset-0 h-full w-full bg-card object-contain"
+            />
+          ) : (
+            <div
+              data-testid="browser-mask-placeholder"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center bg-card px-6 text-center"
+            >
+              <span className="max-w-md truncate text-xs text-muted-foreground">
+                {liveTab.title?.trim() || liveTab.url || "Browser tab"}
+              </span>
+            </div>
+          )
+        ) : null}
         {readerOpen && ownsSurface && !libraryView ? (
           <BrowserReaderView
             browserId={tab.browserId}
@@ -1258,7 +1401,7 @@ export function BrowserPane({
               {loadErrorCode && LOAD_ERROR_TEXT[loadErrorCode] ? (
                 <div className="mt-2 break-words text-xs text-muted-foreground">{LOAD_ERROR_TEXT[loadErrorCode].hint}</div>
               ) : null}
-              {liveTab.loadError ? <div className="mt-2 break-words text-xs text-destructive">{liveTab.loadError}</div> : null}
+              {liveTab.loadError ? <div className="mt-2 break-words text-xs text-destructive">{browserErrorText(liveTab.loadError)}</div> : null}
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 <button type="button" onClick={() => onReload()} className="flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                   <RefreshCw className="size-3.5" /> Retry

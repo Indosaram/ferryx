@@ -42,6 +42,8 @@ const toastMocks = vi.hoisted(() => ({
   info: vi.fn(),
 }));
 
+import { saveBrowserSettings } from "../../../lib/browserSettings";
+import { browserTabNavigation } from "../../../lib/browserTabNavigation";
 import { browserAgentAttachments, onBrowserAgentAction } from "../../../lib/browserAgentAttach";
 vi.mock("sonner", () => ({ toast: toastMocks, Toaster: () => null }));
 const lifecycleMock = vi.hoisted(() => ({ close: vi.fn(), create: vi.fn(), ensure: vi.fn() }));
@@ -653,6 +655,37 @@ describe("URL pill, top bar and accessibility", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Library" }));
     expect(onToggleLibrary).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows accessible private indicators in Favorites, Pinned, and Today rows and wires Collapse sidebar", () => {
+    const store = makeStore();
+    addTab(store, "fav-priv", { title: "Fav Secret", section: "favorite", private: true });
+    addTab(store, "pin-priv", { title: "Pin Secret", section: "pinned", private: true });
+    addTab(store, "today-priv", { title: "Today Secret", section: "today", private: true });
+    const onToggleSidebar = vi.fn();
+
+    sidebar(store, { onToggleSidebar });
+
+    expect(screen.getAllByRole("img", { name: "Private tab" })).toHaveLength(3);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(onToggleSidebar).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses restored browserTabNavigation availability for Back and Forward after restart", () => {
+    browserTabNavigation.clear();
+    saveBrowserSettings({ restoreTabsOnLaunch: true, rememberBrowsingHistory: true });
+    browserTabNavigation.record("tab-restored", "https://one.test/", "One", "default");
+    browserTabNavigation.record("tab-restored", "https://two.test/", "Two", "default");
+    browserTabNavigation.restore("tab-restored", "https://two.test/", false);
+
+    const store = makeStore();
+    addTab(store, "tab-restored", { title: "Two", url: "https://two.test/", canGoBack: false, canGoForward: false });
+    store.touch("tab-restored");
+
+    sidebar(store);
+    expect(screen.getByRole("button", { name: "Back" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Forward" })).toBeDisabled();
+    browserTabNavigation.clear();
   });
 });
 

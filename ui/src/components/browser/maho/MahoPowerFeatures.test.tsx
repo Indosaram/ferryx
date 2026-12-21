@@ -161,6 +161,15 @@ describe("MahoTabSwitcher", () => {
     expect(cards[0]).toHaveStyle({ width: "220px" });
   });
 
+  it("shows an accessible private indicator on private tab switcher cards", () => {
+    const store = makeStore();
+    addTab(store, "tab-priv", { title: "Private", private: true });
+    store.touch("tab-priv");
+
+    renderSwitcher(store);
+    expect(screen.getByRole("img", { name: "Private tab" })).toBeInTheDocument();
+  });
+
   it("fits the source card geometry before reducing the visible count", () => {
     expect(fitMahoSwitcher(2000, 10)).toEqual({ count: 7, width: 220 });
     expect(fitMahoSwitcher(900, 4)).toEqual({ count: 4, width: 203 });

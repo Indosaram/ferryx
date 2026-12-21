@@ -56,7 +56,7 @@ function renderToolbar(width: number, props: Partial<BrowserTab> = {}) {
   return render(<BrowserToolbar tab={{ ...tab, ...props }} onNavigate={vi.fn()} onReload={vi.fn()} />);
 }
 
-const SECONDARY_LABELS = ["Zoom out", "Zoom in", "Focus webview", "Sync browser state", "DevTools", "Select element"];
+const SECONDARY_LABELS = ["Zoom out", "Zoom in", "DevTools", "Select element"];
 const ALWAYS_VISIBLE_LABELS = ["Back", "Forward", "Reload", "URL address bar", "History", "Extensions", "Open in external browser"];
 
 beforeEach(() => {
@@ -92,7 +92,7 @@ describe("BrowserToolbar responsive layout", () => {
     }
   });
 
-  it("collapses zoom, focus, sync, devtools and picker into More below the compact width", async () => {
+  it("collapses zoom, devtools and picker into More below the compact width", async () => {
     await act(async () => { renderToolbar(BROWSER_TOOLBAR_COMPACT_WIDTH - 1); });
 
     expect(screen.getByTestId("browser-toolbar-root")).toHaveAttribute("data-compact", "true");
@@ -114,6 +114,8 @@ describe("BrowserToolbar responsive layout", () => {
     fireEvent.click(more);
     expect(more).toHaveAttribute("aria-expanded", "true");
     const row = screen.getByTestId("browser-toolbar-more-row");
+    expect(row.className).toContain("max-h-32");
+    expect(row.className).toContain("overflow-y-auto");
     for (const label of SECONDARY_LABELS) {
       expect(within(row).getByRole("button", { name: label })).toHaveTextContent(label);
     }
@@ -121,6 +123,17 @@ describe("BrowserToolbar responsive layout", () => {
     fireEvent.click(more);
     expect(more).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByTestId("browser-toolbar-more-row")).toBeNull();
+  });
+
+  it("keeps omnibox suggestions at a stable bounded height with internal scroll", async () => {
+    await act(async () => { renderToolbar(1000); });
+    const address = screen.getByRole("combobox", { name: "URL address bar" });
+    fireEvent.focus(address);
+    fireEvent.change(address, { target: { value: "example" } });
+
+    const listbox = await screen.findByRole("listbox", { name: "Address bar suggestions" });
+    expect(listbox.className).toContain("h-48");
+    expect(listbox.className).toContain("overflow-y-auto");
   });
 
   it("re-measures from the ResizeObserver callback", async () => {

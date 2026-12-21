@@ -1,0 +1,47 @@
+.maho-canvas__panes {
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.maho-canvas__pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.maho-canvas__pane--single,
+.maho-canvas__pane--secondary {
+  flex: 1 1 0%;
+}
+
+.maho-canvas__pane--primary-split {
+  flex: 0 0 calc((100% - var(--maho-rail-inset-right, 6px)) * var(--maho-split-ratio, 0.5));
+}
+
+.maho-private-indicator,
+.maho-contents-header__private {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  opacity: 0.85;
+}
+
+.maho-private-indicator svg,
+.maho-contents-header__private svg {
+  width: 12px;
+  height: 12px;
+}
+
+.maho-private-indicator--tile {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}

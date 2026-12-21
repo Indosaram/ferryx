@@ -137,11 +137,15 @@ export async function activateMahoTab(store: BrowserStore, browserId: string, on
   // none: unloaded, restored at launch, or failed (an errored session is adopted if it still lives).
   // A live tab activates in the same tick, as a click on it expects.
   const before = store.getState().tabs[browserId];
+  let restored = false;
   if (browserSessionPendingOnShow(browserId, store) || (before && tabNeedsSession(before))) {
-    await ensureBrowserSessionOnShow(browserId, store);
+    restored = await ensureBrowserSessionOnShow(browserId, store);
   }
   const tab = store.getState().tabs[browserId];
   if (!tab) return;
+  if (restored) {
+    browserTabNavigation.restore(browserId, tab.url, Boolean(tab.canGoBack || tab.canGoForward));
+  }
   if (onActivate) onActivate(browserId);
   else { store.touch(browserId); store.setActiveSpace(tab.spaceId); }
 }

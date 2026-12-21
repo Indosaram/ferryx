@@ -8,6 +8,7 @@ import {
   type DownloadStatus,
 } from "../lib/browserTauri";
 import { pauseBrowserDownload } from "../lib/browserSystem";
+import { browserErrorText, describeBrowserError } from "../lib/browserErrorText";
 import { AlertCircle, Download, X } from "lucide-react";
 import { BrowserDownloadRow } from "./BrowserDownloadRow";
 
@@ -135,13 +136,23 @@ export function useBrowserDownloadActions() {
   const [missingFileIds, setMissingFileIds] = useState<Set<string>>(() => new Set());
   const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
 
+  const clearActionError = (id: string) => {
+    setActionErrors((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
   const handleCancel = async (id: string) => {
     try {
       await invoke<boolean>("cmd_browser_download_cancel", { downloadId: id });
+      clearActionError(id);
     } catch (error) {
       setActionErrors((prev) => ({
         ...prev,
-        [id]: extractBrowserErrorCode(error),
+        [id]: describeBrowserError(error),
       }));
     }
   };
@@ -149,10 +160,11 @@ export function useBrowserDownloadActions() {
   const handlePause = async (id: string, pause: boolean) => {
     try {
       await pauseBrowserDownload(id, pause);
+      clearActionError(id);
     } catch (error) {
       setActionErrors((prev) => ({
         ...prev,
-        [id]: extractBrowserErrorCode(error),
+        [id]: describeBrowserError(error),
       }));
     }
   };
@@ -164,11 +176,7 @@ export function useBrowserDownloadActions() {
         path: record.filePath,
         editor: "system",
       });
-      setActionErrors((prev) => {
-        const next = { ...prev };
-        delete next[record.id];
-        return next;
-      });
+      clearActionError(record.id);
     } catch (error) {
       if (isMissingFilePathError(error)) {
         setMissingFileIds((prev) => new Set(prev).add(record.id));
@@ -179,7 +187,7 @@ export function useBrowserDownloadActions() {
       } else {
         setActionErrors((prev) => ({
           ...prev,
-          [record.id]: extractBrowserErrorCode(error),
+          [record.id]: describeBrowserError(error),
         }));
       }
     }
@@ -188,10 +196,11 @@ export function useBrowserDownloadActions() {
   const handleReveal = async (record: DownloadRecord) => {
     try {
       await revealDownloadedFile(record.filePath);
+      clearActionError(record.id);
     } catch (error) {
       setActionErrors((prev) => ({
         ...prev,
-        [record.id]: extractBrowserErrorCode(error),
+        [record.id]: describeBrowserError(error),
       }));
     }
   };
@@ -249,9 +258,8 @@ export function BrowserDownloadsShelf({ browserId, onClose, className = "", refr
             data-testid="downloads-load-error"
           >
             <AlertCircle className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">Could not read the download list</span>
-            <span className="shrink-0 rounded bg-destructive/10 px-1 py-0.2 font-mono text-[10px]">
-              {loadErrorCode}
+            <span className="min-w-0 flex-1 truncate">
+              Could not read the download list: {browserErrorText(loadErrorCode)}
             </span>
           </div>
         ) : null}

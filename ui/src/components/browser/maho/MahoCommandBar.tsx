@@ -29,7 +29,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 
-import { fuzzyMatchScore } from "../../../lib/browserHistory";
+import { fuzzyMatchScore, isStrongUrlMatch } from "../../../lib/browserHistory";
 import { activeMentionQuery, applyMention, filterMentionCandidates, resolveMentions } from "../../../lib/browserAgentAttach";
 import { focusAppWebview, focusBrowser } from "../../../lib/browserTauri";
 import {
@@ -121,6 +121,8 @@ export type MahoCommandBarResult = {
   commandId?: string;
   /** The action row would run a web search rather than navigate to an address. */
   isSearch: boolean;
+  /** True when the row is a strong URL/host prefix or exact/prefix command match eligible for default selection. */
+  strong?: boolean;
   score: number;
   /** Tie-break only: last visit/creation time. */
   recency: number;
@@ -168,13 +170,16 @@ export type MahoCommandBarProps = {
   activeBrowserId?: string | null;
 };
 
-/** Open tabs outrank every other source; the boost is what keeps search below them. */
+/** Open tabs outrank every other source inside the same tier. */
 const SOURCE_WEIGHT: Readonly<Record<MahoCommandBarSource, number>> = {
   tab: 400,
   bookmark: 300,
   history: 200,
   action: 0,
 };
+
+/** Strong URL/host prefix matches sit in a higher tier than loose title/substring/subsequence hits. */
+const STRONG_MATCH_BONUS = 1000;
 
 /** A favorite is a pinned open tab: same tier, one step ahead of a plain tab. */
 const FAVORITE_BONUS = 25;
@@ -187,9 +192,25 @@ const ENGINE_LABELS: Readonly<Record<BrowserSearchEngine, string>> = {
   brave: "Brave",
 };
 
+function decodeUriSafe(value: string): string {
+  try {
+    return decodeURI(value);
+  } catch {
+    return value;
+  }
+}
+
+function canonicalHref(raw: string): string {
+  try {
+    return new URL(raw.trim()).href;
+  } catch {
+    return raw.trim();
+  }
+}
+
 /** Address as a reader thinks of it: no scheme, no `www.`, no trailing slash. */
 function compactUrl(url: string): string {
-  return url
+  return decodeUriSafe(url)
     .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
     .replace(/^www\./i, "")
     .replace(/\/$/, "");
@@ -200,11 +221,19 @@ function compactUrl(url: string): string {
  * three ways `rankOmniboxSuggestions` reads a page, so both launchers agree.
  */
 function candidateScore(query: string, url: string, title: string): number {
+  const decodedUrl = decodeUriSafe(url);
   return Math.max(
     fuzzyMatchScore(query, url),
+    fuzzyMatchScore(query, decodedUrl),
     fuzzyMatchScore(query, compactUrl(url)),
     title ? fuzzyMatchScore(query, title) : 0,
   );
+}
+
+function isStrongCommandTitleMatch(filter: string, title: string): boolean {
+  const q = filter.trim().normalize("NFC").toLowerCase();
+  if (!q) return true;
+  return title.trim().normalize("NFC").toLowerCase().startsWith(q);
 }
 
 function actionRow(query: string, settings: BrowserSettingsState): MahoCommandBarResult | null {
@@ -222,19 +251,23 @@ function actionRow(query: string, settings: BrowserSettingsState): MahoCommandBa
     subtitle: isSearch ? ENGINE_LABELS[settings.searchEngine] : "Address",
     favorite: false,
     isSearch,
+    strong: true,
     score: SOURCE_WEIGHT.action,
     recency: 0,
   };
 }
 
 /**
- * Pure ranking. One row per page (normalized URL), best source wins the row, then the
- * source tier decides the order and the fuzzy score orders inside a tier. With no
- * query the palette behaves like a tab switcher: open tabs by recency, nothing else.
+ * Pure ranking. One row per page (normalized URL), best source wins the row. Strong host/URL
+ * prefix matches (after stripping scheme and `www.`) outrank the literal navigate/search action
+ * row; loose title/substring/subsequence matches stay listed below the action row so Enter never
+ * hijacks a search or address. In `new-tab` mode, existing tabs are never promoted above the
+ * action row so Enter never switches to an existing tab by default.
  */
 export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoCommandBarResult[] {
   const query = input.query.trim();
   const allTabs = input.mode === "all-tabs";
+  const newTabMode = input.mode === "new-tab";
   const byUrl = new Map<string, MahoCommandBarResult>();
   const consider = (candidate: MahoCommandBarResult) => {
     const key = allTabs ? candidate.id : normalizeSuggestionUrl(candidate.url);
@@ -248,6 +281,7 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
     const title = tab.title.trim() || compactUrl(tab.url);
     const match = query ? candidateScore(query, tab.url, title) : 1;
     if (match <= 0) continue;
+    const strong = Boolean(query) && !allTabs && !newTabMode && isStrongUrlMatch(query, tab.url);
     const space = input.spaces[tab.spaceId];
     const favorite = tab.section === "favorite";
     consider({
@@ -263,7 +297,8 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
       favorite,
       faviconUrl: tab.faviconUrl,
       isSearch: false,
-      score: SOURCE_WEIGHT.tab + match + (favorite ? FAVORITE_BONUS : 0),
+      strong,
+      score: SOURCE_WEIGHT.tab + match + (favorite ? FAVORITE_BONUS : 0) + (strong ? STRONG_MATCH_BONUS : 0),
       recency: tab.lastActiveAt,
     });
   }
@@ -273,6 +308,7 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
       const title = bookmark.title.trim() || compactUrl(bookmark.url);
       const match = candidateScore(query, bookmark.url, title);
       if (match <= 0) continue;
+      const strong = isStrongUrlMatch(query, bookmark.url);
       consider({
         id: `bookmark:${bookmark.id}`,
         source: "bookmark",
@@ -281,7 +317,8 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
         subtitle: compactUrl(bookmark.url),
         favorite: false,
         isSearch: false,
-        score: SOURCE_WEIGHT.bookmark + match,
+        strong,
+        score: SOURCE_WEIGHT.bookmark + match + (strong ? STRONG_MATCH_BONUS : 0),
         recency: bookmark.createdAt,
       });
     }
@@ -289,6 +326,7 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
       const title = entry.title?.trim() || compactUrl(entry.url);
       const match = candidateScore(query, entry.url, title);
       if (match <= 0) continue;
+      const strong = isStrongUrlMatch(query, entry.url);
       consider({
         id: `history:${entry.url}`,
         source: "history",
@@ -297,7 +335,8 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
         subtitle: compactUrl(entry.url),
         favorite: false,
         isSearch: false,
-        score: SOURCE_WEIGHT.history + match,
+        strong,
+        score: SOURCE_WEIGHT.history + match + (strong ? STRONG_MATCH_BONUS : 0),
         recency: entry.lastVisitedAt,
       });
     }
@@ -310,18 +349,73 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
   if (allTabs) return ranked;
   const action = actionRow(query, input.settings);
   if (!action) return ranked.slice(0, MAX_RESULTS);
-  // The same page is already offered by a tab/bookmark/history row, which can open it in a
-  // new tab on its own: a second identical row would only split the choice.
-  const actionKey = normalizeSuggestionUrl(action.url);
-  if (ranked.some((row) => normalizeSuggestionUrl(row.url) === actionKey)) {
-    return ranked.slice(0, MAX_RESULTS);
+  // Only drop the literal action row when an existing candidate opens the exact same URL (preserving
+  // hash, non-root trailing slash, scheme, www, query, and path case). In new-tab mode, never let an
+  // existing tab replace the action row so Enter opens a new tab instead of switching.
+  const actionHref = canonicalHref(action.url);
+  const duplicateIndex = ranked.findIndex((row) =>
+    canonicalHref(row.url) === actionHref && (!newTabMode || row.source !== "tab"));
+  if (duplicateIndex >= 0) {
+    const matched = ranked[duplicateIndex];
+    const promoted: MahoCommandBarResult = matched.strong
+      ? matched
+      : { ...matched, strong: true, score: matched.score + STRONG_MATCH_BONUS };
+    const updated = matched.strong
+      ? ranked
+      : ranked
+        .map((row, index) => (index === duplicateIndex ? promoted : row))
+        .sort((left, right) => right.score - left.score
+          || right.recency - left.recency
+          || left.title.localeCompare(right.title));
+    return updated.slice(0, MAX_RESULTS);
   }
-  // The action row is part of the list, not a bonus entry: the whole palette still fits in
-  // `MAX_RESULTS`, so the list never grows past what the panel can show.
-  const room = MAX_RESULTS - 1;
-  // A typed address is what the user most likely means, so it leads; a web search is
-  // the fallback and stays below anything that already exists.
-  return action.isSearch ? [...ranked.slice(0, room), action] : [action, ...ranked.slice(0, room)];
+  const strongRows = ranked.filter((row) => row.strong);
+  const looseRows = ranked.filter((row) => !row.strong);
+  const strongSlice = strongRows.slice(0, MAX_RESULTS - 1);
+  const remaining = MAX_RESULTS - 1 - strongSlice.length;
+  return [...strongSlice, action, ...looseRows.slice(0, remaining)];
+}
+
+type DefaultSelectionContext = {
+  mode: MahoCommandBarMode;
+  commandsMode: boolean;
+  askMode: boolean;
+  activeSite: boolean;
+  trimmed: string;
+};
+
+function defaultSelectedId(results: readonly MahoCommandBarResult[], ctx: DefaultSelectionContext): string | null {
+  if (results.length === 0) return null;
+  if (ctx.askMode || ctx.activeSite) return results[0].id;
+  if (ctx.commandsMode) {
+    const filter = ctx.trimmed.replace(/^>\s*/, "").trim();
+    if (!filter) return results[0].id;
+    return results.find((row) => row.strong)?.id ?? null;
+  }
+  if (ctx.mode === "all-tabs") return results[0].id;
+  if (ctx.mode === "new-tab") {
+    if (!ctx.trimmed) return null;
+    return results.find((row) => row.source !== "tab" && row.strong)?.id
+      ?? results.find((row) => row.source === "action")?.id
+      ?? null;
+  }
+  if (!ctx.trimmed) return results[0].id;
+  return results.find((row) => row.strong)?.id
+    ?? results.find((row) => row.source === "action")?.id
+    ?? null;
+}
+
+function isImeKeyEvent(
+  event: KeyboardEvent | ReactKeyboardEvent<HTMLInputElement>,
+  composingState: boolean,
+): boolean {
+  const native = "nativeEvent" in event ? event.nativeEvent : event;
+  return (
+    composingState
+    || native.isComposing
+    || native.keyCode === 229
+    || native.key === "Process"
+  );
 }
 
 export function MahoCommandBar({
@@ -340,9 +434,13 @@ export function MahoCommandBar({
   activeBrowserId,
 }: MahoCommandBarProps) {
   const [query, setQuery] = useState(initialQuery ?? "");
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selection, setSelection] = useState<{ scope: string; id: string | null }>({
+    scope: "",
+    id: null,
+  });
   const [history, setHistory] = useState<HostHistoryEntry[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
+  const isComposingRef = useRef(false);
   const openerRef = useRef<HTMLElement | null>(null);
   const activeBrowserIdRef = useRef(activeBrowserId ?? null);
   activeBrowserIdRef.current = activeBrowserId ?? null;
@@ -373,7 +471,7 @@ export function MahoCommandBar({
     setAskSubmode(false);
     setSiteSearch(engine);
     setQuery("");
-    setSelectedIndex(0);
+    setSelection({ scope: "", id: null });
     setPickerOpen(false);
     inputRef.current?.focus();
   }, []);
@@ -381,7 +479,7 @@ export function MahoCommandBar({
     setSiteSearch(null);
     setAskSubmode(true);
     setQuery((current) => current.replace(/^[?>]\s*/, ""));
-    setSelectedIndex(0);
+    setSelection({ scope: "", id: null });
     setPickerOpen(false);
     inputRef.current?.focus();
   }, []);
@@ -426,9 +524,30 @@ export function MahoCommandBar({
       }
       if (commandsMode) {
         const filter = query.replace(/^>\s*/, "").trim();
-        return commands.filter((command) => !command.disabled && (!filter || candidateScore(filter, command.id, command.title) > 0))
-          .map((command) => ({ id: `command:${command.id}`, commandId: command.id, source: "action", title: command.title,
-            url: "", subtitle: "", favorite: false, isSearch: false, score: 0, recency: 0 }));
+        const scored = commands
+          .filter((command) => !command.disabled)
+          .map((command) => {
+            if (!filter) return { command, strong: true, score: 1 };
+            const strong = isStrongCommandTitleMatch(filter, command.title);
+            const fuzzy = candidateScore(filter, command.id, command.title);
+            const score = fuzzy + (strong ? STRONG_MATCH_BONUS : 0);
+            return { command, strong, score };
+          })
+          .filter((item) => item.score > 0)
+          .sort((left, right) => right.score - left.score);
+        return scored.map(({ command, strong, score }) => ({
+          id: `command:${command.id}`,
+          commandId: command.id,
+          source: "action" as const,
+          title: command.title,
+          url: "",
+          subtitle: "",
+          favorite: false,
+          isSearch: false,
+          strong,
+          score,
+          recency: 0,
+        }));
       }
       if (activeSite) return siteUrl ? [{ id: "action:site-search", source: "action", title: siteSearch ? query : matchedSite?.query ?? query,
         url: siteUrl, subtitle: activeSite.name, favorite: false, isSearch: true, score: 0, recency: 0 }] : [];
@@ -490,13 +609,17 @@ export function MahoCommandBar({
 
   // Each face seeds its own starting text; re-seeding never steals focus.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      isComposingRef.current = false;
+      setSelection({ scope: "", id: null });
+      return;
+    }
     setQuery(initialQuery ?? "");
     setSiteSearch(null);
     setAskSubmode(mode === "ask");
     setAskMentions([]);
     setPickerOpen(false);
-    setSelectedIndex(0);
+    setSelection({ scope: "", id: null });
   }, [initialQuery, mode, open]);
 
   // History lives in the host store (the same source as the classic omnibox); the latest query wins.
@@ -521,7 +644,7 @@ export function MahoCommandBar({
   useEffect(() => {
     if (!open) return;
     const handleEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || isImeKeyEvent(event, isComposingRef.current)) return;
       event.preventDefault();
       if (pickerOpen) { setPickerOpen(false); inputRef.current?.focus(); return; }
       if (siteSearch || askSubmode || query.startsWith(">") || query.startsWith("?")) {
@@ -536,12 +659,48 @@ export function MahoCommandBar({
     return () => window.removeEventListener("keydown", handleEscape);
   }, [askSubmode, onClose, open, pickerOpen, query, siteSearch]);
 
-  // Keep the highlight inside the list as the query narrows it.
-  useEffect(() => {
-    setSelectedIndex((current) => Math.max(0, Math.min(current, results.length - 1)));
-  }, [results.length]);
+  const trimmedQuery = query.trim();
+  const effectiveModeKey = askMode
+    ? "ask"
+    : commandsMode
+      ? "commands"
+      : activeSite
+        ? `site:${activeSite.keyword}`
+        : mode;
+  const selectionScope = `${open ? 1 : 0}:${effectiveModeKey}:${trimmedQuery}`;
+  const defaultSelectionCtx: DefaultSelectionContext = {
+    mode,
+    commandsMode,
+    askMode,
+    activeSite: Boolean(activeSite),
+    trimmed: trimmedQuery,
+  };
 
-  const boundedIndex = results.length === 0 ? 0 : Math.min(selectedIndex, results.length - 1);
+  // Pin selection by row id for the current `(open, mode, query)` scope so rows arriving
+  // asynchronously never hijack which row Enter activates after typing or arrow navigation.
+  useEffect(() => {
+    if (!open) return;
+    setSelection((current) => {
+      if (current.scope === selectionScope) return current;
+      return {
+        scope: selectionScope,
+        id: defaultSelectedId(results, defaultSelectionCtx),
+      };
+    });
+  }, [activeSite, askMode, commandsMode, mode, open, results, selectionScope, trimmedQuery]);
+
+  const activeSelectedId = selection.scope === selectionScope
+    ? selection.id
+    : defaultSelectedId(results, defaultSelectionCtx);
+
+  const selectedIndex = useMemo(() => {
+    if (results.length === 0) return -1;
+    if (activeSelectedId === null) return mode === "all-tabs" ? 0 : -1;
+    const index = results.findIndex((row) => row.id === activeSelectedId);
+    if (index >= 0) return index;
+    const fallbackId = defaultSelectedId(results, defaultSelectionCtx);
+    return fallbackId ? results.findIndex((row) => row.id === fallbackId) : -1;
+  }, [activeSelectedId, activeSite, askMode, commandsMode, mode, results, trimmedQuery]);
 
   // `Cmd+T` opened this palette to land somewhere new. An existing tab/bookmark/history row
   // for the typed address is the same page as the typed address, so it must not silently
@@ -561,7 +720,7 @@ export function MahoCommandBar({
       if (!tab) return;
       setQuery((current) => applyMention(current, tab));
       setAskMentions((current) => [...current, tab]);
-      setSelectedIndex(0);
+      setSelection({ scope: "", id: null });
       inputRef.current?.focus();
       return;
     }
@@ -605,7 +764,7 @@ export function MahoCommandBar({
   }, [askMentions, commands, mode, onAskPage, onClose, onNavigate, onSelectOpenTab, privateContext, tabs, typedAddressKey]);
 
   const handleKeyDown = useCallback((event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (isImeKeyEvent(event, isComposingRef.current)) return;
     if (event.key === "Tab" && !event.shiftKey && !commandsMode && !askMode && mode !== "all-tabs") {
       const keyword = query.trim().replace(/^@/, "").toLowerCase();
       const engine = siteSearches.find((entry) => entry.keyword === keyword || entry.name.toLowerCase() === keyword);
@@ -619,29 +778,36 @@ export function MahoCommandBar({
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (results.length === 0) return;
-      setSelectedIndex((current) => (Math.min(current, results.length - 1) + 1) % results.length);
+      const nextIndex = selectedIndex < 0 ? 0 : (selectedIndex + 1) % results.length;
+      setSelection({ scope: selectionScope, id: results[nextIndex]?.id ?? null });
       return;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
       if (results.length === 0) return;
-      setSelectedIndex((current) => (Math.min(current, results.length - 1) - 1 + results.length) % results.length);
+      const nextIndex = selectedIndex < 0
+        ? results.length - 1
+        : (selectedIndex - 1 + results.length) % results.length;
+      setSelection({ scope: selectionScope, id: results[nextIndex]?.id ?? null });
       return;
     }
     if (event.key !== "Enter") return;
     event.preventDefault();
+    if (selectedIndex < 0 || !results[selectedIndex]) return;
     // Shift wins over Cmd: "Mini Pane" is the more specific request.
     const target: MahoCommandBarTarget = event.shiftKey
       ? "mini"
       : event.metaKey || event.ctrlKey
         ? "new-tab"
         : "current";
-    commit(results[boundedIndex], target);
-  }, [askMode, askSubmode, boundedIndex, commandsMode, commit, enterSiteSearch, mode, query, results, siteSearch, siteSearches]);
+    commit(results[selectedIndex], target);
+  }, [askMode, askSubmode, commandsMode, commit, enterSiteSearch, mode, query, results, selectedIndex, selectionScope, siteSearch, siteSearches]);
 
   if (!open) return null;
 
-  const activeOptionId = results.length > 0 ? `${listboxId}-option-${boundedIndex}` : undefined;
+  const activeOptionId = selectedIndex >= 0 && results[selectedIndex]
+    ? `${listboxId}-option-${selectedIndex}`
+    : undefined;
   const contextFavicon = results.find((row) => row.url === query)?.faviconUrl;
 
   return (
@@ -680,8 +846,9 @@ export function MahoCommandBar({
             placeholder={askMode ? "Ask agent to work on this page…" : commandsMode ? "Search commands…" : activeSite ? "Search…" : mode === "all-tabs" ? "Search tabs…" : "Search or Enter URL…"}
             onChange={(event) => {
               setQuery(event.target.value);
-              setSelectedIndex(0);
             }}
+            onCompositionStart={() => { isComposingRef.current = true; }}
+            onCompositionEnd={() => { isComposingRef.current = false; }}
             onKeyDown={handleKeyDown}
             className="maho-command-input"
           />
@@ -708,7 +875,7 @@ export function MahoCommandBar({
           className="maho-command-results scrollbar-sleek"
         >
           {results.map((row, index) => {
-            const selected = index === boundedIndex;
+            const selected = index === selectedIndex;
             return (
               <div
                 key={row.id}
@@ -718,7 +885,7 @@ export function MahoCommandBar({
                 data-testid={`maho-command-bar-option-${index}`}
                 data-source={row.source}
                 data-browser-id={row.browserId}
-                onMouseEnter={() => setSelectedIndex(index)}
+                onMouseEnter={() => setSelection({ scope: selectionScope, id: row.id })}
                 onClick={() => commit(row, "current")}
                 className="maho-command-result"
               >

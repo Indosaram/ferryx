@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -122,22 +122,30 @@ function safeLocalStorage(): Storage | null {
 export function useBookmarks(): { tree: BookmarkTree; error: string | null; refresh: () => void } {
   const [tree, setTree] = useState<BookmarkTree>(EMPTY_BOOKMARK_TREE);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
   const refresh = useCallback(() => {
+    const seq = ++requestSeqRef.current;
     void Promise.resolve()
       .then(() => getBookmarks())
       .then((view) => {
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
         setTree(view?.tree ?? EMPTY_BOOKMARK_TREE);
         setError(view?.recovery ?? null);
       })
-      .catch((err: unknown) => setError(errorCode(err)));
+      .catch((err: unknown) => {
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
+        setError(errorCode(err));
+      });
   }, []);
   useEffect(() => {
+    mountedRef.current = true;
     let disposed = false;
     let unlisten: UnlistenFn | undefined;
     refresh();
     void Promise.resolve()
       .then(() => onBrowserLibraryChanged((kind) => {
-        if (kind === "bookmarks") refresh();
+        if (!disposed && kind === "bookmarks") refresh();
       }))
       .then((cleanup) => {
         if (disposed) cleanup?.();
@@ -145,6 +153,7 @@ export function useBookmarks(): { tree: BookmarkTree; error: string | null; refr
       })
       .catch(() => undefined);
     return () => {
+      mountedRef.current = false;
       disposed = true;
       unlisten?.();
     };

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserTab } from "../lib/types";
@@ -419,7 +419,7 @@ describe("BrowserPane parity affordances", () => {
     window.removeEventListener(BROWSER_MODE_SHORTCUT_EVENT, onModeShortcut);
   });
 
-  it("surfaces a rejected open-in-system-browser as a pane alert", async () => {
+  it("surfaces a rejected open-in-system-browser as a dismissible pane alert and clears on success", async () => {
     browserMocks.openExternalUrl.mockRejectedValueOnce({ code: "OPEN_EXTERNAL_FAILED", message: "no handler" });
     saveBrowserSettings({ askWhereToSave: true });
     render(<BrowserPane tab={baseTab} onNavigate={vi.fn()} onReload={vi.fn()} />);
@@ -429,6 +429,18 @@ describe("BrowserPane parity affordances", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Open in system browser" }));
 
     const alert = await screen.findByTestId("browser-pane-alert");
-    expect(alert).toHaveTextContent("Open in system browser failed: OPEN_EXTERNAL_FAILED");
+    expect(alert).toHaveTextContent("Open in system browser failed: Couldn't open this link in your default browser.");
+    expect(alert).not.toHaveTextContent("OPEN_EXTERNAL_FAILED");
+
+    fireEvent.click(within(alert).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("browser-pane-alert")).toBeNull();
+
+    browserMocks.openExternalUrl.mockRejectedValueOnce({ code: "OPEN_EXTERNAL_FAILED", message: "still blocked" });
+    fireEvent.click(screen.getByRole("button", { name: "Open in system browser" }));
+    expect(await screen.findByTestId("browser-pane-alert")).toBeInTheDocument();
+
+    browserMocks.openExternalUrl.mockResolvedValueOnce(undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Open in system browser" }));
+    await waitFor(() => expect(screen.queryByTestId("browser-pane-alert")).toBeNull());
   });
 });

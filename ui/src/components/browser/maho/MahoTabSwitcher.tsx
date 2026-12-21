@@ -13,7 +13,9 @@
 // observed mutation releases occlusion immediately, with no state to leak.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { EyeOff } from "lucide-react";
 
+import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { onBrowserShortcutRequested } from "../../../lib/browserTauri";
 import {
   browserStore,
@@ -258,6 +260,7 @@ export function MahoTabSwitcher({
             {tabs.slice(0, visibleCount).map((tab, index) => {
               const selected = index === bounded;
               const label = tab.title.trim() || tab.url;
+              const isPrivate = Boolean(tab.private || isPrivateBrowserProfileId(tab.profileId));
               return (
                 <div
                   key={tab.browserId}
@@ -285,6 +288,15 @@ export function MahoTabSwitcher({
                       {tab.faviconUrl ? <img src={tab.faviconUrl} alt="" /> : null}
                     </span>
                     <span className="maho-switcher-title">{label}</span>
+                    {isPrivate ? (
+                      <span
+                        className="maho-private-indicator"
+                        title="Private tab"
+                        data-testid={`maho-switcher-private-${tab.browserId}`}
+                      >
+                        <EyeOff role="img" aria-label="Private tab" />
+                      </span>
+                    ) : null}
                   </span>
                 </div>
               );

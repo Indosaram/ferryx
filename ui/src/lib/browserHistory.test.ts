@@ -6,10 +6,13 @@ import {
   BROWSER_SCROLL_LIMIT,
   BROWSER_SCROLL_STORAGE_KEY,
   clearBrowserHistory,
+  fuzzyMatchScore,
   getBrowserScroll,
+  isStrongUrlMatch,
   loadBrowserHistory,
   recordBrowserScroll,
   recordBrowserHistory,
+  searchBrowserHistory,
   type BrowserHistoryEntry,
 } from "./browserHistory";
 import { BROWSER_HISTORY_STORAGE_KEY, BROWSER_SETTINGS_STORAGE_KEY } from "./storageKeys";
@@ -306,5 +309,34 @@ describe("recordBrowserScroll", () => {
     expect(getBrowserScroll("b1", "https://example.com/page-0", storage)).toBeNull();
     expect(getBrowserScroll("b1", `https://example.com/page-${BROWSER_SCROLL_LIMIT / 2 - 1}`, storage))
       .toEqual({ x: 0, y: BROWSER_SCROLL_LIMIT / 2 - 1 });
+  });
+});
+
+describe("isStrongUrlMatch", () => {
+  it("matches host and URL prefixes after stripping scheme and www", () => {
+    expect(isStrongUrlMatch("git", "https://github.com/ferryx/ferryx")).toBe(true);
+    expect(isStrongUrlMatch("git", "https://www.github.com/ferryx")).toBe(true);
+    expect(isStrongUrlMatch("www.git", "https://www.github.com/ferryx")).toBe(true);
+    expect(isStrongUrlMatch("https://git", "https://github.com/ferryx")).toBe(true);
+    expect(isStrongUrlMatch("ko.wikipedia.org/wiki/한글", "https://ko.wikipedia.org/wiki/%ED%95%9C%EA%B8%80")).toBe(true);
+  });
+
+  it("rejects loose path, query, subsequence, multi-word, and bare scheme/www queries", () => {
+    expect(isStrongUrlMatch("ghub", "https://github.com")).toBe(false);
+    expect(isStrongUrlMatch("f3pub", "http://127.0.0.1:5000/target?f3pub")).toBe(false);
+    expect(isStrongUrlMatch("rust", "https://doc.rust-lang.org/book/")).toBe(false);
+    expect(isStrongUrlMatch("www", "https://www.reddit.com")).toBe(false);
+    expect(isStrongUrlMatch("http", "https://example.com")).toBe(false);
+    expect(isStrongUrlMatch("git hub", "https://github.com")).toBe(false);
+  });
+
+  it("matches Korean NFC and NFD forms consistently in fuzzyMatchScore and searchBrowserHistory", () => {
+    const nfc = "\ud55c\uae00";
+    const nfd = "\u1112\u1161\u11ab\u1100\u1173\u11af";
+    expect(fuzzyMatchScore(nfc, nfd)).toBe(100);
+    const hits = searchBrowserHistory([
+      entry({ url: "https://ko.wikipedia.org/wiki/%ED%95%9C%EA%B8%80", title: "" }),
+    ], nfc);
+    expect(hits).toHaveLength(1);
   });
 });

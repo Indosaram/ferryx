@@ -6,8 +6,6 @@ import {
   ExternalLink,
   ZoomIn,
   ZoomOut,
-  Target,
-  RefreshCw,
   History as HistoryIcon,
   Bug,
   MousePointer2,
@@ -17,15 +15,13 @@ import {
   MoreHorizontal,
   BookOpen,
   Puzzle,
+  X,
   type LucideIcon,
 } from "lucide-react";
 import {
   BROWSER_SHORTCUT_EVENT,
-  extractBrowserErrorCode,
-  focusBrowser,
   focusAppWebview,
   getBrowserEngineStatus,
-  getBrowserState,
   onBrowserShortcutRequested,
   openBrowserDevtools,
   openExternalUrl,
@@ -35,6 +31,7 @@ import {
   type BrowserShortcutDomEvent,
   type DesignFeedbackTarget,
 } from "../lib/browserTauri";
+import { describeBrowserError } from "../lib/browserErrorText";
 import { UrlSecurityIcon } from "./browser/UrlSecurityIcon";
 import { BrowserHistoryMenu } from "./browser/BrowserHistoryMenu";
 import { BrowserOmniboxList, omniboxSuggestionTarget, useOmniboxSuggestions } from "./browser/BrowserOmniboxSuggestions";
@@ -138,11 +135,10 @@ function ToolbarButton({
 
 type ExtensionsStatus = "loading" | "error" | BrowserEngineStatus;
 
-/** Every toolbar failure names the action the user took plus the backend's structured code, so a
- * failed action can never read as a successful one. The code comes from the IPC error contract,
- * never from matching message prose. */
+/** Every toolbar failure names the action the user took plus plain-words error text so a
+ * failed action can never read as a successful one. */
 function actionFailureMessage(action: string, error: unknown): string {
-  return `${action} failed: ${extractBrowserErrorCode(error)}`;
+  return `${action} failed: ${describeBrowserError(error)}`;
 }
 
 interface BrowserToolbarProps {
@@ -251,7 +247,7 @@ export function BrowserToolbar({
       })
       .catch((error: unknown) => {
         if (disposed) return;
-        setExtensionsErrorCode(extractBrowserErrorCode(error));
+        setExtensionsErrorCode(describeBrowserError(error));
         setExtensionsStatus("error");
       });
     return () => {
@@ -318,6 +314,7 @@ export function BrowserToolbar({
         // tab is at 100% (no remembered zoom and nothing to change).
         if (applied !== null) showZoom(applied);
         else if (!isPrivate) showZoom(1.0);
+        setActionError(null);
       })
       .catch((error: unknown) => {
         if (request === zoomRequestRef.current) setActionError(actionFailureMessage("Site zoom", error));
@@ -570,67 +567,7 @@ export function BrowserToolbar({
     await applyZoom("reset");
   }
 
-  const handleFocus = async () => {
-    try {
-      await focusBrowser(tab.browserId);
-      setActionError(null);
-    } catch (error) {
-      setActionError(actionFailureMessage("Focus", error));
-    }
-  };
-
-  const handleSyncState = async () => {
-    try {
-      const state = await getBrowserState(tab.browserId);
-      if (state.url && state.url !== inputUrl) {
-        inputDirtyRef.current = false;
-        setInputUrl(state.url);
-        setHistoryQuery("");
-      }
-      showZoom(state.zoomFactor);
-      setActionError(null);
-    } catch (error) {
-      setActionError(actionFailureMessage("Sync state", error));
-    }
-  };
-
-  // A declaration: the shortcut handlers above read it before this line runs.
-  function toggleHistory() {
-    recentHistory.refresh();
-    setOmniboxOpen(false);
-    setHistoryOpen((open) => !open);
-  }
-
-  const hardReloadSupported = isHardReloadSupportedPlatform();
-  const modKey = isMacHost() ? "Cmd" : "Ctrl";
-  const readerOpen = useBrowserReaderOpen(tab.browserId);
-  const hasOpenableUrl = Boolean(tab.url) && tab.url !== "about:blank";
-  const omniboxListOpen = omniboxOpen && omniboxEntries.length > 0;
-  const omniboxOptionId = (index: number) => `${omniboxId}-option-${index}`;
-
-  const handleReload = (event: React.MouseEvent<HTMLButtonElement>) => {
-    if (hardReloadSupported && event.shiftKey) {
-      onReload({ ignoreCache: true });
-      return;
-    }
-    onReload();
-  };
-
-  const handleDevtools = () => {
-    // A rejected devtools open is otherwise an unhandled rejection: the user clicks and
-    // nothing happens, with no reason shown anywhere.
-    void openBrowserDevtools(tab.browserId)
-      .then(() => setActionError(null))
-      .catch((error: unknown) => setActionError(actionFailureMessage("DevTools", error)));
-  };
-
-  const openChromiumTab = () => {
-    window.dispatchEvent(
-      new CustomEvent("ferryx:open-browser-url", { detail: { url: tab.url, profileId: tab.profileId } }),
-    );
-  };
-
-  // The same four actions render as icon buttons (wide) or icon + text buttons (More row).
+  // The secondary actions render as icon buttons (wide) or icon + text buttons (More row).
   const secondaryActionButtons = (variant: "icon" | "row") => (
     <>
       <ToolbarButton
@@ -642,20 +579,6 @@ export function BrowserToolbar({
         shortcut="browser.readerMode"
         testId="browser-toolbar-reader"
         onClick={() => toggleBrowserReader(tab.browserId)}
-      />
-      <ToolbarButton
-        icon={Target}
-        label="Focus webview"
-        title="Focus webview: send keyboard input to the page"
-        variant={variant}
-        onClick={() => void handleFocus()}
-      />
-      <ToolbarButton
-        icon={RefreshCw}
-        label="Sync browser state"
-        title="Sync browser state: re-read the page URL and zoom"
-        variant={variant}
-        onClick={() => void handleSyncState()}
       />
       <ToolbarButton icon={Bug} label="DevTools" title="Open DevTools for this page" variant={variant} onClick={handleDevtools} />
       <ToolbarButton
@@ -827,7 +750,7 @@ export function BrowserToolbar({
             <ToolbarButton
               icon={MoreHorizontal}
               label="More"
-              title="More actions: reader view, zoom, focus, sync, DevTools, select element, print, save as PDF"
+              title="More actions: reader view, zoom, DevTools, select element, print, save as PDF"
               hasPopup
               expanded={moreRowOpen}
               controls={moreRowOpen ? moreRowId : undefined}
@@ -839,7 +762,7 @@ export function BrowserToolbar({
       </div>
 
       {moreRowOpen ? (
-        <div id={moreRowId} data-testid="browser-toolbar-more-row" className="flex flex-wrap items-center gap-1 border-t border-border/70 px-3 py-1.5">
+        <div id={moreRowId} data-testid="browser-toolbar-more-row" className="flex max-h-32 flex-wrap items-center gap-1 overflow-y-auto border-t border-border/70 px-3 py-1.5">
           {zoomControls("row")}
           <span aria-hidden="true" className="mx-1 h-4 w-px bg-border/70" />
           {secondaryActionButtons("row")}
@@ -847,7 +770,7 @@ export function BrowserToolbar({
       ) : null}
 
       {extensionsOpen ? (
-        <div id={extensionsRowId} data-testid="browser-extensions-row" className="flex flex-wrap items-center gap-2 border-t border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
+        <div id={extensionsRowId} data-testid="browser-extensions-row" className="flex max-h-24 flex-wrap items-center gap-2 overflow-y-auto border-t border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
           <Puzzle className="size-3.5 shrink-0" />
           {extensionsStatus === "loading" ? (
             <span role="status">Checking the browser engine…</span>
@@ -870,8 +793,16 @@ export function BrowserToolbar({
       ) : null}
 
       {actionError ? (
-        <div role="alert" data-testid="browser-toolbar-error" className="border-t border-border/70 px-3 py-1 text-[10px] text-destructive">
-          {actionError}
+        <div role="alert" data-testid="browser-toolbar-error" className="flex items-center justify-between gap-2 border-t border-border/70 px-3 py-1 text-[10px] text-destructive">
+          <span className="min-w-0 flex-1 truncate">{actionError}</span>
+          <button
+            type="button"
+            aria-label="Dismiss"
+            onClick={() => setActionError(null)}
+            className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <X className="size-3" aria-hidden="true" />
+          </button>
         </div>
       ) : null}
       {pick.popover}

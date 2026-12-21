@@ -220,6 +220,11 @@ export async function captureBrowserThumbnail(browserId: string): Promise<string
   return invoke<string>("cmd_browser_capture_thumbnail", { browserId });
 }
 
+/** A page-sized still, in device pixels, for the pane to show while an overlay hides the page. */
+export async function captureBrowserStill(browserId: string, width: number, height: number): Promise<string> {
+  return invoke<string>("cmd_browser_capture_still", { browserId, width, height });
+}
+
 const browserLifecycleQueues = new Map<string, Promise<void>>();
 
 function enqueueBrowserLifecycle(browserId: string, operation: () => Promise<void>): Promise<void> {

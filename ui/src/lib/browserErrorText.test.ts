@@ -4,7 +4,15 @@ import { browserErrorText, describeBrowserError, isVaultUnavailable, VAULT_UNAVA
 
 describe("browserErrorText", () => {
   it("never shows a known code verbatim", () => {
-    for (const code of ["BROWSER_FIND_FAILED", "BROWSER_NOT_FOUND", VAULT_UNAVAILABLE_CODE, "UNKNOWN_ERROR"]) {
+    for (const code of [
+      "BROWSER_FIND_FAILED",
+      "BROWSER_NOT_FOUND",
+      "IO_ERROR",
+      "INTERNAL_ERROR",
+      "INVALID_ARGUMENT",
+      VAULT_UNAVAILABLE_CODE,
+      "UNKNOWN_ERROR",
+    ]) {
       expect(browserErrorText(code)).not.toContain(code);
     }
   });
@@ -15,9 +23,10 @@ describe("browserErrorText", () => {
     expect(text).not.toBe(browserErrorText("BROWSER_VAULT_PROMPT_EXPIRED"));
   });
 
-  it("passes an unmapped code through so it stays identifiable", () => {
-    expect(browserErrorText("SOME_NEW_CODE")).toBe("SOME_NEW_CODE");
-    expect(describeBrowserError({ code: "SOME_NEW_CODE", message: "x" })).toBe("SOME_NEW_CODE");
+  it("never lets an unknown raw code reach the user and keeps translated prose intact", () => {
+    expect(browserErrorText("SOME_NEW_CODE")).toBe("Something went wrong.");
+    expect(describeBrowserError({ code: "SOME_NEW_CODE", message: "x" })).toBe("Something went wrong.");
+    expect(browserErrorText("That download has already finished.")).toBe("That download has already finished.");
   });
 
   it("recognizes the vault-unavailable rejection", () => {

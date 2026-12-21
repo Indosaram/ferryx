@@ -19,7 +19,7 @@
 // same `browserId` into a Space's Today list, so the page keeps its state and the coordinator
 // hands the native surface over without a reload.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { Check, ChevronDown, ChevronUp, Globe, Link, X } from "lucide-react";
 
 import {
@@ -29,8 +29,16 @@ import {
   type BrowserStore,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
-import { focusAppWebview, focusBrowser, navigateBrowser, onBrowserShortcutRequested, reloadBrowser } from "../../../lib/browserTauri";
+import {
+  focusAppWebview,
+  focusBrowser,
+  navigateBrowser,
+  onBrowserShortcutRequested,
+  reloadBrowser,
+  type BrowserReloadOptions,
+} from "../../../lib/browserTauri";
 import { normalizeBrowserAddress, type BrowserSettingsState, loadBrowserSettings } from "../../../lib/browserSettings";
+import { notifyNativeSurfaceOcclusionChanged } from "../../../lib/nativeTerminalVisibility";
 import {
   MINI_PANE_VIEWPORT_MARGIN,
   clampMiniPaneGeometry,
@@ -51,6 +59,52 @@ import "./maho.css";
 /** Gap the docked card keeps below the window's titlebar/toolbar row. */
 const DOCKED_TOP_INSET = 64;
 
+const TERMINAL_OR_FIND_SELECTOR =
+  '[data-testid="browser-find-bar"], [data-testid="native-terminal-pane"], .terminal-host, .xterm';
+const ESCAPE_PASSTHROUGH_SELECTOR = [
+  TERMINAL_OR_FIND_SELECTOR,
+  '[role="menu"]',
+  '[role="listbox"]',
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[data-maho-command-bar="true"]',
+  '[data-maho-tab-switcher="true"]',
+  '[data-radix-popper-content-wrapper]',
+].join(", ");
+const HIGHER_OVERLAY_SELECTOR = [
+  '[data-maho-command-bar="true"]',
+  '[data-maho-tab-switcher="true"]',
+  '[role="menu"]',
+  '[role="listbox"]',
+  '[data-radix-popper-content-wrapper]',
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+].join(", ");
+
+function isMiniEscapeIgnored(event: KeyboardEvent, composing: boolean): boolean {
+  if (event.defaultPrevented) return true;
+  if (composing || event.isComposing || event.keyCode === 229) return true;
+  const target = event.target instanceof Element ? event.target : null;
+  if (target?.closest(ESCAPE_PASSTHROUGH_SELECTOR) !== null) return true;
+  const active = typeof document !== "undefined" && document.activeElement instanceof Element
+    ? document.activeElement
+    : null;
+  if (active?.closest(TERMINAL_OR_FIND_SELECTOR) !== null) return true;
+  if (typeof document !== "undefined") {
+    for (const overlay of document.querySelectorAll(HIGHER_OVERLAY_SELECTOR)) {
+      if (overlay.closest('[aria-hidden="true"], [hidden]') !== null) continue;
+      if (
+        overlay.matches('[role="dialog"], [role="alertdialog"]') &&
+        overlay.closest('[data-native-terminal-yield="off"]') !== null
+      ) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 export type MahoMiniPaneProps = {
   store?: BrowserStore;
   /** The app's resolved light/dark scheme; the card's Space palette follows it. */
@@ -65,7 +119,7 @@ export type MahoMiniPaneProps = {
   onDestroyMiniSession: (browserId: string) => void;
   /** Overridable navigation, so tests and hosts can observe it without a backend. */
   onNavigate?: (browserId: string, url: string) => void;
-  onReload?: (browserId: string) => void;
+  onReload?: (browserId: string, options?: BrowserReloadOptions) => void;
   /** Overridable clipboard, for hosts that own one and for tests. */
   onCopyUrl?: (url: string) => void;
   /** Overridable focus forwarding, for hosts that own the native surface and for tests. */
@@ -129,6 +183,7 @@ export function MahoMiniPane({
   const geometryRef = useRef(geometry);
   geometryRef.current = geometry;
   const dragRef = useRef<null | { kind: "move" | "resize"; startX: number; startY: number; base: MahoMiniPaneGeometry }>(null);
+  const addressComposingRef = useRef(false);
   const settingsRef = useRef<BrowserSettingsState>(loadBrowserSettings());
   settingsRef.current = loadBrowserSettings();
 
@@ -149,10 +204,15 @@ export function MahoMiniPane({
   const shortcutLabel = isMacShortcutPlatform() ? "⌘O" : "Ctrl+O";
 
   useEffect(() => {
+    addressComposingRef.current = false;
     setDraftUrl(miniUrl && miniUrl !== "about:blank" ? shortHost(miniUrl, displayHost(miniUrl)) : "");
     setCopied(false);
     setCompact(false);
   }, [miniBrowserId, miniUrl]);
+
+  useLayoutEffect(() => {
+    notifyNativeSurfaceOcclusionChanged();
+  }, [visible, compact, geometry.x, geometry.y, geometry.width, geometry.height, miniBrowserId]);
 
   // Window resizes can strand a dragged card off-screen; re-clamp and re-persist.
   useEffect(() => {
@@ -251,8 +311,12 @@ export function MahoMiniPane({
 
   useEffect(() => {
     if (!visible || !miniBrowserId) return;
+    // Escape while the mini's native page holds OS focus goes straight to that page (closing
+    // in-page dialogs/fullscreen) and intentionally never reaches this app-webview listener.
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === "Escape") {
+        if (isMiniEscapeIgnored(event, addressComposingRef.current)) return;
         event.preventDefault();
         close();
         return;
@@ -310,12 +374,12 @@ export function MahoMiniPane({
   );
 
   const reload = useCallback(
-    (browserId: string) => {
+    (browserId: string, options?: BrowserReloadOptions) => {
       if (onReload) {
-        onReload(browserId);
+        onReload(browserId, options);
         return;
       }
-      void reloadBrowser(browserId).catch(reportMahoActionFailure("Reload"));
+      void reloadBrowser(browserId, options).catch(reportMahoActionFailure("Reload"));
     },
     [onReload],
   );
@@ -349,7 +413,7 @@ export function MahoMiniPane({
     ...(paletteStyle as unknown as CSSProperties),
     position: "fixed",
     width: `${geometry.width}px`,
-    height: `${geometry.height}px`,
+    height: compact ? "auto" : `${geometry.height}px`,
     maxWidth: `calc(100vw - ${MINI_PANE_VIEWPORT_MARGIN * 2}px)`,
     maxHeight: `calc(100vh - ${MINI_PANE_VIEWPORT_MARGIN * 2}px)`,
     ...(docked
@@ -366,6 +430,7 @@ export function MahoMiniPane({
       data-docked={docked ? "true" : "false"}
       data-visible={visible ? "true" : "false"}
       data-compact={compact ? "true" : "false"}
+      data-native-browser-occlusion="rect"
       aria-label="Maho Mini"
       aria-hidden={visible ? undefined : true}
       style={cardStyle}
@@ -397,7 +462,17 @@ export function MahoMiniPane({
           placeholder="Search or enter address"
           title={host}
           onChange={(event) => setDraftUrl(event.target.value)}
+          onCompositionStart={() => {
+            addressComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            addressComposingRef.current = false;
+          }}
+          onBlur={() => {
+            addressComposingRef.current = false;
+          }}
           onKeyDown={(event) => {
+            if (addressComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key !== "Enter") return;
             event.preventDefault();
             navigateTo(miniTab.browserId, draftUrl);
@@ -467,7 +542,7 @@ export function MahoMiniPane({
             visible
             chromeMode="maho-minimal"
             onNavigate={(url) => navigateTo(miniTab.browserId, url)}
-            onReload={() => reload(miniTab.browserId)}
+            onReload={(options) => reload(miniTab.browserId, options)}
           />
         ) : null}
       </div>

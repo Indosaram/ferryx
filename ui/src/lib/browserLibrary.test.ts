@@ -1,11 +1,16 @@
+import { act, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
+const listen = vi.hoisted(() => vi.fn(async () => () => {}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("@tauri-apps/api/event", () => ({ listen }));
 
 import {
   normalizeSuggestionUrl,
   rankOmniboxSuggestions,
+  useBookmarks,
+  type BookmarksView,
   type HostHistoryEntry,
 } from "./browserLibrary";
 import { BROWSER_HISTORY_STORAGE_KEY } from "./storageKeys";
@@ -103,5 +108,98 @@ describe("migrateLegacyBrowserHistory", () => {
     const { migrateLegacyBrowserHistory } = await import("./browserLibrary");
     await expect(migrateLegacyBrowserHistory()).resolves.toBe(0);
     expect(invoke).not.toHaveBeenCalled();
+  });
+});
+
+describe("useBookmarks", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    listen.mockReset();
+    listen.mockImplementation(async () => () => {});
+  });
+
+  function BookmarksProbe() {
+    const { tree, error, refresh } = useBookmarks();
+    return (
+      <div>
+        <span data-testid="titles">{tree.bookmarks.map((b) => b.title).join(",")}</span>
+        <span data-testid="error">{error ?? ""}</span>
+        <button type="button" onClick={refresh}>Refresh</button>
+      </div>
+    );
+  }
+
+  it("ignores stale responses when an older refresh resolves after a newer one", async () => {
+    const resolvers: Array<(view: BookmarksView) => void> = [];
+    invoke.mockImplementation((command: string) => {
+      if (command === "cmd_browser_bookmarks_get") {
+        return new Promise<BookmarksView>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    render(<BookmarksProbe />);
+    expect(resolvers).toHaveLength(1);
+
+    // Trigger a newer refresh before the first response returns.
+    act(() => {
+      screen.getByRole("button", { name: "Refresh" }).click();
+    });
+    expect(resolvers).toHaveLength(2);
+
+    // Newer response arrives first.
+    await act(async () => {
+      resolvers[1]({
+        tree: {
+          version: 1,
+          folders: [],
+          bookmarks: [{ id: "new", title: "Newer", url: "https://new.test", parentId: "bar", position: 0, createdAt: 2 }],
+        },
+        recovery: null,
+      });
+    });
+    expect(screen.getByTestId("titles")).toHaveTextContent("Newer");
+
+    // Older response arrives later: must NOT overwrite the newer state.
+    await act(async () => {
+      resolvers[0]({
+        tree: {
+          version: 1,
+          folders: [],
+          bookmarks: [{ id: "old", title: "Stale", url: "https://old.test", parentId: "bar", position: 0, createdAt: 1 }],
+        },
+        recovery: "recoveredFromBackup",
+      });
+    });
+    expect(screen.getByTestId("titles")).toHaveTextContent("Newer");
+    expect(screen.getByTestId("error")).toHaveTextContent("");
+  });
+
+  it("ignores pending responses that settle after unmount", async () => {
+    let rejectRead: ((err: unknown) => void) | null = null;
+    const unlisten = vi.fn();
+    listen.mockResolvedValue(unlisten);
+    invoke.mockImplementation((command: string) => {
+      if (command === "cmd_browser_bookmarks_get") {
+        return new Promise<BookmarksView>((_, reject) => {
+          rejectRead = reject;
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { unmount } = render(<BookmarksProbe />);
+    await act(async () => {});
+    unmount();
+    expect(unlisten).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      rejectRead?.({ code: "IO_ERROR" });
+    });
+    expect(consoleError).not.toHaveBeenCalled();
+    consoleError.mockRestore();
   });
 });

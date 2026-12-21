@@ -6,7 +6,9 @@ import { loadAdvancedFeatures, setAdvancedFeaturesFallbackForTests } from "../li
 import { parseDagRunSnapshot } from "../lib/dagTypes";
 import { ADVANCED_FEATURES_STORAGE_KEY, PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
 import type { TerminalSession, Worktree } from "../lib/types";
+import { browserStore } from "../state/browserStore";
 import { dagStore } from "../state/dagStore";
+import { clearWorkspaceSnapshots, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
 import { EmptyWorkspaceView } from "./EmptyWorkspaceView";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
@@ -181,6 +183,8 @@ const ALL_ENTRIES = {
 
 beforeEach(() => {
   localStorage.clear();
+  browserStore.setState({ tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} });
+  clearWorkspaceSnapshots();
   setAdvancedFeaturesFallbackForTests(null);
   native.getTerminalPreferences.mockResolvedValue({
     fontFamily: "Noto Sans KR",
@@ -197,6 +201,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  browserStore.setState({ tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} });
+  clearWorkspaceSnapshots();
   dagStore.reset();
   localStorage.clear();
 });
@@ -253,5 +259,59 @@ describe("advanced features progressive disclosure", () => {
       fireEvent.click(screen.getByRole("switch", { name: "Advanced features" }));
     });
     expect(entryPoints()).toEqual(CORE_ENTRIES);
+  });
+
+  it("keeps Settings > Browser reachable when an open browser exists or settings opens to Browser directly", () => {
+    expect(loadAdvancedFeatures()).toBe(false);
+
+    browserStore.setState({
+      tabs: {
+        "b-open": {
+          browserId: "b-open",
+          url: "https://example.com",
+          title: "Example",
+          profileId: "default",
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+        },
+      },
+      activeTabId: "b-open",
+    });
+
+    const { unmount } = render(<SettingsDialog open onClose={vi.fn()} />);
+    expect(settingsSections()).toContain("Browser");
+    unmount();
+
+    browserStore.setState({ tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} });
+    setWorkspaceSnapshot("ws-browser", {
+      layout: {
+        tabs: [
+          {
+            kind: "browser",
+            id: "tab-browser",
+            label: "Docs",
+            browserId: "b-wt",
+            url: "https://example.org",
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+          },
+        ],
+        activeTabId: "tab-browser",
+        layoutsByTabId: {},
+      },
+      sessions: [],
+      pendingTerminalSessions: [],
+    });
+
+    const second = render(<SettingsDialog open onClose={vi.fn()} />);
+    expect(settingsSections()).toContain("Browser");
+    second.unmount();
+
+    clearWorkspaceSnapshots();
+    render(<SettingsDialog open onClose={vi.fn()} initialSection="browser" />);
+    expect(settingsSections()).toContain("Browser");
+    expect(screen.getByRole("region", { name: "Browser" })).toBeInTheDocument();
   });
 });

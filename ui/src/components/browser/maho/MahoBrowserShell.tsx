@@ -34,7 +34,11 @@ import {
 } from "react";
 
 import { copyTextToClipboard } from "../../../lib/clipboard";
+import { openBrowserExtensionPage, openSettingsSection } from "../../../lib/browserExtensions";
+import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
+import { printBrowser, stepBrowserZoom } from "../../../lib/browserSystem";
 import {
+  BROWSER_SHORTCUT_EVENT,
   captureBrowserThumbnail,
   onBrowserStateChanged,
   type BrowserShortcutAction,
@@ -43,11 +47,13 @@ import {
   focusAppWebview,
   focusBrowser,
   navigateBrowser,
+  openBrowserDevtools,
+  openExternalUrl,
   reloadBrowser,
   requestBrowserShortcut,
   type BrowserReloadOptions,
 } from "../../../lib/browserTauri";
-import { browserTabNavigation, goBackInBrowserTab, goForwardInBrowserTab } from "../../../lib/browserTabNavigation";
+import { browserTabNavigation, goBackInBrowserTab, goForwardInBrowserTab, useBrowserTabNavigation } from "../../../lib/browserTabNavigation";
 import { registerMiniBrowserLinkOpener } from "../../../lib/linkRouting";
 import {
   clampSidebarWidth,
@@ -60,11 +66,13 @@ import { getNativeWindowFocused } from "../../../lib/nativeWindowFocus";
 import { safeRandomUUID } from "../../../lib/uuid";
 import {
   browserStore,
-  selectActiveBrowserId,
   selectFavoriteTabs,
+  selectFocusedBrowserId,
   selectFolders,
   selectMruTabs,
   selectPinnedTabs,
+  selectSplitCandidate,
+  selectSplitSecondaryId,
   selectTabsInSection,
   selectTodayTabs,
   useBrowserStore,
@@ -108,13 +116,6 @@ export { BROWSER_MODE_SHORTCUT_EVENT, type BrowserModeShortcutDetail };
 const KEYBOARD_STEP = 16;
 
 const RANGE = SIDEBAR_RANGE_BY_MODE.browser;
-
-function activeBrowserIdOf(state: {
-  activeBrowserIdBySpace: Readonly<Record<string, string | null>>;
-  activeSpaceId: string;
-}): string | null {
-  return state.activeBrowserIdBySpace[state.activeSpaceId] ?? null;
-}
 
 /**
  * Watches, from now on, for the person moving the keyboard themselves: the window losing focus
@@ -184,9 +185,9 @@ export async function openMiniBrowserTab(
   let created: BrowserState | undefined;
   try {
     created = await createBrowser({ browserId, url, visible: false, ...(profile ? { profile } : {}) });
-  } catch {
-    // The host refused the session; the link still falls back through `routeHttpLink`.
-    return null;
+  } catch (error) {
+    reportMahoActionFailure("Mini browser")(error);
+    throw error;
   }
   if (!registerNewTab(store, browserId, url, created, profile)) return null;
   store.setMini(browserId);
@@ -253,9 +254,24 @@ export function useMahoBrowserRuntime(enabled: boolean, store: BrowserStore = br
 
   useEffect(() => {
     if (!enabled) return;
-    return registerMiniBrowserLinkOpener(async (url) => {
-      await openMiniBrowserTab(url, store);
+    const stopNavListener = onBrowserStateChanged((event) => {
+      if (event.loading !== false) return;
+      const current = store.getState();
+      if (current.miniBrowserId === event.browserId) return;
+      const tab = current.tabs[event.browserId];
+      if (!tab) return;
+      const profileId = tab.private || isPrivateBrowserProfileId(tab.profileId)
+        ? PRIVATE_BROWSER_PROFILE.id
+        : tab.profileId;
+      browserTabNavigation.record(event.browserId, event.url, event.title, profileId);
     });
+    const stopOpener = registerMiniBrowserLinkOpener(async (url) => {
+      await openMiniBrowserTab(url, store).catch(() => undefined);
+    });
+    return () => {
+      stopOpener();
+      void stopNavListener.then((stop) => stop(), () => undefined);
+    };
   }, [enabled, store]);
 }
 
@@ -270,6 +286,8 @@ export type MahoBrowserShellOptions = {
   onRevealBrowser?: (browserId: string) => void;
   /** Opens the rail so the chip's Details can reveal the Agent Tasks section. */
   onOpenDrawer?: () => void;
+  /** Collapses or expands the shared drawer from the sidebar's collapse button. */
+  onToggleSidebar?: () => void;
   /** Puts a browser tab in a pane beside the focused terminal; omitted on hosts without panes. */
   onOpenBesideTerminal?: (browserId: string) => void;
   /** A tab closed here ended its session; the host drops any pane that still shows it. */
@@ -297,6 +315,7 @@ export function useMahoBrowserShell({
   activity,
   onRevealBrowser,
   onOpenDrawer,
+  onToggleSidebar,
   onOpenBesideTerminal,
   onSessionClosed,
   store = browserStore,
@@ -304,8 +323,15 @@ export function useMahoBrowserShell({
   const onSessionClosedRef = useRef(onSessionClosed);
   onSessionClosedRef.current = onSessionClosed;
   const state = useBrowserStore((snapshot) => snapshot, store);
-  const activeBrowserId = selectActiveBrowserId(state);
-  const activeTab = activeBrowserId ? state.tabs[activeBrowserId] ?? null : null;
+  const focusedBrowserId = selectFocusedBrowserId(state);
+  const focusedTab = focusedBrowserId ? state.tabs[focusedBrowserId] ?? null : null;
+  const splitSecondaryId = selectSplitSecondaryId(state);
+  const splitCandidate = useMemo(() => selectSplitCandidate(state), [state]);
+  const navigation = useBrowserTabNavigation(
+    focusedBrowserId ?? "",
+    Boolean(focusedTab?.canGoBack),
+    Boolean(focusedTab?.canGoForward),
+  );
   const mruTabs = useMemo(() => selectMruTabs(state), [state]);
   // The `@` picker's tabs: every open tab but the transient mini.
   const openTabs = useMemo(
@@ -351,16 +377,20 @@ export function useMahoBrowserShell({
   useEffect(() => {
     let disposed = false;
     let unsupported = false;
-    let previousId = selectActiveBrowserId(store.getState());
+    let previousId = selectFocusedBrowserId(store.getState());
     const inFlight = new Set<string>();
     const recapture = new Set<string>();
+    const isPrivateTab = (tab: { private?: boolean; profileId?: string } | undefined) =>
+      Boolean(tab && (tab.private || isPrivateBrowserProfileId(tab.profileId)));
     const refresh = async (browserId: string) => {
-      if (disposed || unsupported || !store.getState().tabs[browserId]) return;
+      const currentTab = store.getState().tabs[browserId];
+      if (disposed || unsupported || !currentTab || isPrivateTab(currentTab)) return;
       if (inFlight.has(browserId)) { recapture.add(browserId); return; }
       inFlight.add(browserId);
       try {
         const data = await captureBrowserThumbnail(browserId);
-        if (!disposed && store.getState().tabs[browserId]) {
+        const latestTab = store.getState().tabs[browserId];
+        if (!disposed && latestTab && !isPrivateTab(latestTab)) {
           setThumbnails((current) => ({ ...current, [browserId]: data }));
         }
       } catch (error) {
@@ -374,13 +404,13 @@ export function useMahoBrowserShell({
     };
     if (previousId) void refresh(previousId);
     const unsubscribe = store.subscribe((next) => {
-      const nextId = selectActiveBrowserId(next);
+      const nextId = selectFocusedBrowserId(next);
       if (previousId && previousId !== nextId) void refresh(previousId);
       previousId = nextId;
       setThumbnails((current) => {
         const ids = Object.keys(current);
-        return ids.some((id) => !next.tabs[id])
-          ? Object.fromEntries(ids.filter((id) => next.tabs[id]).map((id) => [id, current[id]]))
+        return ids.some((id) => !next.tabs[id] || isPrivateTab(next.tabs[id]))
+          ? Object.fromEntries(ids.filter((id) => next.tabs[id] && !isPrivateTab(next.tabs[id])).map((id) => [id, current[id]]))
           : current;
       });
     });
@@ -398,7 +428,8 @@ export function useMahoBrowserShell({
     open: boolean;
     mode: MahoCommandBarMode;
     initialQuery: string;
-  }>({ open: false, mode: "navigate", initialQuery: "" });
+    targetBrowserId: string | null;
+  }>({ open: false, mode: "navigate", initialQuery: "", targetBrowserId: null });
   const [switcher, setSwitcher] = useState<{ open: boolean; direction: MahoTabSwitcherDirection; index: number }>({
     open: false,
     direction: "forward",
@@ -459,8 +490,18 @@ export function useMahoBrowserShell({
    */
   const activateTab = useCallback(
     (browserId: string) => {
-      const tab = store.getState().tabs[browserId];
+      const current = store.getState();
+      const tab = current.tabs[browserId];
       if (!tab) return;
+      if (browserId === selectSplitSecondaryId(current)) {
+        if (tab.suspended) {
+          void activateMahoTab(store, browserId, (id) => store.focusSplitPane(id))
+            .catch(() => toast.error("Could not restore tab"));
+          return;
+        }
+        store.focusSplitPane(browserId);
+        return;
+      }
       if (tab.suspended) {
         void activateMahoTab(store, browserId).catch(() => toast.error("Could not restore tab"));
         return;
@@ -523,15 +564,18 @@ export function useMahoBrowserShell({
     }
   }, [state.tabs]);
 
-  const openCommandBar = useCallback((mode: MahoCommandBarMode) => {
+  const openCommandBar = useCallback((mode: MahoCommandBarMode, targetBrowserIdOverride?: string | null) => {
     const current = store.getState();
-    const currentId = activeBrowserIdOf(current);
-    const url = currentId ? current.tabs[currentId]?.url ?? "" : "";
+    const targetId = targetBrowserIdOverride !== undefined
+      ? targetBrowserIdOverride
+      : selectFocusedBrowserId(current);
+    const url = targetId ? current.tabs[targetId]?.url ?? "" : "";
     setCommandBar({
       open: true,
       mode,
       // `Cmd+L` seeds the live address; `Cmd+T` starts empty so a new tab is a fresh search.
       initialQuery: mode === "navigate" && url && url !== "about:blank" ? url : "",
+      targetBrowserId: targetId,
     });
   }, [store]);
 
@@ -559,10 +603,10 @@ export function useMahoBrowserShell({
   const handleCommandBarNavigate = useCallback(
     (url: string, target: MahoCommandBarTarget, profileId?: string) => {
       const current = store.getState();
-      const currentId = activeBrowserIdOf(current);
+      const targetId = commandBar.targetBrowserId ?? selectFocusedBrowserId(current);
       // A private tab's row names its profile: its address opens there, never in the default one.
       if (target === "mini") {
-        void openMiniBrowserTab(url, store, profileId);
+        void openMiniBrowserTab(url, store, profileId).catch(() => undefined);
         return;
       }
       if (target === "new-tab") {
@@ -571,14 +615,14 @@ export function useMahoBrowserShell({
       }
       // "current" with no tab in the Space has nothing to replace: open one instead of
       // navigating a session that does not exist.
-      if (!currentId || !current.tabs[currentId]) {
+      if (!targetId || !current.tabs[targetId]) {
         void createMahoBrowserTab(url, store).catch(reportMahoActionFailure("New tab"));
         return;
       }
-      store.upsertTab({ browserId: currentId, url, title: null });
-      void navigateBrowser(currentId, url).catch(reportMahoActionFailure("Navigate"));
+      store.upsertTab({ browserId: targetId, url, title: null });
+      void navigateBrowser(targetId, url).catch(reportMahoActionFailure("Navigate"));
     },
-    [store],
+    [commandBar.targetBrowserId, store],
   );
 
   const handleCanvasNavigate = useCallback(
@@ -593,8 +637,8 @@ export function useMahoBrowserShell({
     void reloadBrowser(browserId, options).catch(reportMahoActionFailure("Reload"));
   }, []);
 
-  const closeActiveTab = useCallback(() => {
-    const currentId = activeBrowserIdOf(store.getState());
+  const closeActiveTab = useCallback((targetBrowserId?: string) => {
+    const currentId = targetBrowserId ?? selectFocusedBrowserId(store.getState());
     if (!currentId) return;
     // The closed page view held the keyboard. Once it is gone macOS leaves focus on the bare
     // window, where no webview sees keys. As in Chrome, the page that takes the closed tab's
@@ -610,7 +654,7 @@ export function useMahoBrowserShell({
     void closing.then(() => {
       if (keyboardMoved()) return;
       const current = store.getState();
-      const nextId = activeBrowserIdOf(current);
+      const nextId = selectFocusedBrowserId(current);
       const next = nextId ? current.tabs[nextId] : undefined;
       // The tab did close: a focus step that fails is not a close failure.
       void (next && !tabNeedsSession(next) ? focusBrowser(next.browserId) : focusAppWebview())
@@ -639,7 +683,7 @@ export function useMahoBrowserShell({
   const selectTabAt = useCallback(
     (index: number) => {
       const target = drawerTabOrder()[index];
-      if (target && target.browserId !== activeBrowserIdOf(store.getState())) activateTab(target.browserId);
+      if (target && target.browserId !== selectFocusedBrowserId(store.getState())) activateTab(target.browserId);
     },
     [activateTab, drawerTabOrder, store],
   );
@@ -650,11 +694,12 @@ export function useMahoBrowserShell({
       const current = store.getState();
       const order = drawerTabOrder();
       if (order.length === 0) return;
-      const index = order.findIndex((tab) => tab.browserId === activeBrowserIdOf(current));
+      const currentId = selectFocusedBrowserId(current);
+      const index = order.findIndex((tab) => tab.browserId === currentId);
       const next = index < 0
         ? order[step === 1 ? 0 : order.length - 1]
         : order[(index + step + order.length) % order.length];
-      if (next.browserId !== activeBrowserIdOf(current)) activateTab(next.browserId);
+      if (next.browserId !== currentId) activateTab(next.browserId);
     },
     [activateTab, drawerTabOrder, store],
   );
@@ -686,15 +731,20 @@ export function useMahoBrowserShell({
       const detail = (event as CustomEvent<BrowserModeShortcutDetail>).detail;
       const action = detail?.action;
       if (!action) return;
+      if (detail.browserId && store.getState().tabs[detail.browserId]) {
+        store.focusSplitPane(detail.browserId);
+      }
       switch (action) {
-        case "command-bar":
-          openCommandBar("navigate");
+        case "command-bar": {
+          const targetId = detail.browserId ?? selectFocusedBrowserId(store.getState());
+          openCommandBar(targetId ? "navigate" : "new-tab", targetId);
           return;
+        }
         case "new-tab":
           openCommandBar("new-tab");
           return;
         case "close-tab":
-          closeActiveTab();
+          closeActiveTab(detail.browserId);
           return;
         case "switcher-next":
           cycleSwitcher("forward");
@@ -722,7 +772,11 @@ export function useMahoBrowserShell({
   }, []);
 
   const dispatchBrowserAction = (action: BrowserShortcutAction) => {
-    requestBrowserShortcut({ action, browserId: activeBrowserId ?? "" });
+    requestBrowserShortcut({ action, browserId: focusedBrowserId ?? "" });
+  };
+
+  const dispatchPaneShortcut = (browserId: string, action: BrowserShortcutAction) => {
+    window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, { detail: { browserId, action } }));
   };
 
   const drawer = active && drawerOpen ? (
@@ -743,18 +797,19 @@ export function useMahoBrowserShell({
         <MahoBrowserSidebar
           store={store}
           scheme={scheme}
-          activeBrowserId={activeBrowserId}
-          canGoBack={activeTab?.canGoBack === true}
-          canGoForward={activeTab?.canGoForward === true}
+          activeBrowserId={focusedBrowserId}
+          canGoBack={navigation.canGoBack}
+          canGoForward={navigation.canGoForward}
           onBack={() => {
-            if (activeBrowserId) void goBackInBrowserTab(activeBrowserId).catch(reportMahoActionFailure("Back"));
+            if (focusedBrowserId) void goBackInBrowserTab(focusedBrowserId).catch(reportMahoActionFailure("Back"));
           }}
           onForward={() => {
-            if (activeBrowserId) void goForwardInBrowserTab(activeBrowserId).catch(reportMahoActionFailure("Forward"));
+            if (focusedBrowserId) void goForwardInBrowserTab(focusedBrowserId).catch(reportMahoActionFailure("Forward"));
           }}
           onReload={() => {
-            if (activeBrowserId) void reloadBrowser(activeBrowserId).catch(reportMahoActionFailure("Reload"));
+            if (focusedBrowserId) void reloadBrowser(focusedBrowserId).catch(reportMahoActionFailure("Reload"));
           }}
+          onToggleSidebar={onToggleSidebar}
           onActivateTab={activateTab}
           onOpenBesideTerminal={onOpenBesideTerminal}
           onSessionClosed={(id) => onSessionClosedRef.current?.(id)}
@@ -782,6 +837,7 @@ export function useMahoBrowserShell({
           libraryContent={
             <MahoLibraryMode
               store={store}
+              thumbnails={thumbnails}
               onOpenTab={activateTab}
               onOpenUrl={(url) => void createMahoBrowserTab(url, store).catch(reportMahoActionFailure("Open"))}
               onClose={() => setLibraryOpen(false)}
@@ -815,28 +871,33 @@ export function useMahoBrowserShell({
         store={store}
         active
         bannerSlot={
-          activeBrowserId ? <MahoAgentControlledBanner activity={activity} browserId={activeBrowserId} /> : null
+          focusedBrowserId ? <MahoAgentControlledBanner activity={activity} browserId={focusedBrowserId} /> : null
         }
         rightOverlayPane={
-          agentPanelOpen ? (
-            <MahoPageAgentPanel
-              tab={activeTab}
-              activity={activity}
-              tabs={openTabs}
-              pendingPrompt={pendingAgentPrompt}
-              onPendingPromptHandled={() => setPendingAgentPrompt(null)}
-              prefill={agentPrefill}
-              onPrefillHandled={() => setAgentPrefill(null)}
-              onClose={() => setAgentPanelOpen(false)}
-            />
-          ) : miniBrowserId ? (
-            <MahoMiniPane
-              store={store}
-              scheme={scheme}
-              visible
-              onDestroyMiniSession={destroyMiniBrowserSession}
-              onPromoted={(browserId) => revealTab(browserId)}
-            />
+          agentPanelOpen || miniBrowserId ? (
+            <>
+              {agentPanelOpen ? (
+                <MahoPageAgentPanel
+                  tab={focusedTab}
+                  activity={activity}
+                  tabs={openTabs}
+                  pendingPrompt={pendingAgentPrompt}
+                  onPendingPromptHandled={() => setPendingAgentPrompt(null)}
+                  prefill={agentPrefill}
+                  onPrefillHandled={() => setAgentPrefill(null)}
+                  onClose={() => setAgentPanelOpen(false)}
+                />
+              ) : null}
+              {miniBrowserId ? (
+                <MahoMiniPane
+                  store={store}
+                  scheme={scheme}
+                  visible
+                  onDestroyMiniSession={destroyMiniBrowserSession}
+                  onPromoted={(browserId) => revealTab(browserId)}
+                />
+              ) : null}
+            </>
           ) : null
         }
         onNavigate={handleCanvasNavigate}
@@ -846,14 +907,18 @@ export function useMahoBrowserShell({
         onBack={(browserId) => void goBackInBrowserTab(browserId).catch(reportMahoActionFailure("Back"))}
         onForward={(browserId) => void goForwardInBrowserTab(browserId).catch(reportMahoActionFailure("Forward"))}
         onOpenAddress={(browserId) => {
-          if (browserId) activateTab(browserId);
-          openCommandBar(browserId ? "navigate" : "new-tab");
+          if (browserId) store.focusSplitPane(browserId);
+          openCommandBar(browserId ? "navigate" : "new-tab", browserId ?? undefined);
         }}
         onCopyUrl={copyUrl}
         scheme={scheme}
       />
     </section>
   ) : null;
+
+  const commandBarTargetId = commandBar.targetBrowserId ?? focusedBrowserId;
+  const commandBarTargetTab = commandBarTargetId ? state.tabs[commandBarTargetId] ?? null : null;
+  const focusedNavigable = Boolean(focusedTab && /^(https?|file):/i.test(focusedTab.url));
 
   const overlays = (
     <>
@@ -865,9 +930,9 @@ export function useMahoBrowserShell({
         commands={[
           { id: "new-tab", title: "New tab", run: handleNewTab },
           { id: "ask-agent", title: "Ask agent on this page", run: () => setAgentPanelOpen(true), movesFocus: !agentPanelOpen },
-          { id: "attach-agent", title: "Attach agent to this tab", run: () => setAgentPanelOpen(true), disabled: !activeBrowserId, movesFocus: !agentPanelOpen },
-          { id: "ask-selection", title: "Ask agent about selection", run: () => void askAboutSelection(activeBrowserId), disabled: !activeBrowserId, movesFocus: true },
-          { id: "close-tab", title: "Close tab", run: closeActiveTab, disabled: !activeBrowserId, movesFocus: true },
+          { id: "attach-agent", title: "Attach agent to this tab", run: () => setAgentPanelOpen(true), disabled: !focusedBrowserId, movesFocus: !agentPanelOpen },
+          { id: "ask-selection", title: "Ask agent about selection", run: () => void askAboutSelection(focusedBrowserId), disabled: !focusedBrowserId, movesFocus: true },
+          { id: "close-tab", title: "Close tab", run: () => closeActiveTab(focusedBrowserId ?? undefined), disabled: !focusedBrowserId, movesFocus: true },
           {
             id: "reopen-closed-tab",
             title: "Reopen closed tab",
@@ -878,23 +943,48 @@ export function useMahoBrowserShell({
               );
             },
           },
-          { id: "reload", title: "Reload tab", run: () => { if (activeBrowserId) handleCanvasReload(activeBrowserId); }, disabled: !activeBrowserId },
-          { id: "copy-url", title: "Copy URL", run: () => { if (activeTab) copyUrl(activeTab.url); }, disabled: !activeTab },
+          { id: "reload", title: "Reload tab", run: () => { if (focusedBrowserId) handleCanvasReload(focusedBrowserId); }, disabled: !focusedBrowserId },
+          { id: "copy-url", title: "Copy URL", run: () => { if (focusedTab) copyUrl(focusedTab.url); }, disabled: !focusedTab },
           { id: "library", title: "Open library", run: () => { setLibraryOpen(true); if (!drawerOpen) dispatchBrowserAction("sidebar-toggle"); }, movesFocus: !(libraryOpen && drawerOpen) },
           { id: "tidy", title: "Tidy tabs", run: handleTidy },
           { id: "sidebar", title: "Toggle sidebar", run: () => dispatchBrowserAction("sidebar-toggle") },
-          { id: "split-right", title: "Split right", run: () => dispatchBrowserAction("split-right") },
-          { id: "split-down", title: "Split down", run: () => dispatchBrowserAction("split-down") },
-          { id: "back", title: "Go back", run: () => { if (activeBrowserId) void goBackInBrowserTab(activeBrowserId).catch((error) => toast.error(String(error))); }, disabled: !activeTab?.canGoBack },
-          { id: "forward", title: "Go forward", run: () => { if (activeBrowserId) void goForwardInBrowserTab(activeBrowserId).catch((error) => toast.error(String(error))); }, disabled: !activeTab?.canGoForward },
+          { id: "split-right", title: "Split right", run: () => { store.openSplit(state.activeSpaceId); }, disabled: Boolean(splitSecondaryId) || !splitCandidate },
+          ...(splitSecondaryId
+            ? [
+                { id: "close-split", title: "Close split", run: () => { store.closeSplit(state.activeSpaceId); } },
+                { id: "swap-split", title: "Swap split panes", run: () => { store.swapSplit(state.activeSpaceId); } },
+              ]
+            : []),
+          { id: "back", title: "Go back", run: () => { if (focusedBrowserId) void goBackInBrowserTab(focusedBrowserId).catch(reportMahoActionFailure("Back")); }, disabled: !navigation.canGoBack },
+          { id: "forward", title: "Go forward", run: () => { if (focusedBrowserId) void goForwardInBrowserTab(focusedBrowserId).catch(reportMahoActionFailure("Forward")); }, disabled: !navigation.canGoForward },
+          { id: "find", title: "Find in page", run: () => { if (focusedBrowserId) dispatchPaneShortcut(focusedBrowserId, "find"); }, disabled: !focusedBrowserId, movesFocus: true },
+          { id: "zoom-in", title: "Zoom in", run: () => { if (focusedBrowserId) void stepBrowserZoom(focusedBrowserId, "in").catch(reportMahoActionFailure("Zoom in")); }, disabled: !focusedBrowserId },
+          { id: "zoom-out", title: "Zoom out", run: () => { if (focusedBrowserId) void stepBrowserZoom(focusedBrowserId, "out").catch(reportMahoActionFailure("Zoom out")); }, disabled: !focusedBrowserId },
+          { id: "zoom-reset", title: "Reset zoom", run: () => { if (focusedBrowserId) void stepBrowserZoom(focusedBrowserId, "reset").catch(reportMahoActionFailure("Reset zoom")); }, disabled: !focusedBrowserId },
+          { id: "print", title: "Print page", run: () => { if (focusedBrowserId) void printBrowser(focusedBrowserId).catch(reportMahoActionFailure("Print")); }, disabled: !focusedBrowserId },
+          { id: "bookmark-page", title: "Bookmark page", run: () => { if (focusedBrowserId) dispatchPaneShortcut(focusedBrowserId, "bookmark-page"); }, disabled: !focusedNavigable },
+          { id: "pick-element", title: "Pick element", run: () => { if (focusedBrowserId) dispatchPaneShortcut(focusedBrowserId, "pick-element"); }, disabled: !focusedBrowserId, movesFocus: true },
+          { id: "devtools", title: "Developer Tools", run: () => { if (focusedBrowserId) void openBrowserDevtools(focusedBrowserId).catch(reportMahoActionFailure("DevTools")); }, disabled: !focusedBrowserId },
+          {
+            id: "extensions",
+            title: "Manage extensions",
+            run: () => {
+              if (focusedTab?.engine === "chromium" && !focusedTab.private && !isPrivateBrowserProfileId(focusedTab.profileId)) {
+                void openBrowserExtensionPage({ kind: "manage" }, focusedTab.profileId ?? undefined).catch(reportMahoActionFailure("Extensions"));
+                return;
+              }
+              openSettingsSection("browser", "browser-engine");
+            },
+          },
+          { id: "open-external", title: "Open in system browser", run: () => { if (focusedTab) void openExternalUrl(focusedTab.url).catch(reportMahoActionFailure("Open in system browser")); }, disabled: !focusedNavigable },
         ]}
         onClose={closeCommandBar}
         onSelectOpenTab={activateTab}
         onNavigate={handleCommandBarNavigate}
         onAskPage={handleAskPage}
-        activePageTitle={activeTab?.title ?? null}
-        activePageUrl={activeTab?.url ?? null}
-        activeBrowserId={activeBrowserId}
+        activePageTitle={commandBarTargetTab?.title ?? null}
+        activePageUrl={commandBarTargetTab?.url ?? null}
+        activeBrowserId={commandBarTargetId}
       />
       <MahoTabSwitcher
         open={switcher.open}
@@ -916,6 +1006,8 @@ export function useMahoBrowserShell({
 export type MahoBrowserMiniPaneProps = {
   /** Whether this slot is the one on screen. A hidden slot must not claim the native page. */
   visible: boolean;
+  /** Switches the shell into Browser mode after the mini tab is promoted into a Space. */
+  onOpenInSpace?: (browserId: string) => void;
   store?: BrowserStore;
 };
 
@@ -927,7 +1019,7 @@ export type MahoBrowserMiniPaneProps = {
  * The pane is Peek's floating card (`position: fixed`, see `MahoMiniPane`), so this slot is a
  * zero-footprint host: it must not reserve a column of its own beside the terminal.
  */
-export function MahoBrowserMiniPane({ visible, store = browserStore }: MahoBrowserMiniPaneProps) {
+export function MahoBrowserMiniPane({ visible, onOpenInSpace, store = browserStore }: MahoBrowserMiniPaneProps) {
   const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
   const scheme: MahoScheme = useResolvedTheme();
   if (!visible || !miniBrowserId) return null;
@@ -939,7 +1031,12 @@ export function MahoBrowserMiniPane({ visible, store = browserStore }: MahoBrows
         visible
         onDestroyMiniSession={destroyMiniBrowserSession}
         onPromoted={(browserId) => {
+          const promoted = store.getState().tabs[browserId];
+          if (promoted && store.getState().activeSpaceId !== promoted.spaceId) {
+            store.setActiveSpace(promoted.spaceId);
+          }
           store.touch(browserId);
+          onOpenInSpace?.(browserId);
         }}
         answersAddressShortcut
       />

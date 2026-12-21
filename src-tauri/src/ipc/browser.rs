@@ -9072,6 +9072,35 @@ pub async fn cmd_browser_capture_thumbnail<R: tauri::Runtime>(
     encode_browser_thumbnail(&snapshot.bytes)
 }
 
+/// A page-sized still the pane shows while an app overlay hides the native page. The image only
+/// ever lives in the returned data URL: a private tab must not leave a copy on disk.
+#[tauri::command]
+pub async fn cmd_browser_capture_still<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+    width: u32,
+    height: u32,
+) -> Result<String, IpcError> {
+    let snapshot = crate::browser::agent::page::capture(
+        &app,
+        manager.inner(),
+        &browser_id,
+        SnapshotOptions::jpeg(80).with_bounds(width, height),
+    )
+    .await?;
+    // An engine tab picks its own format, so the type comes from the snapshot, not the request.
+    use crate::browser::snapshot_source::SnapshotFormat;
+    let mime = match snapshot.format {
+        SnapshotFormat::Png => "image/png",
+        SnapshotFormat::Jpeg { .. } => "image/jpeg",
+    };
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&snapshot.bytes)
+    ))
+}
+
 #[cfg(test)]
 mod thumbnail_tests {
     #[test]

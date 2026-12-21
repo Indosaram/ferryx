@@ -1515,7 +1515,9 @@
 .maho-mini-pane[data-compact="true"] .maho-mini-space,
 .maho-mini-pane[data-compact="true"] .maho-mini-copy,
 .maho-mini-pane[data-compact="true"] .maho-mini-promote-control,
-.maho-mini-pane[data-compact="true"] .maho-mini-page { display: none; }
+.maho-mini-pane[data-compact="true"] .maho-mini-page,
+.maho-mini-pane[data-compact="true"] .maho-mini-resize { display: none; }
+.maho-mini-pane[data-compact="true"] .maho-mini-bar { border-bottom: 0; }
 .maho-mini-pane[data-compact="true"] .maho-mini-address { max-width: none; }
 .maho-now-playing { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 12px; color: var(--maho-space-foreground, var(--foreground)); background: var(--maho-space-surface-hover, var(--muted)); }
 .maho-now-playing__metadata { display: none; }

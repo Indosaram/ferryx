@@ -79,7 +79,7 @@ import {
   handleWorktreeDeletedForBrowsers,
   resolveBrowserTabSwitch,
 } from "./lib/worktreeBrowserBridge";
-import { browserStore, selectActiveBrowserId, useBrowserStore } from "./state/browserStore";
+import { browserStore, selectFocusedBrowserId, useBrowserStore } from "./state/browserStore";
 import {
   BROWSER_MODE_SHORTCUT_EVENT,
   MahoBrowserMiniPane,
@@ -1637,7 +1637,7 @@ function routeActionToBrowserMode(action: string, mode: ActivityMode): boolean {
 /** App-focused Cmd/Ctrl+D in Browser mode bookmarks the Maho tab on screen, the same as the
  * page-focused chord; the Maho pane (minimal chrome) answers the bookmark event itself. */
 function bookmarkActiveMahoTab(): void {
-  const browserId = selectActiveBrowserId(browserStore.getState());
+  const browserId = selectFocusedBrowserId(browserStore.getState());
   if (!browserId) return;
   window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, {
     detail: { browserId, action: "bookmark-page" },
@@ -6966,8 +6966,8 @@ function WorkspaceApp({
   const layoutBrowserId = shortcutContent
     ? shortcutContent.kind === "browser" ? shortcutContent.browser?.browserId ?? shortcutContent.browserId : undefined
     : activeShortcutTab?.kind === "browser" ? activeShortcutTab.browserId : undefined;
-  // The Maho tab on screen in Browser mode. Also the agent chip's notion of the visible tab.
-  const visibleBrowserId = useBrowserStore((snapshot) => selectActiveBrowserId(snapshot), browserStore);
+  // The Maho tab on screen in Browser mode (focused pane when split). Also the agent chip's notion of the visible tab.
+  const visibleBrowserId = useBrowserStore((snapshot) => selectFocusedBrowserId(snapshot), browserStore);
   // Browser mode hides the worktree layout behind the Maho tab, so app-focused browser chords
   // (history, pick, suggestions, reader, reload, zoom, ...) act on that tab, the same as the
   // page-focused ones; elsewhere they act on the layout's focused browser pane.
@@ -7006,6 +7006,12 @@ function WorkspaceApp({
     void onBrowserShortcutRequested((payload) => {
       if (activeRemoteHostRef.current) return;
       const action = payload.action;
+      if (activityModeRef.current === "browser" && payload.browserId) {
+        const current = browserStore.getState();
+        if (current.tabs[payload.browserId] && current.miniBrowserId !== payload.browserId) {
+          browserStore.focusSplitPane(payload.browserId);
+        }
+      }
       // In Browser mode the tab chords belong to the Maho tabs on screen, never to the hidden
       // worktree layout (a page-focused Cmd+W must not close a terminal pane), and layout-only
       // chords (split, new terminal, Cmd+1..9) are dropped instead of changing the hidden layout.
@@ -7014,7 +7020,7 @@ function WorkspaceApp({
       if (mahoAction) {
         if (isBrowserModeBlockedByModal()) return;
         window.dispatchEvent(new CustomEvent<BrowserModeShortcutDetail>(BROWSER_MODE_SHORTCUT_EVENT, {
-          detail: { action: mahoAction },
+          detail: { action: mahoAction, ...(payload.browserId ? { browserId: payload.browserId } : {}) },
         }));
         return;
       }
@@ -7510,6 +7516,7 @@ function WorkspaceApp({
     // A tab closed in Browser mode ends its session, so no worktree layout may keep (and persist)
     // a pane for it.
     onSessionClosed: (browserId) => dispatchWorkspaceAction({ type: "BROWSER_SESSION_GONE", browserId }),
+    onToggleSidebar: toggleSidebar,
     // The chip's Details reveals the Agent Tasks section, which lives in the drawer. Opening it
     // also persists the drawer, the way selecting a mode with a drawer does.
     onOpenDrawer: isSidebarOpen ? undefined : () => {
@@ -8011,7 +8018,10 @@ function WorkspaceApp({
           beside the terminal, in the same right split a worktree browser pane uses. Browser mode
           renders the mini inside its own canvas overlay instead, so one `browserId` is only ever
           on one surface. */}
-      <MahoBrowserMiniPane visible={workspaceSurfaceVisible} />
+      <MahoBrowserMiniPane
+        visible={workspaceSurfaceVisible}
+        onOpenInSpace={() => selectActivityMode("browser")}
+      />
 
       {mahoBrowser.canvas}
       {/* Mounted in every mode: switching to a worktree or the browser only hides the canvas, so a

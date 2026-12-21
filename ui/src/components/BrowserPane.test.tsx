@@ -56,6 +56,8 @@ const browserMocks = vi.hoisted(() => ({
     updatedAtMs: 1000,
   })),
   focusBrowser: vi.fn(async () => undefined),
+  goBackBrowser: vi.fn(async () => undefined),
+  goForwardBrowser: vi.fn(async () => undefined),
   openExternalUrl: vi.fn(),
 }));
 
@@ -83,6 +85,12 @@ describe("BrowserPane native webview lifecycle", () => {
     window.localStorage.clear();
     eventMocks.listen.mockClear();
     browserMocks.getBrowserState.mockClear();
+    browserMocks.goBackBrowser.mockReset();
+    browserMocks.goBackBrowser.mockResolvedValue(undefined);
+    browserMocks.goForwardBrowser.mockReset();
+    browserMocks.goForwardBrowser.mockResolvedValue(undefined);
+    browserMocks.onBrowserShortcutRequested.mockReset();
+    browserMocks.onBrowserShortcutRequested.mockResolvedValue(() => undefined);
     browserMocks.setBrowserBounds.mockClear();
     browserMocks.setBrowserVisible.mockClear();
   });
@@ -215,5 +223,84 @@ describe("BrowserPane native webview lifecycle", () => {
       rafSpy.mockRestore();
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("BrowserPane shortcuts without mounted Ferryx toolbar", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    browserMocks.goBackBrowser.mockReset();
+    browserMocks.goBackBrowser.mockResolvedValue(undefined);
+    browserMocks.goForwardBrowser.mockReset();
+    browserMocks.goForwardBrowser.mockResolvedValue(undefined);
+    browserMocks.onBrowserShortcutRequested.mockReset();
+    browserMocks.onBrowserShortcutRequested.mockResolvedValue(() => undefined);
+    browserMocks.setBrowserBounds.mockResolvedValue(undefined);
+    browserMocks.setBrowserVisible.mockResolvedValue(undefined);
+  });
+
+  it("handles reload, reload-hard, back, and forward once for its browserId in maho-minimal chrome", async () => {
+    let nativeListener: ((payload: { browserId: string; action: string }) => void) | undefined;
+    browserMocks.onBrowserShortcutRequested.mockImplementation(async (listener) => {
+      nativeListener = listener as (payload: { browserId: string; action: string }) => void;
+      return () => undefined;
+    });
+    const onReload = vi.fn();
+
+    render(<BrowserPane tab={tab} chromeMode="maho-minimal" onNavigate={vi.fn()} onReload={onReload} />);
+    await waitFor(() => expect(nativeListener).toBeDefined());
+
+    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "reload" } }));
+    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "reload-hard" } }));
+    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "back" } }));
+    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "forward" } }));
+    // Unrelated tab shortcuts are ignored.
+    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "other-browser", action: "reload" } }));
+
+    expect(onReload).toHaveBeenCalledTimes(2);
+    expect(onReload).toHaveBeenNthCalledWith(1, undefined);
+    expect(onReload).toHaveBeenNthCalledWith(2, { ignoreCache: true });
+    await waitFor(() => {
+      expect(browserMocks.goBackBrowser).toHaveBeenCalledTimes(1);
+      expect(browserMocks.goForwardBrowser).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => nativeListener?.({ browserId: "browser-1", action: "reload-hard" }));
+    act(() => nativeListener?.({ browserId: "browser-1", action: "back" }));
+    act(() => nativeListener?.({ browserId: "browser-1", action: "forward" }));
+    act(() => nativeListener?.({ browserId: "other-browser", action: "back" }));
+
+    expect(onReload).toHaveBeenCalledTimes(3);
+    await waitFor(() => {
+      expect(browserMocks.goBackBrowser).toHaveBeenCalledTimes(2);
+      expect(browserMocks.goForwardBrowser).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("surfaces minimal-chrome shortcut failures in paneAlert and clears on a later success", async () => {
+    browserMocks.goBackBrowser.mockRejectedValueOnce({ code: "BROWSER_NOT_FOUND", message: "gone" });
+    render(<BrowserPane tab={tab} chromeMode="maho-minimal" onNavigate={vi.fn()} onReload={vi.fn()} />);
+
+    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "back" } }));
+
+    const alert = await screen.findByTestId("browser-pane-alert");
+    expect(alert).toHaveTextContent("Back failed: This tab is no longer open.");
+    expect(alert).not.toHaveTextContent("BROWSER_NOT_FOUND");
+
+    browserMocks.goBackBrowser.mockResolvedValueOnce(undefined);
+    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "back" } }));
+    await waitFor(() => expect(screen.queryByTestId("browser-pane-alert")).toBeNull());
+  });
+
+  it("does not double-handle reload or back/forward when Ferryx BrowserToolbar is mounted", async () => {
+    const onReload = vi.fn();
+    render(<BrowserPane tab={tab} onNavigate={vi.fn()} onReload={onReload} />);
+
+    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "reload" } }));
+    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "back" } }));
+    await act(async () => undefined);
+
+    expect(onReload).not.toHaveBeenCalled();
+    expect(browserMocks.goBackBrowser).not.toHaveBeenCalled();
   });
 });

@@ -90,7 +90,7 @@ type BrowserOmniboxListProps = {
 /** The suggestion listbox under an address field; rows keep focus in the field on mousedown. */
 export function BrowserOmniboxList({ id, entries, selectedIndex, optionId, onAccept }: BrowserOmniboxListProps) {
   return (
-    <div id={id} role="listbox" aria-label="Address bar suggestions" className="border-t border-border/70 bg-popover px-3 py-1">
+    <div id={id} role="listbox" aria-label="Address bar suggestions" className="h-48 overflow-y-auto border-t border-border/70 bg-popover px-3 py-1">
       {entries.map((entry, index) => (
         <button
           key={entry.id}

@@ -16,8 +16,10 @@ vi.mock("./tauri", () => hostBridge);
 
 import {
   NativeTerminalVisibilityProvider,
+  notifyNativeSurfaceOcclusionChanged,
   resetNativeTerminalVisibilityForTests,
   useExternalInputOwner,
+  useNativeSurfaceUnobstructed,
   useNativeTerminalVisibility,
   useNativeTerminalVisibilityState,
 } from "./nativeTerminalVisibility";
@@ -695,5 +697,301 @@ describe("useExternalInputOwner", () => {
       hiddenWheel.remove();
       optedOutWheel.remove();
     });
+  });
+});
+
+function rect(left: number, top: number, width: number, height: number): DOMRect {
+  return {
+    left,
+    top,
+    right: left + width,
+    bottom: top + height,
+    width,
+    height,
+    x: left,
+    y: top,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
+
+describe("useNativeSurfaceUnobstructed (browser-only rect occluders)", () => {
+  beforeEach(() => {
+    resetNativeTerminalVisibilityForTests();
+    hostBridge.setNativeTerminalDomOverlayInput.mockClear();
+    vi.mocked(isMacShortcutPlatform).mockReturnValue(false);
+  });
+
+  afterEach(() => {
+    cleanup();
+    resetNativeTerminalVisibilityForTests();
+    document.body.innerHTML = "";
+  });
+
+  it("masks only overlapping browser surfaces, never hides surfaces inside the card, updates on move/resize, and leaves terminals interactive", async () => {
+    const terminalHook = renderHook(() => useNativeTerminalVisibilityState());
+
+    const mainEl = document.createElement("div");
+    const mainBox = rect(0, 0, 800, 600);
+    mainEl.getBoundingClientRect = () => mainBox;
+
+    const splitEl = document.createElement("div");
+    const splitBox = rect(820, 0, 400, 600);
+    splitEl.getBoundingClientRect = () => splitBox;
+
+    const card = document.createElement("section");
+    card.setAttribute("data-native-browser-occlusion", "rect");
+    let cardBox = rect(400, 64, 360, 500);
+    card.getBoundingClientRect = () => cardBox;
+
+    const innerBrowser = document.createElement("div");
+    innerBrowser.getBoundingClientRect = () => cardBox;
+    card.appendChild(innerBrowser);
+
+    document.body.append(mainEl, splitEl);
+
+    const mainRef = { current: mainEl };
+    const splitRef = { current: splitEl };
+    const innerRef = { current: innerBrowser };
+
+    const mainHook = renderHook(() => useNativeSurfaceUnobstructed(mainRef));
+    const splitHook = renderHook(() => useNativeSurfaceUnobstructed(splitRef));
+    const innerHook = renderHook(() => useNativeSurfaceUnobstructed(innerRef));
+
+    expect(mainHook.result.current).toBe(true);
+    expect(splitHook.result.current).toBe(true);
+    expect(innerHook.result.current).toBe(true);
+
+    // Mounting the browser-only rect occluder hides the overlapped main page, keeps the
+    // non-overlapping split pane and the card's own inner page visible, and never yields terminals.
+    await act(async () => {
+      document.body.appendChild(card);
+    });
+    expect(mainHook.result.current).toBe(false);
+    expect(splitHook.result.current).toBe(true);
+    expect(innerHook.result.current).toBe(true);
+    expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
+    expect(hostBridge.setNativeTerminalDomOverlayInput).toHaveBeenLastCalledWith(false);
+
+    // Moving the card via style mutation onto the split pane shifts the occlusion rect.
+    cardBox = rect(840, 64, 360, 500);
+    await act(async () => {
+      card.style.left = "840px";
+    });
+    expect(mainHook.result.current).toBe(true);
+    expect(splitHook.result.current).toBe(false);
+    expect(innerHook.result.current).toBe(true);
+
+    // Resizing the card wider via programmatic geometry + notify re-evaluates overlap.
+    cardBox = rect(760, 64, 440, 500);
+    await act(async () => {
+      notifyNativeSurfaceOcclusionChanged();
+    });
+    expect(mainHook.result.current).toBe(false);
+    expect(splitHook.result.current).toBe(false);
+    expect(innerHook.result.current).toBe(true);
+
+    // Hiding the card restores all sibling browser surfaces.
+    await act(async () => {
+      card.setAttribute("aria-hidden", "true");
+    });
+    expect(mainHook.result.current).toBe(true);
+    expect(splitHook.result.current).toBe(true);
+    expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
+  });
+
+  it("masks only browser surfaces overlapped by a visible toast without yielding terminals", async () => {
+    vi.useFakeTimers();
+    const terminalHook = renderHook(() => useNativeTerminalVisibilityState());
+    const bottomRightPane = document.createElement("div");
+    bottomRightPane.getBoundingClientRect = () => rect(700, 400, 500, 400);
+    const leftSplitPane = document.createElement("div");
+    leftSplitPane.getBoundingClientRect = () => rect(0, 0, 500, 800);
+    document.body.append(bottomRightPane, leftSplitPane);
+
+    const rightRef = { current: bottomRightPane };
+    const leftRef = { current: leftSplitPane };
+    const rightHook = renderHook(() => useNativeSurfaceUnobstructed(rightRef));
+    const leftHook = renderHook(() => useNativeSurfaceUnobstructed(leftRef));
+
+    const wrapper = ({ children }: { children: React.ReactNode }) => <>{children}<Toaster position="bottom-right" closeButton /></>;
+    renderHook(() => undefined, { wrapper });
+
+    const toastId = "browser-occlusion-toast";
+    try {
+      await act(async () => {
+        toast.error("Failed to open link", { id: toastId, duration: Infinity });
+        await vi.runAllTimersAsync();
+      });
+      const toastEl = document.querySelector<HTMLElement>("[data-sonner-toast]");
+      if (!toastEl) throw new Error("Expected Sonner toast element");
+      toastEl.getBoundingClientRect = () => rect(840, 700, 340, 72);
+      await act(async () => {
+        notifyNativeSurfaceOcclusionChanged();
+      });
+
+      expect(rightHook.result.current).toBe(false);
+      expect(leftHook.result.current).toBe(true);
+      expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
+      expect(hostBridge.setNativeTerminalDomOverlayInput).toHaveBeenLastCalledWith(false);
+
+      const closeBtn = toastEl.querySelector<HTMLButtonElement>("[data-close-button]");
+      if (!closeBtn) throw new Error("Expected Sonner close button");
+      await act(async () => {
+        fireEvent.click(closeBtn);
+        await vi.runAllTimersAsync();
+      });
+
+      expect(rightHook.result.current).toBe(true);
+      expect(leftHook.result.current).toBe(true);
+      expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
+    } finally {
+      await act(async () => {
+        toast.dismiss(toastId);
+        await vi.runAllTimersAsync();
+      });
+      cleanup();
+      await vi.runAllTimersAsync();
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-measures toast overlap on data-expanded, transitionend, and reduced-motion mutations without timers", async () => {
+    const pane = document.createElement("div");
+    pane.getBoundingClientRect = () => rect(700, 400, 500, 260);
+    document.body.appendChild(pane);
+
+    const paneHook = renderHook(() => useNativeSurfaceUnobstructed({ current: pane }));
+    expect(paneHook.result.current).toBe(true);
+
+    const toastEl = document.createElement("li");
+    toastEl.setAttribute("data-sonner-toast", "");
+    toastEl.setAttribute("data-mounted", "false");
+    toastEl.setAttribute("data-expanded", "false");
+    let toastBox = rect(840, 720, 340, 72);
+    toastEl.getBoundingClientRect = () => toastBox;
+
+    await act(async () => {
+      document.body.appendChild(toastEl);
+    });
+    expect(paneHook.result.current).toBe(true);
+
+    // Expanding the toast stack toggles data-expanded and animates into its settled rect on transitionend.
+    await act(async () => {
+      toastEl.setAttribute("data-expanded", "true");
+      toastEl.dispatchEvent(new Event("transitionrun"));
+    });
+    expect(paneHook.result.current).toBe(true);
+
+    toastBox = rect(840, 600, 340, 72);
+    await act(async () => {
+      toastEl.dispatchEvent(new Event("transitionend"));
+    });
+    expect(paneHook.result.current).toBe(false);
+
+    // Reduced motion drops CSS transitions: data-expanded flipping back re-measures without transition events.
+    toastBox = rect(840, 720, 340, 72);
+    await act(async () => {
+      toastEl.setAttribute("data-expanded", "false");
+    });
+    expect(paneHook.result.current).toBe(true);
+  });
+
+  it("re-measures a target pane that moves without resizing on split swap or ancestor scroll", async () => {
+    const scrollHost = document.createElement("div");
+    const splitRow = document.createElement("div");
+    const leftPane = document.createElement("div");
+    const rightPane = document.createElement("div");
+    let leftBox = rect(0, 0, 400, 600);
+    let rightBox = rect(400, 0, 400, 600);
+    leftPane.getBoundingClientRect = () => leftBox;
+    rightPane.getBoundingClientRect = () => rightBox;
+    splitRow.append(leftPane, rightPane);
+    scrollHost.appendChild(splitRow);
+
+    const card = document.createElement("section");
+    card.setAttribute("data-native-browser-occlusion", "rect");
+    card.getBoundingClientRect = () => rect(420, 64, 360, 500);
+    document.body.append(scrollHost, card);
+
+    const leftHook = renderHook(() => useNativeSurfaceUnobstructed({ current: leftPane }));
+    expect(leftHook.result.current).toBe(true);
+
+    // Equal-size swap: leftPane moves to the right slot with identical 400x600 dimensions.
+    leftBox = rect(400, 0, 400, 600);
+    rightBox = rect(0, 0, 400, 600);
+    await act(async () => {
+      splitRow.appendChild(leftPane);
+    });
+    expect(leftHook.result.current).toBe(false);
+
+    // Ancestor scroll moves leftPane clear of the card without resizing it.
+    leftBox = rect(400, 600, 400, 600);
+    await act(async () => {
+      scrollHost.dispatchEvent(new Event("scroll"));
+    });
+    expect(leftHook.result.current).toBe(true);
+  });
+
+  it("masks overlapping browser pages under Radix menu and listbox poppers without hiding tooltips or yielding terminals", async () => {
+    const terminalHook = renderHook(() => useNativeTerminalVisibilityState());
+    const leftPane = document.createElement("div");
+    leftPane.getBoundingClientRect = () => rect(0, 0, 400, 600);
+    const rightPane = document.createElement("div");
+    rightPane.getBoundingClientRect = () => rect(420, 0, 400, 600);
+    document.body.append(leftPane, rightPane);
+
+    const leftHook = renderHook(() => useNativeSurfaceUnobstructed({ current: leftPane }));
+    const rightHook = renderHook(() => useNativeSurfaceUnobstructed({ current: rightPane }));
+
+    // Tooltips inside a Radix popper wrapper must never mask browser pages on hover.
+    const tooltipWrapper = document.createElement("div");
+    tooltipWrapper.setAttribute("data-radix-popper-content-wrapper", "");
+    tooltipWrapper.getBoundingClientRect = () => rect(20, 20, 180, 40);
+    const tooltip = document.createElement("div");
+    tooltip.setAttribute("role", "tooltip");
+    tooltipWrapper.appendChild(tooltip);
+    await act(async () => {
+      document.body.appendChild(tooltipWrapper);
+    });
+    expect(leftHook.result.current).toBe(true);
+    expect(rightHook.result.current).toBe(true);
+    expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
+
+    // An open DropdownMenu/ContextMenu popper masks only the overlapped browser pane.
+    const menuWrapper = document.createElement("div");
+    menuWrapper.setAttribute("data-radix-popper-content-wrapper", "");
+    menuWrapper.getBoundingClientRect = () => rect(440, 40, 200, 240);
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("data-state", "open");
+    menuWrapper.appendChild(menu);
+    await act(async () => {
+      document.body.appendChild(menuWrapper);
+    });
+    expect(leftHook.result.current).toBe(true);
+    expect(rightHook.result.current).toBe(false);
+    expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
+
+    // Closing the menu restores the page even before exit animation unmounts it.
+    await act(async () => {
+      menu.setAttribute("data-state", "closed");
+    });
+    expect(rightHook.result.current).toBe(true);
+    menuWrapper.remove();
+
+    // An open Select listbox popper also masks only the overlapped browser pane.
+    const selectWrapper = document.createElement("div");
+    selectWrapper.setAttribute("data-radix-popper-content-wrapper", "");
+    selectWrapper.getBoundingClientRect = () => rect(40, 40, 220, 200);
+    const listbox = document.createElement("div");
+    listbox.setAttribute("role", "listbox");
+    listbox.setAttribute("data-state", "open");
+    selectWrapper.appendChild(listbox);
+    await act(async () => {
+      document.body.appendChild(selectWrapper);
+    });
+    expect(leftHook.result.current).toBe(false);
+    expect(rightHook.result.current).toBe(true);
+    expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
   });
 });

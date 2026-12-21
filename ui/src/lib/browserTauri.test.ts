@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  captureBrowserStill,
   captureBrowserThumbnail,
   browserAutomationAct,
   browserAutomationSnapshot,
@@ -88,6 +89,12 @@ describe("browser shortcut requests", () => {
 });
 
 describe("browser thumbnails", () => {
+  it("asks for a page-sized still in device pixels", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce("data:image/jpeg;base64,anBn");
+    await expect(captureBrowserStill("tab-a", 1600, 1200)).resolves.toBe("data:image/jpeg;base64,anBn");
+    expect(invoke).toHaveBeenLastCalledWith("cmd_browser_capture_still", { browserId: "tab-a", width: 1600, height: 1200 });
+  });
+
   it("invokes native thumbnail capture and preserves typed platform refusals", async () => {
     vi.mocked(invoke).mockResolvedValueOnce("data:image/png;base64,cG5n");
     await expect(captureBrowserThumbnail("tab-a")).resolves.toBe("data:image/png;base64,cG5n");

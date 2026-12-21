@@ -10,11 +10,15 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { PRIVATE_BROWSER_PROFILE, saveBrowserSettings } from "../../../lib/browserSettings";
+import { browserTabNavigation } from "../../../lib/browserTabNavigation";
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
 import { browserViewportCoordinator } from "../../../lib/browserViewportCoordinator";
 import type { BrowserEngine, BrowserTab } from "../../../lib/types";
 import {
   createBrowserStore,
+  selectFocusedBrowserId,
+  selectSplitSecondaryId,
   type BrowserStore,
   type UpsertBrowserTabInput,
 } from "../../../state/browserStore";
@@ -50,6 +54,7 @@ const browserMocks = vi.hoisted(() => ({
   openExternalUrl: vi.fn(async () => undefined),
   focusAppWebview: vi.fn(async () => undefined),
   focusBrowser: vi.fn(async () => undefined),
+  navigateBrowser: vi.fn(async () => undefined),
   listBrowsers: vi.fn(async () => []),
   // What the host reports for a tab's session; the address bar reads `certificateOverridden`.
   getBrowserState: vi.fn(async (_browserId: string): Promise<unknown> => {
@@ -423,6 +428,51 @@ describe("BrowserModeCanvas tab ownership", () => {
 });
 
 describe("BrowserModeCanvas in-browser split", () => {
+  it("renders the split divider between both panes and accounts for its width in the primary pane", async () => {
+    const store = makeStore();
+    addTab(store, "browser-a");
+    addTab(store, "browser-b");
+    store.touch("browser-b");
+    store.touch("browser-a");
+
+    const { container } = render(canvas(store));
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+
+    const wrapper = container.querySelector(".maho-canvas__panes");
+    expect(wrapper).not.toBeNull();
+    const children = Array.from(wrapper!.children);
+    expect(children).toHaveLength(3);
+    expect(children[0]).toHaveAttribute("data-browser-id", "browser-a");
+    expect(children[1]).toHaveAttribute("role", "separator");
+    expect(children[2]).toHaveAttribute("data-browser-id", "browser-b");
+    expect((children[0] as HTMLElement).style.flex).toContain("var(--maho-rail-inset-right, 6px)");
+  });
+
+  it("updates focused pane when activating the secondary pane without making it primary or collapsing the split", async () => {
+    const store = makeStore();
+    addTab(store, "browser-a");
+    addTab(store, "browser-b");
+    store.touch("browser-b");
+    store.touch("browser-a");
+    const onOpenAddress = vi.fn();
+
+    const { container } = render(canvas(store, { onOpenAddress }));
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+
+    const allPanes = panes(container);
+    const secondaryHeader = within(allPanes[1]).getByRole("toolbar", { name: "Page" });
+    fireEvent.pointerDown(secondaryHeader);
+
+    expect(selectFocusedBrowserId(store.getState())).toBe("browser-b");
+    expect(selectSplitSecondaryId(store.getState())).toBe("browser-b");
+    expect(paneBrowserIds(container)).toEqual(["browser-a", "browser-b"]);
+    expect(allPanes[1]).toHaveAttribute("data-focused", "true");
+    expect(secondaryHeader).toHaveAttribute("data-active", "true");
+
+    fireEvent.click(within(secondaryHeader).getByRole("button", { name: /^Address:/ }));
+    expect(onOpenAddress).toHaveBeenCalledWith("browser-b");
+  });
+
   it("renders both panes with distinct native surfaces", async () => {
     const store = makeStore();
     addTab(store, "browser-a");
@@ -527,13 +577,60 @@ describe("BrowserModeCanvas in-browser split", () => {
 });
 
 describe("toBrowserPaneTab", () => {
-  it("maps a store tab onto the pane's tab shape", () => {
+  it("maps a store tab onto the pane's tab shape including profileId, private profile, worktreePath, and nav flags", () => {
     const store = makeStore();
-    addTab(store, "cef", { title: "Cef", url: "https://cef.example.com/", engine: "chromium" });
+    addTab(store, "cef", {
+      title: "Cef",
+      url: "https://cef.example.com/",
+      engine: "chromium",
+      profileId: "work",
+      loading: true,
+      canGoBack: true,
+      canGoForward: false,
+      worktreeTag: { workspaceId: "ws-1", worktreePath: "/repo/wt", label: "wt" },
+    });
     const pane = toBrowserPaneTab(store.getState().tabs.cef);
 
-    expect(pane).toMatchObject({ kind: "browser", id: "cef", browserId: "cef", url: "https://cef.example.com/" });
-    expect(pane.engine).toBe("chromium");
-    expect(pane.label).toBe("Cef");
+    expect(pane).toMatchObject({
+      kind: "browser",
+      id: "cef",
+      browserId: "cef",
+      url: "https://cef.example.com/",
+      engine: "chromium",
+      label: "Cef",
+      profileId: "work",
+      loading: true,
+      canGoBack: true,
+      canGoForward: false,
+      worktreePath: "/repo/wt",
+      worktreeLabel: "wt",
+    });
+
+    addTab(store, "secret", { title: "Secret", url: "https://secret.test/", private: true });
+    expect(toBrowserPaneTab(store.getState().tabs.secret).profileId).toBe(PRIVATE_BROWSER_PROFILE.id);
+  });
+
+  it("shows a private indicator in the contents header and enables restored Back/Forward navigation", async () => {
+    browserTabNavigation.clear();
+    browserMocks.navigateBrowser.mockClear();
+    saveBrowserSettings({ restoreTabsOnLaunch: true, rememberBrowsingHistory: true });
+    browserTabNavigation.record("restored", "https://first.test/", "First", "default");
+    browserTabNavigation.record("restored", "https://second.test/", "Second", "default");
+    browserTabNavigation.restore("restored", "https://second.test/", false);
+
+    const store = makeStore();
+    addTab(store, "restored", { title: "Second", url: "https://second.test/", private: true, canGoBack: false, canGoForward: false });
+    store.touch("restored");
+
+    render(canvas(store, {
+      onBack: (id) => { void browserTabNavigation.planBack(id); },
+    }));
+
+    const header = screen.getByRole("toolbar", { name: "Page" });
+    expect(within(header).getByRole("img", { name: "Private tab" })).toBeInTheDocument();
+    const back = within(header).getByRole("button", { name: "Back" });
+    expect(back).toBeEnabled();
+    expect(within(header).getByRole("button", { name: "Forward" })).toBeDisabled();
+    browserTabNavigation.clear();
   });
 });
