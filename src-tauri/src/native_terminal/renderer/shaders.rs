@@ -54,8 +54,8 @@ struct ScreenUniform {
     _pad: vec2<f32>,
 };
 @group(0) @binding(0) var<uniform> screen: ScreenUniform;
-@group(1) @binding(0) var mask_tex: texture_2d<f32>;
-@group(1) @binding(1) var color_tex: texture_2d<f32>;
+@group(1) @binding(0) var mask_tex: texture_2d_array<f32>;
+@group(1) @binding(1) var color_tex: texture_2d_array<f32>;
 @group(1) @binding(2) var atlas_sampler: sampler;
 
 struct VertexInput {
@@ -70,6 +70,7 @@ struct VertexOutput {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) is_color: f32,
+    @location(3) @interpolate(flat) layer: f32,
 };
 
 @vertex
@@ -92,22 +93,24 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.uv = u;
     out.color = in.color;
     out.is_color = in.flags.x;
+    out.layer = in.flags.y;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let layer_idx = i32(in.layer);
     if in.is_color > 1.5 {
         // Kitty pixels are straight-alpha, unlike premultiplied emoji rasters.
-        return textureSample(color_tex, atlas_sampler, in.uv);
+        return textureSample(color_tex, atlas_sampler, in.uv, layer_idx);
     } else if in.is_color > 0.5 {
-        let c = textureSample(color_tex, atlas_sampler, in.uv);
+        let c = textureSample(color_tex, atlas_sampler, in.uv, layer_idx);
         if c.a > 0.001 {
             return vec4<f32>(c.rgb / c.a, c.a);
         }
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     } else {
-        let cov = textureSample(mask_tex, atlas_sampler, in.uv);
+        let cov = textureSample(mask_tex, atlas_sampler, in.uv, layer_idx);
         // The swapchain is UNORM, so the GPU blends coverage directly on sRGB-encoded
         // channels. A linear ramp therefore lands edge pixels far darker than their
         // photometric share (0.5 coverage -> 21% light), thinning every stroke. The
