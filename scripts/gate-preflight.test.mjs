@@ -9,6 +9,7 @@ const PREFLIGHT_LIB = join(SCRIPTS, "lib", "gate-preflight.sh");
 const SPLIT_LIB = join(SCRIPTS, "lib", "split-crates.sh");
 const BUILD_REMOTE = join(SCRIPTS, "build-remote.sh");
 const CLAIMS_LIB = join(SCRIPTS, "lib", "build-host-claims.sh");
+const CI_NATIVE = join(SCRIPTS, "ci-native-tests.sh");
 
 const tempDirs = [];
 afterEach(() => {
@@ -274,3 +275,102 @@ bash -l -s
   ]);
 });
 
+test("split-crates.txt parser handles missing file, comments/blank lines, and missing manifest error", async () => {
+  const { repo, bin, log } = makeFixtureRepo("split-crates");
+
+  // 1) Missing crates/split-crates.txt -> empty list, behaves as today.
+  const rMissing = await runBash(`. '${SPLIT_LIB}' && fx_split_crates_list '${repo}'`, repo);
+  expect(rMissing.code).toBe(0);
+  expect(rMissing.out.trim()).toBe("");
+
+  // 2) Valid list with comments and blank lines -> runs fmt + check on split-a too.
+  writeFileSync(
+    join(repo, "crates", "split-crates.txt"),
+    "# split crates\n\n  crates/split-a/Cargo.toml  # inline comment\n",
+  );
+  const rList = await runBash(`. '${SPLIT_LIB}' && fx_split_crates_list '${repo}'`, repo);
+  expect(rList.code).toBe(0);
+  expect(rList.out.trim()).toBe("crates/split-a/Cargo.toml");
+
+  const rPreflight = await runBash(
+    `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml -j 4 --lib -- moved_test --nocapture`,
+    repo,
+    {
+      PATH: `${bin}:${process.env.PATH}`,
+      CARGO_CALL_LOG: log,
+    },
+  );
+  expect(rPreflight.code).toBe(0);
+  const calls = readFileSync(log, "utf8").trim().split("\n");
+  expect(calls.some(c => c.includes("fmt ") && c.includes("crates/split-a/Cargo.toml"))).toBe(true);
+  expect(calls.some(c => c.includes("check ") && c.includes("crates/split-a/Cargo.toml"))).toBe(true);
+  const splitTestCall = calls.find(c => c.startsWith("test ") && c.includes("crates/split-a/Cargo.toml"));
+  expect(splitTestCall).toBeDefined();
+  expect(splitTestCall).toContain("-j 4 --lib -- moved_test --nocapture");
+  expect(splitTestCall).not.toContain("--lib 4");
+
+  // Failure in a split crate test must fail the src-tauri command.
+  const rSplitFail = await runBash(
+    `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml --lib -- moved_test`,
+    repo,
+    {
+      PATH: `${bin}:${process.env.PATH}`,
+      CARGO_CALL_LOG: log,
+      FAKE_FAIL_MANIFEST: "crates/split-a/Cargo.toml",
+      FAKE_TEST_EXIT: "101",
+    },
+  );
+  expect(rSplitFail.code).toBe(101);
+
+  // 3) Listed manifest does not exist -> fails naming it.
+  writeFileSync(join(repo, "crates", "split-crates.txt"), "crates/does-not-exist/Cargo.toml\n");
+  const rBad = await runBash(
+    `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml --lib`,
+    repo,
+    {
+      PATH: `${bin}:${process.env.PATH}`,
+      CARGO_CALL_LOG: log,
+    },
+  );
+  expect(rBad.code).not.toBe(0);
+  expect(rBad.err).toContain("crates/does-not-exist/Cargo.toml");
+});
+
+test("ci-native-tests runs full gate across split-crates.txt and fails naming missing manifest", async () => {
+  const { repo, bin, log } = makeFixtureRepo("ci-native-split");
+  mkdirSync(join(repo, "scripts", "lib"), { recursive: true });
+  writeFileSync(join(repo, "scripts", "ci-native-tests.sh"), readFileSync(CI_NATIVE));
+  chmodSync(join(repo, "scripts", "ci-native-tests.sh"), 0o755);
+  writeFileSync(join(repo, "scripts", "lib", "split-crates.sh"), readFileSync(SPLIT_LIB));
+
+  // 1) Missing split-crates.txt -> only src-tauri/Cargo.toml runs.
+  const r1 = await runBash(`"${join(repo, "scripts", "ci-native-tests.sh")}" run full`, repo, {
+    PATH: `${bin}:${process.env.PATH}`,
+    CARGO_CALL_LOG: log,
+  });
+  expect(r1.code).toBe(0);
+  const c1 = readFileSync(log, "utf8").trim().split("\n");
+  expect(c1).toHaveLength(1);
+  expect(c1[0]).toContain("src-tauri/Cargo.toml");
+
+  // 2) Valid split-crates.txt -> runs src-tauri and every listed manifest.
+  writeFileSync(log, "");
+  writeFileSync(join(repo, "crates", "split-crates.txt"), "\n# comment\ncrates/split-a/Cargo.toml\n");
+  const r2 = await runBash(`"${join(repo, "scripts", "ci-native-tests.sh")}" run full`, repo, {
+    PATH: `${bin}:${process.env.PATH}`,
+    CARGO_CALL_LOG: log,
+  });
+  expect(r2.code).toBe(0);
+  const c2 = readFileSync(log, "utf8").trim().split("\n");
+  expect(c2).toHaveLength(2);
+  expect(c2[1]).toContain("crates/split-a/Cargo.toml");
+
+  // 3) Listed manifest missing -> fails naming it.
+  writeFileSync(join(repo, "crates", "split-crates.txt"), "crates/missing-crate/Cargo.toml\n");
+  const r3 = await runBash(`"${join(repo, "scripts", "ci-native-tests.sh")}" run full`, repo, {
+    PATH: `${bin}:${process.env.PATH}`,
+    CARGO_CALL_LOG: log,
+  });
+  expect(r3.code).not.toBe(0);
+  expect(r3.err).toContain("crates/missing-crate/Cargo.toml");
+});
