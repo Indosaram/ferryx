@@ -3008,7 +3008,10 @@ mod tests {
         let focused = Event::Focused { tab: "b1".into() };
         assert_eq!(focused.to_line(), "@ferryx focused b1");
         assert_eq!(Event::parse(&focused.to_line()), Some(focused.clone()));
-        assert_eq!(Event::parse("@ferryx focused b1 future-flag"), Some(focused));
+        assert_eq!(
+            Event::parse("@ferryx focused b1 future-flag"),
+            Some(focused)
+        );
         assert_eq!(Event::parse("@ferryx focused"), None);
     }
 

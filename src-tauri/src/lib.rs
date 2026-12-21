@@ -1712,9 +1712,7 @@ fn install_macos_browser_focus_monitor<R: tauri::Runtime>(
 
     let monitor = unsafe {
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-            NSEventMask::LeftMouseDown
-                | NSEventMask::RightMouseDown
-                | NSEventMask::OtherMouseDown,
+            NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown,
             &block,
         )
     };

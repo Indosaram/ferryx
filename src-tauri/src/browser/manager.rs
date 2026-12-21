@@ -1431,9 +1431,9 @@ impl BrowserManager {
                 }
                 state.suppressed_until.remove(browser_id);
             }
-            bridge
-                .page_focus
-                .retain(|_, state| state.focused_page.is_some() || !state.suppressed_until.is_empty());
+            bridge.page_focus.retain(|_, state| {
+                state.focused_page.is_some() || !state.suppressed_until.is_empty()
+            });
         }
         #[cfg(all(feature = "desktop", target_os = "windows"))]
         if let Some(session) = removed.as_ref() {

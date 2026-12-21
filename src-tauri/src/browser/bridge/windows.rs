@@ -67,8 +67,8 @@ use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
     ExecuteScriptCompletedHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
-    NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PWSTR};
@@ -1313,12 +1313,9 @@ fn install_on_ui_thread<R: tauri::Runtime>(
     if let Err(error) = register_accelerators(&controller, app.clone(), browser_id.clone()) {
         tracing::warn!(browser_id = %browser_id, %error, "AcceleratorKeyPressed registration failed");
     }
-    if let Err(error) = register_focus_observers(
-        &controller,
-        app,
-        &installed.ctx,
-        &installed.window_label,
-    ) {
+    if let Err(error) =
+        register_focus_observers(&controller, app, &installed.ctx, &installed.window_label)
+    {
         tracing::warn!(browser_id = %browser_id, %error, "GotFocus/LostFocus registration failed");
     }
     if let Err(error) = register_user_initiated_observers(&core, &installed.ctx) {
