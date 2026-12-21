@@ -1620,7 +1620,7 @@ mod tests {
 
     #[test]
     fn a_remote_release_re_releases_a_predecessors_differently_spelled_release() {
-        let hub = AgentStateHub::new(8);
+        let hub = Arc::new(AgentStateHub::new(8));
         hub.publish_legacy(
             AgentState {
                 origin: AgentStateOrigin::ProcessReleased,
