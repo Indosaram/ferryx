@@ -735,7 +735,7 @@ describe("RemoteApp machine inventory selection", () => {
       // No running session there and a partial listing: the open is refused, not attached.
       harness.setSessions([session(SID_FIRST, "alpha-shell")], "partial");
       act(() => widen());
-      const feature = await findSidebarRow("ws-ferryx", "feature");
+      const feature = within(await screen.findByTestId("remote-desktop-sidebar")).getByText("feature");
       await act(async () => { fireEvent.click(feature); });
       await screen.findByText(/still listing its terminals/);
       expect(screen.getByTestId("remote-terminal-connection-status")).toBeInTheDocument();
