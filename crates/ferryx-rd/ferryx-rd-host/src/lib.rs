@@ -58,6 +58,10 @@ pub mod relay;
 pub mod service_windows;
 pub mod session;
 mod sleep_inhibit;
+// The driver contract and its tests build everywhere; SetupAPI and the IOCTL
+// client inside are Windows-only.
+#[cfg(any(target_os = "windows", test))]
+pub mod virtual_mic_windows;
 pub mod windows_logic;
 pub mod windows_session;
 pub mod worker_control;

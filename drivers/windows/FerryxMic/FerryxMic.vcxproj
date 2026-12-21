@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FerryxMic kernel driver (WDM + PortCls). Built by build.ps1 for x64 and ARM64.
+  Copyright (c) Ferryx contributors. Licensed under MS-PL; see LICENSE-MS-PL.txt.
+-->
+<Project DefaultTargets="Build" ToolsVersion="12.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{81C72697-1C60-4D2B-A93D-0B37FC7BFF05}</ProjectGuid>
+    <RootNamespace>FerryxMic</RootNamespace>
+    <TargetName>ferryxmic</TargetName>
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+    <Platform Condition="'$(Platform)' == ''">x64</Platform>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <TargetVersion>Windows10</TargetVersion>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <DriverType>WDM</DriverType>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <ConfigurationType>Driver</ConfigurationType>
+    <!-- Signing is a release step (attestation); build.ps1 produces an unsigned catalog. -->
+    <SignMode>Off</SignMode>
+    <SpectreMitigation>false</SpectreMitigation>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <OutDir>$(MSBuildProjectDirectory)\build\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(MSBuildProjectDirectory)\build\obj\$(Platform)\$(Configuration)\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);_WIN32;UNICODE;_UNICODE;PC_IMPLEMENTATION;POOL_NX_OPTIN_AUTO=1</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MSBuildProjectDirectory)\inc;$(MSBuildProjectDirectory)\src</AdditionalIncludeDirectories>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <WarningLevel>Level4</WarningLevel>
+      <ControlFlowGuard>Guard</ControlFlowGuard>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>%(AdditionalDependencies);$(DDK_LIB_PATH)\portcls.lib;$(DDK_LIB_PATH)\stdunk.lib;$(DDK_LIB_PATH)\libcntpr.lib</AdditionalDependencies>
+      <!-- HVCI: the image must carry the force-integrity bit. -->
+      <AdditionalOptions>%(AdditionalOptions) /INTEGRITYCHECK</AdditionalOptions>
+    </Link>
+    <Inf>
+      <TimeStamp>1.0.0.1</TimeStamp>
+    </Inf>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="src\adapter.cpp" />
+    <ClCompile Include="src\micring.cpp" />
+    <ClCompile Include="src\minwavert.cpp" />
+    <ClCompile Include="src\mintopo.cpp" />
+    <ClCompile Include="src\NewDelete.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="inc\ferryxmic_ioctl.h" />
+    <ClInclude Include="src\ferryxmic.h" />
+    <ClInclude Include="src\minwavert.h" />
+    <ClInclude Include="src\NewDelete.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <Inf Include="FerryxMic.inx" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
