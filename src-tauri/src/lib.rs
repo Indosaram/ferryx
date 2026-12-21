@@ -2226,9 +2226,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         // The backend decides the badge leader from native focus, so two windows never both lead.
         if window_registry::is_app_window_label(window.label()) {
             let badge_event = match event {
-                tauri::WindowEvent::Focused(focused) => {
-                    Some(crate::ipc::notifications::BadgeWindowEvent::Focused(*focused))
-                }
+                tauri::WindowEvent::Focused(focused) => Some(
+                    crate::ipc::notifications::BadgeWindowEvent::Focused(*focused),
+                ),
                 tauri::WindowEvent::Destroyed => {
                     Some(crate::ipc::notifications::BadgeWindowEvent::Closed)
                 }

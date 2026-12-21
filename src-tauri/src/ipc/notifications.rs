@@ -626,7 +626,11 @@ fn note_badge_window_event(
 
 /// Feeds an app window's native focus change or close to the badge leader choice, and re-applies
 /// the badge when the shown count changes with it.
-pub fn observe_badge_window_event<R: Runtime>(app: &AppHandle<R>, label: &str, event: BadgeWindowEvent) {
+pub fn observe_badge_window_event<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    event: BadgeWindowEvent,
+) {
     let ctrl = badge_write_order();
     if let Some(first) = note_badge_window_event(ctrl, label, event) {
         spawn_badge_pump(app.clone(), Arc::clone(ctrl), first);
@@ -1170,7 +1174,11 @@ mod tests {
                     BadgeWindowEvent::Focused(focused) => state.order.focus(label, focused),
                     BadgeWindowEvent::Closed => state.order.close(label),
                 };
-                let start = if changed { state.order.begin_apply() } else { None };
+                let start = if changed {
+                    state.order.begin_apply()
+                } else {
+                    None
+                };
                 (
                     state.order.wanted_gen(),
                     start,
@@ -1216,7 +1224,9 @@ mod tests {
         let mut trace = BadgeTrace::new();
 
         // When: the runtime polls seq 2 first
-        trace.writes(&[("main", 1, 3), ("main", 2, 5)], &[1, 0]).await;
+        trace
+            .writes(&[("main", 1, 3), ("main", 2, 5)], &[1, 0])
+            .await;
 
         // Then: seq 1 is reported stale and the tray keeps 5
         assert_eq!(trace.events[1]["decision"], "stale");
@@ -1255,7 +1265,9 @@ mod tests {
     async fn badge_write_order_shows_the_focused_window_and_reapplies_on_leader_change() {
         // Given: two windows that reported different counts
         let mut trace = BadgeTrace::new();
-        trace.writes(&[("main", 1, 2), ("win2", 1, 4)], &[0, 1]).await;
+        trace
+            .writes(&[("main", 1, 2), ("win2", 1, 4)], &[0, 1])
+            .await;
         assert_eq!(trace.settled(), 2);
 
         // When: win2 gains focus, then the old leader's late count arrives
@@ -1276,14 +1288,20 @@ mod tests {
     async fn badge_write_order_trace_export() {
         let mut trace = BadgeTrace::new();
         trace.window("main", BadgeWindowEvent::Focused(true)).await;
-        trace.writes(&[("main", 1, 2), ("win2", 1, 2)], &[0, 1]).await;
+        trace
+            .writes(&[("main", 1, 2), ("win2", 1, 2)], &[0, 1])
+            .await;
         // Writes from one window polled out of order: the older is dropped.
-        trace.writes(&[("main", 2, 4), ("main", 3, 1)], &[1, 0]).await;
+        trace
+            .writes(&[("main", 2, 4), ("main", 3, 1)], &[1, 0])
+            .await;
         trace.settled();
         // Leadership moves while both windows send; the old leader's lagging count arrives last.
         trace.window("win2", BadgeWindowEvent::Focused(true)).await;
         trace.window("main", BadgeWindowEvent::Focused(false)).await;
-        trace.writes(&[("win2", 2, 0), ("main", 4, 7)], &[0, 1]).await;
+        trace
+            .writes(&[("win2", 2, 0), ("main", 4, 7)], &[0, 1])
+            .await;
         let follower_settle = trace.events.len();
         assert_eq!(trace.settled(), 0);
         trace.window("win2", BadgeWindowEvent::Closed).await;

@@ -146,7 +146,12 @@ impl BadgeWriteOrder {
 
     /// One write from `label`. A write without `client_seq` comes from an older frontend whose
     /// badge leader alone writes; it is applied as it arrives.
-    pub fn write(&mut self, label: &str, client_seq: Option<u64>, count: u32) -> BadgeWriteDecision {
+    pub fn write(
+        &mut self,
+        label: &str,
+        client_seq: Option<u64>,
+        count: u32,
+    ) -> BadgeWriteDecision {
         let Some(seq) = client_seq else {
             self.want(count);
             return BadgeWriteDecision::Shown;
