@@ -239,9 +239,17 @@ impl std::fmt::Display for TailscaleVerifyError {
 
 impl std::error::Error for TailscaleVerifyError {}
 
-/// Returns `true` for Tailscale CGNAT IPv4 (`100.64.0.0/10`) or ULA IPv6 (`fd7a:115c:a1e0::/48`).
-pub fn is_tailnet_ip(ip: IpAddr) -> bool {
+fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// Returns `true` for Tailscale CGNAT IPv4 (`100.64.0.0/10`), IPv4-mapped IPv6
+/// representations thereof (`::ffff:100.64.0.0/106`), or ULA IPv6 (`fd7a:115c:a1e0::/48`).
+pub fn is_tailnet_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
             a == 100 && (64..=127).contains(&b)
@@ -264,6 +272,8 @@ struct TailscaleWhoisJson {
     cur_addr: Option<String>,
     #[serde(rename = "Relayed", default)]
     relayed: Option<bool>,
+    #[serde(rename = "Relay", default)]
+    relay: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -282,6 +292,8 @@ struct TailscaleWhoisNode {
     cur_addr: Option<String>,
     #[serde(rename = "Relayed", default)]
     relayed: Option<bool>,
+    #[serde(rename = "Relay", default)]
+    relay: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,7 +307,9 @@ struct TailscaleWhoisUserProfile {
 /// Accepts both numeric (`123456`) and string (`"nAbCd"`) `Node.ID` encodings,
 /// strips optional CIDR prefixes from `Node.Addresses` (e.g. `100.64.0.2/32`),
 /// trims trailing dots from `Node.Name`, and determines `relayed` status from
-/// explicit `Relayed`, `CurAddr` (non-empty means direct), or `Node.DERP`.
+/// explicit `Relayed`, `CurAddr` (non-empty means direct; explicitly empty with
+/// a relay indicator means relayed), or active `Relay` (avoiding false positives
+/// from home `Node.DERP` when `Relayed` and `CurAddr` are absent).
 pub fn parse_tailscale_whois_json(raw: &str) -> Result<TailscaleWhoisPeer, TailscaleVerifyError> {
     let whois: TailscaleWhoisJson = serde_json::from_str(raw)
         .map_err(|e| TailscaleVerifyError::Parse(format!("invalid tailscale whois json: {e}")))?;
@@ -347,14 +361,17 @@ pub fn parse_tailscale_whois_json(raw: &str) -> Result<TailscaleWhoisPeer, Tails
 
     let explicit_relayed = whois.relayed.or(node.relayed);
     let cur_addr = whois.cur_addr.as_deref().or(node.cur_addr.as_deref());
+    let active_relay = whois
+        .relay
+        .as_deref()
+        .or(node.relay.as_deref())
+        .is_some_and(|r| !r.trim().is_empty());
+    let has_home_derp = node.derp.as_deref().is_some_and(|d| !d.trim().is_empty());
     let relayed = match (explicit_relayed, cur_addr) {
         (Some(flag), _) => flag,
         (None, Some(addr)) if !addr.trim().is_empty() => false,
-        (None, _) => node
-            .derp
-            .as_deref()
-            .map(|d| !d.trim().is_empty())
-            .unwrap_or(false),
+        (None, Some(_)) => active_relay || has_home_derp,
+        (None, None) => active_relay,
     };
 
     Ok(TailscaleWhoisPeer {
@@ -440,7 +457,7 @@ pub async fn verify_tailscale_peer(
     peer_addr: SocketAddr,
     require_direct: bool,
 ) -> Result<TailscaleWhoisPeer, TailscaleVerifyError> {
-    let ip = peer_addr.ip();
+    let ip = normalize_ip(peer_addr.ip());
     if !is_tailnet_ip(ip) {
         return Err(TailscaleVerifyError::NotTailnetIp(ip));
     }
@@ -453,7 +470,7 @@ pub async fn verify_tailscale_peer(
         .await
         .map_err(|e| TailscaleVerifyError::Command(e.to_string()))?;
 
-    let peer_arg = peer_addr.to_string();
+    let peer_arg = SocketAddr::new(ip, peer_addr.port()).to_string();
     let result = tokio::time::timeout(WHOIS_TIMEOUT, async move {
         let output = crate::util::no_window_tokio_command(executable)
             .args(["whois", "--json", &peer_arg])
@@ -633,7 +650,8 @@ mod tests {
 
     #[test]
     fn parses_relayed_and_cur_addr_override_whois_json() {
-        let relayed_raw = r#"{
+        // Home Node.DERP alone (with Relayed, CurAddr, and Relay absent) must NOT be treated as relayed
+        let home_derp_only_raw = r#"{
             "Node": {
                 "ID": "nAbCd123",
                 "Name": "iphone.tailnet.ts.net.",
@@ -641,11 +659,57 @@ mod tests {
                 "DERP": "127.3.3.40:1"
             }
         }"#;
-        let relayed = parse_tailscale_whois_json(relayed_raw).expect("valid relayed whois json");
-        assert_eq!(relayed.node_id, "nAbCd123");
-        assert!(relayed.relayed);
-        assert!(relayed.login_name.is_none());
+        let home_derp_only =
+            parse_tailscale_whois_json(home_derp_only_raw).expect("valid direct home-DERP json");
+        assert_eq!(home_derp_only.node_id, "nAbCd123");
+        assert!(!home_derp_only.relayed);
+        assert!(home_derp_only.login_name.is_none());
 
+        // Explicitly empty CurAddr with Node.DERP indicates relayed connection
+        let empty_cur_addr_raw = r#"{
+            "Node": {
+                "ID": "nAbCd123",
+                "Name": "iphone.tailnet.ts.net.",
+                "Addresses": ["100.100.1.5/32"],
+                "DERP": "127.3.3.40:1"
+            },
+            "CurAddr": ""
+        }"#;
+        let empty_cur_addr =
+            parse_tailscale_whois_json(empty_cur_addr_raw).expect("valid relayed whois json");
+        assert!(empty_cur_addr.relayed);
+
+        // Explicit Relayed: true
+        let explicit_relayed_raw = r#"{
+            "Node": {
+                "ID": "nAbCd123",
+                "Name": "iphone.tailnet.ts.net.",
+                "Addresses": ["100.100.1.5/32"]
+            },
+            "Relayed": true
+        }"#;
+        assert!(
+            parse_tailscale_whois_json(explicit_relayed_raw)
+                .expect("valid explicit relayed json")
+                .relayed
+        );
+
+        // Active Relay field without CurAddr
+        let active_relay_raw = r#"{
+            "Node": {
+                "ID": "nAbCd123",
+                "Name": "iphone.tailnet.ts.net.",
+                "Addresses": ["100.100.1.5/32"]
+            },
+            "Relay": "nyc"
+        }"#;
+        assert!(
+            parse_tailscale_whois_json(active_relay_raw)
+                .expect("valid active relay json")
+                .relayed
+        );
+
+        // Non-empty CurAddr indicates direct even when DERP / Relay are present
         let direct_override = r#"{
             "Node": {
                 "ID": "nAbCd123",
@@ -653,6 +717,7 @@ mod tests {
                 "Addresses": ["100.100.1.5/32"],
                 "DERP": "127.3.3.40:1"
             },
+            "Relay": "nyc",
             "CurAddr": "192.168.1.25:41641"
         }"#;
         let direct = parse_tailscale_whois_json(direct_override).expect("valid direct override");
@@ -688,9 +753,11 @@ mod tests {
         assert!(is_tailnet_ip("100.64.0.0".parse().unwrap()));
         assert!(is_tailnet_ip("100.127.255.255".parse().unwrap()));
         assert!(is_tailnet_ip("fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(is_tailnet_ip("::ffff:100.64.0.1".parse().unwrap()));
         assert!(!is_tailnet_ip("100.63.255.255".parse().unwrap()));
         assert!(!is_tailnet_ip("100.128.0.0".parse().unwrap()));
         assert!(!is_tailnet_ip("192.168.1.10".parse().unwrap()));
+        assert!(!is_tailnet_ip("::ffff:192.168.1.1".parse().unwrap()));
         assert!(!is_tailnet_ip("127.0.0.1".parse().unwrap()));
         assert!(!is_tailnet_ip("fe80::1".parse().unwrap()));
     }
@@ -730,6 +797,19 @@ mod tests {
             .expect_err("relayed must be rejected when require_direct=true");
         assert_eq!(
             err,
+            TailscaleVerifyError::RelayedPeerRejected {
+                node_id: "n-relayed-1".into(),
+                dns_name: "phone.tailnet.ts.net".into(),
+            }
+        );
+
+        // IPv4-mapped IPv6 socket address must normalize to the same cache key and enforce require_direct
+        let mapped_addr: SocketAddr = "[::ffff:100.64.99.42]:43821".parse().unwrap();
+        let mapped_err = verify_tailscale_peer(mapped_addr, true)
+            .await
+            .expect_err("IPv4-mapped relayed peer must be rejected when require_direct=true");
+        assert_eq!(
+            mapped_err,
             TailscaleVerifyError::RelayedPeerRejected {
                 node_id: "n-relayed-1".into(),
                 dns_name: "phone.tailnet.ts.net".into(),
