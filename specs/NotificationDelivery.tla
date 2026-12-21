@@ -183,9 +183,11 @@ Frame(p, g, sup) ==
                  s |-> IF immediate THEN nextSeq ELSE 0,
                  n |-> IF immediate THEN 1 ELSE 0,
                  cov |-> bellSup]
-           \* Leaving attention, or any non-unread frame cancelling the settle timer, retires
-           \* the pending banner (the settle-window exception of NoMissedEdge).
-           ELSE IF left \/ (g # "unread" /\ timer[p]) THEN ExemptIfOwed(@)
+           \* Only leaving attention retires the pending banner. A needsYou edge replaces an
+           \* unread settle timer with an immediate dispatch and must discharge the same obligation.
+           ELSE IF left THEN ExemptIfOwed(@)
+           ELSE IF immediate THEN [@ EXCEPT !.owed = "shown", !.s = nextSeq, !.n = 1]
+           ELSE IF g # "unread" /\ timer[p] THEN @
            ELSE @]
     /\ sameGroupFlag' = sameGroupFlag \/ (prev = g /\ (immediate \/ arm))
     /\ suppressedFlag' = suppressedFlag \/ (sup /\ (immediate \/ arm))
@@ -400,8 +402,7 @@ NoNotifyOnSameGroup == ~sameGroupFlag
 SuppressedRestoreSilent == ~suppressedFlag
 
 \* Liveness: an edge into needsYou/unread while unfocused, enabled and leader eventually shows a
-\* banner, unless it was suppressed (bell, focus at fire time) or retired by leaving attention,
-\* an acknowledgement, or a frame cancelling the settle timer.
+\* banner, unless it was suppressed (bell, focus at fire time), acknowledged, or attention was left.
 NoMissedEdge == \A p \in Panes : (edge[p].owed = "owed") ~> (edge[p].owed # "owed")
 
 ====

@@ -1321,7 +1321,10 @@ mod tests {
                         .join()
                         .expect("probe thread")
                 });
-                self.effects_held_out.lock().expect("probe lock").push(held_out);
+                self.effects_held_out
+                    .lock()
+                    .expect("probe lock")
+                    .push(held_out);
             }
         }
         impl NativeNotificationBackend for ProbeBackend {
@@ -1350,7 +1353,10 @@ mod tests {
 
         let withdraw_seq = fence.next_seq();
         let dispatch_seq = fence.next_seq();
-        assert_eq!(service.withdraw_sequenced(&target, &fence, withdraw_seq), Ok(()));
+        assert_eq!(
+            service.withdraw_sequenced(&target, &fence, withdraw_seq),
+            Ok(())
+        );
         assert!(
             service
                 .dispatch_sequenced(&targeted_request("ws-1", "fe-1"), &fence, dispatch_seq)
@@ -1377,7 +1383,12 @@ mod tests {
 
     impl TraceOs {
         fn visible(&self, pane: &str) -> usize {
-            self.visible.lock().expect("os lock").get(pane).copied().unwrap_or(0)
+            self.visible
+                .lock()
+                .expect("os lock")
+                .get(pane)
+                .copied()
+                .unwrap_or(0)
         }
     }
 
@@ -1418,7 +1429,13 @@ mod tests {
                 .as_ref()
                 .map(|target| target.session_id.clone())
                 .unwrap_or_default();
-            *self.os.visible.lock().expect("os lock").entry(pane).or_default() += 1;
+            *self
+                .os
+                .visible
+                .lock()
+                .expect("os lock")
+                .entry(pane)
+                .or_default() += 1;
             Ok(())
         }
 
@@ -1448,7 +1465,11 @@ mod tests {
 
         fn withdraw(&self, target: &NotificationTarget) -> Result<(), String> {
             self.os.withdraw_calls.fetch_add(1, Ordering::SeqCst);
-            self.os.visible.lock().expect("os lock").insert(target.session_id.clone(), 0);
+            self.os
+                .visible
+                .lock()
+                .expect("os lock")
+                .insert(target.session_id.clone(), 0);
             Ok(())
         }
     }
@@ -1502,7 +1523,9 @@ mod tests {
         seq: u64,
     ) {
         let calls_before = os.withdraw_calls.load(Ordering::SeqCst);
-        service.withdraw_sequenced(&target_of("ws", pane), fence, seq).expect("trace withdrawal");
+        service
+            .withdraw_sequenced(&target_of("ws", pane), fence, seq)
+            .expect("trace withdrawal");
         let applied = os.withdraw_calls.load(Ordering::SeqCst) > calls_before;
         recorder.push(serde_json::json!({
             "event": "withdraw_done", "pane": pane, "seq": seq,

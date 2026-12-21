@@ -222,6 +222,7 @@ describe("notification delivery trace export", () => {
 
     // p1 belongs to w2: only w2 notifies, both windows recall when it leaves attention.
     await h.frame("p1", "needsYou");
+    await h.advance(0);
     await h.frame("p1", "working");
 
     // p2 is unclaimed: the primary window notifies. A bell 500 ms before the agent's done is the
@@ -270,6 +271,11 @@ describe("notification delivery trace export", () => {
     await h.advance(2000);
     await h.focus("w2", false);
 
+    await h.frame("p1", "working");
+    await h.frame("p1", "unread");
+    await h.advance(500);
+    await h.frame("p1", "needsYou");
+
     // Bell throttle, then a bell 1000 ms later notifies again, then a done edge right after a
     // bell stays silent.
     await h.frame("p2", "working");
@@ -283,12 +289,12 @@ describe("notification delivery trace export", () => {
 
     const events = h.events;
     expect(h.pendingSounds).toBe(0);
-    expect(count(events, { event: "dispatch" })).toBe(7);
-    expect(count(events, { event: "sound" })).toBe(7);
+    expect(count(events, { event: "dispatch" })).toBe(8);
+    expect(count(events, { event: "sound" })).toBe(8);
     // SingleNotifier: the owner notifies for p1, the primary for the unclaimed p2.
     expect(count(events, { event: "dispatch", window: "w1", pane: "p1" })).toBe(0);
     expect(count(events, { event: "dispatch", window: "w2", pane: "p2" })).toBe(0);
-    expect(count(events, { event: "dispatch", window: "w2", pane: "p1" })).toBe(3);
+    expect(count(events, { event: "dispatch", window: "w2", pane: "p1" })).toBe(4);
     expect(count(events, { event: "dispatch", window: "w1", pane: "p2", source: "bell" })).toBe(3);
     expect(count(events, { event: "dispatch", window: "w1", pane: "p2", source: "agent" })).toBe(1);
     // The recall queued behind the held dispatch never reached the binding.
