@@ -14,6 +14,9 @@ export interface UserFacingErrorOptions {
 
 type CodeCopy = { message: string; hint?: string };
 
+/** The relay no longer knows the computer: it left the account, or the name is stale. */
+export const HOST_UNKNOWN = "HOST_UNKNOWN";
+
 const CODE_COPY: Record<string, CodeCopy> = {
   STREAM_CLOSED: { message: "The connection to your computer dropped.", hint: "Reconnecting usually fixes this." },
   SOCKET_CLOSED: { message: "The connection to your computer dropped.", hint: "Reconnecting usually fixes this." },
@@ -29,6 +32,7 @@ const CODE_COPY: Record<string, CodeCopy> = {
   RATE_LIMITED: { message: "Too many attempts.", hint: "Wait a minute and try again." },
   MACHINE_OFFLINE: { message: "That computer is offline.", hint: "Open Ferryx on it, then try again." },
   MACHINE_KEY_CHANGED: { message: "That computer's identity changed.", hint: "Re-link it from the desktop app." },
+  HOST_UNKNOWN: { message: "This computer is no longer connected to your account." },
   REPAIR_REQUIRED: {
     message: "Your relay requires encryption, and this phone can't connect until it's secured.",
     hint: "Sign in to your Ferryx account to secure it.",
@@ -81,6 +85,30 @@ function readStatus(error: unknown): number | null {
   return typeof status === "number" ? status : null;
 }
 
+function readMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (!error || typeof error !== "object") return "";
+  const message = (error as { message?: unknown }).message;
+  return typeof message === "string" ? message : "";
+}
+
+const HOST_UNKNOWN_CODES = new Set([HOST_UNKNOWN, "UNKNOWN_HOST", "HOST_NOT_FOUND", "MACHINE_NOT_FOUND"]);
+const HOST_UNKNOWN_TEXT = /\b(?:unknown|no such) (?:host|machine)\b/i;
+const HTTP_STATUS_TEXT = /\bHTTP[ _]?(\d{3})\b/;
+
+/**
+ * The relay (or the computer's hub) no longer knows the computer: a typed code, or a 400/404 whose
+ * text says "unknown host". Such a computer is offline or removed, never an error to show.
+ */
+export function isHostUnknownError(error: unknown): boolean {
+  const code = readCode(error);
+  if (code && HOST_UNKNOWN_CODES.has(code)) return true;
+  const message = readMessage(error);
+  if (!HOST_UNKNOWN_TEXT.test(message)) return false;
+  const status = readStatus(error) ?? Number(HTTP_STATUS_TEXT.exec(message)?.[1] ?? Number.NaN);
+  return Number.isNaN(status) || status === 400 || status === 404;
+}
+
 function isNetworkFailure(error: unknown): boolean {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
   // fetch() rejects with a TypeError on network failure in every engine.
@@ -88,6 +116,7 @@ function isNetworkFailure(error: unknown): boolean {
 }
 
 export function userFacingCode(error: unknown): string | null {
+  if (isHostUnknownError(error)) return HOST_UNKNOWN;
   const code = readCode(error);
   if (code) {
     if (CODE_COPY[code]) return code;
