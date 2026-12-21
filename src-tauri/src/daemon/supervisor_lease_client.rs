@@ -261,20 +261,38 @@ impl HolderLookup {
                 });
             }
         }
-        let holder = ack
-            .bot
-            .filter(|bot| bot.supervisor_id == supervisor.as_str())
-            .and_then(|bot| bot.holder);
+        let bot = match ack.bot {
+            Some(bot) if bot.supervisor_id == supervisor.as_str() => bot,
+            Some(_) => {
+                self.cache.lock().remove(supervisor.as_str());
+                return Err(HolderLookupError {
+                    code: SUPERVISOR_HOLDER_UNREACHABLE.to_owned(),
+                    message: "the relay answered for another supervisor bot".to_owned(),
+                });
+            }
+            None => {
+                self.cache.lock().remove(supervisor.as_str());
+                return Err(HolderLookupError {
+                    code: SUPERVISOR_HOLDER_UNREACHABLE.to_owned(),
+                    message: "the relay omitted the supervisor bot entry".to_owned(),
+                });
+            }
+        };
+        let holder = bot.holder;
         let mut cache = self.cache.lock();
         match &holder {
             Some(holder) if holder.expires_in_secs > 0 => {
-                cache.insert(
-                    supervisor.as_str().to_owned(),
-                    CachedHolder {
-                        holder: holder.clone(),
-                        until: now + Duration::from_secs(holder.expires_in_secs),
-                    },
-                );
+                if let Some(until) = now.checked_add(Duration::from_secs(holder.expires_in_secs)) {
+                    cache.insert(
+                        supervisor.as_str().to_owned(),
+                        CachedHolder {
+                            holder: holder.clone(),
+                            until,
+                        },
+                    );
+                } else {
+                    cache.remove(supervisor.as_str());
+                }
             }
             _ => {
                 cache.remove(supervisor.as_str());
@@ -4296,11 +4314,12 @@ mod tests {
             Arc::new(StoreLink {
                 relay: Arc::clone(self),
                 me,
-                bots,
+                bots: AtomicBool::new(bots),
                 capability,
                 sent: Mutex::new(Vec::new()),
                 lose_releases: Mutex::new(false),
                 lose_acquires: Mutex::new(false),
+                hold_acquire: Mutex::new(None),
             })
         }
 
@@ -4501,13 +4520,15 @@ mod tests {
         relay: Arc<StoreRelay>,
         me: &'static str,
         /// The relay advertises `supervisorLeaseV2`.
-        bots: bool,
+        bots: AtomicBool,
         capability: watch::Sender<Option<bool>>,
         sent: Mutex<Vec<SupervisorLeaseRequest>>,
         /// Releases never reach the relay and get no answer (a lost round trip).
         lose_releases: Mutex<bool>,
         /// Acquires never reach the relay and get no answer.
         lose_acquires: Mutex<bool>,
+        /// Blocks the next acquire until the test releases it, then reports `Dropped`.
+        hold_acquire: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     }
 
     impl StoreLink {
@@ -4540,13 +4561,25 @@ mod tests {
         }
 
         fn bots_capable(&self) -> bool {
-            self.bots
+            self.bots.load(Ordering::SeqCst)
         }
 
         async fn call(
             &self,
             request: SupervisorLeaseRequest,
         ) -> Result<SupervisorLeaseAck, LeaseCallError> {
+            if self.capability.borrow().is_none() {
+                return Err(LeaseCallError::NotConnected);
+            }
+            if matches!(request, SupervisorLeaseRequest::SupervisorLeaseAcquire(_)) {
+                let hold = self.hold_acquire.lock().take();
+                if let Some((started, release)) = hold {
+                    self.sent.lock().push(request);
+                    let _ = started.send(());
+                    let _ = release.await;
+                    return Err(LeaseCallError::Dropped);
+                }
+            }
             let lost = match request {
                 SupervisorLeaseRequest::SupervisorLeaseRelease(_) => *self.lose_releases.lock(),
                 SupervisorLeaseRequest::SupervisorLeaseAcquire(_) => *self.lose_acquires.lock(),
@@ -4758,6 +4791,122 @@ mod tests {
         assert!(a_link.sent.lock().is_empty());
         a_task.abort();
         b_task.abort();
+    }
+
+    /// A non-default bot whose relay session drops while its claim is in flight stays stopped
+    /// until the relay reconnects, then claims its own row with `supervisorId` and leaves
+    /// `default` untouched.
+    #[tokio::test(start_paused = true)]
+    async fn non_default_bot_reconnects_after_relay_drop_during_claim() {
+        let relay = StoreRelay::new();
+        let work = relay.create_bot("work");
+        relay.seed("mach-b", None);
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let link = relay.link_with("mach-a", true);
+        *link.hold_acquire.lock() = Some((started_tx, release_rx));
+        let hub = Arc::new(FakeHub::default());
+        let (clock, _) = test_clock();
+        let mut cfg = config(clock, Some("acct"), None);
+        cfg.machine_id = "mach-a".into();
+        cfg.supervisor = SupervisorId::parse(&work).unwrap();
+        cfg.checkpoints.set_local(Some(checkpoint('a', false)));
+        let (a, a_task) =
+            spawn_supervisor_lease_client(cfg, Arc::clone(&link), Arc::clone(&hub)).await;
+
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("claim entered flight")
+            .expect("sender alive");
+        assert!(!a.state().is_holder_now());
+        assert!(hub.events.lock().is_empty());
+        assert!(relay.row_of(&work).is_none());
+
+        link.capability.send_replace(None);
+        release_tx.send(()).unwrap();
+        // `select!` is biased toward `capability.changed()`, so this query completes only
+        // after `SessionClosed` was processed.
+        assert!(a.query().await.is_none());
+        assert!(!a.state().is_holder_now());
+        assert!(hub.events.lock().is_empty());
+        assert!(relay.row_of(&work).is_none());
+
+        link.capability.send_replace(Some(true));
+        let fence = held_fence(&wait_role(&a, |r| held_fence(r).is_some()).await).unwrap();
+        assert!(a.query().await.is_some());
+        assert!(fence > 0);
+        assert!(a.state().is_holder_now());
+        assert!(hub.events.lock().contains(&None), "hub started after claim");
+        assert_eq!(relay.row_of(&work).unwrap().holder_machine_id, "mach-a");
+        assert_eq!(relay.row().holder_machine_id, "mach-b");
+        let sent = sent_bots(&link);
+        assert!(!sent.is_empty());
+        assert!(sent.iter().all(|bot| bot.as_deref() == Some("work")), "{sent:?}");
+        a_task.abort();
+    }
+
+    /// A non-default bot holding a lease on a v2 relay stands down as
+    /// `SUPERVISOR_RELAY_TOO_OLD` when the relay reconnects without `supervisorLeaseV2`,
+    /// stopping its hub and sending no frame that could touch `default`.
+    #[tokio::test(start_paused = true)]
+    async fn non_default_bot_stands_down_on_v2_to_v1_downgrade_while_holding() {
+        let relay = StoreRelay::new();
+        let work = relay.create_bot("work");
+        relay.seed("mach-b", None);
+
+        let link = relay.link_with("mach-a", true);
+        let hub = Arc::new(FakeHub::default());
+        let (clock, _) = test_clock();
+        let mut cfg = config(clock, Some("acct"), None);
+        cfg.machine_id = "mach-a".into();
+        cfg.supervisor = SupervisorId::parse(&work).unwrap();
+        cfg.checkpoints.set_local(Some(checkpoint('a', false)));
+        let (a, a_task) =
+            spawn_supervisor_lease_client(cfg, Arc::clone(&link), Arc::clone(&hub)).await;
+
+        let fence = held_fence(&wait_role(&a, |r| held_fence(r).is_some()).await).unwrap();
+        assert!(a.query().await.is_some());
+        assert!(fence > 0);
+        assert_eq!(relay.row_of(&work).unwrap().holder_machine_id, "mach-a");
+        assert!(hub.events.lock().contains(&None));
+        let sent_before = link.sent.lock().len();
+
+        // Drop and reconnect to a relay that does not advertise `supervisorLeaseV2`.
+        link.bots.store(false, Ordering::SeqCst);
+        link.capability.send_replace(None);
+        // `biased;` processes `SessionClosed` first, and `call()` refuses non-default locally.
+        assert!(a.query().await.is_none());
+        link.capability.send_replace(Some(true));
+
+        let downgraded = wait_role(&a, |r| matches!(r, Role::Unleased { .. })).await;
+        assert!(a.query().await.is_none());
+        assert_eq!(
+            downgraded,
+            Role::Unleased {
+                reason: crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD.into()
+            }
+        );
+        assert!(!a.state().is_holder_now());
+        assert!(!a.state().may_act_now());
+        assert_eq!(
+            a.state().unavailable().map(|(code, _)| code),
+            Some(crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD)
+        );
+        assert!(
+            hub.events
+                .lock()
+                .contains(&Some(StandDownReason::RelayLeaseUnsupported)),
+            "hub stopped on downgrade: {:?}",
+            *hub.events.lock()
+        );
+        assert_eq!(
+            link.sent.lock().len(),
+            sent_before,
+            "no frame sent after v2->v1 downgrade"
+        );
+        assert_eq!(relay.row().holder_machine_id, "mach-b");
+        a_task.abort();
     }
 
     /// A legacy `supervisor-lease.json` (a holder of `default` at fence 9) is never read for
@@ -5884,6 +6033,10 @@ mod tests {
         reason_code: Option<String>,
         /// Answer with another request id (a reply to a different call).
         wrong_id: bool,
+        /// Omit the `bot` entry from an `Ok` ack.
+        missing_bot: bool,
+        /// Answer with another supervisor id in the `bot` entry.
+        bot_supervisor_id: Option<String>,
         lookups: Mutex<Vec<String>>,
         capability: watch::Sender<Option<bool>>,
     }
@@ -5896,6 +6049,8 @@ mod tests {
                 outcome: crate::remote::protocol::SupervisorBotOutcome::Ok,
                 reason_code: None,
                 wrong_id: false,
+                missing_bot: false,
+                bot_supervisor_id: None,
                 lookups: Mutex::new(Vec::new()),
                 capability: watch::channel(Some(true)).0,
             }
@@ -5931,6 +6086,15 @@ mod tests {
                 panic!("only holder lookups are sent");
             };
             self.lookups.lock().push(lookup.supervisor_id.clone());
+            let bot = (!self.missing_bot).then(|| SupervisorBotEntry {
+                supervisor_id: self
+                    .bot_supervisor_id
+                    .clone()
+                    .unwrap_or(lookup.supervisor_id),
+                name: "Work".into(),
+                created_at: Some(1),
+                holder: self.holder.lock().clone(),
+            });
             Ok(crate::remote::protocol::SupervisorBotAck {
                 request_id: if self.wrong_id {
                     "someone-else".into()
@@ -5939,12 +6103,7 @@ mod tests {
                 },
                 outcome: self.outcome,
                 bots: None,
-                bot: Some(SupervisorBotEntry {
-                    supervisor_id: lookup.supervisor_id,
-                    name: "Work".into(),
-                    created_at: Some(1),
-                    holder: self.holder.lock().clone(),
-                }),
+                bot,
                 reason_code: self.reason_code.clone(),
                 conflict: None,
             })
@@ -6038,5 +6197,42 @@ mod tests {
                 .machine_id,
             "mach-b"
         );
+        // An Ok ack without `bot` or naming another supervisor must fail unreachable,
+        // never read as "no holder", and drop any cached entry.
+        relay.missing_bot = true;
+        assert_eq!(
+            lookup.holder(&relay, &work).await,
+            Ok(Some(bot_holder("mach-b"))),
+            "still cached until expired or invalidated"
+        );
+        assert!(lookup.note_refusal(&work, "SUPERVISOR_NOT_HOSTED"));
+        assert_eq!(
+            lookup.holder(&relay, &work).await.unwrap_err().code,
+            SUPERVISOR_HOLDER_UNREACHABLE
+        );
+        relay.missing_bot = false;
+        relay.bot_supervisor_id = Some("other".into());
+        assert_eq!(
+            lookup.holder(&relay, &work).await.unwrap_err().code,
+            SUPERVISOR_HOLDER_UNREACHABLE
+        );
+        relay.bot_supervisor_id = None;
+        // `expires_in_secs == u64::MAX` must not panic on Instant arithmetic and skips caching.
+        let mut huge = bot_holder("mach-c");
+        huge.expires_in_secs = u64::MAX;
+        *relay.holder.lock() = Some(huge.clone());
+        assert_eq!(lookup.holder(&relay, &work).await, Ok(Some(huge)));
+        let calls_after_huge = relay.lookups.lock().len();
+        *relay.holder.lock() = Some(bot_holder("mach-d"));
+        assert_eq!(
+            lookup
+                .holder(&relay, &work)
+                .await
+                .unwrap()
+                .unwrap()
+                .machine_id,
+            "mach-d"
+        );
+        assert_eq!(relay.lookups.lock().len(), calls_after_huge + 1);
     }
 }
