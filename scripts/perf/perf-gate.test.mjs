@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import net from 'node:net';
 
-import { descendantsOf, summarizeWebview } from './perf-metrics.mjs';
+import { descendantsOf, parsePowershellLine, summarizeWebview } from './perf-metrics.mjs';
 import {
   CURSOR_POSITION_QUERY,
   CURSOR_POSITION_REPORT,
@@ -225,6 +225,43 @@ describe('windows sampler scripts', () => {
     expect(script).not.toContain('$pid=');
   });
 
+  test('both loops report the private working set (Pws) next to the commit charge (Priv)', () => {
+    for (const script of [windowsSamplerScript([10]), windowsWebviewScript()]) {
+      expect(script).toContain('PrivateWorkingSetSize');
+      expect(script).toContain('Pws=(fxPws');
+      expect(script).toContain('Priv=[double]');
+    }
+  });
+
+  test('a role sample takes its footprint from the private working set and keeps the commit charge apart', async () => {
+    const state = { pid: 10, name: 'ferryx', samples: [], samplerTimeouts: 0 };
+    const sampler = new Sampler({ platform: 'win32', roles: new Map([['daemon', state]]), timeoutMs: 3000, env: {} });
+    sampler.onWindowsLine(JSON.stringify({ k: 's', p: { Id: 10, Cpu: 1, Th: 4, Priv: 300, Pws: 100 } }));
+    await sampler.sampleRole(state);
+    expect(state.samples[0]).toMatchObject({ cpuSec: 1, threads: 4, footprintBytes: 100, commitBytes: 300 });
+  });
+
+  test.skipIf(process.platform !== 'win32')('windows: the real sampler reports a private working set for a live pid', async () => {
+    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-Command', windowsSamplerScript([process.pid])], { stdout: 'pipe', stderr: 'ignore' });
+    try {
+      const decoder = new TextDecoder();
+      let text = '';
+      for await (const chunk of proc.stdout) {
+        text += decoder.decode(chunk, { stream: true });
+        if (text.includes('\n')) break;
+      }
+      const parsed = parsePowershellLine(text.split('\n')[0]);
+      expect(parsed?.kind).toBe('sample');
+      const [entry] = parsed.processes;
+      expect(entry.pid).toBe(process.pid);
+      expect(entry.privateWorkingSetBytes).toBeGreaterThan(0);
+      expect(entry.privateBytes).toBeGreaterThan(0);
+    } finally {
+      proc.kill();
+      await proc.exited;
+    }
+  }, 60_000);
+
   test('the counter process name is sanitised', () => {
     const script = windowsCounterScript("ferryx'; rm");
     expect(script).toContain('\\Thread(ferryxrm*)\\Context Switches/sec');
@@ -243,11 +280,27 @@ describe('windows teardown sweep', () => {
 describe('gui hibernation and bundle telemetry', () => {
   test('the hibernation delay reaches the GUI child env only when given', () => {
     const childEnv = { HOME: '/r/home', FERRYX_DATA_DIR: '/r/data' };
-    expect(guiChildEnv(childEnv, { guiHibernateDelayS: null })).toBe(childEnv);
+    expect(guiChildEnv(childEnv, { guiHibernateDelayS: null })).toEqual(childEnv);
     expect(guiChildEnv(childEnv, { guiHibernateDelayS: 0 })).toEqual({ ...childEnv, [HIBERNATE_DELAY_ENV]: '0' });
     expect(guiChildEnv(childEnv, { guiHibernateDelayS: 120 })[HIBERNATE_DELAY_ENV]).toBe('120');
     expect(childEnv[HIBERNATE_DELAY_ENV]).toBeUndefined();
     expect(HIBERNATE_DELAY_ENV).toBe('FERRYX_HIDDEN_HIBERNATE_DELAY_SECS');
+  });
+
+  test('the GUI never gets a QA run id without the QA barrier dir (lib.rs refuses half a QA launch)', () => {
+    const daemonEnv = { HOME: '/r/home', FERRYX_QA_RUN_ID: 'pg-1' };
+    const gui = guiChildEnv(daemonEnv);
+    expect(gui.FERRYX_QA_RUN_ID).toBeUndefined();
+    expect(gui.FERRYX_QA_OPERATION_ID).toBeUndefined();
+    expect(daemonEnv.FERRYX_QA_RUN_ID).toBe('pg-1');
+    const qa = { ...daemonEnv, FERRYX_QA_BARRIER_DIR: '/r/pg-1/barriers', FERRYX_QA_OPERATION_ID: 'pg-1-gui' };
+    expect(guiChildEnv(qa)).toMatchObject({ FERRYX_QA_BARRIER_DIR: '/r/pg-1/barriers', FERRYX_QA_RUN_ID: 'pg-1', FERRYX_QA_OPERATION_ID: 'pg-1-gui' });
+  });
+
+  test('the GUI temp dir is the run tmp dir on every platform (TMP/TEMP follow TMPDIR)', () => {
+    const gui = guiChildEnv({ TMPDIR: '/r/tmp', TMP: 'C:\\Users\\x\\Temp', TEMP: 'C:\\Users\\x\\Temp' });
+    expect(gui.TMP).toBe('/r/tmp');
+    expect(gui.TEMP).toBe('/r/tmp');
   });
 
   test('hibernatedCount comes only from the receipt\'s own integer, never a guessed 0', () => {
@@ -289,7 +342,9 @@ describe('gui hibernation and bundle telemetry', () => {
 describe('webview sampling', () => {
   const roles = (gui = true) => new Map([['daemon', { pid: 10, name: 'ferryx' }], ...(gui ? [['gui', { pid: 500, name: 'ferryx' }]] : [])]);
   const tableLine = (rows) => JSON.stringify({ k: 't', t: rows.map(([pid, ppid, name]) => ({ ProcessId: pid, ParentProcessId: ppid, Name: name })) });
-  const helper = (pid, cpu, mib) => ({ Id: pid, Cpu: cpu, Th: 10, Priv: mib * 1024 * 1024, Ws: 2 * mib * 1024 * 1024 });
+  // Pws (private working set) is the footprint; Priv, the commit charge, is deliberately larger so
+  // a footprint that read it would show.
+  const helper = (pid, cpu, mib) => ({ Id: pid, Cpu: cpu, Th: 10, Pws: mib * 1024 * 1024, Priv: 3 * mib * 1024 * 1024, Ws: 2 * mib * 1024 * 1024 });
 
   test('the Windows webview loop lists msedgewebview2 each second and the process tree every 5 s', () => {
     const script = windowsWebviewScript();

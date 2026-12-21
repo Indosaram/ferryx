@@ -23,9 +23,16 @@ The script header is the full reference: samplers per platform, exit codes, the 
 caveat.
 
 Every process runs in one private temp root. Per role the run records `cpuPctAvg`,
-`cpuSecPerMiBOut` (busy/gui), `threadsMax`, `footprintMiBP50/Max` (macOS `phys_footprint`, Linux
-smaps_rollup Pss, Windows private bytes), `wakeupsPerSec` (context switches) and `childForks`,
-in `<out>/result.json` and `<out>/summary.md`. `childWatch.<role>.reapedChildCpuTicks` (Linux)
+`cpuSecPerMiBOut` (busy/gui), `threadsMax`, `footprintMiBP50/Max`, `wakeupsPerSec` (context
+switches) and `childForks`, in `<out>/result.json` and `<out>/summary.md`. The footprint is the
+private memory the process holds in RAM: macOS `phys_footprint`, Linux smaps_rollup Pss, Windows
+private working set (`PrivateWorkingSetSize`, Windows 10/11 22H2 with the September 2023 update
+or later). `result.params.footprintSource` names it (`phys_footprint`, `pss`,
+`privateWorkingSet`). Windows runs also record the commit charge (`PrivateMemorySize64`) as
+`commitMiBP50/Max`, reported only: libghostty-vt returns scrollback pages there with
+`DiscardVirtualMemory`, which frees the pages but keeps them committed, so the commit charge does
+not move when memory is returned. Windows results recorded before `footprintSource` measured the
+commit charge, and `--compare` refuses them as incomparable. `childWatch.<role>.reapedChildCpuTicks` (Linux)
 is the CPU the role's exited children used; the per-role CPU numbers do not include it.
 
 Exit codes: 0 pass, 1 regression or failed gate, 2 usage/guard/incomparable baseline, 3 a
@@ -305,7 +312,7 @@ hibernated, that pane came back whole. All three wave-2 GUI gates passed:
 - **`webview` role:** the GUI's WebView helpers, summed. Only descendants of the GUI process are
   counted:
   - Linux: `WebKitWebProcess` / `WebKitNetworkProcess` from `/proc`, with Pss and Rss.
-  - Windows: `msedgewebview2.exe`, with private bytes and working set.
+  - Windows: `msedgewebview2.exe`, with private working set and working set.
   - macOS: WKWebView helpers are XPC services that cannot be attributed to one GUI, so the role
     reports `platformUnsupported: "macos-xpc"`.
   - The `gui` role is the Tauri host process alone.

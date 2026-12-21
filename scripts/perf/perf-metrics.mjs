@@ -198,8 +198,9 @@ export function parseSmapsRollupPss(text) {
 
 /**
  * One JSON line from the persistent PowerShell sampler (see `windowsSamplerScript` in
- * perf-gate.mjs): `{ k: 's', p: [{ Id, Cpu, Th, Priv }] }`. ConvertTo-Json collapses a one-element
- * array to an object, so both shapes are accepted. Returns null for anything else.
+ * perf-gate.mjs): `{ k: 's', p: [{ Id, Cpu, Th, Priv, Pws }] }` (Priv = commit charge, Pws = private
+ * working set, null when the host cannot report it). ConvertTo-Json collapses a one-element array to
+ * an object, so both shapes are accepted. Returns null for anything else.
  */
 export function parsePowershellLine(line) {
   let value;
@@ -217,6 +218,7 @@ export function parsePowershellLine(line) {
       cpuSec: Number.isFinite(entry.Cpu) ? entry.Cpu : null,
       threads: Number.isFinite(entry.Th) ? entry.Th : null,
       privateBytes: Number.isFinite(entry.Priv) ? entry.Priv : null,
+      privateWorkingSetBytes: Number.isFinite(entry.Pws) ? entry.Pws : null,
       ...(value.k === 'w' ? { rssBytes: Number.isFinite(entry.Ws) ? entry.Ws : null } : {}),
     }));
   if (value.k === 's') return { kind: 'sample', processes: processes() };
@@ -584,6 +586,32 @@ export function isRegression(metric, before, after, maxRegressPct = DEFAULT_MAX_
 }
 
 /**
+ * What `footprintBytes` measures on each platform (result.params.footprintSource): the memory the
+ * process holds in RAM. Windows used the commit charge (PrivateMemorySize64) before the private
+ * working set; a result without the field is read as its platform's pre-field source, so an old
+ * Windows baseline is refused instead of compared across two different quantities.
+ */
+export const FOOTPRINT_SOURCES = Object.freeze({ darwin: 'phys_footprint', linux: 'pss', win32: 'privateWorkingSet' });
+const LEGACY_FOOTPRINT_SOURCES = Object.freeze({ darwin: 'phys_footprint', linux: 'pss', win32: 'privateBytes' });
+
+/** The footprint source a result (or a `{ platform, params }` shape) was measured with; null if unknown. */
+export function footprintSourceOf(result) {
+  if (typeof result?.params?.footprintSource === 'string') return result.params.footprintSource;
+  const os = String(result?.platform ?? '').split('-')[0];
+  return LEGACY_FOOTPRINT_SOURCES[os] ?? null;
+}
+
+/**
+ * Windows commit charge of one role (samples' `commitBytes`) as { commitMiBP50, commitMiBMax }, or
+ * {} when no sample carries it (every other platform). Reported only: commit is not physical memory.
+ */
+export function summarizeCommit(samples = []) {
+  const commit = samples.map((sample) => sample.commitBytes).filter(Number.isFinite);
+  if (commit.length === 0) return {};
+  return { commitMiBP50: round(percentile(commit, 50) / MIB, 2), commitMiBMax: round(Math.max(...commit) / MIB, 2) };
+}
+
+/**
  * Why `baseline` cannot be compared with a run of `current` ({ platform, scenario, params }); empty
  * when it can. Numbers from another platform, scenario or workload size say nothing about this
  * change, so perf-gate refuses the comparison (exit 2) instead of reporting a fake pass or fail.
@@ -592,6 +620,12 @@ export function baselineMismatches(baseline, current) {
   const problems = [];
   if (baseline?.platform !== current.platform) problems.push(`platform ${baseline?.platform} != ${current.platform}`);
   if (baseline?.scenario !== current.scenario) problems.push(`scenario ${baseline?.scenario} != ${current.scenario}`);
+  // Another platform is already refused; on the same one, two footprint sources are two quantities.
+  const footprintBefore = footprintSourceOf(baseline);
+  const footprintNow = footprintSourceOf(current);
+  if (baseline?.platform === current.platform && footprintBefore !== footprintNow) {
+    problems.push(`params.footprintSource ${footprintBefore} != ${footprintNow}`);
+  }
   for (const key of ['sessions', 'minutes', 'bytesPerTick', 'keeper']) {
     const before = baseline?.params?.[key];
     const now = current.params?.[key];
