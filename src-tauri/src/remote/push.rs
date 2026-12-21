@@ -304,6 +304,12 @@ struct PersistedPushStore {
     /// Session refs the owner muted: they stay in the panel and never push.
     #[serde(default)]
     muted_sessions: BTreeSet<String>,
+    /// Per-device E2EE push seal keys (base64url/standard 32-byte key material).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    seal_keys: HashMap<String, String>,
+    /// Per-grant monotonic sequence counters for E2EE sealed push envelopes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    seal_seqs: HashMap<String, u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -324,6 +330,10 @@ pub struct PushStore {
     apns: Mutex<HashMap<String, crate::remote::apns::ApnsSubscription>>,
     /// Locked only while `subscriptions` is held or alone, never the other way round.
     muted: Mutex<BTreeSet<String>>,
+    /// Per-device E2EE push seal keys keyed by `device_id`.
+    seal_keys: Mutex<HashMap<String, String>>,
+    /// Per-grant monotonic sequence counters for sealed push envelopes.
+    seal_seqs: Mutex<HashMap<String, u64>>,
     path: Option<PathBuf>,
     allow_loopback: std::sync::atomic::AtomicBool,
 }
@@ -345,8 +355,16 @@ impl PushStore {
                 None
             }
         });
-        let (stored, apns, muted) = persisted
-            .map(|store| (store.subscriptions, store.apns, store.muted_sessions))
+        let (stored, apns, muted, seal_keys, seal_seqs) = persisted
+            .map(|store| {
+                (
+                    store.subscriptions,
+                    store.apns,
+                    store.muted_sessions,
+                    store.seal_keys,
+                    store.seal_seqs,
+                )
+            })
             .unwrap_or_default();
         let subscriptions = stored
             .into_iter()
@@ -360,6 +378,8 @@ impl PushStore {
             subscriptions: Mutex::new(subscriptions),
             apns: Mutex::new(apns),
             muted: Mutex::new(muted),
+            seal_keys: Mutex::new(seal_keys),
+            seal_seqs: Mutex::new(seal_seqs),
             path,
             allow_loopback: std::sync::atomic::AtomicBool::new(loopback_endpoints_allowed()),
         }
@@ -385,14 +405,63 @@ impl PushStore {
         subscriptions.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
         let mut apns: Vec<_> = apns.values().cloned().collect();
         apns.sort_by(|a, b| a.token.cmp(&b.token));
+        let seal_keys = self.seal_keys.lock().clone();
+        let seal_seqs = self.seal_seqs.lock().clone();
         crate::remote::auth::write_private_json(
             path,
             &PersistedPushStore {
                 subscriptions,
                 apns,
                 muted_sessions: muted.clone(),
+                seal_keys,
+                seal_seqs,
             },
         )
+    }
+
+    /// Registers or rotates the E2EE push seal key for `device_id`, resetting its sequence
+    /// counter so the next sealed envelope begins cleanly at `seq = 1`.
+    pub fn set_device_seal_key(
+        &self,
+        device_id: &str,
+        seal_key_b64: Option<String>,
+    ) -> Result<(), PushStoreError> {
+        if let Some(ref key) = seal_key_b64 {
+            crate::remote::push_seal::decode_key_b64(key)
+                .map_err(|_| PushStoreError::InvalidEndpoint)?;
+        }
+        let subs = self.subscriptions.lock();
+        let apns = self.apns.lock();
+        let muted = self.muted.lock();
+        {
+            let mut keys = self.seal_keys.lock();
+            let mut seqs = self.seal_seqs.lock();
+            match seal_key_b64 {
+                Some(key) => {
+                    keys.insert(device_id.to_string(), key);
+                    seqs.remove(device_id);
+                }
+                None => {
+                    keys.remove(device_id);
+                    seqs.remove(device_id);
+                }
+            }
+        }
+        self.persist(&subs, &apns, &muted)?;
+        Ok(())
+    }
+
+    /// Returns the registered E2EE push seal key for `device_id`, if any.
+    pub fn device_seal_key(&self, device_id: &str) -> Option<String> {
+        self.seal_keys.lock().get(device_id).cloned()
+    }
+
+    /// Advances and returns the next monotonic sequence number (`1, 2, 3, ...`) for `device_id`.
+    pub fn next_seal_seq(&self, device_id: &str) -> u64 {
+        let mut seqs = self.seal_seqs.lock();
+        let entry = seqs.entry(device_id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
     }
 
     /// Mutates under the lock and persists; a failed write rolls the change back.
@@ -876,6 +945,8 @@ impl PushService {
 
     /// Encrypts and posts one message, deleting the subscription on 404/410. The payload passes
     /// the allowlist ([`AgentStateNotification::public`]) and carries the subscription's loudness.
+    /// When the device has a registered E2EE seal key, the JSON body is sealed with AES-256-GCM
+    /// and accompanied only by a generic scrubbed outer alert.
     pub async fn send(
         self: &Arc<Self>,
         sub: &StoredSubscription,
@@ -883,11 +954,23 @@ impl PushService {
     ) -> SendOutcome {
         let notif = notif.public();
         let loudness = notif.loudness(&sub.loudness);
+        let sealed_payload = self.store.device_seal_key(&sub.device_id).map(|key_b64| {
+            let seq = self.store.next_seal_seq(&sub.device_id);
+            format_sealed_push_payload(&sub.device_id, &key_b64, seq, &notif, loudness)
+        });
         let outcome = match self.vapid().await {
-            Ok(vapid) => match encrypt_request(&vapid, sub, &notif, loudness) {
-                Ok(request) => self.post(request).await,
-                Err(error) => SendOutcome::Failed(error),
-            },
+            Ok(vapid) => {
+                let payload_result = match sealed_payload {
+                    Some(res) => res,
+                    None => format_agent_push_payload_with_loudness(&notif, loudness),
+                };
+                match payload_result
+                    .and_then(|payload| encrypt_request_payload(&vapid, sub, &payload))
+                {
+                    Ok(request) => self.post(request).await,
+                    Err(error) => SendOutcome::Failed(error),
+                }
+            }
             Err(error) => SendOutcome::Failed(error),
         };
         if outcome == SendOutcome::Gone {
@@ -1024,19 +1107,68 @@ struct EncryptedRequest {
     body: Vec<u8>,
 }
 
-/// The aes128gcm-encrypted, VAPID-signed request web-push builds for this subscription.
-fn encrypt_request(
-    vapid: &VapidKeys,
-    sub: &StoredSubscription,
+/// Seals a scrubbed notification payload under `seal_key_b64` with AES-256-GCM + AAD,
+/// returning a JSON envelope whose outer alert fields are strictly generic/scrubbed so push
+/// relays never observe plaintext content.
+pub fn format_sealed_push_payload(
+    grant: &str,
+    seal_key_b64: &str,
+    seq: u64,
     notif: &AgentStateNotification,
     loudness: AlertLoudness,
+) -> Result<String, String> {
+    let key = crate::remote::push_seal::decode_key_b64(seal_key_b64)
+        .map_err(|e| format!("invalid push seal key: {e}"))?;
+    let inner = format_agent_push_payload_with_loudness(notif, loudness)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let skey =
+        crate::remote::push_seal::structural_key(&notif.state, &notif.agent_id, &notif.state);
+    let envelope = crate::remote::push_seal::seal_push_envelope(
+        &key,
+        grant,
+        &id,
+        &notif.state,
+        seq,
+        &skey,
+        inner.as_bytes(),
+    )
+    .map_err(|e| format!("push sealing failed: {e}"))?;
+    let outer_title = scrub_push_text("Ferryx");
+    let outer_body = scrub_push_text(match notif.state.as_str() {
+        "decision" => "New decision request",
+        "error" => "Agent alert",
+        "finished" => "Turn finished",
+        _ => "New notification",
+    });
+    serde_json::to_string(&serde_json::json!({
+        "v": envelope.v,
+        "grant": envelope.grant,
+        "id": envelope.id,
+        "kind": envelope.kind,
+        "seq": envelope.seq,
+        "structural_key": envelope.structural_key,
+        "nonce": envelope.nonce,
+        "ct": envelope.ct,
+        "alert": {
+            "title": outer_title,
+            "body": outer_body,
+        },
+        "loudness": loudness,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+/// The aes128gcm-encrypted, VAPID-signed request web-push builds for a pre-formatted payload.
+fn encrypt_request_payload(
+    vapid: &VapidKeys,
+    sub: &StoredSubscription,
+    payload: &str,
 ) -> Result<EncryptedRequest, String> {
     let info = web_push::SubscriptionInfo::new(
         sub.endpoint.as_str(),
         sub.keys.p256dh.as_str(),
         sub.keys.auth.as_str(),
     );
-    let payload = format_agent_push_payload_with_loudness(notif, loudness)?;
     let signature = web_push::VapidSignatureBuilder::from_base64(&vapid.private_key, &info)
         .and_then(|mut builder| {
             builder.add_claim("sub", VAPID_SUBJECT);
@@ -1062,6 +1194,18 @@ fn encrypt_request(
             .collect(),
         body,
     })
+}
+
+/// The aes128gcm-encrypted, VAPID-signed request web-push builds for this subscription.
+#[cfg_attr(not(test), allow(dead_code))]
+fn encrypt_request(
+    vapid: &VapidKeys,
+    sub: &StoredSubscription,
+    notif: &AgentStateNotification,
+    loudness: AlertLoudness,
+) -> Result<EncryptedRequest, String> {
+    let payload = format_agent_push_payload_with_loudness(notif, loudness)?;
+    encrypt_request_payload(vapid, sub, &payload)
 }
 
 /// Whether APNs can send on this install.
