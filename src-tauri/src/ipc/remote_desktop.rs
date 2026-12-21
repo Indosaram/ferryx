@@ -1608,6 +1608,7 @@ pub mod viewer {
     use super::wire::{self, RdDisplayInfo, RdDisplayModes, RdSessionMeta};
     use crate::ipc::remote_desktop_codec::{CodecAction, RdCodecPolicy};
     use crate::ipc::remote_desktop_media::{RdAudioPlayer, RdClipboardBridge, RdCursorEncoder};
+    use crate::ipc::remote_desktop_mic::{CpalMicSource, MicTransport, RdMicUplink};
     use crate::ipc::remote_desktop_stats::RdTelemetry;
     use crate::ipc::remote_desktop_surface::RdNativeSurface;
 
@@ -2014,6 +2015,8 @@ pub mod viewer {
         /// Requested scale, viewport, codec and the request-id / reject-fallback state.
         pub stream: Arc<Mutex<StreamController>>,
         pub audio: Arc<Mutex<RdAudioPlayer>>,
+        /// The viewer microphone, present while a session is connected.
+        pub mic: Arc<Mutex<Option<RdMicUplink>>>,
         pub surface_slot: Arc<Mutex<SurfaceSlot>>,
         pub frame_queue: Arc<FrameQueueSlot>,
         /// Set while connected, so commands can query stats or send control messages.
@@ -2054,6 +2057,7 @@ pub mod viewer {
                     StreamCodecPreference::Auto,
                 ))),
                 audio: Arc::new(Mutex::new(RdAudioPlayer::default())),
+                mic: Arc::new(Mutex::new(None)),
                 surface_slot: Arc::new(Mutex::new(SurfaceSlot::default())),
                 frame_queue: Arc::new(FrameQueueSlot::new(FrameQueueConfig::for_fps(
                     target_fps, playout,
@@ -2844,6 +2848,16 @@ pub mod viewer {
             tracing::debug!(%error, "remote desktop ABR bounds rejected");
         }
         *shared.session_handle.lock() = Some(Arc::clone(session));
+        let playback = shared.audio.lock().playback_queue();
+        match RdMicUplink::new(
+            Arc::clone(session) as Arc<dyn MicTransport>,
+            Arc::new(CpalMicSource),
+            playback,
+            session.supports_mic_uplink(),
+        ) {
+            Ok(mic) => *shared.mic.lock() = Some(mic),
+            Err(error) => tracing::warn!(%error, "remote desktop microphone unavailable"),
+        }
         let initial_codec = codec_policy.lock().initial_preference();
         if initial_codec != StreamCodecPreference::Auto {
             shared.stream.lock().set_codec(initial_codec);
@@ -2931,6 +2945,16 @@ pub mod viewer {
                     ))) => {
                         shared.resolve_sas(response);
                     }
+                    Ok(SessionEvent::MicStatus(status)) => {
+                        if let Some(mic) = shared.mic.lock().as_mut() {
+                            mic.on_status(status);
+                        }
+                    }
+                    Ok(SessionEvent::MicStats { latency_us, .. }) => {
+                        if let Some(mic) = shared.mic.lock().as_mut() {
+                            mic.on_stats(latency_us);
+                        }
+                    }
                     Ok(SessionEvent::Clipboard(text)) => {
                         remote_clipboard_writer.push(RemoteClipboardWrite::Text(text.clone()));
                         if frames
@@ -2948,6 +2972,9 @@ pub mod viewer {
                 last_housekeeping.is_none_or(|at| at.elapsed() >= HOUSEKEEPING_INTERVAL);
             if housekeeping_due {
                 last_housekeeping = Some(Instant::now());
+                if let Some(mic) = shared.mic.lock().as_mut() {
+                    mic.poll(Instant::now());
+                }
             }
             let clipboard_image = if housekeeping_due {
                 session.take_clipboard_image()
@@ -2976,6 +3003,10 @@ pub mod viewer {
             if now_reconnecting != reconnecting {
                 reconnecting = now_reconnecting;
                 signals.reconnecting.store(reconnecting, Ordering::SeqCst);
+                if let Some(mic) = shared.mic.lock().as_mut() {
+                    // A new host session starts without this viewer's grant or switch.
+                    mic.reset_link(!reconnecting && session.supports_mic_uplink());
+                }
                 if reconnecting {
                     shared.clear_sas();
                     // A recovered reconnect never reaches the end record, so a loop of them
@@ -3081,6 +3112,8 @@ pub mod viewer {
             }
         }
         shared.clear_sas();
+        // Closes the microphone stream before the session goes away.
+        shared.mic.lock().take();
         let _ = tcp_runtime.stop();
         ended
     }

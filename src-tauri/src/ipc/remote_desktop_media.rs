@@ -145,6 +145,12 @@ impl RdAudioPlayer {
         self.volume
     }
 
+    /// The queue this player renders, on whichever output device it uses: the
+    /// microphone's echo canceller reads what it played.
+    pub fn playback_queue(&self) -> AudioQueue {
+        self.queue.clone()
+    }
+
     pub fn stop(&mut self) {
         let _ = self.queue.clear();
         self.output = None;

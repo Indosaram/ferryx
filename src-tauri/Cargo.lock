@@ -712,6 +712,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "autotools"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef941527c41b0fc0dd48511a8154cd5fc7e29200a0ff8b7203c5d777dbc795cf"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "aws-lc-rs"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -875,6 +884,8 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "itertools",
+ "log",
+ "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
@@ -3402,6 +3413,7 @@ dependencies = [
  "ferryx-rd-net",
  "ferryx-rd-proto",
  "ferryx-rd-render",
+ "ferryx-rd-voice",
  "flate2",
  "futures-util",
  "gdk",
@@ -3821,6 +3833,15 @@ dependencies = [
  "rubato",
  "thiserror 2.0.21",
  "tracing",
+ "webrtc-audio-processing",
+]
+
+[[package]]
+name = "ferryx-rd-voice"
+version = "0.1.0"
+dependencies = [
+ "audiopus_sys",
+ "opus",
 ]
 
 [[package]]
@@ -8421,6 +8442,16 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
+
+[[package]]
+name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "primal-check"
@@ -13513,6 +13544,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "webrtc-audio-processing"
+version = "2.1.0"
+source = "git+https://github.com/5060-Solutions/webrtc-audio-processing?rev=79d84c8028de1143a8b2e30506e0b6875bf2a8a9#79d84c8028de1143a8b2e30506e0b6875bf2a8a9"
+dependencies = [
+ "webrtc-audio-processing-config",
+ "webrtc-audio-processing-sys",
+]
+
+[[package]]
+name = "webrtc-audio-processing-config"
+version = "2.1.0"
+source = "git+https://github.com/5060-Solutions/webrtc-audio-processing?rev=79d84c8028de1143a8b2e30506e0b6875bf2a8a9#79d84c8028de1143a8b2e30506e0b6875bf2a8a9"
+
+[[package]]
+name = "webrtc-audio-processing-sys"
+version = "2.1.0"
+source = "git+https://github.com/5060-Solutions/webrtc-audio-processing?rev=79d84c8028de1143a8b2e30506e0b6875bf2a8a9#79d84c8028de1143a8b2e30506e0b6875bf2a8a9"
+dependencies = [
+ "anyhow",
+ "autotools",
+ "bindgen 0.72.1",
+ "cc",
+ "fs_extra",
+ "pkg-config",
+ "regex",
 ]
 
 [[package]]

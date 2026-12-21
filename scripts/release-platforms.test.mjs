@@ -818,6 +818,9 @@ test("remote builders: wait for foreign cargo/rustc first, keep the host's rustc
   assert.match(windows, /^  \$foreignBuilds = Get-FerryxForeignBuilds$/m);
   assert.match(windows, /Get-CimInstance -ClassName Win32_Process/);
   assert.match(windows, /^\$cargoTargetLockPath = Join-Path 'C:\/rel' 'cargo-target\.lock'$/m);
+  // A short target on the system drive keeps the bundled WebRTC sources under MAX_PATH for cl.exe.
+  assert.match(windows, /^\$cargoTarget = Join-Path \$env:SystemDrive 'fxt\\[0-9a-f]{8}'$/m);
+  assert.doesNotMatch(windows, /Remove-Item -LiteralPath \$cargoTarget/, "the per-root target persists");
   assert.match(windows, /^\$cargoTargetLockCap = 300$/m);
   assert.ok(windows.indexOf("$cargoTargetLockPath") < windows.indexOf("Get-FerryxForeignBuilds"));
   assert.match(windows, /if \(\$cargoTargetLock\) \{ \$cargoTargetLock\.Dispose\(\) \}/);
