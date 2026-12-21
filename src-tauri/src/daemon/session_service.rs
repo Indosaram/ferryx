@@ -2244,6 +2244,77 @@ impl DaemonSessionService {
         self.agent_states.current(session_id)?.provider_session
     }
 
+    /// Fill the labels an inventory listing reads live and never journals: the screen's OSC
+    /// title where the record has none, an agent conversation's first prompt, and the program in
+    /// the pane's foreground. Every source that cannot answer leaves its field empty, so a client
+    /// falls back exactly as it does for an older host. One process listing serves the pass.
+    pub(crate) fn label_inventory_sessions(
+        &self,
+        sessions: &mut [crate::remote::machine_protocol::Session],
+    ) {
+        let mut listing: Option<Option<crate::terminal::foreground::ProcessSnapshot>> = None;
+        for session in sessions.iter_mut().filter(|session| session.running) {
+            let id = session.target.session_id.clone();
+            if session.title.is_none() {
+                session.title = self
+                    .terminal_service
+                    .output_hub()
+                    .screen_title(&id)
+                    .map(|(_, title)| title.trim().to_owned())
+                    .filter(|title| !title.is_empty());
+            }
+            if let Some(agent) = session.agent_type.clone() {
+                session.thread_title = self.agent_thread_title(session, &agent);
+            }
+            if let Some(pty) = self.terminal_service.get_session(&id) {
+                let snapshot = listing.get_or_insert_with(|| {
+                    crate::terminal::foreground::capture_process_snapshot().ok()
+                });
+                if let Some(snapshot) = snapshot.as_ref() {
+                    session.foreground =
+                        crate::terminal::foreground::foreground_program(&pty, snapshot);
+                }
+            }
+        }
+    }
+
+    /// The first prompt of the conversation `agent` holds in this pane, read from the same store
+    /// the reference-chat history route resolves. A conversation's first prompt never changes, so
+    /// a found title is kept per provider session and the store is read once.
+    fn agent_thread_title(
+        &self,
+        session: &crate::remote::machine_protocol::Session,
+        agent: &str,
+    ) -> Option<String> {
+        static TITLES: std::sync::OnceLock<Mutex<HashMap<(String, String), String>>> =
+            std::sync::OnceLock::new();
+        let provider = self.session_provider_session(&session.target.session_id)?;
+        let key = (agent.to_owned(), provider.id.clone());
+        let titles = TITLES.get_or_init(Default::default);
+        if let Some(title) = titles.lock().get(&key) {
+            return Some(title.clone());
+        }
+        use crate::remote::reference_chat::{history, ReferenceTargetRef};
+        let target = ReferenceTargetRef::with_provider_session(
+            crate::scoped_contracts::TargetRef {
+                host_id: crate::remote::reference_chat::files::reference_host_id(),
+                owner_id: String::new(),
+                epoch: session.target.daemon_epoch,
+                backend_session_id: session.target.session_id.clone(),
+            },
+            provider.id.clone(),
+        );
+        let mut identity = history::ReferenceHistoryIdentity::new(target, agent)
+            .with_agent_session_id(provider.id.clone());
+        if let Some(path) = provider.transcript_path {
+            identity = identity.with_provider_transcript_path(path);
+        }
+        let home = crate::ipc::file_link::home_dir()?;
+        let title = history::reference_history_first_prompt(&home, &identity)?;
+        titles.lock().insert(key, title.clone());
+        Some(title)
+    }
+
     /// Durable store of paired-host sessions, keyed by `descriptor.backendSessionId`.
     ///
     /// That key is the same id this service and the gateway route by, because a remote session is
@@ -2602,6 +2673,8 @@ impl DaemonSessionService {
                     .paired()
                     .live_state(session_id)
                     .and_then(|live| live.remote_pid),
+                thread_title: None,
+                foreground: None,
             });
         }
 
@@ -2631,6 +2704,8 @@ impl DaemonSessionService {
                 start_sequence,
                 end_sequence,
                 pid: details.pid,
+                thread_title: None,
+                foreground: None,
             });
         }
 
@@ -2726,6 +2801,8 @@ impl DaemonSessionService {
                     start_sequence,
                     end_sequence,
                     pid: None,
+                    thread_title: None,
+                    foreground: None,
                 });
             }
         };
@@ -2748,6 +2825,8 @@ impl DaemonSessionService {
             start_sequence,
             end_sequence,
             pid: pty.pid().map(crate::ssh::bridge::RemotePid),
+            thread_title: None,
+            foreground: None,
         })
     }
 
@@ -5326,6 +5405,8 @@ impl DaemonSessionService {
                             ),
                             end_sequence: crate::scoped_contracts::Epoch(end_sequence.unwrap_or(0)),
                             pid: None,
+                            thread_title: None,
+                            foreground: None,
                         },
                         exit: None,
                         agent_stamps: None,

@@ -899,9 +899,79 @@ pub(crate) fn observe_with_snapshot(
     platform::observe_with_snapshot(session, snapshot)
 }
 
+/// Runners whose first non-flag argument names what the pane is doing (`bun dev`, `cargo test`).
+const TASK_RUNNERS: [&str; 11] = [
+    "bun", "npm", "pnpm", "yarn", "npx", "bunx", "cargo", "make", "go", "deno", "just",
+];
+
+/// A runner's own verbs that only say "run what follows".
+const RUNNER_VERBS: [&str; 3] = ["run", "exec", "x"];
+
+/// Longest foreground label, in characters.
+const PROGRAM_LABEL_CHARS: usize = 40;
+
+/// A short display name for a command line: the executable, plus the task a runner or
+/// interpreter was handed (`bun run dev` is `bun dev`, `node server.js` is `node server`).
+fn program_label(command: &str) -> Option<String> {
+    let tokens = command_tokens(command);
+    let name = executable_name(tokens.first()?).trim_start_matches('-');
+    if name.is_empty() {
+        return None;
+    }
+    let mut label = name.to_owned();
+    if is_named(name, &TASK_RUNNERS) || is_interpreter(name) {
+        let task = tokens
+            .iter()
+            .skip(1)
+            .copied()
+            .filter(|token| !token.starts_with('-'))
+            .find(|token| !is_named(token, &RUNNER_VERBS))
+            .map(agent_name)
+            .filter(|task| !task.is_empty());
+        if let Some(task) = task {
+            label.push(' ');
+            label.push_str(task);
+        }
+    }
+    Some(label.chars().take(PROGRAM_LABEL_CHARS).collect())
+}
+
+/// The program holding a pane's foreground, labelled for the session inventory. `None` when the
+/// listing cannot say, and for an agent: an agent pane is titled by its conversation instead.
+pub(crate) fn foreground_program(
+    session: &PtySession,
+    snapshot: &ProcessSnapshot,
+) -> Option<crate::remote::machine_protocol::ForegroundProgram> {
+    let (command, own_shell) = platform::foreground_command(session, snapshot)?;
+    if agent_identity(&command).is_some() {
+        return None;
+    }
+    Some(crate::remote::machine_protocol::ForegroundProgram {
+        name: program_label(&command)?,
+        shell: own_shell && is_shell(&command),
+    })
+}
+
 #[cfg(unix)]
 mod platform {
     use super::*;
+
+    /// The command line of the pane's foreground group leader (any member when the leader is not
+    /// listed), and whether it is the pane's own shell.
+    pub(super) fn foreground_command(
+        session: &PtySession,
+        snapshot: &ProcessSnapshot,
+    ) -> Option<(String, bool)> {
+        let shell = session.pid()?;
+        let group = session.foreground_process_group().ok()??;
+        let rows = snapshot.index.by_group.get(&group)?;
+        let mut members = rows.iter().map(|row| &snapshot.processes[*row]);
+        let process = members
+            .clone()
+            .find(|process| process.pid == Some(group))
+            .or_else(|| members.next())?;
+        Some((process.command().to_owned(), process.pid == Some(shell)))
+    }
 
     pub(super) fn observe_with_snapshot(
         session: &PtySession,
@@ -1166,6 +1236,30 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
+
+    /// ConPTY has no foreground group: the newest child the shell started is what the user ran
+    /// last, and with none the shell itself is in front.
+    pub(super) fn foreground_command(
+        session: &PtySession,
+        snapshot: &ProcessSnapshot,
+    ) -> Option<(String, bool)> {
+        let shell = session.pid()?;
+        let shell_row = snapshot.processes.iter().find(|p| p.pid == shell)?;
+        let child = snapshot
+            .processes
+            .iter()
+            .filter(|p| p.parent == shell && p.pid != shell)
+            // A reused parent pid is not this shell: a child is never older than its parent.
+            .filter(|p| match (shell_row.created, p.created) {
+                (Some(parent), Some(own)) => parent <= own,
+                _ => true,
+            })
+            .filter(|p| !is_named(executable_name(&p.name), &["conhost", "OpenConsole"]))
+            .max_by_key(|p| p.created.unwrap_or(i64::MIN));
+        let row = child.unwrap_or(shell_row);
+        let command = row.command().map(str::to_owned).unwrap_or_else(|| row.name.clone());
+        Some((command, child.is_none()))
+    }
 
     pub(super) fn observe_with_snapshot(
         session: &PtySession,
@@ -1723,6 +1817,10 @@ mod platform {
 #[cfg(not(any(unix, windows)))]
 mod platform {
     use super::*;
+    pub(super) fn foreground_command(_: &PtySession, _: &ProcessSnapshot) -> Option<(String, bool)> {
+        None
+    }
+
     pub(super) fn observe_with_snapshot(
         _: &PtySession,
         _: &ProcessSnapshot,
@@ -1872,6 +1970,28 @@ mod tests {
         assert!(is_shell("pwsh.exe"));
         assert!(is_shell(r"C:\Windows\System32\cmd.exe"));
         assert!(!is_shell(r"C:\tools\codex.exe"));
+    }
+
+    #[test]
+    fn a_foreground_label_names_the_program_and_a_runners_task() {
+        for (command, label) in [
+            ("-zsh", Some("zsh")),
+            ("/usr/bin/vim src/main.rs", Some("vim")),
+            ("bun run dev", Some("bun dev")),
+            ("bun --bun vitest run", Some("bun vitest")),
+            ("cargo test --lib -- daemon", Some("cargo test")),
+            ("node /srv/app/server.js --port 3000", Some("node server")),
+            (r#""C:\Program Files\nodejs\node.exe" app.js"#, Some("node app")),
+            ("make", Some("make")),
+            ("", None),
+        ] {
+            assert_eq!(program_label(command).as_deref(), label, "{command}");
+        }
+        let long = format!("{} x", "a".repeat(80));
+        assert_eq!(
+            program_label(&long).map(|label| label.chars().count()),
+            Some(PROGRAM_LABEL_CHARS)
+        );
     }
 
     #[test]

@@ -119,6 +119,35 @@ fn shared_fixtures_roundtrip_through_public_decoder() {
 }
 
 #[test]
+fn session_labels_are_optional_and_roundtrip() {
+    let legacy = json!({
+        "target": {"machineId": "m", "daemonEpoch": "7", "sessionId": "s"},
+        "workspaceId": "w", "worktree": null, "cwd": "/repo", "cols": 80, "rows": 24,
+        "running": true, "providerSession": null, "startSequence": "0", "endSequence": "0"
+    });
+    let parsed: Session = decode_json(&serde_json::to_vec(&legacy).unwrap(), MACHINE_JSON_MAX_BYTES)
+        .expect("a row from an older host still decodes");
+    assert_eq!(parsed.thread_title, None);
+    assert_eq!(parsed.foreground, None);
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+
+    let mut labelled = legacy.clone();
+    labelled["threadTitle"] = json!("fix the login bug");
+    labelled["foreground"] = json!({"name": "bun dev", "shell": false});
+    let parsed: Session =
+        decode_json(&serde_json::to_vec(&labelled).unwrap(), MACHINE_JSON_MAX_BYTES).unwrap();
+    assert_eq!(parsed.thread_title.as_deref(), Some("fix the login bug"));
+    assert_eq!(
+        parsed.foreground,
+        Some(ForegroundProgram {
+            name: "bun dev".into(),
+            shell: false
+        })
+    );
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), labelled);
+}
+
+#[test]
 fn identity_is_host_qualified_and_preserves_large_epoch() {
     let a = RemoteTerminalTarget {
         machine_id: "machine".into(),
