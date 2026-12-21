@@ -4690,8 +4690,9 @@ mod tests {
         relay.seed("mach-b", None);
         let fence = relay.seed_bot(&work, "mach-a", Some(shared.id.as_str()));
         let (c, c_task, c_link) = bot_client(&relay, "mach-c", &work, true, shared.clone()).await;
-        let standby = wait_role(&c, |r| matches!(r, Role::Standby { .. })).await;
-        assert!(names_holder(&standby, "mach-a"), "{standby:?}");
+        // Standby behind `work`'s holder, not `default`'s (mach-b).
+        let standby = wait_role(&c, |r| names_holder(r, "mach-a")).await;
+        assert!(matches!(standby, Role::Standby { .. }), "{standby:?}");
         assert!(!c.state().is_holder_now());
 
         relay.release_bot(&work, "mach-a", fence, &shared.id);
