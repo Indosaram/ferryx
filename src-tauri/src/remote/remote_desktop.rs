@@ -1962,12 +1962,18 @@ mod tests {
         host.set_event_sink(Arc::new(move |name: &str, payload: serde_json::Value| {
             let _ = events_tx.lock().send((name.to_owned(), payload));
         }));
-        let next_mic_event = || loop {
-            let (name, payload) = events_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("a microphone event");
-            if name == MIC_EVENT {
-                return payload;
+        // Each event reports the hub's latest state, so one change can surface in more than one
+        // event; wait for the state expected rather than counting events.
+        let mic_event_reaches = |expected: serde_json::Value| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let (name, payload) = events_rx
+                    .recv_timeout(left)
+                    .unwrap_or_else(|_| panic!("no microphone event reported {expected}"));
+                if name == MIC_EVENT && payload["activeGuests"] == expected {
+                    return;
+                }
             }
         };
 
@@ -1983,20 +1989,17 @@ mod tests {
         );
         let refreshed = host.refresh_mic();
         assert_eq!(refreshed.mic.expect("mic").sink, RdHostMicSink::Ready);
-        assert_eq!(next_mic_event()["activeGuests"], serde_json::json!([]));
+        mic_event_reaches(serde_json::json!([]));
 
         let mut guest = host.mic_hub.join("Laptop");
         guest.set_active(true);
-        assert_eq!(
-            next_mic_event()["activeGuests"],
-            serde_json::json!(["Laptop"])
-        );
+        mic_event_reaches(serde_json::json!(["Laptop"]));
         assert_eq!(
             host.state().mic.expect("mic").active_guests,
             vec!["Laptop".to_owned()]
         );
         drop(guest);
-        assert_eq!(next_mic_event()["activeGuests"], serde_json::json!([]));
+        mic_event_reaches(serde_json::json!([]));
     }
 
     #[test]
