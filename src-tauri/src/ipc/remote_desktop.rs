@@ -7193,7 +7193,7 @@ mod transport {
             // Explicitly turn remote desktop off so we verify the opt-out refusal path.
             state
                 .remote_desktop
-                .set(false, true, true)
+                .set(false, true, true, false)
                 .expect("disable host");
             assert!(!state.remote_desktop.state().enabled);
 

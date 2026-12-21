@@ -616,9 +616,9 @@ describe("commands", () => {
 
   it("surfaces structured errors and maps them by code", async () => {
     invoke.mockRejectedValueOnce({ code: "RD_HOST_DISABLED", message: "disabled", details: {} });
-    const error = await rdHostSet({ enabled: true, allowInput: false, allowClipboard: false }).catch((err: unknown) => err);
+    const error = await rdHostSet({ enabled: true, allowInput: false, allowClipboard: false, allowMicrophone: false }).catch((err: unknown) => err);
     expect(error).toMatchObject({ code: "RD_HOST_DISABLED" });
-    expect(invoke).toHaveBeenCalledWith("cmd_rd_host_set", { enabled: true, allowInput: false, allowClipboard: false });
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_host_set", { enabled: true, allowInput: false, allowClipboard: false, allowMicrophone: false });
     expect(rdErrorMessage({ code: "RD_HOST_DISABLED", message: "x" })).toMatch(/turned off/);
     expect(rdErrorMessage({ code: "OTHER", message: "raw message" })).toBe("raw message");
   });
