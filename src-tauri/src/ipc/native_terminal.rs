@@ -5063,12 +5063,21 @@ mod tests {
             attempt_generation: 1,
         };
 
-        let peer = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read_half, mut write_half) = stream.into_split();
+        #[cfg(unix)]
+        type TestDaemonStream = tokio::net::UnixStream;
+        #[cfg(not(unix))]
+        type TestDaemonStream = tokio::net::TcpStream;
+        // The reservation's visibility report is spawned beside the attach and may reach the daemon
+        // first, on the same connection or on one of its own, so every connection is served and
+        // the peer ends once the attach was answered.
+        async fn serve_connection(
+            stream: TestDaemonStream,
+            session_id: &'static str,
+            attached: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        ) {
+            let (read_half, mut write_half) = tokio::io::split(stream);
             let mut reader = BufReader::new(read_half);
             let mut line = String::new();
-
             // 1. Handshake
             assert!(reader.read_line(&mut line).await.unwrap() > 0);
             let hs_resp = serde_json::to_string(&crate::daemon::DaemonResponse::HandshakeOk {
@@ -5085,24 +5094,53 @@ mod tests {
                 + "\n";
             write_half.write_all(hs_resp.as_bytes()).await.unwrap();
             write_half.flush().await.unwrap();
-            line.clear();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    return;
+                }
+                let request: crate::daemon::DaemonRequest = serde_json::from_str(&line).unwrap();
+                let response = match request {
+                    crate::daemon::DaemonRequest::SetSessionVisibility { .. } => {
+                        crate::daemon::DaemonResponse::SetSessionVisibilityOk
+                    }
+                    // 2. Attach -> return SessionNotFound error
+                    crate::daemon::DaemonRequest::Attach {
+                        session_id: id,
+                        after_sequence: None,
+                        ..
+                    } if id == session_id => crate::daemon::DaemonResponse::Error {
+                        code: Some("SESSION_NOT_FOUND".into()),
+                        message: "Session not found".into(),
+                        details: None,
+                    },
+                    other => panic!("unexpected daemon request: {other:?}"),
+                };
+                let is_error = matches!(response, crate::daemon::DaemonResponse::Error { .. });
+                let reply = serde_json::to_string(&response).unwrap() + "\n";
+                write_half.write_all(reply.as_bytes()).await.unwrap();
+                write_half.flush().await.unwrap();
+                if is_error {
+                    if let Some(done) = attached.lock().unwrap().take() {
+                        let _ = done.send(());
+                    }
+                    return;
+                }
+            }
+        }
 
-            // 2. Attach -> return SessionNotFound error
-            assert!(reader.read_line(&mut line).await.unwrap() > 0);
-            assert!(matches!(
-                serde_json::from_str::<crate::daemon::DaemonRequest>(&line).unwrap(),
-                crate::daemon::DaemonRequest::Attach { session_id: id, after_sequence: None, .. }
-                    if id == session_id
-            ));
-            let err_resp = serde_json::to_string(&crate::daemon::DaemonResponse::Error {
-                code: Some("SESSION_NOT_FOUND".into()),
-                message: "Session not found".into(),
-                details: None,
-            })
-            .unwrap()
-                + "\n";
-            write_half.write_all(err_resp.as_bytes()).await.unwrap();
-            write_half.flush().await.unwrap();
+        let peer = async {
+            let (done, mut attached) = tokio::sync::oneshot::channel();
+            let done = Arc::new(std::sync::Mutex::new(Some(done)));
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.unwrap();
+                        tokio::spawn(serve_connection(stream, session_id, Arc::clone(&done)));
+                    }
+                    _ = &mut attached => break,
+                }
+            }
         };
 
         let action = async {

@@ -45,10 +45,7 @@ pub struct ReaperPolicy;
 impl ReaperPolicy {
     /// Returns whether the retiring daemon should enter reaper mode given its
     /// macOS TCC identity classification and the number of live local child PTYs.
-    pub fn should_enter_reaper(
-        tcc_identity: &MacosTccIdentity,
-        local_child_count: usize,
-    ) -> bool {
+    pub fn should_enter_reaper(tcc_identity: &MacosTccIdentity, local_child_count: usize) -> bool {
         matches!(
             Self::decide(tcc_identity, local_child_count),
             ReaperDecision::EnterReaper { .. }
@@ -56,10 +53,7 @@ impl ReaperPolicy {
     }
 
     /// Classifies the retirement action for `tcc_identity` and `local_child_count`.
-    pub fn decide(
-        tcc_identity: &MacosTccIdentity,
-        local_child_count: usize,
-    ) -> ReaperDecision {
+    pub fn decide(tcc_identity: &MacosTccIdentity, local_child_count: usize) -> ReaperDecision {
         if local_child_count == 0 {
             return ReaperDecision::ExitImmediately;
         }
@@ -292,7 +286,10 @@ mod tests {
         let path_based = MacosTccIdentity::PathBased {
             executable: PathBuf::from("/tmp/ferryx-cli"),
         };
-        assert_eq!(ReaperPolicy::decide(&bundle, 0), ReaperDecision::ExitImmediately);
+        assert_eq!(
+            ReaperPolicy::decide(&bundle, 0),
+            ReaperDecision::ExitImmediately
+        );
         assert!(!ReaperPolicy::should_enter_reaper(&bundle, 0));
         assert_eq!(
             ReaperPolicy::decide(&path_based, 0),
@@ -417,11 +414,7 @@ mod tests {
             stop_trigger.store(true, Ordering::Release);
         });
 
-        let outcome = macos::run_reaper_loop(
-            &[child_pid],
-            Duration::from_millis(10),
-            &stop,
-        );
+        let outcome = macos::run_reaper_loop(&[child_pid], Duration::from_millis(10), &stop);
         trigger.join().expect("join trigger");
 
         assert_eq!(outcome.exit_code, 0);

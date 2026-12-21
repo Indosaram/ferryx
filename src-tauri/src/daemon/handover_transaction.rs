@@ -1362,6 +1362,8 @@ mod tests {
                     (HandoverState::Preparing, HandoverState::Frozen) => true,
                     (HandoverState::Frozen, HandoverState::Transferring) => true,
                     (HandoverState::Transferring, HandoverState::CommitReady) => true,
+                    // The commit (DaemonHandover.tla CommitRetire).
+                    (HandoverState::CommitReady, HandoverState::Retired) => true,
                     // Rollbacks
                     (HandoverState::Preparing, HandoverState::Active) => true,
                     (HandoverState::Frozen, HandoverState::Active) => true,
@@ -1854,7 +1856,11 @@ mod tests {
             Prepare,
             Freeze(Option<u8>),
             StartTransfer,
-            RecordFrame { seq_offset: i64, digest_tag: u8, role_idx: u8 },
+            RecordFrame {
+                seq_offset: i64,
+                digest_tag: u8,
+                role_idx: u8,
+            },
             MarkCommitReady(bool),
             Commit(bool),
             Rollback,
@@ -1865,13 +1871,15 @@ mod tests {
                 Just(TxOp::Prepare),
                 any::<Option<u8>>().prop_map(TxOp::Freeze),
                 Just(TxOp::StartTransfer),
-                (-2i64..=3i64, 0u8..4u8, 0u8..3u8).prop_map(|(seq_offset, digest_tag, role_idx)| {
-                    TxOp::RecordFrame {
-                        seq_offset,
-                        digest_tag,
-                        role_idx,
+                (-2i64..=3i64, 0u8..4u8, 0u8..3u8).prop_map(
+                    |(seq_offset, digest_tag, role_idx)| {
+                        TxOp::RecordFrame {
+                            seq_offset,
+                            digest_tag,
+                            role_idx,
+                        }
                     }
-                }),
+                ),
                 any::<bool>().prop_map(TxOp::MarkCommitReady),
                 any::<bool>().prop_map(TxOp::Commit),
                 Just(TxOp::Rollback),

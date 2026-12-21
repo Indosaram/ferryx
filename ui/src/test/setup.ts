@@ -228,8 +228,18 @@ const { afterEach: setupAfterEach, beforeEach: setupBeforeEach } = await import(
 // test inherited the previous test's mounted tree: duplicated `screen` matches, stale
 // portals, and handlers firing twice. Register it here, where the suite's lifecycle lives.
 const { cleanup: cleanupRenderedTrees } = await import("@testing-library/react");
-setupAfterEach(() => {
+setupAfterEach(async () => {
   cleanupRenderedTrees();
+  // Unmounting an open phone sheet pops the history entry it owns (useOverlayHistory pops from a
+  // microtask), and jsdom runs that traversal as a queued task. Let the microtask queue it, then let
+  // the traversal land here, not in the next test, where its popstate would move that test's phone
+  // screen. The next test then starts from a current entry that names no phone screen or overlay.
+  if (typeof window === "undefined") return;
+  await Promise.resolve();
+  // Under a test's fake clock a timer never fires on its own; that test drove its own timers.
+  const { vi } = await import("vitest");
+  if (!vi.isFakeTimers()) await new Promise<void>((settled) => setTimeout(settled, 0));
+  window.history.replaceState(null, "");
 });
 const { clearHmrWorkspaceState } = await import("../state/hmrWorkspaceState");
 const { clearWorkspaceSnapshot } = await import("../state/workspaceSnapshotCache");

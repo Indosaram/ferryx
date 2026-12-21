@@ -96,7 +96,14 @@ pub const fn plan_resume(
 ) -> ResumePlan {
     match have_seq {
         Some(have)
-            if can_resume(current_epoch, current_seq, have_epoch, have, complete, renumbered) =>
+            if can_resume(
+                current_epoch,
+                current_seq,
+                have_epoch,
+                have,
+                complete,
+                renumbered,
+            ) =>
         {
             ResumePlan::Replay
         }
@@ -126,7 +133,10 @@ pub enum GateOverflow {
         buffered_bytes: usize,
     },
     /// A single delta frame alone exceeds `max_buffered_bytes`.
-    SingleFrameTooLarge { frame_bytes: usize, limit_bytes: usize },
+    SingleFrameTooLarge {
+        frame_bytes: usize,
+        limit_bytes: usize,
+    },
     /// Pending snapshot did not arrive before `snapshot_wait_timeout`.
     SnapshotWaitTimeout { waited: Duration },
 }
@@ -526,7 +536,10 @@ mod tests {
 
     #[test]
     fn resume_plan_checks_epoch_range_and_renumbering() {
-        assert_eq!(plan_resume(2, 100, 2, Some(90), 50, None), ResumePlan::Replay);
+        assert_eq!(
+            plan_resume(2, 100, 2, Some(90), 50, None),
+            ResumePlan::Replay
+        );
         assert_eq!(
             plan_resume(2, 100, 1, Some(90), 50, None),
             ResumePlan::Snapshot

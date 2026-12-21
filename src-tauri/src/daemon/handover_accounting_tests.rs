@@ -746,14 +746,18 @@ async fn transfer_exports_every_session_while_its_exports_hold_every_runtime_wor
                 context.clone(),
             )
             .expect("spawn a local session");
-        let (_history, mut published) = service
+        let (history, mut published) = service
             .output_hub()
             .subscribe(&session_id)
             .expect("hub session");
-        tokio::time::timeout(Duration::from_secs(10), published.recv())
-            .await
-            .expect("the pump publishes the session's first output")
-            .expect("the hub keeps the session");
+        // The pump can publish before this subscribes; that output is then in the history the
+        // subscription returns, not on the receiver.
+        if history.is_empty() {
+            tokio::time::timeout(Duration::from_secs(10), published.recv())
+                .await
+                .expect("the pump publishes the session's first output")
+                .expect("the hub keeps the session");
+        }
         sessions.push(session_id);
     }
 

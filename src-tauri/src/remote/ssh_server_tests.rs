@@ -91,7 +91,13 @@ async fn connect() -> russh::client::Handle<AcceptAnyKey> {
 #[tokio::test]
 async fn another_account_is_refused() {
     let mut client = tokio::time::timeout(DEADLINE, connect()).await.unwrap();
-    let result = client.authenticate_none("root").await.unwrap();
+    // Any account but the one the server runs as (which may itself be root in a container).
+    let other = if Account::current().name.as_deref() == Some("root") {
+        "nobody"
+    } else {
+        "root"
+    };
+    let result = client.authenticate_none(other).await.unwrap();
     assert!(!result.success());
 }
 

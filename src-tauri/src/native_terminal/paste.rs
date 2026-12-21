@@ -360,7 +360,10 @@ mod tests {
     #[test]
     fn clean_plain_text_passes_through_with_lf_normalization() {
         let decision = classify_paste("hello\r\nworld\r!", PasteContext::default());
-        assert_eq!(decision, PasteDecision::Clean("hello\nworld\n!".to_string()));
+        assert_eq!(
+            decision,
+            PasteDecision::Clean("hello\nworld\n!".to_string())
+        );
     }
 
     #[test]
@@ -371,7 +374,13 @@ mod tests {
             ("safe\x1b[200~nested", PasteHazard::BracketedPasteStart),
             ("safe\u{009B}200~nested", PasteHazard::BracketedPasteStart),
         ] {
-            match classify_paste(payload, PasteContext { bracketed: true, at_shell_prompt: true }) {
+            match classify_paste(
+                payload,
+                PasteContext {
+                    bracketed: true,
+                    at_shell_prompt: true,
+                },
+            ) {
                 PasteDecision::Dangerous {
                     sanitized,
                     preview,
@@ -382,7 +391,10 @@ mod tests {
                         reasons.contains(&expected_hazard),
                         "expected {expected_hazard:?} in {reasons:?} for {payload:?}"
                     );
-                    assert!(preview.contains(VISIBLE_ESC), "preview missing ␛: {preview:?}");
+                    assert!(
+                        preview.contains(VISIBLE_ESC),
+                        "preview missing ␛: {preview:?}"
+                    );
                     assert!(!sanitized.contains('\x1b'));
                     assert!(!sanitized.contains('\u{009B}'));
                     assert!(!sanitized.contains("201~"));
@@ -487,6 +499,9 @@ mod tests {
 
     #[test]
     fn non_bracketed_multiline_encodes_newlines_as_nel() {
-        assert_eq!(encode_non_bracketed_multiline("a\r\nb\nc\rd"), "a\x1bEb\x1bEc\x1bEd");
+        assert_eq!(
+            encode_non_bracketed_multiline("a\r\nb\nc\rd"),
+            "a\x1bEb\x1bEc\x1bEd"
+        );
     }
 }

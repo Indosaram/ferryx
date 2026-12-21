@@ -73,6 +73,9 @@ impl MemoryGateway {
         let mut request = axum::http::Request::builder()
             .method(method)
             .uri(path)
+            // A real client always sends Host, and the gateway's DNS-rebinding guard refuses a
+            // request without one; loopback is the address this in-memory listener reports.
+            .header(header::HOST, "127.0.0.1")
             .header(header::AUTHORIZATION, format!("Bearer {token}"));
         let body = match json {
             Some(json) => {
@@ -120,7 +123,7 @@ async fn a_closed_events_socket_releases_the_awake_lease_after_the_http_lease() 
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let ticket: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let ticket = ticket["ticket"].as_str().expect("a socket ticket");
-    let url = format!("ws://gateway/api/v1/events?ticket={ticket}");
+    let url = format!("ws://127.0.0.1/api/v1/events?ticket={ticket}");
     let (mut socket, _) = tokio_tungstenite::client_async(url, gateway.connect().await)
         .await
         .unwrap();

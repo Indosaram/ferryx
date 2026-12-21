@@ -71,11 +71,7 @@ pub enum PushSealError {
     #[error("AEAD authentication failed")]
     AuthFailed,
     #[error("replayed or out-of-order push envelope (grant={grant}, seq={seq}, id={id})")]
-    ReplayRejected {
-        grant: String,
-        seq: u64,
-        id: String,
-    },
+    ReplayRejected { grant: String, seq: u64, id: String },
     #[error("push seal encryption failed")]
     CryptoFailed,
     #[error("seq ledger storage error: {0}")]
@@ -379,8 +375,7 @@ impl SeqLedger {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| PushSealError::Storage(e.to_string()))?;
         }
-        let bytes =
-            serde_json::to_vec(self).map_err(|e| PushSealError::Storage(e.to_string()))?;
+        let bytes = serde_json::to_vec(self).map_err(|e| PushSealError::Storage(e.to_string()))?;
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, &bytes).map_err(|e| PushSealError::Storage(e.to_string()))?;
         if let Err(e) = std::fs::rename(&tmp, path) {

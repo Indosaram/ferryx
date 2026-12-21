@@ -1311,9 +1311,7 @@ impl AgentEventBus {
             }
         };
         if let Some(PromptAction::AskOverlay { options, .. }) = &stored_action {
-            if !options.is_empty()
-                && !options.iter().any(|opt| opt == &request.action_choice)
-            {
+            if !options.is_empty() && !options.iter().any(|opt| opt == &request.action_choice) {
                 return Err(PromptActionError::InvalidChoice {
                     choice: request.action_choice.clone(),
                 });

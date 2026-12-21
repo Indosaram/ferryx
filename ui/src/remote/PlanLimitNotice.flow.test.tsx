@@ -1,6 +1,7 @@
 import { hasRemoteWorkspaceHeader } from "./testOpenTerminal";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { queryWorktreeOption } from "./remoteSidebarTestUtils";
 import { RemoteApp } from "./RemoteApp";
 import { openWorkspacePicker } from "./home/phoneHomeTestUtils";
 import {
@@ -447,7 +448,7 @@ function setupHarness(options: HarnessOptions = {}) {
 async function awaitWorktreeOption(): Promise<HTMLElement> {
   const picker = await openWorkspacePicker({ timeout: AWAIT_DEADLINE_MS });
   return awaitDomTransition(
-    () => within(picker).queryByRole("button", { name: /main/i }),
+    () => queryWorktreeOption(picker, /main/i),
     "worktree option button",
   );
 }
@@ -471,8 +472,9 @@ async function awaitSelectedWorktree(
     "view-mode switch after worktree selection",
   );
   await awaitDomTransition(() => {
-    const label = screen.queryByTestId("remote-context-label");
-    return label && (label.textContent ?? "").includes(slug) ? label : null;
+    // The phone header names the selected checkout.
+    const header = screen.queryByTestId("mobile-top-bar");
+    return header && (header.textContent ?? "").includes(slug) ? header : null;
   }, `current context showing ${slug}`);
   expect(harness.selectPosts.count()).toBe(0);
 }

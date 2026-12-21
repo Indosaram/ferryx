@@ -248,10 +248,11 @@ describe("remoteAppChatFrames", () => {
     });
     render(<RemoteApp />);
 
+    // A scrollback page is disclosed as terminal output on the phone too (509ffda89), never shown as
+    // native chat history.
     await waitFor(() => {
       expect(screen.getByTestId("reference-disclosure")).toHaveTextContent(/terminal output/i);
     });
-    expect(screen.queryByTestId("chat-history-warning")).not.toBeInTheDocument();
     expect(screen.queryByTestId("assistant-message-body")).not.toBeInTheDocument();
   });
 

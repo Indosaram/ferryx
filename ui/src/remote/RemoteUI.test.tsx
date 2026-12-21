@@ -185,6 +185,11 @@ function chatLaneFixture(url: string): Response | null {
   if (url.includes("/api/v1/sessions")) {
     return jsonResponse({ sessions: [] });
   }
+  // A worktree opening in Chat asks for a running structured chat to attach to; none is running.
+  // Answered by URL so the probe never consumes a response a test queued for its own sequence.
+  if (/\/api\/v1\/structured-chat\/sessions(?:\?|$)/.test(url)) {
+    return jsonResponse({ sessions: [] });
+  }
   if (url.includes("/reference-chat/") && url.includes("/history")) {
     return jsonResponse({
       source: "claude-transcript",
@@ -742,7 +747,7 @@ describe("Remote UI Components", () => {
     vi.stubGlobal("visualViewport", viewport);
     vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(focusedState))));
     await act(async () => { render(<RemoteApp />); });
-    const shell = screen.getByTestId("remote-context-label").closest(".remote-app-root");
+    const shell = screen.getByTestId("mobile-top-bar").closest(".remote-app-root");
     expect(shell).toHaveStyle({ height: "720px" });
     act(() => { viewport.height = 320; viewport.dispatchEvent(new Event("resize")); });
     expect(shell).toHaveStyle({ height: "320px" });
@@ -755,7 +760,7 @@ describe("Remote UI Components", () => {
     vi.stubGlobal("visualViewport", viewport);
     vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(focusedState))));
     await act(async () => { render(<RemoteApp />); });
-    const shell = screen.getByTestId("remote-context-label").closest(".remote-app-root");
+    const shell = screen.getByTestId("mobile-top-bar").closest(".remote-app-root");
     act(() => { viewport.height = 380; viewport.offsetTop = 260; viewport.dispatchEvent(new Event("scroll")); });
     expect(shell).toHaveStyle({ position: "fixed", top: "260px", height: "380px" });
   });
@@ -824,9 +829,8 @@ describe("Remote UI Components", () => {
     const terminal = await screen.findByTestId("remote-terminal");
     expect(terminal).toHaveAttribute("data-session-id", "focused-terminal");
     expect(screen.getAllByTestId("remote-terminal")).toHaveLength(1);
-    expect(screen.getByTestId("remote-context-label")).toHaveTextContent(
-      "ferryx-ui / main",
-    );
+    // The phone header names the checkout; the project name is not repeated under it.
+    expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("main");
     expect(document.body).not.toHaveTextContent("/Users/alice/secret");
   });
 
@@ -848,9 +852,8 @@ describe("Remote UI Components", () => {
       "data-session-id",
       "focused-terminal",
     );
-    expect(screen.getByTestId("remote-context-label")).toHaveTextContent(
-      "remote-e2e / mobile-control",
-    );
+    // The phone header names the checkout; the project name is not repeated under it.
+    expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("mobile-control");
     await openWorktreeDrawer();
     expect(await findSidebarRow("other-project", "other-worktree")).not.toHaveAttribute("aria-disabled");
     expect(document.body.textContent).not.toMatch(/\/(Users|private|Volumes)\//);
@@ -881,9 +884,8 @@ describe("Remote UI Components", () => {
     expect(document.body).not.toHaveTextContent("/Users/alice/secret");
     expect(document.body).not.toHaveTextContent("/Volumes/private");
 
-    expect(screen.getByTestId("remote-context-label")).toHaveTextContent(
-      "ferryx-ui / main",
-    );
+    // The phone header names the checkout; the project name is not repeated under it.
+    expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("main");
     await openWorktreeDrawer();
     fireEvent.click(await findSidebarRow("api-service", "feature/remote-safe"));
 
@@ -924,12 +926,12 @@ describe("Remote UI Components", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("remote-context-label")).toHaveTextContent(
-        "api-service / feature/remote-safe",
-      );
+      // The phone header names the checkout; the project name is not repeated under it.
+    expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("feature/remote-safe");
     });
     // Another worktree opens in Chat; the terminal stays one explicit switch away.
-    expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "true");
+    // On a phone the terminal's tab strip shows only in the terminal view.
+    expect(screen.queryByTestId("remote-terminal-tab-strip")).toBeNull();
     await switchToTerminalMode();
     expect(screen.queryByTestId("remote-terminal")).not.toBeInTheDocument();
     expect(screen.getByText("No focused terminal")).toBeInTheDocument();
@@ -983,9 +985,8 @@ describe("Remote UI Components", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("remote-context-label")).toHaveTextContent(
-        "api-service / feature/remote-safe",
-      );
+      // The phone header names the checkout; the project name is not repeated under it.
+    expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("feature/remote-safe");
     });
   });
 
@@ -1080,9 +1081,8 @@ describe("Remote UI Components", () => {
         "new-focused-terminal",
       );
     });
-    expect(screen.getByTestId("remote-context-label")).toHaveTextContent(
-      "api-service / feature/remote-safe",
-    );
+    // The phone header names the checkout; the project name is not repeated under it.
+    expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("feature/remote-safe");
   });
 
   it("keeps the newest desktop focus when focus events arrive during a refresh", async () => {

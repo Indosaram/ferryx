@@ -127,7 +127,8 @@ async function openDeleteSheet(): Promise<HTMLElement> {
   const picker = await openWorkspacePicker({ timeout: 5000 });
   await waitFor(() => requireSidebarRow(WS, "feat", picker), { timeout: 5000 });
   await act(async () => {
-    fireEvent.click(within(rowElement("feat")).getByRole("button", { name: "Delete worktree", description: "feat" }));
+    // The phone list keeps rows free of inline actions: delete is the row's long-press (context) menu.
+    fireEvent.contextMenu(rowElement("feat"));
   });
   return screen.findByTestId("delete-worktree-sheet");
 }
@@ -153,8 +154,14 @@ describe("phone worktree delete", () => {
     mountMachine({ status: { status: 200, body: READY } });
     const picker = await openWorkspacePicker({ timeout: 5000 });
     await waitFor(() => requireSidebarRow(WS, "feat", picker), { timeout: 5000 });
-    expect(within(rowElement("feat")).getByTestId("remote-sidebar-row-delete")).toBeEnabled();
-    expect(within(rowElement(null)).queryByTestId("remote-sidebar-row-delete")).toBeNull();
+    // Long-pressing the main checkout keeps the native menu and never opens the delete sheet.
+    expect(fireEvent.contextMenu(rowElement(null))).toBe(true);
+    expect(screen.queryByTestId("delete-worktree-sheet")).toBeNull();
+    // A managed worktree takes over the long-press and offers Delete.
+    await act(async () => {
+      expect(fireEvent.contextMenu(rowElement("feat"))).toBe(false);
+    });
+    expect(await screen.findByTestId("delete-worktree-sheet")).toBeInTheDocument();
   }, 20000);
 
   it("deletes a clean worktree with the branch kept by default and refreshes the list", async () => {

@@ -474,13 +474,25 @@ mod tests {
     #[test]
     fn remote_desktop_lock_epoch_fencing() {
         let mut lock = RemoteDesktopLock::new(1);
-        assert_eq!(lock.acquire(0), Err(EpochFenceError::StaleEpoch { current: 1, received: 0 }));
+        assert_eq!(
+            lock.acquire(0),
+            Err(EpochFenceError::StaleEpoch {
+                current: 1,
+                received: 0
+            })
+        );
         assert_eq!(lock.acquire(1), Ok(()));
-        assert_eq!(lock.acquire(1), Err(EpochFenceError::AlreadyLocked { current: 1 }));
+        assert_eq!(
+            lock.acquire(1),
+            Err(EpochFenceError::AlreadyLocked { current: 1 })
+        );
         assert_eq!(lock.validate_epoch(1), Ok(()));
         assert_eq!(
             lock.validate_epoch(2),
-            Err(EpochFenceError::StaleEpoch { current: 1, received: 2 })
+            Err(EpochFenceError::StaleEpoch {
+                current: 1,
+                received: 2
+            })
         );
         // Newer epoch supersedes stale lock
         assert_eq!(lock.acquire(2), Ok(()));

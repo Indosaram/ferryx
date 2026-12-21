@@ -210,11 +210,14 @@ mod tests {
                 (0u8..6).prop_map(Op::MarkHibernated),
                 (0u8..6).prop_map(Op::MarkSuspended),
                 (0u8..6, any::<bool>()).prop_map(|(id, active)| Op::SetActive(id, active)),
-                (0u8..6, 0u64..3600).prop_map(|(id, offset_secs)| Op::MarkIdleAt { id, offset_secs }),
+                (0u8..6, 0u64..3600)
+                    .prop_map(|(id, offset_secs)| Op::MarkIdleAt { id, offset_secs }),
                 (0u8..6).prop_map(Op::MarkBusy),
                 (0u8..6).prop_map(Op::Remove),
-                (0u64..3600, 0u64..1800)
-                    .prop_map(|(now_secs, timeout_secs)| Op::CheckCandidates { now_secs, timeout_secs }),
+                (0u64..3600, 0u64..1800).prop_map(|(now_secs, timeout_secs)| Op::CheckCandidates {
+                    now_secs,
+                    timeout_secs
+                }),
             ]
         }
 

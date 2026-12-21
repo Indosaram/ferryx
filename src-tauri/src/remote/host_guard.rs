@@ -175,10 +175,7 @@ impl AllowedHostPolicy {
             .split_once("://")
             .map(|(_, rest)| rest)
             .unwrap_or(trimmed);
-        let authority = without_scheme
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("");
+        let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
         if let Ok(parsed) = parse_host_value(authority) {
             if let Ok(ip) = parsed.parse::<IpAddr>() {
                 if !ip.is_unspecified() && !self.literal_ips.contains(&ip) {
@@ -411,11 +408,10 @@ mod tests {
 
         assert!(validate_host_header(&headers_with_host("100.64.0.42:43821"), &policy).is_ok());
         assert!(validate_host_header(&headers_with_host("relay.ferryx.dev"), &policy).is_ok());
+        assert!(validate_host_header(&headers_with_host("RELAY.FERRYX.DEV:443"), &policy).is_ok());
         assert!(
-            validate_host_header(&headers_with_host("RELAY.FERRYX.DEV:443"), &policy).is_ok()
-        );
-        assert!(
-            validate_host_header(&headers_with_host("proxy.internal.example:8443"), &policy).is_ok()
+            validate_host_header(&headers_with_host("proxy.internal.example:8443"), &policy)
+                .is_ok()
         );
     }
 

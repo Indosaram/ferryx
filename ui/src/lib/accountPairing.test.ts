@@ -67,8 +67,7 @@ it("swallows a rejected command so the next observed event retries it", async ()
 
 it("is a no-op when the installed build has no adopt command", async () => {
   const original = nativePairedHostCommands.adoptAccountSession;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  delete (nativePairedHostCommands as any).adoptAccountSession;
+  delete (nativePairedHostCommands as { adoptAccountSession?: unknown }).adoptAccountSession;
   try {
     await expect(adoptAccountSessionWithReport(origin, "session-token")).resolves.toBeNull();
     await expect(adoptAccountSession(origin, "session-token")).resolves.toBeUndefined();

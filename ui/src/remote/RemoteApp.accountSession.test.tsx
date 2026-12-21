@@ -67,7 +67,7 @@ function emitFailureTrace(label: string, ...mocks: unknown[]): void {
   for (const line of buildFailureTrace(label, ...mocks)) emitLine(line);
 }
 
-import { requireSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
+import { queryWorktreeOption, requireSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { RemoteApp } from "./RemoteApp";
 import { openWorkspacePicker } from "./home/phoneHomeTestUtils";
@@ -425,16 +425,17 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     render(<RemoteApp />);
 
     await waitFor(() => screen.getByTestId("phone-panel-start-session"));
-    expect(screen.getByTestId("mobile-home")).toBeDefined();
-    expect(screen.queryByTestId("remote-worktrees-inline")).toBeNull();
+    // The phone home opens on Worktrees: its list is the body, inside the home, before any choice.
+    const home = screen.getByTestId("mobile-home");
+    expect(home.getAttribute("data-destination")).toBe("worktrees");
+    expect(within(home).getByTestId("remote-worktrees-inline")).toBeDefined();
+    expect(within(home).getByRole("heading", { name: "Worktrees" })).toBeDefined();
 
-    // The phone home is the body here, and the session header's status cluster - which owns
-    // the mode switch - is not rendered yet, so no terminal can be mounted whichever mode the app
-    // will end up in.
+    // The session header's status cluster - which owns the mode switch - is not rendered yet, so
+    // no terminal can be mounted whichever mode the app will end up in.
     expect(screen.queryByTestId("remote-terminal-grid")).toBeNull();
     expect(screen.queryByTestId("remote-terminal")).toBeNull();
     expect(screen.queryByTestId("account-worktrees-container")).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Worktrees" })).toBeNull();
 
     expect(
       mockTunnelTransport.fetchLike.mock.calls.some(([path]) =>
@@ -608,7 +609,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
 
     // The view and the context stay on the old session until the desktop confirms the new one.
     expect(screen.getByTestId("remote-terminal-grid")).toBeDefined();
-    expect(screen.getByTestId("remote-context-label").textContent).toBe("wsA / main");
+    expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("main");
     expect(MockTestWebSocket.instances.some((s) => s.url.includes("sess-new-wsB"))).toBe(false);
 
     currentHostWorkspace = "wsB";
@@ -635,7 +636,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     // A confirmed open of another worktree lands in Chat (the chat-first rule); the new terminal
     // is one explicit switch away and attaches only then.
     await waitFor(() => {
-      expect(screen.getByTestId("remote-context-label").textContent).toBe("wsB / feature-b");
+      expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("feature-b");
       expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
       expect(screen.queryByTestId("remote-terminal-grid")).toBeNull();
     });
@@ -767,7 +768,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     await waitFor(() => {
       expect(screen.getByTestId("remote-terminal-grid")).toBeDefined();
     });
-    expect(screen.getByTestId("remote-context-label").textContent).toBe("wsB / feature-b");
+    expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("feature-b");
   });
 
   it("displays error and allows retry without mounting old terminal if context selection POST fails", async () => {
@@ -1643,6 +1644,11 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     // Given a selected worktree on a live tunnel
     await pickWorktree();
     await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    // The phone opens the worktree in place and ignores a second open until the first settles,
+    // so the first selection must finish its session lookup before the relay drops the tunnel.
+    await waitFor(() => {
+      expect(transports.some((t) => t.fetchLike.mock.calls.some((c: any[]) => c[0] === "/api/v1/sessions"))).toBe(true);
+    });
     const activeBefore = transports.filter((t) => !t.isClosed);
     expect(activeBefore.length).toBeGreaterThan(0);
 
@@ -2254,9 +2260,11 @@ describe("RemoteApp - Account Session Phone Flow", () => {
 
     const picker = await openWorkspacePicker();
 
-    const worktreeOptionBtn = await waitFor(() =>
-      within(picker).getByRole("button", { name: /main/i }),
-    );
+    const worktreeOptionBtn = await waitFor(() => {
+      const row = queryWorktreeOption(picker, /main/i);
+      if (!row) throw new Error("worktree row not rendered");
+      return row;
+    });
 
     await act(async () => {
       fireEvent.click(worktreeOptionBtn);
@@ -2492,10 +2500,13 @@ describe("RemoteApp - Account Session Phone Flow", () => {
         { status: 502, headers: { "content-type": "application/json" } },
       ),
     );
-    const alert = await waitFor(() => within(picker).getByRole("alert"));
-    expect(alert.textContent).not.toContain("GRANT_DELIVERY_FAILED");
-    expect(alert.textContent).toMatch(/Couldn't (load|reach)/);
-    expect(within(picker).getByRole("button", { name: "Retry loading worktrees" })).toBeDefined();
+    // The failed machine keeps its own section in the phone list, which words the failure plainly
+    // and offers Retry there.
+    const section = await within(picker).findByTestId("remote-sidebar-section");
+    const notice = await waitFor(() => within(section).getByText(/Couldn't (load|reach)|Can't reach/));
+    expect(notice.textContent).not.toContain("GRANT_DELIVERY_FAILED");
+    expect(picker.textContent).not.toContain("GRANT_DELIVERY_FAILED");
+    expect(within(section).getByRole("button", { name: "Retry" })).toBeDefined();
     expect(picker.textContent).not.toContain("No selectable desktop worktrees");
   });
 });

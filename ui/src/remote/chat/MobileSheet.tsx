@@ -264,6 +264,9 @@ export function MobileSheet({
     <div
       ref={layerRef}
       className={cn("fixed inset-0 z-50 flex flex-col justify-end", isClosing && "pointer-events-none")}
+      // A sheet animating out is already dismissed: keep its actions out of the accessibility tree
+      // so they are never announced or found next to the surface the person returned to.
+      aria-hidden={isClosing ? true : undefined}
       data-testid={testId}
     >
       {/* the close button below is the named control; the scrim is a pointer target only */}

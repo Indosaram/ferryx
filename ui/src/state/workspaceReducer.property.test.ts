@@ -15,8 +15,8 @@ const fcOptions = (numRuns: number): fc.Parameters<unknown> =>
   fcSeed !== undefined && Number.isFinite(fcSeed) ? { seed: fcSeed, numRuns } : { numRuns };
 
 const WORKTREES: Worktree[] = [
-  { path: "/repo/main", branch: "refs/heads/main", isMain: true },
-  { path: "/repo/wt-a", branch: "refs/heads/feat-a", isMain: false },
+  { path: "/repo/main", branch: "refs/heads/main", head: "", bare: false, detached: false, locked: null, prunable: null },
+  { path: "/repo/wt-a", branch: "refs/heads/feat-a", head: "", bare: false, detached: false, locked: null, prunable: null },
 ];
 
 type TabMeta = {
@@ -83,7 +83,8 @@ function makeSession(id: string, worktree: Worktree, backendId: string | null): 
     cwd: worktree.path,
     worktreePath: worktree.path,
     workspaceId: "ws-prop",
-    worktree: { path: worktree.path, branch: worktree.branch },
+    // Unmanaged checkouts: only .ferryx-worktrees/<ws-id>/<slug> paths carry an identity.
+    worktree: null,
     backendSessionId: backendId,
     lifecycle: backendId === null ? "exited" : "working",
   };

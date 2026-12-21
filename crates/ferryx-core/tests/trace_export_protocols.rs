@@ -179,7 +179,10 @@ fn trace_export_agent_state() {
 
     // Step 1: legacy baseline accepted (no prior state)
     let dec = sm.apply_legacy_baseline(AgentStateOrigin::Agent);
-    assert_eq!(dec, AgentStateTransitionDecision::Accept(AgentStateOrigin::Agent));
+    assert_eq!(
+        dec,
+        AgentStateTransitionDecision::Accept(AgentStateOrigin::Agent)
+    );
     lines.push(format!(
         "{{\"step\":{step},\"event\":\"legacy_baseline\",\"decision\":\"accept\",\"origin\":\"{}\",\"running\":{}}}",
         origin_name(sm.origin().unwrap()),
@@ -253,7 +256,10 @@ fn trace_export_agent_state() {
 
     // Step 7: Canonical Agent report -> accepted
     let (dec, next_sm) = apply_agent_state_transition(sm, AgentStateOrigin::Agent);
-    assert_eq!(dec, AgentStateTransitionDecision::Accept(AgentStateOrigin::Agent));
+    assert_eq!(
+        dec,
+        AgentStateTransitionDecision::Accept(AgentStateOrigin::Agent)
+    );
     sm = next_sm;
     lines.push(format!(
         "{{\"step\":{step},\"event\":\"agent_report\",\"decision\":\"accept\",\"origin\":\"{}\",\"running\":{}}}",

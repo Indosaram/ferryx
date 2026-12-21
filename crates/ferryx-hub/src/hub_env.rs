@@ -69,7 +69,8 @@ pub fn workspace_root_from(
 
 /// `~/.ferryx/hub/env`, or `FERRYX_HUB_ENV_FILE`. The home is [`home_dir`].
 ///
-/// A test of this crate never falls back to the default path: on the machine that runs the
+/// A test of this crate, or of the app (feature `test-env-isolation`, which only the app's
+/// dev-dependencies enable), never falls back to the default path: on the machine that runs the
 /// hub that file holds the live Slack token and home channel, and a test that read them posted
 /// a fixture alert to the owner's channel. An explicit `FERRYX_HUB_ENV_FILE` is still honored.
 pub fn env_file_path() -> Option<PathBuf> {
@@ -80,7 +81,7 @@ fn env_file_path_from(explicit: Option<OsString>, home: Option<PathBuf>) -> Opti
     if let Some(path) = explicit.filter(|path| !path.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    if cfg!(test) {
+    if cfg!(any(test, feature = "test-env-isolation")) {
         return None;
     }
     home.map(|home| home.join(".ferryx").join("hub").join("env"))

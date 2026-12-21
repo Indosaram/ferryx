@@ -48,17 +48,31 @@ impl fmt::Display for FrameDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TruncatedHeader { actual, expected } => {
-                write!(f, "truncated frame header: got {actual} bytes, expected at least {expected}")
+                write!(
+                    f,
+                    "truncated frame header: got {actual} bytes, expected at least {expected}"
+                )
             }
             Self::UnsupportedVersion(v) => write!(f, "unsupported frame version: {v}"),
             Self::TruncatedSessionId { actual, expected } => {
-                write!(f, "truncated session_id: got {actual} bytes, expected {expected}")
+                write!(
+                    f,
+                    "truncated session_id: got {actual} bytes, expected {expected}"
+                )
             }
             Self::InvalidSessionIdUtf8 => write!(f, "session_id is not valid UTF-8"),
-            Self::MissingGapFlagForV2 => write!(f, "v2 frame is missing TERMINAL_OUTPUT_FRAME_HAS_GAP flag"),
-            Self::UnexpectedGapFlagForV1 => write!(f, "v1 frame unexpectedly sets TERMINAL_OUTPUT_FRAME_HAS_GAP flag"),
+            Self::MissingGapFlagForV2 => {
+                write!(f, "v2 frame is missing TERMINAL_OUTPUT_FRAME_HAS_GAP flag")
+            }
+            Self::UnexpectedGapFlagForV1 => write!(
+                f,
+                "v1 frame unexpectedly sets TERMINAL_OUTPUT_FRAME_HAS_GAP flag"
+            ),
             Self::TruncatedGapFields { actual, expected } => {
-                write!(f, "truncated v2 gap fields: got {actual} bytes, expected {expected}")
+                write!(
+                    f,
+                    "truncated v2 gap fields: got {actual} bytes, expected {expected}"
+                )
             }
         }
     }
@@ -99,8 +113,9 @@ pub fn encode_terminal_output_frame(
         0
     };
 
-    let mut frame =
-        Vec::with_capacity(TERMINAL_OUTPUT_FRAME_FIXED_BYTES + session_id.len() + gap_len + data.len());
+    let mut frame = Vec::with_capacity(
+        TERMINAL_OUTPUT_FRAME_FIXED_BYTES + session_id.len() + gap_len + data.len(),
+    );
     frame.push(version);
     frame.push(flags);
     frame.extend_from_slice(&session_id_len.to_le_bytes());
@@ -126,7 +141,9 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
 }
 
 /// Decodes a v1 or v2 terminal output frame without panicking on any byte slice.
-pub fn decode_terminal_output_frame(frame: &[u8]) -> Result<DecodedTerminalOutputFrame<'_>, FrameDecodeError> {
+pub fn decode_terminal_output_frame(
+    frame: &[u8],
+) -> Result<DecodedTerminalOutputFrame<'_>, FrameDecodeError> {
     if frame.len() < TERMINAL_OUTPUT_FRAME_FIXED_BYTES {
         return Err(FrameDecodeError::TruncatedHeader {
             actual: frame.len(),
@@ -162,12 +179,13 @@ pub fn decode_terminal_output_frame(frame: &[u8]) -> Result<DecodedTerminalOutpu
     }
 
     let session_start = TERMINAL_OUTPUT_FRAME_FIXED_BYTES;
-    let session_end = session_start
-        .checked_add(session_id_len)
-        .ok_or(FrameDecodeError::TruncatedSessionId {
-            actual: frame.len().saturating_sub(session_start),
-            expected: session_id_len,
-        })?;
+    let session_end =
+        session_start
+            .checked_add(session_id_len)
+            .ok_or(FrameDecodeError::TruncatedSessionId {
+                actual: frame.len().saturating_sub(session_start),
+                expected: session_id_len,
+            })?;
     if frame.len() < session_end {
         return Err(FrameDecodeError::TruncatedSessionId {
             actual: frame.len().saturating_sub(session_start),

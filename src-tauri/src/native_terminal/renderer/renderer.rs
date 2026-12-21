@@ -1572,12 +1572,13 @@ mod tests {
         // R8 mask plus RGBA8 color across all D2Array layers.
         let mask_layers = atlas.mask_texture.depth_or_array_layers() as usize;
         let color_layers = atlas.color_texture.depth_or_array_layers() as usize;
-        let texture_bytes =
-            atlas.mask_texture.width() as usize * atlas.mask_texture.height() as usize * mask_layers
-                + atlas.color_texture.width() as usize
-                    * atlas.color_texture.height() as usize
-                    * 4
-                    * color_layers;
+        let texture_bytes = atlas.mask_texture.width() as usize
+            * atlas.mask_texture.height() as usize
+            * mask_layers
+            + atlas.color_texture.width() as usize
+                * atlas.color_texture.height() as usize
+                * 4
+                * color_layers;
         let pair_bytes = std::mem::size_of::<(
             super::super::atlas::GlyphKey,
             super::super::atlas::AtlasEntry,

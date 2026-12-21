@@ -151,6 +151,7 @@ describe("TabBar lifecycle actions", () => {
       id: "tab-browser",
       kind: "browser",
       label: "Browser",
+      browserId: "browser-1",
       url: "https://example.com",
     };
     lifecycle.sleepingIds = new Set(["session-tab-sleep"]);

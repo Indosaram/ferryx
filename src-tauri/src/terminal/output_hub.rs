@@ -709,23 +709,23 @@ impl BoundedBuffer {
                     available_from_sequence: self.gap_floor,
                 });
             }
-            if let Some(first) = first {
-                if requested < first.saturating_sub(1) || requested > last.unwrap_or(0) {
-                    Some(ReplayGap {
-                        requested_after_sequence: requested,
-                        available_from_sequence: first,
-                    })
-                } else {
-                    None
-                }
-            } else if self.next_sequence() > 1 || requested > 0 {
-                Some(ReplayGap {
-                    requested_after_sequence: requested,
-                    available_from_sequence: self.next_sequence(),
-                })
-            } else {
-                None
-            }
+            // The stream's end is the sequence counter, not the ring's last record: the ring can
+            // be empty while the stream is not (an oversized chunk evicts everything).
+            let next = self.next_sequence();
+            let caught_up = requested.checked_add(1) == Some(next);
+            let available_from = match first {
+                _ if caught_up => return None,
+                Some(first) if requested + 1 < first || requested >= next => first,
+                // Retained history covers the cursor and the ring still holds output to
+                // follow it, so a delta continues the client's stream.
+                Some(_) if self.start_sequence().is_some() => return None,
+                // An empty ring has nothing after the cursor to send although output followed.
+                _ => next,
+            };
+            Some(ReplayGap {
+                requested_after_sequence: requested,
+                available_from_sequence: available_from,
+            })
         });
         let full = after_sequence.is_none() || gap.is_some();
         // Full reconstruction uses retained VT units; contiguous deltas and the
@@ -5450,7 +5450,13 @@ mod tests {
                             prop_assert_eq!(&seg_bytes, &snap.history);
 
                             if let Some(ref gap) = snap.gap {
-                                prop_assert!(gap.requested_after_sequence < gap.available_from_sequence);
+                                // A request behind the stream resumes after it; one ahead of it
+                                // (a stale or foreign cursor) is resynced from what is retained.
+                                let next = hub.session_next_sequence(sid).expect("next seq");
+                                prop_assert!(
+                                    gap.requested_after_sequence < gap.available_from_sequence
+                                        || gap.requested_after_sequence >= next
+                                );
                                 if let Some(after) = after_seq {
                                     prop_assert_eq!(gap.requested_after_sequence, after);
                                 }

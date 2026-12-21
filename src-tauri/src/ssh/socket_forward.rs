@@ -1056,7 +1056,9 @@ mod tests {
     use std::sync::Arc;
 
     fn current_user() -> String {
-        std::env::var("USER").expect("fixture login user")
+        crate::remote::ssh_server::Account::current()
+            .name
+            .expect("fixture login user")
     }
 
     fn find_tool(candidates: &[&str]) -> Option<PathBuf> {

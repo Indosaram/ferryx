@@ -11,7 +11,6 @@ import { ThemeEditorPanel } from "./ThemeEditorPanel";
 import { themeColorToHex, parseT3ThemeFile, serializeToT3ThemeFile as serializeThemeDocument } from "../../lib/themePalettes";
 import { getThemeDraftPreview } from "../../lib/appearanceSettings";
 import { AppearanceSection } from "./AppearanceSection";
-import { ThemeEditorPanel } from "./ThemeEditorPanel";
 import { inspectThemeRoleAtElement } from "./themeInspector";
 import { CommandPalette } from "../CommandPalette";
 

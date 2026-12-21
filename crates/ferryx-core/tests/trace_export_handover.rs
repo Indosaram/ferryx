@@ -325,7 +325,10 @@ fn trace_export_handover() {
     // Conflicting frame 0 rejected
     let f0_bad = FrameId::new(tid, 0, Some(0), vec![FdRole::canonical_listener()], "d-bad");
     let conf0 = ledger.record_frame(f0_bad);
-    assert!(matches!(conf0, Err(HandoverError::FrameConflict { sequence: 0, .. })));
+    assert!(matches!(
+        conf0,
+        Err(HandoverError::FrameConflict { sequence: 0, .. })
+    ));
     {
         let tx = ledger.get_by_transfer_id(tid).unwrap();
         tw.push(
@@ -406,7 +409,10 @@ fn trace_export_handover() {
     {
         let tx = ledger.get_mut_by_transfer_id(tid).unwrap();
         let from = tx.state();
-        assert_eq!(tx.rollback("post-commit"), Err(HandoverError::AlreadyCommitted));
+        assert_eq!(
+            tx.rollback("post-commit"),
+            Err(HandoverError::AlreadyCommitted)
+        );
         tw.push_illegal(
             from,
             tx.state(),
@@ -495,13 +501,7 @@ fn trace_export_handover() {
             );
         }
         if stage >= 3 {
-            let frame1 = FrameId::new(
-                rb_tid,
-                1,
-                Some(1),
-                vec![FdRole::pty_master("pty-0")],
-                "d1",
-            );
+            let frame1 = FrameId::new(rb_tid, 1, Some(1), vec![FdRole::pty_master("pty-0")], "d1");
             tx.record_frame(frame1).expect("record frame 1");
             rtw.push(
                 "record_frame",
