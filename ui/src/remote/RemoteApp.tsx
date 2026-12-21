@@ -4783,10 +4783,10 @@ export const RemoteHostConnection: React.FC<{
   /* Platform back closes the topmost shell overlay before it walks the phone screens: an open
      sheet, drawer or picker owns one history entry, and a popstate while it is open closes it.
      Closing it any other way pops that entry so back never revisits a closed overlay. */
-  /* The worktree drawer, host drawer and Account sheet own their entries through useOverlayHistory;
-     counting them here too would push twice and pop twice on a button close. */
-  const overlayOpen = !desktopSidebar
-    && (switcherOpen || menuOpen || phoneAlertsOpen);
+  /* The worktree drawer, host drawer, Account sheet, overflow sheet, and session switcher all own
+     their entries through useOverlayHistory; counting them here too would push twice and pop an
+     incoming sheet (such as Actions -> Search) on the next tick. */
+  const overlayOpen = !desktopSidebar && phoneAlertsOpen;
   const overlayEntryRef = useRef(false);
   useEffect(() => {
     if (!overlayOpen) {
@@ -4804,8 +4804,6 @@ export const RemoteHostConnection: React.FC<{
     const onPop = (event: PopStateEvent) => {
       if ((event.state as Record<string, unknown> | null)?.[OVERLAY_HISTORY_KEY]) return;
       overlayEntryRef.current = false;
-      setSwitcherOpen(false);
-      setMenuOpen(false);
       setPhoneAlertsOpen(false);
     };
     window.addEventListener("popstate", onPop);
