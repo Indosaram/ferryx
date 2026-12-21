@@ -8,6 +8,7 @@ import {
   patchCarPlayInfoPlist,
   patchCarPlayProjectYml,
   patchEntitlements,
+  patchExtensionsProjectYml,
   patchInfoPlist,
   patchLaunchScreen,
   patchLocalNetworkingInfoPlist,
@@ -58,6 +59,10 @@ const needsYmlPatch =
   !yml.includes('TARGETED_DEVICE_FAMILY: "1,2"') ||
   (team !== undefined && !yml.includes(`DEVELOPMENT_TEAM: ${team}`));
 if (needsYmlPatch) patch("project.yml", s => patchProjectYml(s, team, profileName, identity));
+if (existsSync(path.join(mobile, "ios-templates/extensions"))) {
+  cpSync(path.join(mobile, "ios-templates/extensions"), path.join(apple, "extensions"), { recursive: true });
+  patch("project.yml", patchExtensionsProjectYml);
+}
 if (carplay) {
   // The scene sources are copied in before xcodegen runs so the generated target lists them.
   cpSync(path.join(mobile, "ios-templates/CarPlay"), path.join(apple, "CarPlay"), { recursive: true });

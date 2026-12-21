@@ -45,6 +45,24 @@ export const TRANSCRIPT_EXPORT_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile
     public static *;
 }
 `;
+// Haptic feedback bridge (preserved from Task 7).
+export const HAPTICS_BRIDGE_TEMPLATE = "android-templates/HapticsBridge.kt";
+export const HAPTICS_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/HapticsBridge.kt";
+export const HAPTICS_BRIDGE_PROGUARD = "app/proguard-haptics-bridge.pro";
+export const HAPTICS_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.HapticsBridge {
+    public static *;
+}
+`;
+// Native Android extensions (FCM E2EE push, inbound Share, Android 16 Live Updates).
+export const ANDROID_EXTENSION_FILES = [
+  { template: "android-templates/PushPayloadDecoder.kt", target: "app/src/main/java/com/ferryx/mobile/PushPayloadDecoder.kt" },
+  { template: "android-templates/FerryxMessagingService.kt", target: "app/src/main/java/com/ferryx/mobile/FerryxMessagingService.kt" },
+  { template: "android-templates/ReceivedShareStore.kt", target: "app/src/main/java/com/ferryx/mobile/ReceivedShareStore.kt" },
+  { template: "android-templates/ShareReceiveActivity.kt", target: "app/src/main/java/com/ferryx/mobile/ShareReceiveActivity.kt" },
+  { template: "android-templates/LiveUpdateManager.kt", target: "app/src/main/java/com/ferryx/mobile/LiveUpdateManager.kt" },
+];
+export const FIREBASE_MESSAGING_DEPENDENCY = "com.google.firebase:firebase-messaging:24.1.0";
+export const POST_PROMOTED_NOTIFICATIONS_PERMISSION = "android.permission.POST_PROMOTED_NOTIFICATIONS";
 // Release builds allow cleartext only to the loopback preview listener; debug builds keep the
 // cleartext dev server (`tauri android dev`) reachable.
 export const NETWORK_SECURITY_TEMPLATE = "android-templates/network_security_config.xml";
@@ -286,4 +304,114 @@ export function installNetworkSecurityConfig(mobileRoot, genRoot) {
 export function patchManifestNetworkSecurity(source) {
   if (source.includes(NETWORK_SECURITY_ATTRIBUTE)) return source;
   return replaceRequired(source, /<application\b/, `<application\n        ${NETWORK_SECURITY_ATTRIBUTE}`, "AndroidManifest application element");
+}
+
+/**
+ * app/build.gradle.kts: guard Firebase Messaging & Google Services plugin behind
+ * `file("google-services.json").exists()` so CI builds without Firebase credentials degrade cleanly.
+ * Idempotent.
+ */
+export function patchAppGradleFirebaseGuard(source) {
+  if (source.includes('file("google-services.json").exists()')) return source;
+  const guardBlock = [
+    "",
+    '// Guard Firebase wiring so builds without google-services.json degrade cleanly in CI.',
+    'if (file("google-services.json").exists()) {',
+    '    apply(plugin = "com.google.gms.google-services")',
+    "    dependencies {",
+    `        add("implementation", "${FIREBASE_MESSAGING_DEPENDENCY}")`,
+    "    }",
+    "} else {",
+    '    logger.warn("WARNING: google-services.json missing; FCM Firebase plugin skipped.")',
+    "}",
+    "",
+  ].join("\n");
+  return source.replace(/\s*$/, "\n") + guardBlock;
+}
+
+/**
+ * AndroidManifest.xml: idempotently inject POST_PROMOTED_NOTIFICATIONS permission,
+ * `firebase_messaging_auto_init_enabled = false`, FerryxMessagingService, and ShareReceiveActivity
+ * (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`).
+ */
+export function patchManifestExtensions(source) {
+  let s = source;
+  if (!s.includes(POST_PROMOTED_NOTIFICATIONS_PERMISSION)) {
+    s = replaceRequired(
+      s,
+      /<manifest\b[^>]*>/,
+      match => `${match}\n    <uses-permission android:name="${POST_PROMOTED_NOTIFICATIONS_PERMISSION}"/>`,
+      "AndroidManifest root element for POST_PROMOTED_NOTIFICATIONS",
+    );
+  }
+  if (!s.includes('android:name="firebase_messaging_auto_init_enabled"')) {
+    const meta = [
+      "        <meta-data",
+      '            android:name="firebase_messaging_auto_init_enabled"',
+      '            android:value="false"/>',
+    ].join("\n");
+    s = replaceRequired(s, /<\/application>/, `${meta}\n    </application>`, "AndroidManifest application close for firebase auto-init");
+  }
+  if (!s.includes('android:name=".FerryxMessagingService"')) {
+    const service = [
+      "        <service",
+      '            android:name=".FerryxMessagingService"',
+      '            android:exported="false">',
+      "            <intent-filter>",
+      '                <action android:name="com.google.firebase.MESSAGING_EVENT"/>',
+      "            </intent-filter>",
+      "        </service>",
+    ].join("\n");
+    s = replaceRequired(s, /<\/application>/, `${service}\n    </application>`, "AndroidManifest application close for FerryxMessagingService");
+  }
+  if (!s.includes('android:name=".ShareReceiveActivity"')) {
+    const activity = [
+      "        <activity",
+      '            android:name=".ShareReceiveActivity"',
+      '            android:exported="true"',
+      '            android:launchMode="singleTop">',
+      "            <intent-filter>",
+      '                <action android:name="android.intent.action.SEND"/>',
+      '                <category android:name="android.intent.category.DEFAULT"/>',
+      '                <data android:mimeType="text/*"/>',
+      "            </intent-filter>",
+      "            <intent-filter>",
+      '                <action android:name="android.intent.action.SEND"/>',
+      '                <action android:name="android.intent.action.SEND_MULTIPLE"/>',
+      '                <category android:name="android.intent.category.DEFAULT"/>',
+      '                <data android:mimeType="image/*"/>',
+      "            </intent-filter>",
+      "        </activity>",
+    ].join("\n");
+    s = replaceRequired(s, /<\/application>/, `${activity}\n    </application>`, "AndroidManifest application close for ShareReceiveActivity");
+  }
+  return s;
+}
+
+/** Copies HapticsBridge.kt (preserved from Task 7) alongside MainActivity with R8 keep rules. */
+export function installHapticsBridge(mobileRoot, genRoot) {
+  return installKotlinBridge(mobileRoot, genRoot, {
+    name: "HapticsBridge",
+    template: HAPTICS_BRIDGE_TEMPLATE,
+    target: HAPTICS_BRIDGE_TARGET,
+    proguard: HAPTICS_BRIDGE_PROGUARD,
+    keepRule: HAPTICS_BRIDGE_KEEP_RULE,
+    anchors: [/\bobject HapticsBridge\b/, /@JvmStatic\s+fun trigger\(context: Context, style: String\)/],
+  });
+}
+
+/** Copies Android extension Kotlin templates (FCM, Share, Live Updates) into the generated project. */
+export function installAndroidExtensions(mobileRoot, genRoot) {
+  const installed = [];
+  for (const entry of ANDROID_EXTENSION_FILES) {
+    const source = readFileSync(path.join(mobileRoot, entry.template), "utf8");
+    if (!/^package com\.ferryx\.mobile$/m.test(source)) {
+      throw new Error(`android patch anchor missing: ${entry.template} package`);
+    }
+    const targetPath = path.join(genRoot, entry.target);
+    mkdirSync(path.dirname(targetPath), { recursive: true });
+    writeFileSync(targetPath, source);
+    installed.push(targetPath);
+  }
+  return installed;
 }

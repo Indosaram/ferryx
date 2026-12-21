@@ -2,6 +2,32 @@
 // Each throws when its anchor is missing so template drift fails loudly.
 
 export const LAUNCH_BACKGROUND = { red: 10 / 255, green: 10 / 255, blue: 10 / 255 }; // #0a0a0a
+export const APP_GROUP_ID = "group.com.ferryx.mobile";
+export const KEYCHAIN_ACCESS_GROUP = "$(AppIdentifierPrefix)com.ferryx.mobile";
+export const URL_SCHEME = "ferryx";
+export const IOS_EXTENSION_TARGETS = [
+  {
+    name: "FerryxNotify",
+    bundleId: "com.ferryx.mobile.notify",
+    sources: ["extensions/shared", "extensions/notify"],
+    infoPlist: "extensions/notify/Info.plist",
+    entitlements: "extensions/notify/FerryxNotify.entitlements",
+  },
+  {
+    name: "FerryxShare",
+    bundleId: "com.ferryx.mobile.share",
+    sources: ["extensions/shared", "extensions/share"],
+    infoPlist: "extensions/share/Info.plist",
+    entitlements: "extensions/share/FerryxShare.entitlements",
+  },
+  {
+    name: "FerryxActivity",
+    bundleId: "com.ferryx.mobile.activity",
+    sources: ["extensions/shared", "extensions/activity"],
+    infoPlist: "extensions/activity/Info.plist",
+    entitlements: "extensions/activity/FerryxActivity.entitlements",
+  },
+];
 
 function replaceRequired(source, pattern, replacement, label) {
   if (!pattern.test(source)) throw new Error(`ios patch anchor missing: ${label}`);
@@ -54,12 +80,39 @@ export function patchProjectYml(source, team, profileName, identity) {
   return replaceRequired(s, /(\n      - path: LaunchScreen\.storyboard\n)/, "$1      - path: PrivacyInfo.xcprivacy\n        buildPhase: resources\n", "target sources");
 }
 
-/** Info.plist: export compliance (HTTPS/WSS only uses exempt OS-provided encryption). */
+/**
+ * Info.plist: export compliance (HTTPS/WSS only uses exempt OS-provided encryption),
+ * Live Activities support, and the `ferryx://` custom URL scheme.
+ */
 export function patchInfoPlist(source) {
-  if (source.includes("<key>ITSAppUsesNonExemptEncryption</key>")) {
-    return source.replace(/(<key>ITSAppUsesNonExemptEncryption<\/key>\s*)<(true|false)\/>/, "$1<false/>");
+  let s = source;
+  if (s.includes("<key>ITSAppUsesNonExemptEncryption</key>")) {
+    s = s.replace(/(<key>ITSAppUsesNonExemptEncryption<\/key>\s*)<(true|false)\/>/, "$1<false/>");
+  } else {
+    s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, "\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<false/>\n</dict>\n</plist>\n", "Info.plist root dict");
   }
-  return replaceRequired(source, /<\/dict>\s*<\/plist>\s*$/, "\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<false/>\n</dict>\n</plist>\n", "Info.plist root dict");
+  if (s.includes("<key>NSSupportsLiveActivities</key>")) {
+    s = s.replace(/(<key>NSSupportsLiveActivities<\/key>\s*)<(true|false)\/>/, "$1<true/>");
+  } else {
+    s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, "\t<key>NSSupportsLiveActivities</key>\n\t<true/>\n</dict>\n</plist>\n", "Info.plist root dict");
+  }
+  if (!s.includes(`<string>${URL_SCHEME}</string>`)) {
+    const urlTypes = [
+      "\t<key>CFBundleURLTypes</key>",
+      "\t<array>",
+      "\t\t<dict>",
+      "\t\t\t<key>CFBundleURLName</key>",
+      "\t\t\t<string>com.ferryx.mobile</string>",
+      "\t\t\t<key>CFBundleURLSchemes</key>",
+      "\t\t\t<array>",
+      `\t\t\t\t<string>${URL_SCHEME}</string>`,
+      "\t\t\t</array>",
+      "\t\t</dict>",
+      "\t</array>",
+    ].join("\n");
+    s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${urlTypes}\n</dict>\n</plist>\n`, "Info.plist root dict");
+  }
+  return s;
 }
 
 /** LaunchScreen.storyboard: shell background instead of the white system background. */
@@ -81,16 +134,80 @@ export function patchLaunchScreen(source) {
  * still a loud failure.
  */
 export function patchEntitlements(source) {
+  let s = source;
   const key = "<key>aps-environment</key>";
-  if (source.includes(key)) {
-    return source.replace(/(<key>aps-environment<\/key>\s*)<string>[^<]*<\/string>/, "$1<string>development</string>");
+  if (s.includes(key)) {
+    s = s.replace(/(<key>aps-environment<\/key>\s*)<string>[^<]*<\/string>/, "$1<string>development</string>");
+  } else if (!s.trim()) {
+    s = emptyEntitlements();
+  } else if (/<dict\s*\/>/.test(s)) {
+    s = s.replace(/<dict\s*\/>/, `<dict>\n\t<key>aps-environment</key>\n\t<string>development</string>\n</dict>`);
+  } else {
+    s = replaceRequired(s, /<dict>\s*/, "<dict>\n\t<key>aps-environment</key>\n\t<string>development</string>\n", "entitlements root dict");
   }
-  if (!source.trim()) return emptyEntitlements();
-  // `tauri ios init` writes the root dict self-closing, which has no body to insert into.
-  if (/<dict\s*\/>/.test(source)) {
-    return source.replace(/<dict\s*\/>/, `<dict>\n\t<key>aps-environment</key>\n\t<string>development</string>\n</dict>`);
+  if (!s.includes(`<string>${APP_GROUP_ID}</string>`)) {
+    const appGroup = [
+      "\t<key>com.apple.security.application-groups</key>",
+      "\t<array>",
+      `\t\t<string>${APP_GROUP_ID}</string>`,
+      "\t</array>",
+    ].join("\n");
+    s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${appGroup}\n</dict>\n</plist>\n`, "entitlements root dict");
   }
-  return replaceRequired(source, /<dict>\s*/, "<dict>\n\t<key>aps-environment</key>\n\t<string>development</string>\n", "entitlements root dict");
+  if (!s.includes(`<string>${KEYCHAIN_ACCESS_GROUP}</string>`)) {
+    const keychainGroup = [
+      "\t<key>keychain-access-groups</key>",
+      "\t<array>",
+      `\t\t<string>${KEYCHAIN_ACCESS_GROUP}</string>`,
+      "\t</array>",
+    ].join("\n");
+    s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${keychainGroup}\n</dict>\n</plist>\n`, "entitlements root dict");
+  }
+  return s;
+}
+
+/**
+ * project.yml (XcodeGen spec): idempotently add FerryxNotify, FerryxShare, and FerryxActivity
+ * app-extension targets and embed them as dependencies of the main iOS app target.
+ */
+export function patchExtensionsProjectYml(source) {
+  let s = source;
+  // Inject dependencies into the main app target idempotently.
+  for (const ext of IOS_EXTENSION_TARGETS) {
+    const depLine = `      - target: ${ext.name}`;
+    if (!s.includes(depLine)) {
+      s = replaceRequired(
+        s,
+        /(\n    dependencies:\n)/,
+        `$1${depLine}\n`,
+        `app target dependencies for ${ext.name}`,
+      );
+    }
+  }
+  // Append missing extension target definitions at the end of `targets:`.
+  for (const ext of IOS_EXTENSION_TARGETS) {
+    const header = new RegExp(`^  ${ext.name}:\\n`, "m");
+    if (header.test(s)) continue;
+    const sourcesYaml = ext.sources.map(src => `      - path: ${src}`).join("\n");
+    const block = [
+      `  ${ext.name}:`,
+      "    type: app-extension",
+      "    platform: iOS",
+      "    sources:",
+      sourcesYaml,
+      "    info:",
+      `      path: ${ext.infoPlist}`,
+      "    entitlements:",
+      `      path: ${ext.entitlements}`,
+      "    settings:",
+      "      base:",
+      `        PRODUCT_BUNDLE_IDENTIFIER: ${ext.bundleId}`,
+      "        SKIP_INSTALL: true",
+      "",
+    ].join("\n");
+    s = s.replace(/\s*$/, "\n") + block;
+  }
+  return s;
 }
 
 /**

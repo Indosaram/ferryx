@@ -356,7 +356,10 @@ describe("ios patches", () => {
 
   test("Info.plist gains ITSAppUsesNonExemptEncryption=false, or flips an existing true", () => {
     const plist = `<?xml version="1.0"?>\n<plist version="1.0">\n<dict>\n\t<key>CFBundleName</key>\n\t<string>Ferryx</string>\n</dict>\n</plist>\n`;
-    expect(patchInfoPlist(plist)).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\n\t<false\/>\n<\/dict>/);
+    const patched = patchInfoPlist(plist);
+    expect(patched).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\n\t<false\/>/);
+    expect(patched).toMatch(/<key>NSSupportsLiveActivities<\/key>\n\t<true\/>/);
+    expect(patched).toContain("<string>ferryx</string>");
     const existing = plist.replace("</dict>", "\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<true/>\n</dict>");
     expect(patchInfoPlist(existing)).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\n\t<false\/>/);
   });
@@ -422,7 +425,9 @@ describe("ios patches", () => {
       '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict/>\n</plist>\n';
     const patched = patchEntitlements(tauri);
     expect(patched).not.toContain("<dict/>");
-    expect(patched).toMatch(/<dict>\n\t<key>aps-environment<\/key>\n\t<string>development<\/string>\n<\/dict>/);
+    expect(patched).toMatch(/<dict>\n\t<key>aps-environment<\/key>\n\t<string>development<\/string>\n/);
+    expect(patched).toContain("<string>group.com.ferryx.mobile</string>");
+    expect(patched).toContain("<string>$(AppIdentifierPrefix)com.ferryx.mobile</string>");
     expect(patchEntitlements(patched)).toBe(patched);
   });
 });

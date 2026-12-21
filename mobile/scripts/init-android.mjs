@@ -3,8 +3,10 @@ import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
-  MAIN_ACTIVITY, NDK_VERSION, installBiometricBridge, installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp,
-  patchAppGradle, patchBuildTask, patchColors, patchGradleProperties, patchGradleWrapper, patchManifestNetworkSecurity, patchTheme,
+  MAIN_ACTIVITY, NDK_VERSION, installAndroidExtensions, installBiometricBridge, installHapticsBridge,
+  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp,
+  patchAppGradle, patchAppGradleFirebaseGuard, patchBuildTask, patchColors, patchGradleProperties,
+  patchGradleWrapper, patchManifestExtensions, patchManifestNetworkSecurity, patchTheme,
 } from "./android-patches.mjs";
 
 const mobile = fileURLToPath(new URL("..", import.meta.url));
@@ -25,7 +27,7 @@ function patch(file, transform) {
 patch("build.gradle.kts", patchAgp);
 patch("buildSrc/build.gradle.kts", patchAgp);
 patch("gradle/wrapper/gradle-wrapper.properties", patchGradleWrapper);
-patch("app/build.gradle.kts", patchAppGradle);
+patch("app/build.gradle.kts", s => patchAppGradleFirebaseGuard(patchAppGradle(s)));
 patch("gradle.properties", patchGradleProperties);
 patch("app/src/main/res/values/colors.xml", patchColors);
 patch("app/src/main/res/values/themes.xml", patchTheme);
@@ -39,9 +41,13 @@ installBiometricBridge(mobile, gen);
 installNotificationTapBridge(mobile, gen);
 // MainActivity registers this bridge's save dialog; the Rust transcript export calls it over JNI.
 installTranscriptExportBridge(mobile, gen);
+// Haptic feedback bridge (preserved from Task 7).
+installHapticsBridge(mobile, gen);
+// Native extensions (FCM E2EE push, Share receive, Android 16 Live Updates).
+installAndroidExtensions(mobile, gen);
 // Cleartext is allowed only to the loopback preview listener (debug builds also reach the dev server).
 installNetworkSecurityConfig(mobile, gen);
-patch("app/src/main/AndroidManifest.xml", patchManifestNetworkSecurity);
+patch("app/src/main/AndroidManifest.xml", s => patchManifestExtensions(patchManifestNetworkSecurity(s)));
 patch("buildSrc/src/main/java/com/ferryx/mobile/kotlin/BuildTask.kt", s => patchBuildTask(s, cli));
 
 // Committed launcher icons (mipmaps + adaptive XML + background colour) from `bun scripts/icons.mjs`.

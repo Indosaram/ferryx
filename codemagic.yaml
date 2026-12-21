@@ -286,3 +286,118 @@ workflows:
           cd "$CM_BUILD_DIR/dist-qa" && ditto -c -k --keepParent Ferryx.app ferryx-qa-debug-app.zip
     artifacts:
       - dist-qa/ferryx-qa-debug-app.zip
+
+  ios-mobile-gate:
+    name: iOS Mobile gate (Rust tests + mobile UI + patch verify + Swift crypto)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      vars:
+        CARGO_INCREMENTAL: "0"
+        CARGO_TERM_COLOR: always
+    cache:
+      cache_paths:
+        - $HOME/.cargo
+        - $HOME/.bun/install/cache
+    triggering:
+      events: []
+    scripts:
+      - name: Install toolchain
+        script: |
+          set -euo pipefail
+          curl -fsSL https://bun.sh/install | bash
+          export PATH="$HOME/.bun/bin:$PATH"
+          bun --version
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+            --profile minimal --default-toolchain 1.100.1
+          . "$HOME/.cargo/env"
+          echo "PATH=$HOME/.bun/bin:$HOME/.cargo/bin:$PATH" >> "$CM_ENV"
+          cargo -V
+
+      - name: Run mobile Rust tests
+        script: |
+          set -euo pipefail
+          cd mobile/src-tauri
+          cargo test --lib 2>&1 | tee "$CM_BUILD_DIR/mobile-ios-rust-test.log"
+
+      - name: Build mobile frontend UI
+        script: |
+          set -euo pipefail
+          bun install --cwd ui --frozen-lockfile
+          bun run --cwd ui build -- --config vite.mobile.config.ts
+
+      - name: Verify native patches and extension invariants
+        script: |
+          set -euo pipefail
+          node mobile/scripts/verify-patches.mjs
+          bun test mobile/scripts/patches.test.mjs
+
+      - name: Syntax-check iOS extension Swift templates
+        script: |
+          set -euo pipefail
+          swiftc -parse \
+            mobile/ios-templates/extensions/shared/SealedPush.swift \
+            mobile/ios-templates/extensions/notify/NotificationService.swift \
+            mobile/ios-templates/extensions/share/ShareViewController.swift \
+            mobile/ios-templates/extensions/activity/AgentActivityAttributes.swift \
+            mobile/ios-templates/extensions/activity/AnswerIntent.swift
+    artifacts:
+      - mobile-ios-rust-test.log
+
+  android-mobile-gate:
+    name: Android Mobile gate (Rust tests + mobile UI + patch verify + Host JVM tests)
+    instance_type: linux_x2
+    max_build_duration: 60
+    environment:
+      vars:
+        CARGO_INCREMENTAL: "0"
+        CARGO_TERM_COLOR: always
+    cache:
+      cache_paths:
+        - $HOME/.cargo
+        - $HOME/.bun/install/cache
+    triggering:
+      events: []
+    scripts:
+      - name: Install toolchain
+        script: |
+          set -euo pipefail
+          curl -fsSL https://bun.sh/install | bash
+          export PATH="$HOME/.bun/bin:$PATH"
+          bun --version
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+            --profile minimal --default-toolchain 1.100.1
+          . "$HOME/.cargo/env"
+          echo "PATH=$HOME/.bun/bin:$HOME/.cargo/bin:$PATH" >> "$CM_ENV"
+          cargo -V
+
+      - name: Run mobile Rust tests
+        script: |
+          set -euo pipefail
+          cd mobile/src-tauri
+          cargo test --lib 2>&1 | tee "$CM_BUILD_DIR/mobile-android-rust-test.log"
+
+      - name: Build mobile frontend UI
+        script: |
+          set -euo pipefail
+          bun install --cwd ui --frozen-lockfile
+          bun run --cwd ui build -- --config vite.mobile.config.ts
+
+      - name: Verify native patches and extension invariants
+        script: |
+          set -euo pipefail
+          node mobile/scripts/verify-patches.mjs
+          bun test mobile/scripts/patches.test.mjs
+
+      - name: Run Android Host JVM Kotlin unit tests
+        script: |
+          set -euo pipefail
+          mkdir -p /tmp/ferryx-jvm-tests
+          kotlinc mobile/android-templates/PushPayloadDecoder.kt mobile/android-templates/tests/PushPayloadTest.kt -include-runtime -d /tmp/ferryx-jvm-tests/PushPayloadTest.jar
+          java -jar /tmp/ferryx-jvm-tests/PushPayloadTest.jar
+          kotlinc mobile/android-templates/ReceivedShareStore.kt mobile/android-templates/tests/ReceivedShareTest.kt -include-runtime -d /tmp/ferryx-jvm-tests/ReceivedShareTest.jar
+          java -jar /tmp/ferryx-jvm-tests/ReceivedShareTest.jar
+          kotlinc mobile/android-templates/LiveUpdateManager.kt mobile/android-templates/tests/LiveUpdateStateTest.kt -include-runtime -d /tmp/ferryx-jvm-tests/LiveUpdateStateTest.jar
+          java -jar /tmp/ferryx-jvm-tests/LiveUpdateStateTest.jar
+    artifacts:
+      - mobile-android-rust-test.log
