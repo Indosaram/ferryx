@@ -437,7 +437,7 @@ function GroupedTouchWorktreeButton({ node, live, unavailable, children, ...prop
  * One worktree on the phone: a row per agent session in it, or one worktree row when no agent
  * runs there. The `remote-sidebar-row` element wraps either, and owns the long-press Delete.
  */
-function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, machineSuffix, now }: {
+function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, machineSuffix, now, projectChatKey }: {
   readonly section: RemoteSidebarSection;
   readonly sidebar: RemoteSidebarProps;
   readonly project: SidebarProjectNode;
@@ -446,6 +446,8 @@ function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, mach
   readonly locked: boolean;
   readonly machineSuffix: string | null;
   readonly now: number;
+  /** The worktree the project heading's pencil already starts chats in; its row needs no second pencil. */
+  readonly projectChatKey: string | undefined;
 }) {
   const target: RemoteSidebarTarget = { machineId: section.machineId, project, node };
   const busy = isPendingRow(sidebar.pending, section.machineId, node);
@@ -468,7 +470,7 @@ function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, mach
   const terminalsText = terminals > 0 ? `${terminals} ${terminals === 1 ? "terminal" : "terminals"}` : null;
   const slot = slotStatus(live.slot);
   const select = () => { if (!disabled) sidebar.onSelect(target); };
-  const newChat = sidebar.onNewChat && !disabled ? (
+  const newChat = sidebar.onNewChat && !disabled && node.key !== projectChatKey ? (
     <button
       type="button"
       data-testid="remote-sidebar-worktree-new-chat"
@@ -687,6 +689,7 @@ function PhoneMachineProjects({ section, model, sidebar, query, machineSuffix, d
                       live={live.rows[node.key] ?? IDLE_TOUCH_ROW}
                       locked={locked}
                       machineSuffix={machineSuffix}
+                      projectChatKey={sidebar.onNewChat && !locked ? chatNode?.key : undefined}
                       now={now}
                     />
                   </Fragment>

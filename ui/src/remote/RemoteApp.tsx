@@ -8106,6 +8106,9 @@ export const RemoteHostConnection: React.FC<{
   const accountStatuses = Object.values(accountDiscovery.machineStatuses);
   const accountInventoryLoading =
     accountDiscovery.loading || accountStatuses.some((status) => status.status === "tunneling");
+  // Once any worktree is listed, a computer still connecting is shown in its own section;
+  // a page-level skeleton or "taking longer" banner above a full list is noise.
+  const accountInventoryBlocking = accountInventoryLoading && accountDiscovery.accountOptions.length === 0;
   const failedStatuses = accountStatuses.filter((status) => status.status === "error");
   const failedMachineIds = failedStatuses.map((status) => status.machine.machineId);
   // Machines already rendered as their own sidebar section show a single per-machine status card
@@ -8136,7 +8139,7 @@ export const RemoteHostConnection: React.FC<{
         : null;
   const accountPickerStatus =
     isAccountMode &&
-    (accountInventoryLoading || accountDiscovery.error || unlistedFailedMachineIds.length > 0 || accountEmptyReason || continuityNotice || !continuityLoaded) ? (
+    (accountInventoryBlocking || accountDiscovery.error || unlistedFailedMachineIds.length > 0 || accountEmptyReason || continuityNotice || !continuityLoaded) ? (
     <div data-testid="remote-account-inventory-status" className="space-y-1 pb-1">
       {continuityNotice || !continuityLoaded ? (
         <div className="mx-3 mt-1 mb-2 space-y-2 rounded-xl border border-chat-border bg-chat-surface-raised/60 px-3.5 py-2.5">
@@ -8153,14 +8156,14 @@ export const RemoteHostConnection: React.FC<{
           ) : null}
         </div>
       ) : null}
-      {accountInventoryLoading && accountInventoryRead !== "stalled" ? (
+      {accountInventoryBlocking && accountInventoryRead !== "stalled" ? (
         <div role="status" aria-label="Loading worktrees" className="space-y-1.5 px-2 py-1">
           {[0, 1, 2].map((row) => (
             <div key={row} aria-hidden="true" className="h-11 rounded-lg bg-chat-surface-raised animate-pulse motion-reduce:animate-none" />
           ))}
         </div>
       ) : null}
-      {accountInventoryLoading && accountInventoryRead === "stalled" ? (
+      {accountInventoryBlocking && accountInventoryRead === "stalled" ? (
         <div data-testid="remote-account-inventory-stalled" className="space-y-1 px-2 py-1 text-sm text-chat-foreground">
           <p role="status">Loading worktrees from your computers is taking longer than expected.</p>
           <div className="flex flex-wrap gap-2">

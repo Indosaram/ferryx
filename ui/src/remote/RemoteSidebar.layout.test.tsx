@@ -424,7 +424,9 @@ describe("remote sidebar on a phone", () => {
     fireEvent.click(footer);
     expect(onSelect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ node: model.projects[0]!.worktrees[0] }));
 
-    fireEvent.click(screen.getByTestId("remote-sidebar-worktree-new-chat"));
+    // The project heading's pencil already starts chats in this worktree, so its row adds none.
+    expect(screen.queryByTestId("remote-sidebar-worktree-new-chat")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "New chat in ferryx" }));
     expect(onNewChat).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ node: model.projects[0]!.worktrees[0] }));
   });
 
@@ -432,18 +434,20 @@ describe("remote sidebar on a phone", () => {
     const model = sidebarModelFixture([
       { workspaceId: "ws-ferryx", slug: null, label: "ferryx", projectLabel: "ferryx" },
       { workspaceId: "ws-ferryx", slug: "feat", label: "feat", projectLabel: "ferryx" },
+      { workspaceId: "ws-ferryx", slug: "fix", label: "fix", projectLabel: "ferryx" },
     ]);
-    const [root, feat] = model.projects[0]!.worktrees;
+    const [root, feat, fix] = model.projects[0]!.worktrees;
     root!.stale = true;
     const onNewChat = vi.fn();
     render(<RemoteSidebar sections={[{ ...section("this-mac", "ok", true), model }]} density="touch" groupedTouch
       pending={null} onSelect={() => undefined} onNewChat={onNewChat} view="worktrees" />);
 
     const rowPencils = screen.getAllByTestId("remote-sidebar-worktree-new-chat");
-    expect(rowPencils.map((el) => el.getAttribute("aria-label"))).toEqual(["New chat in feat"]);
+    // feat is the project pencil's target, so only fix carries its own row pencil.
+    expect(rowPencils.map((el) => el.getAttribute("aria-label"))).toEqual(["New chat in fix"]);
     fireEvent.click(screen.getByRole("button", { name: "New chat in ferryx" }));
     fireEvent.click(rowPencils[0]!);
-    expect(onNewChat.mock.calls.map(([target]) => target.node)).toEqual([feat, feat]);
+    expect(onNewChat.mock.calls.map(([target]) => target.node)).toEqual([feat, fix]);
   });
 
   it("lists a failed computer whose cached list has no projects under Offline with its error and Retry", () => {
