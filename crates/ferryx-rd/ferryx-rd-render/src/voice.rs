@@ -287,7 +287,11 @@ mod tests {
     /// from taking credit for the echo canceller's work.
     fn host_audio(seconds: f32) -> Vec<f32> {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let voice = scale_to_rms(voiced(seconds, (0.0, seconds), 220.0, 3.0), 0..at(seconds), 0.1);
+        let voice = scale_to_rms(
+            voiced(seconds, (0.0, seconds), 220.0, 3.0),
+            0..at(seconds),
+            0.1,
+        );
         let signal = voice.iter().map(|v| v + 0.017 * rng.next()).collect();
         scale_to_rms(signal, 0..at(seconds), 0.1)
     }
@@ -498,7 +502,10 @@ mod tests {
         let room = run(voice_config(), 5.0, DEVICE_48K, false, Some((0.0, 2.0)));
         room.report("double talk then echo only");
         let erle = room.erle_db(3.0, 5.0);
-        assert!(erle >= 30.0, "echo reduced by only {erle:.1} dB once the talker stopped");
+        assert!(
+            erle >= 30.0,
+            "echo reduced by only {erle:.1} dB once the talker stopped"
+        );
         let residual = level_db(&room.output, 3.0, 5.0);
         assert!(residual <= -45.0, "residual echo at {residual:.1} dBFS");
     }
@@ -508,7 +515,10 @@ mod tests {
         let room = run(voice_config(), 2.0, DEVICE_48K, false, None);
         room.report("echo only from mic-on");
         let erle = room.erle_db(0.5, 2.0);
-        assert!(erle >= 30.0, "echo reduced by only {erle:.1} dB after mic-on");
+        assert!(
+            erle >= 30.0,
+            "echo reduced by only {erle:.1} dB after mic-on"
+        );
     }
 
     #[test]
@@ -528,11 +538,17 @@ mod tests {
         let room = run(voice_config(), 3.0, Some(44_100), false, None);
         room.report("44.1 kHz output");
         let erle = room.erle_db(2.0, 3.0);
-        assert!(erle >= 30.0, "echo reduced by only {erle:.1} dB at 44.1 kHz");
+        assert!(
+            erle >= 30.0,
+            "echo reduced by only {erle:.1} dB at 44.1 kHz"
+        );
         let stats = room.voice.stats();
         assert_eq!(stats.playback_streams, 1);
         assert!(stats.echo_delay_ms.is_some(), "{stats:?}");
-        assert_eq!(stats.echo_return_loss_enhancement_db, None, "AEC3 reports ERLE every 10 s");
+        assert_eq!(
+            stats.echo_return_loss_enhancement_db, None,
+            "AEC3 reports ERLE every 10 s"
+        );
     }
 
     #[test]
@@ -544,7 +560,10 @@ mod tests {
         assert_eq!(stats.capture_frames, 500);
         assert!(stats.reference_frames >= 499, "{stats:?}");
         let drop = baseline.talker_db() - room.talker_db();
-        assert!(drop < 3.0, "AEC lowered the talker by {drop:.1} dB with silent playback");
+        assert!(
+            drop < 3.0,
+            "AEC lowered the talker by {drop:.1} dB with silent playback"
+        );
     }
 
     #[test]
@@ -555,9 +574,15 @@ mod tests {
         let stats = room.voice.stats();
         assert_eq!(stats.capture_frames, 500);
         assert_eq!((stats.reference_frames, stats.playback_streams), (0, 0));
-        assert_eq!((stats.echo_delay_ms, stats.echo_return_loss_enhancement_db), (None, None));
+        assert_eq!(
+            (stats.echo_delay_ms, stats.echo_return_loss_enhancement_db),
+            (None, None)
+        );
         let drop = baseline.talker_db() - room.talker_db();
-        assert!(drop < 3.0, "AEC lowered the talker by {drop:.1} dB without a reference");
+        assert!(
+            drop < 3.0,
+            "AEC lowered the talker by {drop:.1} dB without a reference"
+        );
     }
 
     #[test]
@@ -597,13 +622,19 @@ mod tests {
             renderer.render(&mut [0.0; 960]);
         }
         voice.process(&mut frame).unwrap();
+        let at_gap = voice.stats();
+        assert_eq!(at_gap.reference_gaps, 1, "{at_gap:?}");
+        assert!(at_gap.reference_dropped_samples > 0);
         renderer.render(&mut [0.0; 960]);
         voice.process(&mut frame).unwrap();
         let stats = voice.stats();
-        assert_eq!(stats.reference_gaps, 1, "{stats:?}");
-        assert!(stats.reference_dropped_samples > 0);
+        assert_eq!(stats.reference_gaps, 1, "no second gap without new drops");
         assert_eq!(stats.capture_frames, 3);
-        assert_eq!(stats.reference_frames, 2, "one frame before the gap, one after");
+        assert_eq!(
+            stats.reference_frames,
+            at_gap.reference_frames + 1,
+            "the reference resumes with what played after the gap"
+        );
     }
 
     #[test]
