@@ -4286,6 +4286,12 @@ export const RemoteHostConnection: React.FC<{
       ...(target.attachOnly ? { attachOnly: true } : {}),
       ...(target.preferTerminal ? { preferTerminal: true } : {}),
     }, Boolean(target.createTerminal), target.continuitySource ?? "explicit", target.continuityPublication).then((confirmed) => {
+      // A refused switch beside an open session keeps that session and says why above it. The
+      // phone opens from its own screen, where the refusal offers Try again instead.
+      if (!confirmed && desktopSidebar && target.continuitySource === "explicit" &&
+        generation === accountSelectionGenerationRef.current && modelRef.current.context.activeTerminal) {
+        setInitialAccountTarget(null);
+      }
       if (target.continuitySource !== "restore" || generation !== accountSelectionGenerationRef.current ||
         account !== accountSessionTokenRef.current) return;
       restoreAttemptInFlightRef.current = false;
@@ -4302,7 +4308,7 @@ export const RemoteHostConnection: React.FC<{
         setContinuityNotice(null);
       }
     });
-  }, [token, activeTunnelConnection, initialAccountTarget, selectContext, initialRetry, releaseExactContinuityRestore]);
+  }, [token, activeTunnelConnection, desktopSidebar, initialAccountTarget, selectContext, initialRetry, releaseExactContinuityRestore]);
 
   /* Always-follow (account route): the machine's published desktop focus is the view.
      After a connection is established and whenever the desktop publishes a focus change,
