@@ -21,7 +21,7 @@ const MACOS_INSTALL_SCRIPT: &str = "drivers/macos/install.sh";
 #[cfg(any(target_os = "macos", test))]
 const MACOS_UNINSTALL_SCRIPT: &str = "drivers/macos/uninstall.sh";
 #[cfg(any(target_os = "windows", test))]
-const WINDOWS_INF: &str = "drivers/windows/ferryxmic.inf";
+const WINDOWS_INF: &str = "drivers/windows/FerryxMic.inf";
 
 /// Shown instead of the installer on a Microsoft Store (MSIX) install, which cannot install
 /// kernel drivers.

@@ -35,6 +35,9 @@ impl VirtualMicSink for UnsupportedSink {
 /// Creates this host's virtual microphone. A sink that could not be created
 /// reports why through [`VirtualMicSink::state`].
 pub fn open_virtual_mic() -> Box<dyn VirtualMicSink> {
+    if probe_virtual_mic() == MicSinkState::Unsupported {
+        return Box::new(UnsupportedSink);
+    }
     #[cfg(target_os = "linux")]
     {
         Box::new(crate::virtual_mic_linux::PipeWireMicSink::open())
@@ -55,6 +58,20 @@ pub fn open_virtual_mic() -> Box<dyn VirtualMicSink> {
 
 /// Whether [`open_virtual_mic`] can succeed here, without creating a device.
 pub fn probe_virtual_mic() -> MicSinkState {
+    reported_sink_state(probe_os_sink(), cfg!(ferryx_mic_driver_packaged))
+}
+
+/// A missing driver that this build cannot install reads as unsupported, so
+/// guests and settings are not told to install something that does not exist.
+/// A driver installed some other way (the standalone installer) still counts.
+fn reported_sink_state(probed: MicSinkState, packaged: bool) -> MicSinkState {
+    match probed {
+        MicSinkState::NotInstalled if !packaged => MicSinkState::Unsupported,
+        state => state,
+    }
+}
+
+fn probe_os_sink() -> MicSinkState {
     #[cfg(target_os = "linux")]
     {
         crate::virtual_mic_linux::probe()
@@ -242,7 +259,26 @@ impl std::error::Error for MicInstallError {}
 
 #[cfg(test)]
 mod tests {
-    use super::MicInstallError;
+    use super::{reported_sink_state, MicInstallError, MicSinkState};
+
+    #[test]
+    fn mic_without_a_bundled_driver_is_unsupported_until_one_is_installed() {
+        assert_eq!(
+            reported_sink_state(MicSinkState::NotInstalled, false),
+            MicSinkState::Unsupported
+        );
+        assert_eq!(
+            reported_sink_state(MicSinkState::NotInstalled, true),
+            MicSinkState::NotInstalled
+        );
+        for installed in [
+            MicSinkState::Ready,
+            MicSinkState::NeedsUpdate,
+            MicSinkState::Failed,
+        ] {
+            assert_eq!(reported_sink_state(installed, false), installed);
+        }
+    }
 
     #[test]
     fn mic_install_errors_survive_the_exit_status_round_trip() {

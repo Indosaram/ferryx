@@ -58,19 +58,19 @@ const MIC_INSTALL: MicDriverStep = {
   action: "install",
   label: "Install",
   title: "Install Ferryx Microphone?",
-  confirm: "Installing briefly restarts macOS audio. Sound playing on this Mac stops for a moment.",
+  confirm: "Installing needs administrator approval and may briefly interrupt sound on this machine.",
 };
 const MIC_UPDATE: MicDriverStep = {
   action: "install",
   label: "Update",
   title: "Update Ferryx Microphone?",
-  confirm: "Updating briefly restarts macOS audio. Sound playing on this Mac stops for a moment.",
+  confirm: "Updating needs administrator approval and may briefly interrupt sound on this machine.",
 };
 const MIC_UNINSTALL: MicDriverStep = {
   action: "uninstall",
   label: "Uninstall",
   title: "Remove Ferryx Microphone?",
-  confirm: "Removing briefly restarts macOS audio. Sound playing on this Mac stops for a moment.",
+  confirm: "Removing needs administrator approval and may briefly interrupt sound on this machine.",
 };
 
 /** Which installer buttons the microphone state offers: one primary step and an optional removal. */
@@ -464,7 +464,7 @@ type MicDriverError = { code: string; message: string };
 
 /**
  * Host settings' virtual microphone: who is talking into it, its install state, and the one-step
- * installer. On macOS every driver change restarts the system audio, so it asks first.
+ * installer. On macOS every driver change asks first, since it interrupts system audio.
  */
 function RemoteDesktopHostMicrophone({
   mic,

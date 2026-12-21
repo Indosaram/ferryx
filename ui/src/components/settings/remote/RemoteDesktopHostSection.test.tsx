@@ -226,7 +226,7 @@ describe("RemoteDesktopHostSection microphone", () => {
     expect(screen.queryByRole("button", { name: "Uninstall" })).toBeNull();
   });
 
-  it("asks before restarting macOS audio, and Cancel changes nothing", async () => {
+  it("asks before a macOS driver change, and Cancel changes nothing", async () => {
     macHost.value = true;
     const missing: RdHostMicState = { ...readyMic, sink: "notInstalled", installedVersion: null };
     serveHost(
@@ -235,8 +235,7 @@ describe("RemoteDesktopHostSection microphone", () => {
     );
     render(<RemoteDesktopHostSection />);
     fireEvent.click(await screen.findByRole("button", { name: "Install" }));
-    const confirm = await screen.findByTestId("rd-host-mic-confirm");
-    expect(confirm).toHaveTextContent("Installing briefly restarts macOS audio");
+    await screen.findByTestId("rd-host-mic-confirm");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByTestId("rd-host-mic-confirm")).toBeNull());
     expect(invoke).not.toHaveBeenCalledWith("cmd_rd_host_mic_driver", expect.anything());

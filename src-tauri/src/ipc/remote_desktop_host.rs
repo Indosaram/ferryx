@@ -144,14 +144,14 @@ pub async fn cmd_rd_host_mic_driver<R: Runtime>(
         crate::ipc::run_blocking(move || Ok(mic_installer::run(action, &blocking_resources)))
             .await?;
     // Probe again even after a failure: an update can fail after the old driver went away.
-    let state = state_from(
-        daemon
-            .send_request(DaemonRequest::RemoteDesktopHostMicRefresh)
-            .await?,
-    )?;
+    let refreshed = daemon
+        .send_request(DaemonRequest::RemoteDesktopHostMicRefresh)
+        .await;
+    // The installer's typed failure outranks a failed re-probe.
     outcome.map_err(|error| {
         IpcError::new(IpcErrorCode::Custom(error.code().into()), error.to_string())
     })?;
+    let state = state_from(refreshed?)?;
     Ok(with_gui_mic(state, true, Some(&resources)))
 }
 
