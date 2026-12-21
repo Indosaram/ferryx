@@ -23,9 +23,16 @@ The script header is the full reference: samplers per platform, exit codes, the 
 caveat.
 
 Every process runs in one private temp root. Per role the run records `cpuPctAvg`,
-`cpuSecPerMiBOut` (busy/gui), `threadsMax`, `footprintMiBP50/Max` (macOS `phys_footprint`, Linux
-smaps_rollup Pss, Windows private bytes), `wakeupsPerSec` (context switches) and `childForks`,
-in `<out>/result.json` and `<out>/summary.md`. `childWatch.<role>.reapedChildCpuTicks` (Linux)
+`cpuSecPerMiBOut` (busy/gui), `threadsMax`, `footprintMiBP50/Max`, `wakeupsPerSec` (context
+switches) and `childForks`, in `<out>/result.json` and `<out>/summary.md`. The footprint is the
+private memory the process holds in RAM: macOS `phys_footprint`, Linux smaps_rollup Pss, Windows
+private working set (`PrivateWorkingSetSize`, Windows 10/11 22H2 with the September 2023 update
+or later). `result.params.footprintSource` names it (`phys_footprint`, `pss`,
+`privateWorkingSet`). Windows runs also record the commit charge (`PrivateMemorySize64`) as
+`commitMiBP50/Max`, reported only: libghostty-vt returns scrollback pages there with
+`DiscardVirtualMemory`, which frees the pages but keeps them committed, so the commit charge does
+not move when memory is returned. Windows results recorded before `footprintSource` measured the
+commit charge, and `--compare` refuses them as incomparable. `childWatch.<role>.reapedChildCpuTicks` (Linux)
 is the CPU the role's exited children used; the per-role CPU numbers do not include it.
 
 Exit codes: 0 pass, 1 regression or failed gate, 2 usage/guard/incomparable baseline, 3 a
@@ -93,7 +100,7 @@ comparable with each other.
 ### Daemon, busy 50 sessions (Linux)
 
 Release `ferryx-cli --no-default-features`, `perf-gate busy --sessions 50 --minutes 3`,
-12288 B/tick, keeper off, host `bb0cbcf0d1d3` (Linux relay, 16 cores), 2 rounds per build.
+12288 B/tick, keeper off, on a 16-core `linux-x64` relay host, 2 rounds per build.
 Each run streamed 111,681,000 B with 0 gaps.
 
 | Build | daemon cpuSecPerMiBOut | reaped child CPU | daemon + children CPU/MiB |
@@ -125,8 +132,8 @@ CPU/MiB fell by 3.5%, threads by about 70% and wakeups by about 30%. The footpri
 
 ### Keeper and daemon footprint, busy 50 sessions (macOS)
 
-Debug builds, `perf-gate busy --keeper on --sessions 50 --minutes 10`, host maho-mac (macOS
-arm64). The baseline is the committed
+Debug builds, `perf-gate busy --keeper on --sessions 50 --minutes 10`, on a `darwin-arm64`
+host. The baseline is the committed
 `.omo/evidence/cpu-mem-efficiency-overhaul-20261209/baseline/darwin-busy-keeper-on.json` (`229fbc47a`); the head is
 todo 21 (`d72906cfb` + `97ce15401`).
 
@@ -155,7 +162,7 @@ on the daemon runtime.
 ### Batch B3 (todos 18, 23, 27)
 
 Landed on main in `bfc56016c` (merges `c162f44c1`, `3d469cc4e`, `1d1ed7206`). Busy 50 x 3 min
-release A/B on `bb0cbcf0d1d3`, merged head `4f2de69f8` vs main `4a1a7613d`, 2 rounds each: daemon
+release A/B on the same `linux-x64` relay host, merged head `4f2de69f8` vs main `4a1a7613d`, 2 rounds each: daemon
 cpuSecPerMiBOut 0.170 vs 0.249 (-31.7%), threadsMax 16-18 both, footprint p50 252.7 vs 252.4 MiB,
 wakeups/s 544 vs 540.
 
@@ -175,14 +182,14 @@ wakeups/s 544 vs 540.
   stream frame computed from its screen mirror on each agent-observer reading, and older clients
   skip it. Measured: the daemon emitted the Blocked frame 317 ms after the screen changed
   (target < 500 ms). GUI CPU in `perf-gate gui --sessions 12 --minutes 5` showed no measurable
-  change (5.03 -> 5.12% on nirvana-build, 5.68 -> 5.32% on omarchy).
+  change (5.03 -> 5.12% on one `linux-x64` host, 5.68 -> 5.32% on another).
 
 ### Reference-chat screen reads (Linux)
 
 100 consecutive reads of a 120x40 pane with 334,920 B of retained history, through the in-process
 `ReferenceScreenCache::read` path over a real `TerminalOutputHub`, process CPU from
-`/proc/self/stat`, host `bb0cbcf0d1d3`, todo 25 head `0b7b15f0c`: **0.08 s** cached vs
-**0.89 s** uncached (on `nirvana-build`: 0.13 s vs 1.28 s). It was not measured against a live
+`/proc/self/stat`, on the `linux-x64` relay host, todo 25 head `0b7b15f0c`: **0.08 s** cached vs
+**0.89 s** uncached (on another `linux-x64` host: 0.13 s vs 1.28 s). It was not measured against a live
 daemon over HTTP.
 
 ### Wave 2 (cpu-mem-optimization-wave2-20261220)
@@ -326,6 +333,219 @@ All five wave-2 GUI gates passed, including the two hidden-tab-load gates:
   and the run had none: it was in the non-interactive SSH Session 0.
 - The skipped perf test is the Linux-only `/proc` WebView sampling test.
 
+#### Wave 2 on macOS (`darwin-arm64`)
+
+Plan task 18 repeated the Wave 2 before/after runs on one `darwin-arm64` host with `release`
+builds. The raw `result.json` artifacts are kept with the plan's evidence outside this
+repository.
+
+- Before: base `6636411093b0b8a48c4fa5967523d5c2921f7bdb`.
+- After: Wave 2 head `7ad49f8862da8313e64fd57b179132c7b63d0d29`, which also supplied the
+  harness for both sides.
+- The footprint is `phys_footprint`.
+- The first after run of each scenario used `--compare <before result.json> --gates wave2`.
+
+**Daemon, idle:** 20 sessions, 3 minutes, keeper off, `--settle-s 30`.
+
+| Metric | before (`663641109`) | after (`7ad49f886`) |
+|---|---|---|
+| cpuPctAvg | 0.0167 | 0.0167 |
+| footprintMiBP50 | 39 | 39 |
+| footprintMiBMax | 39 | 39 |
+| wakeupsPerSec | 3.899 | 3.787 |
+| threadsMax | 9 | 9 |
+| childForks | 0 | 0 |
+| verdict | pass (exit 0) | pass (exit 0) |
+
+All five wave-2 idle gates passed.
+
+**Daemon, busy:** 50 sessions, 3 minutes, 12288 B/tick, keeper off, `--settle-s 30`.
+
+| Metric | before (`663641109`) | after (`7ad49f886`) |
+|---|---|---|
+| footprintMiBP50 | 284 | 194 (68.31% of baseline, -31.69%) |
+| footprintMiBMax | 386 | 259 |
+| cpuPctAvg | 6.0666 | 6.2389 |
+| cpuSecPerMiBOut | 0.102958 | 0.105876 |
+| wakeupsPerSec | 1787.441 | 1793.771 |
+| threadsMax | 10 | 10 |
+| childForks | 0 | 0 |
+| outBytes | 111215163 | 111219480 |
+| verdict | pass (exit 0) | pass (exit 0) |
+
+All three wave-2 busy gates passed.
+
+**GUI:** 12 sessions, 3 minutes, `--settle-s 30`, with the same flags as the Linux GUI run:
+`--gui-cycle-tabs --gui-hibernate-delay-s 30 --gui-hidden-settle-s 45 --gui-shown-output-lines 500
+--gui-show-check`. There were three pairs. Pairs 1 and 2 ran before then after, and the after run
+used `--compare`. Pair 3 ran after then before, with no `--compare`.
+
+| Role | Metric | before 1 | after 1 | before 2 | after 2 | after 3 | before 3 |
+|---|---|---|---|---|---|---|---|
+| - | hibernatedCount | `null` | 11 | `null` | 11 | 11 | `null` |
+| - | initialDesktopChunkBytes | 507885 | 365894 | 507885 | 365894 | 365894 | 507885 |
+| `gui` | footprintMiBP50 | 98 | 104 | 100 | 104 | 103 | 98 |
+| `gui` | cpuPctAvg | 4.3387 | 4.1722 | 4.411 | 4.2666 | 4.3222 | 4.1443 |
+| `gui` | wakeupsPerSec | 1046.564 | 1057.039 | 1061.685 | 1052.989 | 1053.028 | 1048.19 |
+| `daemon` | footprintMiBP50 | 49 | 48 | 49 | 46 | 48 | 47 |
+| `daemon` | cpuPctAvg | 2.0278 | 1.9667 | 2.0167 | 2.0333 | 2.0555 | 1.95 |
+| `webview` | platformUnsupported | `macos-xpc` | `macos-xpc` | `macos-xpc` | `macos-xpc` | `macos-xpc` | `macos-xpc` |
+| - | exit | 0 | 1 | 0 | 0 | 0 | 0 |
+
+- **Gates:** all three wave-2 GUI gates passed in both compared after runs. The gates are
+  `hibernatedCount` 11, the `webview` role exempt as `macos-xpc`, and
+  `initialDesktopChunkBytes` 365894 vs 507885 (-27.96%).
+- **Show-check:** `--gui-show-check` passed in all six runs. Line `0000001` was found once at
+  row 6, and line `0000500` once at row 505.
+- **Pair 1 exit 1:** the generic 5% `--compare` flagged `gui` footprintMiBP50 98 -> 104
+  (+6.12%) and footprintMiBMax. In pair 2 the same metric went 100 -> 104 (+4.0%), and the run
+  exited 0.
+- **`gui` footprint:** across the three pairs the role held 4 to 6 MiB more after.
+  This workload leaves the hidden panes idle (`bytesPerTick` 0, 500 lines), so hibernation has
+  little to release. The Linux run of the same workload moved 219.5 -> 223.35 MiB.
+
+**`--lib` parity:** the full `cargo test --manifest-path src-tauri/Cargo.toml --lib` run on the
+head gave 10360 passed, 12 failed and 25 ignored. The 12 failures were rerun with `--exact` on
+base and head:
+
+- 11 failed on both builds.
+- `daemon::session_service::machine_tests::a_spawn_beside_a_routing_keeper_is_daemon_owned_and_survives_a_handover`
+  passed on both.
+- No test that passes on base fails on head, so Wave 2 has 0 regressions here.
+- The 11 shared failures are environment failures, not Wave 2 changes. For example, the
+  `daemon::keeper_adopt` tests find no built `ferryx-ptykeeper` binary, and
+  `remote::api_catalog::tests::router_and_catalog_mount_the_same_routes` fails.
+
+#### Wave 2 on Windows (`win32-x64`)
+
+Plan task 18 ran on one `win32-x64` host with `release` builds. The raw `result.json` artifacts
+are kept with the plan's evidence outside this repository.
+
+- Before: base `6636411093b0b8a48c4fa5967523d5c2921f7bdb`.
+- After, idle: Wave 2 head `7ad49f8862da8313e64fd57b179132c7b63d0d29`, which also supplied the
+  harness.
+- After, busy and GUI: binaries from `c0a07743c7d3e7bb05e9c44e17dfa6d5a106d741`. That is the
+  Wave 2 head plus the `SET_WORKTREES` fix below, with no Rust change. The harness was
+  `7ccfabd6eefd3186cf74456ea8c3f8245f6234d0`, which changes only `scripts/perf` on top of
+  `c0a07743c`. The repeat GUI runs record `7ccfabd6e` as their `gitSha`.
+- The busy and GUI runs measure the private working set (`footprintSource:
+  privateWorkingSet`). The idle runs predate that change, so both of their sides recorded the
+  commit charge (`PrivateMemorySize64`).
+- The GUI ran in the interactive console session. WebView2 cannot create a window from the
+  non-interactive SSH session (Session 0).
+
+**Daemon, idle:** 20 sessions, 3 minutes, keeper off, `--settle-s 30`. The footprint below is
+the commit charge.
+
+| Metric | before (`663641109`) | after (`7ad49f886`) |
+|---|---|---|
+| cpuPctAvg | 0.0349 | 0 |
+| footprintMiBP50 | 84.58 | 83.63 |
+| footprintMiBMax | 84.73 | 83.81 |
+| wakeupsPerSec | 10.159 | 10.075 |
+| threadsMax | 35 | 36 |
+| childForks | 0 | 0 |
+| verdict | pass (exit 0) | pass (exit 0) |
+
+All five wave-2 idle gates passed.
+
+**Daemon, busy:** 50 sessions, 3 minutes, 12288 B/tick, keeper off, `--settle-s 30`, in ABBA
+order. Run "after 1" used `--compare <before 1> --gates wave2`. The last column is the head
+build with `FERRYX_RETAINED_COMPRESSION=0`, compared with "before 2" under `--gates none`.
+
+| Metric | before 1 (`663641109`) | after 1 (`c0a07743c`) | after 2 (`c0a07743c`) | before 2 (`663641109`) | after, compression off |
+|---|---|---|---|---|---|
+| footprintMiBP50 | 240.75 | 168.70 (70.07% of before 1, -29.93%) | 168.82 (-30.02% vs before 2) | 241.24 | 209.09 |
+| footprintMiBMax | 276.89 | 207.01 | 204.29 | 275.11 | 257.07 |
+| commitMiBP50 (reported only) | 294.22 | 264.37 | 265.53 | 295.67 | 312.02 |
+| cpuPctAvg | 13.1364 | 13.2461 | 13.1409 | 13.9835 | 13.8937 |
+| cpuSecPerMiBOut | 0.197739 | 0.199801 | 0.19878 | 0.211275 | 0.208139 |
+| wakeupsPerSec | 7197.239 | 7134.002 | 7140.238 | 7100.022 | 7202.367 |
+| threadsMax | 64 | 63 | 62 | 64 | 64 |
+| childForks | 0 | 0 | 0 | 0 | 0 |
+| outBytes | 123539278 | 123740100 | 123387151 | 123534388 | 123742361 |
+| exit | 0 | 0 | 0 | 0 | 0 |
+
+- All three wave-2 busy gates passed on "after 1".
+- With compression off, the same head build held 209.09 MiB. LZ4 compression of retained history
+  therefore accounts for about 40 MiB of the drop. The other Wave 2 changes account for the
+  remaining 32 MiB.
+- The commit charge falls much less than the private working set, because discarded scrollback
+  pages stay committed.
+
+**GUI:** 12 sessions, 3 minutes, `--settle-s 30`, with the Linux GUI flags
+(`--gui-cycle-tabs --gui-hibernate-delay-s 30 --gui-hidden-settle-s 45 --gui-shown-output-lines
+500 --gui-show-check`). "before 1" and "before 2" ran without `--compare`. "after 1" was
+compared with "before 1"; "after 2" and "after, no hibernation" with "before 2"; and
+"before 3" with "after 2". The "after, no hibernation" column is the head build with `--gui-hibernate-delay-s 0`.
+
+| Role | Metric | before 1 | after 1 | before 2 | after 2 | after, no hibernation | before 3 |
+|---|---|---|---|---|---|---|---|
+| - | hibernatedCount | `null` | 11 | `null` | 11 | 0 | `null` |
+| - | initialDesktopChunkBytes | 507891 | 365894 | 507891 | 365894 | 365894 | 507891 |
+| `gui` | footprintMiBP50 | 85.48 | 78.74 (-7.88%) | 79.84 | 73.95 (-7.38%) | 80.25 | 80.02 |
+| `gui` | cpuPctAvg | 2.6042 | 2.6128 | 2.5521 | 2.3871 | 2.2309 | 2.3524 |
+| `gui` | wakeupsPerSec | 1965.717 | 1909.597 | 1875.542 | 1912.479 | 1852.451 | 2196.833 |
+| `webview` | processCount | 6 | 6 | 6 | 6 | 6 | 6 |
+| `webview` | footprintMiBP50 | 102.91 | 91.62 | 88.00 | 97.31 | 86.53 | 100.56 |
+| `webview` | rssBytes | 417607680 | 419172352 | 419393536 | 417091584 | 419184640 | 418000896 |
+| `webview` | cpuPctAvg | 0.3299 | 0.3906 | 0.2778 | 0.3299 | 0.4253 | 0.3993 |
+| `daemon` | footprintMiBP50 | 13.95 | 12.01 | 9.89 | 11.23 | 11.94 | 11.87 |
+| `daemon` | cpuPctAvg | 0.9462 | 1.441 | 1.4149 | 0.9809 | 2.0226 | 2.4392 |
+| - | exit | 0 | 1 | 0 | 1 | 1 | 1 |
+
+- **Gates:** all three wave-2 GUI gates passed in both after runs. The gates are
+  `hibernatedCount` 11, the `webview` role measured (6 processes), and
+  `initialDesktopChunkBytes` 365894 vs 507891.
+- **Show-check:** `--gui-show-check` passed in all six runs. Line `0000001` was found once at
+  row 4 on base and row 3 on head. Line `0000500` was found once at row 503 on base and row 502
+  on head; the run without hibernation found them at rows 4 and 503.
+- **`gui` footprint:** the role is lower with hibernation in both pairs. With hibernation off,
+  the head build sits at the base level: 80.25 MiB, against 80.02 MiB on the base repeat.
+- **`webview` footprint:** it ranges from 86.53 to 102.91 MiB across runs. It fell in pair 1 and
+  rose in pair 2, so it shows no Wave 2 effect either way.
+- **Why the compared runs exit 1:** the exits come from the generic 5% `--compare` on CPU values
+  around 1 to 2% and on footprints around 10 MiB.
+- **CPU noise between identical builds:** the three base runs gave daemon `cpuPctAvg` 0.9462,
+  1.4149 and 2.4392, and `webview` `cpuPctAvg` 0.3299, 0.2778 and 0.3993. Base vs base
+  ("before 3" against "before 2") moved daemon CPU by +72.4% and `webview` CPU by +43.7%.
+  "before 3", compared against the head run "after 2", was flagged at +148.67% daemon CPU.
+- **Without `--gui-cycle-tabs`:** a 12 x 1 min GUI run on `c0a07743c` exited 0 with
+  `webview` `processCount` 6.
+
+Fixes that the Windows runs surfaced, all on the integration branch:
+
+- **`SET_WORKTREES` path spelling** (`ui/src/state/workspaceStore.ts`):
+  - A Windows root that the backend registers comes back canonicalized with the `\\?\` prefix.
+    A restored `session_state` names the same directory as `C:\...`.
+  - `SET_WORKTREES` kept the sessions, but it left `activeWorktreePath` in the old spelling.
+    Exact lookups then failed, the restored panes unmounted, and activating a tab mounted nothing.
+  - The base UI without the fix exited 4 with `GUI_TAB_NOT_ATTACHED` on `perf-tab-0`. The GUI
+    before runs therefore used the base binary with the base UI plus only this fix.
+  - The active path, the parked layout keys and the unread rows now take the listing's spelling.
+- **Private working set:** the Windows footprint is now `PrivateWorkingSetSize`.
+  - The `DllImport` quotes in the PowerShell probe are escaped.
+  - The GUI no longer inherits half of the QA environment.
+- **Teardown pid reuse:**
+  - An orphan keeps its dead parent's pid as its ppid, and Windows reuses pids. System processes
+    could therefore look like descendants of a run root.
+  - `taskkill /T` then killed one of them and crashed the host (`CRITICAL_PROCESS_DIED`).
+  - `descendantsOf` now drops a row created before its parent. The teardown kills exactly the
+    checked snapshot by pid and never uses `/T`.
+
+**`--lib` parity:** the full `cargo test --manifest-path src-tauri/Cargo.toml --lib` run on the
+head `7ad49f886` gave 9096 passed, 29 failed and 27 ignored. The 29 failures were rerun with
+`--exact`:
+
+- Base: 27 failed and 2 passed.
+- Head: 26 failed and 3 passed.
+- Every head failure also fails on base, so Wave 2 has 0 regressions here.
+- On the fixed branch, the targeted `--lib` run gave 197 passed and 1 failed. The failure,
+  `worktree::manager::retirement_tests::submodule_checkout_retires_and_restores_by_hand`, also
+  fails on base.
+- `bun test` of the perf scripts gave 122 passed and 1 skipped.
+- `workspaceStore.test.tsx` passed 90/90, and `cargo fmt --all -- --check` was clean.
+
 #### The `--gates wave2` profile and GUI sampling
 
 - `--gates wave2` replaces the `is` success-criteria rows with `evaluateWave2Gates`
@@ -354,7 +574,7 @@ All five wave-2 GUI gates passed, including the two hidden-tab-load gates:
 - **`webview` role:** the GUI's WebView helpers, summed. Only descendants of the GUI process are
   counted:
   - Linux: `WebKitWebProcess` / `WebKitNetworkProcess` from `/proc`, with Pss and Rss.
-  - Windows: `msedgewebview2.exe`, with private bytes and working set.
+  - Windows: `msedgewebview2.exe`, with private working set and working set.
   - macOS: WKWebView helpers are XPC services that cannot be attributed to one GUI, so the role
     reports `platformUnsupported: "macos-xpc"`.
   - The `gui` role is the Tauri host process alone.

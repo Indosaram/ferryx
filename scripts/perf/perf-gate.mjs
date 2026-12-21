@@ -39,7 +39,12 @@
 //   cpu        macOS `ps -o time=`; Linux /proc/<pid>/stat utime+stime; Windows
 //              Get-Process TotalProcessorTime (persistent `powershell -NoProfile` loop).
 //   threads    macOS `ps -M` line count; Linux /proc/<pid>/stat num_threads; Windows .Threads.Count.
-//   footprint  macOS `footprint -p` phys_footprint; Linux smaps_rollup Pss; Windows PrivateMemorySize64.
+//   footprint  resident private memory: macOS `footprint -p` phys_footprint; Linux smaps_rollup Pss;
+//              Windows private working set (GetProcessMemoryInfo PrivateWorkingSetSize). Windows also
+//              records the commit charge (PrivateMemorySize64) as commitMiBP50/Max: it is not
+//              physical memory (DiscardVirtualMemory returns pages but keeps them committed), so it
+//              is reported and never compared. result.params.footprintSource names the source, and
+//              --compare refuses a baseline measured with another one.
 //   wakeups    context switches per second on every platform. macOS `top -l 0 -s 1 -pid <pid>
 //              -stats pid,idlew,csw` csw delta over top's own timestamps (idlew, package idle exits,
 //              reads 0 on a daemon with a 250 ms timer whenever the host is busy, so it is only kept
@@ -169,6 +174,7 @@ import {
 import {
   DEFAULT_MAX_REGRESS_PCT,
   EXIT,
+  FOOTPRINT_SOURCES,
   RESULT_SCHEMA_VERSION,
   SCENARIOS,
   WEBVIEW_PROCESS_NAMES,
@@ -195,6 +201,7 @@ import {
   parseWindowsProcessTable,
   renderSummary,
   requiredMetrics,
+  summarizeCommit,
   summarizeRole,
   summarizeWebview,
   sumThreadContextSwitches,
@@ -389,9 +396,25 @@ export function parseGateArgs(argv, env = process.env) {
   return options;
 }
 
-/** The GUI child's environment: the isolated env plus the hibernation delay when one was given. */
+/**
+ * The GUI child's environment: the isolated env plus the hibernation delay when one was given.
+ * Without the private QA channel (no FERRYX_QA_BARRIER_DIR, i.e. no --gui-cycle-tabs) the GUI must
+ * not see the daemon's FERRYX_QA_RUN_ID either: lib.rs refuses a QA launch that names only one of
+ * the two. TMP/TEMP follow TMPDIR because Rust's temp_dir on Windows (GetTempPath2) reads TMP, then
+ * TEMP, so the GUI's switch-debug log lands in the run's own tmp dir there too.
+ */
 export function guiChildEnv(childEnv, { guiHibernateDelayS = null } = {}) {
-  return guiHibernateDelayS === null ? childEnv : { ...childEnv, [HIBERNATE_DELAY_ENV]: String(guiHibernateDelayS) };
+  const env = { ...childEnv };
+  if (childEnv.TMPDIR) {
+    env.TMP = childEnv.TMPDIR;
+    env.TEMP = childEnv.TMPDIR;
+  }
+  if (!env.FERRYX_QA_BARRIER_DIR) {
+    delete env.FERRYX_QA_RUN_ID;
+    delete env.FERRYX_QA_OPERATION_ID;
+  }
+  if (guiHibernateDelayS !== null) env[HIBERNATE_DELAY_ENV] = String(guiHibernateDelayS);
+  return env;
 }
 
 /** `src` of every `<script type="module" src=...>` in a built index.html: the desktop entry chunk(s). */
@@ -480,14 +503,30 @@ function startStream(argv, onText, env = process.env) {
   };
 }
 
-/** The persistent Windows sampler: one cpu/threads/private-bytes sample of every pid per second. */
+/**
+ * Defines `$fxPws`: a process's private working set in bytes (PROCESS_MEMORY_COUNTERS_EX2
+ * PrivateWorkingSetSize, Windows 10 22H2 / 11 22H2 with the September 2023 update), or $null when
+ * the call is unavailable or fails. This is the Windows counterpart of Linux Pss and macOS
+ * phys_footprint: the pages the process holds in RAM, which DiscardVirtualMemory lowers.
+ * PrivateMemorySize64 is the commit charge and stays put when pages are discarded.
+ */
+export const WINDOWS_PRIVATE_WORKING_SET_PS = [
+  'try {',
+  "  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class FxMem { [StructLayout(LayoutKind.Sequential)] public struct Pmc2 { public uint cb; public uint PageFaultCount; public UIntPtr PeakWorkingSetSize; public UIntPtr WorkingSetSize; public UIntPtr QuotaPeakPagedPoolUsage; public UIntPtr QuotaPagedPoolUsage; public UIntPtr QuotaPeakNonPagedPoolUsage; public UIntPtr QuotaNonPagedPoolUsage; public UIntPtr PagefileUsage; public UIntPtr PeakPagefileUsage; public UIntPtr PrivateUsage; public UIntPtr PrivateWorkingSetSize; public ulong SharedCommitUsage; } [DllImport(\"psapi.dll\")] static extern bool GetProcessMemoryInfo(IntPtr process, out Pmc2 counters, uint size); public static double PrivateWorkingSet(IntPtr process) { Pmc2 c; return GetProcessMemoryInfo(process, out c, (uint)Marshal.SizeOf(typeof(Pmc2))) ? (double)c.PrivateWorkingSetSize.ToUInt64() : -1; } }' -ErrorAction Stop",
+  '  $fxMem=$true',
+  '} catch { $fxMem=$false }',
+  'function fxPws($p) { if (-not $fxMem) { return $null }; $v=[FxMem]::PrivateWorkingSet($p.Handle); if ($v -lt 0) { return $null }; return $v }',
+];
+
+/** The persistent Windows sampler: one cpu/threads/memory sample of every pid per second. */
 export function windowsSamplerScript(pids) {
   const list = pids.map((pid) => String(Number(pid))).join(',');
   return [
     "$ErrorActionPreference='SilentlyContinue'",
+    ...WINDOWS_PRIVATE_WORKING_SET_PS,
     `$targets=@(${list})`,
     'while ($true) {',
-    '  $rows=@(foreach ($t in $targets) { $g=Get-Process -Id $t; if ($g) { [pscustomobject]@{Id=[int]$g.Id;Cpu=[double]$g.TotalProcessorTime.TotalSeconds;Th=[int]$g.Threads.Count;Priv=[double]$g.PrivateMemorySize64} } })',
+    '  $rows=@(foreach ($t in $targets) { $g=Get-Process -Id $t; if ($g) { [pscustomobject]@{Id=[int]$g.Id;Cpu=[double]$g.TotalProcessorTime.TotalSeconds;Th=[int]$g.Threads.Count;Priv=[double]$g.PrivateMemorySize64;Pws=(fxPws $g)}; $g.Dispose() } })',
     "  [Console]::Out.WriteLine((@{k='s';p=$rows} | ConvertTo-Json -Compress -Depth 3))",
     '  [Console]::Out.Flush()',
     '  Start-Sleep -Milliseconds 1000',
@@ -504,13 +543,14 @@ export function windowsWebviewScript(refreshEvery = WEBVIEW_REFRESH_MS / 1000) {
   const every = Math.max(1, Math.trunc(Number(refreshEvery)) || 1);
   return [
     "$ErrorActionPreference='SilentlyContinue'",
+    ...WINDOWS_PRIVATE_WORKING_SET_PS,
     '$i=0',
     'while ($true) {',
     `  if ($i % ${every} -eq 0) {`,
     '    $t=@(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ProcessId=[int]$_.ProcessId;ParentProcessId=[int]$_.ParentProcessId;Name=[string]$_.Name} })',
     "    [Console]::Out.WriteLine((@{k='t';t=$t} | ConvertTo-Json -Compress -Depth 3))",
     '  }',
-    '  $rows=@(Get-Process -Name msedgewebview2 | ForEach-Object { [pscustomobject]@{Id=[int]$_.Id;Cpu=[double]$_.TotalProcessorTime.TotalSeconds;Th=[int]$_.Threads.Count;Priv=[double]$_.PrivateMemorySize64;Ws=[double]$_.WorkingSet64} })',
+    '  $rows=@(Get-Process -Name msedgewebview2 | ForEach-Object { [pscustomobject]@{Id=[int]$_.Id;Cpu=[double]$_.TotalProcessorTime.TotalSeconds;Th=[int]$_.Threads.Count;Priv=[double]$_.PrivateMemorySize64;Pws=(fxPws $_);Ws=[double]$_.WorkingSet64}; $_.Dispose() })',
     "  [Console]::Out.WriteLine((@{k='w';p=$rows} | ConvertTo-Json -Compress -Depth 3))",
     '  [Console]::Out.Flush()',
     '  $i++',
@@ -538,6 +578,12 @@ export const WINDOWS_PROCESS_TABLE_SCRIPT = [
 async function windowsProcessTable() {
   const result = await runCommand(['powershell', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_TABLE_SCRIPT], { timeoutMs: 30_000 });
   return parseWindowsProcessTable(result.stdout);
+}
+
+/** `taskkill /F` on exactly these pids, never `/T` (see the teardown). */
+async function windowsKill(pids) {
+  if (pids.length === 0) return;
+  await runCommand(['taskkill', '/F', ...pids.flatMap((pid) => ['/PID', String(pid)])], { timeoutMs: 15_000 });
 }
 
 /** Rows of `snapshot` still present in `table` as the same process (same pid and creation time). */
@@ -737,7 +783,7 @@ export class Sampler {
       if (fresh) {
         for (const pid of webview.pids) {
           const entry = webview.latest.get(pid);
-          if (entry) perPid.set(pid, { cpuSec: entry.cpuSec, threads: entry.threads, footprintBytes: entry.privateBytes, rssBytes: entry.rssBytes });
+          if (entry) perPid.set(pid, { cpuSec: entry.cpuSec, threads: entry.threads, footprintBytes: entry.privateWorkingSetBytes, rssBytes: entry.rssBytes });
         }
       } else {
         webview.samplerTimeouts += 1;
@@ -819,7 +865,8 @@ export class Sampler {
       if (latest && at - latest.at <= Math.max(3000, this.timeoutMs)) {
         sample.cpuSec = latest.cpuSec;
         sample.threads = latest.threads;
-        sample.footprintBytes = latest.privateBytes;
+        sample.footprintBytes = latest.privateWorkingSetBytes;
+        sample.commitBytes = latest.privateBytes;
       } else {
         state.samplerTimeouts += 1;
       }
@@ -1113,6 +1160,7 @@ async function main(argv = process.argv.slice(2)) {
           guiShownOutputLines: options.guiCycleTabs ? options.guiShownOutputLines : 0,
           guiStreamHiddenOnly: options.guiStreamHiddenOnly,
         } : {}),
+        footprintSource: FOOTPRINT_SOURCES[platform] ?? null,
       },
     });
     if (mismatches.length > 0) {
@@ -1165,6 +1213,7 @@ async function main(argv = process.argv.slice(2)) {
       bytesPerTick: options.bytesPerTick,
       gridViewers: options.gridViewers,
       keeper: 'off',
+      footprintSource: FOOTPRINT_SOURCES[platform] ?? null,
       sampleMs: options.sampleMs,
       binSourceDir: options.binSourceDir,
       bins: {},
@@ -1219,13 +1268,16 @@ async function main(argv = process.argv.slice(2)) {
       if (frontend) frontend.stop(true);
       for (const connection of connections) { try { connection.close(); } catch { /* closed */ } }
       // Windows never reparents an orphan, so a root's descendants (ConPTY hosts, session shells,
-      // their children) are read while the roots are alive, the trees are killed with
-      // `taskkill /T /F`, and the snapshot is checked afterwards (pid + creation time).
+      // their children) are read while the roots are alive, every process of that snapshot is
+      // killed by pid, and the snapshot is checked afterwards (pid + creation time). Never
+      // `taskkill /T`: it walks parent pids on its own, and a parent pid can belong to a stranger
+      // (see descendantsOf); only the creation-time-checked snapshot is ours to kill.
       let windowsTree = [];
       if (platform === 'win32') {
         const roots = spawned.filter((entry) => !entry.exited).map((entry) => entry.child.pid);
-        windowsTree = descendantsOf(await windowsProcessTable(), roots);
-        for (const pid of roots) await runCommand(['taskkill', '/PID', String(pid), '/T', '/F'], { timeoutMs: 15_000 });
+        const table = await windowsProcessTable();
+        windowsTree = [...table.filter((row) => roots.includes(row.pid)), ...descendantsOf(table, roots)];
+        await windowsKill(windowsTree.map((row) => row.pid));
       }
       const order = ['gui', 'daemon'];
       const entries = [...spawned].sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
@@ -1249,7 +1301,7 @@ async function main(argv = process.argv.slice(2)) {
             result.errors.push(`teardown: processes survived taskkill: ${alive.map((row) => `${row.comm}(${row.pid})`).join(', ')}`);
             break;
           }
-          for (const row of alive) await runCommand(['taskkill', '/PID', String(row.pid), '/T', '/F'], { timeoutMs: 15_000 });
+          await windowsKill(alive.map((row) => row.pid));
           result.notes.push(`teardown pass ${pass}: killed leftover ${alive.map((row) => `${row.comm}(${row.pid})`).join(', ')}`);
           await sleep(500);
         }
@@ -1640,6 +1692,7 @@ async function main(argv = process.argv.slice(2)) {
         childSpawnsLongLived: children ? children.longLived.length : null,
         outBytes: result.outBytes,
       });
+      Object.assign(result.processes[role], summarizeCommit(state.samples));
       if (children) result.childWatch[role] = children;
       if (state.idlewPoints?.length >= 2) {
         const first = state.idlewPoints[0];

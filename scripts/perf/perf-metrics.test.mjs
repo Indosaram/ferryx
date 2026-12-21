@@ -13,6 +13,7 @@ import {
   WAVE2_GUI_FOOTPRINT_LOAD_LIMIT,
   WAVE2_GUI_HIDDEN_LOAD_LIMIT,
   WEBVIEW_METRICS,
+  FOOTPRINT_SOURCES,
   aggregateWebviewSample,
   baselineMismatches,
   blockingProblems,
@@ -22,6 +23,7 @@ import {
   descendantsOf,
   evaluateIsGates,
   evaluateWave2Gates,
+  footprintSourceOf,
   formatRegression,
   guiHiddenTabLoad,
   isRegression,
@@ -40,6 +42,7 @@ import {
   percentile,
   renderSummary,
   requiredMetrics,
+  summarizeCommit,
   summarizeRole,
   summarizeWebview,
   sumThreadContextSwitches,
@@ -133,8 +136,13 @@ describe('linux /proc parsers', () => {
 describe('windows parsers', () => {
   test('sampler lines: array and collapsed single-object shapes', () => {
     expect(parsePowershellLine('{"k":"s","p":[{"Id":10,"Cpu":1.5,"Th":12,"Priv":1048576}]}')).toEqual({
-      kind: 'sample', processes: [{ pid: 10, cpuSec: 1.5, threads: 12, privateBytes: 1048576 }],
+      kind: 'sample', processes: [{ pid: 10, cpuSec: 1.5, threads: 12, privateBytes: 1048576, privateWorkingSetBytes: null }],
     });
+    // Pws is the private working set (physical); Priv the commit charge. A host that cannot report
+    // Pws sends null, which stays null.
+    expect(parsePowershellLine('{"k":"s","p":[{"Id":10,"Cpu":1,"Th":2,"Priv":4194304,"Pws":1048576}]}').processes[0])
+      .toMatchObject({ privateBytes: 4194304, privateWorkingSetBytes: 1048576 });
+    expect(parsePowershellLine('{"k":"s","p":[{"Id":10,"Cpu":1,"Th":2,"Priv":4194304,"Pws":null}]}').processes[0].privateWorkingSetBytes).toBeNull();
     expect(parsePowershellLine('{"k":"s","p":{"Id":10,"Cpu":2,"Th":3,"Priv":4}}').processes).toHaveLength(1);
     expect(parsePowershellLine('{"k":"c","p":10,"kids":[11,12]}')).toBeNull();
     expect(parsePowershellLine('not json')).toBeNull();
@@ -387,6 +395,22 @@ describe('baseline compatibility', () => {
     ]);
     // Outside gui the keys do not exist and are never compared.
     expect(baselineMismatches(shape({ params: { sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off', guiShownOutputLines: 9 } }), shape())).toEqual([]);
+  });
+
+  test('a Windows baseline measured as commit charge is refused against a private-working-set run', () => {
+    const win = (footprintSource) => shape({ platform: 'win32-x64', params: { sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off', ...(footprintSource ? { footprintSource } : {}) } });
+    expect(FOOTPRINT_SOURCES.win32).toBe('privateWorkingSet');
+    expect(footprintSourceOf(win(null))).toBe('privateBytes');
+    expect(baselineMismatches(win(null), win('privateWorkingSet'))).toEqual(['params.footprintSource privateBytes != privateWorkingSet']);
+    expect(baselineMismatches(win('privateWorkingSet'), win('privateWorkingSet'))).toEqual([]);
+    // Linux and macOS never changed source, so their older baselines stay comparable.
+    expect(baselineMismatches(shape(), shape({ params: { ...shape().params, footprintSource: 'pss' } }))).toEqual([]);
+  });
+
+  test('the Windows commit charge is reported per role only when sampled', () => {
+    expect(summarizeCommit([{ commitBytes: 100 * MIB }, { commitBytes: null }, { commitBytes: 140 * MIB }, { commitBytes: 120 * MIB }]))
+      .toEqual({ commitMiBP50: 120, commitMiBMax: 140 });
+    expect(summarizeCommit([{ footprintBytes: MIB }])).toEqual({});
   });
 });
 
@@ -795,6 +819,22 @@ describe('windows process tree', () => {
     expect(descendantsOf(rows, [99])).toEqual([]);
   });
 
+  test('a process created before its parent is a stranger whose dead parent had the same pid', () => {
+    // Captured shape after a reboot on maho-win: csrss/wininit/winlogon name smss instances (1092,
+    // 1216) that exited at boot. A run whose daemon is later handed pid 1092 must not adopt them.
+    const table = [
+      { pid: 1132, ppid: 1092, comm: 'csrss.exe', created: '134104251990000000' },
+      { pid: 1224, ppid: 1092, comm: 'wininit.exe', created: '134104252000000000' },
+      { pid: 1308, ppid: 1224, comm: 'services.exe', created: '134104252000000001' },
+      { pid: 1092, ppid: 4321, comm: 'ferryx.exe', created: '134104295000000000' },
+      { pid: 5000, ppid: 1092, comm: 'OpenConsole.exe', created: '134104295010000000' },
+      { pid: 5004, ppid: 5000, comm: 'pwsh.exe', created: '134104295020000000' },
+    ];
+    expect(descendantsOf(table, [1092]).map((row) => row.comm)).toEqual(['OpenConsole.exe', 'pwsh.exe']);
+    // Without creation times (Linux /proc rows) the walk is the plain parent-pid walk.
+    expect(descendantsOf(table.map(({ created, ...row }) => row), [1092]).map((row) => row.pid).sort()).toEqual([1132, 1224, 1308, 5000, 5004]);
+  });
+
   test('Get-CimInstance JSON: arrays, a bare object and garbage', () => {
     const text = JSON.stringify([{ ProcessId: 12, ParentProcessId: 10, Name: 'pwsh.exe', Created: '1339' }, { ProcessId: 'x' }]);
     expect(parseWindowsProcessTable(text)).toEqual([{ pid: 12, ppid: 10, comm: 'pwsh.exe', created: '1339' }]);
@@ -873,7 +913,8 @@ describe('captured win32 sampler output', () => {
     const parsed = lines('win32-sampler.txt').map(parsePowershellLine);
     expect(parsed.length).toBeGreaterThanOrEqual(1);
     for (const line of parsed) {
-      expect(line).toEqual({ kind: 'sample', processes: [{ pid: meta.pid, cpuSec: 0, threads: 3, privateBytes: 58839040 }] });
+      // Captured before the sampler reported the private working set: Pws is absent, so null.
+      expect(line).toEqual({ kind: 'sample', processes: [{ pid: meta.pid, cpuSec: 0, threads: 3, privateBytes: 58839040, privateWorkingSetBytes: null }] });
     }
   });
 
@@ -969,8 +1010,8 @@ describe('webview role', () => {
   });
 
   test('windows webview stream lines: helper samples with working set, and the process table', () => {
-    expect(parsePowershellLine('{"k":"w","p":[{"Id":501,"Cpu":1.5,"Th":30,"Priv":1048576,"Ws":2097152}]}')).toEqual({
-      kind: 'webview', processes: [{ pid: 501, cpuSec: 1.5, threads: 30, privateBytes: 1048576, rssBytes: 2097152 }],
+    expect(parsePowershellLine('{"k":"w","p":[{"Id":501,"Cpu":1.5,"Th":30,"Priv":1048576,"Pws":524288,"Ws":2097152}]}')).toEqual({
+      kind: 'webview', processes: [{ pid: 501, cpuSec: 1.5, threads: 30, privateBytes: 1048576, privateWorkingSetBytes: 524288, rssBytes: 2097152 }],
     });
     expect(parsePowershellLine('{"k":"w","p":[]}')).toEqual({ kind: 'webview', processes: [] });
     const table = parsePowershellLine(JSON.stringify({ k: 't', t: { ProcessId: 501, ParentProcessId: 500, Name: 'msedgewebview2.exe' } }));
