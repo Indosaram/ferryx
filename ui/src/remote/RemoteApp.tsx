@@ -1430,6 +1430,9 @@ function chatTurnDuration(startedAt?: string | null, endedAt?: string | null): s
   const start = Date.parse(startedAt);
   const end = Date.parse(endedAt);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+  // A turn stamped with the same start and end (still streaming, or a record without timing)
+  // has no measured work time; "Worked for 0ms" would be a false claim.
+  if (end - start < 1000) return undefined;
   return formatReferenceDuration(end - start);
 }
 
@@ -4165,7 +4168,11 @@ export const RemoteHostConnection: React.FC<{
     } catch (error) {
       if (!attemptIsCurrent()) return false;
       console.warn("Selection failed", error);
-      setCreationError(selectionErrorMessage(error, activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null));
+      // Only a pick the person made gets the inline error; an automatic restore or desktop follow
+      // that misses (its session closed meanwhile) must not leave a banner on the home screen.
+      if (source === "explicit") {
+        setCreationError(selectionErrorMessage(error, activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null));
+      }
       clearPendingSelection();
       if (source === "restore") {
         const failure = continuityRestoreFailureFor(error instanceof SelectionFailure ? error : null);
@@ -6908,12 +6915,14 @@ export const RemoteHostConnection: React.FC<{
           await transport({ op: "turn", sessionId: created.data.sessionId, body: { text: initialPrompt.trim() } }, controller.signal);
         }
       } else {
-        setChatStructuredError(created.message);
+        console.warn("[remote] structured chat could not start", created);
+        setChatStructuredError(userFacingError(created, { action: "start the chat" }));
         setChatStructuredMode(false);
       }
     } catch (reason: unknown) {
       if (!isStillCurrent()) return;
-      setChatStructuredError(reason instanceof Error ? reason.message : String(reason));
+      console.warn("[remote] structured chat could not start", reason);
+      setChatStructuredError(userFacingError(reason, { action: "start the chat" }));
       setChatStructuredMode(false);
     } finally {
       if (structuredChatOpenAbortRef.current === controller) {
