@@ -16,9 +16,11 @@
  *   - src-tauri/src/ipc/notifications.rs cmd_notification_set_badge_count: invokes run on
  *     blocking threads and may complete in any order (Complete picks any in-flight entry).
  *
- * Leadership hands over only while the old leader has nothing in flight: two windows cannot
- * order their IPCs against each other, so an old leader's IPC that completes after the new
- * leader's would leave its older count (a known gap; it needs a backend ordering stamp).
+ *   - src-tauri/src/ipc/notifications.rs BadgeWriteOrder: each write takes a sequence number,
+ *     shared by every window, when it reaches the backend; a write older than the last applied
+ *     one is dropped and reported `stale`. Leadership may move while the old leader still has a
+ *     write in flight, so that write can finish after the new leader's; the fence drops it.
+ *     A write reaches the backend when it is sent (Push / Complete hand-off).
  * IPC failures are out of scope: they are reported and leave the Dock until the next change.
  * Drawing is out of scope (Windows reports `supported: false`); the model covers the count.
  *)
@@ -26,7 +28,8 @@ EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
     Sessions,
-    Windows
+    Windows,
+    MaxSeq      \* model bound on sequence numbers, keeps the state space finite
 
 Groups == {"needsYou", "unread", "working", "seen"}
 Counts == 0..Cardinality(Sessions)
@@ -39,9 +42,11 @@ VARIABLES
     dirty,      \* the leader's badge effect has not run since the last change
     inflight,   \* per window: counts whose IPC has been sent and not completed
     pending,    \* per window: the newest count waiting for the in-flight IPC (<<>> or <<n>>)
-    badge       \* the count the native side last applied
+    badge,      \* the count the native side last applied
+    nextSeq,    \* the backend's next write sequence number
+    applied     \* the sequence number of the last applied write
 
-vars == <<group, stale, closed, leader, dirty, inflight, pending, badge>>
+vars == <<group, stale, closed, leader, dirty, inflight, pending, badge, nextSeq, applied>>
 
 Counted(s) ==
     /\ ~closed[s]
@@ -60,9 +65,12 @@ TypeOK ==
     /\ closed \in [Sessions -> BOOLEAN]
     /\ leader \in Windows
     /\ dirty \in BOOLEAN
-    /\ \A w \in Windows : inflight[w] \in Seq(Counts) /\ Len(inflight[w]) <= 1
+    /\ \A w \in Windows : Len(inflight[w]) <= 1
+    /\ \A w \in Windows : \A i \in 1..Len(inflight[w]) :
+           inflight[w][i].count \in Counts /\ inflight[w][i].seq < nextSeq
     /\ \A w \in Windows : pending[w] \in Seq(Counts) /\ Len(pending[w]) <= 1
     /\ badge \in Counts
+    /\ applied < nextSeq /\ nextSeq <= MaxSeq
 
 Init ==
     /\ group \in [Sessions -> Groups]
@@ -73,6 +81,8 @@ Init ==
     /\ inflight = [w \in Windows |-> <<>>]
     /\ pending = [w \in Windows |-> <<>>]
     /\ badge \in Counts
+    /\ nextSeq = 1
+    /\ applied = 0
 
 SetGroup(s, g) ==
     /\ ~closed[s]
@@ -80,52 +90,65 @@ SetGroup(s, g) ==
     /\ group' = [group EXCEPT ![s] = g]
     /\ dirty' = TRUE
     /\ UNCHANGED <<stale, closed, leader, inflight, pending, badge>>
+    /\ UNCHANGED <<nextSeq, applied>>
 
 ToggleStale(s) ==
     /\ ~closed[s]
     /\ stale' = [stale EXCEPT ![s] = ~@]
     /\ dirty' = TRUE
     /\ UNCHANGED <<group, closed, leader, inflight, pending, badge>>
+    /\ UNCHANGED <<nextSeq, applied>>
 
 Close(s) ==
     /\ ~closed[s]
     /\ closed' = [closed EXCEPT ![s] = TRUE]
     /\ dirty' = TRUE
     /\ UNCHANGED <<group, stale, leader, inflight, pending, badge>>
+    /\ UNCHANGED <<nextSeq, applied>>
 
 \* The leader's effect hands the current count to its write queue.
 Push ==
     /\ dirty
+    /\ nextSeq < MaxSeq
     /\ dirty' = FALSE
     /\ IF inflight[leader] = <<>>
-       THEN /\ inflight' = [inflight EXCEPT ![leader] = <<Expected>>]
+       THEN /\ inflight' = [inflight EXCEPT ![leader] = <<[count |-> Expected, seq |-> nextSeq]>>]
+            /\ nextSeq' = nextSeq + 1
             /\ UNCHANGED pending
        ELSE /\ pending' = [pending EXCEPT ![leader] = <<Expected>>]
-            /\ UNCHANGED inflight
-    /\ UNCHANGED <<group, stale, closed, leader, badge>>
+            /\ UNCHANGED <<inflight, nextSeq>>
+    /\ UNCHANGED <<group, stale, closed, leader, badge, applied>>
 
 RemoveAt(q, i) == SubSeq(q, 1, i - 1) \o SubSeq(q, i + 1, Len(q))
 
-\* Any in-flight IPC may finish first; the native side applies its count when it does.
+\* Any in-flight IPC may finish first; the backend applies it unless a newer write was applied.
+\* A waiting count is sent (and sequenced) only if the window is still the leader.
 Complete(w, i) ==
     /\ i \in 1..Len(inflight[w])
-    /\ badge' = inflight[w][i]
-    /\ LET rest == RemoveAt(inflight[w], i) IN
-       IF rest = <<>> /\ pending[w] # <<>> /\ w = leader
-       THEN /\ inflight' = [inflight EXCEPT ![w] = pending[w]]
-            /\ pending' = [pending EXCEPT ![w] = <<>>]
-       ELSE /\ inflight' = [inflight EXCEPT ![w] = rest]
-            /\ pending' = IF rest = <<>>
-                          THEN [pending EXCEPT ![w] = <<>>]
-                          ELSE pending
-    /\ UNCHANGED <<group, stale, closed, leader, dirty>>
+    /\ LET write == inflight[w][i]
+           rest == RemoveAt(inflight[w], i)
+           resend == rest = <<>> /\ pending[w] # <<>> /\ w = leader /\ nextSeq < MaxSeq
+       IN
+       /\ IF write.seq >= applied
+          THEN badge' = write.count /\ applied' = write.seq
+          ELSE UNCHANGED <<badge, applied>>
+       /\ IF resend
+          THEN /\ inflight' = [inflight EXCEPT ![w] = <<[count |-> pending[w][1], seq |-> nextSeq]>>]
+               /\ nextSeq' = nextSeq + 1
+               /\ pending' = [pending EXCEPT ![w] = <<>>]
+          ELSE /\ inflight' = [inflight EXCEPT ![w] = rest]
+               /\ pending' = IF rest = <<>> THEN [pending EXCEPT ![w] = <<>>] ELSE pending
+               /\ UNCHANGED nextSeq
+       \* The bound cut off a resend: keep the effect owed so the state never counts as settled.
+       /\ dirty' = (dirty \/ (rest = <<>> /\ pending[w] # <<>> /\ w = leader /\ ~resend))
+    /\ UNCHANGED <<group, stale, closed, leader>>
 
 HandOver(w) ==
     /\ w # leader
-    /\ Idle(leader)
     /\ leader' = w
     /\ dirty' = TRUE
     /\ UNCHANGED <<group, stale, closed, inflight, pending, badge>>
+    /\ UNCHANGED <<nextSeq, applied>>
 
 Next ==
     \/ \E s \in Sessions, g \in Groups : SetGroup(s, g)

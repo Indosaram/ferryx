@@ -18,6 +18,7 @@ use crate::notification::{
     PickedAudioFile, PlaySoundResult, SetBadgeCountResult, SUPPORTED_AUDIO_EXTENSIONS,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use tauri::Manager;
@@ -382,6 +383,9 @@ pub struct BadgeCountSyncResult {
     pub dock_supported: bool,
     pub tray_supported: bool,
     pub tray_reason: Option<String>,
+    /// The write arrived before one already applied, so neither the Dock nor the tray changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 impl BadgeCountSyncResult {
@@ -391,8 +395,46 @@ impl BadgeCountSyncResult {
             tray_supported: tray.supported,
             tray_reason: tray.reason,
             dock,
+            stale: false,
         }
     }
+
+    fn superseded(count: u32) -> Self {
+        Self {
+            dock: SetBadgeCountResult::unsupported(count),
+            dock_supported: false,
+            tray_supported: false,
+            tray_reason: None,
+            stale: true,
+        }
+    }
+}
+
+/// Orders the badge writes of every window by arrival. Each write applies on blocking and main
+/// threads, so two writes can finish in either order; the sequence is taken when the command
+/// arrives and a write older than the last applied one is dropped, so the newest write always
+/// wins. Checked by specs/BadgeConsistency.tla.
+struct BadgeWriteOrder {
+    next_seq: AtomicU64,
+    applied: tokio::sync::Mutex<u64>,
+}
+
+impl BadgeWriteOrder {
+    fn new() -> Self {
+        Self {
+            next_seq: AtomicU64::new(1),
+            applied: tokio::sync::Mutex::new(0),
+        }
+    }
+
+    fn admit(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::SeqCst)
+    }
+}
+
+fn badge_write_order() -> &'static BadgeWriteOrder {
+    static ORDER: OnceLock<BadgeWriteOrder> = OnceLock::new();
+    ORDER.get_or_init(BadgeWriteOrder::new)
 }
 
 /// Set or clear the application attention count on the host platform.
@@ -403,12 +445,30 @@ impl BadgeCountSyncResult {
 /// count == 0. Platforms without a Dock badge (Windows / Linux) report
 /// `dockSupported = false` without failing; a tray the session cannot show
 /// reports `traySupported = false` with a reason. User-controlled strings are
-/// never accepted over IPC.
+/// never accepted over IPC. A write that arrived before one already applied
+/// reports `stale` and changes nothing.
 #[tauri::command]
 pub async fn cmd_notification_set_badge_count<R: Runtime>(
     app: AppHandle<R>,
     count: u32,
 ) -> Result<BadgeCountSyncResult, IpcError> {
+    let order = badge_write_order();
+    let seq = order.admit();
+    set_badge_count_ordered(app, count, seq, order).await
+}
+
+async fn set_badge_count_ordered<R: Runtime>(
+    app: AppHandle<R>,
+    count: u32,
+    seq: u64,
+    order: &BadgeWriteOrder,
+) -> Result<BadgeCountSyncResult, IpcError> {
+    // Held until the write is applied, so the check and the apply cannot interleave.
+    let mut applied = order.applied.lock().await;
+    if seq < *applied {
+        return Ok(BadgeCountSyncResult::superseded(count));
+    }
+    *applied = seq;
     // The tray is updated first so its count stays in sync even when the Dock update fails.
     let tray_app = app.clone();
     let tray = run_blocking(move || Ok(crate::tray::set_attention_count(&tray_app, count))).await?;
@@ -875,6 +935,38 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         let _ = result;
+    }
+
+    #[tokio::test]
+    async fn set_badge_count_drops_a_write_that_arrived_before_the_last_applied_one() {
+        // Given: window A's write arrived, then window B's, and B's was applied first
+        let app = mock_app();
+        let order = BadgeWriteOrder::new();
+        let older = order.admit();
+        let newer = order.admit();
+        let applied = set_badge_count_ordered(app.handle().clone(), 5, newer, &order).await;
+
+        // When: A's older write is applied after it
+        let late = set_badge_count_ordered(app.handle().clone(), 3, older, &order)
+            .await
+            .expect("a superseded write resolves");
+
+        // Then: it is reported stale and the tray keeps B's count
+        assert!(late.stale);
+        assert_eq!(crate::tray::tray_status(app.handle()).count, 5);
+        assert_eq!(*order.applied.lock().await, newer);
+
+        // And: the next write to arrive applies
+        let next = order.admit();
+        let after = set_badge_count_ordered(app.handle().clone(), 6, next, &order).await;
+        assert_eq!(crate::tray::tray_status(app.handle()).count, 6);
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!applied.expect("the newer write resolves").stale);
+            assert!(!after.expect("the next write resolves").stale);
+        }
+        #[cfg(target_os = "macos")]
+        let _ = (applied, after);
     }
 
     #[test]

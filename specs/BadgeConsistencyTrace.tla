@@ -10,8 +10,12 @@
  *                                                        projection's count afterwards
  *   leader   {window}                                    the app-state leader changed
  *   push     {window, count}                             the leader's effect queued a count
- *   send     {window, count}                             a set-badge IPC was sent
- *   complete {window, count}                             that IPC finished; the Dock shows count
+ *   send     {window, count, seq}                        a set-badge IPC reached the backend,
+ *                                                        which gave it sequence number seq
+ *   complete {window, count, seq}                        that IPC finished; the backend applied it
+ *                                                        unless a newer seq was already applied
+ *
+ * A handover may happen while the old leader still has an IPC in flight.
  *   settled  {badge}                                     nothing changes or runs any more
  *)
 EXTENDS Naturals, Sequences, FiniteSets, Json, IOUtils, TLC
@@ -24,14 +28,15 @@ VARIABLES
     leader,
     inflight,              \* window -> sequence of counts sent and not completed
     badge,
+    applied,               \* seq of the last applied write (src-tauri BadgeWriteOrder)
     projectionViolation,   \* the projection disagreed with the modelled count
     pushViolation,         \* a non-leader pushed, or pushed something other than the count
     concurrencyViolation,  \* a second IPC was sent while one was in flight
-    protocolViolation,     \* a completion for an IPC that was never sent, or a handover
-                           \* while the old leader still had an IPC in flight
+    protocolViolation,     \* a completion for an IPC that was never sent, or a seq that
+                           \* did not rise
     settleViolation        \* settled with the Dock not showing the count
 
-vars == <<pc, sess, leader, inflight, badge, projectionViolation, pushViolation,
+vars == <<pc, sess, leader, inflight, badge, applied, projectionViolation, pushViolation,
           concurrencyViolation, protocolViolation, settleViolation>>
 
 Expected(f) ==
@@ -52,6 +57,7 @@ Init ==
     /\ leader = "none"
     /\ inflight = [x \in {} |-> <<>>]
     /\ badge = 0
+    /\ applied = 0
     /\ projectionViolation = FALSE
     /\ pushViolation = FALSE
     /\ concurrencyViolation = FALSE
@@ -69,29 +75,34 @@ ApplyEvent(e) ==
             IN
             /\ sess' = next
             /\ projectionViolation' = (projectionViolation \/ e.dockBadge # Expected(next))
-            /\ UNCHANGED <<leader, inflight, badge, pushViolation, concurrencyViolation,
+            /\ UNCHANGED <<leader, inflight, badge, applied, pushViolation, concurrencyViolation,
                            protocolViolation, settleViolation>>
        [] e.event = "leader" ->
             /\ leader' = e.window
-            /\ protocolViolation' = (protocolViolation \/ (leader # "none" /\ Q(leader) # <<>>))
-            /\ UNCHANGED <<sess, inflight, badge, projectionViolation, pushViolation,
-                           concurrencyViolation, settleViolation>>
+            /\ UNCHANGED <<sess, inflight, badge, applied, projectionViolation, pushViolation,
+                           concurrencyViolation, protocolViolation, settleViolation>>
        [] e.event = "push" ->
             /\ pushViolation' = (pushViolation \/ e.window # leader \/ e.count # Expected(sess))
-            /\ UNCHANGED <<sess, leader, inflight, badge, projectionViolation,
+            /\ UNCHANGED <<sess, leader, inflight, badge, applied, projectionViolation,
                            concurrencyViolation, protocolViolation, settleViolation>>
        [] e.event = "send" ->
             /\ concurrencyViolation' = (concurrencyViolation \/ Q(e.window) # <<>>)
-            /\ inflight' = SetQ(e.window, Append(Q(e.window), e.count))
-            /\ UNCHANGED <<sess, leader, badge, projectionViolation, pushViolation,
-                           protocolViolation, settleViolation>>
+            /\ inflight' = SetQ(e.window, Append(Q(e.window), [count |-> e.count, seq |-> e.seq]))
+            /\ protocolViolation' = (protocolViolation
+                                      \/ \E w \in DOMAIN inflight : \E i \in 1..Len(inflight[w]) :
+                                            inflight[w][i].seq >= e.seq)
+            /\ UNCHANGED <<sess, leader, badge, applied, projectionViolation, pushViolation,
+                           settleViolation>>
        [] e.event = "complete" ->
             LET q == Q(e.window)
-                sent == \E i \in 1..Len(q) : q[i] = e.count
+                w == [count |-> e.count, seq |-> e.seq]
+                sent == \E i \in 1..Len(q) : q[i] = w
+                fresh == e.seq >= applied
             IN
-            /\ badge' = e.count
+            /\ badge' = IF fresh THEN e.count ELSE badge
+            /\ applied' = IF fresh THEN e.seq ELSE applied
             /\ inflight' = IF sent
-                           THEN SetQ(e.window, RemoveAt(q, CHOOSE i \in 1..Len(q) : q[i] = e.count))
+                           THEN SetQ(e.window, RemoveAt(q, CHOOSE i \in 1..Len(q) : q[i] = w))
                            ELSE inflight
             /\ protocolViolation' = (protocolViolation \/ ~sent)
             /\ UNCHANGED <<sess, leader, projectionViolation, pushViolation,
@@ -101,7 +112,7 @@ ApplyEvent(e) ==
                                    \/ \E w \in DOMAIN inflight : inflight[w] # <<>>
                                    \/ e.badge # badge
                                    \/ badge # Expected(sess))
-            /\ UNCHANGED <<sess, leader, inflight, badge, projectionViolation, pushViolation,
+            /\ UNCHANGED <<sess, leader, inflight, badge, applied, projectionViolation, pushViolation,
                            concurrencyViolation, protocolViolation>>
 
 Next ==

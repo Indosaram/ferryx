@@ -3,7 +3,8 @@
 // IPCs whose completions the test orders, and writes the run as an NDJSON trace that
 // specs/BadgeConsistencyTrace.tla validates. A second trace replays the same changes through the
 // write path App.tsx used before the queue (one IPC per change, completing newest first); TLC
-// must reject it.
+// must reject it, as it must reject a third trace where a backend without the write-order fence
+// lets the old leader's write, finishing after the new leader's, stay on the Dock.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,13 +68,22 @@ function modelCount(sessions: ReadonlyMap<string, ModelSession>): number {
     && (session.group === "unread" || (session.group === "needsYou" && !session.stale))).length;
 }
 
-/** Records events and owns the fake native side: the Dock shows what the last finished IPC set. */
+/** Records events and owns the fake native side. Like src-tauri BadgeWriteOrder, it numbers each
+ * write on arrival and, when `fenced`, drops a write older than the last one applied. */
 class Harness {
   readonly events: TraceEvent[] = [];
   readonly sessions = new Map<string, ModelSession>();
   readonly inFlight: { window: string; count: number; finish: () => void }[] = [];
   leader = "none";
   dock = 0;
+  private nextSeq = 1;
+  private applied = 0;
+
+  private readonly fenced: boolean;
+
+  constructor(fenced = true) {
+    this.fenced = fenced;
+  }
 
   record(event: string, fields: Record<string, unknown>) {
     this.events.push({ step: this.events.length + 1, event, ...fields });
@@ -94,12 +104,17 @@ class Harness {
   }
 
   send(window: string, count: number): Promise<unknown> {
-    this.record("send", { window, count });
+    const seq = this.nextSeq++;
+    this.record("send", { window, count, seq });
     return new Promise((resolve) => {
       this.inFlight.push({ window, count, finish: () => {
-        this.dock = count;
-        this.record("complete", { window, count });
-        resolve({ supported: true, count });
+        const stale = this.fenced && seq < this.applied;
+        if (!stale) {
+          this.dock = count;
+          this.applied = seq;
+        }
+        this.record("complete", { window, count, seq });
+        resolve({ supported: true, count, ...(stale ? { stale } : {}) });
       } });
     });
   }
@@ -177,6 +192,16 @@ describe("BadgeConsistency trace", () => {
     expect(h.dock).toBe(0);
     h.settled();
 
+    // w2 hands leadership back while its write is still out; w1's newer write finishes first.
+    effect(h.change("s3", { group: "needsYou" }));
+    h.handOver("w1");
+    effect(h.change("s2", { closed: false, group: "unread", stale: false }));
+    expect(h.inFlight.map((ipc) => [ipc.window, ipc.count])).toEqual([["w2", 1], ["w1", 2]]);
+    await h.finish(1);
+    await h.finish(0);
+    expect(h.dock).toBe(2);
+    h.settled();
+
     const path = writeTrace("badge_consistency.valid.ndjson", h.events);
     expect(path.endsWith("badge_consistency.valid.ndjson")).toBe(true);
   });
@@ -198,6 +223,27 @@ describe("BadgeConsistency trace", () => {
     expect(modelCount(h.sessions)).toBe(2);
     h.settled();
     writeTrace("badge_consistency.negative.ndjson", h.events);
+  });
+
+  it("records an unfenced backend, where the old leader's write finishing last leaves a stale Dock", async () => {
+    const h = new Harness(false);
+    const queues = Object.fromEntries(["w1", "w2"].map((window) => [window,
+      createBadgeWriteQueue(() => h.leader === window, (error) => { throw error; })]));
+    const effect = (count: number) => {
+      const window = h.leader;
+      h.record("push", { window, count });
+      queues[window]!(() => h.send(window, count));
+    };
+    h.handOver("w1");
+    effect(h.change("s1", { group: "needsYou" }));
+    h.handOver("w2");
+    effect(h.change("s2", { group: "unread" }));
+    await h.finish(1);
+    await h.finish(0);
+    expect(h.dock).toBe(1);
+    expect(modelCount(h.sessions)).toBe(2);
+    h.settled();
+    writeTrace("badge_consistency.cross_window.negative.ndjson", h.events);
   });
 
   it("drops a waiting write once the window is no longer the leader", async () => {
