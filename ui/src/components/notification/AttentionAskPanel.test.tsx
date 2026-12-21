@@ -5,6 +5,7 @@ import type { AgentHistoryEntry, AgentHistoryMessage, AgentHistoryPage } from ".
 import { AGENT_HISTORY_PROVIDERS } from "../../lib/agentHistory";
 import {
   AttentionAskPanel,
+  PromptActionControls,
   collectAskEvidence,
   isWithinRange,
   type AttentionAskServices,
@@ -217,5 +218,96 @@ describe("AttentionAskPanel", () => {
     });
 
     expect(search).not.toHaveBeenCalled();
+  });
+});
+
+describe("PromptActionControls", () => {
+  it("dispatches approve and deny for ToolApproval and PermissionOverlay", async () => {
+    const onRespond = vi.fn(async () => ({ ok: true as const }));
+    render(
+      <PromptActionControls
+        action={{ type: "toolApproval", toolName: "bash", summary: "run suite" }}
+        episodeId="ep-1"
+        sessionId="s-1"
+        onRespond={onRespond}
+      />,
+    );
+
+    expect(screen.getByText("bash")).toBeTruthy();
+    expect(screen.getByText("run suite")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    });
+    expect(onRespond).toHaveBeenCalledWith(
+      { episodeId: "ep-1", actionChoice: "approve" },
+      { sessionId: "s-1" },
+    );
+    expect(screen.getByTestId("prompt-action-resolved").textContent).toContain("approve");
+  });
+
+  it("renders inline choice chips for AskOverlay", async () => {
+    const onRespond = vi.fn(async () => ({ ok: true as const }));
+    render(
+      <PromptActionControls
+        action={{ type: "askOverlay", question: "Pick target?", options: ["staging", "prod"] }}
+        episodeId="ep-2"
+        sessionId="s-2"
+        onRespond={onRespond}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "staging" }));
+    });
+    expect(onRespond).toHaveBeenCalledWith(
+      { episodeId: "ep-2", actionChoice: "staging" },
+      { sessionId: "s-2" },
+    );
+  });
+
+  it("triggers review jump callback for PlanReview", async () => {
+    const onRespond = vi.fn(async () => ({ ok: true as const }));
+    const onReviewPlan = vi.fn();
+    render(
+      <PromptActionControls
+        action={{ type: "planReview", planTitle: "Tern Upgrades" }}
+        episodeId="ep-3"
+        sessionId="s-3"
+        onRespond={onRespond}
+        onReviewPlan={onReviewPlan}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Review plan" }));
+    });
+    expect(onReviewPlan).toHaveBeenCalledWith("Tern Upgrades");
+    expect(onRespond).toHaveBeenCalledWith(
+      { episodeId: "ep-3", actionChoice: "review" },
+      { sessionId: "s-3" },
+    );
+  });
+
+  it("shows non-crashing inline feedback and calls onSettled when episode is already settled", async () => {
+    const onRespond = vi.fn(async () => ({
+      ok: false as const,
+      error: { reason: "episodeSettled" as const },
+    }));
+    const onSettled = vi.fn();
+    render(
+      <PromptActionControls
+        action={{ type: "permissionOverlay", scope: "fs:write" }}
+        episodeId="ep-settled"
+        sessionId="s-4"
+        onRespond={onRespond}
+        onSettled={onSettled}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+    });
+    expect(screen.getByTestId("prompt-action-settled").textContent).toContain("already settled");
+    expect(onSettled).toHaveBeenCalledWith("ep-settled", "s-4");
   });
 });

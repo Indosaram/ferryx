@@ -1,8 +1,43 @@
 import type { TerminalActivity } from "./activity";
 import { backendSessionIdOf, groupOf, isPairedSessionStale, sessionLeaseExpiresAtMs, withAttention, type SessionAttention } from "./attentionGroup";
+import type { TriageState } from "./scopedContracts";
 import { effectiveSessionAttentionGroup, isEpisodeOptimisticallyAcked, isSessionLeaseStale } from "./sessionStatusStore";
 import type { PanelSnapshot } from "./supervisorPanel/contract";
 import { buildPanelView, type DecisionView } from "./supervisorPanel/model";
+
+/** Structured interactive prompt metadata mirroring Rust `agent_control::events::PromptAction`. */
+export type PromptAction =
+  | { readonly type: "toolApproval"; readonly toolName: string; readonly summary: string }
+  | { readonly type: "permissionOverlay"; readonly scope: string }
+  | { readonly type: "askOverlay"; readonly question: string; readonly options: readonly string[] }
+  | { readonly type: "questions"; readonly count: number }
+  | { readonly type: "planReview"; readonly planTitle: string };
+
+/** Request to respond to a structured `PromptAction` on a specific attention episode. */
+export interface RespondPromptAction {
+  readonly episodeId: string;
+  readonly actionChoice: string;
+}
+
+/** Outcome returned when a `RespondPromptAction` is accepted. */
+export interface PromptActionOutcome {
+  readonly sessionId: string;
+  readonly episodeId: string;
+  readonly actionChoice: string;
+  readonly action?: PromptAction | null;
+}
+
+/** Refusal reason mirroring Rust `agent_control::events::PromptActionError`. */
+export type PromptActionError =
+  | { readonly reason: "episodeSettled" }
+  | { readonly reason: "invalidChoice"; readonly choice: string };
+
+/** Signal mirroring Rust `notification::model::ChattyPrompt`. */
+export interface ChattyPrompt {
+  readonly sessionId: string;
+  readonly count: number;
+  readonly muted: boolean;
+}
 
 export type UnifiedAttentionKind = "approval" | "question" | "failed" | "completed" | "bell";
 export type UnifiedInboxItem = {
@@ -22,7 +57,69 @@ export type UnifiedInboxItem = {
   readonly episodeId: string | null;
   readonly promptId: string | null;
   readonly decision: DecisionView | null;
+  readonly promptAction?: PromptAction | null;
+  readonly triageState?: TriageState;
+  readonly snoozeUntilMs?: number | null;
+  readonly muted?: boolean;
+  readonly chatty?: boolean;
 };
+
+export interface AttentionShelves<T extends UnifiedInboxItem = UnifiedInboxItem> {
+  readonly stage: T[];
+  readonly center: T[];
+}
+
+export interface PartitionAttentionShelvesOptions {
+  readonly nowMs?: number;
+  readonly mutedSessionIds?: ReadonlySet<string>;
+}
+
+/**
+ * Pure dual-shelf projection for the Attention UI.
+ * - **Stage**: active, un-snoozed, un-muted urgent items (`decision`, `promptAction`,
+ *   `approval`, `question`, `failed`) requiring immediate operator action.
+ * - **Center**: informational completions (`completed`, `bell`), snoozed items
+ *   (`triageState === "snoozed"` or active `snoozeUntilMs`), and muted/chatty background items.
+ */
+export function partitionAttentionShelves<T extends UnifiedInboxItem>(
+  items: readonly T[],
+  options: PartitionAttentionShelvesOptions = {},
+): AttentionShelves<T> {
+  const { nowMs = Date.now(), mutedSessionIds } = options;
+  const stage: T[] = [];
+  const center: T[] = [];
+
+  for (const item of items) {
+    const isSnoozed =
+      item.triageState === "snoozed" ||
+      (typeof item.snoozeUntilMs === "number" && item.snoozeUntilMs > nowMs);
+    const isMuted = Boolean(
+      item.muted ||
+      item.chatty ||
+      (mutedSessionIds && (
+        (item.sessionId && mutedSessionIds.has(item.sessionId)) ||
+        (item.backendSessionId && mutedSessionIds.has(item.backendSessionId)) ||
+        (item.sessionRef && mutedSessionIds.has(item.sessionRef))
+      )),
+    );
+    const isInformational = item.kind === "completed" || item.kind === "bell";
+    const isUrgent = Boolean(
+      item.decision ||
+      item.promptAction ||
+      item.kind === "approval" ||
+      item.kind === "question" ||
+      item.kind === "failed",
+    );
+
+    if (!isSnoozed && !isMuted && !isInformational && isUrgent) {
+      stage.push(item);
+    } else {
+      center.push(item);
+    }
+  }
+
+  return { stage, center };
+}
 
 /** Mounted and parked workspaces use the same boundary shape. Bell identities belong to the
  * producer: never synthesize an occurrence from render time or an unread boolean. */
