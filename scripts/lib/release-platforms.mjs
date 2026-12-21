@@ -1296,6 +1296,9 @@ $nsisConfig | Add-Member -NotePropertyName build -NotePropertyValue ([PSCustomOb
 $nsisConfig.bundle.resources | Add-Member -NotePropertyName 'resources/mhc/payload' -NotePropertyValue 'mhc' -Force
 $nsisConfigPath = Join-Path $workspace 'tauri.nsis.ffmpeg.conf.json'
 [System.IO.File]::WriteAllText($nsisConfigPath, ($nsisConfig | ConvertTo-Json -Depth 10))
+# The FerryxMic driver ships only from the verified Microsoft-signed package; without one the
+# payload is emptied and the installer carries no driver (scripts/drivers/stage-mic-drivers.mjs).
+bun (Join-Path $sourceDir 'scripts/drivers/stage-mic-drivers.mjs') --target x86_64-pc-windows-msvc; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 `;
   const nsisBuild = plan.channels.nsisMigration
     ? `Remove-Item -Path (Join-Path $cargoTarget 'release\\bundle') -Recurse -Force -ErrorAction SilentlyContinue
@@ -1545,6 +1548,12 @@ function assertNoRetiredPayload(appPath) {
 }
 
 /**
+ * The notarized FerryxMic HAL plug-in inside the app (scripts/drivers/stage-mic-drivers.mjs puts it
+ * there). finalizeMacosBundle leaves its signature alone and only verifies it.
+ */
+const MAC_MIC_DRIVER = "Contents/Resources/drivers/macos/FerryxMic.driver";
+
+/**
  * Re-signs, notarizes, and staples the macOS app bundle, then rebuilds and
  * notarizes the DMG from that final app so the image never ships the bundler's
  * pre-signing copy of the embedded helpers.
@@ -1553,7 +1562,9 @@ function assertNoRetiredPayload(appPath) {
  * BUN_ENTITLEMENTS, see machoEntitlements, and the main executables), then every
  * nested bundle under Contents/Helpers/*.app (signed as a bundle), and only then
  * the outer app. Nothing in the bundle may change after the outer seal. The outer
- * seal is then deep-verified before anything is zipped for Apple.
+ * seal is then deep-verified before anything is zipped for Apple. The FerryxMic
+ * driver bundle is the exception to re-signing: it arrives notarized and stapled
+ * and keeps that seal (MAC_MIC_DRIVER).
  * No --deep.
  * `entitlements` is the outer-entitlements file recorded by
  * assembleDaemonHelper (scripts/macos-daemon-helper.mjs): when it is non-empty
@@ -1582,7 +1593,8 @@ export function finalizeMacosBundle({
     ? exec("find", [appPath, "-type", "f"])
         .stdout.trim()
         .split("\n")
-        .filter((itemPath) => itemPath && exec("file", ["-b", itemPath]).stdout.includes("Mach-O"))
+        .filter((itemPath) => itemPath && !itemPath.startsWith(`${join(appPath, MAC_MIC_DRIVER)}/`))
+        .filter((itemPath) => exec("file", ["-b", itemPath]).stdout.includes("Mach-O"))
     : [];
   const signLooseMachO = (itemPath) =>
     exec("codesign", [...codesignArgs(signingIdentity, machoEntitlements(appPath, itemPath)), itemPath]);
@@ -1606,6 +1618,13 @@ export function finalizeMacosBundle({
         `Outer app entitlements changed while signing ${appPath}: recorded ${JSON.stringify(recordedEntitlements.trim())}, now ${JSON.stringify(after)}`,
       );
     }
+  }
+
+  // The FerryxMic driver keeps the Developer ID seal and stapled ticket build-macos-mic.sh gave
+  // it: install.sh copies it out of the app, where it must verify on its own.
+  const micDriver = join(appPath, MAC_MIC_DRIVER);
+  if (signingIdentity && existsSync(micDriver)) {
+    exec("codesign", ["--verify", "--strict", "--deep", micDriver]);
   }
 
   // Fail loudly on a broken seal: a submission whose inner signature does not
@@ -2488,6 +2507,14 @@ export async function buildHost({
             }
           }
         }
+
+        // The FerryxMic driver ships only from the verified, notarized package
+        // (scripts/drivers/stage-mic-drivers.mjs); without one the bundle carries no driver.
+        runMacExec(
+          "bun",
+          [join(isolatedSource, "scripts", "drivers", "stage-mic-drivers.mjs"), "--target", "aarch64-apple-darwin"],
+          { cwd: isolatedSource, env: buildEnv, stdio: "pipe" },
+        );
 
         // Run Tauri bundling now that all arm64 binaries exist.
         //

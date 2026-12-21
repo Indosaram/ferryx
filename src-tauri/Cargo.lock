@@ -13550,7 +13550,7 @@ dependencies = [
 [[package]]
 name = "webrtc-audio-processing"
 version = "2.1.0"
-source = "git+https://github.com/5060-Solutions/webrtc-audio-processing?rev=79d84c8028de1143a8b2e30506e0b6875bf2a8a9#79d84c8028de1143a8b2e30506e0b6875bf2a8a9"
+source = "git+https://github.com/Indosaram/webrtc-audio-processing?rev=79d84c8028de1143a8b2e30506e0b6875bf2a8a9#79d84c8028de1143a8b2e30506e0b6875bf2a8a9"
 dependencies = [
  "webrtc-audio-processing-config",
  "webrtc-audio-processing-sys",
@@ -13559,12 +13559,12 @@ dependencies = [
 [[package]]
 name = "webrtc-audio-processing-config"
 version = "2.1.0"
-source = "git+https://github.com/5060-Solutions/webrtc-audio-processing?rev=79d84c8028de1143a8b2e30506e0b6875bf2a8a9#79d84c8028de1143a8b2e30506e0b6875bf2a8a9"
+source = "git+https://github.com/Indosaram/webrtc-audio-processing?rev=79d84c8028de1143a8b2e30506e0b6875bf2a8a9#79d84c8028de1143a8b2e30506e0b6875bf2a8a9"
 
 [[package]]
 name = "webrtc-audio-processing-sys"
 version = "2.1.0"
-source = "git+https://github.com/5060-Solutions/webrtc-audio-processing?rev=79d84c8028de1143a8b2e30506e0b6875bf2a8a9#79d84c8028de1143a8b2e30506e0b6875bf2a8a9"
+source = "git+https://github.com/Indosaram/webrtc-audio-processing?rev=79d84c8028de1143a8b2e30506e0b6875bf2a8a9#79d84c8028de1143a8b2e30506e0b6875bf2a8a9"
 dependencies = [
  "anyhow",
  "autotools",
