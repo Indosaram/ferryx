@@ -363,11 +363,14 @@ fn wildcard(pattern: &str, name: &str) -> bool {
     row[n.len()]
 }
 
+/// The home ssh resolves `~` and `%d` against: the account's passwd entry, not `$HOME`
+/// (OpenSSH reads `pw_dir`), so the two agree when a service or container sets `HOME` elsewhere.
+fn ssh_home() -> PathBuf {
+    crate::remote::ssh_server::Account::current().home
+}
+
 fn expand_home(value: &str) -> String {
-    let home = dirs::home_dir()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    let home = ssh_home().to_string_lossy().into_owned();
     value
         .strip_prefix("~/")
         .map(|v| format!("{home}/{v}"))
@@ -467,7 +470,7 @@ struct Config {
 impl Config {
     fn load(source: &ConfigSource<'_>) -> Result<Self, IpcError> {
         let mut directives = Vec::new();
-        let user_base = dirs::home_dir().unwrap_or_default().join(".ssh");
+        let user_base = ssh_home().join(".ssh");
         let mut seen = BTreeSet::new();
         let fixture = match source {
             ConfigSource::Fixture { user, system } => {
@@ -1130,7 +1133,11 @@ mod tests {
                 let mut host = host();
                 host.hostname = "127.0.0.1".into();
                 host.port = Some(port);
-                host.username = Some(std::env::var("USER").expect("fixture login user"));
+                host.username = Some(
+                    crate::remote::ssh_server::Account::current()
+                        .name
+                        .expect("fixture login user"),
+                );
                 host.identity_file = Some(root.join("user_key").to_string_lossy().into_owned());
                 Self {
                     fixture,
@@ -1973,7 +1980,7 @@ mod tests {
         // ssh ignores a nonexistent command-line -i before -G, whereas a config
         // IdentityFile remains in its list. Supply a real file so this row measures
         // tilde normalization and de-duplication, not missing-key CLI semantics.
-        let home = dirs::home_dir().unwrap();
+        let home = ssh_home();
         let key_dir = tempfile::Builder::new()
             .prefix("fx-argv-key-")
             .tempdir_in(&home)
