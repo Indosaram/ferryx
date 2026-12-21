@@ -15,12 +15,26 @@ Abstract:
     (InstallSubdevice, ConnectTopologies), without WDF and without the
     sample's render, offload, Bluetooth and USB endpoints.
 
-    Besides the two PortCls subdevices, the driver registers one device
-    interface (GUID_DEVINTERFACE_FERRYXMIC, reference string
-    FERRYXMIC_CONTROL_REFERENCE). Create, cleanup, close and device control
-    IRPs for that file name are handled here; every other IRP goes to PortCls
-    through PcDispatchIrp. Opens are checked against
-    D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU).
+    Besides the PortCls adapter FDO, the driver creates one non-PnP control
+    device object, \Device\FerryxMicControl (Win32 \\.\FerryxMicControl),
+    with IoCreateDeviceSecure and SDDL D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU).
+
+    IRP routing: PortCls installs its own handlers for every IRP_MJ_* (and
+    KS fast I/O) on the driver object, and those handlers treat each file
+    object's FsContext as a KS object header. The control device's file
+    objects have no such header, so they must never reach PortCls or KS.
+    DriverEntry therefore saves PortCls's table and installs DispatchRouter
+    for every major function: IRPs for the control device go to
+    ControlDispatch, which serves CREATE, CLEANUP, CLOSE and DEVICE_CONTROL
+    and fails everything else with STATUS_INVALID_DEVICE_REQUEST; IRPs for
+    the audio FDO go unchanged to the handler PortCls installed for that major
+    function (PnP is observed on the way to tear the control device down).
+    The driver's fast I/O table is replaced by one whose read, write and
+    device-control entries decline (return FALSE, forcing the IRP path) for
+    the control device and forward to KS for audio devices; every other fast
+    I/O entry is left NULL, which also just selects the IRP path.
+
+    Only one FerryxMic devnode is supported: AddDevice refuses a second one.
 
 --*/
 
@@ -28,6 +42,7 @@ Abstract:
 #include <ntifs.h>
 #include <initguid.h>
 #include "ferryxmic.h"
+#include <wdmsec.h>
 
 typedef void (*fnPcDriverUnload)(PDRIVER_OBJECT);
 static fnPcDriverUnload gPCDriverUnloadRoutine = NULL;
@@ -35,156 +50,73 @@ static fnPcDriverUnload gPCDriverUnloadRoutine = NULL;
 extern "C" DRIVER_INITIALIZE DriverEntry;
 extern "C" DRIVER_UNLOAD DriverUnload;
 DRIVER_ADD_DEVICE AddDevice;
-_Dispatch_type_(IRP_MJ_PNP) DRIVER_DISPATCH PnpHandler;
-_Dispatch_type_(IRP_MJ_CREATE) DRIVER_DISPATCH CreateHandler;
-_Dispatch_type_(IRP_MJ_CLEANUP) _Dispatch_type_(IRP_MJ_CLOSE) DRIVER_DISPATCH CloseHandler;
-_Dispatch_type_(IRP_MJ_DEVICE_CONTROL) DRIVER_DISPATCH DeviceControlHandler;
 
-//
-// File objects opened on the control interface point their FsContext here.
-// KS file objects always carry a pool-allocated object header instead.
-//
-static ULONG g_FerryxMicControlTag;
+// {ff51a968-0857-486c-90f2-5d5280dd8bd1}: class GUID IoCreateDeviceSecure
+// records for the control device's security override.
+DEFINE_GUID(GUID_DEVCLASS_FERRYXMIC_CONTROL,
+    0xff51a968, 0x0857, 0x486c, 0x90, 0xf2, 0x5d, 0x52, 0x80, 0xdd, 0x8b, 0xd1);
 
-// Symbolic link of the control interface; one root-enumerated devnode.
-static UNICODE_STRING g_ControlSymbolicLink;
+static DECLARE_CONST_UNICODE_STRING(g_ControlSddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+static DECLARE_CONST_UNICODE_STRING(g_ControlDeviceName, FERRYXMIC_CONTROL_DEVICE_NAME);
+static DECLARE_CONST_UNICODE_STRING(g_ControlLinkName, FERRYXMIC_CONTROL_LINK_NAME);
 
-// Absolute security descriptor for control-interface opens.
-static PSECURITY_DESCRIPTOR g_ControlSecurityDescriptor;
+// The one control device; NULL while no FerryxMic devnode is started.
+static PDEVICE_OBJECT g_ControlDevice;
 
-static UNICODE_STRING g_ControlFileName = RTL_CONSTANT_STRING(L"\\" FERRYXMIC_CONTROL_REFERENCE);
+// PDO of the one FerryxMic devnode this driver serves.
+static PVOID g_AdapterPdo;
 
-#pragma code_seg()
-static BOOLEAN
-IsControlFileObject(_In_opt_ PFILE_OBJECT FileObject)
-{
-    return FileObject != NULL && FileObject->FsContext == &g_FerryxMicControlTag;
-}
-
-//
-// Builds O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU) with the generic
-// rights mapped to file rights.
-//
-#pragma code_seg("INIT")
-static NTSTATUS
-BuildControlSecurityDescriptor()
-{
-    PSID systemSid = SeExports->SeLocalSystemSid;
-    PSID adminsSid = SeExports->SeAliasAdminsSid;
-    PSID interactiveSid = SeExports->SeInteractiveSid;
-
-    ULONG aclSize = sizeof(ACL)
-        + 3 * (sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG))
-        + RtlLengthSid(systemSid)
-        + RtlLengthSid(adminsSid)
-        + RtlLengthSid(interactiveSid);
-
-    PUCHAR block = (PUCHAR)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(SECURITY_DESCRIPTOR) + aclSize, FERRYXMIC_POOLTAG);
-    if (NULL == block)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)block;
-    PACL acl = (PACL)(block + sizeof(SECURITY_DESCRIPTOR));
-    PGENERIC_MAPPING mapping = IoGetFileObjectGenericMapping();
-
-    ACCESS_MASK fullAccess = GENERIC_ALL;
-    RtlMapGenericMask(&fullAccess, mapping);
-    ACCESS_MASK readWrite = GENERIC_READ | GENERIC_WRITE;
-    RtlMapGenericMask(&readWrite, mapping);
-
-    NTSTATUS status = RtlCreateAcl(acl, aclSize, ACL_REVISION);
-    if (NT_SUCCESS(status))
-    {
-        status = RtlAddAccessAllowedAce(acl, ACL_REVISION, fullAccess, systemSid);
-    }
-    if (NT_SUCCESS(status))
-    {
-        status = RtlAddAccessAllowedAce(acl, ACL_REVISION, fullAccess, adminsSid);
-    }
-    if (NT_SUCCESS(status))
-    {
-        status = RtlAddAccessAllowedAce(acl, ACL_REVISION, readWrite, interactiveSid);
-    }
-    if (NT_SUCCESS(status))
-    {
-        status = RtlCreateSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION);
-    }
-    if (NT_SUCCESS(status))
-    {
-        status = RtlSetDaclSecurityDescriptor(sd, TRUE, acl, FALSE);
-    }
-    if (NT_SUCCESS(status))
-    {
-        status = RtlSetOwnerSecurityDescriptor(sd, systemSid, FALSE);
-    }
-    if (NT_SUCCESS(status))
-    {
-        status = RtlSetGroupSecurityDescriptor(sd, systemSid, FALSE);
-    }
-
-    if (!NT_SUCCESS(status))
-    {
-        ExFreePoolWithTag(block, FERRYXMIC_POOLTAG);
-        return status;
-    }
-
-    g_ControlSecurityDescriptor = sd;
-    return STATUS_SUCCESS;
-}
+// PortCls's dispatch and fast I/O tables, saved before DispatchRouter and
+// g_FastIoRouter replace them.
+static PDRIVER_DISPATCH g_PortClsDispatch[IRP_MJ_MAXIMUM_FUNCTION + 1];
+static PFAST_IO_DISPATCH g_PortClsFastIo;
+static FAST_IO_DISPATCH g_FastIoRouter;
 
 #pragma code_seg("PAGE")
 static VOID
-DisableControlInterface()
+DeleteControlDevice()
 {
     PAGED_CODE();
 
-    if (g_ControlSymbolicLink.Buffer != NULL)
+    if (g_ControlDevice != NULL)
     {
-        (void)IoSetDeviceInterfaceState(&g_ControlSymbolicLink, FALSE);
-        RtlFreeUnicodeString(&g_ControlSymbolicLink);
-        RtlZeroMemory(&g_ControlSymbolicLink, sizeof(g_ControlSymbolicLink));
+        (void)IoDeleteSymbolicLink((PUNICODE_STRING)&g_ControlLinkName);
+        IoDeleteDevice(g_ControlDevice);
+        g_ControlDevice = NULL;
     }
 }
 
 #pragma code_seg("PAGE")
 static NTSTATUS
-EnableControlInterface(_In_ PDEVICE_OBJECT DeviceObject)
+CreateControlDevice(_In_ PDRIVER_OBJECT DriverObject)
 {
     PAGED_CODE();
 
-    if (g_ControlSymbolicLink.Buffer != NULL)
+    if (g_ControlDevice != NULL)
     {
-        // A second FerryxMic devnode gets no control interface; the installer
-        // never creates one.
         return STATUS_SUCCESS;
     }
 
-    PDEVICE_OBJECT pdo = NULL;
-    NTSTATUS status = PcGetPhysicalDeviceObject(DeviceObject, &pdo);
+    PDEVICE_OBJECT device = NULL;
+    NTSTATUS status = IoCreateDeviceSecure(
+        DriverObject, 0, (PUNICODE_STRING)&g_ControlDeviceName, FILE_DEVICE_UNKNOWN,
+        FILE_DEVICE_SECURE_OPEN, FALSE, &g_ControlSddl, &GUID_DEVCLASS_FERRYXMIC_CONTROL, &device);
     if (!NT_SUCCESS(status))
     {
         return status;
     }
 
-    UNICODE_STRING reference;
-    RtlInitUnicodeString(&reference, FERRYXMIC_CONTROL_REFERENCE);
-    status = IoRegisterDeviceInterface(pdo, &GUID_DEVINTERFACE_FERRYXMIC, &reference, &g_ControlSymbolicLink);
+    status = IoCreateSymbolicLink((PUNICODE_STRING)&g_ControlLinkName, (PUNICODE_STRING)&g_ControlDeviceName);
     if (!NT_SUCCESS(status))
     {
-        RtlZeroMemory(&g_ControlSymbolicLink, sizeof(g_ControlSymbolicLink));
+        IoDeleteDevice(device);
         return status;
     }
 
-    status = IoSetDeviceInterfaceState(&g_ControlSymbolicLink, TRUE);
-    if (!NT_SUCCESS(status))
-    {
-        RtlFreeUnicodeString(&g_ControlSymbolicLink);
-        RtlZeroMemory(&g_ControlSymbolicLink, sizeof(g_ControlSymbolicLink));
-    }
-    return status;
+    device->Flags |= DO_BUFFERED_IO;
+    device->Flags &= ~DO_DEVICE_INITIALIZING;
+    g_ControlDevice = device;
+    return STATUS_SUCCESS;
 }
 
 typedef NTSTATUS (*PFNCREATEFERRYXMICMINIPORT)(
@@ -282,7 +214,7 @@ StartDevice(
 
     if (NT_SUCCESS(status))
     {
-        status = EnableControlInterface(DeviceObject);
+        status = CreateControlDevice(DeviceObject->DriverObject);
     }
 
     SAFE_RELEASE(unknownWave);
@@ -299,12 +231,28 @@ AddDevice(
 {
     PAGED_CODE();
 
+    // One devnode only: the control device and the capture ring are global.
+    PVOID previous = InterlockedCompareExchangePointer(&g_AdapterPdo, PhysicalDeviceObject, NULL);
+    if (previous != NULL && previous != PhysicalDeviceObject)
+    {
+        return STATUS_DEVICE_BUSY;
+    }
+
     // Two subdevices: wave and topology.
-    return PcAddAdapterDevice(DriverObject, PhysicalDeviceObject, PCPFNSTARTDEVICE(StartDevice), 2, 0);
+    NTSTATUS status = PcAddAdapterDevice(DriverObject, PhysicalDeviceObject, PCPFNSTARTDEVICE(StartDevice), 2, 0);
+    if (!NT_SUCCESS(status))
+    {
+        (void)InterlockedCompareExchangePointer(&g_AdapterPdo, NULL, PhysicalDeviceObject);
+    }
+    return status;
 }
 
+//
+// Audio FDO PnP: tear the control device down before PortCls removes the
+// adapter, then hand the IRP to PortCls.
+//
 #pragma code_seg("PAGE")
-NTSTATUS
+static NTSTATUS
 PnpHandler(
     _In_    PDEVICE_OBJECT  DeviceObject,
     _Inout_ PIRP            Irp
@@ -312,148 +260,81 @@ PnpHandler(
 {
     PAGED_CODE();
 
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
-    switch (stack->MinorFunction)
+    switch (IoGetCurrentIrpStackLocation(Irp)->MinorFunction)
     {
     case IRP_MN_REMOVE_DEVICE:
+        DeleteControlDevice();
+        g_FerryxMicRing.Init();
+        g_AdapterPdo = NULL;
+        break;
     case IRP_MN_SURPRISE_REMOVAL:
     case IRP_MN_STOP_DEVICE:
-        DisableControlInterface();
+        DeleteControlDevice();
         break;
     default:
         break;
     }
 
-    return PcDispatchIrp(DeviceObject, Irp);
-}
-
-#pragma code_seg("PAGE")
-NTSTATUS
-CreateHandler(
-    _In_    PDEVICE_OBJECT  DeviceObject,
-    _Inout_ PIRP            Irp
-    )
-{
-    PAGED_CODE();
-
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
-    PFILE_OBJECT fileObject = stack->FileObject;
-
-    if (fileObject == NULL ||
-        fileObject->RelatedFileObject != NULL ||
-        !RtlEqualUnicodeString(&fileObject->FileName, &g_ControlFileName, TRUE))
-    {
-        return PcDispatchIrp(DeviceObject, Irp);
-    }
-
-    NTSTATUS status = STATUS_SUCCESS;
-    if (Irp->RequestorMode != KernelMode)
-    {
-        PIO_SECURITY_CONTEXT securityContext = stack->Parameters.Create.SecurityContext;
-        PACCESS_STATE accessState = securityContext->AccessState;
-        ACCESS_MASK granted = 0;
-        PPRIVILEGE_SET privileges = NULL;
-
-        SeLockSubjectContext(&accessState->SubjectSecurityContext);
-        BOOLEAN allowed = SeAccessCheck(
-            g_ControlSecurityDescriptor,
-            &accessState->SubjectSecurityContext,
-            TRUE,
-            securityContext->DesiredAccess,
-            accessState->PreviouslyGrantedAccess,
-            &privileges,
-            IoGetFileObjectGenericMapping(),
-            UserMode,
-            &granted,
-            &status);
-        SeUnlockSubjectContext(&accessState->SubjectSecurityContext);
-
-        if (privileges != NULL)
-        {
-            SeFreePrivileges(privileges);
-        }
-        if (!allowed && NT_SUCCESS(status))
-        {
-            status = STATUS_ACCESS_DENIED;
-        }
-    }
-
-    if (NT_SUCCESS(status))
-    {
-        fileObject->FsContext = &g_FerryxMicControlTag;
-    }
-
-    Irp->IoStatus.Status = status;
-    Irp->IoStatus.Information = 0;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return status;
-}
-
-#pragma code_seg("PAGE")
-NTSTATUS
-CloseHandler(
-    _In_    PDEVICE_OBJECT  DeviceObject,
-    _Inout_ PIRP            Irp
-    )
-{
-    PAGED_CODE();
-
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
-    if (!IsControlFileObject(stack->FileObject))
-    {
-        return PcDispatchIrp(DeviceObject, Irp);
-    }
-
-    Irp->IoStatus.Status = STATUS_SUCCESS;
-    Irp->IoStatus.Information = 0;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
+    return g_PortClsDispatch[IRP_MJ_PNP](DeviceObject, Irp);
 }
 
 //
-// Non-paged: called 100 times a second on the audio path.
+// Control device IRPs. Non-paged: DEVICE_CONTROL runs 100 times a second.
 //
 #pragma code_seg()
-NTSTATUS
-DeviceControlHandler(
-    _In_    PDEVICE_OBJECT  DeviceObject,
-    _Inout_ PIRP            Irp
-    )
+static NTSTATUS
+ControlDispatch(_Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
-    if (!IsControlFileObject(stack->FileObject))
-    {
-        return PcDispatchIrp(DeviceObject, Irp);
-    }
-
-    NTSTATUS status;
+    NTSTATUS status = STATUS_SUCCESS;
     ULONG_PTR information = 0;
     PVOID buffer = Irp->AssociatedIrp.SystemBuffer;
 
-    switch (stack->Parameters.DeviceIoControl.IoControlCode)
+    switch (stack->MajorFunction)
     {
-    case IOCTL_FERRYXMIC_WRITE:
-        if (stack->Parameters.DeviceIoControl.InputBufferLength != FERRYXMIC_FRAME_BYTES || buffer == NULL)
+    case IRP_MJ_CREATE:
+        // Only the device itself; no namespace below it.
+        if (stack->FileObject != NULL && stack->FileObject->FileName.Length != 0)
         {
-            status = STATUS_INVALID_BUFFER_SIZE;
-            break;
+            status = STATUS_OBJECT_NAME_NOT_FOUND;
         }
-        g_FerryxMicRing.WriteFrame((const ULONG*)buffer);
-        status = STATUS_SUCCESS;
         break;
 
-    case IOCTL_FERRYXMIC_VERSION:
-        if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG) || buffer == NULL)
+    case IRP_MJ_CLEANUP:
+    case IRP_MJ_CLOSE:
+        break;
+
+    case IRP_MJ_DEVICE_CONTROL:
+        switch (stack->Parameters.DeviceIoControl.IoControlCode)
         {
-            status = STATUS_BUFFER_TOO_SMALL;
+        case IOCTL_FERRYXMIC_WRITE:
+            if (stack->Parameters.DeviceIoControl.InputBufferLength != FERRYXMIC_FRAME_BYTES || buffer == NULL)
+            {
+                status = STATUS_INVALID_BUFFER_SIZE;
+                break;
+            }
+            g_FerryxMicRing.WriteFrame((const ULONG*)buffer);
+            break;
+
+        case IOCTL_FERRYXMIC_VERSION:
+            if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG) || buffer == NULL)
+            {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            *(PULONG)buffer = FERRYXMIC_DRIVER_VERSION;
+            information = sizeof(ULONG);
+            break;
+
+        default:
+            status = STATUS_INVALID_DEVICE_REQUEST;
             break;
         }
-        *(PULONG)buffer = FERRYXMIC_DRIVER_VERSION;
-        information = sizeof(ULONG);
-        status = STATUS_SUCCESS;
         break;
 
     default:
+        // Read, write, flush, query/set security, query/set information and
+        // the rest: the control device supports none of them.
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
     }
@@ -462,6 +343,71 @@ DeviceControlHandler(
     Irp->IoStatus.Information = information;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return status;
+}
+
+//
+// Installed for every IRP_MJ_*; see the routing note at the top of the file.
+//
+#pragma code_seg()
+static NTSTATUS
+DispatchRouter(
+    _In_    PDEVICE_OBJECT  DeviceObject,
+    _Inout_ PIRP            Irp
+    )
+{
+    if (DeviceObject == g_ControlDevice)
+    {
+        return ControlDispatch(Irp);
+    }
+
+    UCHAR major = IoGetCurrentIrpStackLocation(Irp)->MajorFunction;
+    if (major == IRP_MJ_PNP)
+    {
+        return PnpHandler(DeviceObject, Irp);
+    }
+    return g_PortClsDispatch[major](DeviceObject, Irp);
+}
+
+#pragma code_seg()
+static BOOLEAN
+FastIoRead(
+    _In_ PFILE_OBJECT FileObject, _In_ PLARGE_INTEGER FileOffset, _In_ ULONG Length, _In_ BOOLEAN Wait,
+    _In_ ULONG LockKey, _Out_ PVOID Buffer, _Out_ PIO_STATUS_BLOCK IoStatus, _In_ PDEVICE_OBJECT DeviceObject)
+{
+    if (DeviceObject == g_ControlDevice || g_PortClsFastIo == NULL || g_PortClsFastIo->FastIoRead == NULL)
+    {
+        return FALSE;
+    }
+    return g_PortClsFastIo->FastIoRead(FileObject, FileOffset, Length, Wait, LockKey, Buffer, IoStatus, DeviceObject);
+}
+
+#pragma code_seg()
+static BOOLEAN
+FastIoWrite(
+    _In_ PFILE_OBJECT FileObject, _In_ PLARGE_INTEGER FileOffset, _In_ ULONG Length, _In_ BOOLEAN Wait,
+    _In_ ULONG LockKey, _In_ PVOID Buffer, _Out_ PIO_STATUS_BLOCK IoStatus, _In_ PDEVICE_OBJECT DeviceObject)
+{
+    if (DeviceObject == g_ControlDevice || g_PortClsFastIo == NULL || g_PortClsFastIo->FastIoWrite == NULL)
+    {
+        return FALSE;
+    }
+    return g_PortClsFastIo->FastIoWrite(FileObject, FileOffset, Length, Wait, LockKey, Buffer, IoStatus, DeviceObject);
+}
+
+#pragma code_seg()
+static BOOLEAN
+FastIoDeviceControl(
+    _In_ PFILE_OBJECT FileObject, _In_ BOOLEAN Wait, _In_opt_ PVOID InputBuffer, _In_ ULONG InputBufferLength,
+    _Out_opt_ PVOID OutputBuffer, _In_ ULONG OutputBufferLength, _In_ ULONG IoControlCode,
+    _Out_ PIO_STATUS_BLOCK IoStatus, _In_ PDEVICE_OBJECT DeviceObject)
+{
+    if (DeviceObject == g_ControlDevice || g_PortClsFastIo == NULL || g_PortClsFastIo->FastIoDeviceControl == NULL)
+    {
+        return FALSE;
+    }
+    return g_PortClsFastIo->FastIoDeviceControl(
+        FileObject, Wait, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength,
+        IoControlCode, IoStatus, DeviceObject);
 }
 
 #pragma code_seg("PAGE")
@@ -476,11 +422,7 @@ DriverUnload(
     {
         gPCDriverUnloadRoutine(DriverObject);
     }
-    if (g_ControlSecurityDescriptor != NULL)
-    {
-        ExFreePoolWithTag(g_ControlSecurityDescriptor, FERRYXMIC_POOLTAG);
-        g_ControlSecurityDescriptor = NULL;
-    }
+    DeleteControlDevice();
 }
 
 #pragma code_seg("INIT")
@@ -491,27 +433,26 @@ DriverEntry(
     )
 {
     g_FerryxMicRing.Init();
-    RtlZeroMemory(&g_ControlSymbolicLink, sizeof(g_ControlSymbolicLink));
 
-    NTSTATUS status = BuildControlSecurityDescriptor();
+    NTSTATUS status = PcInitializeAdapterDriver(DriverObject, RegistryPathName, (PDRIVER_ADD_DEVICE)AddDevice);
     if (!NT_SUCCESS(status))
     {
         return status;
     }
 
-    status = PcInitializeAdapterDriver(DriverObject, RegistryPathName, (PDRIVER_ADD_DEVICE)AddDevice);
-    if (!NT_SUCCESS(status))
+    for (ULONG major = 0; major <= IRP_MJ_MAXIMUM_FUNCTION; major++)
     {
-        ExFreePoolWithTag(g_ControlSecurityDescriptor, FERRYXMIC_POOLTAG);
-        g_ControlSecurityDescriptor = NULL;
-        return status;
+        g_PortClsDispatch[major] = DriverObject->MajorFunction[major];
+        DriverObject->MajorFunction[major] = DispatchRouter;
     }
 
-    DriverObject->MajorFunction[IRP_MJ_PNP] = PnpHandler;
-    DriverObject->MajorFunction[IRP_MJ_CREATE] = CreateHandler;
-    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = CloseHandler;
-    DriverObject->MajorFunction[IRP_MJ_CLOSE] = CloseHandler;
-    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DeviceControlHandler;
+    g_PortClsFastIo = DriverObject->FastIoDispatch;
+    RtlZeroMemory(&g_FastIoRouter, sizeof(g_FastIoRouter));
+    g_FastIoRouter.SizeOfFastIoDispatch = sizeof(g_FastIoRouter);
+    g_FastIoRouter.FastIoRead = FastIoRead;
+    g_FastIoRouter.FastIoWrite = FastIoWrite;
+    g_FastIoRouter.FastIoDeviceControl = FastIoDeviceControl;
+    DriverObject->FastIoDispatch = &g_FastIoRouter;
 
     gPCDriverUnloadRoutine = DriverObject->DriverUnload;
     DriverObject->DriverUnload = DriverUnload;

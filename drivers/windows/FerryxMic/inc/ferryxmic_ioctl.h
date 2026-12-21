@@ -22,25 +22,18 @@ Abstract:
 #define _FERRYXMIC_IOCTL_H_
 
 //
-// Device interface class the driver registers on its devnode. Clients find the
-// control path with SetupDiGetClassDevs(&GUID_DEVINTERFACE_FERRYXMIC,
-// DIGCF_PRESENT | DIGCF_DEVICEINTERFACE).
-// {ff51a968-0857-486c-90f2-5d5280dd8bd1}
+// The driver serves IOCTLs on a separate non-PnP control device, never on the
+// audio device stack. User mode opens FERRYXMIC_CONTROL_WIN32_PATH; the path
+// is absent while no FerryxMic devnode is started.
 //
-DEFINE_GUID(GUID_DEVINTERFACE_FERRYXMIC,
-    0xff51a968, 0x0857, 0x486c, 0x90, 0xf2, 0x5d, 0x52, 0x80, 0xdd, 0x8b, 0xd1);
+#define FERRYXMIC_CONTROL_DEVICE_NAME   L"\\Device\\FerryxMicControl"
+#define FERRYXMIC_CONTROL_LINK_NAME     L"\\DosDevices\\Global\\FerryxMicControl"
+#define FERRYXMIC_CONTROL_WIN32_PATH    L"\\\\.\\FerryxMicControl"
 
 //
 // Root-enumerated hardware ID of the FerryxMic devnode.
 //
 #define FERRYXMIC_HARDWARE_ID           L"Root\\FerryxMic"
-
-//
-// Reference string the control interface is registered with. The driver
-// answers create/ioctl/close for this file name itself; every other file
-// object belongs to PortCls.
-//
-#define FERRYXMIC_CONTROL_REFERENCE     L"FerryxMicControl"
 
 //
 // Stream format the feeder writes: 48 kHz, mono, 32-bit IEEE float.

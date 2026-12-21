@@ -18,7 +18,24 @@ use ferryx_rd_host::virtual_mic_windows::{
     MicDriverProbe,
 };
 use std::f32::consts::TAU;
+use std::ffi::c_void;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Register_Notification, CM_Unregister_Notification, CM_NOTIFY_ACTION,
+    CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER,
+    CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CR_SUCCESS, HCMNOTIFICATION,
+};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, WAIT_OBJECT_0};
+use windows::Win32::Media::Audio::{AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVINTERFACE_AUDIO_CAPTURE};
+use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     eCapture, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
@@ -33,26 +50,105 @@ use windows::Win32::System::Variant::VT_LPWSTR;
 const ENDPOINT_NAME: &str = "Ferryx Microphone";
 const TONE_HZ: f32 = 1000.0;
 
-/// Polls `check` until it yields a value or `limit` passes; device arrival
-/// has no event this test can subscribe to without a window.
-fn wait_for<T>(what: &str, limit: Duration, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + limit;
-    loop {
-        if let Some(value) = check() {
-            return value;
+/// Endpoint arrival notifications: every arrival of a
+/// `DEVINTERFACE_AUDIO_CAPTURE` interface (an audio capture endpoint) sends
+/// one message. Register before the action that adds the device.
+struct CaptureArrivals {
+    notify: HCMNOTIFICATION,
+    rx: Receiver<()>,
+    _tx: Box<Sender<()>>,
+}
+
+unsafe extern "system" fn on_capture_arrival(
+    _notify: HCMNOTIFICATION,
+    context: *const c_void,
+    action: CM_NOTIFY_ACTION,
+    _data: *const CM_NOTIFY_EVENT_DATA,
+    _size: u32,
+) -> u32 {
+    if action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL {
+        // SAFETY: `context` is the boxed Sender owned by CaptureArrivals,
+        // which unregisters before dropping it.
+        let _ = unsafe { &*context.cast::<Sender<()>>() }.send(());
+    }
+    0
+}
+
+impl CaptureArrivals {
+    fn register() -> Self {
+        let (tx, rx) = channel();
+        let tx = Box::new(tx);
+        let mut filter = CM_NOTIFY_FILTER {
+            cbSize: std::mem::size_of::<CM_NOTIFY_FILTER>() as u32,
+            FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+            ..Default::default()
+        };
+        // SAFETY: the union's DeviceInterface arm starts with its ClassGuid.
+        unsafe {
+            std::ptr::addr_of_mut!(filter.u)
+                .cast::<windows::core::GUID>()
+                .write(DEVINTERFACE_AUDIO_CAPTURE)
+        };
+        let mut notify = HCMNOTIFICATION::default();
+        // SAFETY: filter and context outlive the registration (see Drop).
+        let result = unsafe {
+            CM_Register_Notification(
+                &filter,
+                Some(std::ptr::from_ref::<Sender<()>>(&tx).cast()),
+                Some(on_capture_arrival),
+                &mut notify,
+            )
+        };
+        assert_eq!(result, CR_SUCCESS, "CM_Register_Notification");
+        Self { notify, rx, _tx: tx }
+    }
+
+    /// Returns `check()` once it yields a value, re-checking after every
+    /// endpoint arrival; panics when nothing arrives within `limit`.
+    fn wait_for<T>(&self, what: &str, limit: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            self.rx
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("timed out after {limit:?} waiting for {what}"));
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out after {limit:?} waiting for {what}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
+impl Drop for CaptureArrivals {
+    fn drop(&mut self) {
+        // SAFETY: registered in `register`; returns after in-flight callbacks.
+        unsafe { CM_Unregister_Notification(self.notify) };
+    }
+}
+
+/// Opens the control device directly so the test can send it IRPs the
+/// client API never sends.
+fn raw_control_handle() -> HANDLE {
+    let path: Vec<u16> = contract::CONTROL_PATH.encode_utf16().chain([0]).collect();
+    // SAFETY: valid NUL-terminated path; closed by the caller.
+    unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            (GENERIC_READ | GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .expect("open the control device")
+}
+
 #[test]
-fn probe_agrees_with_interface_presence() {
+fn probe_agrees_with_control_device_presence() {
     let opened = FerryxMicDevice::open()
-        .expect("SetupAPI enumeration")
+        .expect("open the control device")
         .is_some();
     match probe() {
         MicDriverProbe::NotInstalled => assert!(!opened),
@@ -131,8 +227,17 @@ fn record_while(
         let format_ptr: *mut WAVEFORMATEX = client.GetMixFormat().expect("GetMixFormat");
         let format = *format_ptr;
         client
-            .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, format_ptr, None)
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                1_000_000,
+                0,
+                format_ptr,
+                None,
+            )
             .expect("IAudioClient::Initialize");
+        let ready = CreateEventW(None, false, false, None).expect("CreateEventW");
+        client.SetEventHandle(ready).expect("SetEventHandle");
         CoTaskMemFree(Some(format_ptr.cast()));
         let capture: IAudioCaptureClient = client.GetService().expect("IAudioCaptureClient");
         let channels = format.nChannels as usize;
@@ -148,7 +253,13 @@ fn record_while(
             while Instant::now() < end {
                 let mut packet = capture.GetNextPacketSize().expect("GetNextPacketSize");
                 if packet == 0 {
-                    std::thread::sleep(Duration::from_millis(5));
+                    // The engine signals `ready` once per period; 200 ms
+                    // bounds a stalled stream so the deadline still applies.
+                    let signalled = WaitForSingleObject(ready, 200);
+                    assert!(
+                        signalled == WAIT_OBJECT_0 || Instant::now() >= end,
+                        "capture stream stalled"
+                    );
                     continue;
                 }
                 while packet > 0 {
@@ -173,6 +284,7 @@ fn record_while(
             }
         });
         client.Stop().expect("Stop");
+        CloseHandle(ready).expect("CloseHandle(ready)");
         (samples, rate)
     }
 }
@@ -204,6 +316,7 @@ fn driver_lifecycle_on_a_test_signed_vm() {
     }
 
     // Repeated installs: the second one updates the same devnode.
+    let arrivals = CaptureArrivals::register();
     let first = install_mic_driver(inf.as_ref()).expect("first install");
     println!("install #1: {first:?}");
     let second = install_mic_driver(inf.as_ref()).expect("second install");
@@ -213,11 +326,16 @@ fn driver_lifecycle_on_a_test_signed_vm() {
         "a second install must not add a devnode"
     );
 
-    let device = wait_for(
-        "the FerryxMic control interface",
+    // The endpoint appears after the adapter's StartDevice, which creates
+    // the control device, has returned.
+    let endpoint = arrivals.wait_for(
+        "the Ferryx Microphone endpoint",
         Duration::from_secs(30),
-        || FerryxMicDevice::open().expect("SetupAPI enumeration"),
+        find_endpoint,
     );
+    let device = FerryxMicDevice::open()
+        .expect("open the control device")
+        .expect("control device present once the endpoint exists");
     assert_eq!(device.version().expect("version"), contract::DRIVER_VERSION);
     assert_eq!(
         probe(),
@@ -225,6 +343,35 @@ fn driver_lifecycle_on_a_test_signed_vm() {
             version: contract::DRIVER_VERSION
         }
     );
+
+    // IRPs the control device does not serve fail instead of reaching
+    // PortCls/KS (a KS handler would treat FsContext as a KS object header).
+    unsafe {
+        let raw = raw_control_handle();
+        let mut buf = [0u8; 16];
+        let mut moved = 0u32;
+        assert!(ReadFile(raw, Some(&mut buf), Some(&mut moved), None).is_err(), "ReadFile");
+        assert!(WriteFile(raw, Some(&buf), Some(&mut moved), None).is_err(), "WriteFile");
+        assert!(FlushFileBuffers(raw).is_err(), "FlushFileBuffers");
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // The I/O manager may answer this for the device object itself; the
+        // point is that it returns rather than reaching KS.
+        let security = GetSecurityInfo(
+            raw,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        );
+        println!("GetSecurityInfo on the control handle: {security:?}");
+        if !descriptor.0.is_null() {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        CloseHandle(raw).expect("CloseHandle");
+    }
 
     // Malformed input is refused with STATUS_INVALID_BUFFER_SIZE / BUFFER_TOO_SMALL.
     for len in [
@@ -282,11 +429,6 @@ fn driver_lifecycle_on_a_test_signed_vm() {
     assert!(p99 < Duration::from_millis(1), "p99 IOCTL time {p99:?}");
 
     // Tone in, tone out.
-    let endpoint = wait_for(
-        "the Ferryx Microphone endpoint",
-        Duration::from_secs(30),
-        find_endpoint,
-    );
     let (samples, rate) = record_while(&endpoint, Duration::from_secs(3), || {
         let mut phase = 0.0f32;
         let start = Instant::now();

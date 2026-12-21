@@ -14,8 +14,8 @@
 
 /// The driver contract, kept in step with `inc/ferryxmic_ioctl.h`.
 pub mod contract {
-    /// `GUID_DEVINTERFACE_FERRYXMIC` {ff51a968-0857-486c-90f2-5d5280dd8bd1}.
-    pub const INTERFACE_GUID: u128 = 0xff51a968_0857_486c_90f2_5d5280dd8bd1;
+    /// `FERRYXMIC_CONTROL_WIN32_PATH`: the driver's non-PnP control device.
+    pub const CONTROL_PATH: &str = r"\\.\FerryxMicControl";
     pub const HARDWARE_ID: &str = "Root\\FerryxMic";
     pub const SAMPLE_RATE: u32 = 48_000;
     pub const FRAME_SAMPLES: usize = 480;
@@ -92,22 +92,19 @@ mod imp {
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
         DiUninstallDriverW, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList,
         SetupDiCreateDeviceInfoW, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
-        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInstallParamsW,
-        SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW, SetupDiGetINFClassW,
+        SetupDiGetClassDevsW, SetupDiGetDeviceInstallParamsW, SetupDiGetDeviceRegistryPropertyW,
+        SetupDiGetINFClassW,
         SetupDiSetDeviceRegistryPropertyW, UpdateDriverForPlugAndPlayDevicesW, DICD_GENERATE_ID,
-        DIF_REGISTERDEVICE, DIF_REMOVE, DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+        DIF_REGISTERDEVICE, DIF_REMOVE, DIGCF_ALLCLASSES,
         DIUNINSTALLDRIVER_FLAGS, DI_NEEDREBOOT, DI_NEEDRESTART, HDEVINFO, INSTALLFLAG_FORCE,
-        MAX_CLASS_NAME_LEN, SPDRP_HARDWAREID, SP_DEVICE_INTERFACE_DATA,
-        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W,
+        MAX_CLASS_NAME_LEN, SPDRP_HARDWAREID, SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W,
     };
-    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows::Win32::System::IO::DeviceIoControl;
 
-    const INTERFACE_GUID: GUID = GUID::from_u128(contract::INTERFACE_GUID);
-    const ERROR_NO_MORE_ITEMS: i32 = 259;
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -192,14 +189,14 @@ mod imp {
         }
     }
 
-    /// Whether the driver's control interface is present.
+    /// Whether the driver's control device is present.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum MicDriverProbe {
         NotInstalled,
         Installed {
             version: u32,
         },
-        /// The interface exists but could not be opened or queried.
+        /// The control device exists but could not be opened or queried.
         Failed(String),
     }
 
@@ -215,21 +212,18 @@ mod imp {
         }
     }
 
-    /// An open handle on the FerryxMic control interface.
+    /// An open handle on the FerryxMic control device.
     pub struct FerryxMicDevice {
         handle: OwnedHandle,
     }
 
     impl FerryxMicDevice {
-        /// Opens the first present FerryxMic interface; `Ok(None)` when the
+        /// Opens the FerryxMic control device; `Ok(None)` when the
         /// driver is not installed or its device is not started.
         pub fn open() -> Result<Option<Self>> {
-            let Some(path) = interface_path()? else {
-                return Ok(None);
-            };
-            let wide_path = wide(&path);
+            let wide_path = wide(contract::CONTROL_PATH);
             // SAFETY: valid NUL-terminated path; the handle is owned below.
-            let handle = unsafe {
+            let opened = unsafe {
                 CreateFileW(
                     PCWSTR(wide_path.as_ptr()),
                     GENERIC_READ.0 | GENERIC_WRITE.0,
@@ -239,8 +233,15 @@ mod imp {
                     FILE_ATTRIBUTE_NORMAL,
                     None,
                 )
-            }
-            .with_context(|| format!("opening FerryxMic interface {path}"))?;
+            };
+            let handle = match opened {
+                Ok(handle) => handle,
+                Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(None),
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("opening {}", contract::CONTROL_PATH))
+                }
+            };
             // SAFETY: CreateFileW returned a fresh handle that nothing else owns.
             let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
             Ok(Some(Self { handle }))
@@ -290,76 +291,6 @@ mod imp {
             }
             Ok(u32::from_le_bytes(out))
         }
-    }
-
-    fn interface_path() -> Result<Option<String>> {
-        // SAFETY: plain SetupAPI enumeration; the set is owned by the guard.
-        let set = unsafe {
-            SetupDiGetClassDevsW(
-                Some(&INTERFACE_GUID as *const GUID),
-                PCWSTR::null(),
-                None,
-                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-            )
-        }
-        .context("SetupDiGetClassDevs(FerryxMic interface)")?;
-        let set = DevInfoSet(set);
-
-        let mut interface = SP_DEVICE_INTERFACE_DATA {
-            cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `interface` is a correctly sized out-parameter.
-        if unsafe { SetupDiEnumDeviceInterfaces(set.0, None, &INTERFACE_GUID, 0, &mut interface) }
-            .is_err()
-        {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_NO_MORE_ITEMS) {
-                return Ok(None);
-            }
-            return Err(error).context("SetupDiEnumDeviceInterfaces(FerryxMic)");
-        }
-
-        let mut required = 0u32;
-        // SAFETY: size query; failing with ERROR_INSUFFICIENT_BUFFER is expected.
-        let _ = unsafe {
-            SetupDiGetDeviceInterfaceDetailW(
-                set.0,
-                &interface,
-                None,
-                0,
-                Some(&mut required as *mut u32),
-                None,
-            )
-        };
-        let offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
-        if (required as usize) <= offset {
-            bail!("SetupDiGetDeviceInterfaceDetail reported size {required}");
-        }
-        // u64 storage keeps the detail struct aligned.
-        let mut storage = vec![0u64; (required as usize).div_ceil(8)];
-        let detail = storage
-            .as_mut_ptr()
-            .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
-        // SAFETY: `storage` holds at least `required` bytes, aligned for the struct.
-        unsafe {
-            (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-            SetupDiGetDeviceInterfaceDetailW(set.0, &interface, Some(detail), required, None, None)
-                .context("SetupDiGetDeviceInterfaceDetail(FerryxMic)")?;
-        }
-        let max_units = (required as usize - offset) / 2;
-        // SAFETY: DevicePath is NUL-terminated within the `required` bytes.
-        let units = unsafe {
-            std::slice::from_raw_parts(
-                storage.as_ptr().cast::<u8>().add(offset).cast::<u16>(),
-                max_units,
-            )
-        };
-        let len = units
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(units.len());
-        Ok(Some(String::from_utf16_lossy(&units[..len])))
     }
 
     /// Every devnode (present or not) whose hardware IDs include `Root\FerryxMic`.
@@ -668,21 +599,13 @@ mod tests {
         );
         assert_eq!(define("FERRYXMIC_HARDWARE_ID"), r#"L"Root\\FerryxMic""#);
 
-        let guid = HEADER
-            .split("DEFINE_GUID(GUID_DEVINTERFACE_FERRYXMIC,")
+        let path = HEADER
+            .split("#define FERRYXMIC_CONTROL_WIN32_PATH")
             .nth(1)
-            .and_then(|rest| rest.split(");").next())
-            .expect("GUID_DEVINTERFACE_FERRYXMIC definition");
-        let parts: Vec<u128> = guid
-            .split(',')
-            .map(|part| u128::from_str_radix(part.trim().trim_start_matches("0x"), 16).unwrap())
-            .collect();
-        assert_eq!(parts.len(), 11);
-        let mut value = (parts[0] << 96) | (parts[1] << 80) | (parts[2] << 64);
-        for (index, byte) in parts[3..].iter().enumerate() {
-            value |= byte << (56 - 8 * index);
-        }
-        assert_eq!(value, contract::INTERFACE_GUID);
+            .and_then(|rest| rest.split('"').nth(1))
+            .expect("FERRYXMIC_CONTROL_WIN32_PATH definition");
+        // The header spells the C literal L"\\\\.\\FerryxMicControl".
+        assert_eq!(path.replace("\\\\", "\\"), contract::CONTROL_PATH);
     }
 
     #[test]
