@@ -312,10 +312,23 @@ pub fn read_in_root(
     if !(comparable_candidate.starts_with(comparable(&lexical_root))
         || comparable_candidate.starts_with(comparable(&canonical_root)))
     {
+        #[cfg(windows)]
+        {
+            // On Windows an absolute path can spell the same root with an 8.3 short name
+            // (e.g. `RUNNER~1` vs `runneradmin`). Canonicalize before rejecting, mapping any
+            // failure to `OutsideWorktree` so callers learn nothing about paths outside.
+            let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+                return Err(WorktreeFileReadError::OutsideWorktree);
+            };
+            if !comparable(&canonical).starts_with(comparable(&canonical_root)) {
+                return Err(WorktreeFileReadError::OutsideWorktree);
+            }
+        }
+        #[cfg(not(windows))]
         return Err(WorktreeFileReadError::OutsideWorktree);
     }
     let canonical = std::fs::canonicalize(&candidate).map_err(io_error)?;
-    if !canonical.starts_with(&canonical_root) {
+    if !comparable(&canonical).starts_with(comparable(&canonical_root)) {
         return Err(WorktreeFileReadError::OutsideWorktree);
     }
     if !std::fs::metadata(&canonical).map_err(io_error)?.is_file() {

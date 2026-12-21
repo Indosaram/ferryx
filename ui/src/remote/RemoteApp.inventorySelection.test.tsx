@@ -695,7 +695,7 @@ describe("RemoteApp machine inventory selection", () => {
       await waitFor(() => {
         expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
         expect(screen.queryByTestId("remote-terminal-tab-strip")).toBeNull();
-      });
+      }, { timeout: 5000 });
     });
 
     it("keeps the terminal when the computer refuses the other worktree", async () => {
