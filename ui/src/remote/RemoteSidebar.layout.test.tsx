@@ -1,6 +1,6 @@
 // Phone widths stack one section per machine; an offline machine must not take an equal share of
 // the height from the machine the user can open.
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RemoteSidebar } from "./RemoteSidebar";
@@ -129,22 +129,66 @@ describe("remote sidebar section retry", () => {
 });
 
 describe("remote sidebar on a phone", () => {
-  it("names each unreachable computer in the grouped list, whose project headings it never draws", () => {
-    const offline = { ...section("Studio Mac", "offline", false), machineId: "studio" };
-    render(<RemoteSidebar sections={[offline, section("Laptop", "ok", true)]} density="touch" groupedTouch
-      pending={null} onSelect={() => undefined} view="worktrees" />);
+  it("folds every unreachable computer into one Offline row that expands to a Retry per machine", () => {
+    const offline = (machineId: string, label: string, code: string): RemoteSidebarSection => ({
+      ...section(label, "offline", false), machineId, error: { code, message: "raw relay diagnostics" },
+    });
+    const failed: RemoteSidebarSection = { ...section("Build box", "error", false), machineId: "build", error: { code: "UNAUTHORIZED", message: "raw" } };
+    const onRetrySection = vi.fn();
+    render(<RemoteSidebar sections={[offline("studio", "Studio Mac", "OFFLINE"), section("Laptop", "ok", true), offline("gone", "Old VM", "HOST_UNKNOWN"), failed]}
+      density="touch" groupedTouch pending={null} onSelect={() => undefined} onRetrySection={onRetrySection} view="worktrees" />);
 
-    const failed = screen.getAllByTestId("remote-sidebar-section").find((el) => el.dataset.machineId === "studio");
-    if (!failed) throw new Error("expected the offline section");
-    expect(failed.querySelector('[data-testid="remote-sidebar-section-machine"]')).toHaveTextContent("Studio Mac");
-    expect(failed.querySelector('[role="status"]')).toHaveTextContent("Can't reach this computer right now.");
+    const group = screen.getByTestId("remote-sidebar-offline-group");
+    expect(group).toHaveTextContent("Offline · 3 computers");
+    expect(group).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getAllByTestId("remote-sidebar-section").map((el) => el.dataset.machineId)).toEqual(["Laptop"]);
+
+    fireEvent.click(group);
+    expect(group).toHaveAttribute("aria-expanded", "true");
+    const rows = screen.getAllByTestId("remote-sidebar-section").filter((el) => el.dataset.machineId !== "Laptop");
+    expect(rows.map((el) => el.dataset.machineId)).toEqual(["studio", "gone", "build"]);
+    expect(rows.map((el) => el.querySelector('[role="status"]')?.textContent)).toEqual([
+      "Offline",
+      "No longer on this account",
+      userFacingError(failed.error, { action: "load the worktrees" }),
+    ]);
+    expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(3);
+    fireEvent.click(within(rows[1]!).getByRole("button", { name: "Retry" }));
+    expect(onRetrySection).toHaveBeenCalledExactlyOnceWith("gone");
   });
-  it.each(["macos", "windows", "linux", "unknown"] as const)("shows the %s glyph in the grouped touch host subtitle alongside a PR", (platform) => {
+
+  it("draws nothing for a reachable computer without projects, and one empty state when none has any", () => {
+    const bare = (machineId: string): RemoteSidebarSection => ({ ...section(machineId, "ok", false), model: sidebarModelFixture([]), signals: {} });
+    const { unmount } = render(<RemoteSidebar sections={[bare("empty-mac"), section("Laptop", "ok", true)]} density="touch" groupedTouch
+      pending={null} onSelect={() => undefined} view="worktrees" />);
+    expect(screen.queryByText("No projects registered yet.")).toBeNull();
+    expect(screen.queryByTestId("remote-sidebar-empty")).toBeNull();
+    expect(screen.getAllByTestId("remote-sidebar-section").map((el) => el.dataset.machineId)).toEqual(["Laptop"]);
+    unmount();
+
+    render(<RemoteSidebar sections={[bare("empty-mac")]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
+    expect(screen.getByTestId("remote-sidebar-empty")).toHaveTextContent("No projects yet");
+    expect(screen.queryByText("No projects registered yet.")).toBeNull();
+  });
+
+  it("names a hash-labeled project by its checkout folder and drops a host suffix the list already names", () => {
+    const model = sidebarModelFixture([
+      { workspaceId: "ws-hash", slug: null, projectLabel: "project-e239249ef3784055a0d362aef583" },
+      { workspaceId: "ws-pt", slug: "main", projectLabel: "piratetalk (omarchy)" },
+    ]);
+    model.projects[0]!.worktrees[0]!.path = "/srv/code/ferryx-site";
+    render(<RemoteSidebar sections={[{ ...section("omarchy", "ok", true), model }]} density="touch" groupedTouch
+      pending={null} onSelect={() => undefined} view="worktrees" />);
+    const headings = screen.getAllByTestId("remote-sidebar-group-toggle").map((el) => el.textContent);
+    expect(headings).toEqual(["ferryx-site", "piratetalk"]);
+    expect(document.body).not.toHaveTextContent("project-e239249ef");
+  });
+
+  it("shows an unlinked PR on the worktree row's second line", () => {
     const machine = section("remote-host", "ok", true);
     const row = machine.model?.projects[0]?.worktrees[0];
     if (!row) throw new Error("expected worktree fixture");
-    row.hostLabel = "remote-host";
-    row.hostPlatform = platform;
     row.pullRequest = {
       laneKey: "lane-1",
       repo: "Indosaram/ferryx",
@@ -156,10 +200,9 @@ describe("remote sidebar on a phone", () => {
       observedAt: "2026-12-03T00:00:00Z",
     };
     render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
-    const button = screen.getByRole("button", { name: /main remote-host/ });
-    expect(button).toHaveClass("min-h-[44px]");
-    expect(button.querySelector("[data-platform]")).toHaveAttribute("data-platform", platform);
-    expect(button).toHaveTextContent("#42 open");
+    const button = screen.getByRole("button", { name: /main/ });
+    expect(button).toHaveClass("min-h-12");
+    expect(button).toHaveTextContent("No agent running · #42 open");
   });
 
   it("does not select an out-of-date worktree in grouped touch mode", () => {
@@ -260,6 +303,21 @@ describe("remote sidebar on a phone", () => {
           providerSessionId: null,
           activityState: "working",
         },
+        {
+          machineId: "sessions-mac",
+          workspaceId: "ws-ferryx",
+          worktreeSlug: "main",
+          worktreeLabel: "main",
+          cwd: "/fixture/ws-ferryx/main",
+          sessionId: "sess-codex-1",
+          daemonEpoch: "epoch-1",
+          title: "Write release notes",
+          running: true,
+          agentType: "codex",
+          providerSessionId: null,
+          activityState: null,
+          activityObservedAt: Date.now() - 5 * 60_000,
+        },
       ],
       error: null,
     };
@@ -278,14 +336,17 @@ describe("remote sidebar on a phone", () => {
       />,
     );
 
-    const sessionBtn = screen.getByTestId("remote-sidebar-session-row");
+    const [sessionBtn, idleBtn] = screen.getAllByTestId("remote-sidebar-session-row");
     expect(sessionBtn).toHaveTextContent("Refactor mobile UI");
     expect(sessionBtn).toHaveTextContent("Working");
-    fireEvent.click(sessionBtn);
+    expect(idleBtn).toHaveTextContent("Write release notes");
+    expect(idleBtn).toHaveTextContent(/5m$/);
+    expect(screen.getByTestId("remote-sidebar-row")).toContainElement(idleBtn!);
+    fireEvent.click(sessionBtn!);
     expect(onSelectSession).toHaveBeenCalledTimes(1);
     expect(onSelectSession.mock.calls[0]?.[0]?.session.sessionId).toBe("sess-claude-1");
 
-    const newChatBtn = screen.getByTestId("remote-sidebar-worktree-new-chat");
+    const newChatBtn = screen.getByRole("button", { name: "New chat in ferryx" });
     fireEvent.click(newChatBtn);
     expect(onNewChat).toHaveBeenCalledTimes(1);
     expect(onNewChat.mock.calls[0]?.[0]?.node.workspaceId).toBe("ws-ferryx");

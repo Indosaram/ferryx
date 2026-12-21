@@ -2500,10 +2500,12 @@ describe("RemoteApp - Account Session Phone Flow", () => {
         { status: 502, headers: { "content-type": "application/json" } },
       ),
     );
-    // The failed machine keeps its own section in the phone list, which words the failure plainly
-    // and offers Retry there.
+    // The unreachable machine is listed under the phone list's Offline row, which words it
+    // plainly and offers Retry there.
+    fireEvent.click(await within(picker).findByTestId("remote-sidebar-offline-group"));
     const section = await within(picker).findByTestId("remote-sidebar-section");
-    const notice = await waitFor(() => within(section).getByText(/Couldn't (load|reach)|Can't reach/));
+    const notice = await waitFor(() => within(section).getByRole("status"));
+    expect(notice.textContent).toBe("Offline");
     expect(notice.textContent).not.toContain("GRANT_DELIVERY_FAILED");
     expect(picker.textContent).not.toContain("GRANT_DELIVERY_FAILED");
     expect(within(section).getByRole("button", { name: "Retry" })).toBeDefined();

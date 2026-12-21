@@ -189,8 +189,11 @@ describe("account sidebar presence", () => {
     const picker = await openWorkspacePicker({ timeout: 5000 });
     await waitFor(() => requireSidebarRow(A.workspaceId, "main", machineSection(picker, A.machineId)), { timeout: 5000 });
 
+    // The phone list folds unreachable computers into one Offline row at the bottom.
+    expect(picker.querySelector(`[data-machine-id="${B.machineId}"]`)).toBeNull();
+    fireEvent.click(within(picker).getByTestId("remote-sidebar-offline-group"));
     const sectionB = machineSection(picker, B.machineId);
-    expect(within(sectionB).getByRole("status")).toHaveTextContent(OFFLINE_TEXT);
+    expect(within(sectionB).getByRole("status")).toHaveTextContent(/^Offline$/);
     expect(machineSection(picker, A.machineId)).not.toHaveTextContent(OFFLINE_TEXT);
   }, 20000);
 });
