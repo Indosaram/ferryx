@@ -27,7 +27,7 @@ mod key_encoder;
 mod lifecycle;
 mod mouse;
 mod mouse_encoder;
-mod paste;
+pub mod paste;
 mod placeholders;
 #[cfg(feature = "native-terminal")]
 pub mod platform;
@@ -75,6 +75,10 @@ pub use images::{ImagePlacementSnapshot, TerminalImage};
 pub use input::NativeTerminalInput;
 pub use key::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
 pub use mouse::{MouseAction, MouseButton, MouseEvent, MousePosition, MouseRendererSize};
+pub use paste::{
+    classify_paste, encode_non_bracketed_multiline, quote_url_for_prompt, render_visible_preview,
+    sanitize_paste_text, PasteContext, PasteDecision, PasteHazard, LARGE_PASTE_BYTES,
+};
 pub use program_status::{
     ProgramStatusEvent, ProgramStatusKind, ProgramStatusReport, ProgramStatusSink,
     ProgramStatusState, PromptKind,
