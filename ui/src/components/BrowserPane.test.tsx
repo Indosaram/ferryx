@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserTab } from "../lib/types";
@@ -310,7 +310,7 @@ describe("BrowserPane shortcuts without mounted Ferryx toolbar", () => {
     });
     expect(screen.getByTestId("browser-pane-alert")).toHaveTextContent("Forward failed: An internal browser error occurred.");
 
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(within(screen.getByTestId("browser-pane-alert")).getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByTestId("browser-pane-alert")).toBeNull();
   });
 });

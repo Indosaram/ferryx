@@ -455,7 +455,7 @@ describe("Maho browser shell parity wiring", () => {
     await act(async () => {
       shortcut("close-tab");
     });
-    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Close tab failed", { description: "BROWSER_CLOSE_FAILED" }));
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Close tab failed", { description: "This tab could not be closed." }));
     // The session is still running: its row comes back as the page, so Mod+W can close it again.
     expect(store.getState().tabs["tab-0"]).toBeDefined();
     expect(store.getState().activeBrowserIdBySpace[store.getState().activeSpaceId]).toBe("tab-0");
@@ -705,7 +705,7 @@ describe("Maho browser shell parity wiring", () => {
     act(() => { store.focusSplitPane("tab-0"); });
     fireEvent.change(input, { target: { value: "https://secondary.test" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(host.invoke).toHaveBeenCalledWith("cmd_browser_navigate", { browserId: "tab-1", url: "https://secondary.test/" });
+    expect(host.invoke).toHaveBeenCalledWith("cmd_browser_navigate", { browserId: "tab-1", url: "https://secondary.test" });
 
     await act(async () => {
       shortcut("close-tab", "tab-1");
@@ -739,7 +739,7 @@ describe("Maho browser shell parity wiring", () => {
     vi.mocked(toast.error).mockClear();
     host.invoke.mockRejectedValueOnce({ code: "BROWSER_CREATE_FAILED", message: "boom" });
     await expect(openMiniBrowserTab("https://fail.test/", store)).rejects.toEqual({ code: "BROWSER_CREATE_FAILED", message: "boom" });
-    expect(toast.error).toHaveBeenCalledWith("Mini browser failed", { description: "BROWSER_CREATE_FAILED" });
+    expect(toast.error).toHaveBeenCalledWith("Mini browser failed", { description: "This tab's page could not be started." });
 
     const onOpenInSpace = vi.fn();
     const space = store.createSpace({ name: "Work" });
@@ -819,7 +819,7 @@ describe("Maho browser shell parity wiring", () => {
       expect(host.invoke).toHaveBeenCalledWith("cmd_browser_print", { browserId: "tab-0" });
       expect(host.invoke).toHaveBeenCalledWith("cmd_browser_open_devtools", { browserId: "tab-0" });
       expect(host.invoke).toHaveBeenCalledWith("cmd_browser_open_external", { url: "https://page-0.test" });
-      expect(settingsEvents).toEqual([{ section: "browser", subSection: "browser-engine" }]);
+      expect(settingsEvents).toEqual([{ section: "browser", anchor: "browser-engine" }]);
     } finally {
       window.removeEventListener(BROWSER_SHORTCUT_EVENT, onShortcut);
       window.removeEventListener(OPEN_SETTINGS_EVENT, onSettings);
@@ -848,14 +848,18 @@ describe("Maho browser shell parity wiring", () => {
     store.upsertTab({ browserId: "mini:1", title: "Mini", url: "https://mini.test/" });
     store.setMini("mini:1");
 
-    let resizeCallback: ResizeObserverCallback | null = null;
+    const observers: Array<{ target: Element | null; callback: ResizeObserverCallback }> = [];
     const OriginalResizeObserver = globalThis.ResizeObserver;
-    globalThis.ResizeObserver = class {
-      constructor(callback: ResizeObserverCallback) { resizeCallback = callback; }
-      observe() {}
+    vi.stubGlobal("ResizeObserver", class {
+      private record: { target: Element | null; callback: ResizeObserverCallback };
+      constructor(callback: ResizeObserverCallback) {
+        this.record = { target: null, callback };
+        observers.push(this.record);
+      }
+      observe(target: Element) { this.record.target = target; }
       unobserve() {}
       disconnect() {}
-    } as unknown as typeof ResizeObserver;
+    });
     try {
       render(<Shell store={store} />);
       await act(async () => {});
@@ -874,7 +878,9 @@ describe("Maho browser shell parity wiring", () => {
       // Simulate real panel layout width (e.g. narrow window or resized panel) and trigger ResizeObserver.
       slot.getBoundingClientRect = () => ({ width: 356, height: 600, top: 0, left: 644, right: 1000, bottom: 600, x: 644, y: 0, toJSON: () => ({}) } as DOMRect);
       await act(async () => {
-        resizeCallback?.([], {} as ResizeObserver);
+        for (const entry of observers) {
+          if (entry.target === slot) entry.callback([], {} as ResizeObserver);
+        }
       });
       const updatedOverlay = shellCaptured.canvasProps?.rightOverlayPane as ReactElement<{ children?: unknown[] }>;
       const children = (updatedOverlay.props.children ?? []).filter(Boolean) as ReactElement<Record<string, unknown>>[];
@@ -882,7 +888,7 @@ describe("Maho browser shell parity wiring", () => {
       rerenderOverlay(updatedOverlay);
       expect(screen.getByTestId("maho-mini-pane").style.right).toBe("368px");
     } finally {
-      globalThis.ResizeObserver = OriginalResizeObserver;
+      vi.stubGlobal("ResizeObserver", OriginalResizeObserver);
     }
   });
 
@@ -901,14 +907,21 @@ describe("Maho browser shell parity wiring", () => {
     const pageCommands = ["Find in page", "Pick element", "Bookmark page", "Zoom in", "Zoom out", "Reset zoom", "Print page", "Developer Tools"];
 
     // 1. hydrationError
-    store.setHydrationError("tab-0", "SESSION_FAILED");
+    store.setState((prev) => ({
+      ...prev,
+      tabs: { ...prev.tabs, "tab-0": { ...prev.tabs["tab-0"], hydrationError: "SESSION_FAILED" } },
+    }));
     render(<Shell store={store} />);
     await act(async () => {});
     expectDisabledCommands(pageCommands);
 
     // 2. suspended
     act(() => {
-      store.setHydrationError("tab-0", null);
+      store.setState((prev) => {
+        const nextTab = { ...prev.tabs["tab-0"] };
+        delete nextTab.hydrationError;
+        return { ...prev, tabs: { ...prev.tabs, "tab-0": nextTab } };
+      });
       store.setSuspended("tab-0", true);
     });
     expectDisabledCommands(pageCommands);
@@ -968,12 +981,12 @@ describe("Maho browser shell parity wiring", () => {
     const sidebarOnReload = shellCaptured.sidebarProps?.onReload as (() => void) | undefined;
     sidebarOnReload?.();
     await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
-    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "reload-boom" });
+    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "Something went wrong." });
 
     vi.mocked(toast.error).mockClear();
     const canvasOnReload = shellCaptured.canvasProps?.onReload as ((browserId: string) => void) | undefined;
     canvasOnReload?.("tab-0");
     await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
-    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "reload-boom" });
+    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "Something went wrong." });
   });
 });

@@ -738,6 +738,10 @@ describe("MahoCommandBar", () => {
     // Before async history resolves, the search row is the active default.
     expect(screen.getAllByRole("option")[0]).toHaveAttribute("data-source", "action");
 
+    // Flush the microtask queued by the history effect before resolving the in-flight query.
+    await act(async () => {});
+    expect(resolveHistory).not.toBeNull();
+
     // Async arrival of a strong host match ("git-scm.com") inserts at top, but must NOT hijack Enter.
     await act(async () => {
       resolveHistory?.([visit("https://git-scm.com/", "Git", 10)]);
@@ -789,6 +793,9 @@ describe("MahoCommandBar", () => {
     expect(screen.getAllByRole("option")[1]).toHaveAttribute("data-source", "action");
     expect(screen.getAllByRole("option")[1]).toHaveAttribute("aria-selected", "true");
 
+    await act(async () => {});
+    expect(resolveHistory).not.toBeNull();
+
     await act(async () => {
       resolveHistory?.([visit("https://example.com/", "Example", 10)]);
     });
@@ -825,6 +832,10 @@ describe("MahoCommandBar", () => {
     const field = screen.getByTestId("maho-command-bar-input");
     fireEvent.change(field, { target: { value: "example.com" } });
     expect(screen.getAllByRole("option")[0]).toHaveAttribute("data-source", "action");
+
+    await act(async () => {});
+    expect(resolveBookmarks).not.toBeNull();
+    expect(resolveHistory).not.toBeNull();
 
     await act(async () => {
       resolveBookmarks?.({

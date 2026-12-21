@@ -92,7 +92,7 @@ describe("BrowserPane masked still frame fallback", () => {
   beforeEach(() => {
     window.localStorage.clear();
     window.sessionStorage.clear();
-    browserStore.setState({ tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} });
+    browserStore.setState((prev) => ({ ...prev, tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} }));
     resetNativeTerminalVisibilityForTests();
     browserMocks.setBrowserBounds.mockReset().mockResolvedValue(undefined);
     browserMocks.setBrowserVisible.mockReset().mockResolvedValue(undefined);

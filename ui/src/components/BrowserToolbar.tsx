@@ -615,7 +615,7 @@ export function BrowserToolbar({
   const runReload = (options?: BrowserReloadOptions) => {
     const seq = beginToolbarAction();
     try {
-      const result = onReload(options);
+      const result = options ? onReload(options) : onReload();
       if (result) {
         void result.then(
           () => succeedToolbarAction("Reload", seq),

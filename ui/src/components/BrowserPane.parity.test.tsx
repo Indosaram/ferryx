@@ -8,7 +8,7 @@ import { BrowserPane } from "./BrowserPane";
 import { BROWSER_MODE_SHORTCUT_EVENT } from "./browser/maho/browserModeShortcutEvent";
 
 const callbackState = vi.hoisted(() => ({
-  shortcut: null as null | ((payload: { browserId: string; action: "focus-address" | "reload" | "back" | "forward" | "find" }) => void),
+  shortcutListeners: new Set<(payload: { browserId: string; action: "focus-address" | "reload" | "back" | "forward" | "find" }) => void>(),
   download: null as null | ((payload: { browserId: string; targetUrl: string; requiresConfirmation?: boolean }) => void),
 }));
 
@@ -35,8 +35,8 @@ const browserMocks = vi.hoisted(() => ({
   setBrowserBounds: vi.fn(async () => undefined),
   setBrowserVisible: vi.fn(async () => undefined),
   onBrowserShortcutRequested: vi.fn(async (listener: (payload: { browserId: string; action: "focus-address" | "reload" | "back" | "forward" | "find" }) => void) => {
-    callbackState.shortcut = listener;
-    return () => { callbackState.shortcut = null; };
+    callbackState.shortcutListeners.add(listener);
+    return () => { callbackState.shortcutListeners.delete(listener); };
   }),
   onBrowserDownloadRequested: vi.fn(async (listener: (payload: { browserId: string; targetUrl: string; requiresConfirmation?: boolean }) => void) => {
     callbackState.download = listener;
@@ -102,7 +102,7 @@ const baseTab: BrowserTab = {
 afterEach(cleanup);
 
 beforeEach(() => {
-  callbackState.shortcut = null;
+  callbackState.shortcutListeners.clear();
   callbackState.download = null;
   registryState.records = [];
   dialogMocks.save.mockClear();
@@ -152,7 +152,7 @@ describe("BrowserPane parity affordances", () => {
   it("forwards reload and history shortcuts exactly once without double-handling when Ferryx BrowserToolbar is mounted", async () => {
     const onReload = vi.fn();
     render(<BrowserPane tab={baseTab} onNavigate={vi.fn()} onReload={onReload} />);
-    await waitFor(() => expect(callbackState.shortcut).not.toBeNull());
+    await waitFor(() => expect(callbackState.shortcutListeners.size).toBeGreaterThan(0));
 
     fireEvent(window, new CustomEvent(BROWSER_SHORTCUT_EVENT, {
       detail: { browserId: baseTab.browserId, action: "reload-hard" },
@@ -164,14 +164,18 @@ describe("BrowserPane parity affordances", () => {
       detail: { browserId: baseTab.browserId, action: "reload" },
     }));
     expect(onReload).toHaveBeenCalledTimes(2);
-    expect(onReload).toHaveBeenLastCalledWith(undefined);
+    expect(onReload).toHaveBeenLastCalledWith();
 
     fireEvent(window, new CustomEvent(BROWSER_SHORTCUT_EVENT, {
       detail: { browserId: baseTab.browserId, action: "back" },
     }));
     await waitFor(() => expect(browserMocks.goBackBrowser).toHaveBeenCalledTimes(1));
 
-    act(() => callbackState.shortcut?.({ browserId: baseTab.browserId, action: "forward" }));
+    act(() => {
+      for (const listener of callbackState.shortcutListeners) {
+        listener({ browserId: baseTab.browserId, action: "forward" });
+      }
+    });
     await waitFor(() => expect(browserMocks.goForwardBrowser).toHaveBeenCalledTimes(1));
   });
 
@@ -361,7 +365,12 @@ describe("BrowserPane parity affordances", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Save as…" }));
 
-    await waitFor(() => expect(screen.getByTestId("browser-download-prompt")).toHaveTextContent("DIALOG_FAILED"));
+    const prompt = await waitFor(() => {
+      const node = screen.getByTestId("browser-download-prompt");
+      expect(node).toHaveTextContent("The save dialog could not be opened.");
+      return node;
+    });
+    expect(prompt).not.toHaveTextContent("DIALOG_FAILED");
     expect(browserMocks.downloadBrowserUrlWithSession).not.toHaveBeenCalled();
   });
 

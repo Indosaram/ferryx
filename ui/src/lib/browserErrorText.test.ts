@@ -26,10 +26,14 @@ describe("browserErrorText", () => {
   });
 
   it("never lets unknown, mixed-case, or Net::ERR_* raw codes reach the user", () => {
-    for (const raw of ["SOME_NEW_CODE", "BrowserNotFound", "Net::ERR_CONNECTION_REFUSED"]) {
+    for (const raw of ["SOME_NEW_CODE", "BrowserNotFound", "Net::ERR_UNKNOWN_NET_CODE"]) {
       expect(browserErrorText(raw)).toBe("Something went wrong.");
       expect(describeBrowserError({ code: raw, message: "x" })).toBe("Something went wrong.");
     }
+    const refused = browserErrorText("Net::ERR_CONNECTION_REFUSED");
+    expect(refused).toBe("The site refused the connection.");
+    expect(refused).not.toContain("Net::");
+    expect(refused).not.toContain("ERR_CONNECTION_REFUSED");
     expect(browserErrorText("That download has already finished.")).toBe("That download has already finished.");
   });
 

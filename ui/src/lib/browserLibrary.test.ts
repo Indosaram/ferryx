@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -130,17 +130,6 @@ describe("useBookmarks", () => {
     listen.mockImplementation(async () => () => {});
   });
 
-  function BookmarksProbe() {
-    const { tree, error, refresh } = useBookmarks();
-    return (
-      <div>
-        <span data-testid="titles">{tree.bookmarks.map((b) => b.title).join(",")}</span>
-        <span data-testid="error">{error ?? ""}</span>
-        <button type="button" onClick={refresh}>Refresh</button>
-      </div>
-    );
-  }
-
   it("ignores stale responses when an older refresh resolves after a newer one", async () => {
     const resolvers: Array<(view: BookmarksView) => void> = [];
     invoke.mockImplementation((command: string) => {
@@ -152,12 +141,13 @@ describe("useBookmarks", () => {
       return Promise.resolve(undefined);
     });
 
-    render(<BookmarksProbe />);
+    const { result, unmount } = renderHook(() => useBookmarks());
+    await act(async () => {});
     expect(resolvers).toHaveLength(1);
 
     // Trigger a newer refresh before the first response returns.
-    act(() => {
-      screen.getByRole("button", { name: "Refresh" }).click();
+    await act(async () => {
+      result.current.refresh();
     });
     expect(resolvers).toHaveLength(2);
 
@@ -172,7 +162,7 @@ describe("useBookmarks", () => {
         recovery: null,
       });
     });
-    expect(screen.getByTestId("titles")).toHaveTextContent("Newer");
+    expect(result.current.tree.bookmarks.map((b) => b.title)).toEqual(["Newer"]);
 
     // Older response arrives later: must NOT overwrite the newer state.
     await act(async () => {
@@ -185,8 +175,9 @@ describe("useBookmarks", () => {
         recovery: "recoveredFromBackup",
       });
     });
-    expect(screen.getByTestId("titles")).toHaveTextContent("Newer");
-    expect(screen.getByTestId("error")).toHaveTextContent("");
+    expect(result.current.tree.bookmarks.map((b) => b.title)).toEqual(["Newer"]);
+    expect(result.current.error).toBeNull();
+    unmount();
   });
 
   it("ignores bookmark-changed events received after unmount while listener cleanup is pending", async () => {
@@ -201,11 +192,14 @@ describe("useBookmarks", () => {
     });
     invoke.mockResolvedValue({ tree: { version: 1, folders: [], bookmarks: [] }, recovery: null });
 
-    const { unmount } = render(<BookmarksProbe />);
+    const { unmount } = renderHook(() => useBookmarks());
+    await act(async () => {});
     expect(invoke).toHaveBeenCalledTimes(1);
+    expect(capturedListener).not.toBeNull();
 
     unmount();
     capturedListener?.({ payload: { kind: "bookmarks" } });
+    await act(async () => {});
     expect(invoke).toHaveBeenCalledTimes(1);
 
     await act(async () => {

@@ -51,9 +51,9 @@ class CapturingResizeObserver {
   disconnect() {}
 }
 
-function renderToolbar(width: number, props: Partial<BrowserTab> = {}) {
+function renderToolbar(width: number, props: Partial<BrowserTab> = {}, openTabs?: Array<{ browserId: string; url: string; title?: string }>) {
   toolbarWidth = width;
-  return render(<BrowserToolbar tab={{ ...tab, ...props }} onNavigate={vi.fn()} onReload={vi.fn()} />);
+  return render(<BrowserToolbar tab={{ ...tab, ...props }} openTabs={openTabs} onNavigate={vi.fn()} onReload={vi.fn()} />);
 }
 
 const SECONDARY_LABELS = ["Zoom out", "Zoom in", "DevTools", "Select element"];
@@ -130,7 +130,12 @@ describe("BrowserToolbar responsive layout", () => {
     const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
     HTMLElement.prototype.scrollIntoView = scrollSpy;
     try {
-      await act(async () => { renderToolbar(1000); });
+      await act(async () => {
+        renderToolbar(1000, {}, [
+          { browserId: "b-2", url: "https://example.com/one", title: "Example One" },
+          { browserId: "b-3", url: "https://example.com/two", title: "Example Two" },
+        ]);
+      });
       const address = screen.getByRole("combobox", { name: "URL address bar" });
       fireEvent.focus(address);
       fireEvent.change(address, { target: { value: "example" } });

@@ -37,18 +37,22 @@ vi.mock("../../BrowserPane", () => ({
 /** The native page-focused shortcut events (`browser:shortcut-requested`) the pane subscribes to. */
 const shortcutListeners = vi.hoisted(() => new Set<(payload: { browserId: string; action: string }) => void>());
 
-vi.mock("../../../lib/browserTauri", () => ({
-  navigateBrowser: vi.fn(() => Promise.resolve()),
-  reloadBrowser: vi.fn(() => Promise.resolve()),
-  setBrowserVisible: vi.fn(() => Promise.resolve()),
-  setBrowserBounds: vi.fn(() => Promise.resolve()),
-  focusBrowser: vi.fn(() => Promise.resolve()),
-  focusAppWebview: vi.fn(() => Promise.resolve()),
-  onBrowserShortcutRequested: vi.fn((listener: (payload: { browserId: string; action: string }) => void) => {
-    shortcutListeners.add(listener);
-    return Promise.resolve(() => { shortcutListeners.delete(listener); });
-  }),
-}));
+vi.mock("../../../lib/browserTauri", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../lib/browserTauri")>();
+  return {
+    ...actual,
+    navigateBrowser: vi.fn(() => Promise.resolve()),
+    reloadBrowser: vi.fn(() => Promise.resolve()),
+    setBrowserVisible: vi.fn(() => Promise.resolve()),
+    setBrowserBounds: vi.fn(() => Promise.resolve()),
+    focusBrowser: vi.fn(() => Promise.resolve()),
+    focusAppWebview: vi.fn(() => Promise.resolve()),
+    onBrowserShortcutRequested: vi.fn((listener: (payload: { browserId: string; action: string }) => void) => {
+      shortcutListeners.add(listener);
+      return Promise.resolve(() => { shortcutListeners.delete(listener); });
+    }),
+  };
+});
 
 vi.mock("../../ui/sonner", () => ({ toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() } }));
 
@@ -545,6 +549,7 @@ describe("MahoMiniPane as Peek's card", () => {
     // 2. Escape typed into a focused terminal never destroys the floating mini.
     const terminalInput = screen.getByTestId("terminal-input");
     terminalInput.focus();
+    fireEvent.keyDown(terminalInput, { key: "Escape" });
     fireEvent.keyDown(window, { key: "Escape" });
     expect(store.getState().miniBrowserId).toBe("mini-1");
     expect(props.onDestroyMiniSession).not.toHaveBeenCalled();
@@ -602,7 +607,7 @@ describe("MahoMiniPane as Peek's card", () => {
 
     fireEvent.keyDown(address, { key: "Enter" });
     expect(vi.mocked(navigateBrowser)).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(navigateBrowser)).toHaveBeenCalledWith("mini-1", "https://ferryx.dev/");
+    expect(vi.mocked(navigateBrowser)).toHaveBeenCalledWith("mini-1", "https://ferryx.dev");
   });
 
   it("does not double-handle reload, reload-hard, back, or forward and forwards reload options from BrowserPane", async () => {

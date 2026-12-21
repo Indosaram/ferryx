@@ -55,6 +55,22 @@ vi.mock("../../../lib/browserTauri", async (importOriginal) => ({
 }));
 const menuMock = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock("../../../lib/nativeMenu", () => ({ openNativePopupMenu: menuMock.open }));
+const topBarCaptured = vi.hoisted(() => ({
+  calls: [] as Array<{ canGoBack?: boolean; canGoForward?: boolean; showNavigation?: boolean }>,
+}));
+vi.mock("./MahoSidebarTopBar", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./MahoSidebarTopBar")>();
+  return {
+    MahoSidebarTopBar: (props: Parameters<typeof actual.MahoSidebarTopBar>[0]) => {
+      topBarCaptured.calls.push({
+        canGoBack: props.canGoBack,
+        canGoForward: props.canGoForward,
+        showNavigation: props.showNavigation,
+      });
+      return <actual.MahoSidebarTopBar {...props} />;
+    },
+  };
+});
 
 function tabMenu(label: string, command: string) {
   fireEvent.contextMenu(screen.getByRole("button", { name: label }));
@@ -95,6 +111,7 @@ function favoriteOrder(store: BrowserStore): string[] {
 }
 
 beforeEach(() => {
+  topBarCaptured.calls = [];
   lifecycleMock.close.mockReset().mockResolvedValue(undefined);
   lifecycleMock.create.mockReset().mockResolvedValue(undefined);
   lifecycleMock.ensure.mockReset().mockResolvedValue(undefined);
@@ -679,12 +696,25 @@ describe("URL pill, top bar and accessibility", () => {
     browserTabNavigation.restore("tab-restored", "https://two.test/", false);
 
     const store = makeStore();
-    addTab(store, "tab-restored", { title: "Two", url: "https://two.test/", canGoBack: false, canGoForward: false });
+    addTab(store, "tab-restored", { title: "Two", url: "https://two.test/" });
+    store.setState((prev) => ({
+      ...prev,
+      tabs: {
+        ...prev.tabs,
+        "tab-restored": { ...prev.tabs["tab-restored"], canGoBack: false, canGoForward: false },
+      },
+    }));
     store.touch("tab-restored");
 
     sidebar(store);
-    expect(screen.getByRole("button", { name: "Back" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Forward" })).toBeDisabled();
+    // Sidebar keeps navigation buttons hidden (living in ContentsHeader), while forwarding
+    // restored browserTabNavigation state rather than stale tab.canGoBack/canGoForward flags.
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    expect(topBarCaptured.calls.at(-1)).toMatchObject({
+      showNavigation: false,
+      canGoBack: true,
+      canGoForward: false,
+    });
     browserTabNavigation.clear();
   });
 });

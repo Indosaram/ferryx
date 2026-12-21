@@ -95,6 +95,7 @@ const READABLE: Record<string, string> = {
   BROWSER_VAULT_PRESENCE_REFUSED: "The save wasn't confirmed. Try again to save the password.",
   BROWSER_VAULT_REAUTH_FAILED: "Couldn't verify your identity for saved passwords.",
   BROWSER_APPROVAL_NOT_FOUND: "That approval request is no longer active.",
+  DIALOG_FAILED: "The save dialog could not be opened.",
   SURFACE_LOST: "The page surface was interrupted.",
   ERR_NAME_NOT_RESOLVED: "That site's address could not be found.",
   ERR_CONNECTION_REFUSED: "The site refused the connection.",

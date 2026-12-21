@@ -300,30 +300,18 @@ export function BrowserDownloadsShelf({ browserId, onClose, className = "", refr
         ) : null}
 
         {visibleDownloads.map((item) => (
-          <div key={item.id} className="flex flex-col gap-1">
-            <BrowserDownloadRow
-              record={item}
-              missing={missingFileIds.has(item.id)}
-              actionError={actionErrors[item.id]}
-              onCancel={(id) => void handleCancel(id)}
-              onPause={(id, pause) => void handlePause(id, pause)}
-              onOpen={(record) => void handleOpen(record)}
-              onReveal={(record) => void handleReveal(record)}
-              onDismiss={handleDismiss}
-            />
-            {actionErrors[item.id] ? (
-              <div className="flex justify-end px-1">
-                <button
-                  type="button"
-                  aria-label={`Dismiss error for ${item.filePath.split(/[\\/]/).pop() || item.url}`}
-                  onClick={() => clearActionError(item.id)}
-                  className="text-[10px] text-muted-foreground underline hover:text-foreground"
-                >
-                  Dismiss error
-                </button>
-              </div>
-            ) : null}
-          </div>
+          <BrowserDownloadRow
+            key={item.id}
+            record={item}
+            missing={missingFileIds.has(item.id)}
+            actionError={actionErrors[item.id]}
+            onClearError={clearActionError}
+            onCancel={(id) => void handleCancel(id)}
+            onPause={(id, pause) => void handlePause(id, pause)}
+            onOpen={(record) => void handleOpen(record)}
+            onReveal={(record) => void handleReveal(record)}
+            onDismiss={handleDismiss}
+          />
         ))}
       </div>
     </div>

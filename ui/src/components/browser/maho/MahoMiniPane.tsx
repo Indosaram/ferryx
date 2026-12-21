@@ -87,11 +87,11 @@ function isMiniEscapeIgnored(event: KeyboardEvent, composing: boolean): boolean 
   if (event.defaultPrevented) return true;
   if (composing || event.isComposing || event.keyCode === 229) return true;
   const target = event.target instanceof Element ? event.target : null;
-  if (target?.closest(ESCAPE_PASSTHROUGH_SELECTOR) !== null) return true;
+  if (target && target.closest(ESCAPE_PASSTHROUGH_SELECTOR) !== null) return true;
   const active = typeof document !== "undefined" && document.activeElement instanceof Element
     ? document.activeElement
     : null;
-  if (active?.closest(TERMINAL_OR_FIND_SELECTOR) !== null) return true;
+  if (active && active.closest(TERMINAL_OR_FIND_SELECTOR) !== null) return true;
   if (typeof document !== "undefined") {
     for (const overlay of document.querySelectorAll(HIGHER_OVERLAY_SELECTOR)) {
       if (overlay.closest('[aria-hidden="true"], [hidden]') !== null) continue;

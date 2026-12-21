@@ -860,7 +860,8 @@ describe("useNativeSurfaceUnobstructed (browser-only rect occluders)", () => {
     pane.getBoundingClientRect = () => rect(700, 400, 500, 260);
     document.body.appendChild(pane);
 
-    const paneHook = renderHook(() => useNativeSurfaceUnobstructed({ current: pane }));
+    const paneRef = { current: pane };
+    const paneHook = renderHook(() => useNativeSurfaceUnobstructed(paneRef));
     expect(paneHook.result.current).toBe(true);
 
     const toastEl = document.createElement("li");
@@ -933,7 +934,8 @@ describe("useNativeSurfaceUnobstructed (browser-only rect occluders)", () => {
       card.getBoundingClientRect = () => rect(420, 64, 360, 500);
       document.body.append(scrollHost, unrelatedTerminal, card);
 
-      const leftHook = renderHook(() => useNativeSurfaceUnobstructed({ current: leftPane }));
+      const leftRef = { current: leftPane };
+      const leftHook = renderHook(() => useNativeSurfaceUnobstructed(leftRef));
       await act(async () => {
         await vi.runAllTimersAsync();
       });
@@ -998,7 +1000,8 @@ describe("useNativeSurfaceUnobstructed (browser-only rect occluders)", () => {
     const dynamicSurface = document.createElement("div");
     document.body.append(pane, unrelated, dynamicSurface);
 
-    const paneHook = renderHook(() => useNativeSurfaceUnobstructed({ current: pane }));
+    const paneRef = { current: pane };
+    const paneHook = renderHook(() => useNativeSurfaceUnobstructed(paneRef));
     expect(paneHook.result.current).toBe(true);
 
     const scan = vi.spyOn(document, "querySelectorAll");
@@ -1035,8 +1038,10 @@ describe("useNativeSurfaceUnobstructed (browser-only rect occluders)", () => {
     rightPane.getBoundingClientRect = () => rect(420, 0, 400, 600);
     document.body.append(leftPane, rightPane);
 
-    const leftHook = renderHook(() => useNativeSurfaceUnobstructed({ current: leftPane }));
-    const rightHook = renderHook(() => useNativeSurfaceUnobstructed({ current: rightPane }));
+    const leftRef = { current: leftPane };
+    const rightRef = { current: rightPane };
+    const leftHook = renderHook(() => useNativeSurfaceUnobstructed(leftRef));
+    const rightHook = renderHook(() => useNativeSurfaceUnobstructed(rightRef));
 
     // Tooltips inside a Radix popper wrapper must never mask browser pages on hover.
     const tooltipWrapper = document.createElement("div");

@@ -648,7 +648,7 @@ describe("browserStore", () => {
       expect(selectFocusedBrowserId(store.getState())).toBe("a");
       expect(selectSplitCandidate(store.getState())?.browserId).toBe("b");
 
-      expect(store.openSplit().ok).toBe(true);
+      expect(store.openSplit()).toBe("b");
       expect(selectSplitSecondaryId(store.getState())).toBe("b");
       expect(selectFocusedBrowserId(store.getState())).toBe("a");
 

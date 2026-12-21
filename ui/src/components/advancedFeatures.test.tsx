@@ -184,7 +184,7 @@ const ALL_ENTRIES = {
 
 beforeEach(() => {
   localStorage.clear();
-  browserStore.setState({ tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} });
+  browserStore.setState((prev) => ({ ...prev, tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} }));
   browserViewportCoordinator.reset();
   clearWorkspaceSnapshots();
   setAdvancedFeaturesFallbackForTests(null);
@@ -203,7 +203,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  browserStore.setState({ tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} });
+  browserStore.setState((prev) => ({ ...prev, tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} }));
   browserViewportCoordinator.reset();
   clearWorkspaceSnapshots();
   dagStore.reset();

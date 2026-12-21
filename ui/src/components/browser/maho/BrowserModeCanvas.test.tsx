@@ -666,11 +666,15 @@ describe("toBrowserPaneTab", () => {
       url: "https://cef.example.com/",
       engine: "chromium",
       profileId: "work",
-      loading: true,
-      canGoBack: true,
-      canGoForward: false,
       worktreeTag: { workspaceId: "ws-1", worktreePath: "/repo/wt", label: "wt" },
     });
+    store.setState((prev) => ({
+      ...prev,
+      tabs: {
+        ...prev.tabs,
+        cef: { ...prev.tabs.cef, loading: true, canGoBack: true, canGoForward: false },
+      },
+    }));
     const pane = toBrowserPaneTab(store.getState().tabs.cef);
 
     expect(pane).toMatchObject({
@@ -701,7 +705,14 @@ describe("toBrowserPaneTab", () => {
     browserTabNavigation.restore("restored", "https://second.test/", false);
 
     const store = makeStore();
-    addTab(store, "restored", { title: "Second", url: "https://second.test/", private: true, canGoBack: false, canGoForward: false });
+    addTab(store, "restored", { title: "Second", url: "https://second.test/", private: true });
+    store.setState((prev) => ({
+      ...prev,
+      tabs: {
+        ...prev.tabs,
+        restored: { ...prev.tabs.restored, canGoBack: false, canGoForward: false },
+      },
+    }));
     store.touch("restored");
 
     render(canvas(store, {

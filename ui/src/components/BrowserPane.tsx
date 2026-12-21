@@ -459,7 +459,7 @@ export function BrowserPane({
   const runReload = (options?: BrowserReloadOptions) => {
     const seq = beginPaneAction();
     try {
-      const result = onReloadRef.current(options);
+      const result = options ? onReloadRef.current(options) : onReloadRef.current();
       if (result) {
         void result
           .then(() => {
@@ -1368,7 +1368,7 @@ export function BrowserPane({
                 className="inline-flex items-center gap-1 text-[10px] text-destructive"
                 data-error-code={findError}
               >
-                <span>{browserErrorText(findError)}</span>
+                {browserErrorText(findError)}
                 <button
                   type="button"
                   aria-label="Dismiss find error"
