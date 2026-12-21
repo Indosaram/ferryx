@@ -142,7 +142,11 @@ pub fn parse_control(line: &str) -> Result<ControlOp> {
 }
 
 pub fn control_socket(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(".ferryx").join("hub").join("control.sock")
+    crate::supervisor_home::supervisor_home_in(
+        home,
+        &crate::supervisor_home::SupervisorId::default(),
+    )
+    .join("control.sock")
 }
 
 /// `hub stop` writes `hub_stopped = 1` and `hub start` writes `hub_stopped = 0`.

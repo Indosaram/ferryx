@@ -294,7 +294,7 @@ fn full(message: String) -> RequestFailure {
     RequestFailure::new(ops::CHAT_OUTBOX_FULL, message)
 }
 
-/// `<data>/supervisor-chat/chat-outbox.json`, outside the hub dir (`<home>/.ferryx/hub`).
+/// `<data>/supervisor-chat/chat-outbox.json`, outside the bot's hub dir (`ferryx_hub::supervisor_home`).
 fn daemon_path() -> Option<PathBuf> {
     crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)).map(|dir| path_in(&dir))
 }

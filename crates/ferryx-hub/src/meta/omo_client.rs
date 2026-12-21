@@ -892,7 +892,7 @@ async fn spawn_engine(
             // Resolved per turn: an mhc hub setup installed after this config was built is used.
             let binary = PathBuf::from(super::supervisor::current_mhc_bin(&configured));
             let path = crate::child_env::child_path().to_owned();
-            // A private guard must never write into the running user's ~/.ferryx/hub.
+            // A private guard must never write into the running user's hub directory.
             let dir =
                 std::env::temp_dir().join(format!("ferryx-mhc-guard-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&dir)?;
@@ -1895,7 +1895,7 @@ pub fn slack_workspace() -> Option<protocol::Workspace> {
 }
 
 /// The hub workspace root Slack turns run under: `OMON_WORKSPACE_ROOT` from hub config, else
-/// `<home>/.ferryx/hub/workspace`.
+/// `workspace` in the default bot's home.
 pub fn workspace_root(home: Option<&std::path::Path>) -> Option<PathBuf> {
     workspace_root_from(crate::hub_env::var("OMON_WORKSPACE_ROOT").ok(), home)
 }

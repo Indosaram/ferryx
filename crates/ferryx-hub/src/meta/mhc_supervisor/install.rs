@@ -142,7 +142,7 @@ pub async fn configured_model() -> Option<Arc<dyn ModelTurn>> {
         !cfg!(test)
             && configured_in(
                 &crate::hub_env::read_file_env(),
-                super::supervisor::state_dir_from_home().as_deref(),
+                super::supervisor::default_state_dir().as_deref(),
             )
     })
     .await

@@ -461,14 +461,18 @@ async fn add_reply_context(
 }
 
 /// omo's `attachment_dir`: `<workspace root>/attachments/slack` (`OMON_WORKSPACE_ROOT`, default
-/// `~/.ferryx/hub/workspace`).
+/// `workspace` in the default bot's home).
 pub fn attachment_dir() -> PathBuf {
     crate::hub_env::var("OMON_WORKSPACE_ROOT")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".ferryx/hub/workspace")
+            crate::supervisor_home::supervisor_home_in(
+                Path::new(&std::env::var("HOME").unwrap_or_default()),
+                &crate::supervisor_home::SupervisorId::default(),
+            )
+            .join(crate::supervisor_home::WORKSPACE_DIR)
         })
         .join("attachments")
         .join("slack")
@@ -733,13 +737,22 @@ async fn run_bounded(
 }
 
 /// omo's local transcription: ffmpeg to 16 kHz mono wav, then `whisper-cli` with
-/// `OMON_WHISPER_MODEL` (default `~/.ferryx/hub/models/ggml-large-v3-turbo.bin`).
+/// `OMON_WHISPER_MODEL` (default `models/ggml-large-v3-turbo.bin` in the default bot's home).
 pub async fn transcribe_audio(input: &Path) -> Result<String, String> {
     let model = crate::hub_env::var("OMON_WHISPER_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/.ferryx/hub/models/ggml-large-v3-turbo.bin",
-            std::env::var("HOME").unwrap_or_default()
+        // An unset HOME keeps the absolute `/.ferryx/...` default the model path always had.
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .unwrap_or_else(|| "/".to_owned());
+        crate::supervisor_home::supervisor_home_in(
+            Path::new(&home),
+            &crate::supervisor_home::SupervisorId::default(),
         )
+        .join("models")
+        .join("ggml-large-v3-turbo.bin")
+        .to_string_lossy()
+        .into_owned()
     });
     let path_var = std::env::var_os("PATH");
     let on_path = |name: &str| {

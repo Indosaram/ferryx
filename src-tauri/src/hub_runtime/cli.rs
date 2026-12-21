@@ -656,7 +656,7 @@ pub(super) fn hub_env_cli(args: &[String]) -> i32 {
 pub(super) const HUB_TELEGRAM_USAGE: &str = "ferryx hub telegram set-token (reads the bot token from stdin) | clear-token | set-owner <numeric user id> [--home]";
 
 /// `ferryx hub telegram ...`: the owner's Telegram setup. The bot token goes to the hub secret
-/// file (`~/.ferryx/hub/secrets/telegram-bot-token`, mode 0600), read from stdin so it never
+/// file (`secrets/telegram-bot-token` in the default bot's home, mode 0600), read from stdin so it never
 /// reaches the argument list, shell history or a log; it is never printed back. The owner id
 /// (and `--home`, which makes Telegram the home platform) go to the hub env file. Refused
 /// inside a Ferryx pane: an agent never sets up the owner's chat.
