@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 
+import { describeBrowserError } from "../../lib/browserErrorText";
 import {
   deliverDesignFeedback,
-  extractBrowserErrorCode,
   finishBrowserElementPick,
   getBrowserSnapshotCapability,
   injectBrowserElementPicker,
@@ -24,6 +24,7 @@ type ElementPickOptions = {
   onFailure: (failure: ElementPickFailure) => void;
   /** A parent that drives the armed state (the toolbar's `elementPicking` prop). */
   picking?: boolean;
+  privateTab?: boolean;
   onToggle?: () => void;
 };
 
@@ -39,7 +40,7 @@ export type ElementPick = {
  * pick listener and the feedback popover. The Ferryx toolbar and a Chromium tab's pane tools
  * (whose engine hides that toolbar) share it.
  */
-export function useBrowserElementPick({ browserId, designFeedbackTargets, onFailure, picking: pickingProp, onToggle }: ElementPickOptions): ElementPick {
+export function useBrowserElementPick({ browserId, designFeedbackTargets, onFailure, picking: pickingProp, privateTab = false, onToggle }: ElementPickOptions): ElementPick {
   const [snapshotCapability, setSnapshotCapability] = useState<BrowserSnapshotCapability | null>(null);
   const [picking, setPicking] = useState(pickingProp ?? false);
   const [designSnapshot, setDesignSnapshot] = useState<BrowserDesignSnapshot | null>(null);
@@ -167,7 +168,9 @@ export function useBrowserElementPick({ browserId, designFeedbackTargets, onFail
         void deliverDesignFeedback({ sessionId: request.sessionId, memo: request.memo, snapshot, workspaceId: request.workspaceId })
           .then(() => { setDesignSnapshot(null); setDesignSending(false); })
           .catch((error: unknown) => {
-            setDesignError(`Design feedback failed: ${extractBrowserErrorCode(error)}`);
+            setDesignError(
+              `Design feedback failed: ${describeBrowserError(error, { context: "Design feedback", privateTab })}`,
+            );
             setDesignSending(false);
           });
       }}

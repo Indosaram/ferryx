@@ -52,7 +52,8 @@ describe("BrowserSection failure handling", () => {
     fireEvent.click(focusBtn);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Focus failed: BROWSER_NOT_FOUND");
+    expect(alert).toHaveTextContent("Focus failed: This tab is no longer open.");
+    expect(alert).not.toHaveTextContent("BROWSER_NOT_FOUND");
   });
 
   it("shows an error alert when resetting settings fails to apply zoom to open tabs", async () => {

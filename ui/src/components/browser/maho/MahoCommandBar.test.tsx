@@ -752,6 +752,98 @@ describe("MahoCommandBar", () => {
     expect(onNavigate).toHaveBeenCalledWith("https://duckduckgo.com/?q=git", "current");
   });
 
+  it("opens the typed address when only a deeper page or lookalike host exists", () => {
+    browserStore.upsertTab({ browserId: "tab-evil", url: "https://example.com.evil.com/", title: "Evil" });
+    browserStore.upsertTab({ browserId: "tab-deep", url: "https://example.com/deeper", title: "Deeper" });
+    const { onNavigate, onSelectOpenTab } = renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+
+    fireEvent.change(field, { target: { value: "example.com" } });
+    const options = screen.getAllByRole("option");
+    expect(options[0]).toHaveAttribute("data-source", "action");
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenCalledWith("https://example.com", "current");
+  });
+
+  it("keeps the action target after ArrowDown when late history dedupes the action row", async () => {
+    let resolveHistory: ((entries: HostHistoryEntry[]) => void) | null = null;
+    ipc.invoke.mockImplementation((command: string) => {
+      if (command === "cmd_browser_history_list") {
+        return new Promise<HostHistoryEntry[]>((resolve) => {
+          resolveHistory = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    browserStore.upsertTab({ browserId: "tab-www", url: "https://www.example.com/", title: "WWW Example" });
+    const { onNavigate, onSelectOpenTab } = renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+
+    fireEvent.change(field, { target: { value: "example.com" } });
+    expect(screen.getAllByRole("option")[0]).toHaveAttribute("data-browser-id", "tab-www");
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    expect(screen.getAllByRole("option")[1]).toHaveAttribute("data-source", "action");
+    expect(screen.getAllByRole("option")[1]).toHaveAttribute("aria-selected", "true");
+
+    await act(async () => {
+      resolveHistory?.([visit("https://example.com/", "Example", 10)]);
+    });
+
+    const optionsAfter = await screen.findAllByRole("option");
+    expect(optionsAfter[0]).toHaveAttribute("data-browser-id", "tab-www");
+    expect(optionsAfter[0]).toHaveAttribute("aria-selected", "false");
+    expect(optionsAfter[1]).toHaveAttribute("data-source", "history");
+    expect(optionsAfter[1]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenCalledWith("https://example.com/", "current");
+  });
+
+  it("keeps a pinned default action target when late results add both a deduping row and a higher-scoring row", async () => {
+    let resolveBookmarks: ((view: { tree: { version: number; folders: unknown[]; bookmarks: Bookmark[] }; recovery: null }) => void) | null = null;
+    let resolveHistory: ((entries: HostHistoryEntry[]) => void) | null = null;
+    ipc.invoke.mockImplementation((command: string) => {
+      if (command === "cmd_browser_bookmarks_get") {
+        return new Promise((resolve) => {
+          resolveBookmarks = resolve;
+        });
+      }
+      if (command === "cmd_browser_history_list") {
+        return new Promise<HostHistoryEntry[]>((resolve) => {
+          resolveHistory = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { onNavigate } = renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+    fireEvent.change(field, { target: { value: "example.com" } });
+    expect(screen.getAllByRole("option")[0]).toHaveAttribute("data-source", "action");
+
+    await act(async () => {
+      resolveBookmarks?.({
+        tree: { version: 1, folders: [], bookmarks: [bookmark("bm-www", "https://www.example.com/", "WWW Example")] },
+        recovery: null,
+      });
+      resolveHistory?.([visit("https://example.com/", "Example", 10)]);
+    });
+
+    const optionsAfter = await screen.findAllByRole("option");
+    expect(optionsAfter[0]).toHaveAttribute("data-source", "bookmark");
+    expect(optionsAfter[0]).toHaveAttribute("aria-selected", "false");
+    expect(optionsAfter[1]).toHaveAttribute("data-source", "history");
+    expect(optionsAfter[1]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onNavigate).toHaveBeenCalledWith("https://example.com/", "current");
+  });
+
   it("keeps all-tabs mode selecting its first tab", () => {
     browserStore.upsertTab({ browserId: "tab-a", url: "https://a.test", title: "Alpha" });
     browserStore.upsertTab({ browserId: "tab-b", url: "https://b.test", title: "Beta" });

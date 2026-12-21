@@ -282,6 +282,20 @@ describe("BrowserDownloadsShelf lifecycle and events", () => {
     });
     expect(await within(row).findByText("That file could not be found.")).toBeDefined();
     expect(within(row).queryByText("PATH_NOT_FOUND")).toBeNull();
+    fireEvent.click(within(row).getByRole("button", { name: "Dismiss error for file.bin" }));
+    expect(within(row).queryByText("That file could not be found.")).toBeNull();
+  });
+
+  it("surfaces download list load failures with readable text and a Dismiss button", async () => {
+    tauriCoreMocks.invoke.mockRejectedValueOnce({ code: "INTERNAL_ERROR", message: "disk" });
+    render(<BrowserDownloadsShelf browserId="b-1" />);
+
+    const alert = await screen.findByTestId("downloads-load-error");
+    expect(alert).toHaveTextContent("An internal browser error occurred.");
+    expect(alert).not.toHaveTextContent("INTERNAL_ERROR");
+
+    fireEvent.click(within(alert).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("downloads-load-error")).toBeNull();
   });
 
   it("keeps a newer download event over an older list response and drops out-of-order list reads", async () => {

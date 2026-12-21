@@ -314,14 +314,21 @@ describe("recordBrowserScroll", () => {
 
 describe("isStrongUrlMatch", () => {
   it("matches host and URL prefixes after stripping scheme and www", () => {
+    expect(isStrongUrlMatch("exam", "https://example.com/deeper")).toBe(true);
+    expect(isStrongUrlMatch("github.c", "https://github.com/ferryx/ferryx")).toBe(true);
     expect(isStrongUrlMatch("git", "https://github.com/ferryx/ferryx")).toBe(true);
     expect(isStrongUrlMatch("git", "https://www.github.com/ferryx")).toBe(true);
-    expect(isStrongUrlMatch("www.git", "https://www.github.com/ferryx")).toBe(true);
+    expect(isStrongUrlMatch("www.github.c", "https://www.github.com/ferryx")).toBe(true);
     expect(isStrongUrlMatch("https://git", "https://github.com/ferryx")).toBe(true);
+    expect(isStrongUrlMatch("EXAMPLE.COM/Path", "https://example.com/Path")).toBe(true);
+    expect(isStrongUrlMatch("example.com", "https://example.com/")).toBe(true);
     expect(isStrongUrlMatch("ko.wikipedia.org/wiki/한글", "https://ko.wikipedia.org/wiki/%ED%95%9C%EA%B8%80")).toBe(true);
   });
 
-  it("rejects loose path, query, subsequence, multi-word, and bare scheme/www queries", () => {
+  it("enforces case-sensitive paths, host boundaries for complete hosts, and rejects deeper pages or loose matches", () => {
+    expect(isStrongUrlMatch("example.com/Path", "https://example.com/path")).toBe(false);
+    expect(isStrongUrlMatch("example.com", "https://example.com.evil.com/")).toBe(false);
+    expect(isStrongUrlMatch("example.com", "https://example.com/deeper")).toBe(false);
     expect(isStrongUrlMatch("ghub", "https://github.com")).toBe(false);
     expect(isStrongUrlMatch("f3pub", "http://127.0.0.1:5000/target?f3pub")).toBe(false);
     expect(isStrongUrlMatch("rust", "https://doc.rust-lang.org/book/")).toBe(false);

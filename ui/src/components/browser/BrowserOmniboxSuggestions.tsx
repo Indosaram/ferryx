@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AppWindow, Bookmark as BookmarkIcon, History as HistoryIcon, Search as SearchIcon } from "lucide-react";
 
 import {
@@ -89,11 +89,18 @@ type BrowserOmniboxListProps = {
 
 /** The suggestion listbox under an address field; rows keep focus in the field on mousedown. */
 export function BrowserOmniboxList({ id, entries, selectedIndex, optionId, onAccept }: BrowserOmniboxListProps) {
+  const selectedRowRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    selectedRowRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedIndex, entries.length]);
+
   return (
-    <div id={id} role="listbox" aria-label="Address bar suggestions" className="h-48 overflow-y-auto border-t border-border/70 bg-popover px-3 py-1">
+    <div id={id} role="listbox" aria-label="Address bar suggestions" className="max-h-48 overflow-y-auto border-t border-border/70 bg-popover px-3 py-1">
       {entries.map((entry, index) => (
         <button
           key={entry.id}
+          ref={selectedIndex === index ? selectedRowRef : undefined}
           id={optionId(index)}
           type="button"
           role="option"

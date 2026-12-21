@@ -1,12 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { browserErrorText, describeBrowserError, isVaultUnavailable, VAULT_UNAVAILABLE_CODE } from "./browserErrorText";
+import { browserErrorText, describeBrowserError, isVaultUnavailable, logBrowserError, VAULT_UNAVAILABLE_CODE } from "./browserErrorText";
 
 describe("browserErrorText", () => {
   it("never shows a known code verbatim", () => {
     for (const code of [
       "BROWSER_FIND_FAILED",
       "BROWSER_NOT_FOUND",
+      "BROWSER_APPROVAL_NOT_FOUND",
+      "ERR_NAME_NOT_RESOLVED",
       "IO_ERROR",
       "INTERNAL_ERROR",
       "INVALID_ARGUMENT",
@@ -23,10 +25,26 @@ describe("browserErrorText", () => {
     expect(text).not.toBe(browserErrorText("BROWSER_VAULT_PROMPT_EXPIRED"));
   });
 
-  it("never lets an unknown raw code reach the user and keeps translated prose intact", () => {
-    expect(browserErrorText("SOME_NEW_CODE")).toBe("Something went wrong.");
-    expect(describeBrowserError({ code: "SOME_NEW_CODE", message: "x" })).toBe("Something went wrong.");
+  it("never lets unknown, mixed-case, or Net::ERR_* raw codes reach the user", () => {
+    for (const raw of ["SOME_NEW_CODE", "BrowserNotFound", "Net::ERR_CONNECTION_REFUSED"]) {
+      expect(browserErrorText(raw)).toBe("Something went wrong.");
+      expect(describeBrowserError({ code: raw, message: "x" })).toBe("Something went wrong.");
+    }
     expect(browserErrorText("That download has already finished.")).toBe("That download has already finished.");
+  });
+
+  it("logs converted errors with console.warn and strips private-tab URLs and messages", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      logBrowserError("navigate", { code: "ERR_NAME_NOT_RESOLVED", message: "https://secret.example/token=1" }, { privateTab: true });
+      expect(warn).toHaveBeenCalledTimes(1);
+      const serialized = warn.mock.calls[0].map((arg) => JSON.stringify(arg)).join(" ");
+      expect(serialized).toContain("ERR_NAME_NOT_RESOLVED");
+      expect(serialized).not.toContain("secret.example");
+      expect(serialized).not.toContain("token=1");
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("recognizes the vault-unavailable rejection", () => {

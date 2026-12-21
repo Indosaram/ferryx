@@ -292,15 +292,25 @@ describe("BrowserPane shortcuts without mounted Ferryx toolbar", () => {
     await waitFor(() => expect(screen.queryByTestId("browser-pane-alert")).toBeNull());
   });
 
-  it("does not double-handle reload or back/forward when Ferryx BrowserToolbar is mounted", async () => {
-    const onReload = vi.fn();
-    render(<BrowserPane tab={tab} onNavigate={vi.fn()} onReload={onReload} />);
+  it("lets paneAlert be dismissed and prevents an older action from clearing or overwriting a newer alert", async () => {
+    let rejectOlderBack!: (err: unknown) => void;
+    browserMocks.goBackBrowser.mockImplementationOnce(() => new Promise((_, reject) => { rejectOlderBack = reject; }));
+    browserMocks.goForwardBrowser.mockRejectedValueOnce({ code: "INTERNAL_ERROR", message: "newer" });
 
-    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "reload" } }));
+    render(<BrowserPane tab={tab} chromeMode="maho-minimal" onNavigate={vi.fn()} onReload={vi.fn()} />);
+
     fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "back" } }));
-    await act(async () => undefined);
+    fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "forward" } }));
 
-    expect(onReload).not.toHaveBeenCalled();
-    expect(browserMocks.goBackBrowser).not.toHaveBeenCalled();
+    const alert = await screen.findByTestId("browser-pane-alert");
+    expect(alert).toHaveTextContent("Forward failed: An internal browser error occurred.");
+
+    await act(async () => {
+      rejectOlderBack({ code: "BROWSER_NOT_FOUND", message: "stale" });
+    });
+    expect(screen.getByTestId("browser-pane-alert")).toHaveTextContent("Forward failed: An internal browser error occurred.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("browser-pane-alert")).toBeNull();
   });
 });

@@ -139,7 +139,8 @@ export async function activateMahoTab(store: BrowserStore, browserId: string, on
   const before = store.getState().tabs[browserId];
   let restored = false;
   if (browserSessionPendingOnShow(browserId, store) || (before && tabNeedsSession(before))) {
-    restored = await ensureBrowserSessionOnShow(browserId, store);
+    await ensureBrowserSessionOnShow(browserId, store);
+    restored = true;
   }
   const tab = store.getState().tabs[browserId];
   if (!tab) return;

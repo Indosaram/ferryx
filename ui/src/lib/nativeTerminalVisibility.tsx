@@ -51,10 +51,13 @@ const POPPER_MENU_SELECTOR =
 
 const BROWSER_ONLY_RECT_OCCLUDER_SELECTOR = [
   '[data-native-browser-occlusion="rect"]',
+  // Dismissed toasts set data-removed="true" and stop masking immediately so the page returns at exit start.
   '[data-sonner-toast]:not([data-removed="true"]):not([data-visible="false"])',
   POPPER_MENU_SELECTOR,
 ].join(", ");
 
+// Entering toasts mask from first overlap and re-measure on transition events (child transitions
+// only cause a harmless re-measure).
 const RECT_OCCLUDER_TRANSITION_EVENTS = [
   "transitionrun",
   "transitionend",
@@ -85,6 +88,14 @@ const RECT_OCCLUDER_ATTRIBUTE_FILTER = [
 const SCANNED_SURFACE_SELECTOR = [
   YIELDING_SURFACE_SELECTOR, INPUT_OWNER_SELECTOR, WHEEL_OWNER_SELECTOR, BROWSER_ONLY_RECT_OCCLUDER_SELECTOR,
 ].join(", ");
+
+const SURFACE_CONTAINER_SELECTOR = `${SCANNED_SURFACE_SELECTOR}, [data-radix-popper-content-wrapper], [data-sonner-toast]`;
+const SURFACE_IDENTITY_ATTRIBUTES = new Set([
+  "role",
+  "data-native-terminal-input-owner",
+  "data-native-terminal-wheel-owner",
+  "data-native-browser-occlusion",
+]);
 
 type OcclusionRect = Readonly<{ left: number; top: number; right: number; bottom: number; element: Element }>;
 type Occluder = OcclusionRect | "viewport";
@@ -293,12 +304,15 @@ function holdsScannedSurface(node: Node): boolean {
 
 /** Whether a mutation can change what getOverlayState reports; any other DOM churn is skipped. */
 function affectsOverlayState(record: MutationRecord): boolean {
-  if (record.type === "attributes") return true;
+  if (record.type === "attributes") {
+    if (!(record.target instanceof Element)) return false;
+    if (holdsScannedSurface(record.target) || record.target.closest(SURFACE_CONTAINER_SELECTOR) !== null) {
+      return true;
+    }
+    return record.attributeName !== null && SURFACE_IDENTITY_ATTRIBUTES.has(record.attributeName);
+  }
   // Content changing inside a surface (or a menu inside a popper wrapper) can resize or open it.
-  if (
-    record.target instanceof Element &&
-    record.target.closest(`${SCANNED_SURFACE_SELECTOR}, [data-radix-popper-content-wrapper]`) !== null
-  ) {
+  if (record.target instanceof Element && record.target.closest(SURFACE_CONTAINER_SELECTOR) !== null) {
     return true;
   }
   for (const node of record.addedNodes) if (holdsScannedSurface(node)) return true;
@@ -318,9 +332,7 @@ function subscribeOverlayState(subscriber: (state: OverlayState) => void): () =>
         "role", "data-native-terminal-yield", "data-native-terminal-keep-visible",
         "data-native-terminal-force-yield", "data-native-terminal-input-owner",
         "data-native-terminal-wheel-owner", "data-native-terminal-occlusion",
-        "data-native-browser-occlusion", "data-mounted", "data-expanded", "data-front",
-        "data-removed", "data-visible", "data-swiping", "data-swipe-out",
-        "data-y-position", "data-x-position", "data-index", "data-state",
+        "data-native-browser-occlusion", "data-removed", "data-visible", "data-state",
         "aria-hidden", "hidden",
       ],
     });
@@ -340,6 +352,7 @@ function subscribeOverlayState(subscriber: (state: OverlayState) => void): () =>
   };
 }
 
+/** Resets module observers/subscribers between tests; callers unmount hooks via test cleanup() first. */
 export function resetNativeTerminalVisibilityForTests(): void {
   overlayObserver?.disconnect();
   overlayObserver = null;
@@ -426,7 +439,6 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
     }
 
     let frame: number | null = null;
-    let moveFrame: number | null = null;
     let targetMoveCleanup: (() => void) | null = null;
 
     const recheck = () => {
@@ -434,21 +446,16 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
       setCovered(occludesTarget(state.occluders, target.current));
     };
 
-    const scheduleTargetMoveRecheck = () => {
-      recheck();
-      if (moveFrame !== null) return;
-      moveFrame = requestAnimationFrame(() => {
-        moveFrame = null;
+    const scheduleRecheck = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
         recheck();
       });
     };
 
     const syncTargetMoveWatchers = (hasRectOccluder: boolean) => {
       if (!hasRectOccluder || !target.current) {
-        if (moveFrame !== null) {
-          cancelAnimationFrame(moveFrame);
-          moveFrame = null;
-        }
         targetMoveCleanup?.();
         targetMoveCleanup = null;
         return;
@@ -456,34 +463,38 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
       if (targetMoveCleanup) return;
       const el = target.current;
       const resizeObserver = typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(scheduleTargetMoveRecheck)
+        ? new ResizeObserver(scheduleRecheck)
         : null;
       const ancestorObserver = typeof MutationObserver !== "undefined"
-        ? new MutationObserver(scheduleTargetMoveRecheck)
+        ? new MutationObserver(scheduleRecheck)
         : null;
 
-      resizeObserver?.observe(el);
-      let cursor: HTMLElement | null = el.parentElement;
+      // Start at `el` so style/class moves on the target itself are caught without watching its inner DOM.
+      let cursor: Element | null = el;
       while (cursor && cursor !== document.documentElement) {
         resizeObserver?.observe(cursor);
-        // Only direct-child reorder/addition (split swap, sidebar toggle) and layout attributes
-        // on the target's ancestor chain — never subtree text churn inside sibling panes.
         ancestorObserver?.observe(cursor, {
-          childList: true,
+          childList: cursor !== el,
           subtree: false,
           attributes: true,
           attributeFilter: ["style", "class", "hidden", "data-state"],
         });
         cursor = cursor.parentElement;
       }
-      document.addEventListener("scroll", scheduleTargetMoveRecheck, { capture: true, passive: true });
-      window.addEventListener("resize", scheduleTargetMoveRecheck);
+      const onScroll = (event: Event) => {
+        const current = target.current;
+        if (!current) return;
+        if (!(event.target instanceof Node) || !event.target.contains(current)) return;
+        scheduleRecheck();
+      };
+      document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+      window.addEventListener("resize", scheduleRecheck);
 
       targetMoveCleanup = () => {
         resizeObserver?.disconnect();
         ancestorObserver?.disconnect();
-        document.removeEventListener("scroll", scheduleTargetMoveRecheck, { capture: true });
-        window.removeEventListener("resize", scheduleTargetMoveRecheck);
+        document.removeEventListener("scroll", onScroll, { capture: true });
+        window.removeEventListener("resize", scheduleRecheck);
       };
     };
 
@@ -491,19 +502,17 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
       setCovered(occludesTarget(next.occluders, target.current));
       const hasRectOccluder = next.occluders.some((occluder) => occluder !== "viewport");
       syncTargetMoveWatchers(hasRectOccluder);
-      if (frame !== null) cancelAnimationFrame(frame);
-      frame = null;
+      if (frame !== null) {
+        cancelAnimationFrame(frame);
+        frame = null;
+      }
       if (!hasRectOccluder) return;
       // An anchored popover is placed by a style write the observer does not watch (it starts
       // off screen until its position is computed), so its box is measured again once laid out.
-      frame = requestAnimationFrame(() => {
-        frame = null;
-        recheck();
-      });
+      scheduleRecheck();
     });
     return () => {
       if (frame !== null) cancelAnimationFrame(frame);
-      if (moveFrame !== null) cancelAnimationFrame(moveFrame);
       targetMoveCleanup?.();
       targetMoveCleanup = null;
       unsubscribe();

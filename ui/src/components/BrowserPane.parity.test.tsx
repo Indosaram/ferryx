@@ -44,6 +44,8 @@ const browserMocks = vi.hoisted(() => ({
   }),
   findBrowser: vi.fn(async () => ({ matchCount: 2, found: true })),
   clearBrowserFind: vi.fn(async () => undefined),
+  goBackBrowser: vi.fn(async () => undefined),
+  goForwardBrowser: vi.fn(async () => undefined),
   downloadBrowserUrl: vi.fn(async () => undefined),
   downloadBrowserUrlToFolder: vi.fn(async () => ({
     id: "dl-folder",
@@ -106,6 +108,8 @@ beforeEach(() => {
   dialogMocks.save.mockClear();
   browserMocks.findBrowser.mockClear();
   browserMocks.clearBrowserFind.mockClear();
+  browserMocks.goBackBrowser.mockClear();
+  browserMocks.goForwardBrowser.mockClear();
   browserMocks.downloadBrowserUrl.mockClear();
   browserMocks.downloadBrowserUrlToFolder.mockClear();
   browserMocks.downloadBrowserUrlWithSession.mockClear();
@@ -145,19 +149,30 @@ describe("BrowserPane parity affordances", () => {
     expect(onReload).toHaveBeenCalledOnce();
   });
 
-  it("forwards the cache-bypass request from the hard-reload shortcut to onReload", () => {
+  it("forwards reload and history shortcuts exactly once without double-handling when Ferryx BrowserToolbar is mounted", async () => {
     const onReload = vi.fn();
     render(<BrowserPane tab={baseTab} onNavigate={vi.fn()} onReload={onReload} />);
+    await waitFor(() => expect(callbackState.shortcut).not.toBeNull());
 
     fireEvent(window, new CustomEvent(BROWSER_SHORTCUT_EVENT, {
       detail: { browserId: baseTab.browserId, action: "reload-hard" },
     }));
-    expect(onReload).toHaveBeenCalledWith({ ignoreCache: true });
+    expect(onReload).toHaveBeenCalledTimes(1);
+    expect(onReload).toHaveBeenLastCalledWith({ ignoreCache: true });
 
     fireEvent(window, new CustomEvent(BROWSER_SHORTCUT_EVENT, {
       detail: { browserId: baseTab.browserId, action: "reload" },
     }));
-    expect(onReload).toHaveBeenLastCalledWith();
+    expect(onReload).toHaveBeenCalledTimes(2);
+    expect(onReload).toHaveBeenLastCalledWith(undefined);
+
+    fireEvent(window, new CustomEvent(BROWSER_SHORTCUT_EVENT, {
+      detail: { browserId: baseTab.browserId, action: "back" },
+    }));
+    await waitFor(() => expect(browserMocks.goBackBrowser).toHaveBeenCalledTimes(1));
+
+    act(() => callbackState.shortcut?.({ browserId: baseTab.browserId, action: "forward" }));
+    await waitFor(() => expect(browserMocks.goForwardBrowser).toHaveBeenCalledTimes(1));
   });
 
   it("navigates an HTTP URL dropped as text/uri-list", () => {

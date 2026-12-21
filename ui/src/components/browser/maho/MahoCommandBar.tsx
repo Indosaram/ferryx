@@ -376,30 +376,46 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
   return [...strongSlice, action, ...looseRows.slice(0, remaining)];
 }
 
-type DefaultSelectionContext = {
-  mode: MahoCommandBarMode;
-  commandsMode: boolean;
-  askMode: boolean;
-  activeSite: boolean;
-  trimmed: string;
+type SelectionState = {
+  scope: string;
+  id: string | null;
+  actionHref: string | null;
 };
 
-function defaultSelectedId(results: readonly MahoCommandBarResult[], ctx: DefaultSelectionContext): string | null {
+const EMPTY_SELECTION: SelectionState = { scope: "", id: null, actionHref: null };
+
+function selectionFromRow(scope: string, row: MahoCommandBarResult | undefined): SelectionState {
+  if (!row) return { scope, id: null, actionHref: null };
+  return {
+    scope,
+    id: row.id,
+    actionHref: row.source === "action" && row.url ? canonicalHref(row.url) : null,
+  };
+}
+
+function defaultSelectedId(
+  results: readonly MahoCommandBarResult[],
+  mode: MahoCommandBarMode,
+  commandsMode: boolean,
+  askMode: boolean,
+  activeSite: boolean,
+  trimmed: string,
+): string | null {
   if (results.length === 0) return null;
-  if (ctx.askMode || ctx.activeSite) return results[0].id;
-  if (ctx.commandsMode) {
-    const filter = ctx.trimmed.replace(/^>\s*/, "").trim();
+  if (askMode || activeSite) return results[0].id;
+  if (commandsMode) {
+    const filter = trimmed.replace(/^>\s*/, "").trim();
     if (!filter) return results[0].id;
     return results.find((row) => row.strong)?.id ?? null;
   }
-  if (ctx.mode === "all-tabs") return results[0].id;
-  if (ctx.mode === "new-tab") {
-    if (!ctx.trimmed) return null;
+  if (mode === "all-tabs") return results[0].id;
+  if (mode === "new-tab") {
+    if (!trimmed) return null;
     return results.find((row) => row.source !== "tab" && row.strong)?.id
       ?? results.find((row) => row.source === "action")?.id
       ?? null;
   }
-  if (!ctx.trimmed) return results[0].id;
+  if (!trimmed) return results[0].id;
   return results.find((row) => row.strong)?.id
     ?? results.find((row) => row.source === "action")?.id
     ?? null;
@@ -434,10 +450,7 @@ export function MahoCommandBar({
   activeBrowserId,
 }: MahoCommandBarProps) {
   const [query, setQuery] = useState(initialQuery ?? "");
-  const [selection, setSelection] = useState<{ scope: string; id: string | null }>({
-    scope: "",
-    id: null,
-  });
+  const [selection, setSelection] = useState<SelectionState>(EMPTY_SELECTION);
   const [history, setHistory] = useState<HostHistoryEntry[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const isComposingRef = useRef(false);
@@ -471,7 +484,7 @@ export function MahoCommandBar({
     setAskSubmode(false);
     setSiteSearch(engine);
     setQuery("");
-    setSelection({ scope: "", id: null });
+    setSelection(EMPTY_SELECTION);
     setPickerOpen(false);
     inputRef.current?.focus();
   }, []);
@@ -479,7 +492,7 @@ export function MahoCommandBar({
     setSiteSearch(null);
     setAskSubmode(true);
     setQuery((current) => current.replace(/^[?>]\s*/, ""));
-    setSelection({ scope: "", id: null });
+    setSelection(EMPTY_SELECTION);
     setPickerOpen(false);
     inputRef.current?.focus();
   }, []);
@@ -611,7 +624,7 @@ export function MahoCommandBar({
   useEffect(() => {
     if (!open) {
       isComposingRef.current = false;
-      setSelection({ scope: "", id: null });
+      setSelection(EMPTY_SELECTION);
       return;
     }
     setQuery(initialQuery ?? "");
@@ -619,7 +632,7 @@ export function MahoCommandBar({
     setAskSubmode(mode === "ask");
     setAskMentions([]);
     setPickerOpen(false);
-    setSelection({ scope: "", id: null });
+    setSelection(EMPTY_SELECTION);
   }, [initialQuery, mode, open]);
 
   // History lives in the host store (the same source as the classic omnibox); the latest query wins.
@@ -660,6 +673,7 @@ export function MahoCommandBar({
   }, [askSubmode, onClose, open, pickerOpen, query, siteSearch]);
 
   const trimmedQuery = query.trim();
+  const hasActiveSite = Boolean(activeSite);
   const effectiveModeKey = askMode
     ? "ask"
     : commandsMode
@@ -668,39 +682,41 @@ export function MahoCommandBar({
         ? `site:${activeSite.keyword}`
         : mode;
   const selectionScope = `${open ? 1 : 0}:${effectiveModeKey}:${trimmedQuery}`;
-  const defaultSelectionCtx: DefaultSelectionContext = {
-    mode,
-    commandsMode,
-    askMode,
-    activeSite: Boolean(activeSite),
-    trimmed: trimmedQuery,
-  };
 
-  // Pin selection by row id for the current `(open, mode, query)` scope so rows arriving
-  // asynchronously never hijack which row Enter activates after typing or arrow navigation.
+  // Pin selection by row id (and canonical actionHref when the pinned row was the literal action)
+  // for the current `(open, mode, query)` scope so async arrivals never change the Enter target.
   useEffect(() => {
     if (!open) return;
     setSelection((current) => {
       if (current.scope === selectionScope) return current;
-      return {
-        scope: selectionScope,
-        id: defaultSelectedId(results, defaultSelectionCtx),
-      };
+      const defaultId = defaultSelectedId(results, mode, commandsMode, askMode, hasActiveSite, trimmedQuery);
+      const defaultRow = defaultId ? results.find((row) => row.id === defaultId) : undefined;
+      return selectionFromRow(selectionScope, defaultRow);
     });
-  }, [activeSite, askMode, commandsMode, mode, open, results, selectionScope, trimmedQuery]);
+  }, [askMode, commandsMode, hasActiveSite, mode, open, results, selectionScope, trimmedQuery]);
 
-  const activeSelectedId = selection.scope === selectionScope
-    ? selection.id
-    : defaultSelectedId(results, defaultSelectionCtx);
+  const activeSelection = useMemo((): SelectionState => {
+    if (selection.scope === selectionScope) return selection;
+    const defaultId = defaultSelectedId(results, mode, commandsMode, askMode, hasActiveSite, trimmedQuery);
+    const defaultRow = defaultId ? results.find((row) => row.id === defaultId) : undefined;
+    return selectionFromRow(selectionScope, defaultRow);
+  }, [askMode, commandsMode, hasActiveSite, mode, results, selection, selectionScope, trimmedQuery]);
 
   const selectedIndex = useMemo(() => {
     if (results.length === 0) return -1;
-    if (activeSelectedId === null) return mode === "all-tabs" ? 0 : -1;
-    const index = results.findIndex((row) => row.id === activeSelectedId);
+    if (activeSelection.id === null) return mode === "all-tabs" ? 0 : -1;
+    const index = results.findIndex((row) => row.id === activeSelection.id);
     if (index >= 0) return index;
-    const fallbackId = defaultSelectedId(results, defaultSelectionCtx);
+    if (activeSelection.actionHref) {
+      const dedupedIndex = results.findIndex(
+        (row) => row.url && canonicalHref(row.url) === activeSelection.actionHref
+          && (mode !== "new-tab" || row.source !== "tab"),
+      );
+      if (dedupedIndex >= 0) return dedupedIndex;
+    }
+    const fallbackId = defaultSelectedId(results, mode, commandsMode, askMode, hasActiveSite, trimmedQuery);
     return fallbackId ? results.findIndex((row) => row.id === fallbackId) : -1;
-  }, [activeSelectedId, activeSite, askMode, commandsMode, mode, results, trimmedQuery]);
+  }, [activeSelection, askMode, commandsMode, hasActiveSite, mode, results, trimmedQuery]);
 
   // `Cmd+T` opened this palette to land somewhere new. An existing tab/bookmark/history row
   // for the typed address is the same page as the typed address, so it must not silently
@@ -720,7 +736,7 @@ export function MahoCommandBar({
       if (!tab) return;
       setQuery((current) => applyMention(current, tab));
       setAskMentions((current) => [...current, tab]);
-      setSelection({ scope: "", id: null });
+      setSelection(EMPTY_SELECTION);
       inputRef.current?.focus();
       return;
     }
@@ -779,7 +795,7 @@ export function MahoCommandBar({
       event.preventDefault();
       if (results.length === 0) return;
       const nextIndex = selectedIndex < 0 ? 0 : (selectedIndex + 1) % results.length;
-      setSelection({ scope: selectionScope, id: results[nextIndex]?.id ?? null });
+      setSelection(selectionFromRow(selectionScope, results[nextIndex]));
       return;
     }
     if (event.key === "ArrowUp") {
@@ -788,7 +804,7 @@ export function MahoCommandBar({
       const nextIndex = selectedIndex < 0
         ? results.length - 1
         : (selectedIndex - 1 + results.length) % results.length;
-      setSelection({ scope: selectionScope, id: results[nextIndex]?.id ?? null });
+      setSelection(selectionFromRow(selectionScope, results[nextIndex]));
       return;
     }
     if (event.key !== "Enter") return;
@@ -885,7 +901,7 @@ export function MahoCommandBar({
                 data-testid={`maho-command-bar-option-${index}`}
                 data-source={row.source}
                 data-browser-id={row.browserId}
-                onMouseEnter={() => setSelection({ scope: selectionScope, id: row.id })}
+                onMouseEnter={() => setSelection(selectionFromRow(selectionScope, row))}
                 onClick={() => commit(row, "current")}
                 className="maho-command-result"
               >

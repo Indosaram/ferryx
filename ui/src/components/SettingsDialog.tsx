@@ -19,7 +19,8 @@ import {
 
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
-import { listBrowsers } from "../lib/browserTauri";
+import { listBrowsers, onBrowserSessionCreated } from "../lib/browserTauri";
+import { hasActiveBrowserViewportClaims, subscribeBrowserViewportClaims } from "../lib/browserViewportCoordinator";
 import { listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
 import { useBrowserStore } from "../state/browserStore";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
@@ -47,6 +48,7 @@ export type SettingsDialogProps = {
   open: boolean;
   onClose: () => void;
   initialSection?: SectionId;
+  hasActiveWorkspaceBrowser?: boolean;
   remoteContext?: RemoteContext;
   onOpenMachineProject?: (target: MachineProjectTarget, context: RemoteContext) => void;
   onOpenSshProject?: (hostId: string) => void;
@@ -117,7 +119,7 @@ function hasWorktreeBrowserSession(): boolean {
   return false;
 }
 
-function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenMachineProject, onOpenRemoteDesktop, remoteContext, accountOrigin, globalHotkeyStatus }: SettingsDialogBodyProps) {
+function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser = false, onOpenSshProject, onOpenMachineProject, onOpenRemoteDesktop, remoteContext, accountOrigin, globalHotkeyStatus }: SettingsDialogBodyProps) {
   const { settings, localSettings, nativePreferences, updateSettings, refreshNativePreferences } = useTerminalSettings();
   const [planAuth, setPlanAuth] = useState<PlanAuth>(() => resolvePlanAuth(accountOrigin));
   const [planUnavailable, setPlanUnavailable] = useState(false);
@@ -138,9 +140,15 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
     hasWorktreeBrowserSession,
     hasWorktreeBrowserSession,
   );
+  const hasMountedBrowserPane = useSyncExternalStore(
+    subscribeBrowserViewportClaims,
+    hasActiveBrowserViewportClaims,
+    () => false,
+  );
   const [hasHostBrowserSession, setHasHostBrowserSession] = useState(false);
   useEffect(() => {
     let disposed = false;
+    let unlisten: (() => void) | undefined;
     void Promise.resolve()
       .then(() => listBrowsers())
       .then((sessions) => {
@@ -149,14 +157,28 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
       .catch(() => {
         if (!disposed) setHasHostBrowserSession(false);
       });
+    void Promise.resolve()
+      .then(() =>
+        onBrowserSessionCreated(() => {
+          if (!disposed) setHasHostBrowserSession(true);
+        }),
+      )
+      .then((cleanup) => {
+        if (disposed) cleanup?.();
+        else unlisten = cleanup;
+      })
+      .catch(() => undefined);
     return () => {
       disposed = true;
+      unlisten?.();
     };
   }, []);
   const allowBrowserSection =
     advancedFeatures ||
     initialSection === "browser" ||
     section === "browser" ||
+    hasActiveWorkspaceBrowser ||
+    hasMountedBrowserPane ||
     hasStoreBrowser ||
     hasWorktreeBrowser ||
     hasHostBrowserSession;

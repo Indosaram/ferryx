@@ -2,7 +2,8 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import dagRunSampleJson from "../state/__fixtures__/dagRunSample.json";
-import { loadAdvancedFeatures, setAdvancedFeaturesFallbackForTests } from "../lib/advancedFeatures";
+import { loadAdvancedFeatures, saveAdvancedFeatures, setAdvancedFeaturesFallbackForTests } from "../lib/advancedFeatures";
+import { browserViewportCoordinator } from "../lib/browserViewportCoordinator";
 import { parseDagRunSnapshot } from "../lib/dagTypes";
 import { ADVANCED_FEATURES_STORAGE_KEY, PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
 import type { TerminalSession, Worktree } from "../lib/types";
@@ -184,6 +185,7 @@ const ALL_ENTRIES = {
 beforeEach(() => {
   localStorage.clear();
   browserStore.setState({ tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} });
+  browserViewportCoordinator.reset();
   clearWorkspaceSnapshots();
   setAdvancedFeaturesFallbackForTests(null);
   native.getTerminalPreferences.mockResolvedValue({
@@ -202,6 +204,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   browserStore.setState({ tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} });
+  browserViewportCoordinator.reset();
   clearWorkspaceSnapshots();
   dagStore.reset();
   localStorage.clear();
@@ -310,6 +313,25 @@ describe("advanced features progressive disclosure", () => {
     second.unmount();
 
     clearWorkspaceSnapshots();
+    const third = render(<SettingsDialog open onClose={vi.fn()} hasActiveWorkspaceBrowser />);
+    expect(settingsSections()).toContain("Browser");
+    third.unmount();
+
+    const activePaneClaim = browserViewportCoordinator.claim("b-active", "pane-1", 0);
+    const fourth = render(<SettingsDialog open onClose={vi.fn()} />);
+    expect(settingsSections()).toContain("Browser");
+    fireEvent.click(screen.getByRole("button", { name: "Browser" }));
+    expect(screen.getByRole("region", { name: "Browser" })).toBeInTheDocument();
+
+    // Closing the active browser while Browser is selected must not disable or evict it.
+    act(() => {
+      activePaneClaim.release();
+      saveAdvancedFeatures(false);
+    });
+    expect(settingsSections()).toContain("Browser");
+    expect(screen.getByRole("region", { name: "Browser" })).toBeInTheDocument();
+    fourth.unmount();
+
     render(<SettingsDialog open onClose={vi.fn()} initialSection="browser" />);
     expect(settingsSections()).toContain("Browser");
     expect(screen.getByRole("region", { name: "Browser" })).toBeInTheDocument();

@@ -197,7 +197,9 @@ describe("BrowserTranslateBar", () => {
     const props = { browserId: "b1", url: "https://de.example/katze", sessionReady: true, onClose: vi.fn() };
     const { rerender } = render(<BrowserTranslateBar {...props} loading />);
     await act(async () => {});
-    expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("Translation failed: BROWSER_NOT_FOUND");
+    const status = screen.getByTestId("browser-translate-status");
+    expect(status).toHaveTextContent("Translation failed: This tab is no longer open.");
+    expect(status).not.toHaveTextContent("BROWSER_NOT_FOUND");
 
     session.exists = true;
     rerender(<BrowserTranslateBar {...props} loading={false} />);

@@ -8,7 +8,7 @@ import {
   type BrowserShortcutDomEvent,
   type DesignFeedbackTarget,
 } from "../../lib/browserTauri";
-import { normalizeBrowserAddress, useBrowserSettings } from "../../lib/browserSettings";
+import { isPrivateBrowserProfileId, normalizeBrowserAddress, useBrowserSettings } from "../../lib/browserSettings";
 import type { BrowserTab } from "../../lib/types";
 import { BrowserHistoryMenu } from "./BrowserHistoryMenu";
 import type { OpenBrowserTabSummary } from "./BrowserOmniboxSuggestions";
@@ -50,6 +50,7 @@ export function BrowserEngineChromeTools({ tab, onNavigate, onFailure, designFee
   const pick = useBrowserElementPick({
     browserId: tab.browserId,
     designFeedbackTargets,
+    privateTab: isPrivateBrowserProfileId(tab.profileId),
     onFailure,
   });
   const navigate = (address: string) => onNavigate(normalizeBrowserAddress(address, settings));

@@ -63,6 +63,18 @@ describe("rankOmniboxSuggestions", () => {
     })).toEqual([]);
   });
 
+  it("deduplicates search suggestions case-insensitively before slicing", () => {
+    const ranked = rankOmniboxSuggestions("rust", {
+      history: [],
+      bookmarks: [],
+      tabs: [],
+      searchSuggestions: ["Rust", "Rust async", "rust async", "Rust book", "rust cli", "rust cargo"],
+    });
+    const searches = ranked.filter((s) => s.kind === "search");
+    expect(searches.map((s) => s.query)).toEqual(["Rust async", "Rust book", "rust cli", "rust cargo"]);
+    expect(new Set(searches.map((s) => s.id)).size).toBe(4);
+  });
+
   it("normalizes scheme/host case, fragments and trailing slashes", () => {
     expect(normalizeSuggestionUrl("HTTPS://Example.COM/a/#frag")).toBe("https://example.com/a");
   });
@@ -177,29 +189,28 @@ describe("useBookmarks", () => {
     expect(screen.getByTestId("error")).toHaveTextContent("");
   });
 
-  it("ignores pending responses that settle after unmount", async () => {
-    let rejectRead: ((err: unknown) => void) | null = null;
+  it("ignores bookmark-changed events received after unmount while listener cleanup is pending", async () => {
+    let capturedListener: ((event: { payload: { kind: "bookmarks" | "history" } }) => void) | null = null;
+    let resolveListen: ((cleanup: () => void) => void) | null = null;
     const unlisten = vi.fn();
-    listen.mockResolvedValue(unlisten);
-    invoke.mockImplementation((command: string) => {
-      if (command === "cmd_browser_bookmarks_get") {
-        return new Promise<BookmarksView>((_, reject) => {
-          rejectRead = reject;
-        });
-      }
-      return Promise.resolve(undefined);
+    listen.mockImplementation((_event: string, listener: (event: { payload: { kind: "bookmarks" | "history" } }) => void) => {
+      capturedListener = listener;
+      return new Promise<() => void>((resolve) => {
+        resolveListen = resolve;
+      });
     });
+    invoke.mockResolvedValue({ tree: { version: 1, folders: [], bookmarks: [] }, recovery: null });
 
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const { unmount } = render(<BookmarksProbe />);
-    await act(async () => {});
+    expect(invoke).toHaveBeenCalledTimes(1);
+
     unmount();
-    expect(unlisten).toHaveBeenCalledTimes(1);
+    capturedListener?.({ payload: { kind: "bookmarks" } });
+    expect(invoke).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      rejectRead?.({ code: "IO_ERROR" });
+      resolveListen?.(unlisten);
     });
-    expect(consoleError).not.toHaveBeenCalled();
-    consoleError.mockRestore();
+    expect(unlisten).toHaveBeenCalledTimes(1);
   });
 });

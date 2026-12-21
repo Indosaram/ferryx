@@ -125,15 +125,26 @@ describe("BrowserToolbar responsive layout", () => {
     expect(screen.queryByTestId("browser-toolbar-more-row")).toBeNull();
   });
 
-  it("keeps omnibox suggestions at a stable bounded height with internal scroll", async () => {
-    await act(async () => { renderToolbar(1000); });
-    const address = screen.getByRole("combobox", { name: "URL address bar" });
-    fireEvent.focus(address);
-    fireEvent.change(address, { target: { value: "example" } });
+  it("keeps omnibox suggestions at a stable bounded height with internal scroll and scrolls highlighted row into view", async () => {
+    const scrollSpy = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    try {
+      await act(async () => { renderToolbar(1000); });
+      const address = screen.getByRole("combobox", { name: "URL address bar" });
+      fireEvent.focus(address);
+      fireEvent.change(address, { target: { value: "example" } });
 
-    const listbox = await screen.findByRole("listbox", { name: "Address bar suggestions" });
-    expect(listbox.className).toContain("h-48");
-    expect(listbox.className).toContain("overflow-y-auto");
+      const listbox = await screen.findByRole("listbox", { name: "Address bar suggestions" });
+      expect(listbox.className).toContain("max-h-48");
+      expect(listbox.className).not.toMatch(/(?:^|\s)h-48(?:\s|$)/);
+      expect(listbox.className).toContain("overflow-y-auto");
+
+      fireEvent.keyDown(address, { key: "ArrowDown" });
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
   });
 
   it("re-measures from the ResizeObserver callback", async () => {

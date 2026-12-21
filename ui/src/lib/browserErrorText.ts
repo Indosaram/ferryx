@@ -8,7 +8,8 @@ export const VAULT_UNAVAILABLE_TEXT =
 // Codes the browser UI can name in plain words. Unknown codes collapse to a generic readable
 // sentence so raw backend/IPC identifiers never reach the user; callers needing the raw code for
 // logs should call `extractBrowserErrorCode` directly.
-const RAW_CODE_PATTERN = /^(?:[A-Z][A-Z0-9_.:-]*|[a-z0-9]+(?:[_-][a-z0-9]+)+)$/;
+const RAW_CODE_PATTERN =
+  /^(?:[A-Za-z]+::[A-Za-z0-9_.:-]+|[A-Z][A-Z0-9_.:-]*|[a-z0-9]+(?:[_.:-][a-z0-9]+)+|[A-Za-z][a-z0-9]*(?:[A-Z][A-Za-z0-9]*)+|[A-Za-z0-9]+(?:[_.:-][A-Za-z0-9]+)+)$/;
 
 const READABLE: Record<string, string> = {
   BROWSER_FIND_FAILED: "This page can't be searched.",
@@ -93,8 +94,34 @@ const READABLE: Record<string, string> = {
   BROWSER_VAULT_PROMPT_EXPIRED: "This offer expired. Sign in again to save the password.",
   BROWSER_VAULT_PRESENCE_REFUSED: "The save wasn't confirmed. Try again to save the password.",
   BROWSER_VAULT_REAUTH_FAILED: "Couldn't verify your identity for saved passwords.",
+  BROWSER_APPROVAL_NOT_FOUND: "That approval request is no longer active.",
+  SURFACE_LOST: "The page surface was interrupted.",
+  ERR_NAME_NOT_RESOLVED: "That site's address could not be found.",
+  ERR_CONNECTION_REFUSED: "The site refused the connection.",
+  ERR_TIMED_OUT: "The site took too long to respond.",
+  ERR_INTERNET_DISCONNECTED: "You appear to be offline.",
+  ERR_CERT_AUTHORITY_INVALID: "This site's security certificate isn't trusted.",
+  ERR_FAILED: "This page could not be loaded.",
   UNKNOWN_ERROR: "Something went wrong.",
 };
+
+export function isRawBrowserErrorCode(code: string): boolean {
+  const trimmed = code.trim();
+  if (!trimmed) return false;
+  const stripped = trimmed.replace(/^net::/i, "");
+  return trimmed in READABLE || stripped in READABLE || stripped.toUpperCase() in READABLE || RAW_CODE_PATTERN.test(trimmed);
+}
+
+/** Log an original browser error before converting it for display, never logging URLs or page
+ * content when the error comes from a private tab. */
+export function logBrowserError(context: string, error: unknown, options: { privateTab?: boolean } = {}): void {
+  const code = extractBrowserErrorCode(error);
+  if (options.privateTab) {
+    console.warn(`[browser] ${context} failed (${code})`);
+    return;
+  }
+  console.warn(`[browser] ${context} failed (${code})`, error);
+}
 
 /** Plain-words text for a browser error code, collapsing unknown raw codes to a safe sentence
  * while leaving already-translated user prose untouched. */
@@ -102,12 +129,22 @@ export function browserErrorText(code: string): string {
   const trimmed = code.trim();
   if (!trimmed) return READABLE.UNKNOWN_ERROR;
   if (trimmed in READABLE) return READABLE[trimmed];
+  const stripped = trimmed.replace(/^net::/i, "");
+  if (stripped in READABLE) return READABLE[stripped];
+  const upper = stripped.toUpperCase();
+  if (upper in READABLE) return READABLE[upper];
   if (RAW_CODE_PATTERN.test(trimmed)) return READABLE.UNKNOWN_ERROR;
   return trimmed;
 }
 
 /** Plain-words text for a rejected browser IPC call. */
-export function describeBrowserError(error: unknown): string {
+export function describeBrowserError(
+  error: unknown,
+  logOptions?: { context?: string; privateTab?: boolean },
+): string {
+  if (logOptions?.context) {
+    logBrowserError(logOptions.context, error, { privateTab: logOptions.privateTab });
+  }
   return browserErrorText(extractBrowserErrorCode(error));
 }
 

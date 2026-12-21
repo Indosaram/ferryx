@@ -176,13 +176,17 @@ describe("BrowserAgentApprovalCard", () => {
     await vi.waitFor(() => expect(screen.queryByTestId("browser-agent-approval")).toBeNull());
   });
 
-  it("keeps the card and shows the code when resolving fails", async () => {
+  it("keeps the card and shows readable text with Dismiss when resolving fails", async () => {
     backend([grant]);
     agent.resolveBrowserAgentApproval.mockRejectedValue({ code: "BROWSER_APPROVAL_NOT_FOUND", message: "expired" });
     render(<BrowserAgentApprovalCard />);
     fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("BROWSER_APPROVAL_NOT_FOUND");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("That approval request is no longer active.");
+    expect(alert).not.toHaveTextContent("BROWSER_APPROVAL_NOT_FOUND");
     expect(screen.getByTestId("browser-agent-approval")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("makes native page views yield while a request is pending so they cannot paint over the card", async () => {

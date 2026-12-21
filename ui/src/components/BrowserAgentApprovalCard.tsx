@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
-import { ShieldAlert, ShieldQuestion } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ShieldAlert, ShieldQuestion, X } from "lucide-react";
 
-import { extractBrowserErrorCode } from "../lib/browserTauri";
+import { describeBrowserError } from "../lib/browserErrorText";
 import {
   controllerName,
   describeGrantTarget,
@@ -29,6 +29,7 @@ export function BrowserAgentApprovalCard() {
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -37,17 +38,21 @@ export function BrowserAgentApprovalCard() {
     // every pending card until the next change (F3 r3b, todo 76: six grant requests pending,
     // no card). Every wake-up and the mount re-read the authoritative overview, so the card
     // tracks the backend's pending list no matter which events arrived.
-    const refresh = () =>
-      getBrowserAgentOverview().then(
+    const refresh = () => {
+      const seq = ++requestSeqRef.current;
+      return getBrowserAgentOverview().then(
         (overview) => {
           if (cancelled || !overview) return;
           setPending(overview.pending);
           setControllers(overview.controllers);
         },
         (failure: unknown) => {
-          if (!cancelled) setError(extractBrowserErrorCode(failure));
+          if (!cancelled && seq === requestSeqRef.current) {
+            setError(describeBrowserError(failure, { context: "Agent approvals" }));
+          }
         },
       );
+    };
     // Subscribe before the first read so a request arriving in between is not missed.
     const unlisten = onBrowserAgentApprovals(() => {
       if (cancelled) return;
@@ -70,13 +75,20 @@ export function BrowserAgentApprovalCard() {
   if (!current) return null;
 
   const resolve = (resolution: ApprovalResolution) => {
+    const seq = ++requestSeqRef.current;
     setBusy(true);
-    setError(null);
     void resolveBrowserAgentApproval(current.id, resolution)
       .then(
         // The backend's changed event normally replaces the list; drop the card at once anyway.
-        () => setPending((list) => list.filter((item) => item.id !== current.id)),
-        (failure: unknown) => setError(extractBrowserErrorCode(failure)),
+        () => {
+          if (seq === requestSeqRef.current) setError(null);
+          setPending((list) => list.filter((item) => item.id !== current.id));
+        },
+        (failure: unknown) => {
+          if (seq === requestSeqRef.current) {
+            setError(describeBrowserError(failure, { context: "Agent approval response" }));
+          }
+        },
       )
       .finally(() => setBusy(false));
   };
@@ -157,9 +169,17 @@ export function BrowserAgentApprovalCard() {
             <p className="mt-1 text-[11px] text-muted-foreground">{pending.length - 1} more waiting</p>
           ) : null}
           {error ? (
-            <p role="alert" className="mt-1 text-[11px] text-destructive">
-              {error}
-            </p>
+            <div role="alert" className="mt-1 flex items-center justify-between gap-2 text-[11px] text-destructive">
+              <span className="min-w-0 flex-1 truncate">{error}</span>
+              <button
+                type="button"
+                aria-label="Dismiss"
+                onClick={() => setError(null)}
+                className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive"
+              >
+                <X className="size-3" aria-hidden="true" />
+              </button>
+            </div>
           ) : null}
           <div className="mt-3 flex justify-end gap-2">
             <Button

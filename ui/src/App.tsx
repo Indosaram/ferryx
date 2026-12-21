@@ -5965,9 +5965,10 @@ function WorkspaceApp({
 
   const handleReloadBrowserTab = useCallback(
     (tabId: string, browserId?: string, options?: BrowserReloadOptions) => {
-      void reloadBrowserTab(tabId, browserId, options).catch(reportRuntimeError);
+      // The pane that asked shows its own reload failure, so the rejection goes back to it.
+      return reloadBrowserTab(tabId, browserId, options);
     },
-    [reloadBrowserTab, reportRuntimeError],
+    [reloadBrowserTab],
   );
 
   const handleSplitPane = useCallback(
@@ -6958,6 +6959,9 @@ function WorkspaceApp({
     selectActivityMode,
   ]);
 
+  const hasActiveWorkspaceBrowser = state.layout.tabs.some((tab) => tab.kind === "browser")
+    || Object.values(state.layout.layoutsByTabId ?? {}).some((layout) =>
+      Object.values(layout?.contentsByLeafId ?? {}).some((content) => content?.kind === "browser"));
   const activeShortcutTab = state.layout.tabs.find((tab) => tab.id === state.layout.activeTabId) ?? null;
   const shortcutLayout = activeShortcutTab ? state.layout.layoutsByTabId?.[activeShortcutTab.id] : undefined;
   const shortcutLeafId = shortcutLayout?.activeLeafId ?? (shortcutLayout ? collectLeafIds(shortcutLayout.root)[0] : undefined);
@@ -8084,6 +8088,7 @@ function WorkspaceApp({
           }
         >
           <SettingsDialog open initialSection={settingsInitialSection} onClose={handleCloseSettings}
+            hasActiveWorkspaceBrowser={hasActiveWorkspaceBrowser}
             onOpenSshProject={handleOpenSshProject} onOpenMachineProject={handleOpenMachineProject}
             onOpenRemoteDesktop={handleOpenRemoteDesktop}
             remoteContext={settingsRemoteContext} globalHotkeyStatus={globalHotkeyStatus} />

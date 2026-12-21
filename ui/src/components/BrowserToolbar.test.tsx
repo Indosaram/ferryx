@@ -563,4 +563,28 @@ describe("BrowserToolbar", () => {
     await waitFor(() => expect(screen.getByTestId("browser-zoom-readout")).toHaveTextContent("110%"));
     expect(browserSystem.stepBrowserZoom).toHaveBeenCalledExactlyOnceWith("b-1", "in");
   });
+
+  it("lets actionError be dismissed and blocks an older async action from clearing a newer alert", async () => {
+    let resolveOlderZoom!: (zoom: number) => void;
+    browserSystem.stepBrowserZoom.mockImplementationOnce(
+      () => new Promise<number>((resolve) => { resolveOlderZoom = resolve; }),
+    );
+    browserNative.goBackBrowser.mockRejectedValueOnce({ code: "INTERNAL_ERROR", message: "back failed" });
+
+    render(<BrowserToolbar tab={mockTab} onNavigate={vi.fn()} onReload={vi.fn()} />);
+
+    fireEvent.click(screen.getByLabelText("Zoom in"));
+    fireEvent.click(screen.getByLabelText("Back"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Back failed: An internal browser error occurred.");
+
+    await act(async () => {
+      resolveOlderZoom(1.1);
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Back failed: An internal browser error occurred.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

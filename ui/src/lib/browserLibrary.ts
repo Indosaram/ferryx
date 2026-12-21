@@ -270,18 +270,25 @@ export function rankOmniboxSuggestions(query: string, sources: OmniboxSources, l
     put({ kind: "tab", browserId: tab.browserId, url: tab.url, title: tab.title, score: match * 10 + 15 });
   }
   const local = [...byUrl.values()].sort((a, b) => b.score - a.score);
-  const remote: OmniboxSuggestion[] = sources.searchSuggestions
-    .filter((text) => text.trim() && text.trim().toLowerCase() !== query.trim().toLowerCase())
-    .slice(0, 4)
-    .map((text, index) => ({
-      id: `search:${text}`,
-      kind: "search",
-      url: "",
-      title: text,
-      query: text,
-      bookmarked: false,
-      score: -index,
-    }));
+  const seenSuggestions = new Set<string>([query.trim().toLowerCase()]);
+  const uniqueSuggestions: string[] = [];
+  for (const raw of sources.searchSuggestions) {
+    const trimmed = raw.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seenSuggestions.has(key)) continue;
+    seenSuggestions.add(key);
+    uniqueSuggestions.push(trimmed);
+    if (uniqueSuggestions.length >= 4) break;
+  }
+  const remote: OmniboxSuggestion[] = uniqueSuggestions.map((text, index) => ({
+    id: `search:${text.toLowerCase()}`,
+    kind: "search",
+    url: "",
+    title: text,
+    query: text,
+    bookmarked: false,
+    score: -index,
+  }));
   const localSlots = Math.max(0, limit - Math.min(remote.length, query.trim() ? 3 : 0));
   return [...local.slice(0, localSlots), ...remote].slice(0, limit);
 }

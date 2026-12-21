@@ -22,6 +22,7 @@ const browserMocks = vi.hoisted(() => ({
   listBrowsers: vi.fn(async () => []),
   findBrowser: vi.fn(async () => ({ matchCount: 0, found: false })),
   clearBrowserFind: vi.fn(async () => undefined),
+  focusBrowser: vi.fn(async () => undefined),
   openExternalUrl: vi.fn(async () => undefined),
   BROWSER_SHORTCUT_EVENT: "ferryx:browser-shortcut",
 }));
@@ -96,6 +97,7 @@ describe("BrowserPane masked still frame fallback", () => {
     browserMocks.setBrowserBounds.mockReset().mockResolvedValue(undefined);
     browserMocks.setBrowserVisible.mockReset().mockResolvedValue(undefined);
     browserMocks.captureBrowserStill.mockReset().mockResolvedValue("data:image/png;base64,c3RpbGw=");
+    browserMocks.focusBrowser.mockReset().mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -237,5 +239,78 @@ describe("BrowserPane masked still frame fallback", () => {
     expect(browserMocks.captureBrowserStill).toHaveBeenCalledTimes(1);
     expect(browserMocks.captureBrowserStill).toHaveBeenCalledWith("pane-a", expect.any(Number), expect.any(Number));
     expect(browserMocks.setBrowserVisible).not.toHaveBeenCalledWith("pane-b", false);
+  });
+
+  it("hides immediately without waiting for capture when a modal dialog opens", async () => {
+    const overlayRects = new WeakMap<Element, DOMRect>();
+    stubPaneAndOverlayRects({ default: makeRect(0, 40, 800, 600) }, overlayRects);
+    browserMocks.captureBrowserStill.mockImplementation(() => new Promise<string>(() => undefined));
+
+    render(<BrowserPane tab={tab} onNavigate={vi.fn()} onReload={vi.fn()} />);
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenCalledWith(tab.browserId, true));
+
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    document.body.appendChild(dialog);
+
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenCalledWith(tab.browserId, false));
+    expect(browserMocks.captureBrowserStill).not.toHaveBeenCalled();
+  });
+
+  it("drops a late capture frame when the URL changed before capture resolved", async () => {
+    const overlayRects = new WeakMap<Element, DOMRect>();
+    stubPaneAndOverlayRects({ default: makeRect(0, 40, 800, 600) }, overlayRects);
+    let resolveCapture!: (dataUrl: string) => void;
+    browserMocks.captureBrowserStill.mockImplementation(
+      () => new Promise<string>((resolve) => { resolveCapture = resolve; }),
+    );
+
+    const { rerender } = render(<BrowserPane tab={tab} onNavigate={vi.fn()} onReload={vi.fn()} />);
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenCalledWith(tab.browserId, true));
+
+    appendToast(overlayRects, makeRect(600, 500, 180, 80));
+    await waitFor(() => expect(browserMocks.captureBrowserStill).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <BrowserPane
+        tab={{ ...tab, url: "https://example.com/two", title: "Second Page" }}
+        onNavigate={vi.fn()}
+        onReload={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      resolveCapture("data:image/png;base64,c3RhbGU=");
+    });
+
+    expect(screen.queryByTestId("browser-mask-frame")).toBeNull();
+    expect(screen.getByTestId("browser-mask-placeholder")).toHaveTextContent("Second Page");
+  });
+
+  it("restores page focus on reveal only when the page held focus and no app input or terminal took it", async () => {
+    const overlayRects = new WeakMap<Element, DOMRect>();
+    stubPaneAndOverlayRects({ default: makeRect(0, 40, 800, 600) }, overlayRects);
+
+    render(
+      <>
+        <input aria-label="App input" />
+        <BrowserPane tab={tab} onNavigate={vi.fn()} onReload={vi.fn()} />
+      </>,
+    );
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenCalledWith(tab.browserId, true));
+
+    const toast = appendToast(overlayRects, makeRect(600, 500, 180, 80));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenCalledWith(tab.browserId, false));
+    toast.remove();
+    await waitFor(() => expect(browserMocks.focusBrowser).toHaveBeenCalledWith(tab.browserId));
+
+    browserMocks.focusBrowser.mockClear();
+    const toast2 = appendToast(overlayRects, makeRect(600, 500, 180, 80));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenCalledWith(tab.browserId, false));
+    const input = screen.getByLabelText("App input");
+    input.focus();
+    toast2.remove();
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, true));
+    expect(browserMocks.focusBrowser).not.toHaveBeenCalled();
   });
 });

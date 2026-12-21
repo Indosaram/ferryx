@@ -30,12 +30,18 @@ export interface BrowserViewportOwner {
   priority: number;
 }
 
+export interface BrowserViewportClaimOptions {
+  visible?: boolean;
+}
+
 export interface BrowserViewportHandle {
   readonly browserId: string;
   readonly surfaceId: string;
   readonly priority: number;
   /** The handles on screen own this browser's native surface at the same time. */
   isOwner(): boolean;
+  /** Updates visibility/priority for an active claim without releasing and re-claiming. */
+  setClaimState(next: { visible?: boolean; priority?: number }): void;
   /**
    * Applies `bounds`, then reveals the surface only when the host acknowledged that frame and
    * this handle still owns `browserId` at the newest sequence. Resolves `true` when the reveal
@@ -60,12 +66,25 @@ export interface BrowserViewportHandle {
 }
 
 export interface BrowserViewportCoordinator {
-  claim(browserId: string, surfaceId: string, priority?: number, onOwnerChange?: BrowserViewportOwnerListener): BrowserViewportHandle;
+  claim(
+    browserId: string,
+    surfaceId: string,
+    priority?: number,
+    onOwnerChange?: BrowserViewportOwnerListener,
+    options?: BrowserViewportClaimOptions,
+  ): BrowserViewportHandle;
   getOwner(browserId: string): BrowserViewportOwner | null;
+  hasActiveClaims(): boolean;
+  subscribeClaims(listener: () => void): () => void;
   reset(): void;
 }
 
-type OwnerState = BrowserViewportOwner & { token: symbol; order: number; onOwnerChange?: BrowserViewportOwnerListener };
+type OwnerState = BrowserViewportOwner & {
+  token: symbol;
+  order: number;
+  visible: boolean;
+  onOwnerChange?: BrowserViewportOwnerListener;
+};
 
 type BrowserState = {
   /** Monotonic per browser, shared by every claim and handoff of that browser. */
@@ -102,6 +121,16 @@ function sameBounds(a: LogicalRect | null, b: LogicalRect): boolean {
 function forgetAck(state: BrowserState): void {
   state.ackBounds = null;
   state.ackVisible = false;
+}
+
+function outranks(candidate: OwnerState, current: OwnerState): boolean {
+  if (candidate.visible !== current.visible) return candidate.visible;
+  if (candidate.priority !== current.priority) return candidate.priority > current.priority;
+  return candidate.order > current.order;
+}
+
+function pickBestClaim(claims: OwnerState[]): OwnerState | null {
+  return claims.reduce<OwnerState | null>((best, claim) => (!best || outranks(claim, best) ? claim : best), null);
 }
 
 /**
@@ -152,28 +181,59 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
   };
 
   let nextOrder = 0;
+  const claimListeners = new Set<() => void>();
+  const notifyClaimListeners = () => {
+    for (const listener of claimListeners) listener();
+  };
 
   return {
-    claim(browserId, surfaceId, priority = 0, onOwnerChange) {
+    claim(browserId, surfaceId, priority = 0, onOwnerChange, options) {
       const state = stateFor(browserId);
       const token = Symbol(`${browserId}:${surfaceId}`);
-      const previous = state.owner;
-      const entry: OwnerState = { surfaceId, priority, token, order: nextOrder++, onOwnerChange };
+      const visible = options?.visible ?? true;
+      const entry: OwnerState = { surfaceId, priority, token, order: nextOrder++, visible, onOwnerChange };
       state.claims.push(entry);
-      state.owner = entry;
-      // A new owner supersedes every in-flight request of the previous one: its bounds and its
-      // pending reveal must not land on the surface this claim now drives.
-      state.seq += 1;
-      forgetAck(state);
-      previous?.onOwnerChange?.(false);
+      if (!state.owner || outranks(entry, state.owner)) {
+        const previous = state.owner;
+        state.owner = entry;
+        // A new owner supersedes every in-flight request of the previous one: its bounds and its
+        // pending reveal must not land on the surface this claim now drives.
+        state.seq += 1;
+        forgetAck(state);
+        previous?.onOwnerChange?.(false);
+      }
+      notifyClaimListeners();
       let released = false;
       const ownsNow = () => !released && state.owner?.token === token;
 
       return {
         browserId,
         surfaceId,
-        priority,
+        get priority() {
+          return entry.priority;
+        },
         isOwner: ownsNow,
+        setClaimState(next) {
+          if (released) return;
+          const nextVisible = next.visible ?? entry.visible;
+          const nextPriority = next.priority ?? entry.priority;
+          if (nextVisible === entry.visible && nextPriority === entry.priority) return;
+          const becameVisible = !entry.visible && nextVisible;
+          entry.visible = nextVisible;
+          entry.priority = nextPriority;
+          if (becameVisible) {
+            entry.order = nextOrder++;
+          }
+          const best = pickBestClaim(state.claims);
+          if (best && best.token !== state.owner?.token) {
+            const previous = state.owner;
+            state.owner = best;
+            state.seq += 1;
+            forgetAck(state);
+            previous?.onOwnerChange?.(false);
+            best.onOwnerChange?.(true);
+          }
+        },
         async syncBoundsAndShow(bounds, onError) {
           // Ownership is checked before the sequence moves: a stale handle must not invalidate
           // the live owner's in-flight reveal.
@@ -233,14 +293,14 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
           state.claims = state.claims.filter((claim) => claim.token !== token);
           // A successor already owns the surface: saying anything here would hide its webview,
           // which is the split <-> fullscreen <-> mini flicker this coordinator exists to remove.
-          if (state.owner?.token !== token) return;
+          if (state.owner?.token !== token) {
+            notifyClaimListeners();
+            return;
+          }
           // Another pane still renders this browser (the Worktrees layout behind Browser mode):
           // it becomes the owner, or the surface would stay hidden and its pane blank and deaf to
-          // chords until it remounted. The highest priority wins, then the latest claim.
-          const successor = state.claims.reduce<OwnerState | null>(
-            (best, claim) => (!best || claim.priority > best.priority || (claim.priority === best.priority && claim.order > best.order) ? claim : best),
-            null,
-          );
+          // chords until it remounted. Visibility, highest priority, then latest claim wins.
+          const successor = pickBestClaim(state.claims);
           state.owner = successor;
           state.seq += 1;
           forgetAck(state);
@@ -250,12 +310,25 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
           // hide is dropped instead of surfacing as an unhandled rejection in React's cleanup.
           void ipc.setVisible(browserId, false).catch(() => undefined);
           successor?.onOwnerChange?.(true);
+          notifyClaimListeners();
         },
       };
     },
     getOwner(browserId) {
       const owner = states.get(browserId)?.owner;
       return owner ? { surfaceId: owner.surfaceId, priority: owner.priority } : null;
+    },
+    hasActiveClaims() {
+      for (const state of states.values()) {
+        if (state.claims.length > 0) return true;
+      }
+      return false;
+    },
+    subscribeClaims(listener) {
+      claimListeners.add(listener);
+      return () => {
+        claimListeners.delete(listener);
+      };
     },
     reset() {
       // Detach every live handle first: a cleared map alone would leave an old owner believing
@@ -266,6 +339,7 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
         state.seq += 1;
       }
       states.clear();
+      notifyClaimListeners();
     },
   };
 }

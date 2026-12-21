@@ -855,7 +855,7 @@ describe("useNativeSurfaceUnobstructed (browser-only rect occluders)", () => {
     }
   });
 
-  it("re-measures toast overlap on data-expanded, transitionend, and reduced-motion mutations without timers", async () => {
+  it("re-measures toast overlap on data-expanded, transitionend, transitioncancel, data-removed exit, and reduced-motion mutations without timers", async () => {
     const pane = document.createElement("div");
     pane.getBoundingClientRect = () => rect(700, 400, 500, 260);
     document.body.appendChild(pane);
@@ -888,48 +888,143 @@ describe("useNativeSurfaceUnobstructed (browser-only rect occluders)", () => {
     });
     expect(paneHook.result.current).toBe(false);
 
-    // Reduced motion drops CSS transitions: data-expanded flipping back re-measures without transition events.
+    // Cancelling the transition at a non-overlapping rect also re-measures.
     toastBox = rect(840, 720, 340, 72);
     await act(async () => {
+      toastEl.dispatchEvent(new Event("transitioncancel"));
+    });
+    expect(paneHook.result.current).toBe(true);
+
+    // Reduced motion drops CSS transitions: data-expanded flipping re-measures without transition events.
+    toastBox = rect(840, 600, 340, 72);
+    await act(async () => {
       toastEl.setAttribute("data-expanded", "false");
+    });
+    expect(paneHook.result.current).toBe(false);
+
+    // Dismissing sets data-removed="true" at exit start: the page unmasks immediately while toast stays mounted.
+    await act(async () => {
+      toastEl.setAttribute("data-removed", "true");
     });
     expect(paneHook.result.current).toBe(true);
   });
 
-  it("re-measures a target pane that moves without resizing on split swap or ancestor scroll", async () => {
-    const scrollHost = document.createElement("div");
-    const splitRow = document.createElement("div");
-    const leftPane = document.createElement("div");
-    const rightPane = document.createElement("div");
-    let leftBox = rect(0, 0, 400, 600);
-    let rightBox = rect(400, 0, 400, 600);
-    leftPane.getBoundingClientRect = () => leftBox;
-    rightPane.getBoundingClientRect = () => rightBox;
-    splitRow.append(leftPane, rightPane);
-    scrollHost.appendChild(splitRow);
+  it("re-measures on split swap, target style/class move, and ancestor scroll while ignoring unrelated scrolls and coalescing per frame", async () => {
+    vi.useFakeTimers();
+    try {
+      const scrollHost = document.createElement("div");
+      const splitRow = document.createElement("div");
+      const leftPane = document.createElement("div");
+      const rightPane = document.createElement("div");
+      const unrelatedTerminal = document.createElement("div");
+      let leftBox = rect(0, 0, 400, 600);
+      let rightBox = rect(400, 0, 400, 600);
+      let paneMeasures = 0;
+      leftPane.getBoundingClientRect = () => {
+        paneMeasures += 1;
+        return leftBox;
+      };
+      rightPane.getBoundingClientRect = () => rightBox;
+      splitRow.append(leftPane, rightPane);
+      scrollHost.appendChild(splitRow);
 
-    const card = document.createElement("section");
-    card.setAttribute("data-native-browser-occlusion", "rect");
-    card.getBoundingClientRect = () => rect(420, 64, 360, 500);
-    document.body.append(scrollHost, card);
+      const card = document.createElement("section");
+      card.setAttribute("data-native-browser-occlusion", "rect");
+      card.getBoundingClientRect = () => rect(420, 64, 360, 500);
+      document.body.append(scrollHost, unrelatedTerminal, card);
 
-    const leftHook = renderHook(() => useNativeSurfaceUnobstructed({ current: leftPane }));
-    expect(leftHook.result.current).toBe(true);
+      const leftHook = renderHook(() => useNativeSurfaceUnobstructed({ current: leftPane }));
+      await act(async () => {
+        await vi.runAllTimersAsync();
+      });
+      expect(leftHook.result.current).toBe(true);
 
-    // Equal-size swap: leftPane moves to the right slot with identical 400x600 dimensions.
-    leftBox = rect(400, 0, 400, 600);
-    rightBox = rect(0, 0, 400, 600);
+      // Equal-size swap: leftPane moves to the right slot with identical 400x600 dimensions.
+      leftBox = rect(400, 0, 400, 600);
+      rightBox = rect(0, 0, 400, 600);
+      await act(async () => {
+        splitRow.appendChild(leftPane);
+        await vi.runAllTimersAsync();
+      });
+      expect(leftHook.result.current).toBe(false);
+
+      // Target's own style/class change moves it clear of and back under the card without resizing.
+      leftBox = rect(0, 0, 400, 600);
+      await act(async () => {
+        leftPane.style.transform = "translateX(-400px)";
+        await vi.runAllTimersAsync();
+      });
+      expect(leftHook.result.current).toBe(true);
+
+      leftBox = rect(400, 0, 400, 600);
+      await act(async () => {
+        leftPane.className = "shifted-right";
+        await vi.runAllTimersAsync();
+      });
+      expect(leftHook.result.current).toBe(false);
+
+      // Cost guard: scrolling an unrelated sibling (streaming terminal/chat) causes 0 target measurements.
+      paneMeasures = 0;
+      await act(async () => {
+        for (let i = 0; i < 5; i += 1) {
+          unrelatedTerminal.dispatchEvent(new Event("scroll"));
+        }
+        await vi.runAllTimersAsync();
+      });
+      expect(paneMeasures).toBe(0);
+      expect(leftHook.result.current).toBe(false);
+
+      // Multiple ancestor scrolls in the same frame coalesce to 1 target measurement.
+      leftBox = rect(400, 600, 400, 600);
+      await act(async () => {
+        for (let i = 0; i < 5; i += 1) {
+          scrollHost.dispatchEvent(new Event("scroll"));
+        }
+        await vi.runAllTimersAsync();
+      });
+      expect(paneMeasures).toBe(1);
+      expect(leftHook.result.current).toBe(true);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("skips full DOM rescans on unrelated data-state mutations while catching role transitions into and out of a surface", async () => {
+    const pane = document.createElement("div");
+    pane.getBoundingClientRect = () => rect(0, 0, 400, 600);
+    const unrelated = document.createElement("button");
+    unrelated.setAttribute("data-state", "closed");
+    const dynamicSurface = document.createElement("div");
+    document.body.append(pane, unrelated, dynamicSurface);
+
+    const paneHook = renderHook(() => useNativeSurfaceUnobstructed({ current: pane }));
+    expect(paneHook.result.current).toBe(true);
+
+    const scan = vi.spyOn(document, "querySelectorAll");
+    scan.mockClear();
+
+    // Unrelated data-state or data-index mutations elsewhere in body must not rescan overlays.
     await act(async () => {
-      splitRow.appendChild(leftPane);
+      unrelated.setAttribute("data-state", "open");
+      unrelated.setAttribute("data-index", "3");
     });
-    expect(leftHook.result.current).toBe(false);
+    expect(scan).not.toHaveBeenCalled();
+    expect(paneHook.result.current).toBe(true);
 
-    // Ancestor scroll moves leftPane clear of the card without resizing it.
-    leftBox = rect(400, 600, 400, 600);
+    // Turning an element into a surface and back out via role must still trigger a rescan.
     await act(async () => {
-      scrollHost.dispatchEvent(new Event("scroll"));
+      dynamicSurface.setAttribute("role", "dialog");
     });
-    expect(leftHook.result.current).toBe(true);
+    expect(scan).toHaveBeenCalled();
+    expect(paneHook.result.current).toBe(false);
+
+    scan.mockClear();
+    await act(async () => {
+      dynamicSurface.removeAttribute("role");
+    });
+    expect(scan).toHaveBeenCalled();
+    expect(paneHook.result.current).toBe(true);
   });
 
   it("masks overlapping browser pages under Radix menu and listbox poppers without hiding tooltips or yielding terminals", async () => {
