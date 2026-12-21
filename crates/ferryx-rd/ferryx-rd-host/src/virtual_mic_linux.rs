@@ -70,7 +70,9 @@ impl PipeWireMicSink {
         let spawned = thread::Builder::new()
             .name("ferryx-mic-pw".into())
             .spawn(move || {
-                if let Err(error) = run_node(&node_name, consumer, &thread_state, quit_rx, &ready_tx) {
+                if let Err(error) =
+                    run_node(&node_name, consumer, &thread_state, quit_rx, &ready_tx)
+                {
                     tracing::warn!(%error, "PipeWire unreachable for the virtual microphone");
                     thread_state.store(MicSinkState::Unsupported as u8, Ordering::Release);
                     let _ = ready_tx.try_send(MicSinkState::Unsupported);
