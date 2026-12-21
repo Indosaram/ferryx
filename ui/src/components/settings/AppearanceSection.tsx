@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Copy, FileUp, Palette, Pencil, Plus, RotateCcw, Sparkles } from "lucide-react";
 
 import {
@@ -21,13 +21,14 @@ import {
   serializeToT3ThemeFile,
   type ThemeAppearance,
 } from "../../lib/themePalettes";
-import { isTauriRuntime, saveSupervisorTranscriptFile } from "../../lib/tauri";
+import { getPlatformAccent, isTauriRuntime, saveSupervisorTranscriptFile, type PlatformAccent } from "../../lib/tauri";
 import {
   Select,
   SelectContent,
   SelectItem,
   SelectValue,
 } from "../ui/select";
+import { Switch } from "../ui/switch";
 import {
   FieldSelectTrigger,
   MicroButton,
@@ -44,6 +45,35 @@ import { T3ThemeStoreSection } from "./T3ThemeStoreSection";
 export function AppearanceSection() {
   const { settings, invalidThemes, updateSettings, resetSettings } = useAppearanceSettings();
   const resolvedTheme = useResolvedTheme(settings.theme);
+  const tauriRuntime = isTauriRuntime();
+  const [systemAccent, setSystemAccent] = useState<PlatformAccent | null>(null);
+
+  useEffect(() => {
+    if (!settings.syncSystemAccent || !tauriRuntime) {
+      setSystemAccent(null);
+      return;
+    }
+    let cancelled = false;
+    void Promise.resolve(getPlatformAccent()).then(
+      (accent) => {
+        if (!cancelled) setSystemAccent(accent);
+      },
+      () => {
+        if (!cancelled) setSystemAccent({ hex: null, source: "none" });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.syncSystemAccent, tauriRuntime]);
+
+  const accentDescription = !tauriRuntime
+    ? "Available in the Ferryx desktop app to match your OS accent color."
+    : settings.syncSystemAccent && systemAccent?.hex
+      ? "Matches your OS accent color with WCAG-checked foreground contrast."
+      : settings.syncSystemAccent && systemAccent && !systemAccent.hex
+        ? "No OS accent color was detected; using the active theme accent."
+        : "Override the active theme accent with your operating system accent color.";
 
   return (
     <section aria-labelledby="settings-appearance-heading">
@@ -100,6 +130,35 @@ export function AppearanceSection() {
               <SelectItem value="system">System (follow OS)</SelectItem>
             </SelectContent>
           </Select>
+        </SettingRow>
+        <SettingRow
+          label="Sync OS accent color"
+          description={accentDescription}
+        >
+          <div className="flex items-center gap-2.5">
+            {settings.syncSystemAccent && systemAccent?.hex ? (
+              <span
+                role="status"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] text-muted-foreground"
+              >
+                <span
+                  aria-hidden="true"
+                  className="size-3 shrink-0 rounded-full border border-border"
+                  style={{ backgroundColor: systemAccent.hex }}
+                />
+                <span>{systemAccent.hex}</span>
+                <span>·</span>
+                <span>{systemAccent.source}</span>
+              </span>
+            ) : null}
+            <Switch
+              id="appearance-sync-system-accent"
+              aria-label="Sync OS accent color"
+              checked={settings.syncSystemAccent === true}
+              disabled={!tauriRuntime}
+              onCheckedChange={(checked) => updateSettings({ syncSystemAccent: checked })}
+            />
+          </div>
         </SettingRow>
       </SettingsGroup>
       <p className="my-3 text-sm text-muted-foreground">
