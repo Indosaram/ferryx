@@ -335,6 +335,9 @@ pub const JOURNAL_OBSERVATIONS_PER_WRITE: usize = AGENT_EVENT_RETAIN;
 
 struct Log {
     revision: u64,
+    /// The newest [`AttentionRecord::observed_at_ms`] handed out. Every record takes a strictly
+    /// greater one, so two readings of a session order by it exactly as their contents were read.
+    observed_stamp: i64,
     /// Highest sequence a cursor may no longer ask from. Two things raise it: an observation that
     /// fell out of `retained` (the cursor missed a reading), and a refused epoch whose sequences
     /// this run cannot attribute (`start_above`). Sequences are shared with other machine events,
@@ -420,6 +423,16 @@ pub enum PromptActionError {
 /// (`remote::companion_state::SessionTriageMark`) and restored with [`AgentEventBus::seed_triage`].
 /// A mark belongs to one episode: when the session opens a new episode the mark is no longer
 /// effective, so a settled or snoozed session wakes up.
+/// One consistent reading of a session's attention facts; see [`AgentEventBus::attention_record`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionRecord {
+    pub episode_id: Option<String>,
+    pub completed_at_ms: Option<i64>,
+    pub last_seen_at_ms: Option<i64>,
+    pub read: bool,
+    pub observed_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTriage {
@@ -863,6 +876,7 @@ impl AgentEventBus {
         Self {
             log: Mutex::new(Log {
                 revision: 0,
+                observed_stamp: 0,
                 evicted_through: 0,
                 retained: VecDeque::new(),
                 latest: HashMap::new(),
@@ -1096,6 +1110,25 @@ impl AgentEventBus {
             .as_deref()?
             .strip_prefix(DONE_EPISODE)?;
         Some(since.parse().ok())
+    }
+
+    /// The session's episode, completion, last-seen time and read state, read under one lock
+    /// together with a stamp (epoch ms on this machine's clock) that is strictly greater than every
+    /// stamp issued before. A frame carrying the stamp as its `observedAt` therefore never
+    /// orders ahead of a frame whose contents were read after its own.
+    pub fn attention_record(&self, session_id: &str) -> AttentionRecord {
+        let now = (self.now_ms)();
+        let mut log = self.log.lock();
+        log.observed_stamp = log.observed_stamp.saturating_add(1).max(now);
+        let stamps = effective_stamps(&log, session_id);
+        let read = log.reads.get(session_id);
+        AttentionRecord {
+            episode_id: read.and_then(|mark| mark.episode.clone()),
+            completed_at_ms: stamps.as_ref().and_then(|stamps| stamps.completed_at_ms),
+            last_seen_at_ms: stamps.and_then(|stamps| stamps.last_seen_at_ms),
+            read: read.is_some_and(mark_is_read),
+            observed_at_ms: log.observed_stamp,
+        }
     }
 
     pub fn episode_id(&self, session_id: &str) -> Option<String> {
@@ -2072,6 +2105,18 @@ mod tests {
             AgentReplay::Events { events, .. } => assert_eq!(events.len(), 1),
             AgentReplay::Gap { .. } => panic!("a hole made by other machine events is not a gap"),
         }
+    }
+
+    #[test]
+    fn attention_records_take_strictly_increasing_stamps_on_a_still_clock() {
+        let bus = AgentEventBus::with_clock(8, Box::new(|| 1_000));
+        let first = bus.attention_record("s");
+        let second = bus.attention_record("s");
+        let other = bus.attention_record("t");
+        assert_eq!(first.observed_at_ms, 1_000);
+        assert!(second.observed_at_ms > first.observed_at_ms);
+        assert!(other.observed_at_ms > second.observed_at_ms);
+        assert!(!first.read && first.episode_id.is_none());
     }
 
     #[tokio::test(start_paused = true)]

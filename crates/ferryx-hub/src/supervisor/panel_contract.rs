@@ -1213,8 +1213,8 @@ mod tests {
 
     /// Drives `attention_group` and `effective_attention_group` through one session's life.
     /// With `FERRYX_TRACE_OUT_DIR` set it writes the judgments for
-    /// `specs/AttentionGroupTrace.tla`, plus a copy where the supervisor-owned step claims
-    /// needsYou, which the trace spec must reject.
+    /// `specs/AttentionGroupTrace.tla`, plus one mutated copy per invariant, named after the
+    /// invariant the trace spec must report.
     #[test]
     fn trace_export_attention_group() {
         // demand activity completion read ownership episode settled snoozed group effective
@@ -1222,6 +1222,9 @@ mod tests {
             "none stopped none read owner 1 false false seen seen",
             "none working none read owner 1 false false working working",
             // A completion opens episode 2, unread; triage settles only the effective group.
+            "none stopped reported unread owner 2 false false unread unread",
+            // A new turn keeps the reported completion until the next episode: still working.
+            "none working reported unread owner 2 false false working working",
             "none stopped reported unread owner 2 false false unread unread",
             "none stopped reported unread owner 2 false true unread seen",
             "none stopped reported unread owner 2 true false unread seen",
@@ -1276,9 +1279,22 @@ mod tests {
             let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
             std::fs::write(dir.join(name), body).unwrap();
         };
-        let mut negative = lines.clone();
-        negative[8]["group"] = json!("needsYou");
         write("attention_group.rust.valid.ndjson", &lines);
-        write("attention_group.rust.negative.ndjson", &negative);
+        let mutants = [
+            ("SupervisorOwnedNeverNeedsYou", 10, "group", "needsYou"),
+            ("DemandWakes", 13, "effective", "seen"),
+            ("TriageHidesOnlyUnread", 5, "effective", "unread"),
+            ("RunningTurnIsWorking", 3, "group", "unread"),
+            ("NeedsYouLeavesOnlyByResolution", 9, "group", "seen"),
+            ("JudgmentsMatchModel", 7, "read", "unread"),
+        ];
+        for (invariant, index, field, value) in mutants {
+            let mut negative = lines.clone();
+            negative[index][field] = json!(value);
+            write(
+                &format!("attention_group.rust.negative.{invariant}.ndjson"),
+                &negative,
+            );
+        }
     }
 }

@@ -1,122 +1,115 @@
 ---- MODULE AttentionGroupTrace ----
 (*
  * Trace validation for AttentionGroup against NDJSON traces from two producers:
- *   - "daemon" events: crates/ferryx-hub/src/supervisor/panel_contract.rs tests drive the real
+ *   - "daemon" events: crates/ferryx-hub/src/supervisor/panel_contract.rs drives the real
  *     attention_group / effective_attention_group.
- *   - "ui" events: ui/src/lib/attentionGroup.trace.test.ts drives the real
- *     attentionBySessionIdOf / withAttention / groupOf / summarizeActivities and
- *     effectiveAttentionGroup.
- *   - "reset" events start a new session in the same trace.
- * Every judgment is recomputed with the AttentionGroup operators and every invariant of the
- * model is checked on the emitted values.
+ *   - "ui" events: ui/src/lib/attentionGroup.trace.test.ts drives the desktop store path:
+ *     sessionStatusStore apply + derive -> workspaceStore attentionBySessionIdFor ->
+ *     withAttention -> groupOf -> summarizeActivities.
+ *   - "reset" starts a new session.
+ * Every judgment is recomputed with the AttentionGroup operators. Each invariant has its own
+ * flag; the cfg lists JudgmentsMatchModel last so a violation names the specific invariant.
  *)
 EXTENDS Naturals, Integers, Sequences, Json, IOUtils, TLC
 
 Trace == ndJsonDeserialize(IOEnv.TRACE_PATH)
 
 AG == INSTANCE AttentionGroup
-        WITH MaxEpisode <- 0, truth <- 0, snap <- 0, local <- 0, env <- 0, ghost <- 0
+        WITH MaxEpisode <- 0, MaxStamp <- 0, truth <- 0, clock <- 0, inflight <- 0, snap <- 0,
+             local <- 0, acked <- 0, env <- 0, ghost <- 0
 
 NoPrev == [group |-> "none", read |-> "unread", demand |-> "none", episode |-> 0,
            ownership |-> "owner"]
 
-VARIABLES
-    pc,
-    prev,                  \* the last judged axes of this session
-    uiReadEp,              \* the newest episode the UI received a read snapshot for
-    mismatch,              \* an emitted judgment differs from the model's
-    resurrected,
-    staleLive,
-    expiredWorking,
-    oldSeenHid,
-    supervisorNeedsYou,
-    demandSlept,
-    leftWithoutResolution
+VARIABLES pc, prev, uiReadEp, held, flags
 
-vars == <<pc, prev, uiReadEp, mismatch, resurrected, staleLive, expiredWorking, oldSeenHid,
-          supervisorNeedsYou, demandSlept, leftWithoutResolution>>
+vars == <<pc, prev, uiReadEp, held, flags>>
 
-flags == <<mismatch, resurrected, staleLive, expiredWorking, oldSeenHid, supervisorNeedsYou,
-           demandSlept, leftWithoutResolution>>
+Names == {"mismatch", "resurrected", "staleLive", "summary", "expiredWorking", "oldSeenHid",
+          "supervisorNeedsYou", "demandSlept", "triage", "runningNotWorking", "staleAccepted",
+          "leftWithoutResolution"}
 
 Init ==
     /\ pc = 1
     /\ prev = NoPrev
     /\ uiReadEp = 0
-    /\ mismatch = FALSE
-    /\ resurrected = FALSE
-    /\ staleLive = FALSE
-    /\ expiredWorking = FALSE
-    /\ oldSeenHid = FALSE
-    /\ supervisorNeedsYou = FALSE
-    /\ demandSlept = FALSE
-    /\ leftWithoutResolution = FALSE
+    /\ held = 0
+    /\ flags = [n \in Names |-> FALSE]
 
 AxesOf(e) ==
     [demand |-> e.demand, activity |-> e.activity, completion |-> e.completion, read |-> e.read,
      ownership |-> e.ownership]
 
-\* The daemon-side checks of one judged set of axes.
-JudgedBad(e) ==
-    \/ e.group # AG!GroupOf(AxesOf(e))
-    \/ e.effective # AG!EffectiveOf(AxesOf(e), e.settled, e.snoozed)
-
 LeftBad(e) ==
     /\ prev.group = "needsYou"
     /\ e.group # "needsYou"
-    /\ ~(\/ e.read = "read"
-         \/ e.demand = "none"
-         \/ e.episode # prev.episode
+    /\ ~(\/ e.read = "read" \/ e.demand = "none" \/ e.episode # prev.episode
          \/ e.ownership = "supervisor")
 
-JudgeDaemon(e, judged) ==
-    /\ supervisorNeedsYou' = (supervisorNeedsYou
-                              \/ (judged /\ e.ownership = "supervisor" /\ e.group = "needsYou"))
-    /\ demandSlept' = (demandSlept \/ (judged /\ e.demand # "none" /\ e.effective # "needsYou"))
-    /\ leftWithoutResolution' = (leftWithoutResolution \/ (judged /\ LeftBad(e)))
-    /\ prev' = IF judged
-               THEN [group |-> e.group, read |-> e.read, demand |-> e.demand,
-                     episode |-> e.episode, ownership |-> e.ownership]
-               ELSE prev
+\* What the daemon-side invariants say about one judged set of axes.
+DaemonFlags(e) ==
+    [mismatch |-> e.group # AG!GroupOf(AxesOf(e))
+                  \/ e.effective # AG!EffectiveOf(AxesOf(e), e.settled, e.snoozed),
+     supervisorNeedsYou |-> e.ownership = "supervisor" /\ e.group = "needsYou",
+     demandSlept |-> e.demand # "none" /\ e.effective # "needsYou",
+     triage |-> e.demand = "none"
+                /\ e.effective # IF e.group = "unread" /\ (e.settled \/ e.snoozed)
+                                 THEN "seen" ELSE e.group,
+     runningNotWorking |-> e.activity = "working" /\ e.ownership # "supervisor"
+                           /\ e.demand = "none" /\ e.group # "working",
+     leftWithoutResolution |-> LeftBad(e)]
+
+Raise(f, new) == [n \in Names |-> f[n] \/ (n \in DOMAIN new /\ new[n])]
+
+Judged(e) == [group |-> e.group, read |-> e.read, demand |-> e.demand, episode |-> e.episode,
+              ownership |-> e.ownership]
 
 ApplyDaemon(e) ==
-    /\ mismatch' = (mismatch \/ JudgedBad(e))
-    /\ JudgeDaemon(e, TRUE)
-    /\ UNCHANGED <<uiReadEp, resurrected, staleLive, expiredWorking, oldSeenHid>>
+    /\ flags' = Raise(flags, DaemonFlags(e))
+    /\ prev' = Judged(e)
+    /\ UNCHANGED <<uiReadEp, held>>
 
 ApplyUi(e) ==
-    LET s == [present |-> e.snapPresent, group |-> e.group, read |-> e.read = "read",
-              ep |-> e.episode, compl |-> e.compl, lease |-> e.leaseLive]
+    LET raw == [present |-> e.snapPresent, stamp |-> e.heldStamp, group |-> e.group,
+                read |-> e.read = "read", ep |-> e.episode, compl |-> e.compl,
+                lastSeenEp |-> 0, lease |-> e.lease]
+        s == IF e.snapPresent THEN AG!DeriveOf(raw, e.acked) ELSE raw
         l == [present |-> e.localPresent, source |-> e.localSource, state |-> e.localState,
-              seen |-> e.localSeen, ep |-> e.localEp]
-        staleAttention == e.stale /\ e.snapPresent
-        readEp == IF e.snapPresent /\ e.read = "read" THEN e.episode ELSE uiReadEp
-        summaryBad ==
-            \/ e.sumWorking # AG!SumOf(e.shown, staleAttention, "working")
-            \/ e.sumWaiting # AG!SumOf(e.shown, staleAttention, "needsYou")
-            \/ e.sumDone # AG!SumOf(e.shown, staleAttention, "unread")
-            \/ e.sumStale # (staleAttention /\ e.shown \in {"working", "needsYou"})
+              seen |-> e.localSeen, ep |-> e.localEp, sinceEp |-> 0]
+        shown == AG!ShownOf(s, l, e.covers)
+        stale == e.stale /\ e.snapPresent
+        fresh == e.stamp > held
+        readEp == IF fresh /\ e.read = "read" THEN e.episode ELSE uiReadEp
+        sums == <<AG!SumOf(e.shown, stale, "working"), AG!SumOf(e.shown, stale, "needsYou"),
+                  AG!SumOf(e.shown, stale, "unread")>>
+        uiFlags ==
+            [mismatch |-> e.shown # shown,
+             resurrected |-> e.truthRead = "read" /\ (e.ackedTruth \/ readEp = e.truthEp)
+                             /\ e.shown = "unread",
+             staleLive |-> stale /\ (e.sumWorking > 0 \/ e.sumWaiting > 0),
+             summary |-> ~stale /\ <<e.sumWorking, e.sumWaiting, e.sumDone>> # sums,
+             expiredWorking |-> e.snapPresent /\ e.lease = "expired" /\ e.shown = "working"
+                                /\ ~(e.localPresent /\ e.localState = "working"),
+             oldSeenHid |->
+                 \/ (AG!LiveLocal(l) /\ l.state = "working"
+                     /\ s.group \notin {"needsYou", "unread"} /\ e.shown # "working")
+                 \/ (e.snapPresent /\ s.group = "seen" /\ AG!LiveLocal(l)
+                     /\ ~AG!MatchedRead(s, l, e.covers)
+                     /\ e.shown \notin {"working", "needsYou"}),
+             staleAccepted |->
+                 \/ e.heldStamp < held
+                 \/ (e.stamp > 0 /\ fresh /\ e.heldStamp # e.stamp)
+                 \/ ((e.stamp = 0 \/ ~fresh) /\ e.heldStamp # held)]
     IN
-    /\ mismatch' = (mismatch
-                    \/ e.shown # AG!ShownOf(s, l)
-                    \/ summaryBad
-                    \/ (e.snapPresent /\ JudgedBad(e)))
+    /\ flags' = Raise(Raise(flags, uiFlags), IF e.snapPresent THEN DaemonFlags(e) ELSE <<>>)
     /\ uiReadEp' = readEp
-    /\ resurrected' = (resurrected \/ (readEp = e.truthEp /\ e.shown = "unread"))
-    /\ staleLive' = (staleLive \/ (staleAttention /\ (e.sumWorking > 0 \/ e.sumWaiting > 0)))
-    /\ expiredWorking' = (expiredWorking
-                          \/ (/\ e.snapPresent /\ e.group = "working" /\ ~e.leaseLive
-                              /\ e.shown = "working"
-                              /\ ~(e.localPresent /\ e.localState = "working")))
-    /\ oldSeenHid' = (oldSeenHid
-                      \/ (/\ e.snapPresent /\ e.group = "seen" /\ AG!LiveLocal(l)
-                          /\ ~AG!EpisodeMatchedRead(s, l)
-                          /\ e.shown \notin {"working", "needsYou"}))
-    /\ JudgeDaemon(e, e.snapPresent)
+    /\ held' = e.heldStamp
+    /\ prev' = IF e.snapPresent THEN Judged(e) ELSE prev
 
 ApplyReset ==
     /\ prev' = NoPrev
     /\ uiReadEp' = 0
+    /\ held' = 0
     /\ UNCHANGED flags
 
 ApplyEvent(e) ==
@@ -126,21 +119,21 @@ ApplyEvent(e) ==
          [] e.kind = "ui" -> ApplyUi(e)
          [] e.kind = "reset" -> ApplyReset
 
-Next ==
-    IF pc <= Len(Trace) THEN
-        ApplyEvent(Trace[pc])
-    ELSE
-        UNCHANGED vars
+Next == IF pc <= Len(Trace) THEN ApplyEvent(Trace[pc]) ELSE UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 
-JudgmentsMatchModel == ~mismatch
-NoResurrectedSeen == ~resurrected
-StaleNeverLive == ~staleLive
-ExpiredLeaseNotWorking == ~expiredWorking
-LocalWorkBeatsOldSeen == ~oldSeenHid
-SupervisorOwnedNeverNeedsYou == ~supervisorNeedsYou
-DemandWakes == ~demandSlept
-NeedsYouLeavesOnlyByResolution == ~leftWithoutResolution
+NoResurrectedSeen == ~flags.resurrected
+StaleNeverLive == ~flags.staleLive
+SummaryMatchesModel == ~flags.summary
+ExpiredLeaseNotWorking == ~flags.expiredWorking
+LocalWorkBeatsOldSeen == ~flags.oldSeenHid
+SupervisorOwnedNeverNeedsYou == ~flags.supervisorNeedsYou
+DemandWakes == ~flags.demandSlept
+TriageHidesOnlyUnread == ~flags.triage
+RunningTurnIsWorking == ~flags.runningNotWorking
+NoStaleFrameAccepted == ~flags.staleAccepted
+NeedsYouLeavesOnlyByResolution == ~flags.leftWithoutResolution
+JudgmentsMatchModel == ~flags.mismatch
 
 ====

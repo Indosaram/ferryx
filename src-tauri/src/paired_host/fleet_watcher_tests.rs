@@ -1466,3 +1466,25 @@ async fn a_fenced_inventory_keeps_the_rows_stale() {
     assert!(rows[0].stale);
     watcher.stop();
 }
+
+#[test]
+fn a_slim_frame_keeps_the_hosts_clock_domain() {
+    let watched = WatchedHost {
+        host_id: HOST.into(),
+        label: LABEL.into(),
+        online: true,
+    };
+    let mut row = rows_of(&watched, vec![entry("s1", "working", None)]).remove(0);
+    assert_eq!(row.updated_at_ms, 1_000, "a full row carries the host's observedAt");
+    // A slim frame without its own stamp lands one past the row, never on the watcher's clock,
+    // so the host's next full row (observedAt 1_002) still replaces it.
+    apply_slim(&mut row, &slim(HOST, "s1", "idle", None));
+    assert_eq!(row.updated_at_ms, 1_001);
+    let mut stamped = slim(HOST, "s1", "working", None);
+    stamped["observedAt"] = json!(5_000);
+    apply_slim(&mut row, &stamped);
+    assert_eq!(row.updated_at_ms, 5_000);
+    stamped["observedAt"] = json!(4_000);
+    apply_slim(&mut row, &stamped);
+    assert_eq!(row.updated_at_ms, 5_001, "an older stamp never moves the row back");
+}

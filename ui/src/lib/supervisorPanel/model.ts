@@ -244,7 +244,9 @@ export function applyPanelEvent(
     case "panel.session": {
       const { session } = event;
       const current = snapshot.sessions.find((item) => item.sessionRef === session.sessionRef);
-      if (current && session.updatedAtMs < current.updatedAtMs) return snapshot;
+      // A frame no newer than the stored one is a late or repeated read: the daemon stamps every
+      // read uniquely (`observedAt`), so an equal stamp never carries newer content.
+      if (current && session.updatedAtMs <= current.updatedAtMs) return snapshot;
       return {
         ...snapshot,
         sessions: replaceOrAppend(

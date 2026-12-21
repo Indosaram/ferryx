@@ -440,9 +440,11 @@ async fn observe_entry(
         .machine_services
         .as_ref()
         .is_some_and(|services| services.sessions.agent_control_failed(session_id));
-    let completed_at_ms = state
-        .agent_events
-        .completed_at_ms(session_id)
+    // Episode, completion, read state and the frame's stamp come from one reading of the bus,
+    // so a frame never claims a later observedAt than a frame whose contents are newer.
+    let record = state.agent_events.attention_record(session_id);
+    let completed_at_ms = record
+        .completed_at_ms
         .or_else(|| failed.then_some(state_since).flatten());
     // Only the observer renews leases after verifying activity. A passive read must retain
     // the stored deadline, even after it expired, rather than manufacture fresh liveness.
@@ -464,9 +466,9 @@ async fn observe_entry(
         "cols": details.cols,
         "rows": details.rows,
         "workspaceId": details.workspace_id,
-        "episodeId": state.agent_events.episode_id(session_id),
+        "episodeId": record.episode_id,
         "completedAtMs": completed_at_ms,
-        "lastSeenAtMs": state.agent_events.last_seen_at_ms(session_id),
+        "lastSeenAtMs": record.last_seen_at_ms,
         "leaseExpiresAtMs": lease_expires_at_ms,
         "outcome": outcome,
         "cwd": details.worktree_path.map(|path| path.to_string_lossy().into_owned()),
@@ -481,7 +483,7 @@ async fn observe_entry(
         "screenChangedAt": screen_changed_at,
         "screenReadable": readable,
         // When this entry was read, so a hub that caches a list can show how old it is.
-        "observedAt": now_ms,
+        "observedAt": record.observed_at_ms,
     });
     if let Some(branch) = branch {
         entry["branch"] = serde_json::json!(branch);
@@ -546,7 +548,11 @@ async fn observe_entry(
         pending.as_ref().map(|prompt| prompt.kind),
         failed,
         completed,
-        read_for(state, session_id),
+        if record.read {
+            ferryx_hub::supervisor::panel_contract::AttentionRead::Read
+        } else {
+            ferryx_hub::supervisor::panel_contract::AttentionRead::Unread
+        },
         ownership_for(lineage.is_some()),
         team_machine_open(state).and_then(|team| team.open_asks.lock().get(session_id).copied()),
     );
@@ -795,20 +801,6 @@ fn stop_cause(state: AgentControlState, failed: bool, completed: bool) -> Option
             Some("Finished its turn")
         }
         _ => None,
-    }
-}
-
-/// Whether the owner acknowledged the session's current episode, from the daemon's read store.
-/// A new prompt id or a new completion opens an unread episode there.
-fn read_for(
-    state: &RemoteGatewayState,
-    session_id: &str,
-) -> ferryx_hub::supervisor::panel_contract::AttentionRead {
-    use ferryx_hub::supervisor::panel_contract::AttentionRead;
-    if state.agent_events.read_state(session_id) {
-        AttentionRead::Read
-    } else {
-        AttentionRead::Unread
     }
 }
 

@@ -169,7 +169,7 @@ function createStore(source: SessionStatusSource = {}) {
     if (event.type === "panel.sessionRemoved") removedTombstones.set(event.sessionRef, sequence);
     if (event.type === "panel.session") {
       const current = raw.sessions.find((row) => row.sessionRef === event.session.sessionRef);
-      if (current && current.updatedAtMs > event.session.updatedAtMs) return;
+      if (current && current.updatedAtMs >= event.session.updatedAtMs) return;
       const liveWorking = effectiveSessionAttentionGroup(event.session) === "working";
       if (!liveWorking
         && isAcked(event.session.sessionRef, event.session.episodeId, event.session.pendingPrompt?.promptId)
