@@ -22,14 +22,20 @@ const MERGED_ROUTERS: [&str; 3] = [
 
 type RouteSet = BTreeSet<(String, String)>;
 
-fn create_remote_router_body() -> &'static str {
+/// The body of `create_remote_router` without its `//` comment lines, so a comment that
+/// mentions `.merge(...)` or `.nest(` is not read as a call.
+fn create_remote_router_body() -> String {
     let start = SERVER_RS
         .find("pub fn create_remote_router(")
         .expect("create_remote_router is defined in server.rs");
     let rest = &SERVER_RS[start..];
-    &rest[..rest
+    rest[..rest
         .find("\n}\n")
         .expect("create_remote_router has a closing brace")]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The text inside the parentheses that open at `open`, skipping string literals and `//`
@@ -173,7 +179,7 @@ fn router_and_catalog_mount_the_same_routes() {
         "a merged router changed; read its routes here"
     );
 
-    let mut mounted = mounted_routes(body);
+    let mut mounted = mounted_routes(&body);
     mounted.extend(mounted_routes(WEB_LOGIN_RS));
     mounted.extend(mounted_routes(ATTACH_ROUTER_RS));
     #[cfg(feature = "remote-desktop")]

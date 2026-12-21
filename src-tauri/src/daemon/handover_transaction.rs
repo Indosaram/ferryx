@@ -1362,6 +1362,8 @@ mod tests {
                     (HandoverState::Preparing, HandoverState::Frozen) => true,
                     (HandoverState::Frozen, HandoverState::Transferring) => true,
                     (HandoverState::Transferring, HandoverState::CommitReady) => true,
+                    // The commit (DaemonHandover.tla CommitRetire).
+                    (HandoverState::CommitReady, HandoverState::Retired) => true,
                     // Rollbacks
                     (HandoverState::Preparing, HandoverState::Active) => true,
                     (HandoverState::Frozen, HandoverState::Active) => true,

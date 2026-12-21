@@ -718,7 +718,10 @@ impl BoundedBuffer {
                 } else {
                     None
                 }
-            } else if self.next_sequence() > 1 || requested > 0 {
+            } else if requested.checked_add(1) != Some(self.next_sequence()) {
+                // An empty ring (nothing published yet, or one oversized chunk evicted
+                // everything) still has nothing to replay for a client that saw the last
+                // sequence; any other request lost output or is ahead of the stream.
                 Some(ReplayGap {
                     requested_after_sequence: requested,
                     available_from_sequence: self.next_sequence(),
@@ -5450,7 +5453,13 @@ mod tests {
                             prop_assert_eq!(&seg_bytes, &snap.history);
 
                             if let Some(ref gap) = snap.gap {
-                                prop_assert!(gap.requested_after_sequence < gap.available_from_sequence);
+                                // A request behind the stream resumes after it; one ahead of it
+                                // (a stale or foreign cursor) is resynced from what is retained.
+                                let next = hub.session_next_sequence(sid).expect("next seq");
+                                prop_assert!(
+                                    gap.requested_after_sequence < gap.available_from_sequence
+                                        || gap.requested_after_sequence >= next
+                                );
                                 if let Some(after) = after_seq {
                                     prop_assert_eq!(gap.requested_after_sequence, after);
                                 }
