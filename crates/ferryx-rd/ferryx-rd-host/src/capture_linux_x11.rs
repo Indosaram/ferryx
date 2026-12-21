@@ -96,6 +96,17 @@ impl X11Lib {
         LIB.get_or_init(|| unsafe {
             let lib = libloading::Library::new("libX11.so.6")
                 .map_err(|e| format!("failed to load libX11.so.6: {e}"))?;
+            // Every session's input worker and the capture thread open their own
+            // Display, and libXext keeps process-wide per-extension display lists
+            // that XOpenDisplay/XCloseDisplay mutate. Without XInitThreads its locks
+            // are no-ops, so concurrent sessions walk freed list nodes. It has to
+            // precede every other Xlib call, which this initializer guarantees.
+            let init_threads = *lib
+                .get::<unsafe extern "C" fn() -> c_int>(b"XInitThreads\0")
+                .map_err(|e| format!("XInitThreads missing: {e}"))?;
+            if init_threads() == 0 {
+                return Err("libX11.so.6 has no thread support".to_owned());
+            }
             let open_display = *lib
                 .get::<unsafe extern "C" fn(*const c_char) -> DisplayPtr>(b"XOpenDisplay\0")
                 .map_err(|e| format!("XOpenDisplay missing: {e}"))?;
@@ -813,5 +824,23 @@ mod wheel_tests {
             x11_wheel_notches_for_unit(&mut remainder, 0.0, 10.0, false),
             (0, 0)
         );
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+
+    #[test]
+    fn loaded_libx11_has_its_thread_locks_enabled() {
+        let Ok(x11) = X11Lib::load() else {
+            return;
+        };
+        let global_lock = unsafe {
+            x11._lib
+                .get::<*mut *mut std::ffi::c_void>(b"_Xglobal_lock\0")
+                .expect("libX11 exports _Xglobal_lock")
+        };
+        assert!(!unsafe { **global_lock }.is_null());
     }
 }
