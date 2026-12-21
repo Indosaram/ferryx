@@ -15672,7 +15672,13 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         router = router.merge(crate::remote::attach_router::attach_router(deps));
     }
 
-    router
+    // Outermost pre-CORS DNS-rebinding guard: applied AFTER every `.merge(...)`
+    // (`remote_desktop`, `web_login`, `attach_router`) so every HTTP and WebSocket
+    // route rejects spoofed/malformed `Host` headers with 403 before CORS or auth runs.
+    router.layer(axum::middleware::from_fn_with_state(
+        Arc::clone(&state),
+        super::host_guard::host_guard_layer,
+    ))
 }
 
 /// The port the gateway listener is actually bound to, falling back to `state.config.read().port`
@@ -15701,6 +15707,7 @@ fn attach_router_deps(
         gateway_addr: format!("127.0.0.1:{gateway_port}"),
         authorize: Arc::new(move |key| auth.authorizes_attach_key_bytes(key)),
         attach_peers: Arc::clone(&state.attach_peers),
+        require_direct_tailscale: state.config.read().mode == RemoteNetworkMode::Tailscale,
     })
 }
 

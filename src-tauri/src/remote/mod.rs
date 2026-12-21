@@ -28,6 +28,7 @@ pub mod endpoint_hints;
 pub mod exec_api;
 pub(crate) mod filesystem;
 pub mod headless_browser_backend;
+pub mod host_guard;
 pub mod input_ack;
 pub mod local_hostname;
 pub mod machine_agent_state;
