@@ -5099,16 +5099,107 @@ pub(crate) fn terminal_from_attachment_history(
 }
 
 /// [`terminal_from_attachment_history`] for a hibernated pane that kept its scrollback: the kept
-/// screen and scrollback, then the daemon's output after the record's cursor.
+/// screen and scrollback, then the daemon's output after the record's cursor. When the daemon
+/// reports a same-epoch `ReplayGap`, the pre-gap active viewport is pushed into scrollback first so
+/// post-gap screen seeds (`\x1b[H`) or ConPTY/TUI clears (`\x1b[2J\x1b[1;1H`) cannot overwrite kept
+/// active-screen lines.
 pub(crate) fn terminal_from_hibernated_scrollback(
     scrollback: &HibernatedScrollback,
     history: &[u8],
     segments: &[HistorySegment],
+    has_gap: bool,
+    pty_dims: Option<(u16, u16)>,
 ) -> Result<NativeTerminal, NativeTerminalError> {
     let mut terminal = scrollback.terminal()?;
+    if has_gap {
+        let replay_dims = segments
+            .first()
+            .and_then(|segment| segment.cols.zip(segment.rows))
+            .or(pty_dims);
+        prepare_terminal_for_resync_replay(&mut terminal, None, replay_dims, None)?;
+    } else if segments.is_empty() {
+        if let Some((cols, rows)) = pty_dims {
+            if terminal.dimensions()? != (cols, rows) {
+                let metrics = font_manager::derived_cell_metrics();
+                terminal.resize(cols, rows, metrics.width_px, metrics.height_px)?;
+            }
+        }
+    }
     feed_attachment_history(&mut terminal, history, segments)?;
     terminal.discard_buffered_pty_writes();
     Ok(terminal)
+}
+
+/// Prepares a terminal with resident scrollback/screen content for a post-gap resync or replay:
+/// returns the VT parser to ground, closes synchronized output, resizes to `replay_dims` (if any)
+/// before scrolling so growing rows cannot pull pre-gap lines back out of scrollback, writes the
+/// optional in-band `notice` immediately after the last populated active row, and scrolls every
+/// populated active row (including `notice`) into scrollback with the cursor homed at `(1, 1)`.
+fn prepare_terminal_for_resync_replay(
+    terminal: &mut NativeTerminal,
+    notice: Option<&str>,
+    replay_dims: Option<(u16, u16)>,
+    cell_metrics: Option<CellMetrics>,
+) -> Result<(), NativeTerminalError> {
+    terminal.feed(b"\x18\x1b\\\x1b[0m")?;
+    terminal.finish_synchronized_output()?;
+
+    if terminal.is_alternate_screen().unwrap_or(false) {
+        if let Some(notice) = notice {
+            terminal.feed_str("\r\n")?;
+            terminal.feed_str(notice)?;
+            terminal.feed_str("\r\n")?;
+        }
+        return Ok(());
+    }
+
+    if let Some((cols, rows)) = replay_dims {
+        if terminal.dimensions()? != (cols, rows) {
+            let metrics = cell_metrics.unwrap_or_else(font_manager::derived_cell_metrics);
+            terminal.resize(cols, rows, metrics.width_px, metrics.height_px)?;
+        }
+    }
+
+    // Reset horizontal/vertical scroll margins and origin mode so newlines at the bottom row
+    // scroll the entire active viewport cleanly into scrollback.
+    terminal.feed(b"\x1b[?69l\x1b[?6l\x1b[r")?;
+
+    let (_, rows) = terminal.dimensions()?;
+    let rows_usize = usize::from(rows);
+    let scrollback = terminal.scrollback_rows()?;
+    let mut populated_active_rows = 0usize;
+    for offset in (0..rows_usize).rev() {
+        if !terminal
+            .screen_row_text(scrollback + offset)?
+            .trim_end()
+            .is_empty()
+        {
+            populated_active_rows = offset + 1;
+            break;
+        }
+    }
+
+    let rows_to_push = if let Some(notice) = notice {
+        if populated_active_rows < rows_usize {
+            let target_row_1based = populated_active_rows + 1;
+            terminal.feed_str(&format!("\x1b[{target_row_1based};1H"))?;
+        } else {
+            terminal.feed_str(&format!("\x1b[{rows};1H\r\n"))?;
+        }
+        terminal.feed_str(notice)?;
+        let (_, cursor_y) = terminal.cursor_position()?;
+        (usize::from(cursor_y) + 1).min(rows_usize)
+    } else {
+        populated_active_rows
+    };
+
+    if rows_to_push > 0 {
+        terminal.feed_str(&format!("\x1b[{rows};1H"))?;
+        let newlines = "\r\n".repeat(rows_to_push);
+        terminal.feed(newlines.as_bytes())?;
+    }
+    terminal.feed(b"\x1b[H")?;
+    Ok(())
 }
 
 fn feed_attachment_history(
@@ -6147,11 +6238,22 @@ impl NativeTerminalSurfaceHostState {
                             && session.last_sequence.is_some()
                         {
                             // A missing tail does not invalidate the same PTY's resident history.
-                            // Leave the parser at ground before replaying across the missing bytes.
-                            session.terminal.feed(b"\x18\x1b\\\x1b[0m")?;
-                            session.terminal.finish_synchronized_output()?;
-                            session.terminal.feed_str(
-                                "\r\n\x1b[33m[Ferryx: output stream resynced - output below may repeat lines above]\x1b[0m\r\n",
+                            // Push the pre-gap active viewport and resync marker into scrollback
+                            // before replaying across the gap so post-gap screen seeds (`\x1b[H`)
+                            // or ConPTY/TUI clears (`\x1b[2J\x1b[1;1H`) cannot overwrite pre-gap
+                            // active-screen rows.
+                            let first_segment_dims = attachment
+                                .history_segments
+                                .first()
+                                .and_then(|segment| segment.cols.zip(segment.rows));
+                            let cell_metrics = session.cell_metrics;
+                            prepare_terminal_for_resync_replay(
+                                &mut session.terminal,
+                                Some(
+                                    "\x1b[33m[Ferryx: output stream resynced - output below may repeat lines above]\x1b[0m",
+                                ),
+                                first_segment_dims,
+                                cell_metrics,
                             )?;
                         } else {
                             session.terminal.reset();
@@ -6933,17 +7035,6 @@ impl NativeTerminalSurfaceHostState {
                                 let was_bracketed = sess.bracketed_paste_seen
                                     || sess.terminal.bracketed_paste_enabled().unwrap_or(false);
                                 sess.terminal.set_pty_writes_suppressed(true);
-                                if verdict == ReplayVerdict::Rebuild {
-                                    // Keep the grid and scrollback: a reset wiped every line the
-                                    // user was reading. Return the VT parser to ground (CAN, ST,
-                                    // SGR 0; close any open synchronized update) and mark the
-                                    // seam, the way the Gap arm does, then replay on top.
-                                    let _ = sess.terminal.feed(b"\x18\x1b\\\x1b[0m");
-                                    let _ = sess.terminal.finish_synchronized_output();
-                                    let _ = sess.terminal.feed_str(
-                                        "\r\n\x1b[33m[Ferryx: output stream resynced — output below may repeat lines above]\x1b[0m\r\n",
-                                    );
-                                }
                                 let parsed_segments: Vec<HistorySegment> = segments
                                     .into_iter()
                                     .map(|s| HistorySegment {
@@ -6952,6 +7043,24 @@ impl NativeTerminalSurfaceHostState {
                                         bytes: s.bytes.to_vec(),
                                     })
                                     .collect();
+                                if verdict == ReplayVerdict::Rebuild {
+                                    // Keep the grid and scrollback: push pre-gap active-screen
+                                    // rows and the resync marker into scrollback so a post-gap
+                                    // screen seed (`\x1b[H`) or clear (`\x1b[2J\x1b[1;1H`) cannot
+                                    // overwrite lines the user was reading.
+                                    let first_segment_dims = parsed_segments
+                                        .first()
+                                        .and_then(|segment| segment.cols.zip(segment.rows));
+                                    let cell_metrics = sess.cell_metrics;
+                                    let _ = prepare_terminal_for_resync_replay(
+                                        &mut sess.terminal,
+                                        Some(
+                                            "\x1b[33m[Ferryx: output stream resynced — output below may repeat lines above]\x1b[0m",
+                                        ),
+                                        first_segment_dims,
+                                        cell_metrics,
+                                    );
+                                }
                                 if verdict != ReplayVerdict::NoOp {
                                     if let Err(err) = feed_attachment_history(
                                         &mut sess.terminal,
@@ -7046,15 +7155,17 @@ impl NativeTerminalSurfaceHostState {
                                 let was_bracketed = sess.bracketed_paste_seen
                                     || sess.terminal.bracketed_paste_enabled().unwrap_or(false);
                                 sess.terminal.set_pty_writes_suppressed(true);
-                                // Sanitize parser state without obliterating the screen or scrollback:
-                                // 1. \x18 (CAN) resets VT parser state to ground from any escape/CSI/OSC/DCS/APC.
-                                // 2. \x1b\ (ST) terminates any open string sequence cleanly.
-                                // 3. \x1b[0m (SGR 0) resets graphic rendition attributes to normal defaults.
-                                // 4. finish_synchronized_output() exits mode 2026 if an open transaction was interrupted.
-                                let _ = sess.terminal.feed(b"\x18\x1b\\\x1b[0m");
-                                let _ = sess.terminal.finish_synchronized_output();
-                                let _ = sess.terminal.feed_str(
-                                    "\r\n\x1b[33m[Ferryx: output stream gap — some terminal output was missed]\x1b[0m\r\n",
+                                // Sanitize parser state and move the pre-gap active viewport +
+                                // notice into scrollback so post-gap clears or cursor-home redraws
+                                // cannot overwrite pre-gap active-screen rows.
+                                let cell_metrics = sess.cell_metrics;
+                                let _ = prepare_terminal_for_resync_replay(
+                                    &mut sess.terminal,
+                                    Some(
+                                        "\x1b[33m[Ferryx: output stream gap — some terminal output was missed]\x1b[0m",
+                                    ),
+                                    None,
+                                    cell_metrics,
                                 );
                                 sess.terminal
                                     .set_pty_writes_suppressed(sess.host_answers_vt_queries);
@@ -12971,6 +13082,245 @@ mod tests {
         state.teardown();
     }
 
+    #[tokio::test]
+    async fn hibernated_reattach_with_gap_preserves_active_rows_across_clear_and_seed() {
+        let state = NativeTerminalSurfaceHostState::default();
+        let metrics = font_manager::derived_cell_metrics();
+        let request = |session_id: &str| NativeTerminalBoundsRequest {
+            session_id: session_id.into(),
+            bounds: LogicalBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 480.0,
+                scale_factor: 1.0,
+            },
+        };
+
+        let mut source = NativeTerminal::new(80, 24).unwrap();
+        source.set_scrollback_limit_lines(Some(50_000)).unwrap();
+        let kept_output: String = (1..=100).map(|n| format!("kept line {n:04}\r\n")).collect();
+        source.feed(kept_output.as_bytes()).unwrap();
+        let kept = HibernatedScrollback::capture(&source)
+            .map(Arc::new)
+            .unwrap();
+
+        // Case 1: ConPTY-style `\x1b[2J\x1b[1;1H` replay across a same-epoch ReplayGap.
+        let record_conpty = HibernatedSessionRecord {
+            session_id: "hib-gap-conpty".into(),
+            backend_session_id: "hib-gap-conpty".into(),
+            daemon_epoch: 7,
+            last_sequence: Some(100),
+            hibernated_at: std::time::Instant::now(),
+            scrollback: Some(Arc::clone(&kept)),
+        };
+        state
+            .prepare_hibernated_session_layout(request("hib-gap-conpty"), metrics, &record_conpty)
+            .unwrap();
+        let token = state
+            .begin_replay_request_with_tuple("hib-gap-conpty", None)
+            .unwrap();
+        let (_tx1, messages1) = tokio::sync::mpsc::channel(4);
+        let offer_conpty = DaemonAttachment {
+            session_id: "hib-gap-conpty".into(),
+            epoch: 7,
+            start_sequence: Some(500),
+            end_sequence: Some(505),
+            gap: Some(crate::terminal::ReplayGap {
+                requested_after_sequence: 100,
+                available_from_sequence: 500,
+            }),
+            history: bytes::Bytes::from_static(b"\x1b[2J\x1b[1;1Hafter-gap-conpty\r\n"),
+            history_segments: Vec::new(),
+            pty_cols: Some(80),
+            pty_rows: Some(24),
+            remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+            messages: messages1,
+            stream_task: tokio::spawn(std::future::pending()),
+        };
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::Wry>(
+                "hib-gap-conpty",
+                offer_conpty,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
+        state
+            .with_session_history("hib-gap-conpty", |terminal| {
+                assert_eq!(
+                    terminal.search_grid("kept line 0001", true)?.len(),
+                    1,
+                    "first scrollback line must survive gap replay"
+                );
+                assert_eq!(
+                    terminal.search_grid("kept line 0100", true)?.len(),
+                    1,
+                    "active-viewport line must survive ConPTY \\x1b[2J\\x1b[1;1H gap replay"
+                );
+                assert_eq!(
+                    terminal.search_grid("output stream resynced", false)?.len(),
+                    1,
+                    "resync notice must survive ConPTY gap replay"
+                );
+                assert_eq!(
+                    terminal.search_grid("after-gap-conpty", true)?.len(),
+                    1,
+                    "post-gap output must land after the resync"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        // Case 2: ScreenMirror `reconstruction_bytes()` seed (which begins with `\x1b[3g...\x1b[H`)
+        // replayed at a taller segment height (100x36 > 80x24) across a same-epoch ReplayGap.
+        let mut mirror = NativeTerminal::new(100, 36).unwrap();
+        mirror.feed(b"post-gap-mirror-seed\r\n").unwrap();
+        let seed_bytes = mirror.reconstruction_bytes().unwrap();
+
+        let record_seed = HibernatedSessionRecord {
+            session_id: "hib-gap-seed".into(),
+            backend_session_id: "hib-gap-seed".into(),
+            daemon_epoch: 7,
+            last_sequence: Some(100),
+            hibernated_at: std::time::Instant::now(),
+            scrollback: Some(Arc::clone(&kept)),
+        };
+        state
+            .prepare_hibernated_session_layout(request("hib-gap-seed"), metrics, &record_seed)
+            .unwrap();
+        let token = state
+            .begin_replay_request_with_tuple("hib-gap-seed", None)
+            .unwrap();
+        let (_tx2, messages2) = tokio::sync::mpsc::channel(4);
+        let offer_seed = DaemonAttachment {
+            session_id: "hib-gap-seed".into(),
+            epoch: 7,
+            start_sequence: Some(600),
+            end_sequence: Some(610),
+            gap: Some(crate::terminal::ReplayGap {
+                requested_after_sequence: 100,
+                available_from_sequence: 600,
+            }),
+            history: bytes::Bytes::from(seed_bytes.clone()),
+            history_segments: vec![HistorySegment {
+                cols: Some(100),
+                rows: Some(36),
+                bytes: seed_bytes.clone(),
+            }],
+            pty_cols: Some(100),
+            pty_rows: Some(36),
+            remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+            messages: messages2,
+            stream_task: tokio::spawn(std::future::pending()),
+        };
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::Wry>(
+                "hib-gap-seed",
+                offer_seed,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
+        state
+            .with_session_history("hib-gap-seed", |terminal| {
+                assert_eq!(
+                    terminal.search_grid("kept line 0001", true)?.len(),
+                    1,
+                    "first scrollback line must survive screen-seed gap replay"
+                );
+                assert_eq!(
+                    terminal.search_grid("kept line 0100", true)?.len(),
+                    1,
+                    "active-viewport line must survive taller screen-seed \\x1b[H gap replay"
+                );
+                assert_eq!(
+                    terminal.search_grid("output stream resynced", false)?.len(),
+                    1,
+                    "resync notice must survive screen-seed gap replay"
+                );
+                assert_eq!(
+                    terminal.search_grid("post-gap-mirror-seed", true)?.len(),
+                    1,
+                    "post-gap screen seed must land after the resync"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        // Case 3: Ephemeral hibernated search helper across a same-epoch gap with ConPTY clear
+        // and taller ScreenMirror seed.
+        let ephemeral_conpty = terminal_from_hibernated_scrollback(
+            &kept,
+            b"\x1b[2J\x1b[1;1Hephemeral-post-gap\r\n",
+            &[],
+            true,
+            Some((100, 36)),
+        )
+        .unwrap();
+        assert_eq!(
+            ephemeral_conpty
+                .search_grid("kept line 0001", true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ephemeral_conpty
+                .search_grid("kept line 0100", true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ephemeral_conpty
+                .search_grid("ephemeral-post-gap", true)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let ephemeral_seed = terminal_from_hibernated_scrollback(
+            &kept,
+            &seed_bytes,
+            &[HistorySegment {
+                cols: Some(100),
+                rows: Some(36),
+                bytes: seed_bytes.clone(),
+            }],
+            true,
+            Some((100, 36)),
+        )
+        .unwrap();
+        assert_eq!(
+            ephemeral_seed
+                .search_grid("kept line 0001", true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ephemeral_seed
+                .search_grid("kept line 0100", true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ephemeral_seed
+                .search_grid("post-gap-mirror-seed", true)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        state.teardown();
+    }
+
     #[test]
     fn detached_layout_cannot_restore_obsolete_geometry() {
         let state = NativeTerminalSurfaceHostState::default();
@@ -16459,6 +16809,113 @@ mod tests {
             assert_eq!(
                 offset_after, offset_before,
                 "viewport scroll offset must not jump when user is scrolled up"
+            );
+        }
+
+        state.teardown();
+    }
+
+    #[tokio::test]
+    async fn lagged_rebuild_with_screen_clear_preserves_active_viewport_rows() {
+        let state = NativeTerminalSurfaceHostState::default();
+        let session_id = "test-lagged-clear-preserves-active";
+        let (tx, messages) = tokio::sync::mpsc::channel(10);
+        let attachment = DaemonAttachment {
+            session_id: session_id.to_string(),
+            epoch: 1,
+            start_sequence: Some(1),
+            end_sequence: Some(1),
+            gap: None,
+            history: bytes::Bytes::from(
+                (0..30)
+                    .map(|i| format!("pre-lag line {i:02}\r\n"))
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
+            history_segments: Vec::new(),
+            pty_cols: Some(80),
+            pty_rows: Some(24),
+            remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+            messages,
+            stream_task: tokio::spawn(std::future::pending()),
+        };
+        state
+            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .expect("attach session");
+
+        let mut updates = state
+            .test_session(session_id)
+            .lock()
+            .update_sender
+            .subscribe();
+        tx.send(DaemonStreamMessage::Lagged {
+            session_id: session_id.into(),
+            requested_after_sequence: 1,
+            available_from_sequence: 50,
+            start_sequence: Some(50),
+            end_sequence: Some(60),
+            history: bytes::Bytes::from_static(b"\x1b[2J\x1b[1;1Hpost-lag-after-clear\r\n"),
+            segments: Vec::new(),
+            replay_is_delta: None,
+        })
+        .await
+        .expect("send lagged clear recovery");
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                updates
+                    .changed()
+                    .await
+                    .expect("pump publishes lagged recovery");
+                if state
+                    .test_session(session_id)
+                    .lock()
+                    .last_sequence
+                    .is_some_and(|seq| seq >= 60)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("pump task should process lagged recovery");
+
+        {
+            let handle = state.test_session(session_id);
+            let session = handle.lock();
+            assert_eq!(
+                session
+                    .terminal
+                    .search_grid("pre-lag line 00", true)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                session
+                    .terminal
+                    .search_grid("pre-lag line 29", true)
+                    .unwrap()
+                    .len(),
+                1,
+                "active-viewport line must survive lagged clear replay"
+            );
+            assert_eq!(
+                session
+                    .terminal
+                    .search_grid("output stream resynced", false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                session
+                    .terminal
+                    .search_grid("post-lag-after-clear", true)
+                    .unwrap()
+                    .len(),
+                1
             );
         }
 

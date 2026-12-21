@@ -2162,17 +2162,20 @@ pub(crate) async fn search_native_terminal_session(
             seed.as_ref().and(record.last_sequence),
         )
         .await?;
-    if seed.is_some() && (attachment.gap.is_some() || attachment.epoch != record.daemon_epoch) {
-        // The kept scrollback no longer continues into what the daemon has.
+    if seed.is_some() && attachment.epoch != record.daemon_epoch {
+        // A different daemon epoch means a new PTY lifetime/sequence space, so the kept
+        // scrollback no longer continues into what the daemon has.
         seed = None;
         attachment.stream_task.abort();
         attachment = daemon_client
             .attach(&record.backend_session_id, None)
             .await?;
     }
+    let has_gap = attachment.gap.is_some();
     // The answer carries the history; the live stream after it is not needed.
     attachment.stream_task.abort();
     drop(attachment.messages);
+    let pty_dims = attachment.pty_cols.zip(attachment.pty_rows);
     let cols = attachment.pty_cols.unwrap_or(80);
     let rows = attachment.pty_rows.unwrap_or(24);
     let history = attachment.history;
@@ -2180,7 +2183,9 @@ pub(crate) async fn search_native_terminal_session(
     let query = query.to_string();
     crate::ipc::run_blocking(move || {
         let terminal = match seed {
-            Some(seed) => terminal_from_hibernated_scrollback(&seed, &history, &segments)?,
+            Some(seed) => {
+                terminal_from_hibernated_scrollback(&seed, &history, &segments, has_gap, pty_dims)?
+            }
             None => terminal_from_attachment_history(cols, rows, &history, &segments)?,
         };
         Ok(search_terminal_grid(&terminal, &query, case_sensitive)?)
@@ -5273,6 +5278,72 @@ mod tests {
         }
         assert!(state.is_hibernated("front-hib"));
         assert!(!state.has_session("front-hib"));
+        assert_eq!(seen.lock().len(), 3);
+        daemon.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_on_a_hibernated_pane_preserves_kept_scrollback_across_same_epoch_gap() {
+        use crate::native_terminal::surface_host::HibernatedScrollback;
+        use crate::native_terminal::{NativeTerminal, TerminalEngine};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("hibernated-kept-gap-search");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (seen, daemon) = spawn_fake_daemon(listener, Vec::new(), |request| {
+            assert!(
+                matches!(
+                    request,
+                    crate::daemon::DaemonRequest::Attach {
+                        session_id,
+                        after_sequence: Some(3),
+                        ..
+                    } if session_id == "backend-hib"
+                ),
+                "{request:?}"
+            );
+            vec![
+                serde_json::to_string(&crate::daemon::DaemonResponse::AttachOk {
+                    epoch: 7,
+                    session_id: "backend-hib".into(),
+                    start_sequence: Some(50),
+                    end_sequence: Some(55),
+                    gap: Some(crate::terminal::ReplayGap {
+                        requested_after_sequence: 3,
+                        available_from_sequence: 50,
+                    }),
+                    history: b"\x1b[2J\x1b[1;1HPOST-GAP-MARKER\r\n".to_vec().into(),
+                    pty_cols: Some(100),
+                    pty_rows: Some(36),
+                    history_segments: Vec::new(),
+                    remote_generation: None,
+                    binary_output: false,
+                    vt_query_ownership: Default::default(),
+                })
+                .unwrap(),
+            ]
+        });
+        let client = DaemonClient::new_with_socket(path);
+        let state = NativeTerminalSurfaceHostState::default();
+        let mut terminal = NativeTerminal::new(80, 24).unwrap();
+        let kept: String = (0..300).map(|i| format!("kept line {i:04}\r\n")).collect();
+        terminal.feed(kept.as_bytes()).unwrap();
+        state.insert_hibernated_session_for_test(
+            crate::native_terminal::surface_host::HibernatedSessionRecord {
+                scrollback: HibernatedScrollback::capture(&terminal).map(Arc::new),
+                ..hibernated_record("front-hib", "backend-hib")
+            },
+        );
+
+        for query in ["kept line 0000", "kept line 0299", "POST-GAP-MARKER"] {
+            let found = search_native_terminal_session(&state, &client, "front-hib", query, true)
+                .await
+                .unwrap();
+            assert_eq!(found.total_matches, 1, "{query}: {found:?}");
+        }
+        assert!(state.is_hibernated("front-hib"));
+        assert!(!state.has_session("front-hib"));
+        // Each search keeps the hibernated seed across the same-epoch gap in a single attach.
         assert_eq!(seen.lock().len(), 3);
         daemon.abort();
     }
