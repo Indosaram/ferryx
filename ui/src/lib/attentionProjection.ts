@@ -2,7 +2,7 @@ import type { TerminalActivity } from "./activity";
 import { backendSessionIdOf, groupOf, isPairedSessionStale, sessionLeaseExpiresAtMs, withAttention, type SessionAttention } from "./attentionGroup";
 import type { TriageState } from "./scopedContracts";
 import { effectiveSessionAttentionGroup, isEpisodeOptimisticallyAcked, isSessionLeaseStale } from "./sessionStatusStore";
-import type { PanelSnapshot } from "./supervisorPanel/contract";
+import type { FleetSession, PanelSnapshot } from "./supervisorPanel/contract";
 import { buildPanelView, type DecisionView } from "./supervisorPanel/model";
 
 /** Structured interactive prompt metadata mirroring Rust `agent_control::events::PromptAction`. */
@@ -159,6 +159,16 @@ export type UnifiedInboxInput = {
   readonly isAcknowledged?: typeof isEpisodeOptimisticallyAcked;
 };
 
+/**
+ * Whether a fleet session's demand counts on any attention surface (Dock, Inbox, Worktrees rail,
+ * Supervisor screen): the session is still in the fleet, its local working lease has not
+ * expired and its paired host is reachable. A needsYou session or a decision that fails this
+ * counts nowhere; a reported completion (unread) still counts.
+ */
+export function isDemandLive(session: FleetSession | undefined, nowMs: number): session is FleetSession {
+  return session !== undefined && !isSessionLeaseStale(session, nowMs) && !isPairedSessionStale(session);
+}
+
 const tier = (kind: UnifiedAttentionKind) => kind === "completed" || kind === "bell" ? 1 : 0;
 const compareKey = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
@@ -204,7 +214,7 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
         completedAtMs: daemon.completedAtMs, lastSeenAtMs: daemon.lastSeenAtMs,
         leaseExpiresAtMs: sessionLeaseExpiresAtMs(daemon), read: daemon.attention.axes?.read === "read" } : undefined;
       // An unreachable paired host can't be answered: its demand counts nowhere, like the sidebar.
-      if (daemon && (isSessionLeaseStale(daemon, nowMs) || isPairedSessionStale(daemon))
+      if (daemon && !isDemandLive(daemon, nowMs)
         && (groupOf(daemon) === "working" || groupOf(daemon) === "needsYou")) continue;
       const activity = withAttention(workspace.activityBySessionId?.[session.sessionId],
         judged ?? workspace.attentionBySessionId?.[session.sessionId]);
@@ -241,7 +251,7 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
   for (const session of fleet.values()) {
     const group = effectiveSessionAttentionGroup(session, nowMs);
     if (group !== "needsYou" && group !== "unread") continue;
-    if (group === "needsYou" && isPairedSessionStale(session)) continue;
+    if (group === "needsYou" && !isDemandLive(session, nowMs)) continue;
     const decision = decisionByRef.get(session.sessionRef) ?? null;
     put({ ...base(session.sessionRef), sessionRef: session.sessionRef,
       backendSessionId: backendSessionIdOf(session.sessionRef), workspaceId: session.workspaceId ?? null,
@@ -255,7 +265,8 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
   for (const item of peerWindowItems) put(item);
   for (const decision of decisions) {
     const session = fleet.get(decision.sessionRef);
-    if (session && (isSessionLeaseStale(session, nowMs) || isPairedSessionStale(session) || effectiveSessionAttentionGroup(session, nowMs) === "working")) continue;
+    // A decision whose session left the fleet, or whose demand is stale, counts nowhere.
+    if (!isDemandLive(session, nowMs) || effectiveSessionAttentionGroup(session, nowMs) === "working") continue;
     if (isAcknowledged(decision.sessionRef, undefined, decision.promptId)) continue;
     const previous = rows.get(decision.sessionRef);
     const escalation = snapshot.decisions.find((entry) => entry.sessionRef === decision.sessionRef && entry.prompt.promptId === decision.promptId);
@@ -278,32 +289,4 @@ export function selectUnifiedAttentionCounts(items: readonly UnifiedInboxItem[],
   // question, approval and failure waiting on the owner, not only the escalated decisions.
   const supervisorNeedsYouCount = items.filter((item) => item.kind === "question" || item.kind === "approval" || item.kind === "failed").length;
   return { inboxCount: items.length, worktreesBadge: items.length, dockBadge: items.length, supervisorDecisionCount, supervisorNeedsYouCount };
-}
-
-/**
- * Runs the badge leader's Dock writes one at a time, keeping only the newest waiting write.
- * Each `cmd_notification_set_badge_count` invoke runs on its own blocking thread, so two writes in
- * flight can finish in either order and an older count could be applied last and stay on the
- * Dock. A waiting write is dropped once `isLeader` turns false: the new leader writes its own
- * count. Checked by specs/BadgeConsistency.tla.
- */
-export function createBadgeWriteQueue(
-  isLeader: () => boolean,
-  onError: (error: unknown) => void,
-): (write: () => Promise<unknown>) => void {
-  let inFlight = false;
-  let waiting: (() => Promise<unknown>) | null = null;
-  const run = (write: () => Promise<unknown>) => {
-    inFlight = true;
-    void write().catch(onError).finally(() => {
-      const next = waiting;
-      waiting = null;
-      if (next && isLeader()) run(next);
-      else inFlight = false;
-    });
-  };
-  return (write) => {
-    if (inFlight) waiting = write;
-    else run(write);
-  };
 }

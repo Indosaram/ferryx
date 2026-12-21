@@ -2073,12 +2073,18 @@ export function normalizeBadgeCount(count: number): number {
   return Math.min(MAX_U32_BADGE_COUNT, Math.max(0, Math.floor(count)));
 }
 
-export async function setBadgeCount(count: number): Promise<SetBadgeCountResult> {
+/** This window's badge write order, stamped at send: the backend drops a write not newer than
+ * the last one from the same window, since invokes may arrive in any order. */
+let badgeClientSeq = 0;
+
+/** Sends this window's attention count; the backend shows the badge leader's newest count. */
+export async function setBadgeCount(count: number): Promise<SetBadgeCountResult & { readonly stale?: boolean; readonly shown?: boolean }> {
   const normalizedCount = normalizeBadgeCount(count);
   if (!isTauri()) {
     return { supported: false, count: normalizedCount };
   }
-  return invokeCommand<SetBadgeCountResult>("cmd_notification_set_badge_count", { count: normalizedCount });
+  badgeClientSeq += 1;
+  return invokeCommand("cmd_notification_set_badge_count", { count: normalizedCount, clientSeq: badgeClientSeq });
 }
 
 export async function saveSession(session: import('./types').PersistedWorkspaceSession): Promise<void> {

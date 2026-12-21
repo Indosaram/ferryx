@@ -71,6 +71,133 @@ pub fn format_badge_label(count: u32) -> Option<String> {
     }
 }
 
+/// What the backend did with one window's badge write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeWriteDecision {
+    /// The write is the badge leader's newest count: the Dock and tray show it.
+    Shown,
+    /// A newer count from a window that does not lead the badge: kept for when it leads.
+    Recorded,
+    /// Not newer than the last write this window sent; dropped.
+    Stale,
+}
+
+/// Chooses the one count the Dock and tray show across every app window.
+///
+/// Each window sends its count with its own `client_seq`, stamped when it sends, so a write
+/// is dropped unless it is newer than that window's last one; the IPC transport may deliver
+/// writes in any order. The badge leader is the focused app window, else the primary window,
+/// decided here from native focus events rather than by each window, so two windows can never
+/// both lead. The shown count is the leader's newest count, or the primary's while the leader
+/// has reported none. One apply runs at a time (`begin_apply` / `finish_apply`), and a target
+/// that changes during an apply is applied after it. Checked by specs/BadgeConsistency.tla.
+#[derive(Debug)]
+pub struct BadgeWriteOrder {
+    primary: String,
+    latest: std::collections::HashMap<String, (u64, u32)>,
+    focused: Option<String>,
+    wanted: Option<u32>,
+    wanted_gen: u64,
+    applied_gen: u64,
+    applying: bool,
+}
+
+impl BadgeWriteOrder {
+    pub fn new(primary: &str) -> Self {
+        Self {
+            primary: primary.to_owned(),
+            latest: std::collections::HashMap::new(),
+            focused: None,
+            wanted: None,
+            wanted_gen: 0,
+            applied_gen: 0,
+            applying: false,
+        }
+    }
+
+    pub fn leader(&self) -> &str {
+        self.focused.as_deref().unwrap_or(&self.primary)
+    }
+
+    fn shown_label(&self) -> &str {
+        let leader = self.leader();
+        if self.latest.contains_key(leader) {
+            leader
+        } else {
+            &self.primary
+        }
+    }
+
+    fn want(&mut self, count: u32) {
+        if self.wanted != Some(count) {
+            self.wanted = Some(count);
+            self.wanted_gen += 1;
+        }
+    }
+
+    /// Points the badge at the shown window's newest count; true when that changes it.
+    fn retarget(&mut self) -> bool {
+        let before = self.wanted_gen;
+        if let Some(&(_, count)) = self.latest.get(self.shown_label()) {
+            self.want(count);
+        }
+        self.wanted_gen != before
+    }
+
+    /// One write from `label`. A write without `client_seq` comes from an older frontend whose
+    /// badge leader alone writes; it is applied as it arrives.
+    pub fn write(&mut self, label: &str, client_seq: Option<u64>, count: u32) -> BadgeWriteDecision {
+        let Some(seq) = client_seq else {
+            self.want(count);
+            return BadgeWriteDecision::Shown;
+        };
+        if self.latest.get(label).is_some_and(|&(last, _)| seq <= last) {
+            return BadgeWriteDecision::Stale;
+        }
+        self.latest.insert(label.to_owned(), (seq, count));
+        self.retarget();
+        if self.shown_label() == label {
+            BadgeWriteDecision::Shown
+        } else {
+            BadgeWriteDecision::Recorded
+        }
+    }
+
+    /// An app window gained or lost native focus; true when the shown count changes.
+    pub fn focus(&mut self, label: &str, focused: bool) -> bool {
+        if focused {
+            self.focused = Some(label.to_owned());
+        } else if self.focused.as_deref() == Some(label) {
+            self.focused = None;
+        }
+        self.retarget()
+    }
+
+    /// An app window closed: its count no longer shows; true when the shown count changes.
+    pub fn close(&mut self, label: &str) -> bool {
+        self.latest.remove(label);
+        if self.focused.as_deref() == Some(label) {
+            self.focused = None;
+        }
+        self.retarget()
+    }
+
+    /// The next count to apply, unless an apply is running or the shown count is current.
+    pub fn begin_apply(&mut self) -> Option<(u64, u32)> {
+        if self.applying || self.applied_gen == self.wanted_gen {
+            return None;
+        }
+        let count = self.wanted?;
+        self.applying = true;
+        Some((self.wanted_gen, count))
+    }
+
+    pub fn finish_apply(&mut self, gen: u64) {
+        self.applying = false;
+        self.applied_gen = gen;
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub mod macos_impl {
     use objc2::MainThreadMarker;

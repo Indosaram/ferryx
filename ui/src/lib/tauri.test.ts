@@ -1067,6 +1067,7 @@ describe("Tauri IPC wrapper contract", () => {
     expect(result).toEqual({ supported: true, count: 5, badgeLabel: "5" });
     expect(core.invoke).toHaveBeenCalledWith("cmd_notification_set_badge_count", {
       count: 5,
+      clientSeq: expect.any(Number),
     });
   });
 
@@ -1083,7 +1084,12 @@ describe("Tauri IPC wrapper contract", () => {
     await setBadgeCount(5_000_000_000);
     expect(core.invoke).toHaveBeenCalledWith("cmd_notification_set_badge_count", {
       count: 4_294_967_295,
+      clientSeq: expect.any(Number),
     });
+    const [first, second] = core.invoke.mock.calls
+      .filter(([command]: unknown[]) => command === "cmd_notification_set_badge_count")
+      .map(([, args]: unknown[]) => (args as { clientSeq: number }).clientSeq);
+    expect(second).toBe(first! + 1);
   });
 
   it("handles non-tauri fallback for setBadgeCount", async () => {
