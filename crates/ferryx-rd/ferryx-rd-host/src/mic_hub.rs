@@ -641,13 +641,10 @@ mod tests {
                 recorded.block_times[..150].to_vec(),
             )
         });
-        // 100 tick intervals can never take less than 1 s; a loaded CI host
-        // may stretch them, never compress them.
+        // A late tick is made up by at most MAX_LAG, so 100 tick intervals
+        // never take less than 1 s minus that; a loaded host may stretch them.
         let span = times[100] - times[0];
-        assert!(
-            span >= Duration::from_millis(990),
-            "100 ticks took {span:?}"
-        );
+        assert!(span >= TICK * 100 - MAX_LAG, "100 ticks took {span:?}");
         assert!(span <= Duration::from_secs(3), "100 ticks took {span:?}");
         // After the jitter buffer's prefetch the tone (RMS 0.177) comes through.
         let level = rms(&blocks[50..]);

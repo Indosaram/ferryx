@@ -139,7 +139,10 @@ impl MicRig {
     /// The next control message, skipping every other packet.
     fn next_control(&mut self) -> ControlMessage {
         loop {
-            let packet = self.tcp.read_frame().expect("host closed the session");
+            let packet = match self.tcp.read_frame() {
+                Ok(packet) => packet,
+                Err(error) => self.host_ended(&format!("the control read failed: {error}")),
+            };
             let (header, payload) = split_packet(&packet).unwrap();
             if header.packet_type == PacketType::Control {
                 return ControlMessage::decode(payload).unwrap();
@@ -214,6 +217,9 @@ impl MicRig {
     /// Sends one frame per mixed block until the tone is audible at the sink.
     fn feed_until_audible(&mut self, frames: &[MicFrame], send: impl Fn(&mut Self, &MicFrame)) {
         for (tick, frame) in frames.iter().enumerate().take(MAX_FEED_TICKS) {
+            if self.server.as_ref().is_some_and(|server| server.is_finished()) {
+                self.host_ended("the session ended while feeding");
+            }
             send(self, frame);
             self.log.wait("the next mixed block", |recorded| {
                 recorded.blocks.len() > tick
@@ -227,6 +233,12 @@ impl MicRig {
             }
         }
         panic!("the guest's tone never reached the virtual microphone");
+    }
+
+    /// Fails the test with the host's own account of why the session ended.
+    fn host_ended(&mut self, what: &str) -> ! {
+        let outcome = self.server.take().map(|server| server.join());
+        panic!("{what}; host session returned {outcome:?}");
     }
 
     fn finish(mut self) {
