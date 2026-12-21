@@ -220,22 +220,12 @@ pub(crate) fn agent_identity_is_authoritative(
     origin: crate::daemon::protocol::AgentStateOrigin,
     agent: Option<&str>,
 ) -> bool {
-    use crate::daemon::protocol::AgentStateOrigin;
     let Some(agent) = agent.map(str::trim).filter(|agent| !agent.is_empty()) else {
         return false;
     };
     // An engine name is the hosted agent's container; only a fresh sighting of the engine
     // process itself (a different program took the pane) may put it in place of another name.
-    if crate::agent_detect::is_engine_owned_identity(agent) {
-        return origin == AgentStateOrigin::ProcessObserved;
-    }
-    match origin {
-        AgentStateOrigin::ProcessObserved
-        | AgentStateOrigin::ProcessReleased
-        | AgentStateOrigin::ProcessDiscovered
-        | AgentStateOrigin::Agent => true,
-        AgentStateOrigin::Protocol | AgentStateOrigin::ManualReset => false,
-    }
+    origin.settles_identity(crate::agent_detect::is_engine_owned_identity(agent))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

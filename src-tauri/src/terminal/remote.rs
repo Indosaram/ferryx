@@ -1688,7 +1688,7 @@ fn process_agent_snapshot(
         );
         return None;
     }
-    if !matches!(snapshot.state.as_str(), "working" | "blocked" | "idle") {
+    if ferryx_core::protocol_kernels::AgentStateWord::admit(&snapshot.state).is_none() {
         tracing::debug!(
             session_id = backend_session_id,
             state = %snapshot.state,

@@ -2042,7 +2042,7 @@ impl DaemonSessionService {
                 sources.push(crate::terminal::continue_startup::ContinueSource {
                     session_id: state.session_id.clone(),
                     running: self.session_is_live(&state.session_id),
-                    working: state.state.trim().eq_ignore_ascii_case("working"),
+                    working: crate::daemon::agent_state::is_working(&state.state),
                 });
             }
         }
@@ -2053,14 +2053,10 @@ impl DaemonSessionService {
         )
     }
 
+    /// The activity word a remote client is shown for this session (kernel whitelist).
     pub fn session_activity_state(&self, session_id: &str) -> Option<String> {
         let current = self.agent_states.current(session_id)?;
-        match current.state.trim().to_ascii_lowercase().as_str() {
-            "working" => Some("working".to_string()),
-            "waiting" | "blocked" => Some("waiting".to_string()),
-            "done" => Some("done".to_string()),
-            _ => None,
-        }
+        ferryx_core::protocol_kernels::sanitize_activity_state(&current.state).map(str::to_string)
     }
 
     /// The agent the daemon knows runs in this PTY: one that reported itself, or one the process
@@ -5100,7 +5096,7 @@ impl DaemonSessionService {
                         if key.agent_type == agent && key.provider_id == id {
                             let working = agent_states
                                 .current(session_id)
-                                .is_some_and(|state| state.state.trim().eq_ignore_ascii_case("working"));
+                                .is_some_and(|state| crate::daemon::agent_state::is_working(&state.state));
                             sources.push(crate::terminal::continue_startup::ContinueSource {
                                 session_id: session_id.clone(),
                                 running: live(session_id),
@@ -5124,7 +5120,7 @@ impl DaemonSessionService {
                             sources.push(crate::terminal::continue_startup::ContinueSource {
                                 session_id: state.session_id.clone(),
                                 running: live(&state.session_id),
-                                working: state.state.trim().eq_ignore_ascii_case("working"),
+                                working: crate::daemon::agent_state::is_working(&state.state),
                             });
                         }
                     }

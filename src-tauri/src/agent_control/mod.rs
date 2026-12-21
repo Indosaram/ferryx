@@ -642,12 +642,12 @@ pub struct DerivedStatus {
 }
 
 fn provider_state(word: &str) -> Option<AgentControlState> {
-    match word.trim().to_ascii_lowercase().as_str() {
-        "working" => Some(AgentControlState::Working),
-        "blocked" | "waiting" => Some(AgentControlState::Blocked),
-        "idle" | "done" => Some(AgentControlState::Idle),
-        _ => None,
-    }
+    use ferryx_core::protocol_kernels::AgentStateWord;
+    Some(match AgentStateWord::parse(word)? {
+        AgentStateWord::Working => AgentControlState::Working,
+        AgentStateWord::Blocked => AgentControlState::Blocked,
+        AgentStateWord::Idle => AgentControlState::Idle,
+    })
 }
 
 /// Combine the provider report, the screen detection and a detected pending prompt.

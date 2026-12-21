@@ -29,6 +29,10 @@
  *   6. DiscoveryNamesOnly: discovery keeps the word, outcome and kind, and never installs an
  *      origin that claims the activity (it never suppresses screen inference).
  *   7. PresentedWhitelist: the remote gateway presents only working, waiting or done.
+ *   8. LegacyReplayKeepsState, ProtocolClearReleasesOwn, ManualResetReleases,
+ *      SightingCarriesNoActivity: a predecessor's replay never replaces a state, an OSC 7501
+ *      clear releases only what the protocol installed, a manual reset is never ignored, and a
+ *      sighting never carries activity (no origin but ProcessObserved, no outcome).
  *)
 EXTENDS Naturals, TLC
 
@@ -174,34 +178,69 @@ StateWellFormed == st.present => WellFormed(st)
 
 AbsentIsBlank == ~st.present => st = Absent
 
+\* ---- Step predicates ----
+\* Each takes the activity before a step (s), the step's input and effect (l), and the activity
+\* after it (s2). The model checks them as action properties; AgentStateTrace.tla checks the same
+\* predicates as named invariants over recorded production steps.
+
+ProtocolNeverOverridesAgentStep(s, l, s2) ==
+    (l.input.event = "protocol" /\ s.present /\ s.origin = "Agent") => s2 = s
+
+NoClobberAuthoritativeStep(s, l, s2) ==
+    (/\ s.present
+     /\ s.origin \in {"Agent", "ManualReset"}
+     /\ \/ l.input.event = "discovered"
+        \/ (l.input.event = "observed" /\ ~l.input.other))
+    => s2 = s
+
+NoRunningWithoutReportStep(s, l, s2) ==
+    (s2.word = "working" /\ ~(s.present /\ s.word = "working"))
+    => l.input.event \in {"report", "legacy", "protocol"}
+
+DiscoveryNamesOnlyStep(s, l, s2) ==
+    (l.input.event = "discovered") =>
+        (/\ (s2.origin = s.origin \/ ~ClaimsActivity(s2.origin))
+         /\ (s.present => (s2.word = s.word /\ s2.outcome = s.outcome /\ s2.kind = s.kind)))
+
+OutcomeOnlyWhenReportedStep(s, l, s2) ==
+    (s2.outcome # "none" /\ ~(s.present /\ s.outcome = s2.outcome)) =>
+        (\/ (l.input.event \in {"report", "legacy"} /\ l.input.frame.outcome = s2.outcome)
+         \/ (l.input.event = "protocol" /\ l.input.report = s2.outcome)
+         \/ (/\ l.input.event = "foreground_release"
+             /\ s2.outcome = "error"
+             /\ s.word = "working"
+             /\ ProviderReport(s.origin)))
+
+\* A predecessor's replay (a snapshot, or a frame equal to the retained one) never replaces a
+\* retained state.
+LegacyReplayKeepsStateStep(s, l, s2) ==
+    (l.input.event = "legacy" /\ s.present /\ (l.input.snapshot \/ l.input.unchanged)) => s2 = s
+
+\* An OSC 7501 clear releases only a state the protocol installed, back to screen inference.
+ProtocolClearReleasesOwnStep(s, l, s2) ==
+    (l.input.event = "protocol" /\ l.input.report = "clear") =>
+        s2 = IF s.present /\ s.origin = "Protocol" THEN Idle("ProcessObserved") ELSE s
+
+\* A manual reset is never ignored: it always leaves an idle, reset session.
+ManualResetReleasesStep(s, l, s2) ==
+    (l.input.event = "manual_reset") => s2 = Idle("ManualReset")
+
+\* A sighting carries no activity: when it changes the state, the result is an observed session
+\* with no outcome (a dead turn's error is history once an agent owns the pane again).
+SightingCarriesNoActivityStep(s, l, s2) ==
+    (l.input.event = "observed" /\ s2 # s) =>
+        (s2.origin = "ProcessObserved" /\ s2.outcome = "none")
+
 \* ---- Action properties ----
 
-ProtocolNeverOverridesAgent ==
-    [][(last'.input.event = "protocol" /\ st.present /\ st.origin = "Agent") => st' = st]_vars
-
-NoClobberAuthoritative ==
-    [][(/\ st.present
-        /\ st.origin \in {"Agent", "ManualReset"}
-        /\ \/ last'.input.event = "discovered"
-           \/ (last'.input.event = "observed" /\ ~last'.input.other))
-       => st' = st]_vars
-
-NoRunningWithoutReport ==
-    [][(st'.word = "working" /\ ~(st.present /\ st.word = "working"))
-       => last'.input.event \in {"report", "legacy", "protocol"}]_vars
-
-DiscoveryNamesOnly ==
-    [][(last'.input.event = "discovered") =>
-        (/\ (st'.origin = st.origin \/ ~ClaimsActivity(st'.origin))
-         /\ (st.present => (st'.word = st.word /\ st'.outcome = st.outcome /\ st'.kind = st.kind)))]_vars
-
-OutcomeOnlyWhenReported ==
-    [][(st'.outcome # "none" /\ ~(st.present /\ st.outcome = st'.outcome)) =>
-        (\/ (last'.input.event \in {"report", "legacy"} /\ last'.input.frame.outcome = st'.outcome)
-         \/ (last'.input.event = "protocol" /\ last'.input.report = st'.outcome)
-         \/ (/\ last'.input.event = "foreground_release"
-             /\ st'.outcome = "error"
-             /\ st.word = "working"
-             /\ ProviderReport(st.origin)))]_vars
+ProtocolNeverOverridesAgent == [][ProtocolNeverOverridesAgentStep(st, last', st')]_vars
+NoClobberAuthoritative == [][NoClobberAuthoritativeStep(st, last', st')]_vars
+NoRunningWithoutReport == [][NoRunningWithoutReportStep(st, last', st')]_vars
+DiscoveryNamesOnly == [][DiscoveryNamesOnlyStep(st, last', st')]_vars
+OutcomeOnlyWhenReported == [][OutcomeOnlyWhenReportedStep(st, last', st')]_vars
+LegacyReplayKeepsState == [][LegacyReplayKeepsStateStep(st, last', st')]_vars
+ProtocolClearReleasesOwn == [][ProtocolClearReleasesOwnStep(st, last', st')]_vars
+ManualResetReleases == [][ManualResetReleasesStep(st, last', st')]_vars
+SightingCarriesNoActivity == [][SightingCarriesNoActivityStep(st, last', st')]_vars
 
 ====

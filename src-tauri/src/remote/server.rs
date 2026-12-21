@@ -10653,12 +10653,8 @@ fn reference_chat_agent_status(
     if !report.self_reported {
         return None;
     }
-    match report.state.trim().to_ascii_lowercase().as_str() {
-        "blocked" | "waiting" => Some("blocked".to_string()),
-        "working" => Some("working".to_string()),
-        "idle" | "done" => Some("idle".to_string()),
-        _ => None,
-    }
+    ferryx_core::protocol_kernels::AgentStateWord::parse(&report.state)
+        .map(|word| word.as_str().to_string())
 }
 
 /// [reference_chat_prompt_session] for a detector about to read `screen` for `agent`.
