@@ -829,13 +829,12 @@ const LANE_ACTION_LABELS: Record<LaneLifecycleAction, string> = {
 export function App() {
   useApplyAppearanceSettings();
   const [isNativeRuntime] = useState(() => isTauriRuntime());
-  const [demoMode, setDemoMode] = useState<boolean>(() =>
-    !isTauriRuntime() && typeof window !== "undefined" ? isDemoModeSearch(window.location.search) : false,
-  );
-  const [demoResolved, setDemoResolved] = useState<boolean>(() => !isTauriRuntime());
+  const initialWebDemoMode = !isNativeRuntime && typeof window !== "undefined" && isDemoModeSearch(window.location.search);
+  const [demoMode, setDemoMode] = useState<boolean>(() => initialWebDemoMode);
+  const [demoResolved, setDemoResolved] = useState<boolean>(() => !isNativeRuntime);
   const demoFixture = useMemo(() => (demoMode ? createDemoWorkspaceFixture() : null), [demoMode]);
   const [bootstrap, setBootstrap] = useState<ProjectBootstrap | null>(() =>
-    isNativeRuntime ? null : loadProjectBootstrap(),
+    isNativeRuntime || initialWebDemoMode ? null : loadProjectBootstrap(),
   );
 
   useEffect(() => {

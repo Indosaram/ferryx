@@ -618,17 +618,37 @@ pub async fn cmd_mcp_status(manager: State<'_, McpManager>) -> Result<McpStatusD
 }
 
 #[tauri::command]
-pub async fn cmd_mcp_set_enabled(
+pub async fn cmd_mcp_set_enabled<R: Runtime>(
+    app: AppHandle<R>,
     manager: State<'_, McpManager>,
     enabled: bool,
 ) -> Result<McpStatusDto, IpcError> {
+    if app
+        .try_state::<crate::DemoModeState>()
+        .map(|s| s.is_demo())
+        .unwrap_or(false)
+    {
+        return Err(IpcError::internal(
+            "MCP server cannot be modified in demo mode",
+        ));
+    }
     manager.set_enabled(enabled).await.map_err(IpcError::internal)
 }
 
 #[tauri::command]
-pub async fn cmd_mcp_rotate_token(
+pub async fn cmd_mcp_rotate_token<R: Runtime>(
+    app: AppHandle<R>,
     manager: State<'_, McpManager>,
 ) -> Result<McpRotateTokenDto, IpcError> {
+    if app
+        .try_state::<crate::DemoModeState>()
+        .map(|s| s.is_demo())
+        .unwrap_or(false)
+    {
+        return Err(IpcError::internal(
+            "MCP server cannot be modified in demo mode",
+        ));
+    }
     manager.rotate_token().await.map_err(IpcError::internal)
 }
 

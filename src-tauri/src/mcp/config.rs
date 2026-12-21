@@ -60,7 +60,7 @@ pub fn mask_token(token: &str) -> String {
 /// Constant-time byte-slice comparison to avoid timing side-channels on Bearer auth.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let max_len = a.len().max(b.len());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = u8::from(a.len() != b.len());
     for i in 0..max_len {
         let ab = if i < a.len() { a[i] } else { 0 };
         let bb = if i < b.len() { b[i] } else { 0 };
@@ -164,20 +164,30 @@ pub fn save_config(path: &Path, config: &McpConfig) -> Result<(), String> {
     let tmp_path = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
     {
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)
-            .map_err(|error| {
-                format!(
-                    "failed to open temp MCP config {}: {error}",
-                    tmp_path.display()
-                )
-            })?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|error| {
+            format!(
+                "failed to open temp MCP config {}: {error}",
+                tmp_path.display()
+            )
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    format!(
+                        "failed to set 0600 permissions on temp MCP config {}: {error}",
+                        tmp_path.display()
+                    )
+                })?;
         }
         file.write_all(&payload).map_err(|error| {
             let _ = std::fs::remove_file(&tmp_path);
@@ -247,6 +257,14 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secret1"));
         assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn constant_time_eq_rejects_length_diff_multiple_of_256() {
+        let short = vec![0u8; 4];
+        let long = vec![0u8; 4 + 256];
+        assert!(!constant_time_eq(&short, &long));
+        assert!(!constant_time_eq(&long, &short));
     }
 
     #[test]

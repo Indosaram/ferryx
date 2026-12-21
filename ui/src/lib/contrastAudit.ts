@@ -92,25 +92,44 @@ export function pickAccessibleForeground(bgHex: string): AccessibleForeground {
   return darkContrast >= lightContrast ? DARK_FG : LIGHT_FG;
 }
 
+const REPRESENTATIVE_BG: Record<ThemeMode, string> = {
+  charcoal: "#23262d",
+  dark: "#0a0a0a",
+  light: "#f6f7f9",
+};
+
+const MIN_FOCUS_RING_CONTRAST = 3.0;
+const INITIAL_RING_MIX = 0.35;
+const RING_MIX_STEP = 0.05;
+
 /**
  * Derives a visible focus-ring hex color from `accentHex` for the given theme.
- * Dark/charcoal themes lift very dark accents toward white; light theme deepens
- * very light accents toward black.
+ * Dark/charcoal themes lift low-contrast or very dark accents toward white;
+ * light theme deepens low-contrast or very light accents toward black.
+ * Steps the mix factor up from 0.35 to 1.0 until contrast against the theme's
+ * representative background meets the WCAG 2.1 SC 1.4.11 3.0:1 floor.
  */
 export function deriveAccentRingHex(accentHex: string, theme: ThemeMode): string {
   const rgb = parseHexRgb(accentHex);
   if (!rgb) return FALLBACK_RING_HEX;
-  const lum = relativeLuminance(accentHex);
-  if (theme === "light") {
-    if (lum > 0.65) {
-      const [r, g, b] = mixRgb(rgb, [10, 10, 10], 0.35);
-      return formatHexRgb(r, g, b);
+  const bgHex = REPRESENTATIVE_BG[theme];
+  const baseHex = formatHexRgb(rgb[0], rgb[1], rgb[2]);
+  const lum = relativeLuminance(baseHex);
+  const needsAdjustment =
+    theme === "light"
+      ? lum > 0.65 || contrastRatio(baseHex, bgHex) < MIN_FOCUS_RING_CONTRAST
+      : lum < 0.15 || contrastRatio(baseHex, bgHex) < MIN_FOCUS_RING_CONTRAST;
+
+  if (!needsAdjustment) return baseHex;
+
+  const targetRgb: [number, number, number] = theme === "light" ? [10, 10, 10] : [250, 250, 250];
+  for (let t = INITIAL_RING_MIX; t < 1.0; t += RING_MIX_STEP) {
+    const [r, g, b] = mixRgb(rgb, targetRgb, t);
+    const candidate = formatHexRgb(r, g, b);
+    if (contrastRatio(candidate, bgHex) >= MIN_FOCUS_RING_CONTRAST) {
+      return candidate;
     }
-    return formatHexRgb(rgb[0], rgb[1], rgb[2]);
   }
-  if (lum < 0.15) {
-    const [r, g, b] = mixRgb(rgb, [250, 250, 250], 0.35);
-    return formatHexRgb(r, g, b);
-  }
-  return formatHexRgb(rgb[0], rgb[1], rgb[2]);
+  const [r, g, b] = mixRgb(rgb, targetRgb, 1.0);
+  return formatHexRgb(r, g, b);
 }

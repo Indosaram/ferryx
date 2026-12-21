@@ -208,6 +208,22 @@ async fn handle_health(headers: HeaderMap) -> Response {
         .into_response()
 }
 
+fn sanitize_client_name(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_ascii_control())
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "mcp-http".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 async fn handle_mcp_post(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -232,13 +248,11 @@ async fn handle_mcp_post(
             .into_response();
     }
 
-    let client_name = headers
-        .get("x-ferryx-mcp-client")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("mcp-http")
-        .to_string();
+    let client_name = sanitize_client_name(
+        headers
+            .get("x-ferryx-mcp-client")
+            .and_then(|v| v.to_str().ok()),
+    );
 
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
@@ -259,12 +273,15 @@ async fn handle_mcp_post(
         return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
     }
 
+    if req.id.is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+
     match req.method.as_str() {
         "initialize" => {
             let result = initialize_result(env!("CARGO_PKG_VERSION"));
             (StatusCode::OK, Json(JsonRpcResponse::ok(req_id, result))).into_response()
         }
-        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "ping" => (StatusCode::OK, Json(JsonRpcResponse::ok(req_id, json!({})))).into_response(),
         "tools/list" => {
             let result = json!({ "tools": tool_definitions() });
@@ -344,5 +361,47 @@ async fn handle_mcp_post(
             );
             (StatusCode::OK, Json(resp)).into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::tools::UnavailableMcpBackend;
+
+    #[test]
+    fn sanitize_client_name_strips_controls_and_truncates() {
+        assert_eq!(sanitize_client_name(None), "mcp-http");
+        assert_eq!(sanitize_client_name(Some("  \r\n\t  ")), "mcp-http");
+        assert_eq!(
+            sanitize_client_name(Some("claude\x00\n\x1bcode")),
+            "claudecode"
+        );
+        let long = "a".repeat(100);
+        assert_eq!(sanitize_client_name(Some(&long)).len(), 64);
+    }
+
+    #[tokio::test]
+    async fn notifications_cancelled_returns_accepted_empty_body() {
+        let state = HttpState {
+            bearer_token: Arc::new(RwLock::new("secret-token".to_string())),
+            backend: Arc::new(UnavailableMcpBackend),
+            audit: McpAuditLog::new(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:3847".parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer secret-token".parse().unwrap(),
+        );
+        let body = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+        );
+        let resp = handle_mcp_post(State(state), headers, body).await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024)
+            .await
+            .expect("body bytes");
+        assert!(bytes.is_empty());
     }
 }

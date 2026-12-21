@@ -2537,14 +2537,22 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 remote_mgr.set_browser_backend(Arc::clone(&in_process_backend_setup)
                     as Arc<dyn crate::remote::browser_backend::RemoteBrowserBackend>);
             }
-            let mcp_config_path = crate::ipc::mcp::resolve_gui_mcp_config_path(app.handle());
-            let mcp_backend = Arc::new(crate::ipc::mcp::TauriMcpBackend::new(
-                app.handle().clone(),
-                app.state::<Arc<DaemonClient>>().inner().clone(),
-                app.state::<WorkspaceRegistry>().inner().clone(),
-                Arc::clone(&browser_cli_manager),
-            ));
-            let mcp_manager = crate::mcp::McpManager::new(mcp_config_path, mcp_backend);
+            let mcp_manager = if app
+                .try_state::<DemoModeState>()
+                .map(|s| s.is_demo())
+                .unwrap_or(false)
+            {
+                crate::mcp::McpManager::new(None, Arc::new(crate::mcp::UnavailableMcpBackend))
+            } else {
+                let mcp_config_path = crate::ipc::mcp::resolve_gui_mcp_config_path(app.handle());
+                let mcp_backend = Arc::new(crate::ipc::mcp::TauriMcpBackend::new(
+                    app.handle().clone(),
+                    app.state::<Arc<DaemonClient>>().inner().clone(),
+                    app.state::<WorkspaceRegistry>().inner().clone(),
+                    Arc::clone(&browser_cli_manager),
+                ));
+                crate::mcp::McpManager::new(mcp_config_path, mcp_backend)
+            };
             app.manage(mcp_manager);
             Ok(())
         })

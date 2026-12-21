@@ -10,7 +10,8 @@ use crate::mcp::config::{
     generate_bearer_token, load_config, mask_token, save_config, McpConfig,
 };
 use crate::mcp::http::McpHttpServer;
-use crate::mcp::tools::{McpBackend, UnavailableMcpBackend};
+use crate::mcp::tools::McpBackend;
+pub use crate::mcp::tools::UnavailableMcpBackend;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -61,8 +62,10 @@ pub fn build_client_snippets(endpoint_url: &str, token: &str) -> McpClientSnippe
     }))
     .unwrap_or_default();
 
+    let endpoint_toml = serde_json::to_string(endpoint_url).unwrap_or_else(|_| "\"\"".to_string());
+    let auth_toml = serde_json::to_string(&bearer_header).unwrap_or_else(|_| "\"\"".to_string());
     let codex = format!(
-        "[mcp_servers.ferryx]\nurl = \"{endpoint_url}\"\nhttp_headers = {{ Authorization = \"Bearer {token}\" }}\n"
+        "[mcp_servers.ferryx]\nurl = {endpoint_toml}\nhttp_headers = {{ Authorization = {auth_toml} }}\n"
     );
 
     let cursor = serde_json::to_string_pretty(&json!({
@@ -209,6 +212,10 @@ impl McpManager {
                         .await
                 {
                     let msg = err.message;
+                    if let Some(server) = guard.server.take() {
+                        server.shutdown().await;
+                    }
+                    guard.config.enabled = false;
                     guard.last_error = Some(msg.clone());
                     return Err(msg);
                 }

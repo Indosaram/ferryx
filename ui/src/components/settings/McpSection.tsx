@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, Plug, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 
 import { copyTextToClipboard } from "../../lib/clipboard";
@@ -111,25 +111,53 @@ export function McpSection() {
   const [refreshingAudit, setRefreshingAudit] = useState(false);
   const [clearingAudit, setClearingAudit] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{ target: "token" | "snippet"; ok: boolean; message: string } | null>(null);
   const [snippetTab, setSnippetTab] = useState<SnippetClient>(() => readStoredSnippetTab());
+  const mountedRef = useRef(true);
+  const requestIdRef = useRef(0);
+  const rotateButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cancelRotateButtonRef = useRef<HTMLButtonElement | null>(null);
+  const restoreRotateFocusRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (confirmRotate) {
+      cancelRotateButtonRef.current?.focus();
+    } else if (restoreRotateFocusRef.current) {
+      restoreRotateFocusRef.current = false;
+      rotateButtonRef.current?.focus();
+    }
+  }, [confirmRotate]);
 
   const loadAll = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
+    setWarning(null);
     try {
       const [nextStatus, nextSnippets, nextAudit] = await Promise.all([
         getMcpStatus(),
         getMcpClientSnippets(),
         listMcpAudit(AUDIT_LIMIT),
       ]);
+      if (!mountedRef.current || requestIdRef.current !== requestId) return;
       setStatus(nextStatus);
       setSnippets(nextSnippets);
       setAudit(nextAudit);
     } catch (err: unknown) {
+      if (!mountedRef.current || requestIdRef.current !== requestId) return;
       setError(errorMessage(err, "Failed to load MCP server status."));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && requestIdRef.current === requestId) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -144,63 +172,92 @@ export function McpSection() {
   }, [copyFeedback]);
 
   const handleToggleEnabled = async (nextEnabled: boolean) => {
+    requestIdRef.current += 1;
     setToggling(true);
     setError(null);
+    setWarning(null);
     try {
       const updated = await setMcpEnabled(nextEnabled);
-      setStatus(updated);
-      const nextSnippets = await getMcpClientSnippets();
-      setSnippets(nextSnippets);
+      if (mountedRef.current) setStatus(updated);
     } catch (err: unknown) {
-      setError(errorMessage(err, `Failed to ${nextEnabled ? "enable" : "disable"} MCP server.`));
+      if (mountedRef.current) {
+        setError(errorMessage(err, `Failed to ${nextEnabled ? "enable" : "disable"} MCP server.`));
+        setToggling(false);
+      }
+      return;
+    }
+    try {
+      const nextSnippets = await getMcpClientSnippets();
+      if (mountedRef.current) setSnippets(nextSnippets);
+    } catch {
+      if (mountedRef.current) {
+        setWarning("MCP server updated, but failed to refresh client snippets.");
+      }
     } finally {
-      setToggling(false);
+      if (mountedRef.current) setToggling(false);
     }
   };
 
   const handleRotateToken = async () => {
+    requestIdRef.current += 1;
     setRotating(true);
     setError(null);
+    setWarning(null);
+    restoreRotateFocusRef.current = false;
     setConfirmRotate(false);
     try {
       const rotated = await rotateMcpToken();
-      setRevealedToken(rotated.token);
+      if (mountedRef.current) setRevealedToken(rotated.token);
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setError(errorMessage(err, "Failed to rotate MCP Bearer token."));
+        setRotating(false);
+      }
+      return;
+    }
+    try {
       const [nextStatus, nextSnippets] = await Promise.all([
         getMcpStatus(),
         getMcpClientSnippets(),
       ]);
-      setStatus(nextStatus);
-      setSnippets(nextSnippets);
-    } catch (err: unknown) {
-      setError(errorMessage(err, "Failed to rotate MCP Bearer token."));
+      if (mountedRef.current) {
+        setStatus(nextStatus);
+        setSnippets(nextSnippets);
+      }
+    } catch {
+      if (mountedRef.current) {
+        setWarning("MCP token rotated, but failed to refresh server status or client snippets.");
+      }
     } finally {
-      setRotating(false);
+      if (mountedRef.current) setRotating(false);
     }
   };
 
   const handleRefreshAudit = async () => {
     setRefreshingAudit(true);
     setError(null);
+    setWarning(null);
     try {
       const nextAudit = await listMcpAudit(AUDIT_LIMIT);
-      setAudit(nextAudit);
+      if (mountedRef.current) setAudit(nextAudit);
     } catch (err: unknown) {
-      setError(errorMessage(err, "Failed to refresh MCP audit log."));
+      if (mountedRef.current) setError(errorMessage(err, "Failed to refresh MCP audit log."));
     } finally {
-      setRefreshingAudit(false);
+      if (mountedRef.current) setRefreshingAudit(false);
     }
   };
 
   const handleClearAudit = async () => {
     setClearingAudit(true);
     setError(null);
+    setWarning(null);
     try {
       await clearMcpAudit();
-      setAudit([]);
+      if (mountedRef.current) setAudit([]);
     } catch (err: unknown) {
-      setError(errorMessage(err, "Failed to clear MCP audit log."));
+      if (mountedRef.current) setError(errorMessage(err, "Failed to clear MCP audit log."));
     } finally {
-      setClearingAudit(false);
+      if (mountedRef.current) setClearingAudit(false);
     }
   };
 
@@ -249,6 +306,13 @@ export function McpSection() {
         <Alert variant="destructive" role="alert" className="mb-6 bg-card">
           <AlertTriangle className="size-4 text-destructive" />
           <AlertDescription className="text-[12px] text-destructive">{effectiveError}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {warning ? (
+        <Alert role="alert" className="mb-6 border-status-warning/40 bg-card text-foreground">
+          <AlertTriangle className="size-4 text-status-warning" />
+          <AlertDescription className="text-[12px] text-status-warning">{warning}</AlertDescription>
         </Alert>
       ) : null}
 
@@ -305,9 +369,13 @@ export function McpSection() {
               {confirmRotate ? (
                 <>
                   <MicroButton
+                    ref={cancelRotateButtonRef}
                     variant="outline"
                     disabled={rotating}
-                    onClick={() => setConfirmRotate(false)}
+                    onClick={() => {
+                      restoreRotateFocusRef.current = true;
+                      setConfirmRotate(false);
+                    }}
                   >
                     Cancel
                   </MicroButton>
@@ -324,6 +392,7 @@ export function McpSection() {
                 </>
               ) : (
                 <MicroButton
+                  ref={rotateButtonRef}
                   variant="outline"
                   disabled={loading || rotating}
                   onClick={() => setConfirmRotate(true)}
@@ -338,7 +407,7 @@ export function McpSection() {
           <div className="mt-3 flex items-center gap-2">
             <code
               data-testid="mcp-token-value"
-              className="selectable min-w-0 flex-1 truncate rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[12px] text-foreground"
+              className="selectable min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[12px] text-foreground"
             >
               {revealedToken ?? (status?.hasToken ? status.tokenMasked : "Not generated yet")}
             </code>
@@ -477,7 +546,10 @@ export function McpSection() {
                       <span>{formatAuditTime(entry.timestampMs)}</span>
                     </div>
                   </div>
-                  <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
+                  <div
+                    className="mt-1 truncate font-mono text-[11px] text-muted-foreground"
+                    title={JSON.stringify(entry.argumentsRedacted, null, 2)}
+                  >
                     {formatRedactedArgs(entry.argumentsRedacted)}
                   </div>
                 </li>

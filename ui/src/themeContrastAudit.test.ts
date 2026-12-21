@@ -138,6 +138,12 @@ describe("WCAG 2.1 contrast utilities", () => {
     expect(relativeLuminance(charcoalRing)).toBeGreaterThan(relativeLuminance("#1D4ED8"));
     expect(deriveAccentRingHex("#1D4ED8", "light")).toBe("#1d4ed8");
   });
+
+  it("enforces >= 3.0:1 WCAG 2.1 focus-ring contrast for extreme accents", () => {
+    expect(contrastRatio(deriveAccentRingHex("#000000", "dark"), "#0a0a0a")).toBeGreaterThanOrEqual(3.0);
+    expect(contrastRatio(deriveAccentRingHex("#000000", "charcoal"), "#23262d")).toBeGreaterThanOrEqual(3.0);
+    expect(contrastRatio(deriveAccentRingHex("#ffffff", "light"), "#f6f7f9")).toBeGreaterThanOrEqual(3.0);
+  });
 });
 
 describe("built-in CSS theme WCAG 2.1 contrast audit", () => {

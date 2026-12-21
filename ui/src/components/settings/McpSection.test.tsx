@@ -162,4 +162,45 @@ describe("McpSection", () => {
     });
     expect(await screen.findByText("No MCP tool calls recorded yet.")).toBeTruthy();
   });
+
+  it("shows non-fatal warning and keeps updated status when snippet refresh fails after toggle", async () => {
+    mocks.getMcpClientSnippets
+      .mockResolvedValueOnce(SNIPPETS)
+      .mockRejectedValueOnce(new Error("Snippet refresh failed"));
+    render(<McpSection />);
+
+    const toggle = await screen.findByRole("switch", { name: "Enable built-in MCP server" });
+    fireEvent.click(toggle);
+
+    expect(await screen.findByText("Running")).toBeTruthy();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("MCP server updated, but failed to refresh client snippets.");
+  });
+
+  it("keeps full token horizontally scrollable and manages inline rotate confirmation focus", async () => {
+    mocks.getMcpStatus.mockResolvedValue(RUNNING_STATUS);
+    render(<McpSection />);
+
+    const tokenEl = await screen.findByTestId("mcp-token-value");
+    expect(tokenEl.className).toContain("overflow-x-auto");
+    expect(tokenEl.className).toContain("whitespace-nowrap");
+    expect(tokenEl.className).not.toContain("truncate");
+
+    const rotateBtn = screen.getByRole("button", { name: "Rotate token" });
+    fireEvent.click(rotateBtn);
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancelBtn);
+
+    fireEvent.click(cancelBtn);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Rotate token" }));
+    });
+  });
+
+  it("exposes full redacted audit arguments in title tooltip", async () => {
+    render(<McpSection />);
+
+    const argsEl = await screen.findByText(/\[REDACTED\]/);
+    expect(argsEl.getAttribute("title")).toBe(JSON.stringify(AUDIT_ENTRIES[0].argumentsRedacted, null, 2));
+  });
 });
