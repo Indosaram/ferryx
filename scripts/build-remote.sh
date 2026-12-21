@@ -15,14 +15,17 @@ FX_NOT_STARTED=__FERRYX_NOT_STARTED__
 
 usage() {
   cat >&2 <<'MSG'
-usage: scripts/build-remote.sh [--os <linux|darwin|windows>] <slug> -- <command...>
-  --os      pick only a host of that OS (forwarded to the picker; same filter as
-            FERRYX_BUILD_OS, win32 is accepted for windows)
+usage: scripts/build-remote.sh [--os <linux|darwin|windows>] [--no-preflight] <slug> -- <command...>
+  --os            pick only a host of that OS (forwarded to the picker; same filter as
+                  FERRYX_BUILD_OS, win32 is accepted for windows)
+  --no-preflight  skip rustfmt and cargo check preflight (same as FERRYX_NO_PREFLIGHT=1)
   <slug>    short name for this run, used in the log path (lowercase, - only)
   command   executed on the picked host, via that host's transport
 env (passed to scripts/pick-build-host.sh):
   FERRYX_BUILD_OS=linux|darwin|windows   pick only a host running that OS
   FERRYX_BUILD_NO_CLOUD=1                never fall back to a cloud sandbox
+  FERRYX_NO_PREFLIGHT=1                  skip preflight checks
+  FERRYX_PREFLIGHT_CHECK=auto|always|never
 env (relay transport, terminal-session fallback only):
   FERRYX_BUILD_RELAY_TIMEOUT=<seconds>   stop waiting for the command after this long
                                          (default 14400); its host heartbeat keeps the
@@ -31,17 +34,27 @@ Every run compiles through sccache: before the command, scripts/sccache/ensure-h
 or refreshes the host's sccache setup (including the Mac's s3.env with the R2 bucket token), the command runs with RUSTC_WRAPPER from `sccache-wrap --fx-env`, and the run ends
 with the cache location and this run's requests/hits.
 exit: remote status; 2 usage, 3 no idle host, 4 no roster, 5 claim not ours,
-      6 sccache could not be set up on the host (nothing was run), 1 untrusted status
+      6 sccache could not be set up on the host (nothing was run),
+      10 preflight rustfmt failed, 11 preflight cargo check failed, 1 untrusted status
 MSG
   exit 2
 }
 
 pick_os=""
-if [ "${1:-}" = "--os" ]; then
-  # An explicit empty value is a usage error, never a silently disabled filter.
-  [ $# -ge 2 ] && [ -n "$2" ] || usage
-  pick_os=$2; shift 2
-fi
+no_preflight="${FERRYX_NO_PREFLIGHT:-0}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --os)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      pick_os=$2; shift 2 ;;
+    --no-preflight)
+      no_preflight=1; shift ;;
+    -*)
+      usage ;;
+    *)
+      break ;;
+  esac
+done
 [ $# -ge 3 ] || usage
 slug=$1; shift
 [ "$1" = "--" ] || usage

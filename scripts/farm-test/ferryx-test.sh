@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # Ferryx verification recipe: sets up toolchain/deps and shared sccache, then runs one
 # cargo check/test command (BF_CMD). Invoked by .github/workflows/farm-test.yml.
+# Note: use farm-test for checks and filtered tests; unfiltered src-tauri --lib tests
+# peak above 15 GB RAM and exceed ubuntu-latest capacity (run 50898760530, 61m runner loss).
 set -euo pipefail
 # shellcheck source=lib.sh
 source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
+# shellcheck source=../lib/gate-preflight.sh
+source "$(cd "$(dirname "$0")/.." && pwd)/lib/gate-preflight.sh"
+
+case "${BF_CMD:-}" in
+  *"FERRYX_NO_PREFLIGHT=1"*|*"FERRYX_PREFLIGHT=0"*) export FERRYX_NO_PREFLIGHT=1 ;;
+esac
 
 diag() {
   echo "== farm-test diag: $1"; free -m 2>/dev/null || true; df -h / /mnt 2>/dev/null || true
@@ -28,6 +36,13 @@ else
 fi
 ensure_windows_toolchain_env
 ensure_rustup
+if fx_preflight_early_fmt "$BF_CMD"; then
+  :
+else
+  echo "== farm-test preflight_exit=10"
+  diag end
+  exit 10
+fi
 ensure_bun
 ensure_zig 0.17.0
 ensure_tauri_linux_deps
@@ -49,9 +64,14 @@ fi
 echo "== farm-test ref=$(git rev-parse HEAD) jobs=$(build_jobs) rustc=$(rustc --version 2>/dev/null || echo missing)"
 echo "== farm-test cmd: $BF_CMD"
 "${RUSTC_WRAPPER:-true}" --zero-stats >/dev/null 2>&1 || true
+fx_preflight_install_shim
 start=$(date +%s); set +e
 bash -c "$BF_CMD"; rc=$?
 set -e
+fx_preflight_cleanup_shim
+if [ "$rc" -eq 10 ] || [ "$rc" -eq 11 ]; then
+  echo "== farm-test preflight_exit=$rc"
+fi
 echo "== farm-test cmd_seconds=$(( $(date +%s) - start )) exit=$rc"
 diag end
 if [ -n "${RUSTC_WRAPPER:-}" ]; then "$RUSTC_WRAPPER" --show-stats || true; else echo "sccache: not enabled"; fi

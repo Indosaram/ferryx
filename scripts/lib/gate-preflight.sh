@@ -1,0 +1,573 @@
+# Preflight checks (rustfmt + target-scoped cargo check) before expensive cargo test/clippy/nextest runs.
+# Intended to be sourced by scripts/farm-test/ferryx-test.sh and inlined by scripts/build-remote.sh.
+# POSIX / Bash 3.2+ compatible (runs on Linux, macOS, and Windows Git Bash).
+#
+# Exit codes:
+#   10  preflight: rustfmt failed (no check or test build runs)
+#   11  preflight: cargo check failed (no test/clippy/nextest build runs)
+#
+# Env controls:
+#   FERRYX_NO_PREFLIGHT=1             skip all preflight checks (--no-preflight)
+#   FERRYX_PREFLIGHT_CHECK=auto|always|never
+#                                     auto (default): runs target-scoped cargo check before
+#                                     test/clippy/nextest; never skips cargo check (fmt still runs)
+#   FERRYX_PREFLIGHT_SKIP_FMT=1       skip fmt inside cargo shim (e.g. after early fmt already ran)
+#   FERRYX_PREFLIGHT_BASE=<ref>       base ref for changed-file fmt fallback (default: origin/main)
+
+_fx_preflight_dir=""
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+  _fx_preflight_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)
+fi
+if [ -n "$_fx_preflight_dir" ] && [ -f "$_fx_preflight_dir/split-crates.sh" ]; then
+  # shellcheck source=split-crates.sh
+  . "$_fx_preflight_dir/split-crates.sh"
+fi
+
+fx_preflight_real_cargo() {
+  local shim_dir="${1:-${FERRYX_PREFLIGHT_SHIM_DIR:-}}"
+  local old_ifs="$IFS" d new_path=""
+  IFS=':'
+  for d in $PATH; do
+    [ -n "$d" ] || continue
+    [ "$d" = "$shim_dir" ] && continue
+    if [ -z "$new_path" ]; then new_path="$d"; else new_path="$new_path:$d"; fi
+  done
+  IFS="$old_ifs"
+  PATH="$new_path" command -v cargo 2>/dev/null || true
+}
+
+fx_preflight_find_manifest() {
+  local dir="$1"
+  while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+    if [ -f "$dir/Cargo.toml" ]; then
+      printf '%s\n' "$dir/Cargo.toml"
+      return 0
+    fi
+    dir=$(dirname "$dir")
+  done
+  if [ -f "/Cargo.toml" ]; then
+    printf '/Cargo.toml\n'
+    return 0
+  fi
+  return 1
+}
+
+fx_preflight_changed_rs() {
+  local repo_root="$1" base="${2:-origin/main}" mb=""
+  git -C "$repo_root" rev-parse --verify "$base" >/dev/null 2>&1 || return 1
+  mb=$(git -C "$repo_root" merge-base HEAD "$base" 2>/dev/null) || mb="$base"
+  {
+    git -C "$repo_root" diff --name-only --diff-filter=ACMRTUXB "$mb" -- '*.rs' 2>/dev/null || true
+    git -C "$repo_root" diff --name-only --diff-filter=ACMRTUXB -- '*.rs' 2>/dev/null || true
+    git -C "$repo_root" diff --cached --name-only --diff-filter=ACMRTUXB -- '*.rs' 2>/dev/null || true
+    git -C "$repo_root" ls-files --others --exclude-standard -- '*.rs' 2>/dev/null || true
+  } | awk 'NF && !seen[$0]++'
+}
+
+fx_preflight_changed_manifests() {
+  local repo_root="$1" primary="$2" base="${3:-origin/main}"
+  local primary_dir changed f dir m seen_list=""
+  primary_dir=$(cd "$(dirname "$primary")" 2>/dev/null && pwd) || primary_dir=""
+  changed=$(fx_preflight_changed_rs "$repo_root" "$base" 2>/dev/null) || return 0
+  [ -n "$changed" ] || return 0
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -f "$repo_root/$f" ] || continue
+    dir=$(cd "$(dirname "$repo_root/$f")" 2>/dev/null && pwd) || continue
+    m=$(fx_preflight_find_manifest "$dir") || continue
+    [ "$m" = "$primary" ] && continue
+    case "$m" in
+      "$primary_dir"/*) continue ;;
+    esac
+    case ":$seen_list:" in
+      *":$m:"*) ;;
+      *) seen_list="${seen_list:+$seen_list:}$m"; printf '%s\n' "$m" ;;
+    esac
+  done <<EOF
+$changed
+EOF
+}
+
+fx_preflight_check_one_fmt() {
+  local real_cargo="$1" manifest="$2" toolchain="${3:-}" base="${FERRYX_PREFLIGHT_BASE:-origin/main}"
+  local m_dir repo_root fmt_out rc=0 changed_rs="" diff_files="" f rel matched=0 unparsed=0
+  m_dir=$(cd "$(dirname "$manifest")" 2>/dev/null && pwd) || m_dir="$PWD"
+  repo_root=$(git -C "$m_dir" rev-parse --show-toplevel 2>/dev/null || true)
+
+  if [ -n "$toolchain" ]; then
+    fmt_out=$("$real_cargo" "$toolchain" fmt --manifest-path "$manifest" --all -- --check 2>&1) || rc=$?
+  else
+    fmt_out=$("$real_cargo" fmt --manifest-path "$manifest" --all -- --check 2>&1) || rc=$?
+  fi
+  [ "$rc" -eq 0 ] && return 0
+
+  # If origin/main is absent in a shallow checkout, fetch it on demand before deciding
+  # whether the violation is new or pre-existing on base.
+  if [ -n "$repo_root" ] && ! git -C "$repo_root" rev-parse --verify "$base" >/dev/null 2>&1; then
+    case "$base" in
+      origin/*)
+        local branch="${base#origin/}"
+        if git -C "$repo_root" remote get-url origin >/dev/null 2>&1; then
+          git -C "$repo_root" fetch --no-tags --depth=50 origin "$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 || true
+        fi
+        ;;
+    esac
+  fi
+
+  if [ -n "$repo_root" ] && git -C "$repo_root" rev-parse --verify "$base" >/dev/null 2>&1; then
+    changed_rs=$(fx_preflight_changed_rs "$repo_root" "$base" 2>/dev/null || true)
+    diff_files=$(printf '%s\n' "$fmt_out" | sed -n -E 's/^Diff in (.+) at line [0-9]+:$/\1/p; s/^Diff in (.+):[0-9]+:$/\1/p; s/^Diff in (.+):$/\1/p' | awk 'NF && !seen[$0]++')
+    if [ -n "$diff_files" ]; then
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        case "$f" in
+          "$repo_root"/*) rel="${f#$repo_root/}" ;;
+          /*) rel="$f" ;;
+          *)
+            if [ -f "$m_dir/$f" ] && [ "$m_dir" != "$repo_root" ]; then
+              rel="${m_dir#$repo_root/}/$f"
+            else
+              rel="$f"
+            fi
+            ;;
+        esac
+        if [ ! -f "$repo_root/$rel" ]; then
+          matched=1
+          break
+        fi
+        if printf '%s\n' "$changed_rs" | grep -Fxq "$rel"; then
+          matched=1
+          break
+        fi
+      done <<EOF
+$diff_files
+EOF
+      if [ "$matched" -eq 0 ]; then
+        echo "preflight: ignoring pre-existing rustfmt diff on unchanged files relative to $base ($manifest)" >&2
+        return 0
+      fi
+    else
+      unparsed=1
+    fi
+  fi
+
+  echo "preflight: rustfmt failed (exit 10) for $manifest" >&2
+  printf '%s\n' "$fmt_out" | head -n 30 >&2
+  [ "$unparsed" -eq 1 ] && echo "preflight: rustfmt exited $rc without file diff lines" >&2
+  return 10
+}
+
+fx_preflight_run_fmt() {
+  local real_cargo="$1" manifest="$2" toolchain="${3:-}" base="${FERRYX_PREFLIGHT_BASE:-origin/main}"
+  local m_dir repo_root extra_m split_list="" rel abs seen_list=":$manifest:"
+  fx_preflight_check_one_fmt "$real_cargo" "$manifest" "$toolchain" || return 10
+  m_dir=$(cd "$(dirname "$manifest")" 2>/dev/null && pwd) || m_dir="$PWD"
+  repo_root=$(git -C "$m_dir" rev-parse --show-toplevel 2>/dev/null || true)
+  if [ -n "$repo_root" ]; then
+    if command -v fx_split_crates_list >/dev/null 2>&1; then
+      split_list=$(fx_split_crates_list "$repo_root") || return 10
+      while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        abs="$repo_root/$rel"
+        case "$seen_list" in
+          *":$abs:"*) continue ;;
+        esac
+        seen_list="${seen_list}$abs:"
+        fx_preflight_check_one_fmt "$real_cargo" "$abs" "$toolchain" || return 10
+      done <<EOF
+$split_list
+EOF
+    fi
+    while IFS= read -r extra_m; do
+      [ -n "$extra_m" ] || continue
+      case "$seen_list" in
+        *":$extra_m:"*) continue ;;
+      esac
+      seen_list="${seen_list}$extra_m:"
+      fx_preflight_check_one_fmt "$real_cargo" "$extra_m" "$toolchain" || return 10
+    done <<EOF
+$(fx_preflight_changed_manifests "$repo_root" "$manifest" "$base")
+EOF
+  fi
+  return 0
+}
+
+fx_preflight_cargo_wrapper() {
+  local real_cargo
+  real_cargo=$(fx_preflight_real_cargo "${FERRYX_PREFLIGHT_SHIM_DIR:-}")
+  if [ -z "$real_cargo" ]; then
+    echo "preflight: real cargo not found on PATH" >&2
+    return 127
+  fi
+
+  if [ "${FERRYX_NO_PREFLIGHT:-0}" = "1" ] || [ "${FERRYX_PREFLIGHT:-1}" = "0" ] || [ "${_FERRYX_IN_PREFLIGHT:-0}" = "1" ] || [ "$#" -eq 0 ]; then
+    exec "$real_cargo" "$@"
+  fi
+
+  local toolchain="" subcmd="" sub_subcmd="" workdir="$PWD"
+  local manifest="" seen_sep=0 has_help=0 has_filter=0
+  local has_lib=0 has_tests=0 has_bins=0 has_all_targets=0 has_release=0
+  local has_explicit_target=0 has_named_target=0
+  local -a check_pkg_args=()
+  local -a check_target_args=()
+  local -a split_common_args=()
+  local -a split_test_args=()
+  local -a pre_filter_args=()
+  local -a test_bin_args=()
+
+  local args=("$@")
+  local i=0 n=${#args[@]} tok
+  while [ "$i" -lt "$n" ]; do
+    tok="${args[$i]}"
+    if [ "$seen_sep" -eq 1 ]; then
+      test_bin_args+=("$tok")
+      case "$tok" in
+        --nocapture|--exact|--ignored|--include-ignored|--list|--quiet|-q|--show-output|--test-threads=*|--format=*|-Z*) ;;
+        -*) ;;
+        *) has_filter=1 ;;
+      esac
+      i=$((i + 1))
+      continue
+    fi
+    if [ "$tok" = "--" ]; then
+      seen_sep=1
+      i=$((i + 1))
+      continue
+    fi
+    if [ -z "$subcmd" ]; then
+      case "$tok" in
+        +*) toolchain="$tok"; i=$((i + 1)); continue ;;
+        -h|--help|-V|--version) has_help=1; break ;;
+        --manifest-path=*)
+          manifest="${tok#--manifest-path=}"
+          check_pkg_args+=("$tok")
+          i=$((i + 1)); continue ;;
+        --manifest-path)
+          [ $((i + 1)) -lt "$n" ] && manifest="${args[$((i + 1))]}"
+          check_pkg_args+=("$tok" "${args[$((i + 1))]:-}")
+          i=$((i + 2)); continue ;;
+        -C)
+          if [ $((i + 1)) -lt "$n" ]; then
+            if [ "${args[$((i + 1))]#/}" = "${args[$((i + 1))]}" ]; then
+              workdir="$workdir/${args[$((i + 1))]}"
+            else
+              workdir="${args[$((i + 1))]}"
+            fi
+          fi
+          i=$((i + 2)); continue ;;
+        -q|--quiet|-v|--verbose|--offline|--locked|--frozen)
+          check_pkg_args+=("$tok")
+          split_common_args+=("$tok")
+          i=$((i + 1)); continue ;;
+        --color|--config|-Z)
+          i=$((i + 2)); continue ;;
+        --color=*|--config=*)
+          i=$((i + 1)); continue ;;
+        -*)
+          i=$((i + 1)); continue ;;
+        *)
+          subcmd="$tok"
+          i=$((i + 1)); continue ;;
+      esac
+    fi
+
+    if [ "$subcmd" = "nextest" ] && [ -z "$sub_subcmd" ]; then
+      case "$tok" in
+        -h|--help|-V|--version) has_help=1; break ;;
+        -*) i=$((i + 1)); continue ;;
+        *) sub_subcmd="$tok"; i=$((i + 1)); continue ;;
+      esac
+    fi
+
+    case "$tok" in
+      -h|--help|-V|--version) has_help=1; break ;;
+      --manifest-path=*)
+        manifest="${tok#--manifest-path=}"
+        check_pkg_args+=("$tok")
+        i=$((i + 1)) ;;
+      --manifest-path)
+        [ $((i + 1)) -lt "$n" ] && manifest="${args[$((i + 1))]}"
+        check_pkg_args+=("$tok" "${args[$((i + 1))]:-}")
+        i=$((i + 2)) ;;
+      -p|--package|-F|--features)
+        check_pkg_args+=("$tok" "${args[$((i + 1))]:-}")
+        i=$((i + 2)) ;;
+      --target|--target-dir)
+        check_pkg_args+=("$tok" "${args[$((i + 1))]:-}")
+        split_common_args+=("$tok" "${args[$((i + 1))]:-}")
+        i=$((i + 2)) ;;
+      -j|--jobs)
+        split_common_args+=("$tok" "${args[$((i + 1))]:-}")
+        i=$((i + 2)) ;;
+      --jobs=*)
+        split_common_args+=("$tok")
+        i=$((i + 1)) ;;
+      --profile)
+        check_pkg_args+=("$tok" "${args[$((i + 1))]:-}")
+        split_test_args+=("$tok" "${args[$((i + 1))]:-}")
+        i=$((i + 2)) ;;
+      --profile=*)
+        check_pkg_args+=("$tok")
+        split_test_args+=("$tok")
+        i=$((i + 1)) ;;
+      --message-format|--artifact-dir|--exclude|--color|--config|-Z)
+        i=$((i + 2)) ;;
+      --message-format=*|--artifact-dir=*|--exclude=*|--color=*|--config=*|-j*)
+        i=$((i + 1)) ;;
+      --package=*|--features=*)
+        check_pkg_args+=("$tok")
+        i=$((i + 1)) ;;
+      --target=*|--target-dir=*)
+        check_pkg_args+=("$tok")
+        split_common_args+=("$tok")
+        i=$((i + 1)) ;;
+      --workspace|--all|--all-features|--no-default-features)
+        check_pkg_args+=("$tok")
+        i=$((i + 1)) ;;
+      --offline|--locked|--frozen)
+        check_pkg_args+=("$tok")
+        split_common_args+=("$tok")
+        i=$((i + 1)) ;;
+      --release)
+        has_release=1
+        check_pkg_args+=("$tok")
+        split_test_args+=("$tok")
+        i=$((i + 1)) ;;
+      --no-run|--no-fail-fast)
+        split_test_args+=("$tok")
+        i=$((i + 1)) ;;
+      --lib)
+        has_lib=1; has_explicit_target=1
+        check_target_args+=("$tok")
+        split_test_args+=("$tok")
+        i=$((i + 1)) ;;
+      --tests)
+        has_tests=1; has_explicit_target=1
+        check_target_args+=("$tok")
+        split_test_args+=("$tok")
+        i=$((i + 1)) ;;
+      --bins)
+        has_bins=1; has_explicit_target=1
+        check_target_args+=("$tok")
+        i=$((i + 1)) ;;
+      --all-targets)
+        has_all_targets=1; has_explicit_target=1
+        check_target_args+=("$tok")
+        split_test_args+=("$tok")
+        i=$((i + 1)) ;;
+      --test|--bin|--example|--bench)
+        has_explicit_target=1; has_named_target=1
+        check_target_args+=("$tok" "${args[$((i + 1))]:-}")
+        i=$((i + 2)) ;;
+      --test=*|--bin=*|--example=*|--bench=*)
+        has_explicit_target=1; has_named_target=1
+        check_target_args+=("$tok")
+        i=$((i + 1)) ;;
+      --examples|--benches)
+        has_explicit_target=1
+        check_target_args+=("$tok")
+        i=$((i + 1)) ;;
+      *)
+        if [ "$subcmd" = "test" ] && [ "${tok#-}" = "$tok" ]; then
+          has_filter=1
+          pre_filter_args+=("$tok")
+        fi
+        i=$((i + 1)) ;;
+    esac
+  done
+
+  if [ "$has_help" -eq 1 ]; then
+    exec "$real_cargo" "$@"
+  fi
+
+  case "$subcmd" in
+    test|clippy) ;;
+    nextest) [ "$sub_subcmd" = "run" ] || exec "$real_cargo" "$@" ;;
+    *) exec "$real_cargo" "$@" ;;
+  esac
+
+  if [ -z "$manifest" ]; then
+    manifest=$(fx_preflight_find_manifest "$workdir") || exec "$real_cargo" "$@"
+  elif [ "${manifest#/}" = "$manifest" ]; then
+    manifest="$workdir/$manifest"
+  fi
+  [ -f "$manifest" ] || exec "$real_cargo" "$@"
+  manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd)/$(basename "$manifest")"
+
+  export _FERRYX_IN_PREFLIGHT=1
+
+  if [ "${FERRYX_PREFLIGHT_SKIP_FMT:-0}" != "1" ] && [ "${FERRYX_PREFLIGHT_SKIP_FMT_MANIFEST:-}" != "$manifest" ]; then
+    local t0_fmt t1_fmt
+    t0_fmt=$(date +%s)
+    if ! fx_preflight_run_fmt "$real_cargo" "$manifest" "$toolchain"; then
+      exit 10
+    fi
+    t1_fmt=$(date +%s)
+    echo "preflight: rustfmt ok ($((t1_fmt - t0_fmt))s)" >&2
+  fi
+
+  local repo_root="" split_list="" rel="" abs=""
+  repo_root=$(git -C "$(dirname "$manifest")" rev-parse --show-toplevel 2>/dev/null || true)
+  if [ -n "$repo_root" ] && command -v fx_split_crates_list >/dev/null 2>&1; then
+    split_list=$(fx_split_crates_list "$repo_root") || exit 11
+  fi
+
+  local check_mode="${FERRYX_PREFLIGHT_CHECK:-auto}"
+  local run_check=1
+  case "$check_mode" in
+    never|0|off|false) run_check=0 ;;
+    always|1|on|true) run_check=1 ;;
+    auto|*) run_check=1 ;;
+  esac
+
+  if [ "$run_check" -eq 1 ]; then
+    local -a final_check_args=()
+    [ -n "$toolchain" ] && final_check_args+=("$toolchain")
+    final_check_args+=(check)
+    if [ ${#check_pkg_args[@]} -gt 0 ]; then
+      final_check_args+=(${check_pkg_args[@]+"${check_pkg_args[@]}"})
+    else
+      final_check_args+=(--manifest-path "$manifest")
+    fi
+    if [ "$has_explicit_target" -eq 0 ]; then
+      final_check_args+=(--tests)
+    else
+      if [ "$has_lib" -eq 1 ] && [ "$has_tests" -eq 0 ] && [ "$has_all_targets" -eq 0 ] && [ "$has_release" -eq 0 ]; then
+        final_check_args+=(--profile test)
+      elif [ "$has_bins" -eq 1 ] && [ "$has_tests" -eq 0 ] && [ "$has_all_targets" -eq 0 ] && [ "$has_release" -eq 0 ]; then
+        final_check_args+=(--profile test)
+      fi
+      final_check_args+=(${check_target_args[@]+"${check_target_args[@]}"})
+    fi
+
+    local t0_chk t1_chk chk_rc=0
+    t0_chk=$(date +%s)
+    "$real_cargo" "${final_check_args[@]}" || chk_rc=$?
+    t1_chk=$(date +%s)
+    if [ "$chk_rc" -ne 0 ]; then
+      echo "preflight: cargo check failed (exit 11; cargo exited $chk_rc) in $((t1_chk - t0_chk))s" >&2
+      exit 11
+    fi
+    echo "preflight: cargo check ok ($((t1_chk - t0_chk))s)" >&2
+
+    if [ -n "$repo_root" ] && [ -n "$split_list" ] && [ "$manifest" = "$repo_root/src-tauri/Cargo.toml" ]; then
+      while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        abs="$repo_root/$rel"
+        [ "$abs" = "$manifest" ] && continue
+        local -a split_args=()
+        [ -n "$toolchain" ] && split_args+=("$toolchain")
+        split_args+=(check --manifest-path "$abs" --tests)
+        [ ${#split_common_args[@]} -gt 0 ] && split_args+=(${split_common_args[@]+"${split_common_args[@]}"})
+        chk_rc=0
+        t0_chk=$(date +%s)
+        "$real_cargo" "${split_args[@]}" || chk_rc=$?
+        t1_chk=$(date +%s)
+        if [ "$chk_rc" -ne 0 ]; then
+          echo "preflight: cargo check failed (exit 11; split manifest $rel exited $chk_rc) in $((t1_chk - t0_chk))s" >&2
+          exit 11
+        fi
+        echo "preflight: cargo check ok ($rel, $((t1_chk - t0_chk))s)" >&2
+      done <<EOF
+$split_list
+EOF
+    fi
+  fi
+
+  unset _FERRYX_IN_PREFLIGHT
+  if [ "$subcmd" = "test" ] && [ "$has_named_target" -eq 0 ] && [ -n "$repo_root" ] && [ -n "$split_list" ] && [ "$manifest" = "$repo_root/src-tauri/Cargo.toml" ]; then
+    local test_rc=0 split_rc=0
+    "$real_cargo" "$@" || test_rc=$?
+    if [ "$test_rc" -ne 0 ]; then
+      exit "$test_rc"
+    fi
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      abs="$repo_root/$rel"
+      [ "$abs" = "$manifest" ] && continue
+      local -a split_run_args=()
+      [ -n "$toolchain" ] && split_run_args+=("$toolchain")
+      split_run_args+=(test --manifest-path "$abs")
+      [ ${#split_common_args[@]} -gt 0 ] && split_run_args+=(${split_common_args[@]+"${split_common_args[@]}"})
+      [ ${#split_test_args[@]} -gt 0 ] && split_run_args+=(${split_test_args[@]+"${split_test_args[@]}"})
+      [ ${#pre_filter_args[@]} -gt 0 ] && split_run_args+=(${pre_filter_args[@]+"${pre_filter_args[@]}"})
+      [ ${#test_bin_args[@]} -gt 0 ] && split_run_args+=(-- ${test_bin_args[@]+"${test_bin_args[@]}"})
+      split_rc=0
+      "$real_cargo" "${split_run_args[@]}" || split_rc=$?
+      if [ "$split_rc" -ne 0 ]; then
+        exit "$split_rc"
+      fi
+    done <<EOF
+$split_list
+EOF
+    exit 0
+  fi
+  exec "$real_cargo" "$@"
+}
+
+fx_preflight_early_fmt() {
+  local cmd="$1"
+  [ "${FERRYX_NO_PREFLIGHT:-0}" = "1" ] && return 0
+  [ "${FERRYX_PREFLIGHT:-1}" = "0" ] && return 0
+  printf '%s' "$cmd" | grep -Eq '(^|[^[:alnum:]_-])cargo([[:space:]]+\+[^[:space:]]+)?[[:space:]]+(test|clippy|nextest)\b' || return 0
+  local real_cargo manifest=""
+  real_cargo=$(fx_preflight_real_cargo "${FERRYX_PREFLIGHT_SHIM_DIR:-}")
+  [ -n "$real_cargo" ] || return 0
+
+  manifest=$(printf '%s\n' "$cmd" | sed -n -E 's/.*--manifest-path[=[:space:]]+([^[:space:]"'\'']+).*/\1/p' | head -n 1)
+  if [ -z "$manifest" ]; then
+    if [ -f "src-tauri/Cargo.toml" ]; then
+      manifest="$PWD/src-tauri/Cargo.toml"
+    else
+      manifest=$(fx_preflight_find_manifest "$PWD" 2>/dev/null || true)
+    fi
+  elif [ "${manifest#/}" = "$manifest" ]; then
+    manifest="$PWD/$manifest"
+  fi
+  [ -n "$manifest" ] && [ -f "$manifest" ] || return 0
+  manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd)/$(basename "$manifest")"
+  local t0 t1
+  t0=$(date +%s)
+  fx_preflight_run_fmt "$real_cargo" "$manifest" || return 10
+  t1=$(date +%s)
+  echo "preflight: early rustfmt ok ($((t1 - t0))s)" >&2
+  export FERRYX_PREFLIGHT_SKIP_FMT_MANIFEST="$manifest"
+  return 0
+}
+
+fx_preflight_install_shim() {
+  [ "${FERRYX_NO_PREFLIGHT:-0}" = "1" ] && return 0
+  [ "${FERRYX_PREFLIGHT:-1}" = "0" ] && return 0
+  local shim_dir lib_file
+  shim_dir=$(mktemp -d 2>/dev/null || mktemp -d -t fx-preflight) || return 1
+  lib_file="$shim_dir/gate-preflight.sh"
+  local -a fns=(
+    fx_preflight_real_cargo
+    fx_preflight_find_manifest
+    fx_preflight_changed_rs
+    fx_preflight_changed_manifests
+    fx_preflight_check_one_fmt
+    fx_preflight_run_fmt
+    fx_preflight_cargo_wrapper
+  )
+  if command -v fx_split_crates_list >/dev/null 2>&1; then
+    fns+=(fx_split_crates_list)
+  fi
+  declare -f "${fns[@]}" > "$lib_file"
+  cat > "$shim_dir/cargo" <<SHIM
+#!/usr/bin/env bash
+set -uo pipefail
+export FERRYX_PREFLIGHT_SHIM_DIR='$shim_dir'
+. '$lib_file'
+fx_preflight_cargo_wrapper "\$@"
+SHIM
+  chmod +x "$shim_dir/cargo"
+  export FERRYX_PREFLIGHT_SHIM_DIR="$shim_dir"
+  export PATH="$shim_dir:$PATH"
+}
+
+fx_preflight_cleanup_shim() {
+  [ -n "${FERRYX_PREFLIGHT_SHIM_DIR:-}" ] || return 0
+  rm -rf -- "$FERRYX_PREFLIGHT_SHIM_DIR" 2>/dev/null || true
+  unset FERRYX_PREFLIGHT_SHIM_DIR
+}
