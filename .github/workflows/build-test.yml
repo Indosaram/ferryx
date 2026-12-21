@@ -530,6 +530,11 @@ jobs:
           meson --version
           ninja --version
 
+      # rust-cache keeps <workspace>/target and the cargo registry. The Windows leg builds in C:\t
+      # (CARGO_TARGET_DIR above), which this step does not cache: its target builds cold on every
+      # run on purpose, with compiled crates still served by sccache below. Caching C:\t whole
+      # through cache-directories would store the uncleaned target, several GB per run, against
+      # the repository's 10 GB Actions cache.
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@v2
         with:

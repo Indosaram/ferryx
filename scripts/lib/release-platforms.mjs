@@ -393,6 +393,9 @@ $root = "${hostConfig.root}"
 $driveLetter = $root.Substring(0, 1)
 $drive = Get-PSDrive -Name $driveLetter -ErrorAction SilentlyContinue
 $freeBytes = if ($drive) { $drive.Free } else { 0 }
+# The cargo target lives on the system drive (%SystemDrive%/fxt/<hash>), not under the root.
+$systemDrive = Get-PSDrive -Name $env:SystemDrive.Substring(0, 1) -ErrorAction SilentlyContinue
+$systemFreeBytes = if ($systemDrive) { $systemDrive.Free } else { 0 }
 
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 
@@ -433,6 +436,7 @@ foreach ($r in $sdkRoots) {
 $probe = [PSCustomObject]@{
     arch = $arch
     freeBytes = $freeBytes
+    systemFreeBytes = $systemFreeBytes
     tools = [PSCustomObject]@{
         bun = $bunV
         zig = $zigV
@@ -470,11 +474,17 @@ Write-Output "---PROBE_END---"
 
     // Disk check
     const freeBytes = Number(data.freeBytes);
-    const ok = freeBytes >= hostConfig.minFreeBytes;
-    disk = { requiredBytes: hostConfig.minFreeBytes, availableBytes: freeBytes, ok };
-    if (!ok) {
+    const systemFreeBytes = Number(data.systemFreeBytes);
+    const ok = freeBytes >= hostConfig.minFreeBytes && systemFreeBytes >= hostConfig.minFreeBytes;
+    disk = { requiredBytes: hostConfig.minFreeBytes, availableBytes: freeBytes, systemAvailableBytes: systemFreeBytes, ok };
+    if (!(freeBytes >= hostConfig.minFreeBytes)) {
       failures.push(
         `Insufficient disk space on maho-win: required ${hostConfig.minFreeBytes} bytes, available ${freeBytes} bytes`,
+      );
+    }
+    if (!(systemFreeBytes >= hostConfig.minFreeBytes)) {
+      failures.push(
+        `Insufficient disk space on the maho-win system drive, which holds the cargo target: required ${hostConfig.minFreeBytes} bytes, available ${systemFreeBytes} bytes`,
       );
     }
 
@@ -1402,10 +1412,10 @@ Write-Output '---BUILD_RESULT---'
 Write-Output ($versions | ConvertTo-Json -Compress)
 } finally {
   if ($cargoTargetLock) { $cargoTargetLock.Dispose() }
-${hostConfig.root ? "" : "  Remove-Item -LiteralPath $cargoTarget -Recurse -Force -ErrorAction SilentlyContinue\n"}  if ($signingSecretFile) { Remove-Item -LiteralPath $signingSecretFile -Force -ErrorAction SilentlyContinue }
+  if ($signingSecretFile) { Remove-Item -LiteralPath $signingSecretFile -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
-}
+${hostConfig.root ? "" : "  if ($cargoTarget) { Remove-Item -LiteralPath $cargoTarget -Recurse -Force -ErrorAction SilentlyContinue }\n"}}
 `;
 }
 

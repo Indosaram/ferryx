@@ -91,6 +91,24 @@ test("createWindowsBuildScript: reads signing secret from a remote file", () => 
   assert.doesNotMatch(script, /TAURI_SIGNING_PRIVATE_KEY\s*=\s*['\"]/);
 });
 
+test("createWindowsBuildScript: without a root the signing secret goes first, then a target that exists", () => {
+  const script = createWindowsBuildScript({
+    workspaceDir: "C:/Users/sook/ferryx-releases/test",
+    plan: { tag: "v2026.09.20.7", msixVersion: "2026.920.7.0", channels: { nsisMigration: true } },
+    hostConfig: {},
+    signingSecretFile: "tauri-signing-secret.json",
+  });
+  const finallyAt = script.indexOf("} finally {\n  if ($cargoTargetLock)");
+  assert.ok(finallyAt > 0, "the build script ends in its cleanup block");
+  const cleanup = script.slice(finallyAt);
+  const secret = cleanup.indexOf("Remove-Item -LiteralPath $signingSecretFile");
+  const env = cleanup.indexOf("Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD");
+  const target = cleanup.indexOf("if ($cargoTarget) { Remove-Item -LiteralPath $cargoTarget -Recurse");
+  assert.ok(secret > 0 && env > secret, "secret file and signing env are cleared");
+  assert.ok(target > env, "the cargo target is removed only after the secrets, and only when it was set");
+  assert.doesNotMatch(cleanup, /^\s*Remove-Item -LiteralPath \$cargoTarget/m);
+});
+
 test("probeMacbook: correctly inspects disk budget and detects insufficiency", async () => {
   const hostConfig = {
     platform: "darwin",

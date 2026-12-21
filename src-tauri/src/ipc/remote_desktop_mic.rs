@@ -4,12 +4,15 @@
 //! Capture runs only while the host negotiated `MIC_UPLINK`, its latest `MicStatus` grants the
 //! microphone with a ready virtual microphone, and the viewer turned the microphone on. Otherwise
 //! no input stream is open. Frames are cleaned, encoded and sent on the capture worker thread, never
-//! on the session's receive loop, and the device is opened on its own short-lived thread because the
-//! macOS permission prompt blocks the caller until it is answered.
+//! on the session's receive loop. The device is opened on its own short-lived thread because the
+//! macOS permission prompt blocks the caller until it is answered, and closed on another because
+//! stopping a stream joins its capture thread; frames stop the moment the microphone is not
+//! wanted, before either finishes.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ferryx_rd_app::{ClientSession, SessionError};
@@ -18,7 +21,7 @@ use ferryx_rd_render::{
     AudioError, AudioInputEvent, AudioQueue, CpalAudioInput, VoiceProcessor, MIC_FRAME_SAMPLES,
 };
 use ferryx_rd_voice::VoiceEncoder;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
 
 /// How long a failed or unplugged device waits before the next open attempt.
@@ -134,30 +137,87 @@ impl MicInput for CpalAudioInput {
     }
 }
 
+/// Echo cancellation for one capture frame, in place. An error means the frame must not be sent.
+trait NearEndProcessor: Send {
+    fn clean(
+        &mut self,
+        frame: &mut [f32; MIC_FRAME_SAMPLES],
+        capture_latency: Option<Duration>,
+    ) -> Result<(), AudioError>;
+}
+
+impl NearEndProcessor for VoiceProcessor {
+    fn clean(
+        &mut self,
+        frame: &mut [f32; MIC_FRAME_SAMPLES],
+        capture_latency: Option<Duration>,
+    ) -> Result<(), AudioError> {
+        self.set_capture_latency(capture_latency);
+        self.process(frame)
+    }
+}
+
+/// Whether one capture may still send. Each frame holds it until the frame is sent, so closing it
+/// waits out a frame in progress and every later frame is dropped before it is processed: nothing
+/// leaves once the microphone stops being wanted, even while its device is still opening or
+/// closing.
+struct MicGate(Mutex<bool>);
+
+impl MicGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(true)))
+    }
+
+    fn enter(&self) -> Option<MutexGuard<'_, bool>> {
+        let open = self.0.lock();
+        if *open {
+            Some(open)
+        } else {
+            None
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        *self.0.lock()
+    }
+
+    fn close(&self) {
+        *self.0.lock() = false;
+    }
+}
+
 /// The capture thread's pipeline: echo cancellation, level meter, Opus, send.
 struct MicChain {
     transport: Arc<dyn MicTransport>,
-    processor: VoiceProcessor,
+    processor: Box<dyn NearEndProcessor>,
     encoder: Arc<Mutex<VoiceEncoder>>,
     epoch: Instant,
     capture_latency_us: Arc<AtomicU32>,
     level: Arc<AtomicU32>,
     level_energy: f64,
     level_frames: u32,
+    gate: Arc<MicGate>,
 }
 
 impl MicChain {
     fn frame(&mut self, pcm: &[f32; MIC_FRAME_SAMPLES]) {
+        let gate = Arc::clone(&self.gate);
+        let Some(_open) = gate.enter() else {
+            return;
+        };
         let latency =
             Duration::from_micros(u64::from(self.capture_latency_us.load(Ordering::Relaxed)));
         let captured_at = Instant::now().checked_sub(latency).unwrap_or(self.epoch);
         self.meter(pcm);
         let mut frame = *pcm;
-        self.processor
-            .set_capture_latency((!latency.is_zero()).then_some(latency));
-        if let Err(error) = self.processor.process(&mut frame) {
-            // An unprocessed frame could carry the host's own audio back to it.
+        if let Err(error) = self
+            .processor
+            .clean(&mut frame, (!latency.is_zero()).then_some(latency))
+        {
+            // An unprocessed frame could carry the host's own audio back to it, so the tick is
+            // lost instead.
             tracing::debug!(%error, "microphone frame dropped: voice processing failed");
+            self.encoder.lock().skip_tick();
             return;
         }
         let tick = match self.encoder.lock().encode_10ms(&frame) {
@@ -234,10 +294,22 @@ struct OpenJob {
     device: Option<String>,
     capture_latency_us: Arc<AtomicU32>,
     level: Arc<AtomicU32>,
+    gate: Arc<MicGate>,
 }
 
 impl OpenJob {
-    fn run(self) -> Result<Capture, OpenFailure> {
+    /// `None` when the microphone stopped being wanted while it opened: whatever was opened is
+    /// closed here, on the opening thread.
+    fn run(self) -> Option<Result<Capture, OpenFailure>> {
+        let gate = Arc::clone(&self.gate);
+        if !gate.is_open() {
+            return None;
+        }
+        let result = self.open();
+        gate.is_open().then_some(result)
+    }
+
+    fn open(self) -> Result<Capture, OpenFailure> {
         let processor = VoiceProcessor::new(&self.playback)?;
         let epoch = self.transport.clock_epoch().map_err(|error| OpenFailure {
             reason: MicUnavailable::DeviceError,
@@ -245,13 +317,14 @@ impl OpenJob {
         })?;
         let mut chain = MicChain {
             transport: self.transport,
-            processor,
+            processor: Box::new(processor),
             encoder: self.encoder,
             epoch,
             capture_latency_us: self.capture_latency_us,
             level: self.level,
             level_energy: 0.0,
             level_frames: 0,
+            gate: self.gate,
         };
         let (events_tx, events) = mpsc::sync_channel(INPUT_EVENT_CAPACITY);
         let input = self.source.open(
@@ -277,6 +350,10 @@ pub struct RdMicUplink {
     device: Option<String>,
     capture: Option<Capture>,
     opening: Option<Receiver<Result<Capture, OpenFailure>>>,
+    /// The gate of the capture or open in flight; closed the moment the microphone is not wanted.
+    gate: Option<Arc<MicGate>>,
+    /// Threads stopping captures the uplink let go of.
+    closing: Vec<JoinHandle<()>>,
     failure: Option<MicUnavailable>,
     retry_at: Option<Instant>,
     capture_latency_us: Arc<AtomicU32>,
@@ -303,6 +380,8 @@ impl RdMicUplink {
             device: None,
             capture: None,
             opening: None,
+            gate: None,
+            closing: Vec::new(),
             failure: None,
             retry_at: None,
             capture_latency_us: Arc::new(AtomicU32::new(0)),
@@ -371,6 +450,7 @@ impl RdMicUplink {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.opening = None;
+                    self.gate = None;
                     self.fail(MicUnavailable::DeviceError, now);
                 }
             }
@@ -467,6 +547,7 @@ impl RdMicUplink {
     }
 
     fn start_open(&mut self, now: Instant) {
+        let gate = MicGate::new();
         let job = OpenJob {
             transport: Arc::clone(&self.transport),
             source: Arc::clone(&self.source),
@@ -475,16 +556,22 @@ impl RdMicUplink {
             device: self.device.clone(),
             capture_latency_us: Arc::clone(&self.capture_latency_us),
             level: Arc::clone(&self.level),
+            gate: Arc::clone(&gate),
         };
         let (done, opening) = mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new()
             .name("ferryx-rd-mic-open".to_owned())
             .spawn(move || {
-                // The uplink may be gone; a capture nobody receives is dropped here.
-                let _ = done.send(job.run());
+                if let Some(result) = job.run() {
+                    // The uplink may be gone; a capture nobody receives is dropped here.
+                    let _ = done.send(result);
+                }
             });
         match spawned {
-            Ok(_) => self.opening = Some(opening),
+            Ok(_) => {
+                self.opening = Some(opening);
+                self.gate = Some(gate);
+            }
             Err(error) => {
                 tracing::warn!(%error, "remote desktop microphone open thread failed");
                 self.fail(MicUnavailable::DeviceError, now);
@@ -497,14 +584,10 @@ impl RdMicUplink {
             Ok(capture) => {
                 self.failure = None;
                 self.retry_at = None;
-                if self.wanted() {
-                    self.capture = Some(capture);
-                } else {
-                    drop(capture);
-                    self.encoder.lock().mark_gap();
-                }
+                self.capture = Some(capture);
             }
             Err(failure) => {
+                self.gate = None;
                 tracing::warn!(message = %failure.message, "remote desktop microphone unavailable");
                 self.fail(failure.reason, now);
             }
@@ -516,19 +599,46 @@ impl RdMicUplink {
         self.retry_at = Some(now + DEVICE_RETRY);
     }
 
+    /// Stops the capture and any open in flight. Frames stop at once; the streams close on a
+    /// thread of their own.
     fn close_capture(&mut self) {
-        if let Some(capture) = self.capture.take() {
-            // Dropping the input stops the device and joins the capture thread, so the
-            // encoder is free again before the gap is marked.
-            drop(capture);
+        if let Some(gate) = self.gate.take() {
+            // Waits out a frame in progress, so the encoder is free before the gap is marked.
+            gate.close();
             self.encoder.lock().mark_gap();
+        }
+        let opening = self.opening.take();
+        let capture = self.capture.take();
+        if opening.is_some() || capture.is_some() {
+            self.retire(opening, capture);
         }
         self.capture_latency_us.store(0, Ordering::Relaxed);
         self.level.store(f32::NAN.to_bits(), Ordering::Relaxed);
         self.latency_us = None;
     }
 
-    /// Waits for an open in flight, so tests observe its result without polling.
+    /// Stopping a stream joins its capture thread, which can take a while, so it never runs on
+    /// the viewer's receive loop. An open still in flight sees its closed gate and closes what it
+    /// opened itself.
+    fn retire(
+        &mut self,
+        opening: Option<Receiver<Result<Capture, OpenFailure>>>,
+        capture: Option<Capture>,
+    ) {
+        self.closing.retain(|closer| !closer.is_finished());
+        let closed = std::thread::Builder::new()
+            .name("ferryx-rd-mic-close".to_owned())
+            .spawn(move || drop((opening, capture)));
+        match closed {
+            Ok(closer) => self.closing.push(closer),
+            Err(error) => {
+                tracing::warn!(%error, "remote desktop microphone closed on the caller's thread");
+            }
+        }
+    }
+
+    /// Waits for an open in flight and for every close, so tests observe their results without
+    /// polling.
     #[cfg(test)]
     fn settle(&mut self, now: Instant) {
         if let Some(opening) = self.opening.take() {
@@ -537,6 +647,15 @@ impl RdMicUplink {
                 .unwrap_or_else(|_| panic!("microphone open did not finish"));
             self.apply_open(result, now);
         }
+        for closer in self.closing.drain(..) {
+            closer.join().expect("microphone close panicked");
+        }
+    }
+}
+
+impl Drop for RdMicUplink {
+    fn drop(&mut self) {
+        self.close_capture();
     }
 }
 
@@ -594,6 +713,10 @@ mod tests {
         events: Mutex<Option<SyncSender<AudioInputEvent>>>,
         opens: AtomicUsize,
         deny_permission: std::sync::atomic::AtomicBool,
+        /// Set by `hold_next_open`: (stream started, release the open).
+        hold: Mutex<Option<(SyncSender<()>, Receiver<()>)>>,
+        /// Set by `watch_close`: told whenever a capture stream closes.
+        closed: Mutex<Option<SyncSender<()>>>,
     }
 
     /// A microphone driven by the test: frames are delivered synchronously by `push`.
@@ -606,6 +729,10 @@ mod tests {
         fn drop(&mut self) {
             self.0.sink.lock().take();
             self.0.events.lock().take();
+            if let Some(closed) = self.0.closed.lock().as_ref() {
+                // The test may have stopped listening.
+                closed.try_send(()).ok();
+            }
         }
     }
 
@@ -628,11 +755,34 @@ mod tests {
             }
             *self.0.sink.lock() = Some(sink);
             *self.0.events.lock() = Some(events);
-            Ok(Box::new(FakeInput(Arc::clone(&self.0))))
+            let input = Box::new(FakeInput(Arc::clone(&self.0)));
+            let hold = self.0.hold.lock().take();
+            if let Some((started, release)) = hold {
+                // Like a device whose stream already runs while the open has not returned yet.
+                started.send(()).expect("the test waits for the stream");
+                release.recv().expect("the test releases the open");
+            }
+            Ok(input)
         }
     }
 
     impl FakeMic {
+        /// Makes the next open start its stream, report it, and then wait for the returned release
+        /// before it returns.
+        fn hold_next_open(&self) -> (Receiver<()>, SyncSender<()>) {
+            let (started_tx, started) = mpsc::sync_channel(1);
+            let (release, release_rx) = mpsc::sync_channel(1);
+            *self.0.hold.lock() = Some((started_tx, release_rx));
+            (started, release)
+        }
+
+        /// Reports every capture stream that closes from now on.
+        fn watch_close(&self) -> Receiver<()> {
+            let (closed_tx, closed) = mpsc::sync_channel(4);
+            *self.0.closed.lock() = Some(closed_tx);
+            closed
+        }
+
         fn opens(&self) -> usize {
             self.0.opens.load(Ordering::SeqCst)
         }
@@ -799,6 +949,10 @@ mod tests {
         assert!(sent > 0);
         uplink.set_enabled(false);
         assert_eq!(host.states(), vec![true, false]);
+        // The stream may still be closing; its frames are already held back.
+        mic.push(20, 20, speech);
+        assert_eq!(host.frames().len(), sent);
+        uplink.settle(Instant::now());
         assert!(
             !mic.is_open(),
             "the capture stream closes when the microphone is off"
@@ -808,6 +962,117 @@ mod tests {
         let state = uplink.state();
         assert!(!state.enabled);
         assert_eq!(state.level_db, None);
+    }
+
+    /// Starts the microphone, then runs `stop` while the device open is still in flight but its
+    /// stream already delivers frames. Not one frame may leave after `stop`, and the late capture
+    /// must close.
+    fn stop_during_an_open(stop: impl FnOnce(&mut Option<RdMicUplink>)) {
+        let (uplink, host, mic) = uplink(true);
+        let (started, release) = mic.hold_next_open();
+        let closed = mic.watch_close();
+        let mut uplink = Some(uplink);
+        let live = uplink.as_mut().unwrap();
+        live.set_enabled(true);
+        live.on_status(granted(MicSinkState::Ready));
+        started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the open started the stream");
+        assert!(mic.push(0, 30, speech));
+        let before = host.frames().len();
+        assert!(before > 0, "frames flow while the microphone is wanted");
+
+        stop(&mut uplink);
+        assert!(mic.push(30, 50, speech), "the stream still runs");
+        assert_eq!(
+            host.frames().len(),
+            before,
+            "a frame left after the microphone stopped"
+        );
+
+        release.send(()).unwrap();
+        closed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the late capture closes");
+        assert!(!mic.is_open());
+        if let Some(uplink) = uplink.as_mut() {
+            uplink.poll(Instant::now());
+            assert!(!mic.is_open(), "the late capture is not adopted");
+        }
+        assert_eq!(mic.opens(), 1);
+        assert_eq!(host.frames().len(), before);
+    }
+
+    #[test]
+    fn remote_desktop_mic_disable_during_an_open_sends_nothing() {
+        stop_during_an_open(|uplink| uplink.as_mut().unwrap().set_enabled(false));
+    }
+
+    #[test]
+    fn remote_desktop_mic_revoke_during_an_open_sends_nothing() {
+        stop_during_an_open(|uplink| {
+            uplink.as_mut().unwrap().on_status(MicStatus {
+                granted: false,
+                sink: MicSinkState::Ready,
+                active_guests: 0,
+            })
+        });
+    }
+
+    #[test]
+    fn remote_desktop_mic_session_end_during_an_open_sends_nothing() {
+        stop_during_an_open(|uplink| drop(uplink.take()));
+    }
+
+    /// Rejects the frame of one tick, as a failing echo canceller would.
+    struct RejectTick {
+        tick: usize,
+        rejected: usize,
+    }
+
+    impl NearEndProcessor for RejectTick {
+        fn clean(
+            &mut self,
+            _frame: &mut [f32; MIC_FRAME_SAMPLES],
+            _capture_latency: Option<Duration>,
+        ) -> Result<(), AudioError> {
+            let tick = self.tick;
+            self.tick += 1;
+            if tick == self.rejected {
+                Err(AudioError::Device("echo canceller failed".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn remote_desktop_mic_counts_a_rejected_tick_and_sends_none_of_it() {
+        let host = LoopbackHost::new();
+        let mut chain = MicChain {
+            transport: Arc::clone(&host) as Arc<dyn MicTransport>,
+            processor: Box::new(RejectTick {
+                tick: 0,
+                rejected: 5,
+            }),
+            encoder: Arc::new(Mutex::new(VoiceEncoder::new().unwrap())),
+            epoch: host.epoch,
+            capture_latency_us: Arc::new(AtomicU32::new(0)),
+            level: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
+            level_energy: 0.0,
+            level_frames: 0,
+            gate: MicGate::new(),
+        };
+        for tick in 0..12 {
+            chain.frame(&tone(tick));
+        }
+        let frames = host.frames();
+        let seqs: Vec<u32> = frames.iter().map(|frame| frame.frame_seq).collect();
+        assert_eq!(seqs, [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            frames[5].flags, MIC_FLAG_TALKSPURT_START,
+            "the tick after the lost one starts a talkspurt"
+        );
     }
 
     #[test]
@@ -849,6 +1114,7 @@ mod tests {
         mic.unplug();
         uplink.poll(now);
         assert_eq!(uplink.state().reason, Some(MicUnavailable::DeviceError));
+        uplink.settle(now);
         assert!(!mic.is_open());
         uplink.poll(now + DEVICE_RETRY / 2);
         uplink.settle(now);
@@ -911,6 +1177,7 @@ mod tests {
         assert_eq!(uplink.state().latency_ms, Some(35.0));
 
         uplink.reset_link(false);
+        uplink.settle(now);
         assert!(!mic.is_open(), "no capture while the link is down");
         assert_eq!(uplink.state().reason, Some(MicUnavailable::PeerUnsupported));
         assert_eq!(uplink.state().latency_ms, None);
