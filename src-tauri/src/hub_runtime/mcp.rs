@@ -27,11 +27,25 @@ pub(super) async fn ask_daemon_role() -> Option<Value> {
     }
 }
 
-/// Whether this machine runs a supervisor lease client: its persisted lease state exists.
+/// Whether this machine runs a supervisor lease client for its hosted bot: its persisted lease
+/// state exists. Fails closed when `supervisors.json` cannot be read or the machine is unhosted.
 pub(super) fn mcp_lease_configured() -> bool {
-    crate::daemon::supervisor_lease_client::lease_file_path()
-        .and_then(|path| crate::daemon::supervisor_lease_client::read_persisted(&path))
-        .is_some()
+    let home = ferryx_hub::hub_env::home_dir();
+    let remote_dir = crate::remote::auth::canonical_remote_dir();
+    mcp_lease_configured_for(home.as_deref(), remote_dir.as_deref())
+}
+
+pub(super) fn mcp_lease_configured_for(
+    home: Option<&std::path::Path>,
+    remote_dir: Option<&std::path::Path>,
+) -> bool {
+    match read_hosted_bot_in(home) {
+        HostedBot::Bot(bot) => remote_dir
+            .map(|dir| dir.join(crate::daemon::supervisor_lease_client::lease_file_name(&bot)))
+            .and_then(|path| crate::daemon::supervisor_lease_client::read_persisted(&path))
+            .is_some(),
+        HostedBot::Unhosted | HostedBot::Unreadable(_) => true,
+    }
 }
 
 /// The refusal `ferryx-cli mcp` answers supervisor state with, from the daemon's `answer`.

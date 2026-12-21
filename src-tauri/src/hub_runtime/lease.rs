@@ -212,25 +212,35 @@ pub(crate) fn hosted_bot() -> ferryx_hub::supervisor_home::SupervisorId {
         .unwrap_or_default()
 }
 
+/// Reads the hosted bot from `<home>/.ferryx/supervisors.json` (blocking file I/O). No home
+/// directory hosts `default`, as a missing file does.
+pub(crate) fn read_hosted_bot_in(home: Option<&std::path::Path>) -> HostedBot {
+    let read = match home {
+        None => Ok(ferryx_hub::supervisor_home::MachineSupervisors::default()),
+        Some(home) => ferryx_hub::supervisor_home::load_supervisors_in(home),
+    };
+    match read {
+        Ok(settings) => match settings.hosted_bot {
+            Some(bot) => HostedBot::Bot(bot),
+            None => HostedBot::Unhosted,
+        },
+        Err(error) => {
+            tracing::warn!(%error, "the hosted supervisor bot is unknown; no lease is followed");
+            HostedBot::Unreadable(error.code())
+        }
+    }
+}
+
 /// Reads the hosted bot from `<home>/.ferryx/supervisors.json` (blocking file I/O on a
 /// blocking thread). No home directory hosts `default`, as a missing file does.
 pub(crate) async fn read_hosted_bot() -> HostedBot {
     let read = crate::ipc::run_blocking(|| {
-        Ok(match ferryx_hub::hub_env::home_dir() {
-            None => Ok(ferryx_hub::supervisor_home::MachineSupervisors::default()),
-            Some(home) => ferryx_hub::supervisor_home::load_supervisors_in(&home),
-        })
+        let home = ferryx_hub::hub_env::home_dir();
+        Ok(read_hosted_bot_in(home.as_deref()))
     })
     .await;
     let hosted = match read {
-        Ok(Ok(settings)) => match settings.hosted_bot {
-            Some(bot) => HostedBot::Bot(bot),
-            None => HostedBot::Unhosted,
-        },
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "the hosted supervisor bot is unknown; no lease is followed");
-            HostedBot::Unreadable(error.code())
-        }
+        Ok(hosted) => hosted,
         Err(error) => {
             tracing::warn!(%error, "the hosted supervisor bot was not read; no lease is followed");
             HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE")

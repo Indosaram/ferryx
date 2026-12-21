@@ -1374,3 +1374,106 @@ async fn losing_the_lease_aborts_the_generation_and_regaining_runs_it_again() {
     );
     follower.abort();
 }
+
+#[test]
+fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
+    use crate::daemon::supervisor_lease_client::{write_persisted, LEASE_FILE};
+    use crate::daemon::supervisor_lease_role::{LastRole, PersistedLease};
+    use ferryx_hub::supervisor_home::{
+        save_supervisors_in, supervisors_file_in, MachineSupervisors, SupervisorId,
+    };
+
+    let lease = PersistedLease {
+        last_role: LastRole::Holder,
+        last_fence: 2,
+        account_machine_count: Some(2),
+        holder_machine_id: Some("mach-a".into()),
+        lease_capable: true,
+    };
+
+    // Host running only `work` with only `work`'s lease file.
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let work = SupervisorId::parse("work").unwrap();
+    save_supervisors_in(
+        home.path(),
+        &MachineSupervisors {
+            hosted_bot: Some(work.clone()),
+            memory_sync_group: None,
+        },
+    )
+    .unwrap();
+    let work_path = remote.path().join("supervisor-lease-work.json");
+    assert!(!mcp_lease_configured_for(
+        Some(home.path()),
+        Some(remote.path())
+    ));
+    write_persisted(&work_path, &lease).unwrap();
+    assert!(mcp_lease_configured_for(
+        Some(home.path()),
+        Some(remote.path())
+    ));
+    assert_eq!(
+        hosted_lease_file_for_cli(Some(home.path()), Some(remote.path())).unwrap(),
+        work_path
+    );
+
+    // A default lease file alone does not configure MCP for a host running only `work`.
+    let remote_default_only = tempfile::tempdir().unwrap();
+    write_persisted(&remote_default_only.path().join(LEASE_FILE), &lease).unwrap();
+    assert!(!mcp_lease_configured_for(
+        Some(home.path()),
+        Some(remote_default_only.path())
+    ));
+    assert_eq!(
+        hosted_lease_file_for_cli(Some(home.path()), Some(remote_default_only.path())).unwrap(),
+        remote_default_only.path().join("supervisor-lease-work.json")
+    );
+
+    // Missing supervisors.json keeps default behaviour.
+    let default_home = tempfile::tempdir().unwrap();
+    assert!(mcp_lease_configured_for(
+        Some(default_home.path()),
+        Some(remote_default_only.path())
+    ));
+    assert_eq!(
+        hosted_lease_file_for_cli(Some(default_home.path()), Some(remote_default_only.path()))
+            .unwrap(),
+        remote_default_only.path().join(LEASE_FILE)
+    );
+
+    // Unhosted machine fails closed for MCP and refuses latch reset.
+    let unhosted_home = tempfile::tempdir().unwrap();
+    save_supervisors_in(
+        unhosted_home.path(),
+        &MachineSupervisors {
+            hosted_bot: None,
+            memory_sync_group: None,
+        },
+    )
+    .unwrap();
+    assert!(mcp_lease_configured_for(
+        Some(unhosted_home.path()),
+        Some(remote.path())
+    ));
+    assert!(hosted_lease_file_for_cli(Some(unhosted_home.path()), Some(remote.path())).is_err());
+
+    // Corrupt and unreadable (directory) supervisors.json both fail closed.
+    let corrupt_home = tempfile::tempdir().unwrap();
+    let corrupt_path = supervisors_file_in(corrupt_home.path());
+    std::fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+    std::fs::write(&corrupt_path, "{not json").unwrap();
+    assert!(mcp_lease_configured_for(
+        Some(corrupt_home.path()),
+        Some(remote.path())
+    ));
+    assert!(hosted_lease_file_for_cli(Some(corrupt_home.path()), Some(remote.path())).is_err());
+
+    let dir_home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(supervisors_file_in(dir_home.path())).unwrap();
+    assert!(mcp_lease_configured_for(
+        Some(dir_home.path()),
+        Some(remote.path())
+    ));
+    assert!(hosted_lease_file_for_cli(Some(dir_home.path()), Some(remote.path())).is_err());
+}
