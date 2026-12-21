@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::guests::{self, GuestCommand, GuestRegistry, GuestSession, PendingRequest};
+use crate::mic_hub::{MicGuest, MicMixerHub};
 use ferryx_rd_net::{
     BootstrapLockout, DatagramCipher, Direction, PskIdentity, TlsPskError, TlsPskServer,
     BOOTSTRAP_IDENTITY, PAIRING_IDENTITY_PREFIX,
@@ -589,6 +590,9 @@ pub struct HostConfig {
     pub output_name: Option<String>,
     pub allow_input: Arc<AtomicBool>,
     pub allow_clipboard: Arc<AtomicBool>,
+    /// Whether guests may talk into this host's virtual microphone. Off by
+    /// default; separate from `GuestPermissions::audio`, which governs playback.
+    pub allow_microphone: Arc<AtomicBool>,
     /// Maximum UDP payload (before the encrypted envelope) this host may emit.
     /// Every sender chunk, fragment and pacing figure derives from it.
     /// Standalone LAN/Tailscale defaults to [`DEFAULT_MAX_UDP_PAYLOAD_BYTES`];
@@ -635,6 +639,7 @@ impl HostConfig {
             consent_sender: None,
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         })
     }
@@ -681,6 +686,7 @@ impl HostConfig {
             consent_sender: None,
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         })
     }
@@ -755,6 +761,7 @@ impl HostConfig {
             consent_sender: None,
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         })
     }
@@ -779,7 +786,10 @@ impl SessionState {
             Self::Authenticated => {
                 matches!(
                     packet_type,
-                    PacketType::InputEvent | PacketType::InputBatch | PacketType::Control
+                    PacketType::InputEvent
+                        | PacketType::InputBatch
+                        | PacketType::Control
+                        | PacketType::MicFrame
                 )
             }
             Self::Closed => false,
@@ -3756,6 +3766,9 @@ struct StreamRestart {
 
 #[path = "direct_path.rs"]
 mod direct_path;
+#[cfg(test)]
+#[path = "mic_session_tests.rs"]
+mod mic_session_tests;
 #[path = "transport_recovery.rs"]
 mod transport_recovery;
 #[cfg(test)]
@@ -3793,6 +3806,7 @@ pub struct HostServer {
     #[cfg(all(test, target_os = "linux"))]
     prepared_admission_input: Mutex<Option<LinuxInputInjector>>,
     display_modes: Arc<DisplayModeRegistry>,
+    mic_hub: Arc<MicMixerHub>,
 }
 
 #[cfg(test)]
@@ -3860,11 +3874,15 @@ fn host_guest_capabilities() -> Capabilities {
     capabilities
 }
 
-/// Whether this host advertises `Capabilities::MIC_UPLINK`. Stays off until the
-/// host can receive and play `MicFrame`s.
+/// Whether this host advertises `Capabilities::MIC_UPLINK`: every host can
+/// receive `MicFrame`s; `MicStatus` tells the guest whether its virtual
+/// microphone is installed.
 pub fn mic_uplink_advertised() -> bool {
-    false
+    true
 }
+
+/// How often an active guest gets `MicStats`.
+const MIC_STATS_INTERVAL: Duration = Duration::from_secs(1);
 
 fn send_session_end(
     stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
@@ -3914,6 +3932,16 @@ impl HostServer {
 
     pub fn sessions(&self) -> Vec<GuestSession> {
         self.guests.sessions()
+    }
+
+    /// The virtual-microphone mixer every session of this host feeds.
+    pub fn mic_hub(&self) -> &Arc<MicMixerHub> {
+        &self.mic_hub
+    }
+
+    #[cfg(test)]
+    fn set_mic_hub(&mut self, hub: MicMixerHub) {
+        self.mic_hub = Arc::new(hub);
     }
 
     pub fn kick_session(&self, id: &str) -> bool {
@@ -4412,6 +4440,7 @@ impl HostServer {
             #[cfg(all(test, target_os = "linux"))]
             prepared_admission_input: Mutex::new(None),
             display_modes,
+            mic_hub: Arc::new(MicMixerHub::system()),
         })
     }
 
@@ -4873,6 +4902,11 @@ impl HostServer {
         let mut peer_has_stream_options = false;
         let mut last_sent_policy = self.config.host_policy();
         let mut input_disabled_warned = false;
+        // Present only when both sides negotiated MIC_UPLINK.
+        let mut mic: Option<MicGuest> = None;
+        let mut mic_enabled = false;
+        let mut mic_status_sent: Option<(bool, u64)> = None;
+        let mut next_mic_stats = Instant::now();
 
         let result = (|| -> Result<(), SessionError> {
             // If authenticated and media_receiver is set, we run UDP sending in a dedicated thread to avoid TCP blocking it.
@@ -5035,7 +5069,8 @@ impl HostServer {
                         read_frame_nonblocking(&mut stream)
                     } else {
                         let udp_lane = (peer_caps.contains(Capabilities::FEC_NACK)
-                            || peer_caps.contains(Capabilities::UDP_INPUT))
+                            || peer_caps.contains(Capabilities::UDP_INPUT)
+                            || mic.is_some())
                             && udp_peer.is_some()
                             && c2h_cipher.is_some();
                         if stream.read_needs_write()
@@ -5413,6 +5448,28 @@ impl HostServer {
                         audio_allowed.store(current.audio, Ordering::SeqCst);
                         send_permissions(&mut stream, peer_caps, current)?;
                     }
+                    if let Some(mic) = mic.as_mut() {
+                        let granted = self.config.allow_microphone.load(Ordering::SeqCst);
+                        mic.set_active(granted && mic_enabled);
+                        let generation = self.mic_hub.generation();
+                        if mic_status_sent != Some((granted, generation)) {
+                            send_tcp_control(
+                                &mut stream,
+                                ControlMessage::MicStatus(self.mic_hub.status(granted)),
+                            )?;
+                            mic_status_sent = Some((granted, generation));
+                        }
+                        let now = Instant::now();
+                        if mic.is_active() && now >= next_mic_stats {
+                            next_mic_stats = now + MIC_STATS_INTERVAL;
+                            if let Some(playout) = mic.playout() {
+                                send_tcp_control(
+                                    &mut stream,
+                                    ControlMessage::MicStats(playout.mic_stats(session_origin)),
+                                )?;
+                            }
+                        }
+                    }
                     // UDP_INPUT sessions demultiplex registered traffic and preserve
                     // unknown endpoints in the shared admission inbox; legacy sessions
                     // still stop receiving after discovery.
@@ -5465,7 +5522,7 @@ impl HostServer {
                     // other's packets or advance the replay window separately.
                     let recovery = peer_caps.contains(Capabilities::FEC_NACK);
                     let input_lane = peer_caps.contains(Capabilities::UDP_INPUT);
-                    if recovery || input_lane {
+                    if recovery || input_lane || mic.is_some() {
                         if let (Some(peer), Some(cipher)) = (udp_peer, c2h_cipher.as_mut()) {
                             self.receive_udp_datagrams(
                                 peer,
@@ -5477,6 +5534,7 @@ impl HostServer {
                                     echo: peer_caps.contains(Capabilities::INPUT_ECHO),
                                     permissions: effective_permissions,
                                 }),
+                                mic.as_mut(),
                             )?;
                         }
                     }
@@ -6167,6 +6225,11 @@ impl HostServer {
                         guest_commands = Some(commands);
                         active_guest = Some(guest);
                         state = SessionState::Authenticated;
+                        if peer_caps.contains(Capabilities::MIC_UPLINK)
+                            && host_caps.contains(Capabilities::MIC_UPLINK)
+                        {
+                            mic = Some(self.mic_hub.join());
+                        }
                         if peer_caps.contains(Capabilities::PAIRING_TRUST) {
                             let (media_tx, media_rx) =
                                 mpsc::sync_channel(SESSION_MEDIA_QUEUE_DEPTH);
@@ -6213,6 +6276,16 @@ impl HostServer {
                             client = handshake.name,
                             "v3 handshake authenticated; UDP ciphers armed"
                         );
+                    }
+                    PacketType::MicFrame => {
+                        // TCP fallback for viewers without a datagram lane. A
+                        // frame from a guest that did not negotiate the uplink,
+                        // or a malformed one, is dropped without ending the session.
+                        if let (Some(mic), Ok(frame)) =
+                            (mic.as_mut(), ferryx_rd_proto::MicFrame::decode(payload))
+                        {
+                            mic.push(frame, Instant::now());
+                        }
                     }
                     PacketType::InputBatch => {
                         if !peer_caps.contains(Capabilities::UDP_INPUT) {
@@ -6352,6 +6425,7 @@ impl HostServer {
                             ControlMessage::RttPing(probe) => {
                                 send_tcp_control(&mut stream, ControlMessage::RttPong(probe))?
                             }
+                            ControlMessage::MicState(request) => mic_enabled = request.enabled,
                             ControlMessage::DirectPathOffer(offer) => {
                                 // Starts resolving the STUN servers before the answer needs them.
                                 let _ = ferryx_rd_net::direct_path::stun_servers_nonblocking();
@@ -6406,9 +6480,9 @@ impl HostServer {
                             | ControlMessage::CursorShape(_)
                             | ControlMessage::SecureAttentionResponse(_)
                             | ControlMessage::DisplayModeList(_)
-                            | ControlMessage::DisplayModeResult(_) => {
-                                return Err(SessionError::PreAuth)
-                            }
+                            | ControlMessage::DisplayModeResult(_)
+                            | ControlMessage::MicStatus(_)
+                            | ControlMessage::MicStats(_) => return Err(SessionError::PreAuth),
                             ControlMessage::DisplayModeRequest(request) => {
                                 let displays = self.displays();
                                 let outcome = if !(effective_permissions.keyboard
@@ -9624,6 +9698,7 @@ mod tests {
                     echo: false,
                     permissions,
                 }),
+                None,
             )
             .unwrap();
         // Reliable barrier recovers a later lost move before the button job.
@@ -10927,6 +11002,7 @@ mod tests {
             consent_sender: Some(consent_sender),
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         }
     }
@@ -12100,6 +12176,11 @@ mod tests {
         ));
         assert!(
             matches!(read_control(&mut tcp), ControlMessage::HostStatus(s) if s.guest_names == vec!["Owner name"])
+        );
+        // MIC_UPLINK is part of the host's capabilities, so the guest learns at
+        // once that the microphone is not granted (the default).
+        assert!(
+            matches!(read_control(&mut tcp), ControlMessage::MicStatus(s) if !s.granted && s.active_guests == 0)
         );
         let guest = match events.recv_timeout(Duration::from_secs(3)).unwrap() {
             crate::guests::HostEvent::GuestConnected(g) => g,
