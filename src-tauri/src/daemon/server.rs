@@ -866,11 +866,13 @@ mod pane_liveness_adopted_ownership_tests {
 }
 
 pub(crate) use ferryx_foundation::runtime_paths::{
-    active_transport_qa_profile, dirs_fallback, dirs_next, get_persistent_lock_path,
-    is_dev_runtime, resolve_session_path, session_dir_override, QA_GATEWAY_PORT_ENV,
+    dirs_next, get_persistent_lock_path, is_dev_runtime, resolve_session_path,
+    session_dir_override, QA_GATEWAY_PORT_ENV,
 };
 #[cfg(feature = "local-split-qa")]
-pub(crate) use ferryx_foundation::runtime_paths::transport_qa_isolated_profile;
+pub(crate) use ferryx_foundation::runtime_paths::{
+    active_transport_qa_profile, transport_qa_isolated_profile,
+};
 pub use ferryx_foundation::runtime_paths::{
     agent_state_socket_path, clear_cloexec, get_agent_state_socket_path, get_default_session_path,
     get_file_mtime_ms, get_legacy_runtime_dir, get_legacy_socket_path, get_lock_path,

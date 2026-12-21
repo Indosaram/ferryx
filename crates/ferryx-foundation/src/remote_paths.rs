@@ -177,7 +177,7 @@ pub fn verify_account_enrollment(
     )
 }
 
-fn account_enrollment_message(
+pub fn account_enrollment_message(
     machine_id: &str,
     account_origin: &str,
     enrollment_code_hash: &str,
@@ -204,7 +204,7 @@ pub fn verify_control_challenge(
     )
 }
 
-fn sign_message(identity: &MachineIdentity, message: &str) -> Result<String, String> {
+pub fn sign_message(identity: &MachineIdentity, message: &str) -> Result<String, String> {
     let seed: [u8; 32] = STANDARD
         .decode(&identity.private_key)
         .map_err(|error| format!("Invalid machine private key encoding: {error}"))?
@@ -237,7 +237,7 @@ pub fn is_valid_public_key(public_key_b64: &str) -> bool {
         .is_some_and(|bytes| VerifyingKey::from_bytes(&bytes).is_ok())
 }
 
-fn verify_message(public_key_b64: &str, message: &str, signature_b64: &str) -> bool {
+pub fn verify_message(public_key_b64: &str, message: &str, signature_b64: &str) -> bool {
     let Ok(bytes) = STANDARD.decode(public_key_b64) else {
         return false;
     };
