@@ -1475,10 +1475,7 @@ fn a_slim_frame_keeps_the_hosts_clock_domain() {
         online: true,
     };
     let mut row = rows_of(&watched, vec![entry("s1", "working", None)]).remove(0);
-    assert_eq!(
-        row.updated_at_ms, 1_000,
-        "a full row carries the host's observedAt"
-    );
+    assert_eq!(row.updated_at_ms, 1_000, "a full row carries the host's observedAt");
     // A slim frame without its own stamp lands one past the row, never on the watcher's clock,
     // so the host's next full row (observedAt 1_002) still replaces it.
     apply_slim(&mut row, &slim(HOST, "s1", "idle", None));
