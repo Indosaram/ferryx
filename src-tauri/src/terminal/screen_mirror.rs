@@ -10,14 +10,14 @@
 //! mirror, so output that never pauses does not postpone a pass past
 //! `STREAMING_COMPRESSION_MAX_DELAY`.
 //! The owner runs each step while it holds the mirror's mutex, so steps are serialized with feeds
-//! and seeds.
+//! and seeds, and learns of a newly armed deadline through
+//! [`ScreenMirror::set_compression_armed_notifier`].
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tokio::sync::Notify;
 
 use crate::native_terminal::{
     CompressionScheduler, CompressionStep, NativeTerminal, NativeTerminalError, TerminalEngine,
@@ -38,6 +38,10 @@ const CELL_HEIGHT_PX: u32 = 16;
 /// frame stays inside the handover payload limit next to the ring itself.
 pub const MAX_HANDOVER_SEED_BYTES: usize = 1024 * 1024;
 
+/// Hands a newly armed idle compression deadline to the mirror's owner. Called while the mirror's
+/// lock (and possibly its session hub's) is held, so it must not take either.
+pub(crate) type CompressionArmedNotifier = Arc<dyn Fn(Instant) + Send + Sync>;
+
 /// Visible text of the seam line `TerminalOutputHub::publish_gap` feeds into the mirror. Readers
 /// that classify the screen drop it: it is Ferryx's marker, not program output.
 pub const GAP_SEAM_TEXT: &str = "[Ferryx: output stream gap - some terminal output was missed]";
@@ -50,9 +54,9 @@ pub struct ScreenMirror {
     title: MirrorTitle,
     /// Idle scrollback compression; output and resizes restart its delay.
     compression: CompressionScheduler,
-    /// Signalled on activity and on drop, so a compression driver can wait without a timer
-    /// until there is something to compress, and notice when the mirror is gone.
-    activity: Arc<Notify>,
+    /// Told when a change arms idle compression that had nothing scheduled, so the owner's
+    /// compression driver can wait without a timer until there is something to compress.
+    compression_armed: Option<CompressionArmedNotifier>,
     /// OSC 7501 records, present only once [`Self::enable_program_status`] opted this mirror in.
     /// The parser's sink fills it during `feed`, under the mirror's own mutex.
     program_status: Option<Arc<parking_lot::Mutex<ProgramStatusRecords>>>,
@@ -300,7 +304,7 @@ impl ScreenMirror {
             grid_cache: None,
             title: MirrorTitle::default(),
             compression: CompressionScheduler::default(),
-            activity: Arc::new(Notify::new()),
+            compression_armed: None,
             program_status: None,
             published_summary: None,
             program_status_revision: 0,
@@ -494,14 +498,22 @@ impl ScreenMirror {
         // Only a change that arms an unscheduled pass wakes the driver: an armed driver is
         // already asleep on its deadline, and waking it per chunk is pure overhead.
         if self.compression.mark_streaming_activity(now) {
-            self.activity.notify_one();
+            self.notify_compression_armed();
         }
     }
 
-    /// Signalled when a change arms idle compression that had nothing scheduled, and when the
-    /// mirror is dropped.
-    pub fn activity_signal(&self) -> Arc<Notify> {
-        Arc::clone(&self.activity)
+    fn notify_compression_armed(&self) {
+        if let (Some(notify), Some(due)) = (&self.compression_armed, self.compression.due_at()) {
+            notify(due);
+        }
+    }
+
+    /// Installs the callback that hands this mirror's idle compression deadline to its owner's
+    /// driver: called with the deadline whenever a change arms compression that had nothing
+    /// scheduled, and once here when a deadline is already armed (a seeded mirror).
+    pub(crate) fn set_compression_armed_notifier(&mut self, notifier: CompressionArmedNotifier) {
+        self.compression_armed = Some(notifier);
+        self.notify_compression_armed();
     }
 
     /// Time until the next idle compression step is due, or `None` when none is scheduled.
@@ -642,13 +654,6 @@ impl ScreenMirror {
                 None
             }
         }
-    }
-}
-
-impl Drop for ScreenMirror {
-    fn drop(&mut self) {
-        // Wakes a driver waiting for activity so it sees the mirror is gone and exits.
-        self.activity.notify_one();
     }
 }
 

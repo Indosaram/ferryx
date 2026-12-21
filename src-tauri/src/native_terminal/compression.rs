@@ -21,7 +21,7 @@ pub const COMPRESSION_STEP_INTERVAL: Duration = Duration::from_millis(8);
 /// Longest a terminal fed by continuous output waits before a pass starts anyway. Each output still
 /// restarts the idle delay, but never past this bound from the first output the last pass did not
 /// see, so a session that never goes quiet for [`COMPRESSION_IDLE_DELAY`] is still compressed.
-pub const STREAMING_COMPRESSION_MAX_DELAY: Duration = Duration::from_secs(30);
+pub const STREAMING_COMPRESSION_MAX_DELAY: Duration = Duration::from_secs(20);
 
 /// Scheduling result of one incremental compression step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,9 +130,10 @@ impl CompressionScheduler {
     /// [`Self::mark_activity`] does, but never past [`STREAMING_COMPRESSION_MAX_DELAY`] after the
     /// first activity the last pass did not cover. Once output has kept coming for the idle delay
     /// the pass is armed straight at that bound, so the owner sleeps once instead of waking every
-    /// time the idle deadline moves. A pass already due keeps its deadline, and the next step does
-    /// not treat the changed activity token as a reason to restart it, so a pass under continuous
-    /// output still runs to completion.
+    /// time the idle deadline moves. A pass already due keeps its deadline, and so does a deadline
+    /// armed later than the one this activity would set, so output never pulls an owner's sleep
+    /// in. The next step does not treat the changed activity token as a reason to restart a pass,
+    /// so a pass under continuous output still runs to completion.
     ///
     /// Returns true when this activity armed a scheduler that had nothing scheduled, so an owner
     /// parked until the next activity must be woken; false when a deadline was already armed.
@@ -143,15 +144,21 @@ impl CompressionScheduler {
         let was_unarmed = self.due_at.is_none();
         let first = *self.first_uncompressed_activity.get_or_insert(now);
         let max_deadline = first + STREAMING_COMPRESSION_MAX_DELAY;
-        if !self.due_at.is_some_and(|due| due <= now) {
-            self.due_at = if now.saturating_duration_since(first) >= COMPRESSION_IDLE_DELAY {
-                Some(max_deadline)
-            } else {
-                Some((now + COMPRESSION_IDLE_DELAY).min(max_deadline))
-            };
+        let next_due = if now.saturating_duration_since(first) >= COMPRESSION_IDLE_DELAY {
+            max_deadline
+        } else {
+            (now + COMPRESSION_IDLE_DELAY).min(max_deadline)
+        };
+        if !self.due_at.is_some_and(|due| due <= now || due >= next_due) {
+            self.due_at = Some(next_due);
         }
         self.continuing = false;
         was_unarmed && self.due_at.is_some()
+    }
+
+    /// When the next step is due, or `None` when nothing is scheduled.
+    pub fn due_at(&self) -> Option<Instant> {
+        self.due_at
     }
 
     /// Time from `now` until the next step is due (zero when overdue), or `None` when nothing
