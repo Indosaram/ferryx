@@ -34,6 +34,21 @@ import {
 import { useTerminalSettings } from "../lib/terminalSettings";
 import { isTauriRuntime } from "../lib/tauri";
 import { composeJamoRuns, isUncomposedJamoRun } from "./hangulComposition";
+import { haptic } from "./haptics";
+import {
+  classifyTwoFingerIntent,
+  extractSelectionText,
+  isStylusPointer,
+  isWithinLongPressSlop,
+  LONG_PRESS_MS,
+  midpoint,
+  normalizeSelectionRange,
+  pairDistance,
+  wordBoundsAt,
+  type GridSelectionRange,
+  type TwoFingerIntent,
+  type TwoFingerPair,
+} from "./touchGestureClassifier";
 import { fileLinkAtCell, parseFileLinkToken } from "./terminalFileLinks";
 import { withSymbolFontFallback } from "./terminalFonts";
 import { remoteSocketTarget, SocketTicketError } from "./remoteClient";
@@ -1204,17 +1219,34 @@ export function RemoteTerminal({
   const [lineFocused, setLineFocused] = useState(false);
   const [gestureHud, setGestureHud] = useState<string | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [selection, setSelection] = useState<GridSelectionRange | null>(null);
 
   const touchStartRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
   const touchLastRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
-  const touchGestureRef = useRef<"scroll" | "swipe" | null>(null);
+  const touchGestureRef = useRef<"scroll" | "swipe" | "select" | null>(null);
   const accumulatedScrollDeltaYRef = useRef<number>(0);
   const lastScrollTimeRef = useRef<number>(0);
   const lastTouchMoveTimeRef = useRef<number>(0);
   const touchVelocityYRef = useRef<number>(0);
   const momentumFrameRef = useRef<number | null>(null);
-  const pinchStartRef = useRef<{ readonly distance: number; readonly initialFontSize: number } | null>(null);
+  const pinchStartRef = useRef<{
+    readonly distance: number;
+    readonly initialFontSize: number;
+    readonly pair: TwoFingerPair;
+    readonly lastMidY: number;
+    intent: TwoFingerIntent;
+  } | null>(null);
   const isPinchActiveRef = useRef<boolean>(false);
+  const activePointerTypeRef = useRef<string | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeHandleDragRef = useRef<"start" | "end" | null>(null);
+
+  const clearLongPressTimer = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }, []);
 
   const stopMomentumScroll = useCallback(() => {
     if (momentumFrameRef.current !== null) {
@@ -1232,13 +1264,15 @@ export function RemoteTerminal({
     const resetWheel = () => {
       wheelRemainderRowsRef.current = 0;
       stopMomentumScroll();
+      clearLongPressTimer();
     };
     document.addEventListener("visibilitychange", resetWheel);
     return () => {
       document.removeEventListener("visibilitychange", resetWheel);
       stopMomentumScroll();
+      clearLongPressTimer();
     };
-  }, [stopMomentumScroll]);
+  }, [stopMomentumScroll, clearLongPressTimer]);
 
   const focusInput = useCallback(() => {
     // In line mode a tap on the terminal opens the visible line editor, not the raw key sink.
@@ -1306,6 +1340,8 @@ export function RemoteTerminal({
   useLayoutEffect(() => {
     // A held tail belongs to the session that was on screen; never leak it into the next one.
     stopMomentumScroll();
+    clearLongPressTimer();
+    setSelection(null);
     localScrollPinnedRef.current = false;
     resetSinkState();
     outboundBufferRef.current = [];
@@ -2456,9 +2492,42 @@ export function RemoteTerminal({
     return deltaY - (currentTop - nextTop);
   };
 
+  const isStylusTouch = (touch: React.Touch | undefined): boolean => {
+    if (!touch) return false;
+    return (touch as unknown as { touchType?: string }).touchType === "stylus";
+  };
+
+  const gridCellAtPoint = (clientX: number, clientY: number): { readonly row: number; readonly col: number } | null => {
+    const surface = surfaceRef.current;
+    if (!surface || !grid || cellMetrics.width <= 0 || cellMetrics.height <= 0) return null;
+    const rect = surface.getBoundingClientRect();
+    const row = Math.max(
+      0,
+      Math.min(grid.lines.length - 1, Math.floor((clientY - rect.top + surface.scrollTop) / cellMetrics.height)),
+    );
+    const col = Math.max(0, Math.floor((clientX - rect.left + surface.scrollLeft) / cellMetrics.width));
+    return { row, col };
+  };
+
+  const lineTextAt = (row: number): string => {
+    const line = grid?.lines[row];
+    if (!line) return "";
+    return line.runs.map((run) => run.text).join("");
+  };
+
   const handleTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
     stopMomentumScroll();
+    // Ignore stylus / Apple Pencil input in touch pinch/scroll disambiguation so Pencil taps stay crisp.
+    if (
+      isStylusPointer(activePointerTypeRef.current) ||
+      isStylusTouch(event.touches[0]) ||
+      isStylusTouch(event.touches[1])
+    ) {
+      return;
+    }
+    clearLongPressTimer();
     if (event.touches.length >= 2) {
+      setSelection(null);
       isPinchActiveRef.current = true;
       touchStartRef.current = null;
       touchLastRef.current = null;
@@ -2466,38 +2535,120 @@ export function RemoteTerminal({
       accumulatedScrollDeltaYRef.current = 0;
       const t1 = event.touches[0];
       const t2 = event.touches[1];
-      const distance = Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+      const pair: TwoFingerPair = [
+        { x: t1.clientX, y: t1.clientY },
+        { x: t2.clientX, y: t2.clientY },
+      ];
       pinchStartRef.current = {
-        distance,
+        distance: pairDistance(pair),
         initialFontSize: activeFontSize,
+        pair,
+        lastMidY: midpoint(pair).y,
+        intent: "undecided",
       };
+      lastScrollTimeRef.current = 0;
     } else if (event.touches.length === 1 && !isPinchActiveRef.current) {
       const touch = event.touches[0];
-      touchStartRef.current = { x: touch.clientX, y: touch.clientY };
-      touchLastRef.current = { x: touch.clientX, y: touch.clientY };
+      const startPoint = { x: touch.clientX, y: touch.clientY };
+      touchStartRef.current = startPoint;
+      touchLastRef.current = startPoint;
       touchGestureRef.current = null;
       accumulatedScrollDeltaYRef.current = 0;
       lastScrollTimeRef.current = 0;
       lastTouchMoveTimeRef.current = Date.now();
+      longPressTimerRef.current = setTimeout(() => {
+        longPressTimerRef.current = null;
+        if (touchGestureRef.current !== null || isPinchActiveRef.current) return;
+        const cell = gridCellAtPoint(startPoint.x, startPoint.y);
+        if (!cell) return;
+        const bounds = wordBoundsAt(lineTextAt(cell.row), cell.col);
+        if (!bounds) return;
+        touchGestureRef.current = "select";
+        setSelection({
+          startRow: cell.row,
+          startCol: bounds.start,
+          endRow: cell.row,
+          endCol: bounds.end,
+        });
+        haptic("selection");
+      }, LONG_PRESS_MS);
     }
   };
 
   const handleTouchMove = (event: React.TouchEvent<HTMLDivElement>) => {
+    if (
+      isStylusPointer(activePointerTypeRef.current) ||
+      isStylusTouch(event.touches[0]) ||
+      isStylusTouch(event.touches[1])
+    ) {
+      return;
+    }
     if (event.touches.length >= 2 && pinchStartRef.current) {
       const t1 = event.touches[0];
       const t2 = event.touches[1];
-      const distance = Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
-      if (pinchStartRef.current.distance > 0) {
-        const scale = distance / pinchStartRef.current.distance;
-        const targetSize = Math.max(
-          showKeyDock ? MIN_PHONE_TERMINAL_FONT_SIZE : MIN_TERMINAL_FONT_SIZE,
-          clampTerminalFontSize(pinchStartRef.current.initialFontSize * scale),
-        );
-        setUserFontSize(targetSize);
-        setGestureHud(`Text size ${targetSize}`);
+      const currentPair: TwoFingerPair = [
+        { x: t1.clientX, y: t1.clientY },
+        { x: t2.clientX, y: t2.clientY },
+      ];
+      if (pinchStartRef.current.intent === "undecided") {
+        const nextIntent = classifyTwoFingerIntent(pinchStartRef.current.pair, currentPair);
+        pinchStartRef.current.intent = nextIntent;
+        if (nextIntent === "undecided") return;
+      }
+      if (pinchStartRef.current.intent === "pinch") {
+        const distance = pairDistance(currentPair);
+        if (pinchStartRef.current.distance > 0) {
+          const scale = distance / pinchStartRef.current.distance;
+          const targetSize = Math.max(
+            showKeyDock ? MIN_PHONE_TERMINAL_FONT_SIZE : MIN_TERMINAL_FONT_SIZE,
+            clampTerminalFontSize(pinchStartRef.current.initialFontSize * scale),
+          );
+          setUserFontSize(targetSize);
+          setGestureHud(`Text size ${targetSize}`);
+        }
+      } else {
+        // Two-finger scroll: pan/scroll using midpoint deltaY without touching font size.
+        const currentMidY = midpoint(currentPair).y;
+        const stepDeltaY = currentMidY - pinchStartRef.current.lastMidY;
+        const startMidY = midpoint(pinchStartRef.current.pair).y;
+        const isFirstScrollStep = lastScrollTimeRef.current === 0 && accumulatedScrollDeltaYRef.current === 0;
+        const deltaY = isFirstScrollStep ? currentMidY - startMidY : stepDeltaY;
+        pinchStartRef.current = {
+          ...pinchStartRef.current,
+          lastMidY: currentMidY,
+        };
+        const now = Date.now();
+        accumulatedScrollDeltaYRef.current += panClippedViewport(deltaY);
+        if (cellMetrics.height > 0 && now - lastScrollTimeRef.current >= 33) {
+          const rawRows = Math.trunc(-accumulatedScrollDeltaYRef.current / cellMetrics.height);
+          if (rawRows !== 0) {
+            const rows = Math.min(10, Math.max(-10, rawRows));
+            const socket = socketRef.current;
+            if (socket && socket.readyState === WebSocket.OPEN) {
+              sendScroll(rows);
+            }
+            accumulatedScrollDeltaYRef.current += rows * cellMetrics.height;
+            lastScrollTimeRef.current = now;
+          }
+        }
       }
     } else if (event.touches.length === 1 && touchStartRef.current && touchLastRef.current) {
       const touch = event.touches[0];
+      if (
+        longPressTimerRef.current !== null &&
+        !isWithinLongPressSlop(touchStartRef.current, { x: touch.clientX, y: touch.clientY })
+      ) {
+        clearLongPressTimer();
+      }
+      if (touchGestureRef.current === "select") {
+        // While selecting, dragging past slop transitions cleanly to scroll with no stray handles.
+        if (!isWithinLongPressSlop(touchStartRef.current, { x: touch.clientX, y: touch.clientY })) {
+          setSelection(null);
+          touchGestureRef.current = "scroll";
+        } else {
+          return;
+        }
+      }
       const totalDeltaX = touch.clientX - touchStartRef.current.x;
       const totalDeltaY = touch.clientY - touchStartRef.current.y;
       const stepDeltaY = touch.clientY - touchLastRef.current.y;
@@ -2509,9 +2660,13 @@ export function RemoteTerminal({
 
       if (touchGestureRef.current === null) {
         if (Math.abs(totalDeltaY) > 8 && Math.abs(totalDeltaY) > Math.abs(totalDeltaX)) {
+          clearLongPressTimer();
+          setSelection(null);
           touchGestureRef.current = "scroll";
           scrollDeltaY = totalDeltaY;
         } else if (Math.abs(totalDeltaX) > 8 && Math.abs(totalDeltaX) > Math.abs(totalDeltaY)) {
+          clearLongPressTimer();
+          setSelection(null);
           touchGestureRef.current = "swipe";
         }
       } else if (touchGestureRef.current === "scroll") {
@@ -2552,10 +2707,13 @@ export function RemoteTerminal({
   };
 
   const handleTouchEnd = (event: React.TouchEvent<HTMLDivElement>) => {
+    clearLongPressTimer();
     if (event.touches.length === 0) {
       const releaseNow = Date.now();
       const releaseVelocity = touchVelocityYRef.current;
-      const wasScrollGesture = touchGestureRef.current === "scroll";
+      const wasTwoFingerScroll = pinchStartRef.current?.intent === "two_finger_scroll";
+      const wasScrollGesture = touchGestureRef.current === "scroll" || wasTwoFingerScroll;
+      const wasSelectGesture = touchGestureRef.current === "select";
 
       // A fast final move can fall inside the throttle window. Drain whole rows
       // before resetting the gesture, using the same bounded wire messages.
@@ -2568,7 +2726,7 @@ export function RemoteTerminal({
           remaining -= rows;
         }
       }
-      if (!isPinchActiveRef.current && touchStartRef.current && !wasScrollGesture) {
+      if (!isPinchActiveRef.current && touchStartRef.current && !wasScrollGesture && !wasSelectGesture) {
         const changedTouch = event.changedTouches[0];
         const endX = changedTouch ? changedTouch.clientX : (touchLastRef.current?.x ?? touchStartRef.current.x);
         const endY = changedTouch ? changedTouch.clientY : (touchLastRef.current?.y ?? touchStartRef.current.y);
@@ -2577,6 +2735,7 @@ export function RemoteTerminal({
 
         // A wide host grid scrolls sideways, so horizontal swipes there belong to the scroller.
         if (!followHostSize && Math.abs(deltaX) >= SWIPE_THRESHOLD_PX && Math.abs(deltaX) > Math.abs(deltaY)) {
+          setSelection(null);
           if (deltaX < 0) {
             if (onSwipeNextTab) {
               onSwipeNextTab();
@@ -2587,6 +2746,7 @@ export function RemoteTerminal({
             setGestureHud("Previous terminal");
           }
         } else if (touchGestureRef.current === null && Math.abs(deltaX) <= 8 && Math.abs(deltaY) <= 8) {
+          setSelection(null);
           if (openFileLinkAt(endX, endY)) {
             event.preventDefault();
           } else {
@@ -2599,9 +2759,10 @@ export function RemoteTerminal({
       touchGestureRef.current = null;
       accumulatedScrollDeltaYRef.current = 0;
       touchVelocityYRef.current = 0;
-      const pinchEnded = isPinchActiveRef.current;
+      const pinchEnded = isPinchActiveRef.current && pinchStartRef.current?.intent === "pinch";
       pinchStartRef.current = null;
       isPinchActiveRef.current = false;
+      activePointerTypeRef.current = null;
       if (pinchEnded) requestResizeRef.current();
 
       // Inertial scroll: a fast flick keeps scrolling with exponential decay, first panning the
@@ -2662,14 +2823,16 @@ export function RemoteTerminal({
   };
 
   const handleTouchCancel = () => {
+    clearLongPressTimer();
     stopMomentumScroll();
     touchStartRef.current = null;
     touchLastRef.current = null;
     touchGestureRef.current = null;
     accumulatedScrollDeltaYRef.current = 0;
-    const pinchEnded = isPinchActiveRef.current;
+    const pinchEnded = isPinchActiveRef.current && pinchStartRef.current?.intent === "pinch";
     pinchStartRef.current = null;
     isPinchActiveRef.current = false;
+    activePointerTypeRef.current = null;
     if (pinchEnded) requestResizeRef.current();
   };
 
@@ -3175,8 +3338,12 @@ export function RemoteTerminal({
         data-testid="remote-terminal-grid"
         tabIndex={0}
         onPointerDown={(event) => {
+          activePointerTypeRef.current = event.pointerType;
           if (event.pointerType === "touch") return;
           event.preventDefault();
+          if (selection !== null) {
+            setSelection(null);
+          }
           if (!openFileLinkAt(event.clientX, event.clientY)) focusInput();
         }}
         // Suppress the native/compatibility mouse focus transfer to the grid.
@@ -3348,6 +3515,146 @@ export function RemoteTerminal({
             {gestureHud}
           </div>
         ) : null}
+        {selection !== null && grid && cellMetrics.width > 0 && cellMetrics.height > 0 ? (() => {
+          const norm = normalizeSelectionRange(selection);
+          const selectedLines: number[] = [];
+          for (let row = norm.startRow; row <= norm.endRow; row += 1) selectedLines.push(row);
+          const startLeft = norm.startCol * cellMetrics.width;
+          const startTop = norm.startRow * cellMetrics.height;
+          const endLeft = (norm.endCol + 1) * cellMetrics.width;
+          const endTop = norm.endRow * cellMetrics.height;
+          const pillTop = Math.max(4, startTop - 40);
+          const handleCopy = () => {
+            const text = extractSelectionText(
+              grid.lines.map((line) => line.runs.map((run) => run.text).join("")),
+              norm,
+            );
+            if (text.length > 0 && navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(text).catch(() => undefined);
+            }
+            haptic("success");
+            setSelection(null);
+          };
+          const handlePaste = () => {
+            const read = navigator.clipboard?.readText?.bind(navigator.clipboard);
+            if (read) {
+              void read().then(
+                (text) => { if (text.length > 0) pasteText(text); },
+                () => undefined,
+              );
+            }
+            haptic("selection");
+            setSelection(null);
+          };
+          const updateHandleFromPointer = (which: "start" | "end", clientX: number, clientY: number) => {
+            const cell = gridCellAtPoint(clientX, clientY);
+            if (!cell) return;
+            setSelection((current) => {
+              if (!current) return current;
+              return which === "start"
+                ? { ...current, startRow: cell.row, startCol: cell.col }
+                : { ...current, endRow: cell.row, endCol: cell.col };
+            });
+          };
+          return (
+            <div data-testid="remote-terminal-selection-overlay" className="pointer-events-none absolute inset-0 z-20">
+              {selectedLines.map((row) => {
+                const lineText = lineTextAt(row);
+                const fromCol = row === norm.startRow ? norm.startCol : 0;
+                const toCol = row === norm.endRow ? norm.endCol + 1 : Math.max(fromCol + 1, lineText.length);
+                return (
+                  <div
+                    key={row}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute bg-chat-primary/30"
+                    style={{
+                      left: `${fromCol * cellMetrics.width}px`,
+                      top: `${row * cellMetrics.height}px`,
+                      width: `${Math.max(cellMetrics.width, (toCol - fromCol) * cellMetrics.width)}px`,
+                      height: `${cellMetrics.height}px`,
+                    }}
+                  />
+                );
+              })}
+              <button
+                type="button"
+                aria-label="Selection start handle"
+                data-testid="remote-terminal-selection-handle-start"
+                className="pointer-events-auto absolute h-5 w-5 -translate-x-1/2 rounded-full border-2 border-chat-primary bg-chat-surface shadow"
+                style={{ left: `${startLeft}px`, top: `${startTop + cellMetrics.height}px`, touchAction: "none" }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  activeHandleDragRef.current = "start";
+                  (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  if (activeHandleDragRef.current !== "start") return;
+                  e.stopPropagation();
+                  updateHandleFromPointer("start", e.clientX, e.clientY);
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  activeHandleDragRef.current = null;
+                }}
+                onPointerCancel={() => {
+                  activeHandleDragRef.current = null;
+                }}
+              />
+              <button
+                type="button"
+                aria-label="Selection end handle"
+                data-testid="remote-terminal-selection-handle-end"
+                className="pointer-events-auto absolute h-5 w-5 -translate-x-1/2 rounded-full border-2 border-chat-primary bg-chat-surface shadow"
+                style={{ left: `${endLeft}px`, top: `${endTop + cellMetrics.height}px`, touchAction: "none" }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  activeHandleDragRef.current = "end";
+                  (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  if (activeHandleDragRef.current !== "end") return;
+                  e.stopPropagation();
+                  updateHandleFromPointer("end", e.clientX, e.clientY);
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  activeHandleDragRef.current = null;
+                }}
+                onPointerCancel={() => {
+                  activeHandleDragRef.current = null;
+                }}
+              />
+              <div
+                data-testid="remote-terminal-selection-pill"
+                role="toolbar"
+                aria-label="Selection actions"
+                className="pointer-events-auto absolute flex items-center gap-1 rounded-full border border-chat-border bg-chat-surface px-1.5 py-1 shadow-lg"
+                style={{ left: `${Math.max(4, startLeft)}px`, top: `${pillTop}px` }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  data-testid="remote-terminal-selection-copy"
+                  onClick={handleCopy}
+                  className="rounded-full px-2.5 py-1 font-sans text-xs font-medium text-chat-foreground hover:bg-chat-surface-hover"
+                >
+                  Copy
+                </button>
+                <button
+                  type="button"
+                  data-testid="remote-terminal-selection-paste"
+                  onClick={handlePaste}
+                  className="rounded-full px-2.5 py-1 font-sans text-xs font-medium text-chat-foreground hover:bg-chat-surface-hover"
+                >
+                  Paste
+                </button>
+              </div>
+            </div>
+          );
+        })() : null}
         <span
           ref={cellMeasureRef}
           data-terminal-cell-measure="true"
@@ -3510,6 +3817,10 @@ export function RemoteTerminal({
           compact={lineMode && lineFocused}
           keyboardOpen={keyboardOpen}
           onPasteText={pasteText}
+          onHideKeyboard={() => {
+            inputSinkRef.current?.blur();
+            lineInputRef.current?.blur();
+          }}
         />
       ) : null}
       {showKeyDock ? (
