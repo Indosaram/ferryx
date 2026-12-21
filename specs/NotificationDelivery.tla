@@ -367,7 +367,13 @@ System ==
 
 Next == Env \/ System
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(System)
+Fairness ==
+    /\ \A p \in Panes : WF_vars(Fire(p)) /\ WF_vars(ChainStep(p))
+    /\ \A p \in Panes : WF_vars(BellTick(p)) /\ WF_vars(ComplTick(p))
+    /\ WF_vars(\E o \in ops : Claim(o) \/ Settle(o))
+    /\ WF_vars(\E o \in ops : Register(o) \/ Show(o) \/ Close(o))
+
+Spec == Init /\ [][Next]_vars /\ Fairness
 
 ----------------------------------------------------------------------------
 \* Safety
