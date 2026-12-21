@@ -882,16 +882,18 @@ describe("RemoteApp machine inventory selection", () => {
     });
     await ensureSessionRowsVisible();
     await waitFor(() => {
-      const selectedSession = document.querySelector(`[data-session-id="${SID_SECOND}"]`);
+      const selectedSession = sessionRow(new RegExp(SID_SECOND));
       if (!selectedSession) {
-        throw new Error(`selected session ${SID_SECOND} missing exact data-session-id element\n  timeline:\n    ${harness.timeline()}`);
+        throw new Error(`selected session ${SID_SECOND} missing exact session row\n  rows: ${inventoryRowTexts()}\n  timeline:\n    ${harness.timeline()}`);
       }
-      expect(selectedSession).not.toBeNull();
+      expect(selectedSession).toHaveAttribute("aria-current", "true");
     });
-    const selectedSession = document.querySelector(`[data-session-id="${SID_SECOND}"]`);
+    const selectedSession = sessionRow(new RegExp(SID_SECOND));
     expect(selectedSession).not.toBeNull();
-    const otherSession = document.querySelector(`[data-session-id="${SID_FIRST}"]`);
+    expect(selectedSession).toHaveAttribute("aria-current", "true");
+    const otherSession = sessionRow(new RegExp(SID_FIRST));
     expect(otherSession).not.toBeNull();
+    expect(otherSession).not.toHaveAttribute("aria-current");
     expect(harness.terminalPaths()).toEqual(terminalsBeforeEventPaths);
     expect(harness.sessionCreatePosts()).toEqual([]);
   });

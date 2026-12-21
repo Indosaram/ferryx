@@ -85,6 +85,7 @@ async function switchToTerminalMode(): Promise<void> {
   await act(async () => {
     openRemoteTerminalView();
   });
+  await screen.findByTestId("remote-terminal-grid");
 }
 
 
@@ -452,11 +453,13 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     const optionBtn = await waitFor(() =>
       requireSidebarRow("ws-ferryx", "main", picker)
     );
-    // Single-machine list identifies the computer once in its section heading, never per row or
-    // via a machine chooser.
-    expect(within(picker).getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual([
+    // Single-machine list identifies the computer once on its section without rendering an h2
+    // heading or repeating the computer name per row or via a machine chooser.
+    expect(within(picker).queryAllByRole("heading", { level: 2 })).toHaveLength(0);
+    expect(within(picker).getByTestId("remote-sidebar-section")).toHaveAttribute(
+      "aria-label",
       "Work MacBook Pro",
-    ]);
+    );
     const rows = within(picker).queryAllByTestId("remote-sidebar-row");
     for (const row of rows) {
       expect(row.textContent).not.toContain("Work MacBook Pro");

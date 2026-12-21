@@ -188,11 +188,11 @@ describe("remote sidebar on a phone", () => {
     render(<RemoteSidebar sections={[{ ...section("omarchy", "ok", true), model }]} density="touch" groupedTouch
       pending={null} onSelect={() => undefined} view="worktrees" />);
     const headings = screen.getAllByTestId("remote-sidebar-group-toggle")
-      .map((el) => [...el.querySelectorAll("span")].map((span) => span.textContent));
+      .map((el) => [...el.querySelectorAll(":scope > span > span")].map((span) => span.textContent));
     expect(headings).toEqual([["ferryx-site"], ["piratetalk", "omarchy"], ["apps-in-toss"], ["noveling"]]);
     expect(document.body).not.toHaveTextContent("project-e239249ef");
     expect(document.body).not.toHaveTextContent("relay.ferryx.dev");
-    expect(screen.getByText("omarchy", { selector: "span" })).toHaveClass("text-[12px]", "text-chat-foreground-tertiary");
+    expect(screen.getByText("omarchy", { selector: "span" })).toHaveClass("text-xs", "text-chat-foreground-tertiary");
   });
 
   it("filters project headings by their full desktop label", () => {

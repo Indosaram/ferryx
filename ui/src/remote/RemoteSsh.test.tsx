@@ -1,4 +1,4 @@
-import { openRemoteTerminalView } from "./testOpenTerminal";
+import { openRemoteSessionSwitcher, openRemoteTerminalView } from "./testOpenTerminal";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { normalizeRemoteWorkspaceState } from "./RemoteSessionList";
@@ -56,11 +56,18 @@ it("sends the backend session identity when selecting an SSH session", async () 
   // The phone keeps the tab strip beside the terminal only (Chat lists sessions in its sheet).
   await act(async () => {});
   await act(async () => { openRemoteTerminalView(); });
-  const strip = screen.getByRole("tablist", { name: "Terminal tabs" });
-  expect(within(strip).getAllByRole("tab").map((tab) => tab.getAttribute("data-session-id"))).toEqual(["ssh-one", "ssh-two"]);
-  expect(within(strip).getAllByRole("tab").every((tab) => tab.getAttribute("aria-selected") === "false")).toBe(true);
-  const option = within(strip).getByRole("tab", { name: "Terminal 2" });
+  await act(async () => { openRemoteSessionSwitcher(); });
+  const sheet = screen.getByTestId("mobile-session-switcher-sheet");
+  const rows = within(sheet)
+    .getAllByRole("button")
+    .filter((row) => row.dataset.testid?.startsWith("session-switcher-tab-"));
+  expect(rows.map((row) => /ssh-(?:one|two)/.exec(row.dataset.testid ?? "")?.[0])).toEqual(["ssh-one", "ssh-two"]);
+  expect(rows.every((row) => !row.hasAttribute("aria-current"))).toBe(true);
+  const option = within(sheet).getByRole("button", { name: "Terminal 2" });
   await act(async () => { fireEvent.click(option); });
+  const closingSheet = screen.queryByTestId("mobile-session-switcher-sheet");
+  if (closingSheet) expect(closingSheet).toHaveAttribute("aria-hidden", "true");
+  expect(screen.queryByRole("dialog", { name: "Sessions" })).toBeNull();
   // Match the selection POST specifically: authenticated GETs now also carry an
   // init argument (the Authorization header), so "has an init" is no longer unique.
   const call = fetcher.mock.calls.find(
