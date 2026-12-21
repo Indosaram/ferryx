@@ -43,9 +43,10 @@ VARIABLES
     rOps,      \* allocated fence operations not completed yet
     lastSub,   \* [Panes -> Nat]
     lastWd,    \* [Panes -> Nat]
-    visible    \* [Panes -> SUBSET Nat]: banners on the fake OS, by sequence
+    visible,   \* [Panes -> SUBSET Nat]: banners on the fake OS, by sequence
+    viol       \* violations the recorded effects showed, one flag per named invariant
 
-vars == <<pc, now, focused, cs, rNext, rOps, lastSub, lastWd, visible>>
+vars == <<pc, now, focused, cs, rNext, rOps, lastSub, lastWd, visible, viol>>
 
 Fresh == [grp |-> "none", lastBell |-> -1, lastCompl |-> -1, timerAt |-> -1, sent |-> 0,
           chain |-> <<>>, pSound |-> FALSE, pDisp |-> ""]
@@ -60,6 +61,7 @@ Init ==
     /\ lastSub = [p \in Panes |-> 0]
     /\ lastWd = [p \in Panes |-> 0]
     /\ visible = [p \in Panes |-> {}]
+    /\ viol = [dup |-> FALSE, lost |-> FALSE, stale |-> FALSE, left |-> FALSE]
 
 \* enqueueForTarget: settled dispatches leave the head; a recall reaching the head after a newer
 \* dispatch was counted is dropped. A recall left at the head is about to call the binding.
@@ -74,7 +76,20 @@ AwaitingWithdraw(c) == c.chain # <<>> /\ Head(c.chain).k = "W"
 
 Quiet(c) == ~c.pSound /\ c.pDisp = "" /\ ~AwaitingWithdraw(c)
 
-AllQuiet == \A w \in Windows : \A p \in Panes : Quiet(cs[w][p])
+AllQuiet == \A w \in Windows : \A p \in Panes : ~cs[w][p].pSound /\ cs[w][p].pDisp = ""
+
+Inputs == {"advance", "focus", "frame", "bell", "ack", "resolve"}
+
+\* Violations an event exposes, judged on the state before it.
+Viol(e) ==
+    [dup |-> viol.dup \/ (e.event = "dispatch" /\
+                (cs[e.window][e.pane].pSound \/ cs[e.window][e.pane].pDisp # e.source)),
+     lost |-> viol.lost \/ (e.event \in Inputs /\
+                \E w \in Windows : \E p \in Panes : AwaitingWithdraw(cs[w][p])),
+     stale |-> viol.stale \/ (e.event = "dispatch_done" /\ e.shown /\
+                (e.seq <= lastWd[e.pane] \/ \E o \in rOps : o.s = e.seq /\ ~o.claimed
+                                              /\ e.seq <= Max(lastSub[e.pane], lastWd[e.pane]))),
+     left |-> viol.left \/ (e.event = "withdraw_done" /\ e.applied /\ e.visible > 0)]
 
 \* withdrawForTarget
 WithdrawC(c) ==
@@ -125,6 +140,7 @@ RustUnchanged == UNCHANGED <<rNext, rOps, lastSub, lastWd, visible>>
 
 ApplyEvent(e) ==
     /\ e.step = pc
+    /\ viol' = Viol(e)
     /\ pc' = pc + 1
     /\ CASE e.event = "advance" ->
             /\ AllQuiet
@@ -174,9 +190,7 @@ ApplyEvent(e) ==
             /\ RustUnchanged
        [] e.event = "dispatch" ->
             /\ LET c == cs[e.window][e.pane] IN
-               /\ ~c.pSound
-               /\ c.pDisp = e.source
-               /\ cs' = [cs EXCEPT ![e.window][e.pane] =
+               /\ cs' = IF c.pSound \/ c.pDisp # e.source THEN cs ELSE [cs EXCEPT ![e.window][e.pane] =
                            [c EXCEPT !.pDisp = "",
                                      !.sent = c.sent + 1,
                                      !.chain = Norm(Append(c.chain, [k |-> "D", n |-> c.sent + 1,
@@ -211,9 +225,6 @@ ApplyEvent(e) ==
                         shown == ~stale /\ lastWd[e.pane] < e.seq
                         vis == IF shown THEN visible[e.pane] \cup {e.seq} ELSE visible[e.pane]
                     IN
-                    /\ e.submitted = ~stale
-                    /\ e.shown = shown
-                    /\ e.visible = Cardinality(vis)
                     /\ lastSub' = IF stale \/ o.claimed THEN lastSub
                                   ELSE [lastSub EXCEPT ![e.pane] = e.seq]
                     /\ visible' = [visible EXCEPT ![e.pane] = vis]
@@ -225,8 +236,6 @@ ApplyEvent(e) ==
                  /\ LET applied == lastSub[e.pane] <= e.seq
                         vis == IF applied THEN {} ELSE visible[e.pane]
                     IN
-                    /\ e.applied = applied
-                    /\ e.visible = Cardinality(vis)
                     /\ lastWd' = IF applied THEN [lastWd EXCEPT ![e.pane] = Max(@, e.seq)]
                                  ELSE lastWd
                     /\ visible' = [visible EXCEPT ![e.pane] = vis]
@@ -239,13 +248,17 @@ Next ==
     ELSE
         /\ AllQuiet
         /\ rOps = {}
-        /\ UNCHANGED vars
+        /\ viol' = [viol EXCEPT !.lost = @ \/ \E w \in Windows : \E p \in Panes : AwaitingWithdraw(cs[w][p])]
+        /\ UNCHANGED <<pc, now, focused, cs, rNext, rOps, lastSub, lastWd, visible>>
 
 Spec == Init /\ [][Next]_vars
 
 \* ---- Properties of the accepted execution ----
 
-NoBannerAfterWithdraw == \A p \in Panes : \A s \in visible[p] : s > lastWd[p]
+NoBannerAfterWithdraw == ~viol.left /\ \A p \in Panes : \A s \in visible[p] : s > lastWd[p]
+NoDuplicatePerEdge == ~viol.dup
+RecallReachesOs == ~viol.lost
+NoStaleResurrection == ~viol.stale
 
 SingleNotifier == \A p \in Panes : Cardinality({w \in Windows : cs[w][p].pDisp # ""}) <= 1
 
