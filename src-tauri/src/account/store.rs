@@ -282,14 +282,22 @@ pub struct OrgInviteRecord {
 
 pub const ACCOUNT_SIGNING_KEY_FILE: &str = "account-signing-key.json";
 
-/// One account's supervisor lease row (`supervisor_leases`). Rows are never deleted, only
-/// marked released; `account::supervisor_lease` owns every write and its rules.
+fn default_supervisor_id() -> String {
+    crate::account::supervisor_bots::DEFAULT_SUPERVISOR_ID.to_string()
+}
+
+/// One supervisor bot's lease row (`supervisor_leases`, keyed by account and bot). Rows are
+/// never deleted, only marked released; `account::supervisor_lease` owns every write and its
+/// rules.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorLeaseRecord {
     pub user_id: String,
+    /// The bot this row leases; a record written before bots existed is bot `default`.
+    #[serde(default = "default_supervisor_id")]
+    pub supervisor_id: String,
     pub holder_machine_id: String,
-    /// `(relay_epoch << 32) | counter`; never decreases for one account.
+    /// `(relay_epoch << 32) | counter`; never decreases for one (account, bot) pair.
     pub fence: u64,
     pub expires_at: u64,
     pub checkpoint_id: Option<String>,
@@ -298,6 +306,84 @@ pub struct SupervisorLeaseRecord {
     pub reserved_for: Option<String>,
     pub reserved_fence: Option<u64>,
     pub updated_at: u64,
+}
+
+/// One registered supervisor bot (`supervisor_registry`). Bot `default` exists without a row
+/// until it is renamed. Rows are never deleted: a deleted bot keeps its row with `deleted_at`,
+/// so its id is never handed out again. `account::supervisor_bots` owns every write.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorBotRecord {
+    pub user_id: String,
+    pub supervisor_id: String,
+    pub name: String,
+    pub created_at: u64,
+    pub deleted_at: Option<u64>,
+}
+
+/// The per-account random key the relay keys chat token fingerprints with
+/// (`supervisor_token_keys`). It never leaves the relay account store.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorTokenKeyRecord {
+    pub user_id: String,
+    pub hmac_key: Vec<u8>,
+    pub created_at: u64,
+}
+
+impl std::fmt::Debug for SupervisorTokenKeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SupervisorTokenKeyRecord")
+            .field("user_id", &self.user_id)
+            .field("hmac_key", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+/// One chat token a bot claimed (`supervisor_token_fingerprints`): HMAC-SHA256 under the
+/// account key of the SHA-256 the client sent, never the token. A fingerprint belongs to at
+/// most one bot of the account.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorTokenFingerprintRecord {
+    pub user_id: String,
+    pub supervisor_id: String,
+    pub fingerprint: String,
+    pub platform: String,
+}
+
+/// `user_id -> supervisor_id -> lease`. Also reads the flat `user_id -> lease` map a store
+/// written before bots existed holds, as bot `default`.
+mod supervisor_lease_map {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer};
+
+    use super::SupervisorLeaseRecord;
+
+    pub type Map = BTreeMap<String, BTreeMap<String, SupervisorLeaseRecord>>;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Legacy(Box<SupervisorLeaseRecord>),
+        PerBot(BTreeMap<String, SupervisorLeaseRecord>),
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Map, D::Error> {
+        let raw = BTreeMap::<String, Entry>::deserialize(deserializer)?;
+        Ok(raw
+            .into_iter()
+            .map(|(user_id, entry)| {
+                let bots = match entry {
+                    Entry::Legacy(lease) => BTreeMap::from([(lease.supervisor_id.clone(), *lease)]),
+                    Entry::PerBot(bots) => bots,
+                };
+                (user_id, bots)
+            })
+            .collect())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -347,9 +433,20 @@ pub struct AccountStore {
     pub org_invites: BTreeMap<String, OrgInviteRecord>,
     #[serde(default)]
     pub machine_requests: BTreeMap<String, MachineRequestRecord>,
-    /// Supervisor lease rows keyed by user id. Empty on a replica without the lease tables.
+    /// Supervisor lease rows keyed by user id, then supervisor bot id. Empty on a replica
+    /// without the lease tables.
+    #[serde(default, deserialize_with = "supervisor_lease_map::deserialize")]
+    pub supervisor_leases: supervisor_lease_map::Map,
+    /// Registered supervisor bots keyed by user id, then bot id (deleted ones included).
     #[serde(default)]
-    pub supervisor_leases: BTreeMap<String, SupervisorLeaseRecord>,
+    pub supervisor_bots: BTreeMap<String, BTreeMap<String, SupervisorBotRecord>>,
+    /// Per-account chat token fingerprint keys keyed by user id.
+    #[serde(default)]
+    pub supervisor_token_keys: BTreeMap<String, SupervisorTokenKeyRecord>,
+    /// Claimed chat token fingerprints keyed by user id, then fingerprint.
+    #[serde(default)]
+    pub supervisor_token_fingerprints:
+        BTreeMap<String, BTreeMap<String, SupervisorTokenFingerprintRecord>>,
 }
 
 impl AccountStore {

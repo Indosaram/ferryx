@@ -119,6 +119,20 @@ pub struct AccountGrantOfferDelivered {
 /// requests on the control channel.
 pub const SUPERVISOR_LEASE_CAPABILITY: &str = "supervisorLeaseV1";
 
+/// Capability a relay advertises next to [`SUPERVISOR_LEASE_CAPABILITY`] when it leases each
+/// supervisor bot of an account separately (`supervisorId` on the lease frames) and answers
+/// the bot registry frames ([`SupervisorBotRequest`]). A daemon leases a bot other than
+/// [`DEFAULT_SUPERVISOR_ID`] only from a relay that advertises it.
+pub const SUPERVISOR_LEASE_V2_CAPABILITY: &str = "supervisorLeaseV2";
+
+/// The bot every account has; a lease frame without `supervisorId` addresses it.
+pub use crate::account::supervisor_bots::DEFAULT_SUPERVISOR_ID;
+
+/// The bot a lease frame addresses: its `supervisorId`, else [`DEFAULT_SUPERVISOR_ID`].
+fn supervisor_or_default(supervisor_id: &Option<String>) -> &str {
+    supervisor_id.as_deref().unwrap_or(DEFAULT_SUPERVISOR_ID)
+}
+
 /// Request header on the daemon's control upgrade listing the optional features the daemon
 /// serves. A relay that predates it ignores unknown headers.
 pub const DAEMON_CAPABILITIES_HEADER: &str = "x-ferryx-daemon-capabilities";
@@ -176,6 +190,9 @@ pub struct WsBridgeReady {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorLeaseAcquire {
     pub request_id: String,
+    /// The supervisor bot (`supervisorLeaseV2`); absent means [`DEFAULT_SUPERVISOR_ID`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_id: Option<String>,
     #[serde(default)]
@@ -186,6 +203,9 @@ pub struct SupervisorLeaseAcquire {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorLeaseRenew {
     pub request_id: String,
+    /// The supervisor bot (`supervisorLeaseV2`); absent means [`DEFAULT_SUPERVISOR_ID`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_id: Option<String>,
     pub fence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_id: Option<String>,
@@ -197,6 +217,9 @@ pub struct SupervisorLeaseRenew {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorLeaseRelease {
     pub request_id: String,
+    /// The supervisor bot (`supervisorLeaseV2`); absent means [`DEFAULT_SUPERVISOR_ID`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_id: Option<String>,
     pub fence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_id: Option<String>,
@@ -208,6 +231,9 @@ pub struct SupervisorLeaseRelease {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorLeaseQuery {
     pub request_id: String,
+    /// The supervisor bot (`supervisorLeaseV2`); absent means [`DEFAULT_SUPERVISOR_ID`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_id: Option<String>,
     /// The asking machine told the owner that no machine holds the lease, for the free span
     /// the relay last showed it: the relay records the first such reporter of the span
     /// ([`SupervisorLeaseNoHolder::reported_by`]). An older relay ignores the field.
@@ -235,6 +261,163 @@ impl SupervisorLeaseRequest {
             SupervisorLeaseRequest::SupervisorLeaseQuery(request) => &request.request_id,
         }
     }
+
+    /// The bot the frame leases; a frame from a daemon that predates bots leases
+    /// [`DEFAULT_SUPERVISOR_ID`].
+    pub fn supervisor_id(&self) -> &str {
+        supervisor_or_default(match self {
+            SupervisorLeaseRequest::SupervisorLeaseAcquire(request) => &request.supervisor_id,
+            SupervisorLeaseRequest::SupervisorLeaseRenew(request) => &request.supervisor_id,
+            SupervisorLeaseRequest::SupervisorLeaseRelease(request) => &request.supervisor_id,
+            SupervisorLeaseRequest::SupervisorLeaseQuery(request) => &request.supervisor_id,
+        })
+    }
+}
+
+/// Lists the account's live supervisor bots with their holders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorBotList {
+    pub request_id: String,
+}
+
+/// Registers a new bot; the relay derives its id from `name`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorBotCreate {
+    pub request_id: String,
+    pub name: String,
+}
+
+/// Renames a bot; its id never changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorBotRename {
+    pub request_id: String,
+    pub supervisor_id: String,
+    pub name: String,
+}
+
+/// Deletes a bot that no machine holds; [`DEFAULT_SUPERVISOR_ID`] cannot be deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorBotDelete {
+    pub request_id: String,
+    pub supervisor_id: String,
+}
+
+/// Read-only: which machine holds the bot's lease. Never counts the asker as a lease contact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorHolderLookup {
+    pub request_id: String,
+    pub supervisor_id: String,
+}
+
+/// One chat token, as the SHA-256 (lowercase hex) of the raw token; the relay never sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorTokenFingerprint {
+    /// `slack`, `telegram`, `discord`, ...
+    pub platform: String,
+    pub sha256: String,
+}
+
+/// Claims the bot's chat tokens: the set replaces the bot's previous claim, and a token
+/// another bot of the account claimed is refused with `CHAT_TOKEN_IN_USE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorTokenClaim {
+    pub request_id: String,
+    pub supervisor_id: String,
+    #[serde(default)]
+    pub fingerprints: Vec<SupervisorTokenFingerprint>,
+}
+
+/// Daemon-to-relay supervisor bot registry frames (`supervisorLeaseV2`), tagged like the lease
+/// frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum SupervisorBotRequest {
+    SupervisorBotList(SupervisorBotList),
+    SupervisorBotCreate(SupervisorBotCreate),
+    SupervisorBotRename(SupervisorBotRename),
+    SupervisorBotDelete(SupervisorBotDelete),
+    SupervisorHolderLookup(SupervisorHolderLookup),
+    SupervisorTokenClaim(SupervisorTokenClaim),
+}
+
+impl SupervisorBotRequest {
+    pub fn request_id(&self) -> &str {
+        match self {
+            SupervisorBotRequest::SupervisorBotList(request) => &request.request_id,
+            SupervisorBotRequest::SupervisorBotCreate(request) => &request.request_id,
+            SupervisorBotRequest::SupervisorBotRename(request) => &request.request_id,
+            SupervisorBotRequest::SupervisorBotDelete(request) => &request.request_id,
+            SupervisorBotRequest::SupervisorHolderLookup(request) => &request.request_id,
+            SupervisorBotRequest::SupervisorTokenClaim(request) => &request.request_id,
+        }
+    }
+}
+
+/// The machine holding a bot's live lease (not released, within expiry plus grace).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorBotHolder {
+    pub machine_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub fence: u64,
+    /// Seconds until the lease expires on the relay's clock (0 once only the grace is left).
+    pub expires_in_secs: u64,
+}
+
+/// One live supervisor bot of the account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorBotEntry {
+    pub supervisor_id: String,
+    pub name: String,
+    /// `None` for [`DEFAULT_SUPERVISOR_ID`] until it is renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<SupervisorBotHolder>,
+}
+
+/// The other bot that already claimed a token (`CHAT_TOKEN_IN_USE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorTokenConflict {
+    pub supervisor_id: String,
+    pub name: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SupervisorBotOutcome {
+    Ok,
+    Refused,
+    Unavailable,
+}
+
+/// The relay's one reply to every [`SupervisorBotRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub struct SupervisorBotAck {
+    pub request_id: String,
+    pub outcome: SupervisorBotOutcome,
+    /// `SupervisorBotList`: every live bot, `default` first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bots: Option<Vec<SupervisorBotEntry>>,
+    /// The bot a create, rename or holder lookup is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<SupervisorBotEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<SupervisorTokenConflict>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,9 +455,9 @@ pub struct SupervisorLeaseAck {
     pub account_machine_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
-    /// Machines of the asking account that spoke `supervisorLeaseV1` to this relay recently
-    /// (sorted relay machine ids, the asker included). `None` from a relay that predates the
-    /// field, so a daemon never reads an older relay's silence as "no peer supports leases".
+    /// Machines of the asking account that sent a lease request for the same bot to this relay
+    /// recently (sorted relay machine ids, the asker included). `None` from a relay that predates
+    /// the field, so a daemon never reads an older relay's silence as "no peer supports leases".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_capable_machines: Option<Vec<String>>,
     /// Set when the described row was released (not merely lapsed). `None` for a held or lapsed
@@ -939,6 +1122,7 @@ mod tests {
         assert_wire(
             SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
                 request_id: "r1".into(),
+                supervisor_id: None,
                 checkpoint_id: Some("ck1".into()),
                 force: false,
             }),
@@ -947,6 +1131,7 @@ mod tests {
         assert_wire(
             SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
                 request_id: "r2".into(),
+                supervisor_id: None,
                 fence: 3,
                 checkpoint_id: None,
                 reserved_for: Some("mach-b".into()),
@@ -1012,6 +1197,85 @@ mod tests {
             json!({"type": "SupervisorLeaseAck", "requestId": "q", "outcome": "released", "fence": 3,
                 "holderMachineId": "mach-a", "expiresInSecs": 0,
                 "released": {"reservedFor": "mach-b", "reservedForLabel": "Laptop B", "reservationExpiresInSecs": 90}}),
+        );
+    }
+
+    /// A v1 frame (no `supervisorId`) parses and leases `default`; a v2 frame names its bot,
+    /// and the bot registry frames and their ack keep their camelCase tagged wire shape.
+    #[test]
+    fn supervisor_lease_v2_wire_roundtrips() {
+        use serde_json::json;
+        let v1: SupervisorLeaseRequest = serde_json::from_value(
+            json!({"type": "SupervisorLeaseRenew", "requestId": "r", "fence": 4}),
+        )
+        .unwrap();
+        assert_eq!(v1.supervisor_id(), DEFAULT_SUPERVISOR_ID);
+        assert_wire(
+            SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
+                request_id: "q".into(),
+                supervisor_id: Some("work".into()),
+                no_holder_reported: false,
+            }),
+            json!({"type": "SupervisorLeaseQuery", "requestId": "q", "supervisorId": "work"}),
+        );
+        assert_wire(
+            SupervisorBotRequest::SupervisorTokenClaim(SupervisorTokenClaim {
+                request_id: "t".into(),
+                supervisor_id: "work".into(),
+                fingerprints: vec![SupervisorTokenFingerprint {
+                    platform: "slack".into(),
+                    sha256: "ab".repeat(32),
+                }],
+            }),
+            json!({"type": "SupervisorTokenClaim", "requestId": "t", "supervisorId": "work",
+                "fingerprints": [{"platform": "slack", "sha256": "ab".repeat(32)}]}),
+        );
+        assert_wire(
+            SupervisorBotRequest::SupervisorHolderLookup(SupervisorHolderLookup {
+                request_id: "h".into(),
+                supervisor_id: "work".into(),
+            }),
+            json!({"type": "SupervisorHolderLookup", "requestId": "h", "supervisorId": "work"}),
+        );
+        assert_wire(
+            SupervisorBotAck {
+                request_id: "c".into(),
+                outcome: SupervisorBotOutcome::Refused,
+                bots: None,
+                bot: None,
+                reason_code: Some("CHAT_TOKEN_IN_USE".into()),
+                conflict: Some(SupervisorTokenConflict {
+                    supervisor_id: "default".into(),
+                    name: "Home".into(),
+                    platform: "slack".into(),
+                }),
+            },
+            json!({"type": "SupervisorBotAck", "requestId": "c", "outcome": "refused",
+                "reasonCode": "CHAT_TOKEN_IN_USE",
+                "conflict": {"supervisorId": "default", "name": "Home", "platform": "slack"}}),
+        );
+        assert_wire(
+            SupervisorBotAck {
+                request_id: "l".into(),
+                outcome: SupervisorBotOutcome::Ok,
+                bots: Some(vec![SupervisorBotEntry {
+                    supervisor_id: "default".into(),
+                    name: "default".into(),
+                    created_at: None,
+                    holder: Some(SupervisorBotHolder {
+                        machine_id: "mach-a".into(),
+                        label: None,
+                        fence: 1,
+                        expires_in_secs: 100,
+                    }),
+                }]),
+                bot: None,
+                reason_code: None,
+                conflict: None,
+            },
+            json!({"type": "SupervisorBotAck", "requestId": "l", "outcome": "ok",
+                "bots": [{"supervisorId": "default", "name": "default",
+                    "holder": {"machineId": "mach-a", "fence": 1, "expiresInSecs": 100}}]}),
         );
     }
 

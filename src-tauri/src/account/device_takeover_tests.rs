@@ -290,20 +290,25 @@ async fn takeover_releases_the_old_installs_supervisor_lease() {
     let far = now_secs() + 3600;
     fx.state
         .mutate(|store| {
+            let held = |supervisor_id: &str| SupervisorLeaseRecord {
+                user_id: "user-a".into(),
+                supervisor_id: supervisor_id.into(),
+                holder_machine_id: "old-install".into(),
+                fence: 7,
+                expires_at: far,
+                checkpoint_id: None,
+                checkpoint_at: None,
+                released: false,
+                reserved_for: None,
+                reserved_fence: None,
+                updated_at: 1,
+            };
             store.supervisor_leases.insert(
                 "user-a".into(),
-                SupervisorLeaseRecord {
-                    user_id: "user-a".into(),
-                    holder_machine_id: "old-install".into(),
-                    fence: 7,
-                    expires_at: far,
-                    checkpoint_id: None,
-                    checkpoint_at: None,
-                    released: false,
-                    reserved_for: None,
-                    reserved_fence: None,
-                    updated_at: 1,
-                },
+                ["default", "work"]
+                    .into_iter()
+                    .map(|bot| (bot.to_string(), held(bot)))
+                    .collect(),
             );
             Ok(())
         })
@@ -316,14 +321,17 @@ async fn takeover_releases_the_old_installs_supervisor_lease() {
 
     assert_eq!(status, 200, "{body}");
     assert_eq!(record_id(&body), "rec-old-install");
-    let lease = fx.state.load().unwrap().supervisor_leases["user-a"].clone();
-    assert!(lease.released, "the old install's lease is released");
-    assert!(lease.expires_at < far, "and no longer blocks a sibling");
-    assert_eq!(
-        lease.holder_machine_id, "old-install",
-        "the new install never inherits a lease it did not take"
-    );
-    assert_eq!(lease.fence, 7);
+    let leases = fx.state.load().unwrap().supervisor_leases["user-a"].clone();
+    assert_eq!(leases.len(), 2, "one row per bot");
+    for (bot, lease) in leases {
+        assert!(lease.released, "the old install's {bot} lease is released");
+        assert!(lease.expires_at < far, "and no longer blocks a sibling");
+        assert_eq!(
+            lease.holder_machine_id, "old-install",
+            "the new install never inherits a lease it did not take"
+        );
+        assert_eq!(lease.fence, 7);
+    }
 }
 
 #[tokio::test]

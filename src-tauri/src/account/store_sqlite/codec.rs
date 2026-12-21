@@ -3,14 +3,20 @@ use rusqlite::{params, Connection, Transaction};
 use crate::account::store::{
     AccountStore, BillingStateRecord, DeviceAuthRecord, EnrollmentCodeRecord, GrantRecord,
     LoginCodeRecord, MachineRecord, MachineRequestRecord, OrgInviteRecord, OrgMemberRecord,
-    OrgRecord, PaymentEventRecord, SessionRecord, SubscriptionRecord, SupervisorLeaseRecord,
-    UserRecord,
+    OrgRecord, PaymentEventRecord, SessionRecord, SubscriptionRecord, SupervisorBotRecord,
+    SupervisorLeaseRecord, SupervisorTokenFingerprintRecord, SupervisorTokenKeyRecord, UserRecord,
 };
 
 /// Column list shared by every `supervisor_leases` read; matches [`supervisor_lease_from_row`].
 pub const SUPERVISOR_LEASE_SELECT: &str = "SELECT user_id, holder_machine_id, fence, expires_at, \
-     checkpoint_id, checkpoint_at, released, reserved_for, reserved_fence, updated_at \
-     FROM supervisor_leases";
+     checkpoint_id, checkpoint_at, released, reserved_for, reserved_fence, updated_at, \
+     supervisor_id FROM supervisor_leases";
+
+/// [`SUPERVISOR_LEASE_SELECT`] for a read-only replica that predates schema v9: its table has
+/// no `supervisor_id` column and every row is bot `default`.
+pub const SUPERVISOR_LEASE_SELECT_UNKEYED: &str = "SELECT user_id, holder_machine_id, fence, \
+     expires_at, checkpoint_id, checkpoint_at, released, reserved_for, reserved_fence, \
+     updated_at, 'default' FROM supervisor_leases";
 
 pub fn supervisor_lease_from_row(
     row: &rusqlite::Row<'_>,
@@ -28,6 +34,7 @@ pub fn supervisor_lease_from_row(
         reserved_for: row.get(7)?,
         reserved_fence: reserved_fence.map(|v| v as u64),
         updated_at: row.get::<_, i64>(9)? as u64,
+        supervisor_id: row.get(10)?,
     })
 }
 
@@ -447,8 +454,13 @@ pub fn load_store_from_connection(conn: &Connection) -> Result<AccountStore, Str
     }
 
     if table_exists(conn, "supervisor_leases")? {
+        let select = if column_exists(conn, "supervisor_leases", "supervisor_id")? {
+            SUPERVISOR_LEASE_SELECT
+        } else {
+            SUPERVISOR_LEASE_SELECT_UNKEYED
+        };
         let mut stmt = conn
-            .prepare(SUPERVISOR_LEASE_SELECT)
+            .prepare(select)
             .map_err(|err| format!("Failed to prepare supervisor_leases query: {err}"))?;
         let rows = stmt
             .query_map([], supervisor_lease_from_row)
@@ -458,7 +470,90 @@ pub fn load_store_from_connection(conn: &Connection) -> Result<AccountStore, Str
                 lease.map_err(|err| format!("Failed to read supervisor_lease row: {err}"))?;
             store
                 .supervisor_leases
+                .entry(record.user_id.clone())
+                .or_default()
+                .insert(record.supervisor_id.clone(), record);
+        }
+    }
+
+    if table_exists(conn, "supervisor_registry")? {
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id, supervisor_id, name, created_at, deleted_at \
+                 FROM supervisor_registry",
+            )
+            .map_err(|err| format!("Failed to prepare supervisor_registry query: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let deleted_at: Option<i64> = row.get(4)?;
+                Ok(SupervisorBotRecord {
+                    user_id: row.get(0)?,
+                    supervisor_id: row.get(1)?,
+                    name: row.get(2)?,
+                    created_at: row.get::<_, i64>(3)? as u64,
+                    deleted_at: deleted_at.map(|v| v as u64),
+                })
+            })
+            .map_err(|err| format!("Failed to query supervisor_registry: {err}"))?;
+        for bot in rows {
+            let record = bot.map_err(|err| format!("Failed to read supervisor bot row: {err}"))?;
+            store
+                .supervisor_bots
+                .entry(record.user_id.clone())
+                .or_default()
+                .insert(record.supervisor_id.clone(), record);
+        }
+    }
+
+    if table_exists(conn, "supervisor_token_keys")? {
+        let mut stmt = conn
+            .prepare("SELECT user_id, hmac_key, created_at FROM supervisor_token_keys")
+            .map_err(|err| format!("Failed to prepare supervisor_token_keys query: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(SupervisorTokenKeyRecord {
+                    user_id: row.get(0)?,
+                    hmac_key: row.get(1)?,
+                    created_at: row.get::<_, i64>(2)? as u64,
+                })
+            })
+            .map_err(|err| format!("Failed to query supervisor_token_keys: {err}"))?;
+        for key in rows {
+            let record =
+                key.map_err(|err| format!("Failed to read supervisor token key row: {err}"))?;
+            store
+                .supervisor_token_keys
                 .insert(record.user_id.clone(), record);
+        }
+    }
+
+    if table_exists(conn, "supervisor_token_fingerprints")? {
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id, supervisor_id, fingerprint, platform \
+                 FROM supervisor_token_fingerprints",
+            )
+            .map_err(|err| {
+                format!("Failed to prepare supervisor_token_fingerprints query: {err}")
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(SupervisorTokenFingerprintRecord {
+                    user_id: row.get(0)?,
+                    supervisor_id: row.get(1)?,
+                    fingerprint: row.get(2)?,
+                    platform: row.get(3)?,
+                })
+            })
+            .map_err(|err| format!("Failed to query supervisor_token_fingerprints: {err}"))?;
+        for fingerprint in rows {
+            let record = fingerprint
+                .map_err(|err| format!("Failed to read supervisor token fingerprint row: {err}"))?;
+            store
+                .supervisor_token_fingerprints
+                .entry(record.user_id.clone())
+                .or_default()
+                .insert(record.fingerprint.clone(), record);
         }
     }
 
@@ -1201,14 +1296,16 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
     // Lease rows are never deleted, and a whole-store save must never move a lease backwards:
     // `account::supervisor_lease` writes them with targeted SQL, so a store snapshot only
     // overwrites a row it is strictly newer than (higher fence, or same fence and later
-    // update), and the per-account fence high-water mark only ever grows.
+    // update), and the per-(account, bot) fence high-water mark only ever grows. Saves only
+    // run on a writable store, which is always migrated to the keyed v9 tables.
     if !store.supervisor_leases.is_empty() && table_exists(tx, "supervisor_leases")? {
         let mut upsert_stmt = tx
             .prepare(
                 "INSERT INTO supervisor_leases (user_id, holder_machine_id, fence, expires_at, \
-                 checkpoint_id, checkpoint_at, released, reserved_for, reserved_fence, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-                 ON CONFLICT(user_id) DO UPDATE SET \
+                 checkpoint_id, checkpoint_at, released, reserved_for, reserved_fence, updated_at, \
+                 supervisor_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                 ON CONFLICT(user_id, supervisor_id) DO UPDATE SET \
                  holder_machine_id=excluded.holder_machine_id, fence=excluded.fence, \
                  expires_at=excluded.expires_at, checkpoint_id=excluded.checkpoint_id, \
                  checkpoint_at=excluded.checkpoint_at, released=excluded.released, \
@@ -1221,12 +1318,17 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
             .map_err(|e| format!("Failed to prepare supervisor_lease upsert: {e}"))?;
         let mut fence_stmt = tx
             .prepare(
-                "INSERT INTO supervisor_lease_fences (user_id, last_fence) VALUES (?1, ?2) \
-                 ON CONFLICT(user_id) DO UPDATE SET \
+                "INSERT INTO supervisor_lease_fences (user_id, supervisor_id, last_fence) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(user_id, supervisor_id) DO UPDATE SET \
                  last_fence = MAX(supervisor_lease_fences.last_fence, excluded.last_fence)",
             )
             .map_err(|e| format!("Failed to prepare supervisor_lease_fences upsert: {e}"))?;
-        for lease in store.supervisor_leases.values() {
+        for lease in store
+            .supervisor_leases
+            .values()
+            .flat_map(|bots| bots.values())
+        {
             upsert_stmt
                 .execute(params![
                     lease.user_id,
@@ -1238,16 +1340,71 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
                     i64::from(lease.released),
                     lease.reserved_for,
                     lease.reserved_fence.map(|v| v as i64),
-                    lease.updated_at as i64
+                    lease.updated_at as i64,
+                    lease.supervisor_id
                 ])
                 .map_err(|e| format!("Failed to upsert supervisor_lease {}: {e}", lease.user_id))?;
             fence_stmt
-                .execute(params![lease.user_id, lease.fence as i64])
+                .execute(params![
+                    lease.user_id,
+                    lease.supervisor_id,
+                    lease.fence as i64
+                ])
                 .map_err(|e| {
                     format!(
                         "Failed to upsert supervisor_lease_fence {}: {e}",
                         lease.user_id
                     )
+                })?;
+        }
+    }
+
+    // Bot and key rows are written by `account::supervisor_bots` with targeted SQL. Neither is
+    // ever removed, so a whole-store save only adds rows it does not find and never renames or
+    // revives one: an older snapshot cannot undo a rename or a delete (a deletion is final).
+    // Token fingerprints are not saved at all: a claim replacement or a delete removes rows, and
+    // only `supervisor_bots` may write the set, so a stale snapshot cannot bring a dropped claim
+    // back.
+    if table_exists(tx, "supervisor_registry")? {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO supervisor_registry (user_id, supervisor_id, name, created_at, \
+                 deleted_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(user_id, supervisor_id) DO UPDATE SET \
+                 deleted_at = COALESCE(supervisor_registry.deleted_at, excluded.deleted_at)",
+            )
+            .map_err(|e| format!("Failed to prepare supervisor_registry upsert: {e}"))?;
+        for bot in store
+            .supervisor_bots
+            .values()
+            .flat_map(|bots| bots.values())
+        {
+            stmt.execute(params![
+                bot.user_id,
+                bot.supervisor_id,
+                bot.name,
+                bot.created_at as i64,
+                bot.deleted_at.map(|v| v as i64)
+            ])
+            .map_err(|e| {
+                format!(
+                    "Failed to upsert supervisor bot {}/{}: {e}",
+                    bot.user_id, bot.supervisor_id
+                )
+            })?;
+        }
+    }
+    if table_exists(tx, "supervisor_token_keys")? {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO supervisor_token_keys (user_id, hmac_key, created_at) \
+                 VALUES (?1, ?2, ?3) ON CONFLICT(user_id) DO NOTHING",
+            )
+            .map_err(|e| format!("Failed to prepare supervisor_token_keys insert: {e}"))?;
+        for key in store.supervisor_token_keys.values() {
+            stmt.execute(params![key.user_id, key.hmac_key, key.created_at as i64])
+                .map_err(|e| {
+                    format!("Failed to insert supervisor token key {}: {e}", key.user_id)
                 })?;
         }
     }
