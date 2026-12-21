@@ -198,7 +198,20 @@ struct ManagedXvfb {
 
 static MANAGED_XVFB: OnceLock<Mutex<Option<ManagedXvfb>>> = OnceLock::new();
 
+/// Serializes every Xlib and XTest call in the process. XInitThreads is not enough on
+/// libX11 < 1.8: concurrent XOpenDisplay/XCloseDisplay and XTest calls on separate
+/// Displays still corrupt libXext's per-extension display list (SIGSEGV in
+/// XextFindDisplay under XextAddDisplay, glibc heap aborts on thread exit). This module
+/// is the only in-process Xlib user, so one lock around each call removes the race on
+/// every libX11 version. Never hold it across `ensure_display`, which takes
+/// `MANAGED_XVFB` first.
+fn xlib_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn can_open_display(lib: &X11Lib, display: &CStr) -> bool {
+    let _xlib = xlib_lock();
     let ptr = unsafe { (lib.open_display)(display.as_ptr()) };
     if ptr.is_null() {
         return false;
@@ -327,6 +340,7 @@ pub fn is_x11_or_xvfb_capable() -> bool {
 pub fn probe_display() -> Result<(u32, u32), String> {
     let lib = X11Lib::load()?;
     let display_name = ensure_display()?;
+    let _xlib = xlib_lock();
     let display = unsafe { (lib.open_display)(display_name.as_ptr()) };
     if display.is_null() {
         return Err("XOpenDisplay returned null".into());
@@ -350,7 +364,10 @@ pub(crate) fn run_x11(
 ) -> Result<(), String> {
     let lib = X11Lib::load()?;
     let display_name = ensure_display()?;
-    let display = unsafe { (lib.open_display)(display_name.as_ptr()) };
+    let display = {
+        let _xlib = xlib_lock();
+        unsafe { (lib.open_display)(display_name.as_ptr()) }
+    };
     if display.is_null() {
         return Err("XOpenDisplay returned null".into());
     }
@@ -360,6 +377,7 @@ pub(crate) fn run_x11(
     }
     impl Drop for DisplayGuard {
         fn drop(&mut self) {
+            let _xlib = xlib_lock();
             unsafe {
                 (self.lib.close_display)(self.display);
             }
@@ -367,12 +385,15 @@ pub(crate) fn run_x11(
     }
     let _guard = DisplayGuard { lib, display };
 
-    let screen = unsafe { (lib.default_screen)(display) };
-    let root = unsafe { (lib.default_root_window)(display) };
+    let (screen, root) = {
+        let _xlib = xlib_lock();
+        unsafe { ((lib.default_screen)(display), (lib.default_root_window)(display)) }
+    };
     let interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
     while !handoff.is_stopped() {
         let started = Instant::now();
+        let xlib = xlib_lock();
         let width = (unsafe { (lib.display_width)(display, screen) }).max(0) as u32 & !1;
         let height = (unsafe { (lib.display_height)(display, screen) }).max(0) as u32 & !1;
         if width < 2 || height < 2 {
@@ -390,6 +411,7 @@ pub(crate) fn run_x11(
                 ZPIXMAP,
             )
         };
+        drop(xlib);
         if img.is_null() {
             return Err("XGetImage returned null".into());
         }
@@ -429,6 +451,7 @@ pub(crate) fn run_x11(
                 }
             }
             if let Some(destroy) = ximg.f.destroy_image {
+                let _xlib = xlib_lock();
                 destroy(img);
             }
             crate::capture_linux::CapturedFrame {
@@ -514,6 +537,7 @@ impl Drop for X11InputInjector {
         let _ = self.unicode_batch.take_pending();
         self.pending_surrogate = None;
         if !self.display.is_null() {
+            let _xlib = xlib_lock();
             unsafe {
                 (self.x11.close_display)(self.display);
             }
@@ -526,7 +550,10 @@ impl X11InputInjector {
         let x11 = X11Lib::load().map_err(io::Error::other)?;
         let xtest = XTestLib::load().map_err(io::Error::other)?;
         let display_name = ensure_display().map_err(io::Error::other)?;
-        let display = unsafe { (x11.open_display)(display_name.as_ptr()) };
+        let display = {
+            let _xlib = xlib_lock();
+            unsafe { (x11.open_display)(display_name.as_ptr()) }
+        };
         if display.is_null() {
             return Err(io::Error::other("XOpenDisplay returned null"));
         }
@@ -565,8 +592,11 @@ impl X11InputInjector {
             let presses: Vec<KeyAction> = held_mods.into_iter().map(KeyAction::Press).collect();
             self.apply_modifiers(&presses);
         }
-        unsafe {
-            (self.x11.flush)(self.display);
+        {
+            let _xlib = xlib_lock();
+            unsafe {
+                (self.x11.flush)(self.display);
+            }
         }
         Ok(())
     }
@@ -611,6 +641,7 @@ impl X11InputInjector {
 
     fn fake_key_evdev(&self, evdev_code: u16, down: bool) {
         let x11_keycode = c_uint::from(evdev_code) + 8;
+        let _xlib = xlib_lock();
         unsafe {
             (self.xtest.fake_key_event)(
                 self.display,
@@ -670,6 +701,7 @@ impl X11InputInjector {
             | InputEventType::PenDown
             | InputEventType::PenUp => {
                 let (px, py) = map_normalized_to_output(event.x, event.y, self.geometry);
+                let _xlib = xlib_lock();
                 unsafe {
                     (self.xtest.fake_motion_event)(
                         self.display,
@@ -706,6 +738,7 @@ impl X11InputInjector {
                 let steps_y = dy.abs().clamp(0, 10);
                 let btn_y = if dy < 0 { 4u32 } else { 5u32 };
                 for _ in 0..steps_y {
+                    let _xlib = xlib_lock();
                     unsafe {
                         (self.xtest.fake_button_event)(self.display, btn_y, 1, CURRENT_TIME);
                         (self.xtest.fake_button_event)(self.display, btn_y, 0, CURRENT_TIME);
@@ -714,6 +747,7 @@ impl X11InputInjector {
                 let steps_x = dx.abs().clamp(0, 10);
                 let btn_x = if dx > 0 { 7u32 } else { 6u32 };
                 for _ in 0..steps_x {
+                    let _xlib = xlib_lock();
                     unsafe {
                         (self.xtest.fake_button_event)(self.display, btn_x, 1, CURRENT_TIME);
                         (self.xtest.fake_button_event)(self.display, btn_x, 0, CURRENT_TIME);
@@ -769,6 +803,7 @@ impl X11InputInjector {
             }
             InputEventType::Reset => {
                 for btn in [1u32, 2, 3] {
+                    let _xlib = xlib_lock();
                     unsafe {
                         (self.xtest.fake_button_event)(self.display, btn, 0, CURRENT_TIME);
                     }
@@ -787,8 +822,11 @@ impl X11InputInjector {
             | InputEventType::GamepadButtonDown
             | InputEventType::GamepadButtonUp => {}
         }
-        unsafe {
-            (self.x11.flush)(self.display);
+        {
+            let _xlib = xlib_lock();
+            unsafe {
+                (self.x11.flush)(self.display);
+            }
         }
         Ok(())
     }
