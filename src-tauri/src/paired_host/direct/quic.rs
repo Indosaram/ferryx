@@ -143,12 +143,15 @@ pub fn spawn_liveness_watch(connection: Connection) -> tokio::task::JoinHandle<(
             tokio::time::Instant::now(),
         );
         loop {
-            tokio::select! {
+            // The tick's own instant is when it was due, not when this task ran. Probe spacing and
+            // the deadline are whole multiples of the check interval, so timing them on the wake
+            // instead let a few microseconds of scheduling delay miss a due probe or verdict by a
+            // full interval: detection ran 2.25 s after a probe that went out 0.75 s after the
+            // loss instead of 2.0 s after one at 0.5 s, past the relay fallback's 3 s budget.
+            let now = tokio::select! {
                 _ = &mut closed => return,
-                _ = check.tick() => {}
-            }
-            // The tick's own instant is when it was due, not when this task ran.
-            let now = tokio::time::Instant::now();
+                due = check.tick() => due,
+            };
             let deadline = LIVENESS_DEADLINE.max(connection.rtt() * 4);
             if let Some(silent) = clock.observe(now, connection.stats().frame_rx.acks, deadline) {
                 tracing::info!(
