@@ -8187,10 +8187,7 @@ mod tests {
         account: &str,
         fence: u64,
     ) -> Option<crate::agent_control::fence::SupervisorFence> {
-        Some(crate::agent_control::fence::SupervisorFence {
-            account: account.into(),
-            fence,
-        })
+        Some(crate::agent_control::fence::SupervisorFence::new(account, fence))
     }
 
     fn send_op(session_id: &str, request_id: &str) -> AgentControlOp {

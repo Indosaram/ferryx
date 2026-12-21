@@ -3217,6 +3217,7 @@ mod tests {
         let state = SupervisorLeaseState::new(
             account.map(str::to_owned),
             "mach-a".into(),
+            SupervisorId::default(),
             VALID_FOR,
             machine,
             clock,
