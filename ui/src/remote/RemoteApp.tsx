@@ -4583,6 +4583,16 @@ export const RemoteHostConnection: React.FC<{
   const panelLease = phoneHome ? null : supervisorLeaseCards(phoneSupervisor, false);
   const [decisionGoneAtMs, setDecisionGoneAtMs] = useState<number | null>(null);
   const phoneLeaseNotices = phoneHome ? supervisorLeaseNotices(phoneSupervisor) : [];
+  // Lease news replaces the setup card, but archived goals alone do not say why there is nobody
+  // to talk to: without this line the screen has no message box and no reason for it.
+  if (panelState.kind === "ready" && panelHostId === null && setupHost.kind === "none" &&
+    phoneLeaseNotices.length > 0 && !phoneLeaseNotices.some((notice) => notice.tone === "warning")) {
+    phoneLeaseNotices.push({
+      key: "no-supervisor-host",
+      tone: "warning",
+      body: <p data-testid="supervisor-no-host" className="text-phone-body text-chat-foreground">{NO_HUB_HOST_MESSAGE}</p>,
+    });
+  }
   if (phoneHome && decisionGoneAtMs !== null) {
     phoneLeaseNotices.push({
       key: `decision-gone:${decisionGoneAtMs}`,

@@ -887,7 +887,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
         ) : (
           // No supervisor to talk to yet (still loading, off, or unreadable): only its messages.
           <div data-testid="phone-supervisor-notices" className="min-h-0 flex-1 overflow-y-auto px-5 scrollbar-none">
-            {state.kind === "loading" && notices.length === 0 ? (
+            {state.kind === "loading" ? (
               <p data-testid="phone-panel-loading" role="status" className="py-4 text-sm text-chat-foreground-secondary">
                 Checking your computers…
               </p>
