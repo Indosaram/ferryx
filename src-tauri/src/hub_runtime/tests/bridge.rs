@@ -145,11 +145,17 @@ async fn a_paired_send_is_refused_when_the_goal_moved_after_its_claim() {
     .await;
 }
 
+/// `ferryx_hub::paired_lane` installs its transport into a process-wide slot (`ferryx-hub` is
+/// compiled without `cfg(test)` here), so tests that install or assert on the process-wide
+/// paired-lane transport must not interleave across test threads.
+static PAIRED_LANE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Once a generation's tasks ended, nothing it installed for the process is left: no
 /// paired-lane transport, no dispatcher fence gate, and its runtime is no longer the one
 /// requests write through.
 #[tokio::test]
 async fn an_ended_generation_leaves_no_paired_transport_fence_gate_or_runtime_behind() {
+    let _serial = PAIRED_LANE_TEST_LOCK.lock().await;
     let supervisor = ferryx_hub::supervisor::SupervisorRuntime::new();
     let bridge = Arc::new(DaemonBridge::new(DaemonClient::new(), None));
     ferryx_hub::paired_lane::install(Arc::new(paired_lane::PairedLanes(bridge)));
@@ -216,6 +222,7 @@ async fn an_ended_generation_leaves_no_paired_transport_fence_gate_or_runtime_be
 /// gate (a lease promotion overlapping the stand-down) leaves the newer ones in place.
 #[tokio::test]
 async fn an_ending_generation_keeps_a_newer_generations_transport_and_fence_gate() {
+    let _serial = PAIRED_LANE_TEST_LOCK.lock().await;
     let old = ferryx_hub::supervisor::SupervisorRuntime::new();
     let old_host: Arc<dyn ferryx_hub::paired_lane::PairedLaneHost> = Arc::new(
         paired_lane::PairedLanes(Arc::new(DaemonBridge::new(DaemonClient::new(), None))),
