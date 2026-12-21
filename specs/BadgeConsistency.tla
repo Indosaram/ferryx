@@ -20,7 +20,7 @@
  * Out of scope: IPC failures, Dock drawing (Windows reports `supported: false`), window close
  * (a closed window's entry is removed the same way the focus fallback works).
  *)
-EXTENDS Naturals, FiniteSets
+EXTENDS Integers, FiniteSets
 
 CONSTANTS
     Sessions,
