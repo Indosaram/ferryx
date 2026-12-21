@@ -7,6 +7,8 @@ import { useDesktopContinuity } from "./lib/useDesktopContinuity";
 import { deriveContinuitySelection } from "./lib/continuitySelection";
 
 import { BootSplash } from "./components/BootSplash";
+import { DemoModeBanner } from "./components/DemoModeBanner";
+import { createDemoWorkspaceFixture, isDemoModeSearch } from "./lib/demoMode";
 import { CommandPalette } from "./components/CommandPalette";
 import { ACTIVITY_BAR_MODES, DesktopActivityBar, MAC_TRAFFIC_LIGHT_OVERHANG } from "./components/activity/DesktopActivityBar";
 import { BrowserAgentApprovalCard } from "./components/BrowserAgentApprovalCard";
@@ -204,6 +206,7 @@ import {
   getInitialProject,
   listRemoteDevices,
   getSystemPermissionsStatus,
+  isDemoMode,
   isTauriRuntime,
   listWorktrees,
   loadSession,
@@ -826,30 +829,48 @@ const LANE_ACTION_LABELS: Record<LaneLifecycleAction, string> = {
 export function App() {
   useApplyAppearanceSettings();
   const [isNativeRuntime] = useState(() => isTauriRuntime());
+  const [demoMode, setDemoMode] = useState<boolean>(() =>
+    !isTauriRuntime() && typeof window !== "undefined" ? isDemoModeSearch(window.location.search) : false,
+  );
+  const [demoResolved, setDemoResolved] = useState<boolean>(() => !isTauriRuntime());
+  const demoFixture = useMemo(() => (demoMode ? createDemoWorkspaceFixture() : null), [demoMode]);
   const [bootstrap, setBootstrap] = useState<ProjectBootstrap | null>(() =>
     isNativeRuntime ? null : loadProjectBootstrap(),
   );
+
+  useEffect(() => {
+    if (!isNativeRuntime) return;
+    let cancelled = false;
+    void isDemoMode().then((active) => {
+      if (cancelled) return;
+      setDemoMode(active);
+      setDemoResolved(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isNativeRuntime]);
 
   // Once-per-app startup effects run only in the primary window; a secondary window ("ws-<id>")
   // must not poll for updates or show the Store migration notice a second time.
   const [isPrimary] = useState(() => isPrimaryWindow());
 
   useEffect(() => {
-    if (isNativeRuntime && isPrimary) return startUpdatePolling();
-  }, [isNativeRuntime, isPrimary]);
+    if (isNativeRuntime && isPrimary && demoResolved && !demoMode) return startUpdatePolling();
+  }, [isNativeRuntime, isPrimary, demoResolved, demoMode]);
 
   useEffect(() => {
-    if (isNativeRuntime && isPrimary) void maybeShowWindowsStoreMigrationNotice();
-  }, [isNativeRuntime, isPrimary]);
+    if (isNativeRuntime && isPrimary && demoResolved && !demoMode) void maybeShowWindowsStoreMigrationNotice();
+  }, [isNativeRuntime, isPrimary, demoResolved, demoMode]);
 
   useEffect(() => {
-    if (isNativeRuntime && isPrimary) {
+    if (isNativeRuntime && isPrimary && demoResolved && !demoMode) {
       return startBrowserSyncBridge((error) => console.warn("browser sync bridge", error));
     }
-  }, [isNativeRuntime, isPrimary]);
+  }, [isNativeRuntime, isPrimary, demoResolved, demoMode]);
 
   useEffect(() => {
-    if (!isNativeRuntime) {
+    if (!isNativeRuntime || !demoResolved || demoMode) {
       return;
     }
     let cancelled = false;
@@ -988,7 +1009,99 @@ export function App() {
       cancelled = true;
       void corruptionReady.then((dispose) => dispose());
     };
-  }, [isNativeRuntime, isPrimary]);
+  }, [isNativeRuntime, isPrimary, demoResolved, demoMode]);
+
+  if (!demoResolved) return <BootSplash label="Initializing project" />;
+
+  if (demoMode && demoFixture) {
+    const handleExitDemo = () => {
+      if (isNativeRuntime) {
+        window.close();
+        return;
+      }
+      setDemoMode(false);
+    };
+    return (
+      <div className="flex h-screen w-screen flex-col bg-background text-foreground overflow-hidden">
+        <DemoModeBanner onExit={handleExitDemo} />
+        <div className="flex flex-1 min-h-0">
+          <aside className="w-60 shrink-0 border-r border-border bg-card p-3 flex flex-col gap-3">
+            <div>
+              <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                Workspace
+              </div>
+              <div className="mt-1 text-[13px] font-medium text-foreground">
+                {demoFixture.workspace.workspaceId}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                Worktrees
+              </div>
+              <div className="mt-1.5 flex flex-col gap-1.5">
+                {demoFixture.worktrees.map((wt) => (
+                  <div
+                    key={wt.path}
+                    className="rounded border border-border bg-background px-2 py-1.5 text-[12px]"
+                  >
+                    <div className="font-medium text-foreground truncate">
+                      {wt.branch?.replace(/^refs\/heads\//, "") ?? wt.path}
+                    </div>
+                    <div className="text-[11px] text-muted-foreground truncate">{wt.head}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </aside>
+          <main className="flex-1 min-w-0 grid grid-cols-1 lg:grid-cols-2 gap-px bg-border">
+            <div className="flex flex-col bg-background min-h-0">
+              {demoFixture.panes.map((pane) => (
+                <section
+                  key={pane.id}
+                  className="flex-1 min-h-0 border-b border-border last:border-b-0 flex flex-col"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5 text-[12px]">
+                    <span className="font-medium truncate">{pane.title}</span>
+                    <span
+                      className={cn(
+                        "text-[11px]",
+                        pane.status === "done" ? "text-status-success" : "text-status-warning",
+                      )}
+                    >
+                      {pane.status}
+                    </span>
+                  </div>
+                  <pre className="flex-1 overflow-auto p-3 font-mono text-[12px] leading-relaxed text-foreground">
+                    {pane.lines.join("\n")}
+                  </pre>
+                </section>
+              ))}
+            </div>
+            <section className="flex flex-col bg-background min-h-0">
+              <div className="flex items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5 text-[12px]">
+                <span className="font-medium truncate">{demoFixture.previewTab.title}</span>
+                <span className="text-[11px] text-muted-foreground truncate">
+                  {demoFixture.previewTab.worktreeSlug}
+                </span>
+              </div>
+              <div className="flex-1 p-6 flex flex-col items-start justify-center gap-2">
+                <div className="text-[13px] font-medium text-foreground">
+                  Isolated Split Preview
+                </div>
+                <p className="text-[12px] text-muted-foreground max-w-md">
+                  Demo mode runs purely in memory without touching real Git worktrees,
+                  session_state.json, or any running Ferryx daemon PTYs.
+                </p>
+                <code className="rounded border border-border bg-card px-2 py-1 text-[11px] text-foreground">
+                  {demoFixture.previewTab.url}
+                </code>
+              </div>
+            </section>
+          </main>
+        </div>
+      </div>
+    );
+  }
 
   if (!bootstrap) return <BootSplash label="Initializing project" />;
 

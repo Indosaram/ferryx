@@ -285,6 +285,20 @@ export function isTauriRuntime() {
   return isTauri();
 }
 
+export async function isDemoMode(): Promise<boolean> {
+  if (!isTauri()) {
+    if (typeof window === "undefined") return false;
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get("demo")?.trim().toLowerCase();
+    return raw === "1" || raw === "true";
+  }
+  try {
+    return await invokeCommand<boolean>("cmd_app_is_demo_mode");
+  } catch {
+    return false;
+  }
+}
+
 export async function registerProject(request: { workspaceId: string; repoPath: string }) {
   return invokeCommand<RegisteredProject>("cmd_project_register", { request });
 }
