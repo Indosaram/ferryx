@@ -338,6 +338,19 @@ async fn peer_chat_accepts_memory_ops_for_hosted_bot_and_refuses_foreign_bot_409
     assert_eq!(foreign["error"]["details"]["holderMachineId"], "mach-ops");
     assert_eq!(foreign["error"]["details"]["holderLabel"], "Ops Box");
 
+    // On a host running `default`, `/peer/chat` with `supervisorId:"work"` is refused 409.
+    crate::hub_runtime::set_hosted_state_for_test(Some(
+        crate::hub_runtime::HostedBot::Bot(ferryx_hub::supervisor_home::SupervisorId::default()),
+    ));
+    let (status, _, wrong_work) = gateway
+        .post(&token, r#"{"op":"queryMemories","supervisorId":"work"}"#)
+        .await;
+    assert_eq!(status, 409, "{wrong_work}");
+    assert_eq!(
+        wrong_work["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
+
     crate::hub_runtime::chat_dispatch::use_test_stores(None);
     crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(&ops, None);
     crate::hub_runtime::set_hosted_state_for_test(prev);

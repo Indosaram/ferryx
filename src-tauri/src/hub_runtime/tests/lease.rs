@@ -1565,6 +1565,7 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
     let opened = Arc::new(std::sync::Mutex::new(Vec::<Option<std::path::PathBuf>>::new()));
     let work = SupervisorId::parse("work").unwrap();
 
+    let before_sessions = server.session_router.list_sessions().await;
     let opened_work = Arc::clone(&opened);
     switch_hosted_bot_in(home.path(), Arc::clone(&server), Some(work.clone()), move |_, cfg| {
         opened_work.lock().unwrap().push(cfg.database_path);
@@ -1576,9 +1577,20 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
     assert_eq!(hosted_state(), HostedBot::Bot(work.clone()));
     assert_eq!(
         load_supervisors_in(home.path()).unwrap().hosted_bot,
-        Some(work)
+        Some(work.clone())
     );
-    assert_eq!(opened.lock().unwrap().len(), 1);
+    let expected_db = home.path().join(".ferryx/hubs").join(work.as_str()).join("hub.sqlite");
+    assert_eq!(
+        opened.lock().unwrap().first().and_then(|p| p.as_deref()),
+        Some(expected_db.as_path()),
+        "host work opens ~/.ferryx/hubs/work/hub.sqlite"
+    );
+    assert_eq!(
+        server.session_router.list_sessions().await,
+        before_sessions,
+        "switching hosted bot never touches daemon PTY sessions"
+    );
+    assert!(server.handover_manager.accept_gate_open());
 
     // Unhost parks without calling open and keeps hub_parked() false so ensure_open stays inert.
     let opened_unhost = Arc::clone(&opened);

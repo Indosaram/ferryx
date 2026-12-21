@@ -2150,3 +2150,84 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
     crate::hub_runtime::set_hosted_state_for_test(prev);
     gateway.stop().await;
 }
+
+#[tokio::test]
+async fn snapshot_refusal_re_resolves_holder_and_succeeds_via_peer_read() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    let default_bot = ferryx_hub::supervisor_home::SupervisorId::default();
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(
+        crate::hub_runtime::HostedBot::Bot(work),
+    ));
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
+        &default_bot,
+        Some(crate::remote::protocol::SupervisorBotHolder {
+            holder_machine_id: "mach-stale".into(),
+            holder_label: Some("Stale".into()),
+            fence: 1,
+            expires_in_secs: 60,
+        }),
+    );
+
+    let work_gateway = Gateway::start().await;
+    let token = work_gateway.authorized_machine_token();
+    let (status, _, refusal) = work_gateway
+        .get("/api/v1/supervisor?supervisorId=default", &token)
+        .await;
+    assert_eq!(status, 409, "{refusal}");
+    assert_eq!(
+        refusal["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
+    assert_eq!(refusal["error"]["details"]["holderMachineId"], "mach-stale");
+
+    // Client notes refusal so next lookup resolves the real holder of `default`.
+    assert!(crate::hub_runtime::HOLDER_LOOKUP.note_refusal(
+        &default_bot,
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    ));
+    assert!(crate::hub_runtime::HOLDER_LOOKUP.cached(&default_bot).is_none());
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
+        &default_bot,
+        Some(crate::remote::protocol::SupervisorBotHolder {
+            holder_machine_id: "mach-def".into(),
+            holder_label: Some("Default Host".into()),
+            fence: 2,
+            expires_in_secs: 60,
+        }),
+    );
+    work_gateway.stop().await;
+
+    // Now talk to the machine hosting `default` via the existing peer/read route.
+    crate::hub_runtime::set_hosted_state_for_test(Some(
+        crate::hub_runtime::HostedBot::Bot(default_bot.clone()),
+    ));
+    let def_gateway = Gateway::start().await;
+    let peer_token = def_gateway.machine_peer_token("mach-work");
+    let (status, _, snap) = def_gateway
+        .post_to(
+            PEER_READ,
+            &peer_token,
+            r#"{"view":"snapshot","supervisorId":"default"}"#,
+        )
+        .await;
+    assert_eq!(status, 200, "{snap}");
+
+    // Same peer/read route targeting `work` on the `default` host is refused SUPERVISOR_NOT_HOSTED.
+    let (status, _, wrong_bot) = def_gateway
+        .post_to(
+            PEER_READ,
+            &peer_token,
+            r#"{"view":"snapshot","supervisorId":"work"}"#,
+        )
+        .await;
+    assert_eq!(status, 409, "{wrong_bot}");
+    assert_eq!(
+        wrong_bot["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
+
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(&default_bot, None);
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+    def_gateway.stop().await;
+}

@@ -36,7 +36,7 @@ fn failure_opt_details(
 
 fn request_failure_to_ipc(failure: ferryx_hub::supervisor::request::RequestFailure) -> IpcError {
     let details = failure.to_json();
-    failure_with_details(failure.message, failure.code, details)
+    failure_opt_details(failure.message, Some(failure.code), Some(details))
 }
 
 fn snapshot_from(response: DaemonResponse) -> Result<serde_json::Value, IpcError> {
