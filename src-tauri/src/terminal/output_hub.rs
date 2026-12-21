@@ -1118,7 +1118,10 @@ impl CompressionDriverState {
         {
             let mut inner = self.inner.lock();
             let latest_coalesced = due + SCREEN_MIRROR_COALESCING_SLACK;
-            if inner.wake_at.is_some_and(|wake_at| latest_coalesced >= wake_at) {
+            if inner
+                .wake_at
+                .is_some_and(|wake_at| latest_coalesced >= wake_at)
+            {
                 return false;
             }
             inner.wake_at = Some(due);
@@ -4935,12 +4938,7 @@ mod tests {
         for session in sessions {
             hub.publish(session, &b"output"[..]).expect("publish");
         }
-        let session = hub
-            .sessions
-            .read()
-            .get("a")
-            .cloned()
-            .expect("session hub");
+        let session = hub.sessions.read().get("a").cloned().expect("session hub");
         let wait = session
             .read()
             .screen
