@@ -221,8 +221,9 @@ export function useGraceAction<T>(graceMs: number = ACTION_GRACE_MS) {
   const queue = useCallback(
     (value: T, run: (value: T) => void) => {
       runRef.current = run;
-      setNow(Date.now());
-      setQueued({ value, deadline: Date.now() + graceMs });
+      const startedAt = Date.now();
+      setNow(startedAt);
+      setQueued({ value, deadline: startedAt + graceMs });
     },
     [graceMs],
   );
