@@ -2,7 +2,8 @@
 //!
 //! omo's plist carried `OMON_GITHUB_SOURCE_ENABLED`, `OMON_DEFAULT_EFFORT`, `SLACK_HOME_CHANNEL`,
 //! and related settings in `EnvironmentVariables`. The ferryx daemon is started with its
-//! own environment, so those settings are copied once into `~/.ferryx/hub/env` (mode 0600,
+//! own environment, so those settings are copied once into the hub env file (`env` in the hosted
+//! bot's home, [`crate::supervisor_home`]; mode 0600,
 //! `KEY=VALUE` lines) by `ferryx hub env import --from-plist <plist>`. The hub reads every
 //! setting through [`var`]: the daemon's own environment wins, then the file. Child processes
 //! get the file's entries too, unless the daemon already sets them, as omo's children did.
@@ -55,7 +56,7 @@ pub fn home() -> Option<PathBuf> {
 }
 
 /// The hub workspace root: an explicit `OMON_WORKSPACE_ROOT` value if set (a blank value counts
-/// as unset), else `<home>/.ferryx/hub/workspace`. Lives here, not in the Slack client, so a
+/// as unset), else `workspace` in the default bot's home. Lives here, not in the Slack client, so a
 /// build without `hub-slack` still resolves the workspace every hub session runs in.
 pub fn workspace_root_from(
     configured: Option<String>,
@@ -64,10 +65,18 @@ pub fn workspace_root_from(
     configured
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| home.map(|home| home.join(".ferryx").join("hub").join("workspace")))
+        .or_else(|| {
+            home.map(|home| {
+                crate::supervisor_home::supervisor_home_in(
+                    home,
+                    &crate::supervisor_home::SupervisorId::default(),
+                )
+                .join(crate::supervisor_home::WORKSPACE_DIR)
+            })
+        })
 }
 
-/// `~/.ferryx/hub/env`, or `FERRYX_HUB_ENV_FILE`. The home is [`home_dir`].
+/// `env` in the default bot's home, or `FERRYX_HUB_ENV_FILE`. The home is [`home_dir`].
 ///
 /// A test of this crate, or of the app (feature `test-env-isolation`, which only the app's
 /// dev-dependencies enable), never falls back to the default path: on the machine that runs the
@@ -84,7 +93,13 @@ fn env_file_path_from(explicit: Option<OsString>, home: Option<PathBuf>) -> Opti
     if cfg!(any(test, feature = "test-env-isolation")) {
         return None;
     }
-    home.map(|home| home.join(".ferryx").join("hub").join("env"))
+    home.map(|home| {
+        crate::supervisor_home::supervisor_home_in(
+            &home,
+            &crate::supervisor_home::SupervisorId::default(),
+        )
+        .join("env")
+    })
 }
 
 /// Entries from the hub env file, read once. A missing or unreadable file is empty.

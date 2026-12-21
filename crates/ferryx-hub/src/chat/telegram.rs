@@ -1,8 +1,8 @@
 //! Telegram as an owner chat (plan todo 13). The live connection is compiled only with
 //! `hub-telegram`; parsing, routing and the work tools are always built.
 //!
-//! - **Token.** `FERRYX_HUB_TELEGRAM_TOKEN` (or `_FILE`, or `~/.ferryx/hub/secrets/
-//!   telegram-bot-token`) through [`crate::config::secret_from_env`]. It is never stored in
+//! - **Token.** `FERRYX_HUB_TELEGRAM_TOKEN` (or `_FILE`, or `secrets/telegram-bot-token` in the
+//!   bot's home) through [`crate::config::secret_from_env`]. It is never stored in
 //!   the database and never logged: every Bot API URL carries it, so transport errors are
 //!   reported without their URL.
 //! - **Owner.** `FERRYX_HUB_TELEGRAM_OWNER` or `ownerTelegramId`: a numeric user id. Only that

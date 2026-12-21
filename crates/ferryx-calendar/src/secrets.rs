@@ -1,6 +1,6 @@
 //! Where connection secrets (OAuth tokens, CalDAV passwords) live. The hub may inject its own
 //! store; [`FileSecretStore`] is the default, the same owner-only secret files the hub keeps
-//! under `~/.ferryx/hub/secrets`. Nothing here ever writes a secret to the environment.
+//! in the `secrets` directory of its bot home. Nothing here ever writes a secret to the environment.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

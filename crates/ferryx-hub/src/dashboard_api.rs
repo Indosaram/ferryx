@@ -1,4 +1,4 @@
-//! The omo-gateway dashboard API the omo web UI (`~/.ferryx/hub/web`) calls on the tracker port.
+//! The omo-gateway dashboard API the omo web UI (`web` in the bot's home) calls on the tracker port.
 //!
 //! omo's `src/dashboard.rs` is the spec: the Host/Origin guard, session detail, messages and
 //! delete, cron job get/update/delete, and bot profile CRUD. List routes return omo's
@@ -1936,7 +1936,7 @@ type OverflowRow = (
 );
 
 /// The dashboard web root: `DASHBOARD_WEB_ROOT` (the omo plist name) unless
-/// `FERRYX_HUB_WEB_ROOT` overrides it, else `~/.ferryx/hub/web`.
+/// `FERRYX_HUB_WEB_ROOT` overrides it, else `web` in the default bot's home.
 pub fn web_root_from(
     ferryx: Option<std::ffi::OsString>,
     omo: Option<std::ffi::OsString>,
@@ -1948,8 +1948,12 @@ pub fn web_root_from(
     if let Some(path) = omo.filter(|p| !p.is_empty()) {
         return path.into();
     }
-    home.map(|home| std::path::PathBuf::from(home).join(".ferryx/hub/web"))
-        .unwrap_or_else(|| std::path::PathBuf::from(".ferryx/hub/web"))
+    let home = home.map(std::path::PathBuf::from).unwrap_or_default();
+    crate::supervisor_home::supervisor_home_in(
+        &home,
+        &crate::supervisor_home::SupervisorId::default(),
+    )
+    .join("web")
 }
 
 // ---------------------------------------------------------------------------------------
