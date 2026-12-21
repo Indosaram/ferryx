@@ -475,8 +475,9 @@ build with `FERRYX_RETAINED_COMPRESSION=0`, compared with "before 2" under `--ga
 
 **GUI:** 12 sessions, 3 minutes, `--settle-s 30`, with the Linux GUI flags
 (`--gui-cycle-tabs --gui-hibernate-delay-s 30 --gui-hidden-settle-s 45 --gui-shown-output-lines
-500 --gui-show-check`). Every run except "before 1" used `--compare` against the run before
-it. The "after, no hibernation" column is the head build with `--gui-hibernate-delay-s 0`.
+500 --gui-show-check`). "before 1" and "before 2" ran without `--compare`. "after 1" was
+compared with "before 1"; "after 2" and "after, no hibernation" with "before 2"; and
+"before 3" with "after 2". The "after, no hibernation" column is the head build with `--gui-hibernate-delay-s 0`.
 
 | Role | Metric | before 1 | after 1 | before 2 | after 2 | after, no hibernation | before 3 |
 |---|---|---|---|---|---|---|---|
