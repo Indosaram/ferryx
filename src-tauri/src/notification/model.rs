@@ -16,9 +16,23 @@ pub const MAX_TITLE_LEN: usize = 80;
 pub const MAX_BODY_LEN: usize = 160;
 /// Upper bound for a custom notification sound file.
 pub const MAX_AUDIO_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Number of background notifications within [`CHATTY_WINDOW_SECS`] that marks a session chatty.
+pub const CHATTY_THRESHOLD: u32 = 10;
+/// Rolling window (in seconds) used by the per-session chatty burst tracker.
+pub const CHATTY_WINDOW_SECS: u64 = 60;
 /// Audio extensions matching the enabled `rodio` decoder feature set.
 pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] =
     &["wav", "mp3", "flac", "ogg", "oga", "m4a", "mp4", "aac"];
+
+/// Signal emitted when a background session reaches [`CHATTY_THRESHOLD`] alerts
+/// within [`CHATTY_WINDOW_SECS`], inviting the UI to offer one-click session mute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChattyPrompt {
+    pub session_id: String,
+    pub count: u32,
+    pub muted: bool,
+}
 
 /// Mail message target for a notification click.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +183,9 @@ pub struct DispatchNotificationRequest {
     /// `None` for test and id-less notifications, which must not route focus.
     #[serde(default)]
     pub target: Option<NotificationTarget>,
+    /// Optional structured prompt action attached to an agent attention notification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_action: Option<crate::agent_control::events::PromptAction>,
 }
 
 /// `source` defaults to `test` so a malformed payload cannot silently
@@ -186,6 +203,12 @@ pub struct DispatchNotificationResult {
     pub submitted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<NotificationDispatchReason>,
+    /// True when the dispatch was suppressed because the session is muted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// Present when this dispatch crossed [`CHATTY_THRESHOLD`] in [`CHATTY_WINDOW_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatty_prompt: Option<ChattyPrompt>,
 }
 
 impl DispatchNotificationResult {
@@ -193,6 +216,8 @@ impl DispatchNotificationResult {
         Self {
             submitted: true,
             reason: None,
+            muted: false,
+            chatty_prompt: None,
         }
     }
 
@@ -204,6 +229,18 @@ impl DispatchNotificationResult {
         Self {
             submitted: false,
             reason: None,
+            muted: false,
+            chatty_prompt: None,
+        }
+    }
+
+    /// A request suppressed because background notifications for the session are muted.
+    pub fn muted() -> Self {
+        Self {
+            submitted: false,
+            reason: None,
+            muted: true,
+            chatty_prompt: None,
         }
     }
 
@@ -211,7 +248,14 @@ impl DispatchNotificationResult {
         Self {
             submitted: false,
             reason: Some(reason),
+            muted: false,
+            chatty_prompt: None,
         }
+    }
+
+    pub fn with_chatty_prompt(mut self, chatty_prompt: Option<ChattyPrompt>) -> Self {
+        self.chatty_prompt = chatty_prompt;
+        self
     }
 }
 
@@ -810,5 +854,43 @@ mod target_tests {
         assert_ne!(empty, session_only);
         assert_ne!(empty, workspace_only);
         assert_ne!(session_only, workspace_only);
+    }
+
+    #[test]
+    fn chatty_prompt_and_prompt_action_round_trip() {
+        assert_eq!(CHATTY_THRESHOLD, 10);
+        assert_eq!(CHATTY_WINDOW_SECS, 60);
+
+        let prompt = ChattyPrompt {
+            session_id: "s1".into(),
+            count: CHATTY_THRESHOLD,
+            muted: false,
+        };
+        let wire = serde_json::to_value(&prompt).unwrap();
+        assert_eq!(
+            wire,
+            json!({ "sessionId": "s1", "count": 10, "muted": false })
+        );
+        let decoded: ChattyPrompt = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, prompt);
+
+        let action = crate::agent_control::events::PromptAction::ToolApproval {
+            tool_name: "bash".into(),
+            summary: "Run cargo test".into(),
+        };
+        let request = DispatchNotificationRequest {
+            source: NotificationSource::AgentTaskComplete,
+            agent_label: Some("Claude".into()),
+            prompt_action: Some(action.clone()),
+            ..Default::default()
+        };
+        let req_wire = serde_json::to_value(&request).unwrap();
+        let req_decoded: DispatchNotificationRequest = serde_json::from_value(req_wire).unwrap();
+        assert_eq!(req_decoded.prompt_action, Some(action));
+
+        let muted = DispatchNotificationResult::muted();
+        assert!(!muted.submitted);
+        assert!(muted.muted);
+        assert!(muted.reason.is_none());
     }
 }

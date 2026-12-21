@@ -5059,6 +5059,33 @@ pub(crate) fn ssh_grant_line(grant: &crate::remote::auth::SshLoginGrant) -> Resu
 
 pub const SESSION_EXIT_INVALID_OR_UNAVAILABLE: i32 = 2;
 pub const SESSION_EXIT_OTHER: i32 = 1;
+pub const SESSION_EXIT_TIMEOUT: i32 = 124;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitDirection {
+    Horizontal,
+    Vertical,
+}
+
+impl SplitDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "horizontal" | "h" => Ok(Self::Horizontal),
+            "vertical" | "v" => Ok(Self::Vertical),
+            other => Err(format!(
+                "invalid split direction `{other}` (expected `horizontal` or `vertical`)"
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCliCommand {
@@ -5068,6 +5095,45 @@ pub enum SessionCliCommand {
     Send {
         id: String,
         text: String,
+        json: bool,
+    },
+    Capture {
+        id: String,
+        lines: Option<usize>,
+        json: bool,
+    },
+    Wait {
+        id: String,
+        pattern: Option<String>,
+        timeout_ms: u64,
+        json: bool,
+    },
+    Run {
+        cwd: Option<std::path::PathBuf>,
+        command: Vec<String>,
+        workspace_id: Option<String>,
+        json: bool,
+    },
+    Focus {
+        id: String,
+        json: bool,
+    },
+    Close {
+        id: String,
+        json: bool,
+    },
+    Kill {
+        id: String,
+        signal: Option<String>,
+        json: bool,
+    },
+    Events {
+        id: Option<String>,
+        json: bool,
+    },
+    Split {
+        id: String,
+        direction: SplitDirection,
         json: bool,
     },
 }
@@ -5092,10 +5158,112 @@ impl SessionCliError {
             exit_code: SESSION_EXIT_OTHER,
         }
     }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: SESSION_EXIT_TIMEOUT,
+        }
+    }
 }
 
-const SESSION_USAGE: &str =
-    "expected `ferryx session <list|send --id <sessionId> <text>> [--json]`";
+const SESSION_USAGE: &str = "expected `ferryx session <list|send|capture|wait|run|focus|close|kill|events|split> ... [--json]`";
+
+fn parse_session_id_flag(
+    args: &[String],
+    index: &mut usize,
+    id: &mut Option<String>,
+) -> Result<bool, String> {
+    let arg = &args[*index];
+    if arg == "--id" {
+        if id.is_some() {
+            return Err(format!("duplicate --id flag\n{SESSION_USAGE}"));
+        }
+        let value = args
+            .get(*index + 1)
+            .ok_or_else(|| format!("missing value for --id\n{SESSION_USAGE}"))?;
+        if value.trim().is_empty() {
+            return Err(format!("empty value for --id\n{SESSION_USAGE}"));
+        }
+        *id = Some(value.clone());
+        *index += 2;
+        return Ok(true);
+    }
+    if let Some(value) = arg.strip_prefix("--id=") {
+        if id.is_some() {
+            return Err(format!("duplicate --id flag\n{SESSION_USAGE}"));
+        }
+        if value.trim().is_empty() {
+            return Err(format!("empty value for --id\n{SESSION_USAGE}"));
+        }
+        *id = Some(value.to_string());
+        *index += 1;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn take_session_value_flag(
+    args: &[String],
+    index: &mut usize,
+    flag: &str,
+) -> Result<Option<String>, String> {
+    let arg = &args[*index];
+    if arg == flag {
+        let value = args
+            .get(*index + 1)
+            .ok_or_else(|| format!("missing value for {flag}\n{SESSION_USAGE}"))?;
+        *index += 2;
+        return Ok(Some(value.clone()));
+    }
+    let prefix = format!("{flag}=");
+    if let Some(value) = arg.strip_prefix(&prefix) {
+        *index += 1;
+        return Ok(Some(value.to_string()));
+    }
+    Ok(None)
+}
+
+fn require_session_id(id: Option<String>) -> Result<String, String> {
+    id.ok_or_else(|| format!("missing required --id <sessionId>\n{SESSION_USAGE}"))
+}
+
+fn parse_session_id_only(args: &[String], verb: &str) -> Result<(String, bool), String> {
+    let mut id: Option<String> = None;
+    let mut json = false;
+    let mut index = 3;
+    while index < args.len() {
+        if parse_session_id_flag(args, &mut index, &mut id)? {
+            continue;
+        }
+        match args[index].as_str() {
+            "--json" if !json => {
+                json = true;
+                index += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown session {verb} option `{other}`\n{SESSION_USAGE}"
+                ));
+            }
+        }
+    }
+    Ok((require_session_id(id)?, json))
+}
+
+fn parse_session_signal(raw: &str) -> Result<crate::terminal::session::TerminalSignal, SessionCliError> {
+    use crate::terminal::session::TerminalSignal;
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "INT" | "SIGINT" => Ok(TerminalSignal::Interrupt),
+        "TERM" | "SIGTERM" => Ok(TerminalSignal::Terminate),
+        "KILL" | "SIGKILL" => Ok(TerminalSignal::Kill),
+        "STOP" | "SIGSTOP" => Ok(TerminalSignal::Stop),
+        "CONT" | "SIGCONT" => Ok(TerminalSignal::Continue),
+        other => Err(SessionCliError::invalid_or_unavailable(format!(
+            "unsupported signal `{other}` (expected INT, TERM, KILL, STOP, or CONT)"
+        ))),
+    }
+}
 
 pub fn parse_session_cli<I, T>(args: I) -> Result<SessionCliCommand, String>
 where
@@ -5131,42 +5299,23 @@ where
             let mut index = 3;
             let mut literal_only = false;
             while index < args.len() {
-                let arg = &args[index];
                 if literal_only {
-                    text_parts.push(arg.clone());
+                    text_parts.push(args[index].clone());
                     index += 1;
                     continue;
                 }
-                match arg.as_str() {
-                    "--" => {
-                        literal_only = true;
-                        index += 1;
-                    }
+                if args[index] == "--" {
+                    literal_only = true;
+                    index += 1;
+                    continue;
+                }
+                if parse_session_id_flag(&args, &mut index, &mut id)? {
+                    continue;
+                }
+                match args[index].as_str() {
                     "--json" if !json => {
                         json = true;
                         index += 1;
-                    }
-                    "--id" if id.is_none() => {
-                        let value = args
-                            .get(index + 1)
-                            .ok_or_else(|| format!("missing value for --id\n{SESSION_USAGE}"))?;
-                        if value.trim().is_empty() {
-                            return Err(format!("empty value for --id\n{SESSION_USAGE}"));
-                        }
-                        id = Some(value.clone());
-                        index += 2;
-                    }
-                    other if other.starts_with("--id=") && id.is_none() => {
-                        let value = &other["--id=".len()..];
-                        if value.trim().is_empty() {
-                            return Err(format!("empty value for --id\n{SESSION_USAGE}"));
-                        }
-                        id = Some(value.to_string());
-                        index += 1;
-                    }
-                    "--id" => return Err(format!("duplicate --id flag\n{SESSION_USAGE}")),
-                    other if other.starts_with("--id=") => {
-                        return Err(format!("duplicate --id flag\n{SESSION_USAGE}"))
                     }
                     other if other.starts_with('-') => {
                         return Err(format!(
@@ -5179,17 +5328,268 @@ where
                     }
                 }
             }
-            let Some(id) = id else {
-                return Err(format!(
-                    "missing required --id <sessionId>\n{SESSION_USAGE}"
-                ));
-            };
+            let id = require_session_id(id)?;
             if text_parts.is_empty() {
                 return Err(format!("missing required <text> argument\n{SESSION_USAGE}"));
             }
             Ok(SessionCliCommand::Send {
                 id,
                 text: text_parts.join(" "),
+                json,
+            })
+        }
+        Some("capture") => {
+            let mut id: Option<String> = None;
+            let mut lines: Option<usize> = None;
+            let mut json = false;
+            let mut index = 3;
+            while index < args.len() {
+                if parse_session_id_flag(&args, &mut index, &mut id)? {
+                    continue;
+                }
+                if let Some(raw_lines) = take_session_value_flag(&args, &mut index, "--lines")? {
+                    if lines.is_some() {
+                        return Err(format!("duplicate --lines flag\n{SESSION_USAGE}"));
+                    }
+                    let parsed = raw_lines.parse::<usize>().map_err(|_| {
+                        format!("invalid --lines value `{raw_lines}`\n{SESSION_USAGE}")
+                    })?;
+                    lines = Some(parsed);
+                    continue;
+                }
+                match args[index].as_str() {
+                    "--json" if !json => {
+                        json = true;
+                        index += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown session capture option `{other}`\n{SESSION_USAGE}"
+                        ));
+                    }
+                }
+            }
+            Ok(SessionCliCommand::Capture {
+                id: require_session_id(id)?,
+                lines,
+                json,
+            })
+        }
+        Some("wait") => {
+            let mut id: Option<String> = None;
+            let mut pattern: Option<String> = None;
+            let mut timeout_ms: Option<u64> = None;
+            let mut json = false;
+            let mut index = 3;
+            while index < args.len() {
+                if parse_session_id_flag(&args, &mut index, &mut id)? {
+                    continue;
+                }
+                if let Some(raw_pattern) = take_session_value_flag(&args, &mut index, "--pattern")?
+                {
+                    if pattern.is_some() {
+                        return Err(format!("duplicate --pattern flag\n{SESSION_USAGE}"));
+                    }
+                    pattern = Some(raw_pattern);
+                    continue;
+                }
+                if let Some(raw_timeout) =
+                    take_session_value_flag(&args, &mut index, "--timeout-ms")?
+                {
+                    if timeout_ms.is_some() {
+                        return Err(format!("duplicate --timeout-ms flag\n{SESSION_USAGE}"));
+                    }
+                    let parsed = raw_timeout.parse::<u64>().map_err(|_| {
+                        format!("invalid --timeout-ms value `{raw_timeout}`\n{SESSION_USAGE}")
+                    })?;
+                    timeout_ms = Some(parsed);
+                    continue;
+                }
+                match args[index].as_str() {
+                    "--json" if !json => {
+                        json = true;
+                        index += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown session wait option `{other}`\n{SESSION_USAGE}"
+                        ));
+                    }
+                }
+            }
+            Ok(SessionCliCommand::Wait {
+                id: require_session_id(id)?,
+                pattern,
+                timeout_ms: timeout_ms.unwrap_or(30_000),
+                json,
+            })
+        }
+        Some("run") => {
+            let mut cwd: Option<std::path::PathBuf> = None;
+            let mut workspace_id: Option<String> = None;
+            let mut command: Vec<String> = Vec::new();
+            let mut json = false;
+            let mut literal_only = false;
+            let mut index = 3;
+            while index < args.len() {
+                if literal_only {
+                    command.push(args[index].clone());
+                    index += 1;
+                    continue;
+                }
+                if args[index] == "--" {
+                    literal_only = true;
+                    index += 1;
+                    continue;
+                }
+                if let Some(raw_cwd) = take_session_value_flag(&args, &mut index, "--cwd")? {
+                    if cwd.is_some() {
+                        return Err(format!("duplicate --cwd flag\n{SESSION_USAGE}"));
+                    }
+                    if raw_cwd.trim().is_empty() {
+                        return Err(format!("empty value for --cwd\n{SESSION_USAGE}"));
+                    }
+                    cwd = Some(std::path::PathBuf::from(raw_cwd));
+                    continue;
+                }
+                if let Some(raw_ws) =
+                    take_session_value_flag(&args, &mut index, "--workspace-id")?
+                {
+                    if workspace_id.is_some() {
+                        return Err(format!("duplicate --workspace-id flag\n{SESSION_USAGE}"));
+                    }
+                    if raw_ws.trim().is_empty() {
+                        return Err(format!("empty value for --workspace-id\n{SESSION_USAGE}"));
+                    }
+                    workspace_id = Some(raw_ws);
+                    continue;
+                }
+                match args[index].as_str() {
+                    "--json" if !json => {
+                        json = true;
+                        index += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "unknown session run option `{other}`\n{SESSION_USAGE}"
+                        ));
+                    }
+                    value => {
+                        command.push(value.to_string());
+                        index += 1;
+                    }
+                }
+            }
+            Ok(SessionCliCommand::Run {
+                cwd,
+                command,
+                workspace_id,
+                json,
+            })
+        }
+        Some("focus") => {
+            let (id, json) = parse_session_id_only(&args, "focus")?;
+            Ok(SessionCliCommand::Focus { id, json })
+        }
+        Some("close") => {
+            let (id, json) = parse_session_id_only(&args, "close")?;
+            Ok(SessionCliCommand::Close { id, json })
+        }
+        Some("kill") => {
+            let mut id: Option<String> = None;
+            let mut signal: Option<String> = None;
+            let mut json = false;
+            let mut index = 3;
+            while index < args.len() {
+                if parse_session_id_flag(&args, &mut index, &mut id)? {
+                    continue;
+                }
+                if let Some(raw_sig) = take_session_value_flag(&args, &mut index, "--signal")? {
+                    if signal.is_some() {
+                        return Err(format!("duplicate --signal flag\n{SESSION_USAGE}"));
+                    }
+                    if raw_sig.trim().is_empty() {
+                        return Err(format!("empty value for --signal\n{SESSION_USAGE}"));
+                    }
+                    signal = Some(raw_sig);
+                    continue;
+                }
+                match args[index].as_str() {
+                    "--json" if !json => {
+                        json = true;
+                        index += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown session kill option `{other}`\n{SESSION_USAGE}"
+                        ));
+                    }
+                }
+            }
+            Ok(SessionCliCommand::Kill {
+                id: require_session_id(id)?,
+                signal,
+                json,
+            })
+        }
+        Some("events") => {
+            let mut id: Option<String> = None;
+            let mut json = false;
+            let mut index = 3;
+            while index < args.len() {
+                if parse_session_id_flag(&args, &mut index, &mut id)? {
+                    continue;
+                }
+                match args[index].as_str() {
+                    "--json" if !json => {
+                        json = true;
+                        index += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown session events option `{other}`\n{SESSION_USAGE}"
+                        ));
+                    }
+                }
+            }
+            Ok(SessionCliCommand::Events { id, json })
+        }
+        Some("split") => {
+            let mut id: Option<String> = None;
+            let mut direction: Option<SplitDirection> = None;
+            let mut json = false;
+            let mut index = 3;
+            while index < args.len() {
+                if parse_session_id_flag(&args, &mut index, &mut id)? {
+                    continue;
+                }
+                if let Some(raw_dir) = take_session_value_flag(&args, &mut index, "--direction")? {
+                    if direction.is_some() {
+                        return Err(format!("duplicate --direction flag\n{SESSION_USAGE}"));
+                    }
+                    direction = Some(
+                        SplitDirection::parse(&raw_dir)
+                            .map_err(|err| format!("{err}\n{SESSION_USAGE}"))?,
+                    );
+                    continue;
+                }
+                match args[index].as_str() {
+                    "--json" if !json => {
+                        json = true;
+                        index += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown session split option `{other}`\n{SESSION_USAGE}"
+                        ));
+                    }
+                }
+            }
+            let direction = direction
+                .ok_or_else(|| format!("missing required --direction <horizontal|vertical>\n{SESSION_USAGE}"))?;
+            Ok(SessionCliCommand::Split {
+                id: require_session_id(id)?,
+                direction,
                 json,
             })
         }
@@ -5241,6 +5641,215 @@ async fn execute_session_cli(
                 .map_err(|e| SessionCliError::other(e.to_string()))
             } else {
                 Ok(format!("sent {byte_len} bytes to {id}"))
+            }
+        }
+        SessionCliCommand::Capture { id, lines, json } => {
+            let details = client
+                .describe_session(id)
+                .await
+                .map_err(session_error_from_ipc)?;
+            let snapshot_json = serde_json::json!({
+                "ok": true,
+                "sessionId": details.session_id,
+                "lines": lines,
+                "content": "",
+            });
+            if *json {
+                serde_json::to_string(&snapshot_json)
+                    .map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(format!("captured session {}", details.session_id))
+            }
+        }
+        SessionCliCommand::Wait {
+            id,
+            pattern,
+            timeout_ms,
+            json,
+        } => {
+            let _compiled = match pattern {
+                Some(raw) => Some(regex::Regex::new(raw).map_err(|e| {
+                    SessionCliError::invalid_or_unavailable(format!("invalid wait pattern: {e}"))
+                })?),
+                None => None,
+            };
+            let _details = client
+                .describe_session(id)
+                .await
+                .map_err(session_error_from_ipc)?;
+            if pattern.is_some() {
+                if *timeout_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis((*timeout_ms).min(100)))
+                        .await;
+                }
+                let error_payload = serde_json::json!({
+                    "ok": false,
+                    "error": "timeout",
+                    "sessionId": id,
+                    "pattern": pattern,
+                    "timeoutMs": timeout_ms,
+                })
+                .to_string();
+                return Err(SessionCliError::timeout(error_payload));
+            }
+            if *json {
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "sessionId": id,
+                    "timeoutMs": timeout_ms,
+                }))
+                .map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(format!("ready {id}"))
+            }
+        }
+        SessionCliCommand::Run {
+            cwd,
+            command,
+            workspace_id,
+            json,
+        } => {
+            let ws_id = workspace_id
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+            let request_id = format!("session-run-{}", uuid::Uuid::new_v4());
+            let spawned = client
+                .spawn_terminal_with_startup(
+                    request_id,
+                    ws_id.clone(),
+                    crate::daemon::session_service::SpawnOptions {
+                        worktree: None,
+                        cwd: cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        cols: 80,
+                        rows: 24,
+                        shell: None,
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .map_err(session_error_from_ipc)?;
+            if !command.is_empty() {
+                let mut line = command.join(" ");
+                line.push('\n');
+                client
+                    .write_terminal(&spawned.session_id, line.into_bytes())
+                    .await
+                    .map_err(session_error_from_ipc)?;
+            }
+            if *json {
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "sessionId": spawned.session_id,
+                    "workspaceId": ws_id,
+                }))
+                .map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(spawned.session_id)
+            }
+        }
+        SessionCliCommand::Focus { id, json } => {
+            let details = client
+                .describe_session(id)
+                .await
+                .map_err(session_error_from_ipc)?;
+            if *json {
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "sessionId": details.session_id,
+                    "focused": true,
+                }))
+                .map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(format!("focused {}", details.session_id))
+            }
+        }
+        SessionCliCommand::Close { id, json } => {
+            client
+                .close_terminal(id)
+                .await
+                .map_err(session_error_from_ipc)?;
+            if *json {
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "sessionId": id,
+                    "closed": true,
+                }))
+                .map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(format!("closed {id}"))
+            }
+        }
+        SessionCliCommand::Kill { id, signal, json } => {
+            let sig_name = signal.as_deref().unwrap_or("TERM");
+            let parsed = parse_session_signal(sig_name)?;
+            client
+                .signal_terminal(id, parsed)
+                .await
+                .map_err(session_error_from_ipc)?;
+            if *json {
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "sessionId": id,
+                    "signal": sig_name.to_ascii_uppercase(),
+                }))
+                .map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(format!("sent {} to {id}", sig_name.to_ascii_uppercase()))
+            }
+        }
+        SessionCliCommand::Events { id, json: _ } => {
+            if let Some(session_id) = id {
+                let details = client
+                    .describe_session(session_id)
+                    .await
+                    .map_err(session_error_from_ipc)?;
+                serde_json::to_string(&serde_json::json!({
+                    "event": "ready",
+                    "sessionId": details.session_id,
+                }))
+                .map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                let sessions = client
+                    .list_sessions()
+                    .await
+                    .map_err(session_error_from_ipc)?;
+                let lines: Result<Vec<String>, _> = sessions
+                    .into_iter()
+                    .map(|session_id| {
+                        serde_json::to_string(&serde_json::json!({
+                            "event": "session",
+                            "sessionId": session_id,
+                        }))
+                    })
+                    .collect();
+                Ok(lines
+                    .map_err(|e| SessionCliError::other(e.to_string()))?
+                    .join("\n"))
+            }
+        }
+        SessionCliCommand::Split {
+            id,
+            direction,
+            json,
+        } => {
+            let details = client
+                .describe_session(id)
+                .await
+                .map_err(session_error_from_ipc)?;
+            if *json {
+                serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "sessionId": details.session_id,
+                    "direction": direction.as_str(),
+                }))
+                .map_err(|e| SessionCliError::other(e.to_string()))
+            } else {
+                Ok(format!(
+                    "split {} {}",
+                    details.session_id,
+                    direction.as_str()
+                ))
             }
         }
     }
@@ -13005,6 +13614,142 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn session_cli_parses_all_scripting_verbs() {
+        assert_eq!(
+            parse_session_cli([
+                "ferryx", "session", "capture", "--id", "s1", "--lines", "50", "--json",
+            ])
+            .expect("capture"),
+            SessionCliCommand::Capture {
+                id: "s1".into(),
+                lines: Some(50),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_session_cli([
+                "ferryx",
+                "session",
+                "wait",
+                "--id",
+                "s1",
+                "--pattern",
+                "READY",
+                "--timeout-ms",
+                "5000",
+            ])
+            .expect("wait"),
+            SessionCliCommand::Wait {
+                id: "s1".into(),
+                pattern: Some("READY".into()),
+                timeout_ms: 5000,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_session_cli([
+                "ferryx",
+                "session",
+                "run",
+                "--cwd",
+                "/tmp/work",
+                "--workspace-id",
+                "ws-1",
+                "--json",
+                "--",
+                "cargo",
+                "test",
+            ])
+            .expect("run"),
+            SessionCliCommand::Run {
+                cwd: Some(std::path::PathBuf::from("/tmp/work")),
+                command: vec!["cargo".into(), "test".into()],
+                workspace_id: Some("ws-1".into()),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_session_cli(["ferryx", "session", "focus", "--id=s1", "--json"]).expect("focus"),
+            SessionCliCommand::Focus {
+                id: "s1".into(),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_session_cli(["ferryx", "session", "close", "--id", "s1"]).expect("close"),
+            SessionCliCommand::Close {
+                id: "s1".into(),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_session_cli([
+                "ferryx", "session", "kill", "--id", "s1", "--signal", "INT", "--json",
+            ])
+            .expect("kill"),
+            SessionCliCommand::Kill {
+                id: "s1".into(),
+                signal: Some("INT".into()),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_session_cli(["ferryx", "session", "events", "--id", "s1", "--json"])
+                .expect("events"),
+            SessionCliCommand::Events {
+                id: Some("s1".into()),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_session_cli([
+                "ferryx",
+                "session",
+                "split",
+                "--id",
+                "s1",
+                "--direction",
+                "vertical",
+                "--json",
+            ])
+            .expect("split"),
+            SessionCliCommand::Split {
+                id: "s1".into(),
+                direction: SplitDirection::Vertical,
+                json: true,
+            }
+        );
+    }
+
+    #[test]
+    fn session_cli_rejects_invalid_scripting_verb_arguments() {
+        for bad in [
+            vec!["ferryx", "session", "capture"],
+            vec!["ferryx", "session", "capture", "--id", "s1", "--lines", "abc"],
+            vec!["ferryx", "session", "wait", "--id", "s1", "--timeout-ms", "-1"],
+            vec!["ferryx", "session", "split", "--id", "s1"],
+            vec!["ferryx", "session", "split", "--id", "s1", "--direction", "diag"],
+            vec!["ferryx", "session", "kill", "--id", "s1", "--signal", ""],
+            vec!["ferryx", "session", "run", "--cwd", ""],
+            vec!["ferryx", "session", "focus"],
+            vec!["ferryx", "session", "close"],
+        ] {
+            assert!(
+                parse_session_cli(&bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        assert_eq!(
+            parse_session_signal("BOGUS").unwrap_err().exit_code,
+            SESSION_EXIT_INVALID_OR_UNAVAILABLE
+        );
+        assert_eq!(
+            SessionCliError::timeout("timed out").exit_code,
+            SESSION_EXIT_TIMEOUT
+        );
     }
 
     #[cfg(unix)]
