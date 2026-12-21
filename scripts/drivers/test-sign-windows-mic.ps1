@@ -54,7 +54,8 @@ function Invoke-Case([string]$name, [string[]]$arguments, [string]$expected, [ha
     $ErrorActionPreference = 'Stop'
     foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
   }
-  $matched = $output -match [regex]::Escape($expected)
+  # Windows PowerShell 5.1 wraps the child's stderr at the console width; compare without whitespace.
+  $matched = ($output -replace '\s+', '').Contains(($expected -replace '\s+', ''))
   $verdict = if ($code -ne 0 -and $matched) { 'PASS' } else { 'FAIL' }
   if ($verdict -eq 'FAIL') { $script:failures++ }
   Write-Host "CASE $verdict $name exit=$code"
