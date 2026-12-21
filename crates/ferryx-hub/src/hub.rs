@@ -30,6 +30,8 @@ pub struct Hub {
     summaries: Arc<Summarizer>,
     #[cfg(test)]
     timer_applied: tokio::sync::Notify,
+    #[cfg(test)]
+    timer_retired: tokio::sync::Notify,
 }
 
 impl Hub {
@@ -143,6 +145,8 @@ impl Hub {
             summaries,
             #[cfg(test)]
             timer_applied: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            timer_retired: tokio::sync::Notify::new(),
         })
     }
 
@@ -476,6 +480,14 @@ impl Hub {
                         outcome.next_wake
                     }
                     Err(error) => {
+                        // A parked, swapped or handed-over hub closed this pool for good and a
+                        // later open runs on its own pool and timers: this one is retired.
+                        if hub.pool.is_closed() {
+                            tracing::debug!(%target, "held notice timer retired: its hub database is closed");
+                            #[cfg(test)]
+                            hub.timer_retired.notify_one();
+                            return;
+                        }
                         tracing::warn!(%error, %target, "held notice was not applied");
                         Some(Utc::now() + chrono::Duration::seconds(30))
                     }
@@ -592,6 +604,7 @@ mod tests {
             latest: std::sync::Mutex::new(HashMap::new()),
             wakes: std::sync::Mutex::new(HashMap::new()),
             timer_applied: tokio::sync::Notify::new(),
+            timer_retired: tokio::sync::Notify::new(),
         })
     }
 
@@ -872,6 +885,26 @@ mod tests {
         let outbox = crate::chat::reply::pending(&pool).await.unwrap();
         assert_eq!(outbox.len(), 1, "the owner notice is queued for chat");
         assert!(outbox[0].2.contains("Proceed?"));
+    }
+
+    /// A hub whose database was closed under it (parked, swapped for a staged one, handed over)
+    /// must not keep a held-notice timer retrying the closed pool every 30 s forever.
+    #[tokio::test]
+    async fn a_held_notice_timer_retires_once_its_database_is_closed() {
+        let pool = crate::storage::memory().await.unwrap();
+        let hub = hub(pool.clone(), std::time::Duration::from_millis(200));
+        let retired = hub.timer_retired.notified();
+        let outcome = hub.ingest(&blocked(Some("Proceed?"))).await.unwrap();
+        assert!(
+            outcome.next_wake.is_some(),
+            "the notice is held behind a timer"
+        );
+        pool.close().await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), retired)
+            .await
+            .expect("the timer retires instead of re-arming on a closed pool");
+        assert!(hub.wakes.lock().unwrap().is_empty(), "nothing stays armed");
     }
 
     #[tokio::test]
