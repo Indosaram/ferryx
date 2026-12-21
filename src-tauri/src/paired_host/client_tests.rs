@@ -453,7 +453,10 @@ async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error.code, crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD);
+    assert_eq!(
+        error.code,
+        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+    );
     let error = MachineClient::new()
         .execute(
             &service,
@@ -468,7 +471,10 @@ async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error.code, crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD);
+    assert_eq!(
+        error.code,
+        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+    );
     cleanup(root, task).await;
 }
 
@@ -2120,7 +2126,9 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             text: "hi".into(),
             request_id: Some("fenced-id".into()),
         },
-        fence: Some(crate::agent_control::fence::SupervisorFence::new("user-1", 7)),
+        fence: Some(crate::agent_control::fence::SupervisorFence::new(
+            "user-1", 7,
+        )),
     };
     let route = fenced.route().expect("fenced send route");
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();

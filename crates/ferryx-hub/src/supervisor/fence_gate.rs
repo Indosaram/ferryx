@@ -180,10 +180,7 @@ mod tests {
                     answers
                         .iter()
                         .map(|(host, answer)| {
-                            (
-                                host.map(str::to_owned),
-                                answer.map_err(str::to_owned),
-                            )
+                            (host.map(str::to_owned), answer.map_err(str::to_owned))
                         })
                         .collect(),
                 ),
@@ -239,7 +236,10 @@ mod tests {
             .iter()
             .filter(|host| host.as_deref() == Some("old-mac"))
             .count();
-        assert_eq!(old_pushes, 2, "pushed at the term start and before the dispatch");
+        assert_eq!(
+            old_pushes, 2,
+            "pushed at the term start and before the dispatch"
+        );
     }
 
     /// Only a daemon's stale refusal of this bot's fence stands the hub down, once.

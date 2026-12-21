@@ -887,12 +887,14 @@ mod tests {
             Ok(None)
         );
         // An old serialized fence (no supervisorId) is the default bot's.
-        let old: SupervisorFence =
-            serde_json::from_str(r#"{"account":"acct","fence":2}"#).unwrap();
+        let old: SupervisorFence = serde_json::from_str(r#"{"account":"acct","fence":2}"#).unwrap();
         assert_eq!(old, fence("acct", 2));
         assert!(old.is_default_bot());
         assert_eq!(old.peer_supervisor_id(), None);
-        assert_eq!(fence("acct", 2).for_bot("work").peer_supervisor_id(), Some("work"));
+        assert_eq!(
+            fence("acct", 2).for_bot("work").peer_supervisor_id(),
+            Some("work")
+        );
     }
 
     struct BotSource(&'static str);

@@ -213,11 +213,12 @@ impl AgentControl for DaemonBridge {
             .map(str::to_owned);
         // A supervisor input carries this machine's lease fence, asked right before the send;
         // a machine that is not the lease holder now sends nothing.
-        let (supervisor_fence, supervisor_account, supervisor_id) = crate::agent_control::fence::wire(
-            crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
-                HubError::message(format!("{} {}", refusal.code(), refusal.message()))
-            })?,
-        );
+        let (supervisor_fence, supervisor_account, supervisor_id) =
+            crate::agent_control::fence::wire(
+                crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
+                    HubError::message(format!("{} {}", refusal.code(), refusal.message()))
+                })?,
+            );
         let response = self
             .client
             .send_request(DaemonRequest::AgentControl {
@@ -603,11 +604,12 @@ impl TaskLauncher for DaemonBridge {
             args,
             request_id: hub_spawn_request_id(),
         };
-        let (supervisor_fence, supervisor_account, supervisor_id) = crate::agent_control::fence::wire(
-            crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
-                HubError::message(format!("{} {}", refusal.code(), refusal.message()))
-            })?,
-        );
+        let (supervisor_fence, supervisor_account, supervisor_id) =
+            crate::agent_control::fence::wire(
+                crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
+                    HubError::message(format!("{} {}", refusal.code(), refusal.message()))
+                })?,
+            );
         let response = self
             .client
             .send_request(DaemonRequest::AgentControl {

@@ -231,8 +231,7 @@ impl HolderLookup {
             Err(LeaseCallError::Unsupported) if supervisor.is_default() => return Ok(None),
             Err(LeaseCallError::Unsupported) => {
                 return Err(HolderLookupError {
-                    code: crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD
-                        .to_owned(),
+                    code: crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD.to_owned(),
                     message: crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD_HINT
                         .to_owned(),
                 })
@@ -1520,10 +1519,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         if !bots && !self.supervisor.is_default() {
             return Err(LeaseCallError::Unsupported);
         }
-        set_supervisor_id(
-            &mut request,
-            bots.then(|| self.supervisor.to_string()),
-        );
+        set_supervisor_id(&mut request, bots.then(|| self.supervisor.to_string()));
         self.transport.call(request).await
     }
 
@@ -4374,15 +4370,7 @@ mod tests {
                 SupervisorLeaseRequest::SupervisorLeaseAcquire(acquire) => {
                     let checkpoint = acquire.checkpoint_id.as_deref();
                     match lease::lease_transaction(dir, |tx| {
-                        lease::acquire(
-                            tx,
-                            STORE_USER,
-                            bot,
-                            me,
-                            now,
-                            checkpoint,
-                            acquire.force,
-                        )
+                        lease::acquire(tx, STORE_USER, bot, me, now, checkpoint, acquire.force)
                     }) {
                         Ok(granted) => {
                             describe(SupervisorLeaseOutcome::Granted, None, Some(&granted))
@@ -4420,15 +4408,7 @@ mod tests {
                 SupervisorLeaseRequest::SupervisorLeaseRenew(renew) => {
                     let checkpoint = renew.checkpoint_id.as_deref();
                     match lease::lease_transaction(dir, |tx| {
-                        lease::renew(
-                            tx,
-                            STORE_USER,
-                            bot,
-                            me,
-                            renew.fence,
-                            now,
-                            checkpoint,
-                        )
+                        lease::renew(tx, STORE_USER, bot, me, renew.fence, now, checkpoint)
                     }) {
                         Ok(renewed) => {
                             describe(SupervisorLeaseOutcome::Renewed, None, Some(&renewed))
@@ -4472,8 +4452,7 @@ mod tests {
                             row.as_ref(),
                         );
                     }
-                    let row =
-                        lease::current_in(dir, STORE_USER, bot).unwrap();
+                    let row = lease::current_in(dir, STORE_USER, bot).unwrap();
                     describe(SupervisorLeaseOutcome::Released, None, row.as_ref())
                 }
                 SupervisorLeaseRequest::SupervisorLeaseQuery(query) => {
@@ -4497,8 +4476,7 @@ mod tests {
                         let report = (query.no_holder_reported && !read_only).then_some(me);
                         ack.no_holder = Some(
                             lease::lease_transaction(dir, |tx| {
-                                let row =
-                                    lease::current(tx, STORE_USER, bot)?;
+                                let row = lease::current(tx, STORE_USER, bot)?;
                                 lease::no_holder_span(
                                     tx,
                                     STORE_USER,
@@ -4685,7 +4663,10 @@ mod tests {
         assert_eq!(relay.row().holder_machine_id, "mach-b");
         let a_bots = sent_bots(&a_link);
         assert!(!a_bots.is_empty());
-        assert!(a_bots.iter().all(|bot| bot.as_deref() == Some("work")), "{a_bots:?}");
+        assert!(
+            a_bots.iter().all(|bot| bot.as_deref() == Some("work")),
+            "{a_bots:?}"
+        );
         let b_bots = sent_bots(&b_link);
         assert!(!b_bots.is_empty());
         assert!(
@@ -4716,8 +4697,15 @@ mod tests {
         let taken = held_fence(&wait_role(&c, |r| held_fence(r).is_some()).await).unwrap();
         assert!(taken > fence);
         let row = relay.row_of(&work).unwrap();
-        assert_eq!((row.holder_machine_id.as_str(), row.released), ("mach-c", false));
-        assert_eq!(relay.row().holder_machine_id, "mach-b", "default never moved");
+        assert_eq!(
+            (row.holder_machine_id.as_str(), row.released),
+            ("mach-c", false)
+        );
+        assert_eq!(
+            relay.row().holder_machine_id,
+            "mach-b",
+            "default never moved"
+        );
         assert!(sent_bots(&c_link)
             .iter()
             .all(|bot| bot.as_deref() == Some("work")));
@@ -4789,7 +4777,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(read_persisted(&dir.path().join(lease_file_name(&work))), None);
+        assert_eq!(
+            read_persisted(&dir.path().join(lease_file_name(&work))),
+            None
+        );
     }
 
     /// Lagging-replica promotion: A holds with checkpoint `o` recorded and has since reported
@@ -6037,7 +6028,12 @@ mod tests {
         );
         relay.wrong_id = false;
         assert_eq!(
-            lookup.holder(&relay, &work).await.unwrap().unwrap().machine_id,
+            lookup
+                .holder(&relay, &work)
+                .await
+                .unwrap()
+                .unwrap()
+                .machine_id,
             "mach-b"
         );
     }

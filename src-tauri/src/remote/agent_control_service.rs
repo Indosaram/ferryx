@@ -4584,7 +4584,16 @@ pub(crate) async fn http_team(
                 policy::authorize_agent_control_op(&device, &checked, switch.permits(&device.id))
             }
         }));
-    control_fenced(&state, op, &device.id, authorize, fence, account, supervisor_id).await
+    control_fenced(
+        &state,
+        op,
+        &device.id,
+        authorize,
+        fence,
+        account,
+        supervisor_id,
+    )
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -4774,9 +4783,9 @@ async fn control_ref_op(
                 account,
                 supervisor_id,
             ) {
-                    Ok(fence) => fence,
-                    Err(refusal) => return fence_refusal(&refusal),
-                };
+                Ok(fence) => fence,
+                Err(refusal) => return fence_refusal(&refusal),
+            };
             control_finish(forward_as(state, host_id, op, &device.id, authorize, fence).await)
         }
     }

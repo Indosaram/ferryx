@@ -961,7 +961,10 @@ async fn the_boot_lease_follows_the_one_hosted_bot() {
     ] {
         let pending = boot_pending_lease(facts(false, hosted.clone()), Arc::clone(&remote))
             .expect("never unleased");
-        assert!(!pending.relay_unreachable(), "{hosted:?} never runs provisionally");
+        assert!(
+            !pending.relay_unreachable(),
+            "{hosted:?} never runs provisionally"
+        );
         assert!(!pending.allows_hub());
         assert_eq!(pending.unavailable().map(|(code, _)| code), Some(code));
         assert!(!follows_holder(&facts(true, HostedBot::Unhosted)));
