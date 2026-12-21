@@ -348,13 +348,14 @@ mod tests {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const CHUNK_TIMEOUT: Duration = Duration::from_secs(2);
     const TONE_HZ: f32 = 1_000.0;
     /// -6 dBFS.
     const TONE_AMPLITUDE: f32 = 0.5;
     const CHILD_ENV: &str = "FERRYX_MIC_TONE_CHILD";
+    const QUIET_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Records "Ferryx Microphone": every IO cycle's samples arrive on `chunks`.
     struct Recorder {
@@ -571,6 +572,26 @@ mod tests {
             child_level > -9.0,
             "the child's tone reached the mic at {child_level} dBFS"
         );
+
+        // ScreenCaptureKit hands audio over late, so the child's tone keeps
+        // arriving after it exits: wait for 200 ms of silence first.
+        let quiet_deadline = Instant::now() + QUIET_TIMEOUT;
+        let mut quiet_samples = 0;
+        while quiet_samples < 48_000 * 2 / 5 {
+            let remaining = quiet_deadline
+                .checked_duration_since(Instant::now())
+                .expect("screen capture never went quiet after the child stopped");
+            while outputs.video.try_recv().is_ok() {}
+            let Ok(event) = outputs.audio.recv_timeout(remaining) else {
+                continue;
+            };
+            let samples = sck_samples(event);
+            if sine_dbfs(&samples) < -60.0 {
+                quiet_samples += samples.len();
+            } else {
+                quiet_samples = 0;
+            }
+        }
 
         // The host itself plays the tone into the writer.
         let mut sink = HalMicSink::open();
