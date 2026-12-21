@@ -151,7 +151,12 @@ pub fn is_loopback_origin(raw: &str) -> bool {
         return false;
     }
     match parsed.host_str() {
-        Some(host) => host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1",
+        Some(host) => {
+            host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "[::1]"
+                || host == "::1"
+        }
         None => false,
     }
 }
@@ -306,7 +311,10 @@ async fn handle_mcp_post(
                     return (StatusCode::OK, Json(resp)).into_response();
                 }
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let started = Instant::now();
             match dispatch_tool_call(state.backend.as_ref(), &tool_name, args.clone()).await {
                 Ok(tool_result) => {

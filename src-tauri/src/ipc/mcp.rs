@@ -13,7 +13,7 @@ use crate::mcp::tools::{McpBackend, McpToolError, McpToolFuture};
 use crate::mcp::{McpClientSnippetsDto, McpManager, McpRotateTokenDto, McpStatusDto};
 use crate::notification::model::DispatchNotificationRequest;
 use crate::terminal::TerminalSignal;
-use crate::worktree::{WorktreeIdentity, WorkspaceRegistry};
+use crate::worktree::{WorkspaceRegistry, WorktreeIdentity};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,9 +21,9 @@ use tauri::{AppHandle, Manager, Runtime, State};
 
 /// Resolve the GUI process MCP config path respecting dev vs prod separation and `FERRYX_DATA_DIR`.
 pub fn resolve_gui_mcp_config_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
-    if let Some(root) = crate::browser::data_paths::isolated_root(
-        std::env::var_os("FERRYX_DATA_DIR").as_deref(),
-    ) {
+    if let Some(root) =
+        crate::browser::data_paths::isolated_root(std::env::var_os("FERRYX_DATA_DIR").as_deref())
+    {
         return Some(root.join(crate::mcp::config::MCP_CONFIG_FILENAME));
     }
     let app_dir = app.path().app_data_dir().ok()?;
@@ -129,11 +129,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
                     let registered = run_blocking(move || {
-                        register_canonical_project(
-                            &registry,
-                            &repo_path,
-                            requested_id.as_deref(),
-                        )
+                        register_canonical_project(&registry, &repo_path, requested_id.as_deref())
                     })
                     .await
                     .map_err(ipc_to_mcp)?;
@@ -173,9 +169,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .unwrap_or_default()
                         .to_string();
                     let worktrees = run_blocking(move || {
-                        let manager = registry
-                            .manager(&workspace_id)
-                            .map_err(IpcError::from)?;
+                        let manager = registry.manager(&workspace_id).map_err(IpcError::from)?;
                         manager.list_worktrees().map_err(IpcError::from)
                     })
                     .await
@@ -290,10 +284,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    let cwd = args
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
+                    let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
                     let shell = args
                         .get("shell")
                         .and_then(Value::as_str)
@@ -408,7 +399,10 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .unwrap_or_default()
                         .to_string();
                     crate::ipc::terminal::invalidate_cached_cwd(&session_id);
-                    daemon.close_terminal(&session_id).await.map_err(ipc_to_mcp)?;
+                    daemon
+                        .close_terminal(&session_id)
+                        .await
+                        .map_err(ipc_to_mcp)?;
                     Ok(McpToolCallResult::ok_json(&json!({ "closed": true })))
                 }
 
@@ -447,10 +441,13 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         bounds: None,
                         visible: None,
                     };
-                    let state =
-                        crate::ipc::browser::create_browser_session(&app, &browser_manager, request)
-                            .await
-                            .map_err(ipc_to_mcp)?;
+                    let state = crate::ipc::browser::create_browser_session(
+                        &app,
+                        &browser_manager,
+                        request,
+                    )
+                    .await
+                    .map_err(ipc_to_mcp)?;
                     let value = serde_json::to_value(state)
                         .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
                     Ok(McpToolCallResult::ok_json(&value))
@@ -494,12 +491,14 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    let action: BrowserAutomationAction = serde_json::from_value(
-                        args.get("action").cloned().unwrap_or(Value::Null),
-                    )
-                    .map_err(|e| {
-                        McpToolError::invalid_params("INVALID_ACTION", format!("bad action: {e}"))
-                    })?;
+                    let action: BrowserAutomationAction =
+                        serde_json::from_value(args.get("action").cloned().unwrap_or(Value::Null))
+                            .map_err(|e| {
+                                McpToolError::invalid_params(
+                                    "INVALID_ACTION",
+                                    format!("bad action: {e}"),
+                                )
+                            })?;
                     let postcondition = args
                         .get("postcondition")
                         .cloned()
@@ -512,10 +511,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                                 format!("bad postcondition: {e}"),
                             )
                         })?;
-                    let generation = args
-                        .get("generation")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    let generation = args.get("generation").and_then(Value::as_u64).unwrap_or(0);
                     let outcome = crate::ipc::browser::browser_automation_act(
                         app,
                         &browser_manager,
@@ -579,7 +575,8 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                     let request: DispatchNotificationRequest = DispatchNotificationRequest {
                         source: crate::notification::model::NotificationSource::AgentTaskComplete,
                         sound: crate::notification::model::NotificationSound::System,
-                        attention_reason: crate::notification::model::NotificationAttentionReason::Done,
+                        attention_reason:
+                            crate::notification::model::NotificationAttentionReason::Done,
                         workspace_label: Some(workspace_id.clone()),
                         worktree_label: body,
                         terminal_title: title,
@@ -593,11 +590,13 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                     };
                     let seq = crate::ipc::notifications::notification_order_fence().next_seq();
                     let result = run_blocking(move || {
-                        Ok(crate::ipc::notifications::service_for(&app).dispatch_sequenced(
-                            &request,
-                            crate::ipc::notifications::notification_order_fence(),
-                            seq,
-                        ))
+                        Ok(
+                            crate::ipc::notifications::service_for(&app).dispatch_sequenced(
+                                &request,
+                                crate::ipc::notifications::notification_order_fence(),
+                                seq,
+                            ),
+                        )
                     })
                     .await
                     .map_err(ipc_to_mcp)?;
@@ -632,7 +631,10 @@ pub async fn cmd_mcp_set_enabled<R: Runtime>(
             "MCP server cannot be modified in demo mode",
         ));
     }
-    manager.set_enabled(enabled).await.map_err(IpcError::internal)
+    manager
+        .set_enabled(enabled)
+        .await
+        .map_err(IpcError::internal)
 }
 
 #[tauri::command]

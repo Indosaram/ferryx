@@ -73,7 +73,10 @@ fn send_bridge_request(
     runtime.block_on(async {
         client
             .post(endpoint)
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {bearer_token}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {bearer_token}"),
+            )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header("x-ferryx-mcp-client", "ferryx-mcp-stdio")
             .body(payload.to_string())

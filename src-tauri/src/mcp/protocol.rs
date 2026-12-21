@@ -69,10 +69,7 @@ pub fn validate_request(req: &JsonRpcRequest) -> Result<(), JsonRpcError> {
     if req.jsonrpc != JSONRPC_VERSION {
         return Err(JsonRpcError {
             code: INVALID_REQUEST,
-            message: format!(
-                "invalid jsonrpc version `{}`; expected `2.0`",
-                req.jsonrpc
-            ),
+            message: format!("invalid jsonrpc version `{}`; expected `2.0`", req.jsonrpc),
             data: None,
         });
     }

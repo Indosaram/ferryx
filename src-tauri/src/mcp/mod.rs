@@ -6,9 +6,7 @@ pub mod stdio;
 pub mod tools;
 
 use crate::mcp::audit::{McpAuditEntry, McpAuditLog};
-use crate::mcp::config::{
-    generate_bearer_token, load_config, mask_token, save_config, McpConfig,
-};
+use crate::mcp::config::{generate_bearer_token, load_config, mask_token, save_config, McpConfig};
 use crate::mcp::http::McpHttpServer;
 use crate::mcp::tools::McpBackend;
 pub use crate::mcp::tools::UnavailableMcpBackend;
@@ -207,9 +205,10 @@ impl McpManager {
 
             if let Some(path) = guard.config_path.clone() {
                 let snapshot = guard.config.clone();
-                if let Err(err) =
-                    crate::ipc::run_blocking(move || save_config(&path, &snapshot).map_err(crate::ipc::IpcError::internal))
-                        .await
+                if let Err(err) = crate::ipc::run_blocking(move || {
+                    save_config(&path, &snapshot).map_err(crate::ipc::IpcError::internal)
+                })
+                .await
                 {
                     let msg = err.message;
                     if let Some(server) = guard.server.take() {
@@ -228,9 +227,10 @@ impl McpManager {
             }
             if let Some(path) = guard.config_path.clone() {
                 let snapshot = guard.config.clone();
-                if let Err(err) =
-                    crate::ipc::run_blocking(move || save_config(&path, &snapshot).map_err(crate::ipc::IpcError::internal))
-                        .await
+                if let Err(err) = crate::ipc::run_blocking(move || {
+                    save_config(&path, &snapshot).map_err(crate::ipc::IpcError::internal)
+                })
+                .await
                 {
                     let msg = err.message;
                     guard.last_error = Some(msg.clone());

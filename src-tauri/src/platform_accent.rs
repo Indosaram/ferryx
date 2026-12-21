@@ -247,9 +247,7 @@ fn detect_windows_accent() -> PlatformAccent {
 fn read_windows_dwm_registry_accent() -> Option<String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
-    };
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
     let subkey: Vec<u16> = OsStr::new("Software\\Microsoft\\Windows\\DWM")
         .encode_wide()
@@ -403,10 +401,7 @@ mod tests {
 
     #[test]
     fn normalize_hex_color_validates_and_normalizes() {
-        assert_eq!(
-            normalize_hex_color("#2563EB").as_deref(),
-            Some("#2563eb")
-        );
+        assert_eq!(normalize_hex_color("#2563EB").as_deref(), Some("#2563eb"));
         assert_eq!(
             normalize_hex_color("  007AFF \n").as_deref(),
             Some("#007aff")
@@ -518,10 +513,7 @@ Theme=breeze
         assert_eq!(parse_matugen_accent(""), None);
         assert_eq!(parse_matugen_accent("{not json"), None);
         assert_eq!(parse_matugen_accent(r#"{"colors":{}}"#), None);
-        assert_eq!(
-            parse_matugen_accent(r#"{"primary":"not-a-hex"}"#),
-            None
-        );
+        assert_eq!(parse_matugen_accent(r#"{"primary":"not-a-hex"}"#), None);
     }
 
     #[cfg(target_os = "macos")]
@@ -534,13 +526,19 @@ Theme=breeze
             .as_deref()
             .expect("macOS controlAccentColor must convert to #rrggbb");
         assert_eq!(hex.len(), 7, "accent hex must be #rrggbb: {hex}");
-        assert!(hex.starts_with('#'), "accent hex must start with '#': {hex}");
+        assert!(
+            hex.starts_with('#'),
+            "accent hex must start with '#': {hex}"
+        );
         assert!(
             hex[1..]
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "accent hex must be lowercase hex: {hex}"
         );
-        eprintln!("MACOS_HOST_ACCENT={}", serde_json::to_string(&accent).unwrap());
+        eprintln!(
+            "MACOS_HOST_ACCENT={}",
+            serde_json::to_string(&accent).unwrap()
+        );
     }
 }

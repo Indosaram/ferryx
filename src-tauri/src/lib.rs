@@ -2489,10 +2489,16 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                     ipc::terminal::start_pending_create_reaper(pending_create_reaper_client).await;
                 });
             } else {
-                let _ = (bridge_daemon_client, cleanup_reaper_client, pending_create_reaper_client);
+                let _ = (
+                    bridge_daemon_client,
+                    cleanup_reaper_client,
+                    pending_create_reaper_client,
+                );
                 #[cfg(all(target_os = "macos", feature = "native-terminal"))]
                 let _ = scroll_daemon_client;
-                tracing::info!("Demo mode active: skipping daemon bridge, reapers, and browser CLI socket");
+                tracing::info!(
+                    "Demo mode active: skipping daemon bridge, reapers, and browser CLI socket"
+                );
             }
             // Task 3 (local-split-qa): install the private QA barrier channel on
             // the GUI boot path and settle `fixture-setup` from the real
