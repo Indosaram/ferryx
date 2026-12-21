@@ -2499,6 +2499,94 @@ export async function unwatchDagProject(projectPath: string): Promise<void> {
   return invokeCommand<void>("dag_unwatch_project", { projectPath });
 }
 
+export type McpStatus = {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  endpointUrl: string | null;
+  tokenMasked: string;
+  hasToken: boolean;
+  lastError: string | null;
+};
+
+export type McpRotateTokenResult = {
+  token: string;
+  endpointUrl: string;
+};
+
+export type McpClientSnippets = {
+  endpointUrl: string;
+  claudeCode: string;
+  codex: string;
+  cursor: string;
+};
+
+export type McpAuditOutcome = "success" | "error" | "rejected";
+
+export type McpAuditEntry = {
+  id: string;
+  timestampMs: number;
+  clientName: string;
+  toolName: string;
+  argumentsRedacted: unknown;
+  outcome: McpAuditOutcome;
+  durationMs: number;
+  errorCode?: string;
+};
+
+const WEB_MCP_DEFAULT_STATUS: McpStatus = {
+  enabled: false,
+  running: false,
+  port: 3847,
+  endpointUrl: null,
+  tokenMasked: "",
+  hasToken: false,
+  lastError: null,
+};
+
+export async function getMcpStatus(): Promise<McpStatus> {
+  if (!isTauri()) return { ...WEB_MCP_DEFAULT_STATUS };
+  return invokeCommand<McpStatus>("cmd_mcp_status");
+}
+
+export async function setMcpEnabled(enabled: boolean): Promise<McpStatus> {
+  if (!isTauri()) {
+    throw new Error("The built-in MCP server is available only in the desktop app.");
+  }
+  return invokeCommand<McpStatus>("cmd_mcp_set_enabled", { enabled });
+}
+
+export async function rotateMcpToken(): Promise<McpRotateTokenResult> {
+  if (!isTauri()) {
+    throw new Error("MCP token rotation is available only in the desktop app.");
+  }
+  return invokeCommand<McpRotateTokenResult>("cmd_mcp_rotate_token");
+}
+
+export async function getMcpClientSnippets(): Promise<McpClientSnippets> {
+  if (!isTauri()) {
+    return {
+      endpointUrl: "http://127.0.0.1:3847/mcp",
+      claudeCode: "",
+      codex: "",
+      cursor: "",
+    };
+  }
+  return invokeCommand<McpClientSnippets>("cmd_mcp_get_client_snippets");
+}
+
+export async function listMcpAudit(limit?: number): Promise<McpAuditEntry[]> {
+  if (!isTauri()) return [];
+  return invokeCommand<McpAuditEntry[]>("cmd_mcp_audit_list", {
+    limit: limit ?? null,
+  });
+}
+
+export async function clearMcpAudit(): Promise<void> {
+  if (!isTauri()) return;
+  return invokeCommand<void>("cmd_mcp_audit_clear");
+}
+
 export async function discoverDagWatchRoots(projectRoots: readonly string[]): Promise<string[]> {
   if (!isTauri()) return [];
   return invokeCommand<string[]>("dag_discover_watch_roots", { projectRoots: [...projectRoots] });
