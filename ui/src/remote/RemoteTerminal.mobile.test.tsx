@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { RemoteTerminal } from "./RemoteTerminal";
 
@@ -789,6 +789,42 @@ describe("mobile terminal input lifecycle", () => {
     expect(writeText).toHaveBeenCalledWith("error: boom\n$");
     expect(screen.getByTestId("remote-terminal-copy-screen")).toHaveTextContent("Copied");
     Reflect.deleteProperty(navigator, "clipboard");
+  });
+
+  it("portals terminal options into optionsContainer without a menu button or connected header row", () => {
+    const container = document.createElement("div");
+    container.dataset.testid = "hosted-options-container";
+    document.body.appendChild(container);
+    onTestFinished(() => {
+      container.remove();
+    });
+    const onOptionsClose = vi.fn();
+
+    render(
+      <RemoteTerminal
+        sessionId="a"
+        token="token-a"
+        showTitleBar={false}
+        optionsContainer={container}
+        onOptionsClose={onOptionsClose}
+      />,
+    );
+
+    expect(screen.queryByTestId("remote-terminal-menu-button")).toBeNull();
+    expect(screen.queryByTestId("remote-terminal-menu")).toBeNull();
+    expect(within(container).getByTestId("remote-terminal-copy-screen")).toBeInTheDocument();
+    expect(within(container).getByTestId("remote-terminal-reset-text-size")).toBeInTheDocument();
+    expect(within(container).getByTestId("remote-terminal-show-keyboard")).toBeInTheDocument();
+    expect(within(container).getByRole("switch", { name: /keep screen on/i })).toBeInTheDocument();
+
+    establishReady();
+    const status = screen.getByTestId("remote-terminal-connection-status");
+    expect(status.parentElement?.parentElement).toHaveClass("contents");
+    expect(status.parentElement?.parentElement).not.toHaveClass("border-b");
+
+    fireEvent.click(within(container).getByTestId("remote-terminal-show-keyboard"));
+    expect(onOptionsClose).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(sink());
   });
 
   it("never puts cols/rows in socket URL and never sends resize or remoteResize when followHostSize is true", () => {
