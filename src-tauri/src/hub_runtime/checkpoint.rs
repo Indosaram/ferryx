@@ -307,6 +307,7 @@ pub(super) async fn publish_checkpoint_naming(
     request.env_file = ferryx_hub::hub_env::env_file_path();
     request.memory_root =
         ferryx_hub::hub_env::home_dir().map(|home| home.join(".omo").join("memory").join("agents"));
+    request.memory_agent = ferryx_hub::supervisor::memory_name_for(&super::hosted_bot());
     // The archive records the provider whose conversation this hub's filesystem belongs to, so a
     // restore on another machine can refuse when that provider cannot rewind (T4's gate). This
     // is the production writer for `CheckpointManifest::provider`; without it every real archive
