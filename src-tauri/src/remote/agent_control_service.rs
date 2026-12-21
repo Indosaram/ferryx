@@ -4533,9 +4533,16 @@ pub(crate) async fn http_team(
     let account = fields
         .remove("supervisorAccount")
         .and_then(|value| value.as_str().map(str::to_string));
-    let supervisor_id = fields
-        .remove("supervisorId")
-        .and_then(|value| value.as_str().map(str::to_string));
+    let supervisor_id = match fields.remove("supervisorId") {
+        None => None,
+        Some(serde_json::Value::String(id)) => Some(id),
+        Some(_) => {
+            return reference_chat_error(
+                ScopeErrorCode::InvalidRequest,
+                "supervisorId must be a string",
+            )
+        }
+    };
     fields.insert("op".into(), serde_json::json!(op_name));
     let op = match serde_json::from_value::<AgentControlOp>(body) {
         Ok(op)
@@ -8449,6 +8456,57 @@ mod tests {
             StatusCode::OK,
             "a send without a fence is never fenced"
         );
+    }
+
+    #[tokio::test]
+    async fn http_team_refuses_non_string_supervisor_id() {
+        let session_id = "agent-control-team-bad-bot";
+        let (_backend, state) = pane(session_id, "$ ");
+        state
+            .set_agent_control(true, Vec::new())
+            .expect("enable in memory");
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(
+                crate::remote::auth::DevicePermission::Control,
+                crate::remote::auth::DeviceAccessScope::Machine,
+            )
+            .expect("machine control pin");
+        let (token, _device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "hub")
+            .expect("exchange");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        for bad in [
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([]),
+        ] {
+            let response = http_team(
+                State(Arc::clone(&state)),
+                headers.clone(),
+                AxumPath("triage".to_string()),
+                Ok(Json(serde_json::json!({
+                    "requestId": "r-bad-bot",
+                    "sessionId": session_id,
+                    "state": "done",
+                    "supervisorId": bad,
+                }))),
+            )
+            .await;
+            assert_ne!(response.status(), StatusCode::OK, "accepted {bad}");
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .expect("body"),
+            )
+            .expect("json");
+            assert_eq!(body["error"]["code"], "INVALID_REQUEST", "{bad}: {body}");
+        }
     }
 
     #[tokio::test]
