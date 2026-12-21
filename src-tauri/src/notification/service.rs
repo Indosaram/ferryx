@@ -1586,7 +1586,11 @@ mod tests {
             trace_dispatch(&service, &fence, &recorder, &os, "p1", stale_dispatch),
             DispatchNotificationResult::suppressed()
         );
-        assert_eq!(os.visible("p1"), 1, "the newest banner survives the stale recall");
+        assert_eq!(
+            os.visible("p1"),
+            1,
+            "the newest banner survives the stale recall"
+        );
         let recall = trace_alloc(&fence, &recorder, "withdraw", "p1");
         trace_withdraw(&service, &fence, &recorder, &os, "p1", recall);
         assert_eq!(os.visible("p1"), 0);
@@ -1648,7 +1652,13 @@ mod tests {
         );
         write_trace(
             "notification_fence.negative_dropped_withdraw.ndjson",
-            &mutate_trace(&events, "withdraw_done", recall, "visible", serde_json::json!(1)),
+            &mutate_trace(
+                &events,
+                "withdraw_done",
+                recall,
+                "visible",
+                serde_json::json!(1),
+            ),
         );
     }
 }

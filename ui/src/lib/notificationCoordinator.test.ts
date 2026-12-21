@@ -1083,4 +1083,47 @@ describe("banner withdrawal on leaving attention", () => {
     // #2 superseded the banner #1 raised, so recalling it would delete the live one.
     expect(withdrawMock).not.toHaveBeenCalled();
   });
+
+  it("keeps the unread settle timer alive when a same-group re-report carries a different local state", async () => {
+    const { instance } = coordinator({ completionSettleMs: undefined });
+    instance.handleAgentStateChange({
+      ...attention({ previousGroup: "working", group: "unread" }),
+      previousState: "working",
+      nextState: "done",
+    });
+
+    await vi.advanceTimersByTimeAsync(500);
+    // emitActivityChanges emits the unchanged daemon group alongside a local activity state update.
+    expect(instance.handleAgentStateChange({
+      ...attention({ previousGroup: "unread", group: "unread" }),
+      previousState: "done",
+      nextState: "idle",
+    })).toEqual({ accepted: false });
+
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(dispatchMock).toHaveBeenCalledTimes(1);
+    expect(soundMock).toHaveBeenCalledTimes(1);
+    instance.dispose();
+  });
+
+  it("skips the banner when leadership moves to another window mid-settle", async () => {
+    let leader = true;
+    const { instance } = coordinator({
+      completionSettleMs: undefined,
+      isNotificationLeader: () => leader,
+    });
+    instance.handleAgentStateChange({
+      ...attention({ previousGroup: "working", group: "unread" }),
+      previousState: "working",
+      nextState: "done",
+    });
+
+    await vi.advanceTimersByTimeAsync(500);
+    leader = false;
+    await vi.advanceTimersByTimeAsync(1500);
+
+    expect(dispatchMock).not.toHaveBeenCalled();
+    expect(soundMock).not.toHaveBeenCalled();
+    instance.dispose();
+  });
 });

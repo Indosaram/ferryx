@@ -153,7 +153,7 @@ EnqueueWithdraw(p) ==
     /\ chain' = [chain EXCEPT ![p] = Append(@, [k |-> "W", n |-> sent[p], s |-> 0])]
     /\ UNCHANGED <<sent, nextSeq, ops>>
 
-ExemptIfOwed(e) == IF e.owed = "owed" THEN [e EXCEPT !.owed = "exempt"] ELSE e
+ExemptIfOwed(e) == IF e.owed = "owed" THEN [e EXCEPT !.owed = "exempt", !.s = 0] ELSE e
 
 ----------------------------------------------------------------------------
 \* Environment
@@ -183,11 +183,9 @@ Frame(p, g, sup) ==
                  s |-> IF immediate THEN nextSeq ELSE 0,
                  n |-> IF immediate THEN 1 ELSE 0,
                  cov |-> bellSup]
-           \* Only leaving attention retires the pending banner. A needsYou edge replaces an
-           \* unread settle timer with an immediate dispatch and must discharge the same obligation.
-           ELSE IF left THEN ExemptIfOwed(@)
-           ELSE IF immediate THEN [@ EXCEPT !.owed = "shown", !.s = nextSeq, !.n = 1]
-           ELSE IF g # "unread" /\ timer[p] THEN @
+           \* Leaving attention, or any non-unread frame cancelling the settle timer, retires
+           \* the pending banner (the settle-window exception of NoMissedEdge).
+           ELSE IF left \/ (g # "unread" /\ timer[p]) THEN ExemptIfOwed(@)
            ELSE @]
     /\ sameGroupFlag' = sameGroupFlag \/ (prev = g /\ (immediate \/ arm))
     /\ suppressedFlag' = suppressedFlag \/ (sup /\ (immediate \/ arm))
@@ -251,7 +249,7 @@ BellTick(p) ==
 
 ComplTick(p) ==
     /\ complAge[p] < 2
-    /\ complAge' = [complAge EXCEPT ![p] = @ + 1]
+    /\ complAge' = [complAge EXCEPT ![p] = IF timer[p] THEN @ + 1 ELSE 2]
     /\ UNCHANGED <<focusedWin, grp, bellAge, timer, sent, chain, nextSeq, ops, lastSub, lastWd,
                    visible, slots, lock, edge, dupFlag, focusFlag, sameGroupFlag,
                    suppressedFlag, badClose>>
@@ -318,7 +316,7 @@ Show(o) ==
        /\ lock' = IF DeliveryLock THEN 0 ELSE lock
        /\ visible' = IF shown THEN [visible EXCEPT ![o.p] = @ \cup {o.s}] ELSE visible
        /\ edge' = IF shown /\ edge[o.p].owed = "owed" /\ edge[o.p].s # 0 /\ o.s >= edge[o.p].s
-                  THEN [edge EXCEPT ![o.p].owed = "shown"]
+                  THEN [edge EXCEPT ![o.p].owed = "shown", ![o.p].s = 0]
                   ELSE edge
     /\ UNCHANGED <<focusedWin, grp, bellAge, complAge, timer, sent, chain, nextSeq, lastSub,
                    lastWd, dupFlag, focusFlag, sameGroupFlag, suppressedFlag, badClose>>
@@ -369,11 +367,11 @@ System ==
 
 Next == Env \/ System
 
+\* Real-system guarantees: each pane's timer and async dispatch chain advance independently
+\* without starvation by another pane, and queued blocking-thread operations drain.
 Fairness ==
-    /\ \A p \in Panes : WF_vars(Fire(p)) /\ WF_vars(ChainStep(p))
-    /\ \A p \in Panes : WF_vars(BellTick(p)) /\ WF_vars(ComplTick(p))
-    /\ WF_vars(\E o \in ops : Claim(o) \/ Settle(o))
-    /\ WF_vars(\E o \in ops : Register(o) \/ Show(o) \/ Close(o))
+    /\ \A p \in Panes : WF_vars(ComplTick(p) \/ Fire(p) \/ ChainStep(p))
+    /\ WF_vars(\E o \in ops : Claim(o) \/ Register(o) \/ Show(o) \/ Settle(o) \/ Close(o))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -402,7 +400,8 @@ NoNotifyOnSameGroup == ~sameGroupFlag
 SuppressedRestoreSilent == ~suppressedFlag
 
 \* Liveness: an edge into needsYou/unread while unfocused, enabled and leader eventually shows a
-\* banner, unless it was suppressed (bell, focus at fire time), acknowledged, or attention was left.
+\* banner, unless it was suppressed (bell, focus at fire time), retired by leaving attention,
+\* an acknowledgement, or a frame cancelling the settle timer.
 NoMissedEdge == \A p \in Panes : (edge[p].owed = "owed") ~> (edge[p].owed # "owed")
 
 ====

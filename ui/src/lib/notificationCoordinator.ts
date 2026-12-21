@@ -453,7 +453,10 @@ export class NotificationCoordinator {
   handleAgentStateChange(params: AgentStateChangeEventParams): NotificationDecision {
     const key = this.sessionKey(params);
     const next = params.nextState || params.newState || '';
-    if (next !== 'done' || (params.group !== undefined && params.group !== 'unread')) {
+    const shouldCancelCompletion = params.group !== undefined
+      ? params.group !== 'unread'
+      : next !== 'done';
+    if (shouldCancelCompletion) {
       this.cancelCompletion(key);
     }
     const settings = this.resolveSettings(params.settings);
@@ -542,7 +545,7 @@ export class NotificationCoordinator {
 
       if (!bellSuppressed && settings.enabled && settings.agentTaskComplete && this.isLeader(params)) {
         const notify = () => {
-          if (this.isFocused()) return;
+          if (this.isFocused() || !this.isLeader(params)) return;
           Promise.resolve(
             playNotificationSound({
               soundId: settings.customSoundId ?? 'system',
@@ -565,7 +568,7 @@ export class NotificationCoordinator {
           const dispatchArgs: DispatchNotificationArgs = {
             source: 'agent-task-complete',
             workspaceLabel: params.workspaceLabel,
-            attentionReason: next === 'waiting' ? 'waiting' : 'done',
+            attentionReason: (params.group !== undefined ? params.group === 'needsYou' : next === 'waiting') ? 'waiting' : 'done',
             sound: settings.customSoundId === 'system' ? 'system' : 'silent',
             worktreeLabel: params.worktreeLabel || params.worktreeId,
             terminalTitle: params.terminalTitle,
@@ -575,7 +578,8 @@ export class NotificationCoordinator {
           this.deliverDesktopNotification(dispatchArgs);
         };
         const settleMs = this.options.completionSettleMs ?? DONE_SETTLE_MS;
-        if (next === 'done' && settleMs > 0) {
+        const isSettleGroup = params.group !== undefined ? params.group === 'unread' : next === 'done';
+        if (isSettleGroup && settleMs > 0) {
           this.pendingCompletions.set(key, setTimeout(() => {
             this.pendingCompletions.delete(key);
             notify();
