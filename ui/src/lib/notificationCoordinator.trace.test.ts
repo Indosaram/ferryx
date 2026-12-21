@@ -298,9 +298,9 @@ describe("notification delivery trace export", () => {
     expect(count(events, { event: "dispatch", window: "w1", pane: "p2", source: "bell" })).toBe(3);
     expect(count(events, { event: "dispatch", window: "w1", pane: "p2", source: "agent" })).toBe(1);
     // The recall queued behind the held dispatch never reached the binding.
-    expect(count(events, { event: "withdraw", window: "w2", pane: "p1" })).toBe(4);
-    expect(count(events, { event: "withdraw", window: "w1", pane: "p1" })).toBe(5);
-    expect(count(events, { event: "withdraw" })).toBe(14);
+    expect(count(events, { event: "withdraw", window: "w2", pane: "p1" })).toBe(5);
+    expect(count(events, { event: "withdraw", window: "w1", pane: "p1" })).toBe(6);
+    expect(count(events, { event: "withdraw" })).toBe(16);
 
     const valid = writeNdjson("notification_coordinator.valid.ndjson", events);
     // Mutations TLC must reject: a second banner for one edge, and a recall that never left.
