@@ -528,6 +528,16 @@ export async function readEnvironmentThemeBackground(
   return invokeCommand<ThemeBackgroundDataWire>("cmd_theme_read_background", { themeId });
 }
 
+export type PlatformAccent = {
+  hex: string | null;
+  source: string;
+};
+
+export async function getPlatformAccent(): Promise<PlatformAccent> {
+  if (!isTauri()) return { hex: null, source: "web" };
+  return invokeCommand<PlatformAccent>("cmd_platform_get_accent");
+}
+
 export async function listWorktrees(workspaceId: string) {
   if (!isTauri()) {
     if (getRemoteAuthToken()) {

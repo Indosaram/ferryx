@@ -6,6 +6,7 @@ import { act, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const terminalIpc = vi.hoisted(() => ({
+  getPlatformAccent: vi.fn(),
   setTerminalAppearance: vi.fn(),
   setTerminalThemePalette: vi.fn(),
   listEnvironmentThemes: vi.fn(),
@@ -56,6 +57,7 @@ import {
 import { TERMINAL_BACKGROUND_STORAGE_KEY } from "./terminalSettings";
 import { APPEARANCE_SETTINGS_STORAGE_KEY, APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY } from "./storageKeys";
 import { loadRenderMath, PANE_CHAT_RENDER_MATH_STORAGE_KEY } from "./paneChatPreferences";
+import { contrastRatio } from "./contrastAudit";
 import { parseT3ThemeFile } from "./themePalettes";
 import { parseThemeColor } from "./themeDocument";
 
@@ -159,6 +161,7 @@ beforeEach(() => {
   _resetSettingsRuntimeBridgeForTest();
   _resetNativeOsThemeForTest();
   localStorage.clear();
+  terminalIpc.getPlatformAccent.mockReset().mockResolvedValue({ hex: null, source: "none" });
   terminalIpc.setTerminalThemePalette.mockReset().mockResolvedValue(null);
   terminalIpc.listEnvironmentThemes.mockReset().mockResolvedValue(null);
   terminalIpc.readEnvironmentThemeBackground.mockReset().mockResolvedValue(null);
@@ -739,5 +742,91 @@ describe("settings runtime contracts", () => {
         expect(terminalIpc.setTerminalAppearance).not.toHaveBeenCalled();
       });
     });
+  });
+});
+
+describe("OS system accent color sync", () => {
+  const accentProps = [
+    "--primary",
+    "--primary-rgb",
+    "--primary-foreground",
+    "--primary-foreground-rgb",
+    "--ring",
+    "--ring-rgb",
+    "--sidebar-primary",
+    "--sidebar-primary-rgb",
+    "--sidebar-primary-foreground",
+    "--sidebar-primary-foreground-rgb",
+  ];
+
+  async function flushMicrotasks() {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  it("defaults syncSystemAccent to false and does not query OS accent", () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    expect(loadAppearanceSettings().syncSystemAccent).toBe(false);
+    installSettingsRuntimeBridge();
+    expect(terminalIpc.getPlatformAccent).not.toHaveBeenCalled();
+    expect(document.documentElement.style.getPropertyValue("--primary")).toBe("");
+  });
+
+  it("applies contrast-safe OS accent tokens when enabled and clears them when disabled", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    terminalIpc.getPlatformAccent.mockResolvedValue({ hex: "#2563eb", source: "macos-control-accent" });
+    saveAppearanceSettings({ theme: "dark", syncSystemAccent: true });
+    installSettingsRuntimeBridge();
+    await flushMicrotasks();
+
+    const style = document.documentElement.style;
+    expect(style.getPropertyValue("--primary")).toBe("#2563eb");
+    expect(style.getPropertyValue("--primary-rgb")).toBe("37 99 235");
+    expect(style.getPropertyValue("--primary-foreground")).toBe("#fafafa");
+    expect(style.getPropertyValue("--primary-foreground-rgb")).toBe("250 250 250");
+    expect(style.getPropertyValue("--sidebar-primary")).toBe("#2563eb");
+    expect(contrastRatio(style.getPropertyValue("--primary-foreground"), style.getPropertyValue("--primary"))).toBeGreaterThanOrEqual(4.5);
+
+    act(() => { saveAppearanceSettings({ syncSystemAccent: false }); });
+    for (const prop of accentProps) {
+      expect(style.getPropertyValue(prop)).toBe("");
+    }
+  });
+
+  it("refreshes OS accent on window focus and clears overrides when hex is null", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    terminalIpc.getPlatformAccent.mockResolvedValueOnce({ hex: "#facc15", source: "macos-control-accent" });
+    saveAppearanceSettings({ theme: "charcoal", syncSystemAccent: true });
+    installSettingsRuntimeBridge();
+    await flushMicrotasks();
+
+    const style = document.documentElement.style;
+    expect(style.getPropertyValue("--primary")).toBe("#facc15");
+    expect(style.getPropertyValue("--primary-foreground")).toBe("#0a0a0a");
+
+    terminalIpc.getPlatformAccent.mockResolvedValueOnce({ hex: null, source: "none" });
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await flushMicrotasks();
+
+    for (const prop of accentProps) {
+      expect(style.getPropertyValue(prop)).toBe("");
+    }
+  });
+
+  it("handles getPlatformAccent rejection gracefully and clears overrides", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    terminalIpc.getPlatformAccent.mockRejectedValueOnce(new Error("portal unavailable"));
+    saveAppearanceSettings({ theme: "dark", syncSystemAccent: true });
+    installSettingsRuntimeBridge();
+    await flushMicrotasks();
+
+    for (const prop of accentProps) {
+      expect(document.documentElement.style.getPropertyValue(prop)).toBe("");
+    }
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
   });
 });

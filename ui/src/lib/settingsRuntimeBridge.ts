@@ -2,6 +2,7 @@ import { isDesktopShell as selectDesktopShell } from "./clientRuntime";
 import {
   APPEARANCE_SETTINGS_EVENT,
   applyAppearanceSettings,
+  applyResolvedSystemAccent,
   applyThemeBackgroundUrl,
   getPublishedEnvironmentThemes,
   loadAppearanceSettings,
@@ -18,7 +19,9 @@ import {
   type AppearanceTheme,
   type PublishedEnvironmentTheme,
 } from "./appearanceSettings";
+import { type ThemeMode } from "./contrastAudit";
 import {
+  getPlatformAccent,
   listEnvironmentThemes,
   readEnvironmentThemeBackground,
   setTerminalAppearance,
@@ -51,6 +54,8 @@ let lastAppliedEnvRevision: number | null = null;
 let lastBackgroundKey: string | null | undefined;
 let browserPushRequest = 0;
 let lastPushedBrowserAppearanceKey: string | null = null;
+let systemAccentRequest = 0;
+let lastSystemAccentHex: string | null = null;
 let uninstallListeners: (() => void) | null = null;
 
 export function _resetSettingsRuntimeBridgeForTest() {
@@ -71,6 +76,8 @@ export function _resetSettingsRuntimeBridgeForTest() {
   lastBackgroundKey = undefined;
   browserPushRequest = 0;
   lastPushedBrowserAppearanceKey = null;
+  systemAccentRequest++;
+  lastSystemAccentHex = null;
 }
 
 function isDesktopShell() {
@@ -260,9 +267,48 @@ function refreshEnvironmentThemes() {
   );
 }
 
+function resolveThemeMode(): ThemeMode {
+  const theme = document.documentElement.dataset.theme;
+  if (theme === "light" || theme === "dark" || theme === "charcoal") return theme;
+  return "charcoal";
+}
+
+function syncSystemAccent(settings: AppearanceSettingsState) {
+  if (settings.syncSystemAccent !== true) {
+    systemAccentRequest++;
+    lastSystemAccentHex = null;
+    applyResolvedSystemAccent(null, resolveThemeMode());
+    return;
+  }
+  const mode = resolveThemeMode();
+  if (lastSystemAccentHex) {
+    applyResolvedSystemAccent(lastSystemAccentHex, mode);
+  }
+  if (!isDesktopShell() || typeof getPlatformAccent !== "function") {
+    applyResolvedSystemAccent(null, mode);
+    return;
+  }
+  const request = ++systemAccentRequest;
+  void Promise.resolve(getPlatformAccent()).then(
+    (accent) => {
+      if (!installed || request !== systemAccentRequest) return;
+      if (loadAppearanceSettings().syncSystemAccent !== true) return;
+      lastSystemAccentHex = accent?.hex ?? null;
+      applyResolvedSystemAccent(lastSystemAccentHex, resolveThemeMode());
+    },
+    (error: unknown) => {
+      if (!installed || request !== systemAccentRequest) return;
+      lastSystemAccentHex = null;
+      applyResolvedSystemAccent(null, resolveThemeMode());
+      console.warn("Ferryx could not read the OS accent color", error);
+    },
+  );
+}
+
 function coordinate(settings: AppearanceSettingsState) {
   runtimeGeneration++;
   applyAppearanceSettings(settings);
+  syncSystemAccent(settings);
   pushTerminalAppearance(settings);
   pushBrowserAppearance(settings);
   syncThemeBackground(settings);
@@ -291,18 +337,23 @@ export function installSettingsRuntimeBridge() {
   const handleStorage = (event: StorageEvent) => {
     if (event.key === null || event.key === APPEARANCE_SETTINGS_STORAGE_KEY) coordinate(loadAppearanceSettings());
   };
+  const handleFocus = () => {
+    refreshEnvironmentThemes();
+    const settings = loadAppearanceSettings();
+    if (settings.syncSystemAccent === true) syncSystemAccent(settings);
+  };
   const handleVisibility = () => {
-    if (document.visibilityState === "visible") refreshEnvironmentThemes();
+    if (document.visibilityState === "visible") handleFocus();
   };
   window.addEventListener("storage", handleStorage);
-  window.addEventListener("focus", refreshEnvironmentThemes);
+  window.addEventListener("focus", handleFocus);
   document.addEventListener("visibilitychange", handleVisibility);
   window.addEventListener(APPEARANCE_SETTINGS_EVENT, handleAppearanceSettingChange);
   uninstallListeners = () => {
     unsubscribeSystemTheme();
     unsubscribePreview();
     window.removeEventListener("storage", handleStorage);
-    window.removeEventListener("focus", refreshEnvironmentThemes);
+    window.removeEventListener("focus", handleFocus);
     document.removeEventListener("visibilitychange", handleVisibility);
     window.removeEventListener(APPEARANCE_SETTINGS_EVENT, handleAppearanceSettingChange);
   };
