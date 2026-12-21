@@ -1616,5 +1616,30 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
     assert_eq!(load_supervisors_in(home.path()).unwrap().hosted_bot, None);
     assert_eq!(opened.lock().unwrap().len(), 1);
     assert!(!hub_parked());
+    let unhost_err = require_hosted_bot(None, AbsentBot::Hosted)
+        .expect_err("after unhost, omitted local supervisorId must be refused");
+    assert_eq!(unhost_err.code, SUPERVISOR_NOT_HOSTED);
     set_hosted_state_for_test(prev);
+}
+
+#[test]
+fn require_hosted_bot_refuses_absent_id_when_unhosted_or_unreadable() {
+    for hosted in [
+        HostedBot::Unhosted,
+        HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"),
+    ] {
+        let err = require_hosted_bot_against(&hosted, None, AbsentBot::Hosted)
+            .expect_err("unhosted/unreadable machine must refuse omitted local supervisorId");
+        assert_eq!(err.code, SUPERVISOR_NOT_HOSTED);
+    }
+
+    let work = SupervisorId::parse("work").unwrap();
+    let bot_hosted = HostedBot::Bot(work.clone());
+    assert_eq!(
+        require_hosted_bot_against(&bot_hosted, None, AbsentBot::Hosted).unwrap(),
+        work
+    );
+    let peer_err = require_hosted_bot_against(&bot_hosted, None, AbsentBot::Default)
+        .expect_err("paired peer omitting supervisorId targets default, refused on work host");
+    assert_eq!(peer_err.code, SUPERVISOR_NOT_HOSTED);
 }

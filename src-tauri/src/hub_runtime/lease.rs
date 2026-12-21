@@ -314,7 +314,7 @@ pub(crate) fn require_hosted_bot_against(
             )
         })?,
         None => match absent {
-            AbsentBot::Hosted => return Ok(hosted.bot().cloned().unwrap_or_default()),
+            AbsentBot::Hosted => hosted.bot().cloned().unwrap_or_default(),
             AbsentBot::Default => ferryx_hub::supervisor_home::SupervisorId::default(),
         },
     };
