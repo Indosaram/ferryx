@@ -73,6 +73,7 @@ PACMAN_PKGS=(
   libxcb libx11 libxext libxrandr libxfixes libxtst libxi libevdev systemd-libs
   sqlite openssl xdotool
   mold
+  ttf-dejavu noto-fonts-emoji
 )
 log "installing native dependencies"
 # APT_PKGS mirrors the Linux list in .github/workflows/build-test.yml, plus the tools a build
@@ -88,6 +89,7 @@ APT_PKGS=(
   libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev
   libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev libxi-dev
   libevdev-dev libudev-dev
+  fonts-dejavu-core fonts-noto-color-emoji
 )
 if [ "$PKG_MANAGER" = apt ]; then
   # A fresh Ubuntu VM runs apt from cloud-init at boot; installing while it holds the dpkg

@@ -19,7 +19,8 @@ $SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl gi
   libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libva-dev libdrm-dev \
   libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
   libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev \
-  libxrandr-dev libxfixes-dev libxtst-dev libxi-dev
+  libxrandr-dev libxfixes-dev libxtst-dev libxi-dev \
+  fonts-dejavu-core fonts-noto-color-emoji
 # The rustc rust-toolchain.toml pins (CI and every host use it, so they share sccache
 # entries); clippy/rustfmt are what the gate commands need, and --profile minimal excludes them.
 if ! command -v cargo >/dev/null 2>&1; then
