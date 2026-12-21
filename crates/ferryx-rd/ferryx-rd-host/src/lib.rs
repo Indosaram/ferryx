@@ -44,6 +44,7 @@ pub mod inject_macos;
 pub mod inject_windows;
 #[cfg(any(target_os = "windows", test))]
 mod mf_encoder_policy;
+pub mod mic_hub;
 #[cfg(any(target_os = "windows", test))]
 mod mmcss;
 /// Command-line front end of the host, run as `ferryx rd-host`.
@@ -61,6 +62,8 @@ mod sleep_inhibit;
 pub mod virtual_mic;
 #[cfg(target_os = "linux")]
 pub mod virtual_mic_linux;
+#[cfg(target_os = "macos")]
+pub mod virtual_mic_macos;
 // The driver contract and its tests build everywhere; SetupAPI and the IOCTL
 // client inside are Windows-only.
 #[cfg(any(target_os = "windows", test))]

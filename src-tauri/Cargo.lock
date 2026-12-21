@@ -3741,6 +3741,7 @@ dependencies = [
  "evdev",
  "ferryx-rd-net",
  "ferryx-rd-proto",
+ "ferryx-rd-voice",
  "ffmpeg-next",
  "hostname",
  "libc",
@@ -3821,6 +3822,14 @@ dependencies = [
  "rubato",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "ferryx-rd-voice"
+version = "0.1.0"
+dependencies = [
+ "audiopus_sys",
+ "opus",
 ]
 
 [[package]]

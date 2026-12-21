@@ -1,0 +1,812 @@
+//! Host side of the microphone uplink: every guest's `MicFrame`s are decoded,
+//! mixed and written to the one virtual microphone this host has.
+//!
+//! Session threads only queue frames ([`MicGuest::push`]); decoding happens on
+//! the hub's 10 ms pacing thread, which pulls one frame from each active
+//! guest's [`VoiceDecoder`], sums them, soft-clips the sum and writes it to the
+//! [`VirtualMicSink`]. The pacing thread and the sink exist only while at least
+//! one guest is active, so a host nobody talks to runs nothing.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use ferryx_rd_proto::{MicFrame, MicSinkState, MicStats, MicStatus};
+use ferryx_rd_voice::{VoiceDecoder, VoiceStats};
+use tracing::warn;
+
+use crate::virtual_mic::{VirtualMicSink, MIC_BLOCK_SAMPLES};
+
+/// Most `MicFrame`s one guest may have accepted in any one-second window;
+/// the rest are dropped before they reach a decoder. A well-behaved viewer
+/// sends at most 100.
+pub const MAX_FRAMES_PER_SECOND: usize = 150;
+const TICK: Duration = Duration::from_millis(10);
+/// A pacer this far behind its schedule skips ahead instead of bursting.
+const MAX_LAG: Duration = Duration::from_millis(50);
+/// Frames queued per guest between its session thread and the pacer (320 ms).
+const INBOX_FRAMES: usize = 32;
+/// How often a sink that is not `Ready` is recreated while guests are active.
+const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
+/// Below this level the mix passes unchanged; above it the soft clip bends it
+/// toward, and never reaches, full scale.
+const SOFT_CLIP_KNEE: f32 = 0.8;
+const SINK_STATE_UNKNOWN: u8 = u8::MAX;
+
+/// Creates the virtual microphone; called on the pacing thread.
+pub type SinkFactory = Arc<dyn Fn() -> Box<dyn VirtualMicSink> + Send + Sync>;
+/// Reports what [`SinkFactory`] would produce, without creating a device.
+pub type SinkProbe = Arc<dyn Fn() -> MicSinkState + Send + Sync>;
+
+/// Mixes every active guest into the host's virtual microphone. One per
+/// `HostServer`; each session holds a [`MicGuest`] from [`MicMixerHub::join`].
+pub struct MicMixerHub {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    open_sink: SinkFactory,
+    probe: SinkProbe,
+    /// Origin of every `arrival_us` handed to the decoders.
+    epoch: Instant,
+    /// Bumped whenever the parts of `MicStatus` all sessions share change.
+    generation: AtomicU64,
+    sink_state: AtomicU8,
+    active: AtomicUsize,
+    control: Mutex<Control>,
+    /// Wakes the pacer early when a guest stops.
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct Control {
+    next_slot: u64,
+    slots: Vec<Arc<Slot>>,
+    /// The current (or last) pacing thread; a new one joins it before it
+    /// opens the sink, so two sinks never exist at once.
+    pacer: Option<JoinHandle<()>>,
+    running: bool,
+}
+
+struct Slot {
+    id: u64,
+    active: AtomicBool,
+    inbox: Mutex<VecDeque<Arrival>>,
+    playout: Mutex<Option<Playout>>,
+}
+
+struct Arrival {
+    frame: MicFrame,
+    arrival_us: u64,
+}
+
+/// The decoder state behind the last frame the pacer wrote to the sink.
+#[derive(Debug, Clone, Copy)]
+pub struct Playout {
+    pub stats: VoiceStats,
+    /// When that frame went to the sink.
+    pub played_at: Instant,
+}
+
+/// What [`MicGuest::push`] did with a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicPush {
+    Accepted,
+    /// The guest is not granted or has not enabled its microphone.
+    Inactive,
+    /// Over [`MAX_FRAMES_PER_SECOND`].
+    RateLimited,
+}
+
+impl Playout {
+    /// `MicStats` with `host_playout_us` on the clock that answers the
+    /// session's `ClockPong`s, which counts from `clock_origin`.
+    pub fn mic_stats(&self, clock_origin: Instant) -> MicStats {
+        MicStats {
+            last_frame_seq: self.stats.last_frame_seq,
+            last_capture_us: self.stats.last_capture_us,
+            host_playout_us: self
+                .played_at
+                .checked_duration_since(clock_origin)
+                .unwrap_or_default()
+                .as_micros() as u64,
+            loss_permille: self.stats.loss_permille.min(MicStats::MAX_LOSS_PERMILLE),
+            fec_frames: self.stats.fec_frames,
+            plc_frames: self.stats.plc_frames,
+            buffered_ms: self.stats.buffered_ms,
+        }
+    }
+}
+
+impl MicMixerHub {
+    pub fn new(open_sink: SinkFactory, probe: SinkProbe) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                open_sink,
+                probe,
+                epoch: Instant::now(),
+                generation: AtomicU64::new(0),
+                sink_state: AtomicU8::new(SINK_STATE_UNKNOWN),
+                active: AtomicUsize::new(0),
+                control: Mutex::default(),
+                wake: Condvar::new(),
+            }),
+        }
+    }
+
+    /// The hub for this machine's own virtual microphone.
+    pub fn system() -> Self {
+        Self::new(
+            Arc::new(crate::virtual_mic::open_virtual_mic),
+            Arc::new(crate::virtual_mic::probe_virtual_mic),
+        )
+    }
+
+    /// A slot for one session's guest; inactive until [`MicGuest::set_active`].
+    pub fn join(&self) -> MicGuest {
+        let mut control = self.shared.lock();
+        let slot = Arc::new(Slot {
+            id: control.next_slot,
+            active: AtomicBool::new(false),
+            inbox: Mutex::new(VecDeque::with_capacity(INBOX_FRAMES)),
+            playout: Mutex::new(None),
+        });
+        control.next_slot += 1;
+        control.slots.push(Arc::clone(&slot));
+        MicGuest {
+            shared: Arc::clone(&self.shared),
+            slot,
+            rate: RateWindow::default(),
+        }
+    }
+
+    /// Changes whenever [`Self::status`] may report something new to every
+    /// session: a guest started or stopped, or the sink changed state.
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
+    /// Guests whose frames currently reach the virtual microphone.
+    pub fn active_guests(&self) -> usize {
+        self.shared.active.load(Ordering::Acquire)
+    }
+
+    /// The live sink's state while guests are active, else what opening it
+    /// would give (probed once, then kept until [`Self::refresh_sink_state`]).
+    pub fn sink_state(&self) -> MicSinkState {
+        let known = self.shared.sink_state.load(Ordering::Acquire);
+        if let Ok(state) = MicSinkState::try_from(known) {
+            return state;
+        }
+        let probed = (self.shared.probe)();
+        // A pacer that published meanwhile knows better than the probe.
+        match self.shared.sink_state.compare_exchange(
+            SINK_STATE_UNKNOWN,
+            probed as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => probed,
+            Err(current) => MicSinkState::try_from(current).unwrap_or(probed),
+        }
+    }
+
+    /// Probes again, e.g. after the virtual microphone was installed or
+    /// removed. A running sink reports its own state instead.
+    pub fn refresh_sink_state(&self) {
+        if self.shared.lock().running {
+            return;
+        }
+        let probed = (self.shared.probe)();
+        let control = self.shared.lock();
+        if !control.running {
+            self.shared.publish_sink_state(probed);
+        }
+    }
+
+    /// `MicStatus` for a guest; `granted` is that guest's own grant.
+    pub fn status(&self, granted: bool) -> MicStatus {
+        MicStatus {
+            granted,
+            sink: self.sink_state(),
+            active_guests: self.active_guests().min(usize::from(u8::MAX)) as u8,
+        }
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Control> {
+        self.control.lock().expect("mic hub poisoned")
+    }
+
+    fn arrival_us(&self, arrival: Instant) -> u64 {
+        arrival
+            .checked_duration_since(self.epoch)
+            .unwrap_or_default()
+            .as_micros() as u64
+    }
+
+    fn publish_sink_state(&self, state: MicSinkState) {
+        if self.sink_state.swap(state as u8, Ordering::AcqRel) != state as u8 {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn set_slot_active(self: &Arc<Self>, slot: &Slot, active: bool) {
+        let mut control = self.lock();
+        if slot.active.swap(active, Ordering::AcqRel) == active {
+            return;
+        }
+        if active {
+            self.active.fetch_add(1, Ordering::AcqRel);
+            if !control.running {
+                control.running = true;
+                let previous = control.pacer.take();
+                let shared = Arc::clone(self);
+                match thread::Builder::new()
+                    .name("ferryx-mic-mixer".into())
+                    .spawn(move || run_pacer(shared, previous))
+                {
+                    Ok(handle) => control.pacer = Some(handle),
+                    Err(error) => {
+                        warn!(%error, "microphone mixer thread failed to start");
+                        control.running = false;
+                        self.publish_sink_state(MicSinkState::Failed);
+                    }
+                }
+            }
+        } else {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            slot.inbox.lock().expect("mic inbox poisoned").clear();
+            *slot.playout.lock().expect("mic playout poisoned") = None;
+            self.wake.notify_all();
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// One session's place in the mix. Dropping it removes the guest.
+pub struct MicGuest {
+    shared: Arc<Shared>,
+    slot: Arc<Slot>,
+    rate: RateWindow,
+}
+
+impl MicGuest {
+    /// Active means granted by the host and enabled by the viewer; only an
+    /// active guest's frames are queued, and the sink lives while any is.
+    pub fn set_active(&mut self, active: bool) {
+        if self.slot.active.load(Ordering::Acquire) != active {
+            self.shared.set_slot_active(&self.slot, active);
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.slot.active.load(Ordering::Acquire)
+    }
+
+    /// Queues one received frame for the pacer. Never decodes and never
+    /// blocks on the pacer beyond a queue push.
+    pub fn push(&mut self, frame: MicFrame, arrival: Instant) -> MicPush {
+        if !self.is_active() {
+            return MicPush::Inactive;
+        }
+        let arrival_us = self.shared.arrival_us(arrival);
+        if !self.rate.admit(arrival_us) {
+            return MicPush::RateLimited;
+        }
+        let mut inbox = self.slot.inbox.lock().expect("mic inbox poisoned");
+        if inbox.len() == INBOX_FRAMES {
+            // A stalled pacer must not grow memory; the jitter buffer would
+            // drop the oldest audio anyway.
+            inbox.pop_front();
+        }
+        inbox.push_back(Arrival { frame, arrival_us });
+        MicPush::Accepted
+    }
+
+    /// The last frame this guest had played, for `MicStats`.
+    pub fn playout(&self) -> Option<Playout> {
+        *self.slot.playout.lock().expect("mic playout poisoned")
+    }
+}
+
+impl Drop for MicGuest {
+    fn drop(&mut self) {
+        self.set_active(false);
+        self.shared
+            .lock()
+            .slots
+            .retain(|slot| !Arc::ptr_eq(slot, &self.slot));
+    }
+}
+
+/// Admits at most [`MAX_FRAMES_PER_SECOND`] frames in any one-second window.
+struct RateWindow {
+    /// Arrival times of the last admitted frames, oldest at `next` once full.
+    admitted: [u64; MAX_FRAMES_PER_SECOND],
+    next: usize,
+    filled: usize,
+}
+
+impl Default for RateWindow {
+    fn default() -> Self {
+        Self {
+            admitted: [0; MAX_FRAMES_PER_SECOND],
+            next: 0,
+            filled: 0,
+        }
+    }
+}
+
+impl RateWindow {
+    fn admit(&mut self, now_us: u64) -> bool {
+        if self.filled == MAX_FRAMES_PER_SECOND
+            && now_us.saturating_sub(self.admitted[self.next]) < 1_000_000
+        {
+            return false;
+        }
+        self.admitted[self.next] = now_us;
+        self.next = (self.next + 1) % MAX_FRAMES_PER_SECOND;
+        self.filled = (self.filled + 1).min(MAX_FRAMES_PER_SECOND);
+        true
+    }
+}
+
+/// Bends a summed sample into (-1, 1): unchanged up to the knee, `tanh` above.
+fn soft_clip(sample: f32) -> f32 {
+    let magnitude = sample.abs();
+    if magnitude <= SOFT_CLIP_KNEE {
+        return sample;
+    }
+    let headroom = 1.0 - SOFT_CLIP_KNEE;
+    sample.signum() * (SOFT_CLIP_KNEE + headroom * ((magnitude - SOFT_CLIP_KNEE) / headroom).tanh())
+}
+
+fn run_pacer(shared: Arc<Shared>, previous: Option<JoinHandle<()>>) {
+    if let Some(previous) = previous {
+        if previous.join().is_err() {
+            warn!("previous microphone mixer thread panicked");
+        }
+    }
+    let mut sink = (shared.open_sink)();
+    let mut reopen_at = Instant::now() + REOPEN_INTERVAL;
+    shared.publish_sink_state(sink.state());
+    let mut decoders: HashMap<u64, VoiceDecoder> = HashMap::new();
+    let mut next = Instant::now();
+    loop {
+        let slots: Vec<Arc<Slot>> = {
+            let mut control = shared.lock();
+            if shared.active.load(Ordering::Acquire) == 0 {
+                control.running = false;
+                break;
+            }
+            control
+                .slots
+                .iter()
+                .filter(|slot| slot.active.load(Ordering::Acquire))
+                .cloned()
+                .collect()
+        };
+        decoders.retain(|id, _| slots.iter().any(|slot| slot.id == *id));
+        let now = Instant::now();
+        let state = sink.state();
+        shared.publish_sink_state(state);
+        if state == MicSinkState::Ready {
+            let mut mix = [0.0f32; MIC_BLOCK_SAMPLES];
+            let mut played = Vec::with_capacity(slots.len());
+            for slot in &slots {
+                let decoder = match decoders.entry(slot.id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => match VoiceDecoder::new() {
+                        Ok(decoder) => entry.insert(decoder),
+                        Err(error) => {
+                            warn!(%error, "microphone decoder unavailable");
+                            continue;
+                        }
+                    },
+                };
+                for arrival in drain(slot) {
+                    let frame = arrival.frame;
+                    decoder.push(
+                        frame.frame_seq,
+                        frame.flags,
+                        frame.capture_us,
+                        frame.opus,
+                        arrival.arrival_us,
+                    );
+                }
+                for (out, sample) in mix.iter_mut().zip(decoder.pull_10ms()) {
+                    *out += sample;
+                }
+                played.push((slot, decoder.stats()));
+            }
+            for sample in &mut mix {
+                *sample = soft_clip(*sample);
+            }
+            sink.write_10ms(&mix);
+            let played_at = Instant::now();
+            for (slot, stats) in played {
+                *slot.playout.lock().expect("mic playout poisoned") =
+                    Some(Playout { stats, played_at });
+            }
+        } else {
+            // Nothing can hear it: discard, and restart every timeline once
+            // the sink is back.
+            for slot in &slots {
+                drain(slot);
+            }
+            decoders.clear();
+            if now >= reopen_at {
+                drop(sink);
+                sink = (shared.open_sink)();
+                reopen_at = Instant::now() + REOPEN_INTERVAL;
+                shared.publish_sink_state(sink.state());
+            }
+        }
+        next += TICK;
+        let now = Instant::now();
+        if now > next + MAX_LAG {
+            next = now;
+        }
+        let mut control = shared.lock();
+        while shared.active.load(Ordering::Acquire) > 0 {
+            let Some(remaining) = next.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            control = shared
+                .wake
+                .wait_timeout(control, remaining)
+                .expect("mic hub poisoned")
+                .0;
+        }
+    }
+    drop(sink);
+    // Report what the next guest would get; a sink that failed must not leave
+    // viewers believing the microphone is broken for good.
+    let probed = (shared.probe)();
+    let control = shared.lock();
+    if !control.running {
+        shared.publish_sink_state(probed);
+    }
+}
+
+fn drain(slot: &Slot) -> VecDeque<Arrival> {
+    std::mem::take(&mut *slot.inbox.lock().expect("mic inbox poisoned"))
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use ferryx_rd_voice::VoiceEncoder;
+    use std::f32::consts::TAU;
+
+    pub(crate) const BOUND: Duration = Duration::from_secs(10);
+
+    #[derive(Default)]
+    pub(crate) struct Recorded {
+        pub(crate) blocks: Vec<[f32; MIC_BLOCK_SAMPLES]>,
+        pub(crate) block_times: Vec<Instant>,
+        pub(crate) opened: usize,
+        pub(crate) closed: usize,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct Log(Arc<(Mutex<Recorded>, Condvar)>);
+
+    impl Log {
+        pub(crate) fn new() -> Self {
+            Self(Arc::default())
+        }
+
+        pub(crate) fn update(&self, change: impl FnOnce(&mut Recorded)) {
+            change(&mut self.0 .0.lock().unwrap());
+            self.0 .1.notify_all();
+        }
+
+        pub(crate) fn wait(&self, what: &str, ready: impl Fn(&Recorded) -> bool) {
+            let guard = self.0 .0.lock().unwrap();
+            let (guard, timeout) = self
+                .0
+                 .1
+                .wait_timeout_while(guard, BOUND, |recorded| !ready(recorded))
+                .unwrap();
+            assert!(!timeout.timed_out(), "timed out waiting for {what}");
+            drop(guard);
+        }
+
+        pub(crate) fn read<T>(&self, read: impl FnOnce(&Recorded) -> T) -> T {
+            read(&self.0 .0.lock().unwrap())
+        }
+    }
+
+    pub(crate) struct FakeSink {
+        pub(crate) log: Log,
+        pub(crate) state: MicSinkState,
+    }
+
+    impl VirtualMicSink for FakeSink {
+        fn write_10ms(&mut self, pcm: &[f32; MIC_BLOCK_SAMPLES]) {
+            let pcm = *pcm;
+            self.log.update(|recorded| {
+                recorded.blocks.push(pcm);
+                recorded.block_times.push(Instant::now());
+            });
+        }
+
+        fn state(&self) -> MicSinkState {
+            self.state
+        }
+    }
+
+    impl Drop for FakeSink {
+        fn drop(&mut self) {
+            self.log.update(|recorded| recorded.closed += 1);
+        }
+    }
+
+    /// A hub whose sink records every block into `log`.
+    pub(crate) fn recording_hub(log: &Log, state: MicSinkState) -> MicMixerHub {
+        let factory_log = log.clone();
+        MicMixerHub::new(
+            Arc::new(move || {
+                factory_log.update(|recorded| recorded.opened += 1);
+                Box::new(FakeSink {
+                    log: factory_log.clone(),
+                    state,
+                })
+            }),
+            Arc::new(move || state),
+        )
+    }
+
+    /// Opus frames of a 1 kHz tone at `amplitude`, in send order.
+    pub(crate) fn tone_frames(count: usize, amplitude: f32) -> Vec<MicFrame> {
+        let mut encoder = VoiceEncoder::new().unwrap();
+        let mut frames = Vec::new();
+        let mut phase = 0usize;
+        while frames.len() < count {
+            let mut pcm = [0.0f32; MIC_BLOCK_SAMPLES];
+            for sample in &mut pcm {
+                *sample = amplitude * (TAU * 1_000.0 * phase as f32 / 48_000.0).sin();
+                phase += 1;
+            }
+            let tick = encoder.encode_10ms(&pcm).unwrap();
+            if let Some(opus) = tick.opus {
+                frames.push(MicFrame {
+                    frame_seq: tick.frame_seq,
+                    flags: tick.flags,
+                    capture_us: u64::from(tick.frame_seq) * 10_000,
+                    opus,
+                });
+            }
+        }
+        frames
+    }
+
+    pub(crate) fn rms(blocks: &[[f32; MIC_BLOCK_SAMPLES]]) -> f32 {
+        let samples = blocks.iter().flatten();
+        let count = blocks.len() * MIC_BLOCK_SAMPLES;
+        (samples.map(|s| s * s).sum::<f32>() / count as f32).sqrt()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+
+    /// Feeds one frame per guest each time the pacer writes a block, so the
+    /// guests send at exactly the playout rate without any timer in the test.
+    fn feed_in_step(log: &Log, guests: &mut [(&mut MicGuest, Vec<MicFrame>)], ticks: usize) {
+        for tick in 0..ticks {
+            for (guest, frames) in guests.iter_mut() {
+                assert_eq!(
+                    guest.push(frames[tick].clone(), Instant::now()),
+                    MicPush::Accepted
+                );
+            }
+            log.wait("the next mixed block", |recorded| {
+                recorded.blocks.len() > tick
+            });
+        }
+    }
+
+    #[test]
+    fn mic_hub_drops_frames_from_an_inactive_guest_and_opens_nothing() {
+        let log = Log::new();
+        let hub = recording_hub(&log, MicSinkState::Ready);
+        let mut guest = hub.join();
+        for frame in tone_frames(10, 0.25) {
+            assert_eq!(guest.push(frame, Instant::now()), MicPush::Inactive);
+        }
+        assert_eq!(hub.active_guests(), 0);
+        assert!(!hub.shared.lock().running);
+        assert_eq!(log.read(|recorded| recorded.opened), 0);
+    }
+
+    #[test]
+    fn mic_hub_active_guest_reaches_the_sink_at_100_frames_per_second() {
+        let log = Log::new();
+        let hub = recording_hub(&log, MicSinkState::Ready);
+        let mut guest = hub.join();
+        guest.set_active(true);
+        let frames = tone_frames(150, 0.25);
+        feed_in_step(&log, &mut [(&mut guest, frames)], 150);
+        let (blocks, times) = log.read(|recorded| {
+            (
+                recorded.blocks[..150].to_vec(),
+                recorded.block_times[..150].to_vec(),
+            )
+        });
+        // A late tick is made up by at most MAX_LAG, so 100 tick intervals
+        // never take less than 1 s minus that; a loaded host may stretch them.
+        let span = times[100] - times[0];
+        assert!(span >= TICK * 100 - MAX_LAG, "100 ticks took {span:?}");
+        assert!(span <= Duration::from_secs(3), "100 ticks took {span:?}");
+        // After the jitter buffer's prefetch the tone (RMS 0.177) comes through.
+        let level = rms(&blocks[50..]);
+        assert!(level > 0.12 && level < 0.25, "decoded tone RMS {level}");
+        let playout = guest.playout().expect("played frames are reported");
+        assert!(playout.stats.last_frame_seq >= 100);
+    }
+
+    #[test]
+    fn mic_hub_mixes_two_loud_guests_without_reaching_full_scale() {
+        let log = Log::new();
+        let hub = recording_hub(&log, MicSinkState::Ready);
+        let mut first = hub.join();
+        let mut second = hub.join();
+        first.set_active(true);
+        second.set_active(true);
+        assert_eq!(hub.active_guests(), 2);
+        let frames = tone_frames(120, 0.9);
+        feed_in_step(
+            &log,
+            &mut [(&mut first, frames.clone()), (&mut second, frames)],
+            120,
+        );
+        let blocks = log.read(|recorded| recorded.blocks[60..120].to_vec());
+        let peak = blocks
+            .iter()
+            .flatten()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak < 1.0, "mix peaked at {peak}");
+        // Both guests are in the mix: louder than one 0.9 tone alone.
+        assert!(peak > 0.9, "mix peaked at only {peak}");
+    }
+
+    #[test]
+    fn mic_soft_clip_is_transparent_below_the_knee_and_bounded_above() {
+        for sample in [0.0, 0.25, -0.5, SOFT_CLIP_KNEE] {
+            assert_eq!(soft_clip(sample), sample);
+        }
+        // Two full-scale guests sum to 2.0: still strictly inside full scale.
+        let mut previous = soft_clip(SOFT_CLIP_KNEE);
+        for step in 1..=120 {
+            let out = soft_clip(SOFT_CLIP_KNEE + step as f32 * 0.01);
+            assert!(
+                out > previous && out < 1.0,
+                "soft clip at step {step}: {out}"
+            );
+            assert_eq!(soft_clip(-(SOFT_CLIP_KNEE + step as f32 * 0.01)), -out);
+            previous = out;
+        }
+        for huge in [8.0, 1.0e6, f32::MAX] {
+            assert!(soft_clip(huge) <= 1.0 && soft_clip(-huge) >= -1.0);
+        }
+    }
+
+    #[test]
+    fn mic_hub_flood_admits_at_most_150_frames_per_second() {
+        let log = Log::new();
+        let hub = recording_hub(&log, MicSinkState::Ready);
+        let mut guest = hub.join();
+        guest.set_active(true);
+        let frame = tone_frames(1, 0.25).remove(0);
+        let start = Instant::now();
+        let admitted_in = |guest: &mut MicGuest, from_ms: u64| {
+            (0..1000)
+                .filter(|ms| {
+                    let arrival = start + Duration::from_millis(from_ms + ms);
+                    guest.push(frame.clone(), arrival) == MicPush::Accepted
+                })
+                .count()
+        };
+        // 1000 frames/s for two seconds: 150 in each second, none beyond.
+        assert_eq!(admitted_in(&mut guest, 0), MAX_FRAMES_PER_SECOND);
+        assert_eq!(admitted_in(&mut guest, 1000), MAX_FRAMES_PER_SECOND);
+        assert!(guest.slot.inbox.lock().unwrap().len() <= INBOX_FRAMES);
+    }
+
+    #[test]
+    fn mic_hub_opens_the_sink_only_while_a_guest_is_active() {
+        let log = Log::new();
+        let hub = recording_hub(&log, MicSinkState::Ready);
+        let mut guest = hub.join();
+        guest.set_active(true);
+        log.wait("the sink to open", |recorded| recorded.opened == 1);
+        guest.set_active(false);
+        log.wait("the sink to close", |recorded| recorded.closed == 1);
+        guest.set_active(true);
+        log.wait("the sink to reopen", |recorded| recorded.opened == 2);
+        drop(guest);
+        log.wait("the sink to close again", |recorded| recorded.closed == 2);
+        let pacer = hub.shared.lock().pacer.take().expect("a pacer ran");
+        pacer.join().unwrap();
+        assert!(!hub.shared.lock().running);
+        assert_eq!(hub.active_guests(), 0);
+        assert!(hub.shared.lock().slots.is_empty());
+    }
+
+    #[test]
+    fn mic_hub_status_follows_grant_activity_and_sink_state() {
+        let log = Log::new();
+        let hub = recording_hub(&log, MicSinkState::Ready);
+        let mut guest = hub.join();
+        let idle = hub.generation();
+        assert_eq!(
+            hub.status(false),
+            MicStatus {
+                granted: false,
+                sink: MicSinkState::Ready,
+                active_guests: 0,
+            }
+        );
+        guest.set_active(true);
+        assert_ne!(hub.generation(), idle, "a start must reach every session");
+        assert_eq!(hub.status(true).active_guests, 1);
+        let active = hub.generation();
+        guest.set_active(false);
+        assert_ne!(hub.generation(), active, "a stop must reach every session");
+        assert_eq!(hub.status(true).active_guests, 0);
+    }
+
+    #[test]
+    fn mic_hub_discards_frames_while_the_sink_is_not_installed() {
+        let log = Log::new();
+        let hub = recording_hub(&log, MicSinkState::NotInstalled);
+        assert_eq!(hub.status(true).sink, MicSinkState::NotInstalled);
+        let mut guest = hub.join();
+        guest.set_active(true);
+        for frame in tone_frames(20, 0.25) {
+            assert_eq!(guest.push(frame, Instant::now()), MicPush::Accepted);
+        }
+        // The pacer retries the sink while guests wait; the retry proves it
+        // ticked past the queued frames.
+        log.wait("a sink retry", |recorded| recorded.opened == 2);
+        assert_eq!(log.read(|recorded| recorded.blocks.len()), 0);
+        assert!(guest.playout().is_none());
+        assert_eq!(hub.status(true).sink, MicSinkState::NotInstalled);
+    }
+
+    #[test]
+    fn mic_hub_reports_a_live_sink_failure_and_recovers_the_probe_after() {
+        let log = Log::new();
+        let factory_log = log.clone();
+        let hub = MicMixerHub::new(
+            Arc::new(move || {
+                factory_log.update(|recorded| recorded.opened += 1);
+                Box::new(FakeSink {
+                    log: factory_log.clone(),
+                    state: MicSinkState::Failed,
+                })
+            }),
+            Arc::new(|| MicSinkState::Ready),
+        );
+        assert_eq!(hub.sink_state(), MicSinkState::Ready);
+        let before = hub.generation();
+        let mut guest = hub.join();
+        guest.set_active(true);
+        // The pacer publishes the opened sink's state before it ever retries it.
+        log.wait("a sink retry", |recorded| recorded.opened == 2);
+        assert_eq!(hub.sink_state(), MicSinkState::Failed);
+        assert!(hub.generation() > before + 1);
+        guest.set_active(false);
+        let pacer = hub.shared.lock().pacer.take().expect("a pacer ran");
+        pacer.join().unwrap();
+        assert_eq!(hub.sink_state(), MicSinkState::Ready);
+    }
+}

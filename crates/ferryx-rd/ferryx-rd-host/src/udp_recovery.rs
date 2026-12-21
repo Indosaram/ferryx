@@ -172,6 +172,7 @@ mod tests {
             consent_sender: Some(consent),
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         })
         .unwrap();
@@ -208,7 +209,7 @@ mod tests {
             q.push_back(packet);
         }
         server
-            .receive_udp_datagrams(addr, &mut recv, Some(&tx), None)
+            .receive_udp_datagrams(addr, &mut recv, Some(&tx), None, None)
             .unwrap();
         let received_nack = rx.try_recv().unwrap();
         assert_eq!(received_nack, nack);

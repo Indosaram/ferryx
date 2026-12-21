@@ -349,10 +349,18 @@ fn driver_lifecycle_on_a_test_signed_vm() {
     );
     let after_reinstall = stale.write_frame(&silence);
     println!("IOCTL on a handle opened before reinstall: {after_reinstall:?}");
-    assert!(
-        after_reinstall.is_err(),
-        "an IOCTL on a pre-reinstall handle must fail"
-    );
+    if second.reboot_required {
+        // PnP could not restart the devnode (audiodg held the endpoint), so the
+        // old handle still reaches the running driver until Windows restarts.
+        println!("install #2 needs a restart; stale-handle check skipped");
+    } else {
+        // The host's sink reopens on exactly this error.
+        assert_eq!(
+            after_reinstall.map_err(|error| error.raw_os_error()),
+            Err(Some(contract::ERROR_DEVICE_REMOVED)),
+            "an IOCTL on a pre-reinstall handle must fail with ERROR_DEVICE_REMOVED"
+        );
+    }
     drop(stale);
 
     let endpoint = arrivals.wait_for(

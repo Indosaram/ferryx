@@ -42,6 +42,97 @@ pub mod contract {
     pub const ERROR_WRONG_FRAME_SIZE: i32 = 1784;
     /// `ERROR_INSUFFICIENT_BUFFER`, what `STATUS_BUFFER_TOO_SMALL` maps to.
     pub const ERROR_OUTPUT_TOO_SMALL: i32 = 122;
+    /// `ERROR_DEVICE_REMOVED`, what `STATUS_DEVICE_REMOVED` maps to: the
+    /// driver was stopped or reinstalled after this handle was opened, and
+    /// only a newly opened handle reaches the device again.
+    pub const ERROR_DEVICE_REMOVED: i32 = 1617;
+}
+
+/// What the host's sink needs from an open control device.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) trait MicControlDevice: Send {
+    fn write_frame(&self, frame: &[f32; contract::FRAME_SAMPLES]) -> std::io::Result<()>;
+    fn version(&self) -> std::io::Result<u32>;
+}
+
+/// Opens the control device: `Ok(None)` when the driver is not installed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) type OpenControlDevice<D> = Box<dyn FnMut() -> Result<Option<D>, String> + Send>;
+
+/// The Windows virtual microphone as the host mixer sees it: one control
+/// handle written every 10 ms. A handle the driver invalidated (reinstall or
+/// update) is replaced at once, so the uplink survives a driver update.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct ControlDeviceSink<D> {
+    open: OpenControlDevice<D>,
+    device: Option<D>,
+    state: ferryx_rd_proto::MicSinkState,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl<D: MicControlDevice> ControlDeviceSink<D> {
+    pub(crate) fn open_with(open: OpenControlDevice<D>) -> Self {
+        let mut sink = Self {
+            open,
+            device: None,
+            state: ferryx_rd_proto::MicSinkState::Failed,
+        };
+        sink.connect();
+        sink
+    }
+
+    fn connect(&mut self) {
+        use ferryx_rd_proto::MicSinkState;
+        self.device = None;
+        self.state = match (self.open)() {
+            Ok(None) => MicSinkState::NotInstalled,
+            Ok(Some(device)) => match device.version() {
+                Ok(version) if version < contract::DRIVER_VERSION => MicSinkState::NeedsUpdate,
+                Ok(_) => {
+                    self.device = Some(device);
+                    MicSinkState::Ready
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "FerryxMic version query failed");
+                    MicSinkState::Failed
+                }
+            },
+            Err(error) => {
+                tracing::warn!(%error, "opening FerryxMic failed");
+                MicSinkState::Failed
+            }
+        };
+    }
+}
+
+impl<D: MicControlDevice> crate::virtual_mic::VirtualMicSink for ControlDeviceSink<D> {
+    fn write_10ms(&mut self, pcm: &[f32; contract::FRAME_SAMPLES]) {
+        let Some(device) = &self.device else {
+            return;
+        };
+        let error = match device.write_frame(pcm) {
+            Ok(()) => return,
+            Err(error) => error,
+        };
+        if error.raw_os_error() == Some(contract::ERROR_DEVICE_REMOVED) {
+            self.connect();
+            if let Some(device) = &self.device {
+                if let Err(error) = device.write_frame(pcm) {
+                    tracing::warn!(%error, "FerryxMic write failed after reopening");
+                    self.device = None;
+                    self.state = ferryx_rd_proto::MicSinkState::Failed;
+                }
+            }
+            return;
+        }
+        tracing::warn!(%error, "FerryxMic write failed");
+        self.device = None;
+        self.state = ferryx_rd_proto::MicSinkState::Failed;
+    }
+
+    fn state(&self) -> ferryx_rd_proto::MicSinkState {
+        self.state
+    }
 }
 
 /// `REG_MULTI_SZ` bytes (UTF-16LE, double NUL) for `SPDRP_HARDWAREID`.
@@ -82,7 +173,9 @@ pub use imp::*;
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{contract, hardware_id_multi_sz, inf_names_ferryxmic};
+    use super::{
+        contract, hardware_id_multi_sz, inf_names_ferryxmic, ControlDeviceSink, MicControlDevice,
+    };
     use anyhow::{bail, Context, Result};
     use std::io;
     use std::os::windows::ffi::OsStrExt;
@@ -207,6 +300,39 @@ mod imp {
                 Err(error) => MicDriverProbe::Failed(format!("version query: {error}")),
             },
             Err(error) => MicDriverProbe::Failed(format!("{error:#}")),
+        }
+    }
+
+    /// The virtual microphone's state as `MicStatus` reports it.
+    pub fn probe_sink_state() -> ferryx_rd_proto::MicSinkState {
+        use ferryx_rd_proto::MicSinkState;
+        match probe() {
+            MicDriverProbe::NotInstalled => MicSinkState::NotInstalled,
+            MicDriverProbe::Installed { version } if version < contract::DRIVER_VERSION => {
+                MicSinkState::NeedsUpdate
+            }
+            MicDriverProbe::Installed { .. } => MicSinkState::Ready,
+            MicDriverProbe::Failed(error) => {
+                tracing::warn!(%error, "FerryxMic probe failed");
+                MicSinkState::Failed
+            }
+        }
+    }
+
+    /// Opens the virtual microphone for the host mixer.
+    pub fn open_sink() -> Box<dyn crate::virtual_mic::VirtualMicSink> {
+        Box::new(ControlDeviceSink::open_with(Box::new(|| {
+            FerryxMicDevice::open().map_err(|error| format!("{error:#}"))
+        })))
+    }
+
+    impl MicControlDevice for FerryxMicDevice {
+        fn write_frame(&self, frame: &[f32; contract::FRAME_SAMPLES]) -> io::Result<()> {
+            FerryxMicDevice::write_frame(self, frame)
+        }
+
+        fn version(&self) -> io::Result<u32> {
+            FerryxMicDevice::version(self)
         }
     }
 
@@ -540,6 +666,104 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::{contract, hardware_id_multi_sz, inf_names_ferryxmic};
+    use super::{ControlDeviceSink, MicControlDevice};
+    use crate::virtual_mic::VirtualMicSink;
+    use ferryx_rd_proto::MicSinkState;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    /// A control handle whose writes fail with `ERROR_DEVICE_REMOVED` after
+    /// `stale_after` frames, like a handle opened before a driver reinstall.
+    struct FakeDevice {
+        generation: usize,
+        version: u32,
+        stale_after: Option<usize>,
+        writes: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl MicControlDevice for FakeDevice {
+        fn write_frame(&self, _frame: &[f32; contract::FRAME_SAMPLES]) -> io::Result<()> {
+            let mut writes = self.writes.lock().unwrap();
+            let written = writes.iter().filter(|&&g| g == self.generation).count();
+            if self.stale_after.is_some_and(|limit| written >= limit) {
+                return Err(io::Error::from_raw_os_error(contract::ERROR_DEVICE_REMOVED));
+            }
+            writes.push(self.generation);
+            Ok(())
+        }
+
+        fn version(&self) -> io::Result<u32> {
+            Ok(self.version)
+        }
+    }
+
+    #[test]
+    fn mic_sink_reopens_the_control_device_after_device_removed() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let opens = Arc::new(Mutex::new(0usize));
+        let (open_writes, open_count) = (Arc::clone(&writes), Arc::clone(&opens));
+        let mut sink = ControlDeviceSink::open_with(Box::new(move || {
+            let mut count = open_count.lock().unwrap();
+            *count += 1;
+            Ok(Some(FakeDevice {
+                generation: *count,
+                version: contract::DRIVER_VERSION,
+                // The first handle goes stale after two frames.
+                stale_after: (*count == 1).then_some(2),
+                writes: Arc::clone(&open_writes),
+            }))
+        }));
+        assert_eq!(sink.state(), MicSinkState::Ready);
+        for _ in 0..4 {
+            sink.write_10ms(&[0.0; contract::FRAME_SAMPLES]);
+        }
+        assert_eq!(sink.state(), MicSinkState::Ready);
+        assert_eq!(*opens.lock().unwrap(), 2);
+        // No frame was lost: the one that hit the stale handle went out again.
+        assert_eq!(*writes.lock().unwrap(), vec![1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn mic_sink_reports_a_driver_removed_for_good_as_not_installed() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut opened = false;
+        let open_writes = Arc::clone(&writes);
+        let mut sink = ControlDeviceSink::open_with(Box::new(move || {
+            if std::mem::replace(&mut opened, true) {
+                return Ok(None);
+            }
+            Ok(Some(FakeDevice {
+                generation: 1,
+                version: contract::DRIVER_VERSION,
+                stale_after: Some(0),
+                writes: Arc::clone(&open_writes),
+            }))
+        }));
+        assert_eq!(sink.state(), MicSinkState::Ready);
+        sink.write_10ms(&[0.0; contract::FRAME_SAMPLES]);
+        assert_eq!(sink.state(), MicSinkState::NotInstalled);
+        sink.write_10ms(&[0.0; contract::FRAME_SAMPLES]);
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mic_sink_reports_missing_and_outdated_drivers() {
+        let missing = ControlDeviceSink::<FakeDevice>::open_with(Box::new(|| Ok(None)));
+        assert_eq!(missing.state(), MicSinkState::NotInstalled);
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let outdated = ControlDeviceSink::open_with(Box::new(move || {
+            Ok(Some(FakeDevice {
+                generation: 1,
+                version: contract::DRIVER_VERSION - 1,
+                stale_after: None,
+                writes: Arc::clone(&writes),
+            }))
+        }));
+        assert_eq!(outdated.state(), MicSinkState::NeedsUpdate);
+        let broken =
+            ControlDeviceSink::<FakeDevice>::open_with(Box::new(|| Err("access denied".into())));
+        assert_eq!(broken.state(), MicSinkState::Failed);
+    }
 
     const HEADER: &str =
         include_str!("../../../../drivers/windows/FerryxMic/inc/ferryxmic_ioctl.h");

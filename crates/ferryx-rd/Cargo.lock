@@ -974,6 +974,7 @@ dependencies = [
  "ferryx-rd-net",
  "ferryx-rd-proto",
  "ferryx-rd-relay",
+ "ferryx-rd-voice",
  "ffmpeg-next",
  "futures-util",
  "hostname",
