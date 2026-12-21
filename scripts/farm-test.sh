@@ -1,57 +1,201 @@
 #!/usr/bin/env bash
-# Runs one Ferryx cargo check/test command for a git ref on a fresh GitHub-hosted runner
-# via Indosaram/ferryx's own .github/workflows/farm-test.yml with the shared S3 sccache.
-# Each invocation runs on its own runner, so many calls can run in parallel.
+# Runs one Ferryx cargo check/test command for a git ref (or a merged batch of refs)
+# on a fresh GitHub-hosted runner via Indosaram/ferryx's .github/workflows/farm-test.yml.
+#
+# Runner limit: farm-test is for cargo check, clippy, and filtered tests (or small crates).
+# Do NOT run an unfiltered `src-tauri` `--lib` test here: its rustc peaks above 15 GB RAM
+# and lost the ubuntu-latest runner after 61m ("lost communication with the server",
+# run 50898760530). Run full unfiltered src-tauri gates on a real host via build-remote.sh.
+#
 # Usage:
-#   scripts/farm-test.sh [--ref main|wip/x|<sha>] [--runner ubuntu-latest] [--profile dev|release] [--logdir DIR] [--detach] -- 'cargo test ...'
+#   scripts/farm-test.sh [--ref main|wip/x|<sha>] [--runner ubuntu-latest] [--profile dev|release] [--logdir DIR] [--no-preflight] [--detach] -- 'cargo test ...'
+#   scripts/farm-test.sh --ref br1 --ref br2 [--base origin/main] [--attribute] [--no-preflight] -- 'cargo test ...'
+#   scripts/farm-test.sh --refs br1,br2 [--base origin/main] [--attribute] [--no-preflight] -- 'cargo test ...'
 #   scripts/farm-test.sh --attach RUN_ID [--logdir DIR]
+#
+# Exit codes:
+#   0   success
+#   1   gate failure
+#   2   usage error
+#   10  preflight rustfmt failure
+#   11  preflight cargo check failure
+#   12  batch-gate merge conflict (names ref and conflicting files)
 set -euo pipefail
+
+export GH_PAGER=""
+export PAGER=cat
+
+HERE=$(cd "$(dirname "$0")" && pwd)
 REPO="${FERRYX_FARM_REPO:-Indosaram/ferryx}"
 WORKFLOW="${FERRYX_FARM_WORKFLOW:-farm-test.yml}"
 WORKFLOW_REF="${FERRYX_FARM_WORKFLOW_REF:-main}"
-ref=main
 runner="${FARM_RUNNER:-ubuntu-latest}"
 profile="${BUILD_PROFILE:-dev}"
 logdir="${FARM_LOGDIR:-$HOME/.cache/farm-test}"
 detach=0
 id=""
+base_ref="origin/main"
+attribute=0
+no_preflight="${FERRYX_NO_PREFLIGHT:-0}"
+declare -a refs=()
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --ref) ref="$2"; shift 2;;
-    --repo) REPO="$2"; shift 2;;
-    --runner) runner="$2"; shift 2;;
-    --profile) profile="$2"; shift 2;;
-    --logdir) logdir="$2"; shift 2;;
-    --detach) detach=1; shift;;
-    --attach) id="$2"; shift 2;;
-    --) shift; break;;
-    *) echo "unknown option: $1" >&2; exit 2;;
+    --ref)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "usage error: --ref requires a value" >&2; exit 2; }
+      refs+=("$2"); shift 2 ;;
+    --refs)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "usage error: --refs requires a comma-separated list" >&2; exit 2; }
+      IFS=',' read -r -a _split_refs <<< "$2"
+      for _r in "${_split_refs[@]}"; do
+        [ -n "$_r" ] && refs+=("$_r")
+      done
+      shift 2 ;;
+    --base)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "usage error: --base requires a value" >&2; exit 2; }
+      base_ref="$2"; shift 2 ;;
+    --attribute) attribute=1; shift ;;
+    --no-preflight) no_preflight=1; shift ;;
+    --repo) REPO="$2"; shift 2 ;;
+    --runner) runner="$2"; shift 2 ;;
+    --profile) profile="$2"; shift 2 ;;
+    --logdir) logdir="$2"; shift 2 ;;
+    --detach) detach=1; shift ;;
+    --attach) id="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
 mkdir -p "$logdir"
-if [ -z "$id" ]; then
-  [ $# -gt 0 ] || { echo "usage: $0 [--ref REF] [--runner RUNNER] [--profile dev|release] [--logdir DIR] [--detach] -- '<cargo command>'" >&2; exit 2; }
-  tag="ft-$(date +%s)-$$-$RANDOM"
-  gh workflow run "$WORKFLOW" -R "$REPO" --ref "$WORKFLOW_REF" \
-    -f ref="$ref" -f cmd="$*" -f runner="$runner" -f profile="$profile" -f tag="$tag" >/dev/null
-  for _ in $(seq 1 30); do
-    id=$(gh run list -R "$REPO" -w "$WORKFLOW" -L 30 --json databaseId,displayTitle -q "[.[] | select(.displayTitle | contains(\"$tag\"))][0].databaseId")
-    [ -n "$id" ] && break
-    sleep 2
+
+dispatch_one() {
+  local target_ref="$1" cmd_str="$2" attach_id="${3:-}"
+  if [[ "$target_ref" =~ ^[0-9a-fA-F]{7,39}$ ]]; then
+    local resolved_sha
+    resolved_sha=$(git rev-parse --verify --quiet "${target_ref}^{commit}" 2>/dev/null || true)
+    if [ -n "$resolved_sha" ]; then
+      target_ref="$resolved_sha"
+    fi
+  fi
+  local effective_cmd="$cmd_str"
+  if [ "$no_preflight" = "1" ]; then
+    effective_cmd="export FERRYX_NO_PREFLIGHT=1; $cmd_str"
+  fi
+  local run_id="$attach_id" tag=""
+  if [ -z "$run_id" ]; then
+    tag="ft-$(date +%s)-$$-$RANDOM"
+    gh workflow run "$WORKFLOW" -R "$REPO" --ref "$WORKFLOW_REF" \
+      -f ref="$target_ref" -f cmd="$effective_cmd" -f runner="$runner" -f profile="$profile" -f tag="$tag" >/dev/null
+    local _attempt _pid
+    for _attempt in $(seq 1 30); do
+      run_id=$(gh run list -R "$REPO" -w "$WORKFLOW" -L 30 --json databaseId,displayTitle -q "[.[] | select(.displayTitle | contains(\"$tag\"))][0].databaseId")
+      [ -n "$run_id" ] && break
+      sleep "${FERRYX_FARM_POLL_INTERVAL:-2}" &
+      _pid=$!
+      wait "$_pid" || return 1
+    done
+    [ -n "$run_id" ] || { echo "dispatched $tag but no run appeared" >&2; return 1; }
+    echo "TAG: $tag"
+  fi
+  local log="$logdir/run-$run_id.log"
+  echo "RUN_ID: $run_id"
+  echo "RUN_URL: https://github.com/$REPO/actions/runs/$run_id"
+  echo "LOG: $log"
+  [ "$detach" = 1 ] && return 0
+
+  local poll_s="${FERRYX_FARM_POLL_INTERVAL:-20}" _spid
+  while [ "$(gh run view "$run_id" -R "$REPO" --json status -q .status 2>/dev/null || echo unknown)" != completed ]; do
+    sleep "$poll_s" &
+    _spid=$!
+    wait "$_spid" || return 1
   done
-  [ -n "$id" ] || { echo "dispatched $tag but no run appeared" >&2; exit 1; }
-  echo "TAG: $tag"
+  local conclusion
+  conclusion=$(gh run view "$run_id" -R "$REPO" --json conclusion -q .conclusion)
+  gh run view "$run_id" -R "$REPO" --log > "$log" 2>&1 || true
+  grep -E '== farm-test|^.*(test result:|preflight:|Compile requests|Cache hits|Cache misses|Cache hits rate|Cache errors|Cache location)' "$log" | sed -E 's/^[^\t]+\t[^\t]+\t[^ ]+ //' || true
+  gh run view "$run_id" -R "$REPO" --json jobs -q '.jobs[0] | "WALL: \(.startedAt) -> \(.completedAt)"' || true
+  echo "STATUS: $conclusion"
+  if [ "$conclusion" = success ]; then
+    return 0
+  fi
+  local pf_rc=""
+  pf_rc=$(grep -Eo '== farm-test preflight_exit=(10|11)' "$log" | tail -n 1 | cut -d= -f2 || true)
+  if [ "$pf_rc" = "10" ] || [ "$pf_rc" = "11" ]; then
+    return "$pf_rc"
+  fi
+  return 1
+}
+
+if [ -n "$id" ]; then
+  dispatch_one "" "" "$id"
+  exit $?
 fi
-log="$logdir/run-$id.log"
-echo "RUN_ID: $id"
-echo "RUN_URL: https://github.com/$REPO/actions/runs/$id"
-echo "LOG: $log"
-[ "$detach" = 1 ] && exit 0
-# Own poll loop: `gh run watch` exits non-zero on a transient API error mid-run.
-while [ "$(gh run view "$id" -R "$REPO" --json status -q .status 2>/dev/null || echo unknown)" != completed ]; do sleep 20; done
-conclusion=$(gh run view "$id" -R "$REPO" --json conclusion -q .conclusion)
-gh run view "$id" -R "$REPO" --log > "$log" 2>&1 || true
-grep -E '== farm-test|^.*(test result:|Compile requests|Cache hits|Cache misses|Cache hits rate|Cache errors|Cache location)' "$log" | sed -E 's/^[^\t]+\t[^\t]+\t[^ ]+ //' || true
-gh run view "$id" -R "$REPO" --json jobs -q '.jobs[0] | "WALL: \(.startedAt) -> \(.completedAt)"'
-echo "STATUS: $conclusion"
-[ "$conclusion" = success ]
+
+[ $# -gt 0 ] || { echo "usage: $0 [--ref REF] [--refs R1,R2] [--base BASE] [--attribute] [--no-preflight] [--runner RUNNER] [--profile dev|release] [--logdir DIR] [--detach] -- '<cargo command>'" >&2; exit 2; }
+cmd_str="$*"
+
+if [ "${#refs[@]}" -le 1 ]; then
+  single_ref="${refs[0]:-main}"
+  dispatch_one "$single_ref" "$cmd_str"
+  exit $?
+fi
+
+[ "$detach" = 0 ] || { echo "batch mode cannot --detach because temporary ci/* ref is cleaned up on exit" >&2; exit 2; }
+
+. "$HERE/lib/batch-gate.sh" || { echo "farm-test: batch library missing: $HERE/lib/batch-gate.sh" >&2; exit 2; }
+repo_root=$(fx_batch_find_repo) || { echo "farm-test: batch mode must run inside a git repository" >&2; exit 2; }
+
+_batch_signal_cleanup() {
+  local sig_rc="$1"
+  fx_batch_cleanup
+  exit "$sig_rc"
+}
+trap 'fx_batch_cleanup' EXIT
+trap '_batch_signal_cleanup 130' INT
+trap '_batch_signal_cleanup 143' TERM
+trap '_batch_signal_cleanup 129' HUP
+
+prep_rc=0
+fx_batch_prepare "$repo_root" "$base_ref" 1 "${refs[@]}" || prep_rc=$?
+if [ "$prep_rc" -ne 0 ]; then
+  exit "$prep_rc"
+fi
+
+merged_sha="$FX_BATCH_MERGED_SHA"
+ci_ref="$FX_BATCH_CI_REF"
+gate_rc=0
+dispatch_one "$ci_ref" "$cmd_str" || gate_rc=$?
+
+if [ "$gate_rc" -eq 0 ]; then
+  echo "batch-gate: PASS merged=$merged_sha base=$base_ref refs=${refs[*]}"
+  exit 0
+fi
+
+echo "batch-gate: FAILED (exit $gate_rc) testing merged revision $merged_sha (base=$base_ref, refs=${refs[*]})" >&2
+echo "batch-gate: culprit not guessed" >&2
+
+if [ "$attribute" -eq 1 ]; then
+  fx_batch_cleanup
+  echo "batch-gate: attributing failure by rerunning failing command per ref" >&2
+  declare -a attr_lines=()
+  any_fail=0
+  for r in "${refs[@]}"; do
+    r_sha=$(fx_batch_resolve_ref "$repo_root" "$r" 2>/dev/null || echo "$r")
+    r_rc=0
+    dispatch_one "$r" "$cmd_str" || r_rc=$?
+    if [ "$r_rc" -eq 0 ]; then
+      attr_lines+=("  PASS  $r ($r_sha)")
+    else
+      any_fail=1
+      attr_lines+=("  FAIL  $r ($r_sha, exit $r_rc)")
+    fi
+  done
+  echo "batch-gate: attribution results (merged=$merged_sha):" >&2
+  printf '%s\n' "${attr_lines[@]}" >&2
+  if [ "$any_fail" -eq 0 ]; then
+    echo "batch-gate: all refs passed individually; failure is a merge interaction across: ${refs[*]}" >&2
+  fi
+fi
+
+exit "$gate_rc"
