@@ -387,7 +387,12 @@ pub(crate) fn run_x11(
 
     let (screen, root) = {
         let _xlib = xlib_lock();
-        unsafe { ((lib.default_screen)(display), (lib.default_root_window)(display)) }
+        unsafe {
+            (
+                (lib.default_screen)(display),
+                (lib.default_root_window)(display),
+            )
+        }
     };
     let interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
