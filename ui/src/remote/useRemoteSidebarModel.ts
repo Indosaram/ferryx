@@ -9,7 +9,7 @@ import type { AttentionBySessionId } from "../lib/attentionGroup";
 import type { HostPlatform } from "../lib/platform";
 import { remoteSidebarSignals, type RemoteSidebarSelection, type RemoteSidebarSupervisor } from "./remoteSidebarLive";
 import { loadRemoteSidebar, SIDEBAR_OFFLINE, type RemoteSidebarResult, type SidebarFetch } from "./remoteSidebarSource";
-import { normalizeRemotePath, type RemoteSessionInventory } from "./remoteSessionInventory";
+import { normalizeRemotePath, type RemoteSessionInventory, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { LaneLifecycleModel } from "../lib/sidebarPersistence";
 import { isResyncBoundaryFrame } from "./remoteSupervisor";
 import { applyLaneLifecycleModel, parsePanelFrame } from "./supervisorPanel/panelModel";
@@ -52,6 +52,8 @@ export type RemoteSidebarSection = {
   readonly model: SidebarModel | null;
   /** Session signals for sidebarLiveState; the view applies its filter when deriving live state. */
   readonly signals: SidebarLiveSignals | null;
+  /** Running/known sessions on this machine, used by phone Home to let users pick sessions directly under each worktree. */
+  readonly sessions?: readonly RemoteSessionInventoryEntry[];
   readonly error: { code: string; message: string } | null;
 };
 
@@ -379,6 +381,7 @@ export function useRemoteSidebarModel({ machines, accountMode = false, superviso
           ...entry,
           model,
           signals: baseModel ? remoteSidebarSignals(baseModel, m.inventory, m.selection, supervisors?.[m.machineId] ?? null, attention?.[m.machineId]) : null,
+          sessions: m.inventory?.entries ?? [],
         };
       });
     },

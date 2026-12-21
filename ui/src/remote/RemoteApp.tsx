@@ -75,7 +75,8 @@ import {
   type StructuredPermissionMode,
 } from "../lib/structuredChatTypes";
 import { ChatDensityProvider } from "./chat/ChatDensityContext";
-import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
+import { MobileSessionSwitcherSheet, sessionRowLabels } from "./chat/MobileSessionSwitcherSheet";
+import { agentDisplayNameForType } from "../lib/agentTitle";
 import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
@@ -8417,9 +8418,27 @@ export const RemoteHostConnection: React.FC<{
     (model.context.worktreePath ?? "").split(/[\\/]/).filter(Boolean).pop() ??
     null;
   const agentTitle = activeTerminalTab?.agentType ? activeTerminalTab.label : null;
-  const mobileTitle = checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
-  const mobileAgentType = activeTerminalTab?.agentType ?? null;
+  const sessionSheetLabels = sessionRowLabels(sessionSheetTabs, model.context.worktreeLabel);
+  const activeSessionSheetIdx = activeSessionSheetId
+    ? sessionSheetTabs.findIndex((tab) => tab.id === activeSessionSheetId)
+    : -1;
+  const activeSessionLabel =
+    activeSessionSheetIdx >= 0 ? (sessionSheetLabels[activeSessionSheetIdx] ?? null) : null;
+  const mobileTitle =
+    chatStructuredMode
+      ? (agentDisplayNameForType(activeStructuredProvider) ?? activeStructuredProvider)
+      : activeSessionLabel ?? agentTitle ?? checkoutName ?? model.context.workspaceId ?? "Ferryx";
+  const mobileContextLabel = checkoutName ?? contextName(model.context);
+  const mobileAgentType = chatStructuredMode ? activeStructuredProvider : (activeTerminalTab?.agentType ?? null);
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
+  const handleMobileNewChat = () => {
+    setViewMode("chat");
+    if (supportsRemoteStructured) {
+      void openRemoteStructuredChat(preferredNewChatProvider);
+    } else {
+      createTerminalHere();
+    }
+  };
   const mobileAttention = firstWaiting
     ? {
         label: firstWaiting.label,
@@ -8703,6 +8722,18 @@ export const RemoteHostConnection: React.FC<{
             if (ok) phoneNav.openSession();
           });
         }}
+        onNewChatInWorktree={(option) => {
+          const accountOpt = (option as Partial<AccountWorktreeOption>).machineId
+            ? (option as AccountWorktreeOption)
+            : null;
+          if (accountOpt) {
+            openPhoneSession(accountOpt, true);
+            return;
+          }
+          void selectContext(option, true).then((ok) => {
+            if (ok) phoneNav.openSession();
+          });
+        }}
         onCreateTerminal={() => {
           if (!phoneWorktreeTarget) return;
           if (isAccountMode && phoneWorktreeTarget.machineId && (!token || activeMachineId !== phoneWorktreeTarget.machineId)) {
@@ -8906,16 +8937,18 @@ export const RemoteHostConnection: React.FC<{
           title={mobileTitle}
           agentType={mobileAgentType}
           activityState={mobileActivityState}
-          contextLabel={contextName(model.context)}
+          contextLabel={mobileContextLabel}
           pickerOpen={selectorOpen}
           onTogglePicker={() => setSelectorOpen((open) => !open)}
           attention={phoneHome ? null : mobileAttention}
           viewMode={viewMode === "chat" || viewMode === "terminal" ? viewMode : null}
           onViewModeChange={setViewMode}
           sessionCount={phoneHome ? undefined : (sessionSheetTabs.length >= 1 ? sessionSheetTabs.length : undefined)}
-          canSwitchSessions={phoneHome && sessionSheetTabs.length > 1}
+          canSwitchSessions={phoneHome && sessionSheetTabs.length >= 1}
           switcherOpen={switcherOpen}
           onOpenSwitcher={() => setSwitcherOpen(true)}
+          onNewChat={phoneHome ? handleMobileNewChat : undefined}
+          newChatDisabled={chatStructuredOpening || pending !== null || !model.context.workspaceId}
           menuOpen={menuOpen}
           onOpenMenu={() => setMenuOpen(true)}
           hideControls={accountPreselection}
@@ -9285,7 +9318,7 @@ export const RemoteHostConnection: React.FC<{
                     onBack={() => setSelectorOpen(true)}
                     composerPlaceholder={`Message ${activeHarness.label}...`}
                     harnessTrigger={mobileHarnessTrigger}
-                    minimalEmptyState={!desktopSidebar}
+                    minimalEmptyState={false}
                     toolCallVisibility={paneChatPreferences.toolCallVisibility}
                     announceLevel={paneChatPreferences.announceLevel}
                     active={viewMode === "chat"}
@@ -9405,7 +9438,7 @@ export const RemoteHostConnection: React.FC<{
                     : chatComposerPlaceholder
                 }
                 harnessTrigger={mobileHarnessTrigger}
-                minimalEmptyState={!desktopSidebar}
+                minimalEmptyState={false}
                 composerCapabilities={chatDerivedControls.capabilities}
                 chipSources={chatDerivedControls.chipSources}
                 permissionControl={chatDerivedControls.permissionControl}
@@ -9554,6 +9587,7 @@ export const RemoteHostConnection: React.FC<{
           if (option) selectMirrorOption(option);
           setSwitcherOpen(false);
         }}
+        onNewChat={phoneHome ? handleMobileNewChat : undefined}
         onNewTerminal={createTerminalHere}
       />
 
@@ -9561,7 +9595,7 @@ export const RemoteHostConnection: React.FC<{
         open={menuOpen}
         onOpenChange={setMenuOpen}
         onOpenSearch={historySearchAvailable ? () => setSearchOpen(true) : undefined}
-        onOpenSwitcher={phoneHome && sessionSheetTabs.length > 1 ? () => setSwitcherOpen(true) : undefined}
+        onOpenSwitcher={phoneHome && sessionSheetTabs.length >= 1 ? () => setSwitcherOpen(true) : undefined}
         onOpenChat={viewMode !== "chat" ? () => setViewMode("chat") : undefined}
         onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
         onNewTerminal={phoneHome ? undefined : createTerminalHere}

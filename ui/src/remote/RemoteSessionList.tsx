@@ -671,6 +671,8 @@ type RemoteWorkspaceMirrorProps = {
   canCreateTerminal?: boolean;
   /** Notified when the user switches the touch Worktrees host filter chip. */
   onSelectedMachineChange?: (machineId: string | "all") => void;
+  /** Phone home: starts a new chat directly inside the chosen worktree. */
+  onNewChatInWorktree?: (option: RemoteContextOption) => void;
   /** Phone home: search & machine filter owned by the top-right header popover. */
   externalFilter?: {
     readonly query: string;
@@ -863,6 +865,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   onViewConnectionDetails,
   sessionVoice,
   onSelectedMachineChange,
+  onNewChatInWorktree,
   externalFilter,
   canCreateTerminal,
   supervisor,
@@ -1038,6 +1041,27 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
               : null;
             selectOption(sidebarRowOption(model, owned ?? target));
           }}
+          onSelectSession={(target) => {
+            onSelectorOpenChange(false);
+            const owned = sidebarSections
+              ? sshOwnerTarget(sidebarSections, target.machineId, target.node.workspaceId, target.node.worktreeSlug, target.node.path)
+              : null;
+            const base = sidebarRowOption(model, owned ?? target);
+            selectOption({
+              ...base,
+              sessionId: target.session.sessionId,
+              ...(target.session.daemonEpoch ? { daemonEpoch: target.session.daemonEpoch } : {}),
+            });
+          }}
+          {...(onNewChatInWorktree ? {
+            onNewChat: (target) => {
+              onSelectorOpenChange(false);
+              const owned = sidebarSections
+                ? sshOwnerTarget(sidebarSections, target.machineId, target.node.workspaceId, target.node.worktreeSlug, target.node.path)
+                : null;
+              onNewChatInWorktree(sidebarRowOption(model, owned ?? target));
+            },
+          } : {})}
           view={inline || phoneDrawer ? "worktrees" : view}
           {...(inline || phoneDrawer ? {} : { onViewChange: changeView })}
           {...(supervisor && !inline && !phoneDrawer ? { supervisor } : {})}

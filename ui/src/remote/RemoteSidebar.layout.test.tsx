@@ -157,7 +157,7 @@ describe("remote sidebar on a phone", () => {
     };
     render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
     const button = screen.getByRole("button", { name: /main remote-host/ });
-    expect(button).toHaveClass("min-h-[54px]");
+    expect(button).toHaveClass("min-h-[44px]");
     expect(button.querySelector("[data-platform]")).toHaveAttribute("data-platform", platform);
     expect(button).toHaveTextContent("#42 open");
   });
@@ -234,5 +234,60 @@ describe("remote sidebar on a phone", () => {
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("button", { name: /main/ })).toBeNull();
+  });
+
+  it("renders selectable child sessions under a worktree and exposes one-tap new chat", () => {
+    const model = sidebarModelFixture(ROWS);
+    const machine: RemoteSidebarSection = {
+      machineId: "sessions-mac",
+      platform: "macos",
+      label: "Indo MacBook Air",
+      state: "ok",
+      model,
+      signals: {},
+      sessions: [
+        {
+          machineId: "sessions-mac",
+          workspaceId: "ws-ferryx",
+          worktreeSlug: "main",
+          worktreeLabel: "main",
+          cwd: "/repo/ferryx",
+          sessionId: "sess-claude-1",
+          daemonEpoch: "epoch-1",
+          title: "Refactor mobile UI",
+          running: true,
+          agentType: "claude",
+          providerSessionId: null,
+          activityState: "working",
+        },
+      ],
+      error: null,
+    };
+    const onSelectSession = vi.fn();
+    const onNewChat = vi.fn();
+    render(
+      <RemoteSidebar
+        sections={[machine]}
+        density="touch"
+        groupedTouch
+        pending={null}
+        onSelect={() => undefined}
+        onSelectSession={onSelectSession}
+        onNewChat={onNewChat}
+        view="worktrees"
+      />,
+    );
+
+    const sessionBtn = screen.getByTestId("remote-sidebar-session-row");
+    expect(sessionBtn).toHaveTextContent("Refactor mobile UI");
+    expect(sessionBtn).toHaveTextContent("Working");
+    fireEvent.click(sessionBtn);
+    expect(onSelectSession).toHaveBeenCalledTimes(1);
+    expect(onSelectSession.mock.calls[0]?.[0]?.session.sessionId).toBe("sess-claude-1");
+
+    const newChatBtn = screen.getByTestId("remote-sidebar-worktree-new-chat");
+    fireEvent.click(newChatBtn);
+    expect(onNewChat).toHaveBeenCalledTimes(1);
+    expect(onNewChat.mock.calls[0]?.[0]?.node.workspaceId).toBe("ws-ferryx");
   });
 });

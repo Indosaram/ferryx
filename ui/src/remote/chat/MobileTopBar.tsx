@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { ChevronDown, ChevronLeft, Ellipsis, MessageSquare, Server } from "lucide-react";
+import { ChevronDown, ChevronLeft, Ellipsis, MessageSquare, Server, SquarePen } from "lucide-react";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
 
@@ -56,6 +56,9 @@ export interface MobileTopBarProps {
   readonly hideControls?: boolean;
   /** Phone home: returns from the Session screen to the home destination it was opened from. */
   readonly onBack?: () => void;
+  /** Starts a new chat in the current worktree directly from the top bar. */
+  readonly onNewChat?: () => void;
+  readonly newChatDisabled?: boolean;
 }
 
 export function MobileTopBar({
@@ -77,6 +80,8 @@ export function MobileTopBar({
   onOpenMenu,
   hideControls = false,
   onBack,
+  onNewChat,
+  newChatDisabled = false,
 }: MobileTopBarProps) {
   const contextLabelId = useId();
   const logo = resolveAgentLogo(agentType);
@@ -306,6 +311,20 @@ export function MobileTopBar({
                 className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground")}
               >
                 <MessageSquare aria-hidden="true" className="size-4" />
+              </button>
+            ) : null}
+
+            {onNewChat ? (
+              <button
+                type="button"
+                data-testid="mobile-topbar-new-chat"
+                aria-label="New chat"
+                title="New chat"
+                disabled={newChatDisabled}
+                onClick={onNewChat}
+                className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground disabled:opacity-50")}
+              >
+                <SquarePen aria-hidden="true" className="size-4" />
               </button>
             ) : null}
 

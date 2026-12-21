@@ -926,7 +926,7 @@ const MobileChatWorkspaceBody: React.FC<
         onKeyDown={handlePageKey}
         data-testid="chat-message-stream"
         aria-busy={isRunning}
-        className="messages-timeline-scroll flex-1 min-h-0 overflow-y-auto px-3 pt-4 pb-14 overscroll-contain select-text sm:px-5"
+        className="messages-timeline-scroll flex-1 min-h-0 overflow-y-auto px-3 pt-4 pb-3 overscroll-contain select-text sm:px-5"
       >
         <div className="mx-auto flex min-h-full w-full max-w-[780px] flex-col space-y-3.5">
         {warnings && warnings.length > 0 && (hasMessages || !warnings.some((w) => /no chat to show/i.test(w))) ? (
@@ -1026,7 +1026,7 @@ const MobileChatWorkspaceBody: React.FC<
         ) : (
           <>
             {messages.map((msg, index) => (
-              <div key={msg.id} data-message-id={msg.id} data-timeline-row-kind="message">
+              <div key={msg.id} data-message-id={msg.id} data-timeline-row-kind="message" className="last:[&_article]:mb-0">
                 {visit.watermarkId === msg.id ? <ThreadVisitWatermark /> : null}
                 <MobileChatMessage
                   id={msg.id}
