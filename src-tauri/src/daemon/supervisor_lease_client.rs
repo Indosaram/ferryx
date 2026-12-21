@@ -4842,7 +4842,10 @@ mod tests {
         assert_eq!(relay.row().holder_machine_id, "mach-b");
         let sent = sent_bots(&link);
         assert!(!sent.is_empty());
-        assert!(sent.iter().all(|bot| bot.as_deref() == Some("work")), "{sent:?}");
+        assert!(
+            sent.iter().all(|bot| bot.as_deref() == Some("work")),
+            "{sent:?}"
+        );
         a_task.abort();
     }
 

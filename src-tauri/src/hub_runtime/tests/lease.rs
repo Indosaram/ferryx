@@ -1427,7 +1427,9 @@ fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
     ));
     assert_eq!(
         hosted_lease_file_for_cli(Some(home.path()), Some(remote_default_only.path())).unwrap(),
-        remote_default_only.path().join("supervisor-lease-work.json")
+        remote_default_only
+            .path()
+            .join("supervisor-lease-work.json")
     );
 
     // Missing supervisors.json keeps default behaviour.

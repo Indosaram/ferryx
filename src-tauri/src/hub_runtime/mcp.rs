@@ -41,7 +41,11 @@ pub(super) fn mcp_lease_configured_for(
 ) -> bool {
     match read_hosted_bot_in(home) {
         HostedBot::Bot(bot) => remote_dir
-            .map(|dir| dir.join(crate::daemon::supervisor_lease_client::lease_file_name(&bot)))
+            .map(|dir| {
+                dir.join(crate::daemon::supervisor_lease_client::lease_file_name(
+                    &bot,
+                ))
+            })
             .and_then(|path| crate::daemon::supervisor_lease_client::read_persisted(&path))
             .is_some(),
         HostedBot::Unhosted | HostedBot::Unreadable(_) => true,
