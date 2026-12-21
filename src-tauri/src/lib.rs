@@ -1037,6 +1037,38 @@ fn macos_focused_browser_guest(
     None
 }
 
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "macos")]
+fn macos_hit_browser_guest(
+    manager: &browser::BrowserManager,
+    ns_window: &objc2_app_kit::NSWindow,
+    event: &objc2_app_kit::NSEvent,
+) -> Option<String> {
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSView;
+
+    if !manager.has_guest_views() {
+        return None;
+    }
+    let content_view = ns_window.contentView()?;
+    // `hitTest:` takes a point in the receiver's superview coordinate space.
+    let point = if let Some(superview) = content_view.superview() {
+        superview.convertPoint_fromView(event.locationInWindow(), None)
+    } else {
+        event.locationInWindow()
+    };
+    let mut view: Option<Retained<NSView>> = content_view.hitTest(point);
+    while let Some(current) = view {
+        let ptr = Retained::as_ptr(&current) as usize;
+        if let Some(browser_id) = manager.browser_for_guest_view(ptr) {
+            return Some(browser_id);
+        }
+        // SAFETY: the superview is retained by the returned `Retained` for this iteration.
+        view = unsafe { current.superview() };
+    }
+    None
+}
+
 /// Whether the key window's first responder (WKWebView's content view in a guest) is
 /// composing IME text. Probed dynamically through NSTextInputClient's hasMarkedText, so a
 /// responder that does not implement it counts as not composing.
@@ -1205,6 +1237,7 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         .clone();
     let paste_latch = Cell::new(NativeTerminalPasteLatch::new());
     let control_was_down = Cell::new(false);
+    let last_key_guest: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     // TEMPORARY-DIAGNOSTIC: opt-in outside callback; no added locks or file I/O.
     let shortcut_debug = crate::ipc::debug::switch_debug_sink_enabled(
         cfg!(debug_assertions),
@@ -1332,7 +1365,9 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         // Guest-focused chords come from this native source, which page script cannot
         // synthesize (design 4.2). The main window keeps the menu_* routing below.
         if event_type == NSEventType::KeyDown {
-            if let Some(browser_id) = macos_focused_browser_guest(&browser_manager, event) {
+            let focused_guest = macos_focused_browser_guest(&browser_manager, event);
+            *last_key_guest.borrow_mut() = focused_guest.clone();
+            if let Some(browser_id) = focused_guest {
                 // IME composition in the guest: the key belongs to the input method, so hand
                 // the event to WebKit untouched (no chord, no menu routing).
                 if macos_first_responder_has_marked_text(event) {
@@ -1355,6 +1390,29 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
                         },
                     );
                     return ptr::null_mut();
+                }
+            }
+        } else if event_type == NSEventType::KeyUp {
+            // Detect keyboard focus transitions (e.g. Tab from DOM into WKWebView or out) while
+            // never re-emitting on key release inside an already-focused guest or after a chord.
+            let current_guest = macos_focused_browser_guest(&browser_manager, event);
+            let changed = *last_key_guest.borrow() != current_guest;
+            if changed {
+                *last_key_guest.borrow_mut() = current_guest.clone();
+                if let Some(window) = macos_event_app_window(&app_handle, event) {
+                    match current_guest {
+                        Some(browser_id) => {
+                            crate::ipc::browser::note_user_page_focused(
+                                &app_handle,
+                                &browser_manager,
+                                Some(window.label()),
+                                &browser_id,
+                            );
+                        }
+                        None => {
+                            browser_manager.clear_user_page_focus(Some(window.label()));
+                        }
+                    }
                 }
             }
         }
@@ -1515,11 +1573,17 @@ pub(crate) fn configure_app_window<R: tauri::Runtime>(
     #[cfg(target_os = "linux")]
     {
         let _ = window.set_focus();
+        crate::browser::bridge::linux::install_app_webview_focus_observer(window);
         if let Err(error) = crate::linux_file_drop::install(window) {
             tracing::warn!("failed to install the Linux file drop destination: {error}");
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window.set_focus();
+        crate::browser::bridge::windows::install_app_webview_focus_observer(window);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = window.set_focus();
     }
@@ -1609,6 +1673,56 @@ fn install_macos_engine_raise_monitor<R: tauri::Runtime>(app: &tauri::App<R>) {
         Some(monitor) => std::mem::forget(monitor),
         None => tracing::warn!("could not install the engine window raise monitor"),
     }
+}
+
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "macos")]
+fn install_macos_browser_focus_monitor<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+) -> tauri::Result<()> {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSEvent, NSEventMask, NSWindow};
+    use std::ptr::NonNull;
+
+    let app_handle = app.handle().clone();
+    let browser_manager = app.state::<Arc<browser::BrowserManager>>().inner().clone();
+    let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+        let event = unsafe { event_ptr.as_ref() };
+        if let Some(window) = macos_app_window_by_number(&app_handle, event.windowNumber()) {
+            if let Ok(raw_window) = window.ns_window() {
+                if !raw_window.is_null() {
+                    let ns_window = unsafe { &*(raw_window as *const NSWindow) };
+                    if let Some(browser_id) =
+                        macos_hit_browser_guest(&browser_manager, ns_window, event)
+                    {
+                        crate::ipc::browser::note_user_page_focused(
+                            &app_handle,
+                            &browser_manager,
+                            Some(window.label()),
+                            &browser_id,
+                        );
+                    } else {
+                        browser_manager.clear_user_page_focus(Some(window.label()));
+                    }
+                }
+            }
+        }
+        event_ptr.as_ptr()
+    });
+
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            NSEventMask::LeftMouseDown
+                | NSEventMask::RightMouseDown
+                | NSEventMask::OtherMouseDown,
+            &block,
+        )
+    };
+    if let Some(monitor) = monitor {
+        std::mem::forget(monitor);
+    }
+
+    Ok(())
 }
 
 #[cfg(all(target_os = "macos", feature = "native-terminal"))]
@@ -2402,6 +2516,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             }
             #[cfg(target_os = "macos")]
             install_macos_key_monitor(app)?;
+            #[cfg(target_os = "macos")]
+            install_macos_browser_focus_monitor(app)?;
             // The initial window keeps today's setup: chrome, first responder, focus and the
             // macOS file drop destination. Every later window runs the same function on creation.
             match app.get_webview_window(window_registry::PRIMARY_WINDOW_LABEL) {

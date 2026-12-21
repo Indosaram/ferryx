@@ -43,7 +43,8 @@ import {
 import { browserErrorText } from "../../../lib/browserErrorText";
 import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
-import type { BrowserReloadOptions } from "../../../lib/browserTauri";
+import { onBrowserPageFocused, type BrowserReloadOptions } from "../../../lib/browserTauri";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 import { NativeTerminalVisibilityProvider } from "../../../lib/nativeTerminalVisibility";
 import type { BrowserTab } from "../../../lib/types";
 import { BrowserPane } from "../../BrowserPane";
@@ -212,6 +213,42 @@ export function BrowserModeCanvas({
   const secondaryPane = secondaryTab && secondaryTab.spaceId === targetSpaceId && secondaryTab.browserId !== activeTab?.browserId
     ? secondaryTab
     : null;
+
+  const visibleSplitRef = useRef<{ primaryId: string; secondaryId: string } | null>(null);
+  visibleSplitRef.current =
+    active && activeTab && secondaryPane
+      ? { primaryId: activeTab.browserId, secondaryId: secondaryPane.browserId }
+      : null;
+
+  // Native page clicks/focuses do not pass through the React pane wrapper, so mirror native
+  // `browser_page_focused` into the visible 2-pane split without touching unrelated or mini tabs.
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    let unlisten: UnlistenFn | null = null;
+    void onBrowserPageFocused((payload) => {
+      if (cancelled) return;
+      const split = visibleSplitRef.current;
+      if (!split) return;
+      if (payload.browserId !== split.primaryId && payload.browserId !== split.secondaryId) {
+        return;
+      }
+      store.focusSplitPane(payload.browserId);
+    }).then(
+      (dispose) => {
+        if (cancelled) {
+          dispose();
+        } else {
+          unlisten = dispose;
+        }
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [active, store]);
 
   // Closing the active tab leaves the Space without one; claim the next most-recently-used tab
   // instead of leaving the canvas blank. An empty Space is handled by the empty state below.

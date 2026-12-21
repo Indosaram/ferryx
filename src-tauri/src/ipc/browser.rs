@@ -6,14 +6,14 @@ use crate::browser::{
     BrowserDialogEntry, BrowserDialogHandleRequest, BrowserDialogPolicyRequest,
     BrowserDownloadRequest, BrowserDownloadRequestedPayload, BrowserElementPickedPayload,
     BrowserError, BrowserFindResult, BrowserGuestAction, BrowserLinkClickedPayload, BrowserManager,
-    BrowserMediaControlResult, BrowserOpenRequestedPayload, BrowserProfileId,
-    BrowserSessionSummary, BrowserShortcutRequestedPayload, BrowserState,
+    BrowserMediaControlResult, BrowserOpenRequestedPayload, BrowserPageFocusedPayload,
+    BrowserProfileId, BrowserSessionSummary, BrowserShortcutRequestedPayload, BrowserState,
     BrowserStateChangedPayload, CreateBrowserRequest, ImportBrowserCookiesRequest,
     ImportBrowserCookiesResult, ImportInstalledBrowserCookiesRequest,
     ImportInstalledBrowserCookiesResult, InstalledCookieImportBlock, LogicalRect,
     MediaControlAction, SnapshotOptions, BROWSER_CLEAR_FIND_SCRIPT,
     BROWSER_DOWNLOAD_REQUESTED_EVENT, BROWSER_ELEMENT_PICKED_EVENT, BROWSER_LINK_CLICKED_EVENT,
-    BROWSER_OPEN_REQUESTED_EVENT, BROWSER_SHORTCUT_REQUESTED_EVENT,
+    BROWSER_OPEN_REQUESTED_EVENT, BROWSER_PAGE_FOCUSED_EVENT, BROWSER_SHORTCUT_REQUESTED_EVENT,
 };
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use base64::Engine;
@@ -1266,10 +1266,19 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                 Err(_) => tauri::WebviewUrl::App("about:blank".into()),
             };
 
+            let focused_on_create = focus_new_webview(host_minimized);
+            if focused_on_create {
+                new_window_manager.begin_programmatic_page_focus_for(
+                    Some(window_clone.label()),
+                    &new_window_browser_id,
+                    std::time::Duration::from_millis(500),
+                    false,
+                );
+            }
             let builder = tauri::WebviewBuilder::new(label, parsed_url)
                 // OS file drops go to the page (drop zones, <input type=file>), not to Tauri's DragDrop event.
                 .disable_drag_drop_handler()
-                .focused(focus_new_webview(host_minimized))
+                .focused(focused_on_create)
                 .user_agent(crate::browser::default_desktop_user_agent())
                 .incognito(incognito)
                 .devtools(true)
@@ -1817,6 +1826,14 @@ async fn open_cef_tab<R: tauri::Runtime>(
     let session_sequence = Some(state.session_sequence);
     let request = cef_engine::OpenRequest::default();
     let open_request = request.clone();
+    if visible {
+        manager.begin_programmatic_page_focus_for(
+            Some(host_window.label()),
+            &browser_id,
+            std::time::Duration::from_millis(500),
+            false,
+        );
+    }
     let open = crate::ipc::run_blocking(move || {
         let launch = cef_engine::EngineLaunch {
             engine_dir: &engine_dir,
@@ -2335,6 +2352,10 @@ fn cef_event_sink<R: tauri::Runtime>(
                     }
                     None => {}
                 }
+                return;
+            }
+            Event::Focused { tab } => {
+                note_user_page_focused(&app, &manager, None, &tab);
                 return;
             }
             // Cmd+Q or the Quit item of a macOS engine, an application of its own (F3 todo 36):
@@ -3428,6 +3449,56 @@ mod trusted_dispatch_tests {
         );
     }
 
+    #[test]
+    fn a_browser_page_focus_reaches_only_the_owning_window_and_skips_programmatic() {
+        let app = tauri::test::mock_builder()
+            .manage(crate::window_registry::WindowRegistry::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = |label: &str| {
+            let built = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+            let win = built.as_ref().window();
+            let (sender, received) = std::sync::mpsc::channel::<String>();
+            let sender = StdMutex::new(sender);
+            win.listen(BROWSER_PAGE_FOCUSED_EVENT, move |event| {
+                let _ = sender.lock().unwrap().send(event.payload().to_string());
+            });
+            (built, received)
+        };
+        let (_main, main_focuses) = window("main");
+        let (_second, second_focuses) = window("ws-second");
+        let manager = Arc::new(BrowserManager::new());
+        session(&manager, "pane-a", TrustedBridgeKind::Isolated);
+        session(&manager, "pane-b", TrustedBridgeKind::Isolated);
+        crate::window_registry::record_owner(app.handle(), "pane-a", "ws-second");
+        crate::window_registry::record_owner(app.handle(), "pane-b", "ws-second");
+
+        note_user_page_focused(app.handle(), &manager, None, "pane-b");
+        let payload = second_focuses
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("owning window gets browser_page_focused");
+        assert_eq!(
+            serde_json::from_str::<BrowserPageFocusedPayload>(&payload).unwrap(),
+            BrowserPageFocusedPayload {
+                browser_id: "pane-b".into(),
+            }
+        );
+        assert!(
+            main_focuses.try_recv().is_err(),
+            "unrelated window must not get browser_page_focused"
+        );
+
+        // Repeat focus on the same pane does not spam, and programmatic focus does not bounce.
+        note_user_page_focused(app.handle(), &manager, Some("ws-second"), "pane-b");
+        assert!(second_focuses.try_recv().is_err());
+
+        manager.begin_programmatic_page_focus(Some("ws-second"), "pane-a", true);
+        note_user_page_focused(app.handle(), &manager, Some("ws-second"), "pane-a");
+        assert!(second_focuses.try_recv().is_err());
+    }
+
     /// F_links r6 D3: a system-webview opener tab has no recorded owner unless its creation
     /// records one, so its open requests must follow the window hosting its webview, not fall
     /// back to the primary window.
@@ -4432,6 +4503,14 @@ pub fn set_browser_session_visible<R: tauri::Runtime>(
     browser_id: &str,
     visible: bool,
 ) -> Result<(), IpcError> {
+    if visible {
+        manager.begin_programmatic_page_focus_for(
+            opener_window_label(app, browser_id).as_deref(),
+            browser_id,
+            std::time::Duration::from_millis(150),
+            false,
+        );
+    }
     manager.set_visible(browser_id, visible)?;
     // A remote viewer's producer parks while the page is hidden; wake it now instead of at its
     // slow re-check, so frames resume the moment the desktop shows the page.
@@ -4730,12 +4809,15 @@ pub fn focus_browser_session<R: tauri::Runtime>(
     // address bar. Its window is not shown from here: its pane shows it only while no Ferryx
     // modal, overlay or drag masks it, and a window forced visible would paint over those. The
     // engine keeps a focus for a hidden window until the pane shows it.
+    let window_label = opener_window_label(app, browser_id);
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::is_cef_tab(browser_id) {
         present_browser_session_window(app, manager, browser_id)?;
+        manager.begin_programmatic_page_focus(window_label.as_deref(), browser_id, true);
         crate::browser::cef_engine::focus(browser_id, address)?;
         return Ok(());
     }
+    manager.begin_programmatic_page_focus(window_label.as_deref(), browser_id, true);
     set_browser_session_visible(app, manager, browser_id, true)?;
     present_browser_session_window(app, manager, browser_id)?;
     let state = manager.get_state(browser_id)?;
@@ -7065,6 +7147,36 @@ fn emit_to_opener_window<R: tauri::Runtime, S: serde::Serialize + Clone>(
     };
     if let Err(error) = sent {
         tracing::warn!(%error, opener = %opener_browser_id, event, "could not send a browser open request");
+    }
+}
+
+/// Emits `browser_page_focused` to the app window owning `browser_id` when native focus
+/// enters that page due to user interaction (change-only, programmatic-focus suppressed).
+pub(crate) fn note_user_page_focused<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    window_label: Option<&str>,
+    browser_id: &str,
+) {
+    if manager.get_state(browser_id).is_err() {
+        return;
+    }
+    let resolved_label = window_label
+        .filter(|label| crate::window_registry::is_app_window_label(label))
+        .map(str::to_string)
+        .or_else(|| opener_window_label(app, browser_id));
+    if !manager.record_user_page_focus(resolved_label.as_deref(), browser_id) {
+        return;
+    }
+    let payload = BrowserPageFocusedPayload {
+        browser_id: browser_id.to_string(),
+    };
+    let sent = match resolved_label.as_deref() {
+        Some(label) => app.emit_to(label, BROWSER_PAGE_FOCUSED_EVENT, payload),
+        None => app.emit(BROWSER_PAGE_FOCUSED_EVENT, payload),
+    };
+    if let Err(error) = sent {
+        tracing::warn!(%error, browser_id = %browser_id, "could not emit browser_page_focused");
     }
 }
 

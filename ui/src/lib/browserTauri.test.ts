@@ -27,8 +27,10 @@ import {
   setBrowserBounds,
   setBrowserAppearance,
   setBrowserVisible,
+  onBrowserPageFocused,
   onBrowserShortcutRequested,
   requestBrowserShortcut,
+  type BrowserPageFocusedPayload,
   type BrowserShortcutRequestedPayload,
 } from "./browserTauri";
 import { DEFAULT_BROWSER_SETTINGS, saveBrowserSettings, setChromiumEngineAvailable } from "./browserSettings";
@@ -38,19 +40,37 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
 
-// One Tauri event bus shared by every app window: `emit` reaches all of their listeners.
+// One Tauri event bus shared by every app window: `emit` reaches all of their listeners, while
+// `emitTo(target, ...)` reaches listeners scoped to that target label.
 const tauriBus = vi.hoisted(() => {
-  const listeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
+  type RegisteredListener = {
+    target?: string;
+    handler: (event: { payload: unknown }) => void;
+  };
+  const listeners = new Map<string, Set<RegisteredListener>>();
+  const lastOptions = new Map<string, { target?: string } | undefined>();
   return {
     listeners,
-    listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
+    lastOptions,
+    listen: async (
+      name: string,
+      handler: (event: { payload: unknown }) => void,
+      options?: { target?: string },
+    ) => {
+      lastOptions.set(name, options);
       const set = listeners.get(name) ?? new Set();
-      set.add(handler);
+      const entry: RegisteredListener = { target: options?.target, handler };
+      set.add(entry);
       listeners.set(name, set);
-      return () => { set.delete(handler); };
+      return () => { set.delete(entry); };
     },
     emit: async (name: string, payload: unknown) => {
-      for (const handler of listeners.get(name) ?? []) handler({ payload });
+      for (const entry of listeners.get(name) ?? []) entry.handler({ payload });
+    },
+    emitTo: async (target: string, name: string, payload: unknown) => {
+      for (const entry of listeners.get(name) ?? []) {
+        if (!entry.target || entry.target === target) entry.handler({ payload });
+      }
     },
   };
 });
@@ -85,6 +105,33 @@ describe("browser shortcut requests", () => {
     requestBrowserShortcut({ browserId: "b-1", action: "sidebar-toggle" });
     await tauriBus.emit("browser_shortcut_requested", { browserId: "b-1", action: "reload" });
     expect(thisWindow).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("browser page focus", () => {
+  afterEach(() => {
+    delete (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("scopes browser_page_focused to this window and ignores other windows' emitTo events", async () => {
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    window.history.replaceState(null, "", "/?window=ws-two");
+
+    const listener = vi.fn<(payload: BrowserPageFocusedPayload) => void>();
+    const unlisten = await onBrowserPageFocused(listener);
+    expect(tauriBus.lastOptions.get("browser_page_focused")).toEqual({ target: "ws-two" });
+
+    await tauriBus.emitTo("main", "browser_page_focused", { browserId: "tab-other" });
+    expect(listener).not.toHaveBeenCalled();
+
+    await tauriBus.emitTo("ws-two", "browser_page_focused", { browserId: "tab-2" });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledWith({ browserId: "tab-2" });
+
+    unlisten();
+    await tauriBus.emitTo("ws-two", "browser_page_focused", { browserId: "tab-3" });
+    expect(listener).toHaveBeenCalledTimes(1);
   });
 });
 

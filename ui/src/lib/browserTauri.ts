@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { currentWindowLabel } from "./windowIdentity";
 import { loadBrowserSettings, resolveSupportedBrowserProfileId, setChromiumEngineAvailable, type BrowserSettingsState } from "./browserSettings";
 import { openClearingLayoutFailure } from "../state/browserSessionFailures";
 import type {
@@ -17,6 +18,7 @@ export const BROWSER_OPEN_REQUESTED_EVENT = "browser_open_requested";
 export const BROWSER_DOWNLOAD_REQUESTED_EVENT = "browser_download_requested";
 export const BROWSER_DOWNLOAD_UPDATED_EVENT = "browser_download_updated";
 export const BROWSER_SHORTCUT_REQUESTED_EVENT = "browser_shortcut_requested";
+export const BROWSER_PAGE_FOCUSED_EVENT = "browser_page_focused";
 export const BROWSER_ELEMENT_PICKED_EVENT = "browser_element_picked";
 export const BROWSER_LINK_CLICKED_EVENT = "browser_link_clicked";
 export const BROWSER_SHORTCUT_EVENT = "ferryx:browser-shortcut";
@@ -167,6 +169,10 @@ export function browserActivityModeIndex(action: string): number | null {
 export type BrowserShortcutRequestedPayload = {
   browserId: string;
   action: BrowserShortcutAction;
+};
+
+export type BrowserPageFocusedPayload = {
+  browserId: string;
 };
 
 export type BrowserElementPickedPayload = {
@@ -996,6 +1002,17 @@ export function onBrowserShortcutRequested(
       window.removeEventListener(LOCAL_BROWSER_SHORTCUT_REQUESTED_EVENT, local);
       throw error;
     },
+  );
+}
+
+/** Native page focus notifications scoped to the window that owns the focused page. */
+export function onBrowserPageFocused(
+  listener: (payload: BrowserPageFocusedPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<BrowserPageFocusedPayload>(
+    BROWSER_PAGE_FOCUSED_EVENT,
+    (event) => listener(event.payload),
+    { target: currentWindowLabel() },
   );
 }
 

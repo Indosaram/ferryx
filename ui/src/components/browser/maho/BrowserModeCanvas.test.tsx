@@ -42,10 +42,17 @@ type RecordedPaneProps = {
 };
 
 const paneProps = vi.hoisted(() => ({ calls: [] as RecordedPaneProps[] }));
+const pageFocusListeners = vi.hoisted(() => new Set<(payload: { browserId: string }) => void>());
 
 const browserMocks = vi.hoisted(() => ({
   setBrowserBounds: vi.fn(async () => undefined),
   setBrowserVisible: vi.fn(async (_browserId: string, _visible: boolean) => undefined),
+  onBrowserPageFocused: vi.fn(async (listener: (payload: { browserId: string }) => void) => {
+    pageFocusListeners.add(listener);
+    return () => {
+      pageFocusListeners.delete(listener);
+    };
+  }),
   onBrowserShortcutRequested: vi.fn(async () => () => undefined),
   onBrowserDownloadRequested: vi.fn(async () => () => undefined),
   onBrowserDownloadUpdated: vi.fn(async () => () => undefined),
@@ -150,9 +157,11 @@ function visibilityFor(browserId: string): boolean[] {
 
 beforeEach(() => {
   paneProps.calls = [];
+  pageFocusListeners.clear();
   browserViewportCoordinator.reset();
   browserMocks.setBrowserBounds.mockClear();
   browserMocks.setBrowserVisible.mockClear();
+  browserMocks.onBrowserPageFocused.mockClear();
   window.localStorage.clear();
 });
 
@@ -471,6 +480,79 @@ describe("BrowserModeCanvas in-browser split", () => {
 
     fireEvent.click(within(secondaryHeader).getByRole("button", { name: /^Address:/ }));
     expect(onOpenAddress).toHaveBeenCalledWith("browser-b");
+  });
+
+  it("focuses the secondary split pane on browser_page_focused without remounting or swapping panes", async () => {
+    const store = makeStore();
+    addTab(store, "browser-a");
+    addTab(store, "browser-b");
+    store.touch("browser-b");
+    store.touch("browser-a");
+
+    const { container } = render(canvas(store));
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    await waitFor(() => {
+      expect(browserViewportCoordinator.getOwner("browser-a")).not.toBeNull();
+      expect(browserViewportCoordinator.getOwner("browser-b")).not.toBeNull();
+      expect(pageFocusListeners.size).toBe(1);
+    });
+    const ownerBeforeA = browserViewportCoordinator.getOwner("browser-a")?.surfaceId;
+    const ownerBeforeB = browserViewportCoordinator.getOwner("browser-b")?.surfaceId;
+    browserMocks.setBrowserVisible.mockClear();
+
+    await act(async () => {
+      for (const listener of pageFocusListeners) {
+        listener({ browserId: "browser-b" });
+      }
+    });
+
+    const allPanes = panes(container);
+    expect(selectFocusedBrowserId(store.getState())).toBe("browser-b");
+    expect(selectSplitSecondaryId(store.getState())).toBe("browser-b");
+    expect(paneBrowserIds(container)).toEqual(["browser-a", "browser-b"]);
+    expect(allPanes[0]).toHaveAttribute("data-focused", "false");
+    expect(allPanes[1]).toHaveAttribute("data-focused", "true");
+    // No remount or surface hide occurred when focus moved into the secondary page.
+    expect(browserViewportCoordinator.getOwner("browser-a")?.surfaceId).toBe(ownerBeforeA);
+    expect(browserViewportCoordinator.getOwner("browser-b")?.surfaceId).toBe(ownerBeforeB);
+    expect(browserMocks.setBrowserVisible.mock.calls.filter(([, visible]) => visible === false)).toEqual([]);
+  });
+
+  it("ignores browser_page_focused for unrelated, mini, or non-split tabs", async () => {
+    const store = makeStore();
+    addTab(store, "browser-a");
+    addTab(store, "browser-b");
+    addTab(store, "browser-mini");
+    addTab(store, "browser-other");
+    store.touch("browser-b");
+    store.touch("browser-a");
+    store.setMini("browser-mini");
+
+    render(canvas(store));
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    await waitFor(() => expect(pageFocusListeners.size).toBe(1));
+
+    const focusSpy = vi.spyOn(store, "focusSplitPane");
+    await act(async () => {
+      for (const listener of pageFocusListeners) {
+        listener({ browserId: "browser-mini" });
+        listener({ browserId: "browser-other" });
+        listener({ browserId: "unknown-id" });
+      }
+    });
+
+    expect(focusSpy).not.toHaveBeenCalled();
+    expect(selectFocusedBrowserId(store.getState())).toBe("browser-a");
+    expect(selectSplitSecondaryId(store.getState())).toBe("browser-b");
+
+    // Closing the split stops reacting to single-pane focus events too.
+    fireEvent.click(screen.getByRole("button", { name: "Close split pane" }));
+    await act(async () => {
+      for (const listener of pageFocusListeners) {
+        listener({ browserId: "browser-a" });
+      }
+    });
+    expect(focusSpy).not.toHaveBeenCalled();
   });
 
   it("renders both panes with distinct native surfaces", async () => {
