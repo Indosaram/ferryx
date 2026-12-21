@@ -1776,10 +1776,14 @@ pub async fn revoke_machine(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Releases every un-released supervisor lease `machine_id` holds, so a sibling can take over
-/// at once instead of waiting for the lease to time out.
+/// Releases every un-released supervisor lease `machine_id` holds, for every bot of the
+/// account, so a sibling can take over at once instead of waiting for the lease to time out.
 fn release_supervisor_leases_of(store: &mut AccountStore, machine_id: &str, now: u64) {
-    for lease in store.supervisor_leases.values_mut() {
+    for lease in store
+        .supervisor_leases
+        .values_mut()
+        .flat_map(|bots| bots.values_mut())
+    {
         if lease.holder_machine_id == machine_id && !lease.released {
             lease.released = true;
             lease.expires_at = now;
@@ -2373,7 +2377,11 @@ pub async fn enroll(
                             }
                         }
                     } else if machine.machine_id != updated.machine_id {
-                        for lease in store.supervisor_leases.values_mut() {
+                        for lease in store
+                            .supervisor_leases
+                            .values_mut()
+                            .flat_map(|bots| bots.values_mut())
+                        {
                             if lease.holder_machine_id == machine.machine_id {
                                 lease.holder_machine_id = updated.machine_id.clone();
                                 lease.updated_at = now.max(lease.updated_at.saturating_add(1));
@@ -4858,22 +4866,27 @@ mod tests {
         let holder = test_identity("lease-holder");
         seed_machine_with_grant(&state, user_id, &holder, "rec-holder", 1);
         let far = now_secs() + 3600;
+        let held = |supervisor_id: &str| crate::account::store::SupervisorLeaseRecord {
+            user_id: user_id.into(),
+            supervisor_id: supervisor_id.into(),
+            holder_machine_id: holder.machine_id.clone(),
+            fence: 7,
+            expires_at: far,
+            checkpoint_id: None,
+            checkpoint_at: None,
+            released: false,
+            reserved_for: None,
+            reserved_fence: None,
+            updated_at: 1,
+        };
         state
             .mutate(|store| {
                 store.supervisor_leases.insert(
                     user_id.into(),
-                    crate::account::store::SupervisorLeaseRecord {
-                        user_id: user_id.into(),
-                        holder_machine_id: holder.machine_id.clone(),
-                        fence: 7,
-                        expires_at: far,
-                        checkpoint_id: None,
-                        checkpoint_at: None,
-                        released: false,
-                        reserved_for: None,
-                        reserved_fence: None,
-                        updated_at: 1,
-                    },
+                    ["default", "work"]
+                        .into_iter()
+                        .map(|bot| (bot.to_string(), held(bot)))
+                        .collect(),
                 );
                 Ok(())
             })
@@ -4886,19 +4899,25 @@ mod tests {
         )
         .await
         .expect("revoke the holder");
-        let lease = state
+        let leases = state
             .load()
             .unwrap()
             .supervisor_leases
             .get(user_id)
             .cloned()
-            .expect("lease row kept");
-        assert!(lease.released, "the revoked holder's lease is released");
-        assert!(
-            lease.expires_at < far,
-            "and no longer blocks a sibling until its old expiry"
-        );
-        assert_eq!(lease.fence, 7, "the fence never moves backwards");
+            .expect("lease rows kept");
+        assert_eq!(leases.len(), 2, "one row per bot");
+        for (bot, lease) in leases {
+            assert!(
+                lease.released,
+                "the revoked holder's {bot} lease is released"
+            );
+            assert!(
+                lease.expires_at < far,
+                "and no longer blocks a sibling until its old expiry"
+            );
+            assert_eq!(lease.fence, 7, "the fence never moves backwards");
+        }
     }
 
     #[tokio::test]

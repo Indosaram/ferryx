@@ -2254,6 +2254,7 @@ mod tests {
                 .supervisor_lease_request(
                     SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                         request_id: "early".into(),
+                        supervisor_id: None,
                         no_holder_reported: false,
                     }),
                     Duration::from_secs(5),
@@ -2282,6 +2283,7 @@ mod tests {
             .supervisor_lease_request(
                 SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                     request_id: "q1".into(),
+                    supervisor_id: None,
                     no_holder_reported: false,
                 }),
                 Duration::from_secs(5),
@@ -2334,6 +2336,7 @@ mod tests {
                 SupervisorLeaseRequest::SupervisorLeaseQuery(
                     crate::remote::protocol::SupervisorLeaseQuery {
                         request_id: "q".into(),
+                        supervisor_id: None,
                         no_holder_reported: false,
                     },
                 ),

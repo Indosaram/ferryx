@@ -1,8 +1,9 @@
-//! Account-scoped supervisor lease with a monotonic fence.
+//! Supervisor lease with a monotonic fence, one per (account, supervisor bot).
 //!
-//! One machine per account holds the supervisor lease. Every grant to a new holder mints a fence
-//! `(relay_epoch << 32) | counter` that never decreases for the account: `supervisor_lease_fences`
-//! keeps the per-account high-water mark, and `supervisor_relay_epoch` is bumped by every standby
+//! One machine holds each bot's supervisor lease; different bots of one account are leased
+//! independently. Every grant to a new holder mints a fence `(relay_epoch << 32) | counter` that
+//! never decreases for the (account, bot) pair: `supervisor_lease_fences` keeps its high-water
+//! mark, and `supervisor_relay_epoch` is bumped by every standby
 //! promotion so a relay restored from a lagging replica can neither reissue a used fence nor
 //! revive an old holder. Lease rows are never deleted, only marked released.
 //!
@@ -15,9 +16,12 @@ use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::account::store::store_sqlite::codec::{
-    supervisor_lease_from_row, table_exists, SUPERVISOR_LEASE_SELECT,
+    column_exists, supervisor_lease_from_row, table_exists, SUPERVISOR_LEASE_SELECT,
+    SUPERVISOR_LEASE_SELECT_UNKEYED,
 };
 use crate::account::store::SupervisorLeaseRecord;
+use crate::account::supervisor_bots;
+pub use crate::account::supervisor_bots::DEFAULT_SUPERVISOR_ID;
 use crate::remote::protocol::{SupervisorLeaseNoHolder, SupervisorLeaseReleased};
 
 pub use crate::account::store::store_sqlite::{lease_read, lease_transaction};
@@ -34,6 +38,8 @@ pub const GRACE_SECS: u64 = 30;
 pub const RESERVATION_SECS: u64 = TTL_SECS;
 
 pub const LEASE_UNSUPPORTED: &str = "LEASE_UNSUPPORTED";
+/// The supervisor id names no live bot of the account (never created, or deleted).
+pub const SUPERVISOR_UNKNOWN: &str = "SUPERVISOR_UNKNOWN";
 
 const LEASES_TABLE: &str = "supervisor_leases";
 const FENCES_TABLE: &str = "supervisor_lease_fences";
@@ -49,6 +55,8 @@ pub enum LeaseError {
     Unsupported,
     /// The machine is not enrolled to this account.
     NotEnrolled,
+    /// The supervisor id names no live bot of the account.
+    UnknownSupervisor,
     /// Another machine holds a live (or in-grace) lease.
     Held {
         holder_machine_id: String,
@@ -75,6 +83,7 @@ impl LeaseError {
         match self {
             LeaseError::Unsupported => LEASE_UNSUPPORTED,
             LeaseError::NotEnrolled => "LEASE_MACHINE_NOT_ENROLLED",
+            LeaseError::UnknownSupervisor => SUPERVISOR_UNKNOWN,
             LeaseError::Held { .. } => "LEASE_HELD",
             LeaseError::Reserved { .. } => "LEASE_RESERVED",
             LeaseError::CheckpointMismatch { .. } => "LEASE_CHECKPOINT_MISMATCH",
@@ -160,26 +169,44 @@ pub fn bump_relay_epoch(conn: &Connection) -> Result<u64, LeaseError> {
     Ok(next)
 }
 
-/// The account's lease row, released or not.
+/// True when `table` carries the `supervisor_id` key column (schema v9). Only a read-only
+/// replica that predates v9 lacks it; its rows all belong to bot `default`.
+fn keyed(conn: &Connection, table: &str) -> Result<bool, LeaseError> {
+    Ok(column_exists(conn, table, "supervisor_id")?)
+}
+
+/// The bot's lease row, released or not.
 pub fn current(
     conn: &Connection,
     user_id: &str,
+    supervisor_id: &str,
 ) -> Result<Option<SupervisorLeaseRecord>, LeaseError> {
     ensure_lease_tables(conn)?;
-    conn.query_row(
-        &format!("{SUPERVISOR_LEASE_SELECT} WHERE user_id = ?1"),
-        params![user_id],
-        supervisor_lease_from_row,
-    )
-    .optional()
-    .map_err(sql_error("Failed to read supervisor lease"))
+    let row = if keyed(conn, LEASES_TABLE)? {
+        conn.query_row(
+            &format!("{SUPERVISOR_LEASE_SELECT} WHERE user_id = ?1 AND supervisor_id = ?2"),
+            params![user_id, supervisor_id],
+            supervisor_lease_from_row,
+        )
+    } else if supervisor_id == DEFAULT_SUPERVISOR_ID {
+        conn.query_row(
+            &format!("{SUPERVISOR_LEASE_SELECT_UNKEYED} WHERE user_id = ?1"),
+            params![user_id],
+            supervisor_lease_from_row,
+        )
+    } else {
+        return Ok(None);
+    };
+    row.optional()
+        .map_err(sql_error("Failed to read supervisor lease"))
 }
 
-fn last_fence(conn: &Connection, user_id: &str) -> Result<u64, LeaseError> {
+fn last_fence(conn: &Connection, user_id: &str, supervisor_id: &str) -> Result<u64, LeaseError> {
     let fence: Option<i64> = conn
         .query_row(
-            "SELECT last_fence FROM supervisor_lease_fences WHERE user_id = ?1",
-            params![user_id],
+            "SELECT last_fence FROM supervisor_lease_fences \
+             WHERE user_id = ?1 AND supervisor_id = ?2",
+            params![user_id, supervisor_id],
             |row| row.get(0),
         )
         .optional()
@@ -203,7 +230,7 @@ fn ensure_enrolled(conn: &Connection, user_id: &str, machine_id: &str) -> Result
     Ok(())
 }
 
-/// Next fence for the account in the current epoch: above every fence recorded for it.
+/// Next fence for the (account, bot) pair in the current epoch: above every fence recorded for it.
 fn next_fence(high_water: u64, epoch: u64) -> Result<u64, LeaseError> {
     let counter = match fence_epoch(high_water).cmp(&epoch) {
         std::cmp::Ordering::Equal => high_water & COUNTER_MASK,
@@ -220,9 +247,10 @@ fn next_fence(high_water: u64, epoch: u64) -> Result<u64, LeaseError> {
 fn write_lease(conn: &Connection, lease: &SupervisorLeaseRecord) -> Result<(), LeaseError> {
     conn.execute(
         "INSERT INTO supervisor_leases (user_id, holder_machine_id, fence, expires_at, \
-         checkpoint_id, checkpoint_at, released, reserved_for, reserved_fence, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-         ON CONFLICT(user_id) DO UPDATE SET \
+         checkpoint_id, checkpoint_at, released, reserved_for, reserved_fence, updated_at, \
+         supervisor_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT(user_id, supervisor_id) DO UPDATE SET \
          holder_machine_id=excluded.holder_machine_id, fence=excluded.fence, \
          expires_at=excluded.expires_at, checkpoint_id=excluded.checkpoint_id, \
          checkpoint_at=excluded.checkpoint_at, released=excluded.released, \
@@ -238,15 +266,17 @@ fn write_lease(conn: &Connection, lease: &SupervisorLeaseRecord) -> Result<(), L
             i64::from(lease.released),
             lease.reserved_for,
             lease.reserved_fence.map(|v| v as i64),
-            lease.updated_at as i64
+            lease.updated_at as i64,
+            lease.supervisor_id
         ],
     )
     .map_err(sql_error("Failed to write supervisor lease"))?;
     conn.execute(
-        "INSERT INTO supervisor_lease_fences (user_id, last_fence) VALUES (?1, ?2) \
-         ON CONFLICT(user_id) DO UPDATE SET \
+        "INSERT INTO supervisor_lease_fences (user_id, supervisor_id, last_fence) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(user_id, supervisor_id) DO UPDATE SET \
          last_fence = MAX(supervisor_lease_fences.last_fence, excluded.last_fence)",
-        params![lease.user_id, lease.fence as i64],
+        params![lease.user_id, lease.supervisor_id, lease.fence as i64],
     )
     .map_err(sql_error("Failed to write supervisor lease fence"))?;
     Ok(())
@@ -256,6 +286,7 @@ fn write_lease(conn: &Connection, lease: &SupervisorLeaseRecord) -> Result<(), L
 /// A `checkpoint` of `None` keeps `previous`.
 fn granted(
     user_id: &str,
+    supervisor_id: &str,
     machine_id: &str,
     fence: u64,
     now: u64,
@@ -270,6 +301,7 @@ fn granted(
     };
     SupervisorLeaseRecord {
         user_id: user_id.to_string(),
+        supervisor_id: supervisor_id.to_string(),
         holder_machine_id: machine_id.to_string(),
         fence,
         expires_at: now + TTL_SECS,
@@ -282,7 +314,9 @@ fn granted(
     }
 }
 
-/// Grants (or extends) the account's supervisor lease to `machine_id`.
+/// Grants (or extends) the lease of the account's bot `supervisor_id` to `machine_id`.
+/// Refused with [`LeaseError::UnknownSupervisor`] when the bot was never created or was
+/// deleted.
 ///
 /// Refused with [`LeaseError::Reserved`], even forced, while a same-epoch move release reserves
 /// the row for another machine and `RESERVATION_SECS` since the release have not passed.
@@ -293,10 +327,11 @@ fn granted(
 /// it); or the row is free (released, past `expires_at + GRACE_SECS`, or from an older epoch)
 /// and the checkpoint rule holds: no recorded checkpoint, the candidate matches it, a
 /// same-epoch release reserved it for this machine, or `force`. Every other grant mints a new
-/// fence above every fence recorded for the account.
+/// fence above every fence recorded for the bot.
 pub fn acquire(
     conn: &Connection,
     user_id: &str,
+    supervisor_id: &str,
     machine_id: &str,
     now: u64,
     candidate_checkpoint: Option<&str>,
@@ -304,7 +339,10 @@ pub fn acquire(
 ) -> Result<SupervisorLeaseRecord, LeaseError> {
     let epoch = relay_epoch(conn)?;
     ensure_enrolled(conn, user_id, machine_id)?;
-    let existing = current(conn, user_id)?;
+    if !supervisor_bots::is_live(conn, user_id, supervisor_id)? {
+        return Err(LeaseError::UnknownSupervisor);
+    }
+    let existing = current(conn, user_id, supervisor_id)?;
 
     if let Some(row) = &existing {
         if let Some((target, until)) = reservation(row).filter(|(target, _)| *target != machine_id)
@@ -319,6 +357,7 @@ pub fn acquire(
         if row.holder_machine_id == machine_id && fence_epoch(row.fence) == epoch {
             let lease = granted(
                 user_id,
+                supervisor_id,
                 machine_id,
                 row.fence,
                 now,
@@ -327,7 +366,7 @@ pub fn acquire(
             );
             write_lease(conn, &lease)?;
             if row.released {
-                end_no_holder_span(conn, user_id)?;
+                end_no_holder_span(conn, user_id, supervisor_id)?;
             }
             return Ok(lease);
         }
@@ -357,10 +396,12 @@ pub fn acquire(
         }
     }
 
-    let high_water = last_fence(conn, user_id)?.max(existing.as_ref().map_or(0, |row| row.fence));
+    let high_water =
+        last_fence(conn, user_id, supervisor_id)?.max(existing.as_ref().map_or(0, |row| row.fence));
     let fence = next_fence(high_water, epoch)?;
     let lease = granted(
         user_id,
+        supervisor_id,
         machine_id,
         fence,
         now,
@@ -368,16 +409,21 @@ pub fn acquire(
         existing.as_ref(),
     );
     write_lease(conn, &lease)?;
-    end_no_holder_span(conn, user_id)?;
+    end_no_holder_span(conn, user_id, supervisor_id)?;
     Ok(lease)
 }
 
-/// A machine holds the account's lease again: its no-holder span and that span's report end.
-fn end_no_holder_span(conn: &Connection, user_id: &str) -> Result<(), LeaseError> {
+/// A machine holds the bot's lease again: its no-holder span and that span's report end.
+fn end_no_holder_span(
+    conn: &Connection,
+    user_id: &str,
+    supervisor_id: &str,
+) -> Result<(), LeaseError> {
     if table_exists(conn, NO_HOLDER_REPORTS_TABLE)? {
         conn.execute(
-            "DELETE FROM supervisor_lease_no_holder_reports WHERE user_id = ?1",
-            params![user_id],
+            "DELETE FROM supervisor_lease_no_holder_reports \
+             WHERE user_id = ?1 AND supervisor_id = ?2",
+            params![user_id, supervisor_id],
         )
         .map_err(sql_error("Failed to clear the no-holder report"))?;
     }
@@ -422,6 +468,7 @@ pub fn release_report(
 pub fn renew(
     conn: &Connection,
     user_id: &str,
+    supervisor_id: &str,
     machine_id: &str,
     fence: u64,
     now: u64,
@@ -429,7 +476,7 @@ pub fn renew(
 ) -> Result<SupervisorLeaseRecord, LeaseError> {
     let epoch = relay_epoch(conn)?;
     ensure_enrolled(conn, user_id, machine_id)?;
-    let Some(row) = current(conn, user_id)? else {
+    let Some(row) = current(conn, user_id, supervisor_id)? else {
         return Err(LeaseError::NotHolder);
     };
     if row.holder_machine_id != machine_id
@@ -439,7 +486,15 @@ pub fn renew(
     {
         return Err(LeaseError::NotHolder);
     }
-    let lease = granted(user_id, machine_id, fence, now, checkpoint_id, Some(&row));
+    let lease = granted(
+        user_id,
+        supervisor_id,
+        machine_id,
+        fence,
+        now,
+        checkpoint_id,
+        Some(&row),
+    );
     write_lease(conn, &lease)?;
     Ok(lease)
 }
@@ -450,19 +505,33 @@ pub fn renew(
 pub fn release(
     conn: &Connection,
     user_id: &str,
+    supervisor_id: &str,
     machine_id: &str,
     fence: u64,
     now: u64,
     checkpoint_id: Option<&str>,
 ) -> Result<bool, LeaseError> {
-    release_inner(conn, user_id, machine_id, fence, now, checkpoint_id, None)
+    release_inner(
+        conn,
+        LeaseKey {
+            user_id,
+            supervisor_id,
+        },
+        machine_id,
+        fence,
+        now,
+        checkpoint_id,
+        None,
+    )
 }
 
 /// [`release`] that also reserves the released fence for `target_machine_id`, which may then
 /// acquire without presenting the checkpoint while the relay stays in the same epoch.
+#[allow(clippy::too_many_arguments)]
 pub fn release_to(
     conn: &Connection,
     user_id: &str,
+    supervisor_id: &str,
     machine_id: &str,
     fence: u64,
     now: u64,
@@ -471,7 +540,10 @@ pub fn release_to(
 ) -> Result<bool, LeaseError> {
     release_inner(
         conn,
-        user_id,
+        LeaseKey {
+            user_id,
+            supervisor_id,
+        },
         machine_id,
         fence,
         now,
@@ -480,16 +552,23 @@ pub fn release_to(
     )
 }
 
+/// The (account, bot) pair a lease row belongs to.
+#[derive(Clone, Copy)]
+struct LeaseKey<'a> {
+    user_id: &'a str,
+    supervisor_id: &'a str,
+}
+
 fn release_inner(
     conn: &Connection,
-    user_id: &str,
+    key: LeaseKey<'_>,
     machine_id: &str,
     fence: u64,
     now: u64,
     checkpoint_id: Option<&str>,
     target_machine_id: Option<&str>,
 ) -> Result<bool, LeaseError> {
-    let Some(row) = current(conn, user_id)? else {
+    let Some(row) = current(conn, key.user_id, key.supervisor_id)? else {
         return Ok(false);
     };
     if row.holder_machine_id != machine_id || row.fence != fence {
@@ -500,7 +579,8 @@ fn release_inner(
         None => (row.checkpoint_id, row.checkpoint_at),
     };
     let lease = SupervisorLeaseRecord {
-        user_id: user_id.to_string(),
+        user_id: key.user_id.to_string(),
+        supervisor_id: key.supervisor_id.to_string(),
         holder_machine_id: row.holder_machine_id,
         fence: row.fence,
         expires_at: now,
@@ -515,6 +595,33 @@ fn release_inner(
     Ok(true)
 }
 
+/// Marks a deleted bot's lease row released at `now` whoever held it; the row keeps its
+/// holder, fence and checkpoint and is never deleted. The caller has already refused a live
+/// lease. Returns false when the bot never had a row or it was already released.
+pub(crate) fn release_for_deleted_bot(
+    conn: &Connection,
+    user_id: &str,
+    supervisor_id: &str,
+    now: u64,
+) -> Result<bool, LeaseError> {
+    let Some(row) = current(conn, user_id, supervisor_id)? else {
+        return Ok(false);
+    };
+    if row.released {
+        return Ok(false);
+    }
+    write_lease(
+        conn,
+        &SupervisorLeaseRecord {
+            released: true,
+            expires_at: now.min(row.expires_at),
+            updated_at: now,
+            ..row
+        },
+    )?;
+    Ok(true)
+}
+
 /// When the free lease `row` went free, relay time: its release, or its expiry plus grace.
 fn free_since(row: &SupervisorLeaseRecord) -> u64 {
     if row.released {
@@ -524,7 +631,7 @@ fn free_since(row: &SupervisorLeaseRecord) -> u64 {
     }
 }
 
-/// What a query answer that shows the account's lease free reports about the span: how long
+/// What a query answer that shows the bot's lease free reports about the span: how long
 /// `row` has been free and the first machine that told the owner. A span is the free row as
 /// it stands (fence and expiry); a grant ends it ([`acquire`] drops the report), and a report
 /// recorded for another row never counts. `report` names the asking machine when it told the
@@ -533,6 +640,7 @@ fn free_since(row: &SupervisorLeaseRecord) -> u64 {
 pub fn no_holder_span(
     conn: &Connection,
     user_id: &str,
+    supervisor_id: &str,
     row: Option<&SupervisorLeaseRecord>,
     now: u64,
     report: Option<&str>,
@@ -550,24 +658,44 @@ pub fn no_holder_span(
     }
     let (fence, expires_at) = row.map_or((0, 0), |row| (row.fence as i64, row.expires_at as i64));
     let read = || {
-        conn.query_row(
-            "SELECT machine_id FROM supervisor_lease_no_holder_reports \
-             WHERE user_id = ?1 AND fence = ?2 AND expires_at = ?3",
-            params![user_id, fence, expires_at],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(sql_error("Failed to read the no-holder report"))
+        let found = if keyed(conn, NO_HOLDER_REPORTS_TABLE)? {
+            conn.query_row(
+                "SELECT machine_id FROM supervisor_lease_no_holder_reports \
+                 WHERE user_id = ?1 AND supervisor_id = ?2 AND fence = ?3 AND expires_at = ?4",
+                params![user_id, supervisor_id, fence, expires_at],
+                |row| row.get::<_, String>(0),
+            )
+        } else if supervisor_id == DEFAULT_SUPERVISOR_ID {
+            conn.query_row(
+                "SELECT machine_id FROM supervisor_lease_no_holder_reports \
+                 WHERE user_id = ?1 AND fence = ?2 AND expires_at = ?3",
+                params![user_id, fence, expires_at],
+                |row| row.get::<_, String>(0),
+            )
+        } else {
+            return Ok(None);
+        };
+        found
+            .optional()
+            .map_err(sql_error("Failed to read the no-holder report"))
     };
     let mut reported_by = read()?;
     if let (None, Some(machine_id)) = (&reported_by, report) {
         conn.execute(
             "INSERT INTO supervisor_lease_no_holder_reports \
-             (user_id, machine_id, reported_at, fence, expires_at) VALUES (?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT(user_id) DO UPDATE SET machine_id = excluded.machine_id, \
-             reported_at = excluded.reported_at, fence = excluded.fence, \
-             expires_at = excluded.expires_at",
-            params![user_id, machine_id, now as i64, fence, expires_at],
+             (user_id, supervisor_id, machine_id, reported_at, fence, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(user_id, supervisor_id) DO UPDATE SET \
+             machine_id = excluded.machine_id, reported_at = excluded.reported_at, \
+             fence = excluded.fence, expires_at = excluded.expires_at",
+            params![
+                user_id,
+                supervisor_id,
+                machine_id,
+                now as i64,
+                fence,
+                expires_at
+            ],
         )
         .map_err(sql_error("Failed to record the no-holder report"))?;
         reported_by = Some(machine_id.to_owned());
@@ -580,10 +708,14 @@ pub fn no_holder_span(
     })
 }
 
-/// Reads the account's lease from the store in `dir`; works on a read-only replica and reports
+/// Reads the bot's lease from the store in `dir`; works on a read-only replica and reports
 /// [`LeaseError::Unsupported`] when the replica predates the lease tables.
-pub fn current_in(dir: &Path, user_id: &str) -> Result<Option<SupervisorLeaseRecord>, LeaseError> {
-    lease_read(dir, |conn| current(conn, user_id))
+pub fn current_in(
+    dir: &Path,
+    user_id: &str,
+    supervisor_id: &str,
+) -> Result<Option<SupervisorLeaseRecord>, LeaseError> {
+    lease_read(dir, |conn| current(conn, user_id, supervisor_id))
 }
 
 #[cfg(test)]
@@ -593,6 +725,7 @@ mod tests {
     use crate::account::store::{AccountStore, MachineRecord, UserRecord};
 
     const USER: &str = "u1";
+    const BOT: &str = DEFAULT_SUPERVISOR_ID;
     const A: &str = "mach-a";
     const B: &str = "mach-b";
     const T0: u64 = 1_000_000;
@@ -643,7 +776,7 @@ mod tests {
         force: bool,
     ) -> Result<SupervisorLeaseRecord, LeaseError> {
         lease_transaction(dir, |tx| {
-            acquire(tx, USER, machine_id, now, checkpoint, force)
+            acquire(tx, USER, BOT, machine_id, now, checkpoint, force)
         })
     }
 
@@ -655,7 +788,7 @@ mod tests {
         checkpoint: Option<&str>,
     ) -> Result<SupervisorLeaseRecord, LeaseError> {
         lease_transaction(dir, |tx| {
-            renew(tx, USER, machine_id, fence, now, checkpoint)
+            renew(tx, USER, BOT, machine_id, fence, now, checkpoint)
         })
     }
 
@@ -667,13 +800,13 @@ mod tests {
         checkpoint: Option<&str>,
     ) -> Result<bool, LeaseError> {
         lease_transaction(dir, |tx| {
-            release(tx, USER, machine_id, fence, now, checkpoint)
+            release(tx, USER, BOT, machine_id, fence, now, checkpoint)
         })
     }
 
     fn rel_to(dir: &Path, machine_id: &str, fence: u64, now: u64, target: &str) -> bool {
         lease_transaction(dir, |tx| {
-            release_to(tx, USER, machine_id, fence, now, None, target)
+            release_to(tx, USER, BOT, machine_id, fence, now, None, target)
         })
         .expect("release_to")
     }
@@ -683,7 +816,7 @@ mod tests {
     }
 
     fn row(dir: &Path) -> SupervisorLeaseRecord {
-        current_in(dir, USER)
+        current_in(dir, USER, BOT)
             .expect("read lease")
             .expect("lease row")
     }
@@ -708,7 +841,7 @@ mod tests {
             acq(dir.path(), "mach-unknown", T0, None, false),
             Err(LeaseError::NotEnrolled)
         );
-        assert_eq!(current_in(dir.path(), USER), Ok(None));
+        assert_eq!(current_in(dir.path(), USER, BOT), Ok(None));
     }
 
     #[test]
@@ -1074,7 +1207,10 @@ mod tests {
     fn read_only_v2_replica_reports_lease_unsupported_and_is_not_migrated() {
         let dir = tempfile::tempdir().expect("temp");
         std::fs::write(dir.path().join(STANDBY_MARKER_FILENAME), b"").expect("marker");
-        assert_eq!(current_in(dir.path(), USER), Err(LeaseError::Unsupported));
+        assert_eq!(
+            current_in(dir.path(), USER, BOT),
+            Err(LeaseError::Unsupported)
+        );
         assert_eq!(LeaseError::Unsupported.code(), LEASE_UNSUPPORTED);
         let version: u32 = lease_read(dir.path(), |conn| {
             conn.query_row("PRAGMA user_version", [], |version| version.get(0))
@@ -1096,7 +1232,13 @@ mod tests {
         let stale_store = AccountStore::load(dir.path()).expect("load before lease");
         let first = acq(dir.path(), A, T0, Some("ck1"), false).expect("A acquires");
         let snapshot = AccountStore::load(dir.path()).expect("load with lease");
-        assert_eq!(snapshot.supervisor_leases.get(USER), Some(&first));
+        assert_eq!(
+            snapshot
+                .supervisor_leases
+                .get(USER)
+                .and_then(|bots| bots.get(BOT)),
+            Some(&first)
+        );
         let renewed = ren(dir.path(), A, first.fence, T0 + 20, Some("ck2")).expect("renew");
         snapshot.save(dir.path()).expect("save older snapshot");
         stale_store
@@ -1107,8 +1249,8 @@ mod tests {
 
     fn span(dir: &std::path::Path, now: u64, report: Option<&str>) -> SupervisorLeaseNoHolder {
         lease_transaction(dir, |tx| {
-            let row = current(tx, USER)?;
-            no_holder_span(tx, USER, row.as_ref(), now, report)
+            let row = current(tx, USER, BOT)?;
+            no_holder_span(tx, USER, BOT, row.as_ref(), now, report)
         })
         .expect("span")
     }
@@ -1153,5 +1295,122 @@ mod tests {
         let next = span(dir.path(), lapsed + 5, None);
         assert_eq!(next.free_for_secs, Some(5));
         assert_eq!(next.reported_by, None);
+    }
+
+    fn create_bot(dir: &Path, name: &str) -> String {
+        lease_transaction(dir, |tx| supervisor_bots::create(tx, USER, name, T0))
+            .expect("create bot")
+            .supervisor_id
+    }
+
+    fn acq_bot(
+        dir: &Path,
+        bot: &str,
+        machine_id: &str,
+        now: u64,
+    ) -> Result<SupervisorLeaseRecord, LeaseError> {
+        lease_transaction(dir, |tx| {
+            acquire(tx, USER, bot, machine_id, now, None, false)
+        })
+    }
+
+    /// Two bots of one account are leased independently: each machine holds its own bot, the
+    /// fences count per bot, and releasing one leaves the other held.
+    #[test]
+    fn two_supervisors_of_one_user_both_acquire() {
+        let dir = seeded();
+        let work = create_bot(dir.path(), "work");
+        assert_eq!(work, "work");
+        let home = acq_bot(dir.path(), BOT, A, T0).expect("A holds default");
+        let office = acq_bot(dir.path(), &work, B, T0).expect("B holds work");
+        assert_eq!(home.fence, 1);
+        assert_eq!(office.fence, 1, "fences are per bot");
+        assert_eq!(home.supervisor_id, DEFAULT_SUPERVISOR_ID);
+        assert_eq!(office.supervisor_id, "work");
+        assert_eq!(
+            current_in(dir.path(), USER, BOT).unwrap(),
+            Some(home.clone())
+        );
+        assert_eq!(
+            current_in(dir.path(), USER, &work).unwrap(),
+            Some(office.clone())
+        );
+
+        assert_eq!(rel(dir.path(), A, home.fence, T0 + 1, None), Ok(true));
+        let still = current_in(dir.path(), USER, &work).unwrap().unwrap();
+        assert!(!still.released, "releasing default leaves work held");
+        let renewed = lease_transaction(dir.path(), |tx| {
+            renew(tx, USER, &work, B, office.fence, T0 + 2, None)
+        })
+        .expect("B renews work");
+        assert_eq!(renewed.fence, office.fence);
+        // A renew aimed at the other bot's row is refused, even with a matching fence number.
+        assert_eq!(
+            lease_transaction(dir.path(), |tx| renew(
+                tx,
+                USER,
+                BOT,
+                B,
+                office.fence,
+                T0 + 3,
+                None
+            )),
+            Err(LeaseError::NotHolder)
+        );
+    }
+
+    /// The one-holder rule stays per bot: a second machine on the same bot is refused `Held`.
+    #[test]
+    fn second_machine_on_the_same_supervisor_gets_held() {
+        let dir = seeded();
+        let work = create_bot(dir.path(), "work");
+        let lease = acq_bot(dir.path(), &work, A, T0).expect("A holds work");
+        assert_eq!(
+            acq_bot(dir.path(), &work, B, T0 + 1),
+            Err(LeaseError::Held {
+                holder_machine_id: A.into(),
+                expires_at: lease.expires_at,
+            })
+        );
+        acq_bot(dir.path(), BOT, B, T0 + 1).expect("B still takes default");
+    }
+
+    /// A bot id that was never created, or was deleted, is refused with the typed code and
+    /// writes no row.
+    #[test]
+    fn acquire_for_an_unknown_or_deleted_bot_is_supervisor_unknown() {
+        let dir = seeded();
+        assert_eq!(
+            acq_bot(dir.path(), "ghost", A, T0),
+            Err(LeaseError::UnknownSupervisor)
+        );
+        assert_eq!(LeaseError::UnknownSupervisor.code(), SUPERVISOR_UNKNOWN);
+        assert_eq!(current_in(dir.path(), USER, "ghost"), Ok(None));
+
+        let work = create_bot(dir.path(), "work");
+        let lease = acq_bot(dir.path(), &work, A, T0).expect("A holds work");
+        assert!(lease_transaction(dir.path(), |tx| release(
+            tx,
+            USER,
+            &work,
+            A,
+            lease.fence,
+            T0 + 1,
+            None
+        ))
+        .unwrap());
+        lease_transaction(dir.path(), |tx| {
+            supervisor_bots::delete(tx, USER, &work, T0 + 2)
+        })
+        .expect("delete work");
+        assert_eq!(
+            acq_bot(dir.path(), &work, A, T0 + 3),
+            Err(LeaseError::UnknownSupervisor)
+        );
+        let kept = current_in(dir.path(), USER, &work)
+            .unwrap()
+            .expect("row kept");
+        assert!(kept.released);
+        assert_eq!(kept.fence, lease.fence);
     }
 }
