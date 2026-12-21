@@ -144,18 +144,8 @@ impl BadgeWriteOrder {
         self.wanted_gen != before
     }
 
-    /// One write from `label`. A write without `client_seq` comes from an older frontend whose
-    /// badge leader alone writes; it is applied as it arrives.
-    pub fn write(
-        &mut self,
-        label: &str,
-        client_seq: Option<u64>,
-        count: u32,
-    ) -> BadgeWriteDecision {
-        let Some(seq) = client_seq else {
-            self.want(count);
-            return BadgeWriteDecision::Shown;
-        };
+    /// One write from `label`, dropped unless newer than that window's last one.
+    pub fn write(&mut self, label: &str, seq: u64, count: u32) -> BadgeWriteDecision {
         if self.latest.get(label).is_some_and(|&(last, _)| seq <= last) {
             return BadgeWriteDecision::Stale;
         }
@@ -176,6 +166,14 @@ impl BadgeWriteOrder {
             self.focused = None;
         }
         self.retarget()
+    }
+
+    /// An app window's webview started loading a page: the new page numbers its writes afresh,
+    /// so its first one must not be compared with the old page's. The count stays shown.
+    pub fn reload(&mut self, label: &str) {
+        if let Some(entry) = self.latest.get_mut(label) {
+            entry.0 = 0;
+        }
     }
 
     /// An app window closed: its count no longer shows; true when the shown count changes.

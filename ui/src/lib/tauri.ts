@@ -2074,8 +2074,9 @@ export function normalizeBadgeCount(count: number): number {
 }
 
 /** This window's badge write order, stamped at send: the backend drops a write not newer than
- * the last one from the same window, since invokes may arrive in any order. */
-let badgeClientSeq = 0;
+ * the last one from the same window, since invokes may arrive in any order. Seeded with the page's
+ * start time so a reloaded page numbers above its predecessor, whose late writes stay dropped. */
+let badgeClientSeq = Date.now();
 
 /** Sends this window's attention count; the backend shows the badge leader's newest count. */
 export async function setBadgeCount(count: number): Promise<SetBadgeCountResult & { readonly stale?: boolean; readonly shown?: boolean }> {

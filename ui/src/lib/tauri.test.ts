@@ -1093,6 +1093,20 @@ describe("Tauri IPC wrapper contract", () => {
     expect(second).toBe(first! + 1);
   });
 
+  it("numbers a reloaded page's badge writes above the previous page's", async () => {
+    const sentSeq = async (write: typeof setBadgeCount) => {
+      await write(1);
+      return (core.invoke.mock.calls.at(-1)![1] as { clientSeq: number }).clientSeq;
+    };
+    const before = await sentSeq(setBadgeCount);
+    vi.spyOn(Date, "now").mockReturnValue(before + 1_000);
+    vi.resetModules();
+    const reloaded = await import("./tauri");
+
+    expect(await sentSeq(reloaded.setBadgeCount)).toBeGreaterThan(before);
+    vi.mocked(Date.now).mockRestore();
+  });
+
   it("does not wedge subsequent writes when an earlier setBadgeCount invoke never settles", async () => {
     core.invoke
       .mockImplementationOnce(() => new Promise(() => {}))

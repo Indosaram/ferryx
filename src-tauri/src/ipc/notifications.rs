@@ -460,13 +460,13 @@ fn badge_write_order() -> &'static Arc<BadgeOrderController> {
 ///
 /// Every window sends its count with `clientSeq`, stamped when it sends; [`BadgeWriteOrder`]
 /// drops a write that is not newer than that window's last one and shows the badge leader's
-/// count. A write without `clientSeq` (an older frontend) is applied as it arrives.
+/// count.
 #[tauri::command]
 pub async fn cmd_notification_set_badge_count<R: Runtime>(
     app: AppHandle<R>,
     window: tauri::Window<R>,
     count: u32,
-    client_seq: Option<u64>,
+    client_seq: u64,
 ) -> Result<BadgeCountSyncResult, IpcError> {
     let label = window.label().to_owned();
     set_badge_count_from(app, badge_write_order(), &label, client_seq, count).await
@@ -476,7 +476,7 @@ async fn set_badge_count_from<R: Runtime>(
     app: AppHandle<R>,
     ctrl: &Arc<BadgeOrderController>,
     label: &str,
-    client_seq: Option<u64>,
+    client_seq: u64,
     count: u32,
 ) -> Result<BadgeCountSyncResult, IpcError> {
     let (decision, target_gen, start, mut rx, start_epoch) = {
@@ -600,10 +600,11 @@ async fn apply_badge_count<R: Runtime>(
     Ok(BadgeCountSyncResult::new(dock, tray))
 }
 
-/// An app window's focus change or close, as the badge leader choice sees it.
+/// An app window's focus change, page load or close, as the badge write order sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeWindowEvent {
     Focused(bool),
+    Reloaded,
     Closed,
 }
 
@@ -615,6 +616,10 @@ fn note_badge_window_event(
     let mut state = ctrl.state.lock();
     let changed = match event {
         BadgeWindowEvent::Focused(focused) => state.order.focus(label, focused),
+        BadgeWindowEvent::Reloaded => {
+            state.order.reload(label);
+            false
+        }
         BadgeWindowEvent::Closed => state.order.close(label),
     };
     if changed {
@@ -624,8 +629,8 @@ fn note_badge_window_event(
     }
 }
 
-/// Feeds an app window's native focus change or close to the badge leader choice, and re-applies
-/// the badge when the shown count changes with it.
+/// Feeds an app window's native focus change, page load or close to the badge write order, and
+/// re-applies the badge when the shown count changes with it.
 pub fn observe_badge_window_event<R: Runtime>(
     app: &AppHandle<R>,
     label: &str,
@@ -1085,13 +1090,13 @@ mod tests {
         let _ = result;
     }
 
-    /// One unstamped write through a fresh order, as an older frontend sends it.
+    /// The primary window's first write through a fresh order.
     async fn badge_write(
         app: &tauri::App<tauri::test::MockRuntime>,
         count: u32,
     ) -> Result<BadgeCountSyncResult, IpcError> {
         let order = BadgeOrderController::new("main");
-        set_badge_count_from(app.handle().clone(), &order, "main", None, count).await
+        set_badge_count_from(app.handle().clone(), &order, "main", 1, count).await
     }
 
     fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
@@ -1141,7 +1146,7 @@ mod tests {
                         handle.clone(),
                         &self.order,
                         label,
-                        Some(seq),
+                        seq,
                         count,
                     ))
                 })
@@ -1168,24 +1173,12 @@ mod tests {
         }
 
         async fn window(&mut self, label: &str, event: BadgeWindowEvent) {
-            let (target_gen, start, mut rx, start_epoch) = {
-                let mut state = self.order.state.lock();
-                let changed = match event {
-                    BadgeWindowEvent::Focused(focused) => state.order.focus(label, focused),
-                    BadgeWindowEvent::Closed => state.order.close(label),
-                };
-                let start = if changed {
-                    state.order.begin_apply()
-                } else {
-                    None
-                };
-                (
-                    state.order.wanted_gen(),
-                    start,
-                    state.done_tx.subscribe(),
-                    state.pump_epoch,
-                )
+            let (mut rx, start_epoch) = {
+                let state = self.order.state.lock();
+                (state.done_tx.subscribe(), state.pump_epoch)
             };
+            let start = note_badge_window_event(&self.order, label, event);
+            let target_gen = self.order.state.lock().order.wanted_gen();
             if let Some(first) = start {
                 spawn_badge_pump(self.app.handle().clone(), Arc::clone(&self.order), first);
             }
@@ -1198,6 +1191,7 @@ mod tests {
                 BadgeWindowEvent::Focused(focused) => {
                     json!({ "event": "focus", "window": label, "focused": focused })
                 }
+                BadgeWindowEvent::Reloaded => unreachable!("the trace model has no page load"),
                 BadgeWindowEvent::Closed => json!({ "event": "close", "window": label }),
             });
         }
@@ -1242,7 +1236,7 @@ mod tests {
             app.handle().clone(),
             &order,
             "main",
-            Some(1),
+            1,
             3,
         ));
         let _ = poll_once(&mut dropped);
@@ -1251,7 +1245,7 @@ mod tests {
         drop(dropped);
 
         // When: a newer write arrives afterwards
-        let next = set_badge_count_from(app.handle().clone(), &order, "main", Some(2), 6)
+        let next = set_badge_count_from(app.handle().clone(), &order, "main", 2, 6)
             .await
             .expect("subsequent write resolves");
 
@@ -1259,6 +1253,21 @@ mod tests {
         assert!(next.shown);
         assert!(!next.stale);
         assert_eq!(crate::tray::tray_status(app.handle()).count, 6);
+    }
+
+    #[tokio::test]
+    async fn badge_write_order_accepts_a_reloaded_page_that_restarts_its_sequence() {
+        // Given: a window whose page had sent up to seq 9
+        let mut trace = BadgeTrace::new();
+        trace.writes(&[("main", 9, 3)], &[0]).await;
+
+        // When: its webview reloads and the new page numbers from 1
+        assert!(note_badge_window_event(&trace.order, "main", BadgeWindowEvent::Reloaded).is_none());
+        trace.writes(&[("main", 1, 5)], &[0]).await;
+
+        // Then: the write is shown, not dropped as stale
+        assert_eq!(trace.events.last().unwrap()["decision"], "shown");
+        assert_eq!(trace.settled(), 5);
     }
 
     #[tokio::test]

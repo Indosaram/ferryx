@@ -10,7 +10,10 @@
  *     `Expected` states the count independently, and `ProjectionMatchesDefinition` checks them.
  *   - ui/src/App.tsx UnifiedAttentionEffects + ui/src/lib/tauri.ts setBadgeCount: every window
  *     sends its count after each change, stamped with its own rising clientSeq. The IPC
- *     transport delivers in any order (`net` is a set).
+ *     transport delivers in any order (`net` is a set). Windows observe changes at their own
+ *     pace: one that does not lead may send any count at any time (`SendLagging`: a throttled
+ *     webview, late peer items) and may stay behind forever. Only the leader's view has to
+ *     catch up, which is why the backend picks one window's count instead of the last arrival.
  *   - src-tauri/src/notification/badge.rs BadgeWriteOrder: the backend keeps each window's
  *     newest write and drops one that is not newer; the badge leader is the focused window,
  *     else Primary, taken from native focus events, so only one window ever leads; the shown
@@ -18,7 +21,8 @@
  *     a time and a target that changes meanwhile is applied after it.
  *
  * Out of scope: IPC failures, Dock drawing (Windows reports `supported: false`), window close
- * (a closed window's entry is removed the same way the focus fallback works).
+ * (a closed window's entry is removed the same way the focus fallback works), page reload (the
+ * backend resets that window's clientSeq; covered by Rust and UI tests).
  *)
 EXTENDS Integers, FiniteSets
 
@@ -64,14 +68,15 @@ Waits(s) == group[s] = "needsYou" \/ (decision[s] /\ group[s] # "working")
 Counted(s) == ~closed[s] /\ (group[s] = "unread" \/ (Waits(s) /\ ~stale[s]))
 Expected == Cardinality({s \in Sessions : Counted(s)})
 
-Leader(f) == IF f = NoWindow THEN Primary ELSE f
 TargetOf(l, f) ==
     IF l[Leader(f)].seq > 0 THEN l[Leader(f)].count
     ELSE IF l[Primary].seq > 0 THEN l[Primary].count
     ELSE wanted
 
+Leader(f) == IF f = NoWindow THEN Primary ELSE f
+
 Quiescent ==
-    /\ \A w \in Windows : ~dirty[w]
+    /\ ~dirty[Leader(focused)]
     /\ net = {}
     /\ inFlight = {}
     /\ ~needsApply
@@ -145,6 +150,17 @@ Send(w) ==
     /\ UNCHANGED <<latest, focused, wanted, needsApply, inFlight, badge>>
     /\ UNCHANGED sessionVars
 
+\* A window that does not lead reports whatever its lagging view holds; it stays dirty until it
+\* catches up.
+SendLagging(w, c) ==
+    /\ w # Leader(focused)
+    /\ nextSeq[w] < MaxSeq
+    /\ dirty' = [dirty EXCEPT ![w] = TRUE]
+    /\ net' = net \cup {[w |-> w, seq |-> nextSeq[w], count |-> c]}
+    /\ nextSeq' = [nextSeq EXCEPT ![w] = @ + 1]
+    /\ UNCHANGED <<latest, focused, wanted, needsApply, inFlight, badge>>
+    /\ UNCHANGED sessionVars
+
 \* The backend handles a write, in whatever order the transport delivers them.
 Arrive(m) ==
     /\ net' = net \ {m}
@@ -197,6 +213,7 @@ Next ==
     \/ \E s \in Sessions, g \in Groups : SetGroup(s, g)
     \/ \E s \in Sessions : ToggleStale(s) \/ ToggleDecision(s) \/ Close(s)
     \/ \E w \in Windows : Send(w) \/ Focus(w) \/ Blur(w)
+    \/ \E w \in Windows, c \in Counts : SendLagging(w, c)
     \/ \E m \in net : Arrive(m)
     \/ BeginApply
     \/ FinishApply
@@ -206,7 +223,7 @@ Spec == Init /\ [][Next]_vars
 \* The code's projection gives the count the definition states.
 ProjectionMatchesDefinition == Projected = Expected
 
-\* Once updates settle, the Dock shows exactly that count, whichever window leads.
+\* Once the leader has caught up and updates settle, the Dock shows exactly that count, whichever window leads.
 BadgeSettles == Quiescent => badge = Expected
 
 \* Every session seen with no open decision, or closed: the Dock is empty.

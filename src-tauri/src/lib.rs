@@ -2186,6 +2186,19 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         );
     }
 
+    // A reloaded page restarts its badge write sequence.
+    let builder = builder.on_page_load(|webview, payload| {
+        if payload.event() == tauri::webview::PageLoadEvent::Started
+            && window_registry::is_app_window_label(webview.label())
+        {
+            crate::ipc::notifications::observe_badge_window_event(
+                webview.app_handle(),
+                webview.label(),
+                crate::ipc::notifications::BadgeWindowEvent::Reloaded,
+            );
+        }
+    });
+
     let builder = builder.on_window_event(|window, event| {
         match event {
             tauri::WindowEvent::Destroyed => {
