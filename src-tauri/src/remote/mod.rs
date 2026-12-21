@@ -6,7 +6,7 @@ pub mod apns;
 pub mod approval_receipts;
 pub mod attach_client;
 pub mod attach_crypto;
-pub mod attach_identity;
+pub use ferryx_foundation::attach_identity;
 pub mod attach_router;
 pub mod auth;
 pub mod backend;

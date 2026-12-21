@@ -3393,6 +3393,7 @@ dependencies = [
  "ferryx-browser-import",
  "ferryx-calendar",
  "ferryx-core",
+ "ferryx-foundation",
  "ferryx-hub",
  "ferryx-mail",
  "ferryx-ptykeeper",
@@ -3573,6 +3574,26 @@ name = "ferryx-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "ferryx-foundation"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek 2.2.0",
+ "ferryx-attach-core",
+ "libc",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 
 #[cfg(target_os = "macos")]
-pub(crate) fn subscribe(pid: i32) -> io::Result<Option<OwnedFd>> {
+pub fn subscribe(pid: i32) -> io::Result<Option<OwnedFd>> {
     let raw = unsafe { libc::kqueue() };
     if raw < 0 {
         return Err(io::Error::last_os_error());
@@ -44,7 +44,7 @@ fn pidfd_unobservable(errno: i32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn subscribe(pid: i32) -> io::Result<Option<OwnedFd>> {
+pub fn subscribe(pid: i32) -> io::Result<Option<OwnedFd>> {
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
     if raw < 0 {
         let error = io::Error::last_os_error();
@@ -57,7 +57,7 @@ pub(crate) fn subscribe(pid: i32) -> io::Result<Option<OwnedFd>> {
 }
 
 /// What registering an exit observation found.
-pub(crate) enum ExitObservation {
+pub enum ExitObservation {
     Watch(ExitWatch),
     /// Darwin refuses a watch on a process that is already exiting (`ESRCH`).
     Exited,
@@ -67,12 +67,12 @@ pub(crate) enum ExitObservation {
 
 /// A registered exit observation. Once the process has exited every `exited()` returns at once.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) struct ExitWatch(tokio::io::unix::AsyncFd<OwnedFd>);
+pub struct ExitWatch(tokio::io::unix::AsyncFd<OwnedFd>);
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl ExitWatch {
     /// The caller guarantees `pid` cannot be reused meanwhile (an unreaped child). Needs a runtime.
-    pub(crate) fn observe(pid: u32) -> io::Result<ExitObservation> {
+    pub fn observe(pid: u32) -> io::Result<ExitObservation> {
         let Some(fd) = subscribe(pid as i32)? else {
             // A pidfd works on a zombie, so on Linux `None` can only mean no pidfd support.
             return Ok(if cfg!(target_os = "macos") {
@@ -86,7 +86,7 @@ impl ExitWatch {
     }
 
     /// Readiness is never cleared, so later callers return at once.
-    pub(crate) async fn exited(&self) -> io::Result<()> {
+    pub async fn exited(&self) -> io::Result<()> {
         self.0.readable().await.map(|_| ())
     }
 }
@@ -132,7 +132,7 @@ mod windows {
         signal.notify.notify_waiters();
     }
 
-    pub(crate) struct ExitWatch {
+    pub struct ExitWatch {
         signal: Arc<Signal>,
         wait: HANDLE,
         process: HANDLE,
@@ -144,7 +144,7 @@ mod windows {
 
     impl ExitWatch {
         /// The caller holds the child's own handle, so the PID cannot name another process.
-        pub(crate) fn observe(pid: u32) -> io::Result<ExitObservation> {
+        pub fn observe(pid: u32) -> io::Result<ExitObservation> {
             let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
             if process.is_null() {
                 return Err(io::Error::last_os_error());
@@ -176,7 +176,7 @@ mod windows {
             }))
         }
 
-        pub(crate) async fn exited(&self) -> io::Result<()> {
+        pub async fn exited(&self) -> io::Result<()> {
             loop {
                 let notified = self.signal.notify.notified();
                 tokio::pin!(notified);
@@ -201,19 +201,19 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::ExitWatch;
+pub use windows::ExitWatch;
 
 /// No exit event on this platform; every observation is `Unsupported`.
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-pub(crate) struct ExitWatch(std::convert::Infallible);
+pub struct ExitWatch(std::convert::Infallible);
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 impl ExitWatch {
-    pub(crate) fn observe(_pid: u32) -> io::Result<ExitObservation> {
+    pub fn observe(_pid: u32) -> io::Result<ExitObservation> {
         Ok(ExitObservation::Unsupported)
     }
 
-    pub(crate) async fn exited(&self) -> io::Result<()> {
+    pub async fn exited(&self) -> io::Result<()> {
         match self.0 {}
     }
 }

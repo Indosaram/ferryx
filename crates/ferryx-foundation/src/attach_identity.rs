@@ -9,7 +9,7 @@ pub use ferryx_attach_core::identity::{
     generate_attach_identity, parse_attach_identity, serialize_attach_identity, AttachIdentity,
 };
 
-use super::auth::{canonical_remote_dir, write_private_json};
+use crate::remote_paths::{canonical_remote_dir, write_private_json};
 
 pub fn load_or_generate_attach_identity(base_dir: &Path) -> Result<AttachIdentity, String> {
     let _guard = AttachLock::acquire(base_dir)?;

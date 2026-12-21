@@ -88,7 +88,7 @@ desktop = [
 # Task 3 private QA barrier channel for the pane-liveness diagnostic
 # classifier headless harness. Compile-time gated; never enabled in release
 # builds. No code outside #[cfg(feature = "local-split-qa")] is reachable.
-local-split-qa = []
+local-split-qa = ["ferryx-foundation/local-split-qa"]
 # Gates the relay/account server binaries (`ferryx-relay`, `ferryx-account`). Off by default so
 # tauri-cli, which skips bins whose required features are off, keeps them out of the desktop
 # bundle. Build them with `--no-default-features --features server`.
@@ -139,6 +139,7 @@ qa-scripted-presence = ["vault-scripted-presence"]
 
 [dependencies]
 ferryx-core = { path = "../crates/ferryx-core" }
+ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-hub = { path = "../crates/ferryx-hub" }
 # Portable Noise IK attach transport shared with the mobile companion (mobile/src-tauri).
 ferryx-attach-core = { path = "../crates/ferryx-attach-core" }
@@ -504,5 +505,8 @@ debug = 0
 # in backtraces and the debugger's stepping, and drop the type and local-variable info that
 # makes up most of that size. `test` inherits this from `dev`.
 [profile.dev.package.ferryx]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-foundation]
 debug = "line-tables-only"
 

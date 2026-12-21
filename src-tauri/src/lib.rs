@@ -43,7 +43,7 @@ pub mod rd_host;
 pub mod remote;
 #[cfg(test)]
 mod rollout_tests;
-pub mod scoped_contracts;
+pub use ferryx_foundation::scoped_contracts;
 pub mod session;
 #[cfg(all(feature = "desktop", any(target_os = "macos", test)))]
 mod shortcut_dispatch;
@@ -59,7 +59,7 @@ pub(crate) mod test_support;
 pub mod theme;
 #[cfg(feature = "desktop")]
 pub mod tray;
-pub mod util;
+pub use ferryx_foundation::util;
 pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod watchdog;
@@ -89,7 +89,7 @@ use tauri::{Emitter, Manager};
 #[cfg(feature = "desktop")]
 use worktree::WorkspaceRegistry;
 
-pub mod fd_limit;
+pub use ferryx_foundation::fd_limit;
 pub use fd_limit::{
     file_descriptor_limit_target, raise_file_descriptor_limit, FILE_DESCRIPTOR_LIMIT_CAP,
 };
