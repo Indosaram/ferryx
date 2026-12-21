@@ -260,13 +260,10 @@ function worktreeSessionsForNode(
   const matched = sessions.filter((entry) => {
     if (!entry.running) return false;
     const entryPath = normalizeRemotePath(entry.cwd ?? null);
-    if (nodePath && entryPath && (entryPath === nodePath || entryPath.startsWith(`${nodePath}/`))) {
-      return true;
+    if (nodePath && entryPath) {
+      return entryPath === nodePath || entryPath.startsWith(`${nodePath}/`);
     }
-    if (entry.workspaceId === node.workspaceId && entry.worktreeSlug === node.worktreeSlug) {
-      return true;
-    }
-    return false;
+    return entry.workspaceId === node.workspaceId && entry.worktreeSlug === node.worktreeSlug;
   });
   const rank = (entry: RemoteSessionInventoryEntry) => {
     if (entry.activityState === "waiting") return 0;
@@ -359,6 +356,14 @@ function TouchWorktreeSection({
   const model = section.model;
   const locked = sidebar.pending !== null;
   const [collapsed, setCollapsed] = useState<string[] | null>(() => readCollapsed(section.machineId));
+  const [expandedSessions, setExpandedSessions] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleExpandedSessions = (nodeKey: string) => {
+    setExpandedSessions((current) => {
+      const next = new Set(current);
+      if (!next.delete(nodeKey)) next.add(nodeKey);
+      return next;
+    });
+  };
   const effectiveModel: SidebarModel | null = model
     ? { ...model, collapsedGroupIds: collapsed ?? model.collapsedGroupIds }
     : null;
@@ -614,59 +619,99 @@ function TouchWorktreeSection({
                               ) : null}
                             </div>
 
-                            {childSessions.length > 0 && sidebar.onSelectSession ? (
-                              <div className="ml-4 mt-0.5 mb-1 flex flex-col gap-0.5 border-l border-chat-border/40 pl-2">
-                                {childSessions.map((session, sIdx) => {
-                                  const logo = resolveAgentLogo(session.agentType);
-                                  const monochrome = isMonochromeAgentLogo(session.agentType);
-                                  const sessionStatus =
-                                    session.activityState === "working"
-                                      ? { text: "Working", tone: "text-status-working" }
-                                      : session.activityState === "waiting"
-                                        ? { text: "Waiting", tone: "text-status-warning" }
-                                        : null;
-                                  return (
+                            {childSessions.length > 0 && sidebar.onSelectSession ? (() => {
+                              const isExpanded = expandedSessions.has(node.key);
+                              const agentIndices: number[] = [];
+                              const shellIndices: number[] = [];
+                              childSessions.forEach((entry, idx) => {
+                                if (entry.agentType && entry.agentType.trim()) agentIndices.push(idx);
+                                else shellIndices.push(idx);
+                              });
+                              const visibleIndices = isExpanded
+                                ? childSessions.map((_, idx) => idx)
+                                : agentIndices.slice(0, 3);
+                              const hiddenCount = childSessions.length - visibleIndices.length;
+                              const hiddenOnlyShells = !isExpanded && agentIndices.length <= 3 && shellIndices.length > 0;
+                              return (
+                                <div className="ml-4 mt-0.5 mb-1 flex flex-col gap-0.5 border-l border-chat-border/40 pl-2">
+                                  {visibleIndices.map((sIdx) => {
+                                    const session = childSessions[sIdx]!;
+                                    const logo = resolveAgentLogo(session.agentType);
+                                    const monochrome = isMonochromeAgentLogo(session.agentType);
+                                    const sessionStatus =
+                                      session.activityState === "working"
+                                        ? { text: "Working", tone: "text-status-working" }
+                                        : session.activityState === "waiting"
+                                          ? { text: "Waiting", tone: "text-status-warning" }
+                                          : null;
+                                    return (
+                                      <button
+                                        key={session.sessionId}
+                                        type="button"
+                                        data-testid="remote-sidebar-session-row"
+                                        data-session-id={session.sessionId}
+                                        disabled={disabled}
+                                        onClick={() => {
+                                          if (disabled) return;
+                                          sidebar.onSelectSession?.({
+                                            machineId: section.machineId,
+                                            project,
+                                            node,
+                                            session,
+                                          });
+                                        }}
+                                        className="flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground active:bg-chat-row-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                      >
+                                        {logo ? (
+                                          <img
+                                            src={logo}
+                                            alt=""
+                                            data-agent-type={session.agentType ?? undefined}
+                                            className={cn(
+                                              "size-3.5 shrink-0",
+                                              monochrome && "agent-tab-logo--monochrome opacity-80",
+                                            )}
+                                          />
+                                        ) : (
+                                          <Terminal aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
+                                        )}
+                                        <span className="min-w-0 flex-1 truncate">{childLabels[sIdx]}</span>
+                                        {sessionStatus ? (
+                                          <span className={cn("shrink-0 text-[11px] font-medium", sessionStatus.tone)}>
+                                            {sessionStatus.text}
+                                          </span>
+                                        ) : null}
+                                      </button>
+                                    );
+                                  })}
+                                  {hiddenCount > 0 || (isExpanded && (agentIndices.length > 3 || shellIndices.length > 0)) ? (
                                     <button
-                                      key={session.sessionId}
                                       type="button"
-                                      data-testid="remote-sidebar-session-row"
-                                      data-session-id={session.sessionId}
-                                      disabled={disabled}
-                                      onClick={() => {
-                                        if (disabled) return;
-                                        sidebar.onSelectSession?.({
-                                          machineId: section.machineId,
-                                          project,
-                                          node,
-                                          session,
-                                        });
-                                      }}
-                                      className="flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground active:bg-chat-row-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                      data-testid="remote-sidebar-sessions-expand"
+                                      aria-expanded={isExpanded}
+                                      onClick={() => toggleExpandedSessions(node.key)}
+                                      className="flex min-h-8 w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-xs text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                                     >
-                                      {logo ? (
-                                        <img
-                                          src={logo}
-                                          alt=""
-                                          data-agent-type={session.agentType ?? undefined}
-                                          className={cn(
-                                            "size-3.5 shrink-0",
-                                            monochrome && "agent-tab-logo--monochrome opacity-80",
-                                          )}
-                                        />
+                                      {isExpanded ? (
+                                        <>
+                                          <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
+                                          <span>Show less</span>
+                                        </>
                                       ) : (
-                                        <Terminal aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
+                                        <>
+                                          <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
+                                          <span>
+                                            {hiddenOnlyShells
+                                              ? `${hiddenCount} ${hiddenCount === 1 ? "terminal" : "terminals"}`
+                                              : `Show ${hiddenCount} more ${hiddenCount === 1 ? "session" : "sessions"}`}
+                                          </span>
+                                        </>
                                       )}
-                                      <span className="min-w-0 flex-1 truncate">{childLabels[sIdx]}</span>
-                                      {sessionStatus ? (
-                                        <span className={cn("shrink-0 text-[11px] font-medium", sessionStatus.tone)}>
-                                          {sessionStatus.text}
-                                        </span>
-                                      ) : null}
                                     </button>
-                                  );
-                                })}
-                              </div>
-                            ) : null}
+                                  ) : null}
+                                </div>
+                              );
+                            })() : null}
                           </div>
                         );
                       })

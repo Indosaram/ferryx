@@ -251,7 +251,7 @@ describe("remote sidebar on a phone", () => {
           workspaceId: "ws-ferryx",
           worktreeSlug: "main",
           worktreeLabel: "main",
-          cwd: "/repo/ferryx",
+          cwd: "/fixture/ws-ferryx/main",
           sessionId: "sess-claude-1",
           daemonEpoch: "epoch-1",
           title: "Refactor mobile UI",
