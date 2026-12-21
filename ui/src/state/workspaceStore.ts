@@ -4942,6 +4942,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       };
     case "SET_WORKTREES": {
       const validWorktreePaths = new Set(action.worktrees.map((worktree) => canonicalWorktreeKey(worktree.path)));
+      // One spelling per worktree: a path kept because it names a listed worktree in another
+      // spelling (a Windows \\?\ verbatim root next to a plain C:\ one) takes the listing's
+      // spelling, so every exact lookup of the active row (the terminal view among them) finds it.
+      const listedSpelling = new Map(action.worktrees.map((worktree) => [canonicalWorktreeKey(worktree.path), worktree.path]));
+      const listedPath = (path: string): string => listedSpelling.get(canonicalWorktreeKey(path)) ?? path;
       const retainedSessionIds = new Set(action.retainedSessionIds ?? []);
       const isRetained = (session: TerminalSession | undefined): boolean =>
         Boolean(session && retainedSessionIds.has(session.backendSessionId ?? session.id));
@@ -4978,9 +4983,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             cleanedLayout = layoutReducer(cleanedLayout, { type: "CLOSE_TAB", tabId: tab.id });
           }
         }
-        worktreeLayouts[path] = cleanedLayout;
+        const key = listedPath(path);
+        if (!worktreeLayouts[key]) worktreeLayouts[key] = cleanedLayout;
       }
-      let activeWorktreePath = state.activeWorktreePath;
+      let activeWorktreePath = state.activeWorktreePath ? listedPath(state.activeWorktreePath) : state.activeWorktreePath;
       if (!activeWorktreePath || !validWorktreePaths.has(canonicalWorktreeKey(activeWorktreePath))) {
         // The active row left the listing while its PTYs kept running, so its tabs are still on
         // screen. Moving the active row somewhere else while leaving those tabs visible desyncs the
@@ -5001,7 +5007,9 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         Object.entries(state.unreadTabIds).filter(([tabId]) => allTabs.some((tab) => tab.id === tabId)),
       );
       const unreadWorktreePaths = Object.fromEntries(
-        Object.entries(state.unreadWorktreePaths).filter(([path]) => validWorktreePaths.has(canonicalWorktreeKey(path))),
+        Object.entries(state.unreadWorktreePaths)
+          .filter(([path]) => validWorktreePaths.has(canonicalWorktreeKey(path)))
+          .map(([path, unread]) => [listedPath(path), unread]),
       );
       return {
         ...state,
