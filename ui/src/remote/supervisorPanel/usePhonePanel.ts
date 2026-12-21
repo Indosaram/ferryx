@@ -11,6 +11,7 @@ import { parseTranscriptPage, type TranscriptPageLoader } from "../../lib/superv
 import { useTranscript, type TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import { isResyncBoundaryFrame, isSupervisorChangedFrame, type SupervisorFetch } from "../remoteSupervisor";
+import { isHostUnknownError, userFacingError } from "../userFacingError";
 import { applyPanelEvent, parsePanelFrame } from "./panelModel";
 
 export type { PanelActionResult };
@@ -59,7 +60,8 @@ export async function fetchPanel(fetchLike: SupervisorFetch): Promise<PanelState
   let res;
   try {
     res = await fetchLike("/api/v1/supervisor/panel");
-  } catch {
+  } catch (err) {
+    if (isHostUnknownError(err)) return { kind: "error", message: userFacingError({ code: "HOST_UNKNOWN" }) };
     return { kind: "error", message: "This computer is not reachable right now." };
   }
   if (res.status === 404) return { kind: "unsupported" };

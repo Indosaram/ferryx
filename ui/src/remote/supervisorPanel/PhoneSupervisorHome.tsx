@@ -61,6 +61,13 @@ import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
 import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
 import type { SupervisorNotice } from "./leaseFeed";
 import type { PanelState } from "./usePhonePanel";
+import { isHostUnknownError, userFacingError } from "../userFacingError";
+
+/** The panel's error sentence; a computer the relay no longer knows never shows the relay's text. */
+export function panelErrorText(state: PanelState): string {
+  if (state.kind !== "error") return "The supervisor is not available on your computer yet.";
+  return isHostUnknownError(state) ? userFacingError(state) : state.message;
+}
 
 export type PhoneSupervisorHomeProps = {
   readonly state: PanelState;
@@ -145,8 +152,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     const snap = state.kind === "ready" ? state.snapshot : null;
     const keys: string[] = (props.notices ?? []).map((item) => item.key);
     if (state.kind === "error" || (state.kind !== "loading" && !snap)) {
-      const msg = state.kind === "error" ? state.message : "The supervisor is not available on your computer yet.";
-      keys.push("panel-error:" + msg);
+      keys.push("panel-error:" + panelErrorText(state));
     }
     if (snap && !props.suppressSetupCard) keys.push("setup");
     if (snap) keys.push("paused");
@@ -467,7 +473,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           className="flex flex-col gap-3 rounded-xl bg-status-warning-container px-4 py-3 text-sm text-status-warning-on"
         >
           <p>
-            {state.kind === "error" ? state.message : "The supervisor is not available on your computer yet."} You can also
+            {panelErrorText(state)} You can also
             pull down to refresh.
           </p>
           <button
@@ -816,7 +822,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       "inline-flex min-h-11 items-center justify-center gap-2 self-start rounded-lg bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50";
     const notices: ChatFeedEntry[] = (props.notices ?? []).map((item) => notice(item.key, item.body, item.tone));
     if (state.kind === "error" || (state.kind !== "loading" && !view)) {
-      const message = state.kind === "error" ? state.message : "The supervisor is not available on your computer yet.";
+      const message = panelErrorText(state);
       notices.push(
         notice(
           "panel-error:" + message,

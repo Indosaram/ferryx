@@ -1474,7 +1474,7 @@ describe("RemoteBrowser component", () => {
 
       expect(screen.getByTestId("remote-browser-refusal-banner")).toBeDefined();
       expect(screen.getByTestId("remote-browser-refusal-code").textContent).toBe("UNSUPPORTED");
-      expect(screen.getByTestId("remote-browser-refusal-reason").textContent).toBe(rejection.message);
+      expect(screen.getByTestId("remote-browser-refusal-reason").textContent).toBe("That computer's Ferryx version doesn't support this yet. Update Ferryx on it.");
       expect(screen.queryByTestId("remote-browser-refusal-remediation")).toBeNull();
     });
   });
@@ -2101,9 +2101,9 @@ describe("RemoteBrowser component", () => {
       // Readiness deadline fires and tears down socket
       expect(ws.readyState).toBe(MockWebSocket.CLOSED);
       expect(screen.getByText("Something went wrong. Try again.")).toBeDefined();
-      expect(screen.getByTestId("remote-browser-closed-reason").textContent).toMatch(/Readiness deadline expired/i);
-      expect(screen.getByTestId("remote-browser-closed-reason").closest("details")).not.toHaveAttribute("open");
-      // The closed overlay is the only copy: no second line sits under its Details toggle.
+      // The transport's own text stays in diagnostics, never on screen.
+      expect(screen.queryByText(/Readiness deadline expired/i)).toBeNull();
+      // The closed overlay is the only copy: no second line sits under it.
       expect(screen.queryByText("The browser disconnected")).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -2178,8 +2178,7 @@ describe("RemoteBrowser component", () => {
       // ACK sweeper fires, tearing down stalled client
       expect(ws.readyState).toBe(MockWebSocket.CLOSED);
       expect(screen.getByText("Something went wrong. Try again.")).toBeDefined();
-      expect(screen.getByTestId("remote-browser-closed-reason").textContent).toMatch(/ACK deadline expired/i);
-      expect(screen.getByTestId("remote-browser-closed-reason").closest("details")).not.toHaveAttribute("open");
+      expect(screen.queryByText(/ACK deadline expired/i)).toBeNull();
     } finally {
       vi.useRealTimers();
     }

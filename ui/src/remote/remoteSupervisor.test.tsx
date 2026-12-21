@@ -217,6 +217,24 @@ describe("remote supervisor client", () => {
     expect(result).toMatchObject({ kind: "error", code: "OFFLINE", status: null });
   });
 
+  it("reads a computer the relay no longer knows as HOST_UNKNOWN, keeping no raw text", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const results = [
+        await fetchSupervisorSnapshot(() => Promise.reject(new Error("HTTP 400: unknown host"))),
+        await setRemoteLanePaused(() => Promise.resolve({ status: 400, body: "unknown host: foo" }), "ledger", true),
+      ];
+      for (const result of results) {
+        expect(result).toMatchObject({ kind: "error", code: "HOST_UNKNOWN" });
+        const message = result.kind === "error" ? result.message : "";
+        expect(message).toBe("This computer is no longer connected to your account.");
+      }
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("posts the pause body and returns the server's answer", async () => {
     const fetchLike = vi.fn<SupervisorFetch>(() => Promise.resolve(json(200, { laneKey: "ledger", paused: true, changed: true })));
     await expect(setRemoteLanePaused(fetchLike, "ledger", true)).resolves.toEqual({ kind: "ok", laneKey: "ledger", paused: true, changed: true });
