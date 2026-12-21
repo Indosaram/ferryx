@@ -1,0 +1,1 @@
+crates/ferryx-foundation/Cargo.toml
