@@ -1533,9 +1533,7 @@ async fn run_host_probe(spec: ProbeSpec) -> ProbeRaw {
             match stdout.read(&mut chunk).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    let room = stdout_limit
-                        .saturating_add(1)
-                        .saturating_sub(buf.len());
+                    let room = stdout_limit.saturating_add(1).saturating_sub(buf.len());
                     if room == 0 {
                         return ProbeRaw::Oversized;
                     }
@@ -2633,14 +2631,8 @@ mod tests {
         assert!(!launch_maps_to_verified_cli("maho", Some("wrapper-script")));
         assert!(!launch_maps_to_verified_cli("pi", None));
 
-        assert_eq!(
-            probed_kind("maho"),
-            Some(ReferenceNativeHistoryKind::Omo)
-        );
-        assert_eq!(
-            probed_kind("omo"),
-            Some(ReferenceNativeHistoryKind::Omo)
-        );
+        assert_eq!(probed_kind("maho"), Some(ReferenceNativeHistoryKind::Omo));
+        assert_eq!(probed_kind("omo"), Some(ReferenceNativeHistoryKind::Omo));
         assert_eq!(
             probed_kind("opencode"),
             Some(ReferenceNativeHistoryKind::Opencode)
@@ -2776,7 +2768,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maho_composer_host_loads_over_256kib_table_cuts_per_choice_efforts_and_refuses_past_table_cap() {
+    async fn maho_composer_host_loads_over_256kib_table_cuts_per_choice_efforts_and_refuses_past_table_cap(
+    ) {
         let mut large_maho = String::from(
             "provider                    model                                                           context  max-out  thinking  images\n",
         );
@@ -2830,7 +2823,9 @@ mod tests {
                     c.efforts = eff.clone();
                 }
             }
-            serde_json::to_vec(&inflated).expect("serialize inflated").len()
+            serde_json::to_vec(&inflated)
+                .expect("serialize inflated")
+                .len()
         };
         assert!(
             serialized.len() + 100_000 < with_efforts_len,
@@ -2841,7 +2836,9 @@ mod tests {
 
         let oversized_host = scripted_host();
         let oversized_probe = ScriptProbe {
-            raw: Mutex::new(ProbeRaw::Stdout("x".repeat(TABLE_DISCOVERY_STDOUT_LIMIT + 1))),
+            raw: Mutex::new(ProbeRaw::Stdout(
+                "x".repeat(TABLE_DISCOVERY_STDOUT_LIMIT + 1),
+            )),
             calls: AtomicUsize::new(0),
         };
         let refused = oversized_host
