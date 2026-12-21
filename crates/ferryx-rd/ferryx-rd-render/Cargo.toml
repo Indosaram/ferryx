@@ -7,12 +7,27 @@ rust-version.workspace = true
 
 [features]
 default = ["cpal-output"]
-cpal-output = ["dep:cpal"]
+cpal-output = [
+    "dep:cpal",
+    "dep:rtrb",
+    "dep:rubato",
+    "dep:block2",
+    "dep:objc2",
+    "dep:objc2-av-foundation",
+]
 
 [dependencies]
 cpal = { workspace = true, optional = true }
+rtrb = { version = "0.4", optional = true }
+rubato = { version = "0.16", default-features = false, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
+
+# Microphone permission preflight (AVCaptureDevice authorization).
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"], optional = true }
 
 [[example]]
 name = "audio_output_smoke"
