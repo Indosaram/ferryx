@@ -5047,9 +5047,10 @@ mod tests {
             serde_json::json!({"type":"supervisorSettings"}),
             "an absent switch is omitted on the wire"
         );
-        assert!(
-            !DaemonRequest::SupervisorSnapshot { supervisor_id: None }.is_owner_supervisor_control()
-        );
+        assert!(!DaemonRequest::SupervisorSnapshot {
+            supervisor_id: None
+        }
+        .is_owner_supervisor_control());
 
         let start: DaemonRequest =
             serde_json::from_value(serde_json::json!({"type":"supervisorHubStart"})).unwrap();

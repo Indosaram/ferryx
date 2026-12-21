@@ -323,9 +323,8 @@ fn path_in_for(data_dir: &Path, bot: &ferryx_hub::supervisor_home::SupervisorId)
 pub(crate) fn daemon_outbox_for(
     bot: &ferryx_hub::supervisor_home::SupervisorId,
 ) -> Option<&'static Outbox> {
-    static OUTBOXES: std::sync::Mutex<
-        Option<std::collections::HashMap<String, &'static Outbox>>,
-    > = std::sync::Mutex::new(None);
+    static OUTBOXES: std::sync::Mutex<Option<std::collections::HashMap<String, &'static Outbox>>> =
+        std::sync::Mutex::new(None);
     let mut guard = OUTBOXES.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(std::collections::HashMap::new);
     if let Some(existing) = map.get(bot.as_str()) {
@@ -365,7 +364,10 @@ pub(crate) fn daemon_outbox_for(
         };
         let outbox: &'static Outbox = Box::leak(Box::new(Outbox::at(
             std::env::temp_dir()
-                .join(format!("ferryx-chat-outbox-{}", uuid::Uuid::new_v4().simple()))
+                .join(format!(
+                    "ferryx-chat-outbox-{}",
+                    uuid::Uuid::new_v4().simple()
+                ))
                 .join(suffix),
         )));
         map.insert(bot.as_str().to_owned(), outbox);
@@ -545,7 +547,9 @@ pub(crate) async fn drain(
 /// dropped daemon's gateway alive; it ends once the gateway is gone.
 pub(crate) fn spawn_driver(gateway: Weak<RemoteGatewayState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let Some(default_outbox) = daemon_outbox_for(&ferryx_hub::supervisor_home::SupervisorId::default()) else {
+        let Some(default_outbox) =
+            daemon_outbox_for(&ferryx_hub::supervisor_home::SupervisorId::default())
+        else {
             tracing::warn!("no data directory: queued supervisor chat sends cannot be kept");
             return;
         };
@@ -553,9 +557,7 @@ pub(crate) fn spawn_driver(gateway: Weak<RemoteGatewayState>) -> tokio::task::Jo
             let Some(state) = gateway.upgrade() else {
                 return;
             };
-            let active_outbox = super::hosted_state()
-                .bot()
-                .and_then(daemon_outbox_for);
+            let active_outbox = super::hosted_state().bot().and_then(daemon_outbox_for);
             if let Some(outbox) = active_outbox {
                 let events = |event: ChatEvent| super::chat_events::publish(&state, &event);
                 let machine_id = super::lease_machine_id().await;

@@ -1360,7 +1360,9 @@ async fn a_supervisor_mutation_from_inside_a_worker_pane_is_forbidden() {
             supervisor_id: None,
         },
         DaemonRequest::AgentControlEnableOwner,
-        DaemonRequest::SupervisorHubStart { supervisor_id: None },
+        DaemonRequest::SupervisorHubStart {
+            supervisor_id: None,
+        },
     ] {
         match unix_exchange(&server, request.clone()).await {
             DaemonResponse::Error { code, message, .. } => {
@@ -1390,7 +1392,13 @@ async fn a_supervisor_mutation_from_inside_a_worker_pane_is_forbidden() {
         );
     }
     assert!(matches!(
-        unix_exchange(&server, DaemonRequest::SupervisorSnapshot { supervisor_id: None }).await,
+        unix_exchange(
+            &server,
+            DaemonRequest::SupervisorSnapshot {
+                supervisor_id: None
+            }
+        )
+        .await,
         DaemonResponse::SupervisorSnapshotOk { .. }
     ));
     // The read-only dispatch status is not an owner decision: never FORBIDDEN from a pane.
@@ -1511,7 +1519,9 @@ async fn a_supervisor_mutation_from_an_unidentified_peer_is_forbidden() {
         mcp_submit(),
         setup_run(),
         setup_adopt_all(),
-        DaemonRequest::SupervisorHubStart { supervisor_id: None },
+        DaemonRequest::SupervisorHubStart {
+            supervisor_id: None,
+        },
     ] {
         match data_exchange(&server, request.clone()).await {
             DaemonResponse::Error { code, .. } => {
@@ -1831,7 +1841,10 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
     ] {
         match unix_exchange(&server, req).await {
             DaemonResponse::Error { code, details, .. } => {
-                assert_eq!(code.as_deref(), Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED));
+                assert_eq!(
+                    code.as_deref(),
+                    Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED)
+                );
                 let details = details.expect("holder details preserved");
                 assert_eq!(details["status"], 409);
                 assert_eq!(details["holderMachineId"], "mach-ops");
@@ -1851,14 +1864,23 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
     .await
     {
         DaemonResponse::Error { code, .. } => {
-            assert_eq!(code.as_deref(), Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED));
+            assert_eq!(
+                code.as_deref(),
+                Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED)
+            );
         }
         other => panic!("expected SUPERVISOR_NOT_HOSTED for explicit default, got {other:?}"),
     }
 
     // Omitted supervisorId on local daemon targets the hosted bot ("work") and succeeds.
     assert!(matches!(
-        unix_exchange(&server, DaemonRequest::SupervisorSnapshot { supervisor_id: None }).await,
+        unix_exchange(
+            &server,
+            DaemonRequest::SupervisorSnapshot {
+                supervisor_id: None
+            }
+        )
+        .await,
         DaemonResponse::SupervisorSnapshotOk { .. }
     ));
 

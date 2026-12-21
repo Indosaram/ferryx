@@ -234,12 +234,16 @@ pub(crate) async fn http_create_thread(
     bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    let (bot_id, op) = parse_bot_and_body::<CreateThreadInput>(
-        bot,
-        body,
-        "the body must be a thread to create",
-    );
-    respond(&state, &headers, true, bot_id, op.map(|input| ChatOp::CreateThread { input })).await
+    let (bot_id, op) =
+        parse_bot_and_body::<CreateThreadInput>(bot, body, "the body must be a thread to create");
+    respond(
+        &state,
+        &headers,
+        true,
+        bot_id,
+        op.map(|input| ChatOp::CreateThread { input }),
+    )
+    .await
 }
 
 /// `GET /api/v1/supervisor/chat/threads/{id}`.
@@ -331,11 +335,8 @@ pub(crate) async fn http_send_turn(
     bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    let (bot_id, parsed) = parse_bot_and_body::<SendTurnInput>(
-        bot,
-        body,
-        "the body must be {prompt, requestId, ...}",
-    );
+    let (bot_id, parsed) =
+        parse_bot_and_body::<SendTurnInput>(bot, body, "the body must be {prompt, requestId, ...}");
     let op = match parsed {
         Ok(input)
             if input
@@ -362,7 +363,14 @@ pub(crate) async fn http_list_harnesses(
         Ok(Query(q)) => Ok(q.supervisor_id),
         Err(_) => Err(()),
     };
-    respond(&state, &headers, false, bot_id, Ok(ChatOp::ListHarnesses {})).await
+    respond(
+        &state,
+        &headers,
+        false,
+        bot_id,
+        Ok(ChatOp::ListHarnesses {}),
+    )
+    .await
 }
 
 /// `GET /api/v1/supervisor/harnesses/discover`: the harness CLIs found on the holder.
@@ -375,7 +383,14 @@ pub(crate) async fn http_discover_harnesses(
         Ok(Query(q)) => Ok(q.supervisor_id),
         Err(_) => Err(()),
     };
-    respond(&state, &headers, false, bot_id, Ok(ChatOp::DiscoverHarnesses {})).await
+    respond(
+        &state,
+        &headers,
+        false,
+        bot_id,
+        Ok(ChatOp::DiscoverHarnesses {}),
+    )
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -432,12 +447,16 @@ pub(crate) async fn http_put_memory(
     bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    let (bot_id, op) = parse_bot_and_body::<PutMemoryInput>(
-        bot,
-        body,
-        "the body must be {scope, content, ...}",
-    );
-    respond(&state, &headers, true, bot_id, op.map(|input| ChatOp::PutMemory { input })).await
+    let (bot_id, op) =
+        parse_bot_and_body::<PutMemoryInput>(bot, body, "the body must be {scope, content, ...}");
+    respond(
+        &state,
+        &headers,
+        true,
+        bot_id,
+        op.map(|input| ChatOp::PutMemory { input }),
+    )
+    .await
 }
 
 /// `DELETE /api/v1/supervisor/memories/{id}`.

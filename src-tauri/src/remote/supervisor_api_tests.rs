@@ -2182,11 +2182,11 @@ async fn snapshot_refusal_re_resolves_holder_and_succeeds_via_peer_read() {
     assert_eq!(refusal["error"]["details"]["holderMachineId"], "mach-stale");
 
     // Client notes refusal so next lookup resolves the real holder of `default`.
-    assert!(crate::hub_runtime::HOLDER_LOOKUP.note_refusal(
-        &default_bot,
-        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
-    ));
-    assert!(crate::hub_runtime::HOLDER_LOOKUP.cached(&default_bot).is_none());
+    assert!(crate::hub_runtime::HOLDER_LOOKUP
+        .note_refusal(&default_bot, crate::hub_runtime::SUPERVISOR_NOT_HOSTED));
+    assert!(crate::hub_runtime::HOLDER_LOOKUP
+        .cached(&default_bot)
+        .is_none());
     crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
         &default_bot,
         Some(crate::remote::protocol::SupervisorBotHolder {
@@ -2199,9 +2199,9 @@ async fn snapshot_refusal_re_resolves_holder_and_succeeds_via_peer_read() {
     work_gateway.stop().await;
 
     // Now talk to the machine hosting `default` via the existing peer/read route.
-    crate::hub_runtime::set_hosted_state_for_test(Some(
-        crate::hub_runtime::HostedBot::Bot(default_bot.clone()),
-    ));
+    crate::hub_runtime::set_hosted_state_for_test(Some(crate::hub_runtime::HostedBot::Bot(
+        default_bot.clone(),
+    )));
     let def_gateway = Gateway::start().await;
     let peer_token = def_gateway.machine_peer_token("mach-work");
     let (status, _, snap) = def_gateway

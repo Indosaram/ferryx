@@ -4838,11 +4838,9 @@ pub(super) fn validate_http_query(path: &str, query: Option<&str>) -> Result<(),
             "limit",
             "supervisorId",
         ],
-        ["supervisor", "chat", "threads", _, "events"] => &[
-            "sinceRevision",
-            "limit",
-            "supervisorId",
-        ],
+        ["supervisor", "chat", "threads", _, "events"] => {
+            &["sinceRevision", "limit", "supervisorId"]
+        }
         ["supervisor", "runtime-stamps"] => &["threadId", "limit", "supervisorId"],
         ["supervisor", "memories"] => &[
             "scope",

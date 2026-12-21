@@ -626,7 +626,10 @@ where
 
     // End the running generation and stop only hub tasks; HUB_TASKS (control.sock) and all
     // PTY sessions remain untouched.
-    let previous_lease = LEASE_HANDLE.write().unwrap_or_else(|e| e.into_inner()).take();
+    let previous_lease = LEASE_HANDLE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     if let Some(handle) = previous_lease {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle.release()).await;
     }
@@ -665,8 +668,7 @@ where
         Some(bot) => {
             set_hosted_state(HostedBot::Bot(bot.clone()));
             let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(home, &bot);
-            let config =
-                HubConfig::load_for(&bot_home, &bot).map_err(|error| error.to_string())?;
+            let config = HubConfig::load_for(&bot_home, &bot).map_err(|error| error.to_string())?;
             slot_set(
                 &HUB_INPUTS,
                 Some(HubInputs {
@@ -719,7 +721,10 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
             }),
         );
         serve_control();
-        tracing::info!(?hosted, "ferryx hub stayed parked: no hosted supervisor bot");
+        tracing::info!(
+            ?hosted,
+            "ferryx hub stayed parked: no hosted supervisor bot"
+        );
         return Ok(());
     };
     let config = load_hub_config_for(&active_bot)?;

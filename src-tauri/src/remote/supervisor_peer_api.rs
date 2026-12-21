@@ -241,8 +241,8 @@ pub(crate) async fn http_peer_converse(
         Ok(admitted) => admitted,
         Err(response) => return response,
     };
-    let Some(Ok(input)) =
-        parsed_value.map(serde_json::from_value::<ferryx_hub::supervisor::transcript::ConverseInput>)
+    let Some(Ok(input)) = parsed_value
+        .map(serde_json::from_value::<ferryx_hub::supervisor::transcript::ConverseInput>)
     else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,

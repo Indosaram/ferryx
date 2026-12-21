@@ -570,7 +570,9 @@ mod paired_host_compatibility_tests {
                                 DaemonRequest::Handshake { .. } => {
                                     let mut caps = vec![HANDSHAKE_FULL_CAPABILITIES_V1];
                                     if has_bots_cap {
-                                        caps.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                                        caps.push(
+                                            crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY,
+                                        );
                                     }
                                     let resp = json!({
                                         "type": "handshakeOk",
@@ -9639,7 +9641,9 @@ mod tests {
         };
         assert_eq!(request_timeout(&show), std::time::Duration::from_secs(15));
         assert_eq!(
-            request_timeout(&DaemonRequest::SupervisorSnapshot { supervisor_id: None }),
+            request_timeout(&DaemonRequest::SupervisorSnapshot {
+                supervisor_id: None
+            }),
             std::time::Duration::from_secs(15)
         );
         assert_eq!(

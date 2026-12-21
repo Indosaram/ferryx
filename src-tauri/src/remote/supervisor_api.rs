@@ -82,7 +82,10 @@ fn supervisor_id_from_bytes(body: &axum::body::Bytes) -> Result<Option<String>, 
     let mut value: serde_json::Value = serde_json::from_slice(body)
         .map_err(|_| reference_chat_error(ScopeErrorCode::InvalidRequest, "invalid JSON body"))?;
     extract_supervisor_id_opt(&mut value).map_err(|()| {
-        reference_chat_error(ScopeErrorCode::InvalidRequest, "supervisorId must be a string")
+        reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId must be a string",
+        )
     })
 }
 

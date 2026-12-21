@@ -220,9 +220,11 @@ pub(crate) async fn respond(
                 None => undecodable("goalId"),
             },
         ),
-        R::SupervisorActionUndo { id, .. } => (HolderCall::Control(C::Undo { id: *id }), |result| {
-            DaemonResponse::SupervisorControlOk { result }
-        }),
+        R::SupervisorActionUndo { id, .. } => {
+            (HolderCall::Control(C::Undo { id: *id }), |result| {
+                DaemonResponse::SupervisorControlOk { result }
+            })
+        }
         R::SupervisorSetup { request, .. } => (
             HolderCall::Control(C::Setup {
                 request: request.clone(),

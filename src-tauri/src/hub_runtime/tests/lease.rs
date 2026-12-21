@@ -1562,15 +1562,22 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
         Some(root.path().join("config")),
         Some(root.path().join("auth")),
     );
-    let opened = Arc::new(std::sync::Mutex::new(Vec::<Option<std::path::PathBuf>>::new()));
+    let opened = Arc::new(std::sync::Mutex::new(
+        Vec::<Option<std::path::PathBuf>>::new(),
+    ));
     let work = SupervisorId::parse("work").unwrap();
 
     let before_sessions = server.session_router.list_sessions().await;
     let opened_work = Arc::clone(&opened);
-    switch_hosted_bot_in(home.path(), Arc::clone(&server), Some(work.clone()), move |_, cfg| {
-        opened_work.lock().unwrap().push(cfg.database_path);
-        async { Ok(()) }
-    })
+    switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        Some(work.clone()),
+        move |_, cfg| {
+            opened_work.lock().unwrap().push(cfg.database_path);
+            async { Ok(()) }
+        },
+    )
     .await
     .expect("switch to work");
 
@@ -1579,7 +1586,11 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
         load_supervisors_in(home.path()).unwrap().hosted_bot,
         Some(work.clone())
     );
-    let expected_db = home.path().join(".ferryx/hubs").join(work.as_str()).join("hub.sqlite");
+    let expected_db = home
+        .path()
+        .join(".ferryx/hubs")
+        .join(work.as_str())
+        .join("hub.sqlite");
     assert_eq!(
         opened.lock().unwrap().first().and_then(|p| p.as_deref()),
         Some(expected_db.as_path()),

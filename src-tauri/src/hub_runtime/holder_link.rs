@@ -744,8 +744,12 @@ pub(crate) mod tests {
                 Operation::SupervisorObserve { observation } => observation,
                 Operation::SupervisorRequest { envelope } => envelope,
                 Operation::SupervisorRead { request, .. } => serde_json::json!({ "read": request }),
-                Operation::SupervisorConverse { input, .. } => serde_json::json!({ "converse": input }),
-                Operation::SupervisorControl { action, .. } => serde_json::json!({ "control": action }),
+                Operation::SupervisorConverse { input, .. } => {
+                    serde_json::json!({ "converse": input })
+                }
+                Operation::SupervisorControl { action, .. } => {
+                    serde_json::json!({ "control": action })
+                }
                 Operation::LaneLifecycle { operation, body } => {
                     serde_json::json!({ "lifecycle": operation, "body": body })
                 }

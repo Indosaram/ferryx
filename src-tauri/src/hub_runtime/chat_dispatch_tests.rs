@@ -681,7 +681,10 @@ async fn foreign_bot_and_unhosted_chat_are_refused_and_never_queued_in_outbox() 
     assert_eq!(err.code, crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
     assert_eq!(err.status, 409);
     assert_eq!(work_outbox.entries().await.unwrap().len(), before_work);
-    assert_eq!(default_outbox.entries().await.unwrap().len(), before_default);
+    assert_eq!(
+        default_outbox.entries().await.unwrap().len(),
+        before_default
+    );
 
     crate::hub_runtime::set_hosted_state_for_test(Some(crate::hub_runtime::HostedBot::Unhosted));
     let unhosted_err = handle_for(
@@ -695,7 +698,10 @@ async fn foreign_bot_and_unhosted_chat_are_refused_and_never_queued_in_outbox() 
     .expect_err("unhosted machine must be refused without queuing");
     assert_eq!(unhosted_err.code, crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
     assert_eq!(work_outbox.entries().await.unwrap().len(), before_work);
-    assert_eq!(default_outbox.entries().await.unwrap().len(), before_default);
+    assert_eq!(
+        default_outbox.entries().await.unwrap().len(),
+        before_default
+    );
 
     crate::hub_runtime::set_hosted_state_for_test(prev);
 }

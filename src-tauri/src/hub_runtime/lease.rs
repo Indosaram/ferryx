@@ -275,10 +275,8 @@ pub(crate) fn not_hosted_failure(
             "this machine's supervisors.json cannot be used ({code}); requested '{requested}'"
         ),
     };
-    let mut failure = ferryx_hub::supervisor::request::RequestFailure::new(
-        SUPERVISOR_NOT_HOSTED,
-        message,
-    );
+    let mut failure =
+        ferryx_hub::supervisor::request::RequestFailure::new(SUPERVISOR_NOT_HOSTED, message);
     if let Some(holder) = HOLDER_LOOKUP.cached(requested) {
         failure.holder = Some((Some(holder.holder_machine_id), holder.holder_label));
     }
@@ -291,8 +289,10 @@ pub(crate) fn not_hosted_failure(
 pub(crate) fn require_hosted_bot(
     raw: Option<&str>,
     absent: AbsentBot,
-) -> Result<ferryx_hub::supervisor_home::SupervisorId, ferryx_hub::supervisor::request::RequestFailure>
-{
+) -> Result<
+    ferryx_hub::supervisor_home::SupervisorId,
+    ferryx_hub::supervisor::request::RequestFailure,
+> {
     let hosted = hosted_state();
     require_hosted_bot_against(&hosted, raw, absent)
 }
@@ -302,8 +302,10 @@ pub(crate) fn require_hosted_bot_against(
     hosted: &HostedBot,
     raw: Option<&str>,
     absent: AbsentBot,
-) -> Result<ferryx_hub::supervisor_home::SupervisorId, ferryx_hub::supervisor::request::RequestFailure>
-{
+) -> Result<
+    ferryx_hub::supervisor_home::SupervisorId,
+    ferryx_hub::supervisor::request::RequestFailure,
+> {
     let requested = match raw {
         Some(raw) => ferryx_hub::supervisor_home::SupervisorId::parse(raw).map_err(|error| {
             ferryx_hub::supervisor::request::RequestFailure::new(
@@ -329,8 +331,10 @@ pub(crate) async fn require_hosted_bot_async(
     remote: Option<&RemoteGatewayState>,
     raw: Option<&str>,
     absent: AbsentBot,
-) -> Result<ferryx_hub::supervisor_home::SupervisorId, ferryx_hub::supervisor::request::RequestFailure>
-{
+) -> Result<
+    ferryx_hub::supervisor_home::SupervisorId,
+    ferryx_hub::supervisor::request::RequestFailure,
+> {
     let Err(mut failure) = require_hosted_bot(raw, absent) else {
         return require_hosted_bot(raw, absent);
     };

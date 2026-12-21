@@ -317,9 +317,7 @@ async fn peer_chat_accepts_memory_ops_for_hosted_bot_and_refuses_foreign_bot_409
 
     // Omitted `supervisorId` on peer routes addresses `"default"` -> refused 409 SUPERVISOR_NOT_HOSTED
     // when machine hosts `work`.
-    let (status, _, default_omitted) = gateway
-        .post(&token, r#"{"op":"queryMemories"}"#)
-        .await;
+    let (status, _, default_omitted) = gateway.post(&token, r#"{"op":"queryMemories"}"#).await;
     assert_eq!(status, 409, "{default_omitted}");
     assert_eq!(
         default_omitted["error"]["code"],
@@ -339,9 +337,9 @@ async fn peer_chat_accepts_memory_ops_for_hosted_bot_and_refuses_foreign_bot_409
     assert_eq!(foreign["error"]["details"]["holderLabel"], "Ops Box");
 
     // On a host running `default`, `/peer/chat` with `supervisorId:"work"` is refused 409.
-    crate::hub_runtime::set_hosted_state_for_test(Some(
-        crate::hub_runtime::HostedBot::Bot(ferryx_hub::supervisor_home::SupervisorId::default()),
-    ));
+    crate::hub_runtime::set_hosted_state_for_test(Some(crate::hub_runtime::HostedBot::Bot(
+        ferryx_hub::supervisor_home::SupervisorId::default(),
+    )));
     let (status, _, wrong_work) = gateway
         .post(&token, r#"{"op":"queryMemories","supervisorId":"work"}"#)
         .await;

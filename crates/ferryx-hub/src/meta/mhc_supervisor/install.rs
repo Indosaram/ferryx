@@ -115,7 +115,10 @@ pub fn clear_installed() {
 }
 
 pub fn installed() -> Option<MhcSupervisor> {
-    INSTALLED.read().unwrap_or_else(PoisonError::into_inner).clone()
+    INSTALLED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Tells the installed supervisor's lead to look at its outstanding work again, after the hub

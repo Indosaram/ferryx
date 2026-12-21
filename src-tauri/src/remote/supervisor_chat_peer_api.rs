@@ -72,11 +72,18 @@ pub(crate) async fn http_peer_chat(
     let op = parsed_value.and_then(|value| serde_json::from_value::<ChatOp>(value).ok());
     // An unreadable body is admitted as a write, so it is never answered before the caller is.
     let mutation = op.as_ref().is_none_or(ChatOp::mutates);
-    let machine_id =
-        match admit(&state, &headers, mutation, supervisor_id.as_deref(), invalid_bot).await {
-            Ok(machine_id) => machine_id,
-            Err(response) => return response,
-        };
+    let machine_id = match admit(
+        &state,
+        &headers,
+        mutation,
+        supervisor_id.as_deref(),
+        invalid_bot,
+    )
+    .await
+    {
+        Ok(machine_id) => machine_id,
+        Err(response) => return response,
+    };
     let Some(op) = op else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,

@@ -683,10 +683,7 @@ async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or
     }
 
     for (path, payload) in [
-        (
-            THREADS,
-            json!({"title": "t", "supervisorId": "ops"}),
-        ),
+        (THREADS, json!({"title": "t", "supervisorId": "ops"})),
         (
             TURNS,
             json!({"prompt": "hi", "requestId": "req-ops", "supervisorId": "ops"}),
@@ -709,7 +706,10 @@ async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or
         .delete("/api/v1/supervisor/memories/mem-1?supervisorId=ops", &token)
         .await;
     assert_eq!(status, 409, "{body}");
-    assert_eq!(body["error"]["code"], crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
+    assert_eq!(
+        body["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
 
     assert!(
         recorder.ops().is_empty(),
