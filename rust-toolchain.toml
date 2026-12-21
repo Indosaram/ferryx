@@ -2,9 +2,7 @@
 # identical compilers, so a host on another version recompiles everything. rustup installs this
 # toolchain on first use. Change it together with the explicit pins in .github/workflows,
 # codemagic.yaml and scripts/provision-linux-build-host.sh.
-# llvm-tools provides rust-objcopy, which the bundled webrtc-audio-processing build script
-# (ferryx-rd-render feature `voice-processing`) uses to prefix the library's symbols.
 [toolchain]
 channel = "1.100.1"
-components = ["rustfmt", "clippy", "llvm-tools"]
+components = ["rustfmt", "clippy"]
 profile = "minimal"

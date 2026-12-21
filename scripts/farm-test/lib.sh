@@ -146,22 +146,26 @@ ensure_ferryx_linux_deps() {
 }
 
 # meson + ninja build the bundled libwebrtc-audio-processing (ferryx-rd-render feature
-# `voice-processing`, meson >= 0.63); rust-objcopy comes from the llvm-tools component that
-# rust-toolchain.toml lists. Linux: apt, macOS: Homebrew, Windows: pip plus the MSVC environment.
+# `voice-processing`, meson >= 0.63); off MSVC its symbols are prefixed with rust-objcopy from the
+# llvm-tools rustup component, and on Windows meson needs the MSVC environment. Only commands that
+# build that feature get any of it, so every other farm run keeps its environment as it was.
 ensure_voice_build_tools() {
+  case "${BF_CMD:-}" in *voice-processing*) ;; *) return 0;; esac
+  rustup component add llvm-tools >/dev/null
   if [ "$(os)" = windows ]; then ensure_msvc_env; fi
-  command -v meson >/dev/null && command -v ninja >/dev/null && return 0
-  case "$(os)" in
-    linux) apt_install meson ninja-build;;
-    macos) brew install meson ninja >/dev/null;;
-    windows) python -m pip install --quiet meson ninja;;
-  esac
+  if ! command -v meson >/dev/null || ! command -v ninja >/dev/null; then
+    case "$(os)" in
+      linux) apt_install meson ninja-build;;
+      macos) brew install meson ninja >/dev/null;;
+      windows) python -m pip install --quiet meson ninja;;
+    esac
+  fi
   meson --version && ninja --version
 }
 
 # MSVC targets: meson has to find cl.exe, or it compiles the bundled C++ with whatever MinGW gcc
-# is on PATH and the MSVC link cannot use the result. Imports the vcvars64 environment; under
-# GitHub Actions also into $GITHUB_ENV so later steps keep it.
+# is on PATH and the MSVC link cannot use the result. Imports the vcvars64 environment into this
+# shell, which runs the farm command.
 ensure_msvc_env() {
   command -v cl.exe >/dev/null && return 0
   local vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" vs bat name value
@@ -177,7 +181,6 @@ ensure_msvc_env() {
         export "$name=$value";;
       *) continue;;
     esac
-    if [ -n "${GITHUB_ENV:-}" ]; then printf '%s=%s\n' "$name" "$value" >>"$GITHUB_ENV"; fi
   done < <(cmd //c "$(cygpath -w "$bat")" | tr -d '\r')
   command -v cl.exe >/dev/null || { echo "ensure_msvc_env: cl.exe is still not on PATH" >&2; return 1; }
   echo "MSVC environment: $vs"

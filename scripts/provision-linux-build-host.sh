@@ -126,12 +126,15 @@ if [ "$PKG_MANAGER" = apt ]; then
     fi
   fi
 
-  # webrtc-audio-processing's meson.build needs meson >= 0.63; Ubuntu 22.04 ships 0.61.
+  # webrtc-audio-processing's meson.build needs meson >= 0.63 and Ubuntu 22.04 ships 0.61: take a
+  # newer one from PyPI into a venv (PEP 668 refuses system pip) and link it ahead of /usr/bin.
   meson_version=$(meson --version 2>/dev/null || echo 0)
   if [ "$(printf '%s\n' 0.63 "$meson_version" | sort -V | head -n1)" != 0.63 ]; then
     log "meson is $meson_version; installing meson >= 0.63 from PyPI"
-    $SUDO apt-get install -y -qq --no-install-recommends python3-pip
-    $SUDO pip3 install --upgrade 'meson>=0.63'
+    $SUDO apt-get install -y -qq --no-install-recommends python3-venv
+    $SUDO python3 -m venv /opt/ferryx-meson
+    $SUDO /opt/ferryx-meson/bin/pip install --quiet --upgrade 'meson>=0.63'
+    $SUDO ln -sf /opt/ferryx-meson/bin/meson /usr/local/bin/meson
   fi
 else
   # A partial upgrade (`pacman -Sy <pkgs>`) breaks Arch's rolling-release dependency

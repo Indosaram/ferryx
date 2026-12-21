@@ -18,6 +18,10 @@ use crate::{
 /// The delay hint is re-sent only when it moves by at least one AEC3 block.
 const DELAY_HINT_STEP_MS: u16 = 4;
 
+/// AEC3 refreshes its ERLE metric once per 10 s of reference
+/// (`kMetricsReportingIntervalBlocks`) and reports a placeholder before that.
+const AEC_METRICS_INTERVAL_FRAMES: u64 = 1_000;
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct VoiceStats {
     /// 10 ms microphone frames processed.
@@ -29,10 +33,14 @@ pub struct VoiceStats {
     pub playback_streams: u64,
     /// Played samples the tap lost because processing fell behind playback.
     pub reference_dropped_samples: u64,
+    /// Times the reference was realigned after such a loss.
+    pub reference_gaps: u64,
     /// Delay hint currently given to AEC3 (playback + capture latency).
     pub stream_delay_ms: Option<u16>,
-    /// AEC3's own estimates; `None` until it has one.
+    /// AEC3's ERLE estimate; `None` until AEC3 has reported one, which it
+    /// does once per 10 s of reference.
     pub echo_return_loss_enhancement_db: Option<f64>,
+    /// AEC3's render delay estimate; `None` while no reference has been fed.
     pub echo_delay_ms: Option<u32>,
 }
 
@@ -49,6 +57,10 @@ pub struct VoiceProcessor {
     /// 48 kHz far-end samples short of a whole frame.
     render: Vec<f32>,
     capture_latency: Option<Duration>,
+    /// Output rate of the stream feeding the reference.
+    reference_rate: u32,
+    /// Reference frames AEC3 has seen since it was last reset.
+    aec_reference_frames: u64,
     stats: VoiceStats,
 }
 
@@ -70,6 +82,8 @@ impl VoiceProcessor {
             reference: None,
             render: Vec::with_capacity(MIC_FRAME_SAMPLES * 4),
             capture_latency: None,
+            reference_rate: 0,
+            aec_reference_frames: 0,
             stats: VoiceStats::default(),
         })
     }
@@ -95,18 +109,25 @@ impl VoiceProcessor {
 
     pub fn stats(&self) -> VoiceStats {
         let aec = self.processor.get_stats();
+        let fed = self.aec_reference_frames;
         VoiceStats {
             reference_dropped_samples: self.tap.dropped_samples(),
-            echo_return_loss_enhancement_db: aec.echo_return_loss_enhancement,
-            echo_delay_ms: aec.delay_ms,
+            echo_return_loss_enhancement_db: aec
+                .echo_return_loss_enhancement
+                .filter(|_| fed >= AEC_METRICS_INTERVAL_FRAMES),
+            echo_delay_ms: aec.delay_ms.filter(|_| fed > 0),
             ..self.stats
         }
     }
 
     /// Hand every whole frame played since the last call to the echo canceller.
     fn feed_reference(&mut self) -> Result<(), AudioError> {
-        while let TapRead::StreamChanged { sample_rate } = self.tap.read(&mut self.played) {
-            self.start_stream(sample_rate)?;
+        loop {
+            match self.tap.read(&mut self.played) {
+                TapRead::Samples => break,
+                TapRead::StreamChanged { sample_rate } => self.start_stream(sample_rate)?,
+                TapRead::Gap => self.realign_reference()?,
+            }
         }
         if let Some(reference) = &mut self.reference {
             reference.pending.extend_from_slice(&self.played);
@@ -120,6 +141,7 @@ impl VoiceProcessor {
                 .analyze_render_frame([frame])
                 .map_err(voice_error)?;
             self.stats.reference_frames += 1;
+            self.aec_reference_frames += 1;
         }
         self.render.drain(..whole);
         Ok(())
@@ -130,10 +152,24 @@ impl VoiceProcessor {
             // Another output device: new echo path and delay, so the adapted
             // filter and delay estimate no longer apply.
             self.processor.reinitialize();
+            self.aec_reference_frames = 0;
         }
         self.stats.playback_streams += 1;
+        self.reference_rate = sample_rate;
         self.reference = Some(MonoTo48k::new(sample_rate, MIC_FRAME_SAMPLES * 4)?);
         self.render.clear();
+        Ok(())
+    }
+
+    /// Drop the partial reference around a tap gap: what follows is current
+    /// playback again, and AEC3's delay estimator re-locks on it.
+    fn realign_reference(&mut self) -> Result<(), AudioError> {
+        self.stats.reference_gaps += 1;
+        self.played.clear();
+        self.render.clear();
+        if self.reference.is_some() {
+            self.reference = Some(MonoTo48k::new(self.reference_rate, MIC_FRAME_SAMPLES * 4)?);
+        }
         Ok(())
     }
 
@@ -168,7 +204,13 @@ fn voice_config() -> Config {
         }),
         gain_controller: Some(GainController::GainController2(GainController2 {
             input_volume_controller_enabled: false,
-            adaptive_digital: Some(AdaptiveDigital::default()),
+            // Unity gain until AGC2 has measured speech: its default 15 dB
+            // initial gain lifts residual echo by as much right after the mic
+            // opens, before the first word.
+            adaptive_digital: Some(AdaptiveDigital {
+                initial_gain_db: 0.0,
+                ..AdaptiveDigital::default()
+            }),
             ..GainController2::default()
         })),
         high_pass_filter: Some(HighPassFilter::default()),
@@ -183,6 +225,7 @@ fn voice_error(error: webrtc_audio_processing::Error) -> AudioError {
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
+    use std::ops::Range;
 
     use rubato::{
         Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
@@ -195,7 +238,6 @@ mod tests {
     /// Acoustic echo path from the speaker to the microphone: a 40 ms direct
     /// path at -6 dB plus two weaker reflections.
     const ECHO_PATH: [(usize, f32); 3] = [(1_920, 0.5), (2_064, 0.15), (2_256, -0.08)];
-    const TALKER_START_S: f32 = 3.0;
 
     fn at(seconds: f32) -> usize {
         (seconds * RATE as f32) as usize
@@ -212,8 +254,8 @@ mod tests {
         }
     }
 
-    fn scale_to_rms(mut signal: Vec<f32>, from: usize, rms: f32) -> Vec<f32> {
-        let active = &signal[from..];
+    fn scale_to_rms(mut signal: Vec<f32>, window: Range<usize>, rms: f32) -> Vec<f32> {
+        let active = &signal[window];
         let current = (active.iter().map(|s| s * s).sum::<f32>() / active.len() as f32).sqrt();
         signal.iter_mut().for_each(|s| *s *= rms / current);
         signal
@@ -221,12 +263,12 @@ mod tests {
 
     /// A voiced speaker from `start`: 12 harmonics of a gliding pitch,
     /// `syllables` a second with silent gaps between them.
-    fn voiced(seconds: f32, start: f32, pitch: f32, syllables: f32) -> Vec<f32> {
+    fn voiced(seconds: f32, (start, end): (f32, f32), pitch: f32, syllables: f32) -> Vec<f32> {
         let mut phase = 0.0f32;
         (0..at(seconds))
             .map(|i| {
                 let t = i as f32 / RATE as f32;
-                if t < start {
+                if t < start || t >= end {
                     return 0.0;
                 }
                 let f0 = pitch * (1.0 + 0.2 * (2.0 * PI * 0.2 * syllables * t).sin());
@@ -245,27 +287,37 @@ mod tests {
     /// from taking credit for the echo canceller's work.
     fn host_audio(seconds: f32) -> Vec<f32> {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let voice = scale_to_rms(voiced(seconds, 0.0, 220.0, 3.0), 0, 0.1);
+        let voice = scale_to_rms(voiced(seconds, (0.0, seconds), 220.0, 3.0), 0..at(seconds), 0.1);
         let signal = voice.iter().map(|v| v + 0.017 * rng.next()).collect();
-        scale_to_rms(signal, 0, 0.1)
+        scale_to_rms(signal, 0..at(seconds), 0.1)
     }
 
-    /// The viewer talking from `TALKER_START_S`, -20 dBFS RMS while talking.
-    fn talker(seconds: f32) -> Vec<f32> {
-        let signal = voiced(seconds, TALKER_START_S, 140.0, 4.0);
-        scale_to_rms(signal, at(TALKER_START_S), 0.1)
+    /// The viewer talking during `span`, -20 dBFS RMS while talking.
+    fn talker(seconds: f32, span: (f32, f32)) -> Vec<f32> {
+        let signal = voiced(seconds, span, 140.0, 4.0);
+        scale_to_rms(signal, at(span.0)..at(span.1), 0.1)
     }
 
-    /// The chain without its last stage. AGC2 lifts whatever is left while
-    /// nobody talks up to its -50 dBFS noise cap and normalises speech, so
-    /// levels measured through it say nothing about the echo canceller: ERLE
-    /// (P_echo / P_out) is measured on AEC3 + noise suppression + high-pass,
-    /// and the full chain is checked on its own.
-    fn echo_chain() -> Config {
+    /// The shipped chain without the echo canceller: what noise suppression,
+    /// AGC2 and the high-pass filter alone make of the talker. With no echo to
+    /// remove, AEC must not lower speech below this.
+    fn without_aec() -> Config {
         Config {
-            gain_controller: None,
+            echo_canceller: None,
             ..voice_config()
         }
+    }
+
+    fn run(
+        config: Config,
+        seconds: f32,
+        speaker_rate: Option<u32>,
+        host_muted: bool,
+        talk: Option<(f32, f32)>,
+    ) -> Room {
+        let mut room = Room::new(config, seconds, speaker_rate, host_muted, talk);
+        room.run_until(seconds);
+        room
     }
 
     fn level_db(signal: &[f32], from: f32, to: f32) -> f64 {
@@ -349,7 +401,7 @@ mod tests {
             seconds: f32,
             speaker_rate: Option<u32>,
             host_muted: bool,
-            talking: bool,
+            talk: Option<(f32, f32)>,
         ) -> Self {
             let queue = AudioQueue::default();
             queue.set_muted(host_muted).unwrap();
@@ -359,11 +411,7 @@ mod tests {
                 .unwrap();
             let voice = VoiceProcessor::with_config(&queue, config).expect("voice processor");
             let speaker = speaker_rate.map(|rate| Speaker::new(&queue, rate));
-            let talker = if talking {
-                talker(seconds)
-            } else {
-                vec![0.0; at(seconds)]
-            };
+            let talker = talk.map_or_else(|| vec![0.0; at(seconds)], |span| talker(seconds, span));
             Self {
                 queue,
                 voice,
@@ -417,9 +465,9 @@ mod tests {
             level_db(&self.capture, from, to) - level_db(&self.output, from, to)
         }
 
-        /// Talker level lost through processing, against the clean talker.
-        fn speech_drop_db(&self) -> f64 {
-            level_db(&self.talker, 3.5, 5.0) - level_db(&self.output, 3.5, 5.0)
+        /// Output level while the late talker talks.
+        fn talker_db(&self) -> f64 {
+            level_db(&self.output, 3.5, 5.0)
         }
 
         fn report(&self, name: &str) {
@@ -442,76 +490,79 @@ mod tests {
         }
     }
 
+    const DEVICE_48K: Option<u32> = Some(AUDIO_SAMPLE_RATE);
+    const LATE_SPEECH: Option<(f32, f32)> = Some((3.0, 5.0));
+
     #[test]
-    fn echo_canceller_removes_playback_echo_and_keeps_double_talk_speech() {
-        let mut room = Room::new(echo_chain(), 5.0, Some(AUDIO_SAMPLE_RATE), false, true);
-        room.run_until(5.0);
-        room.report("double talk, echo chain");
-        // Same chain and talker with the host muted: the talker as this chain
-        // passes it without echo, so the drop is what double talk costs.
-        let mut single_talk = Room::new(echo_chain(), 5.0, Some(AUDIO_SAMPLE_RATE), true, true);
-        single_talk.run_until(5.0);
-        single_talk.report("single talk, echo chain");
-        let erle = room.erle_db(2.0, 3.0);
+    fn shipped_chain_cancels_echo_after_converging_on_double_talk() {
+        let room = run(voice_config(), 5.0, DEVICE_48K, false, Some((0.0, 2.0)));
+        room.report("double talk then echo only");
+        let erle = room.erle_db(3.0, 5.0);
+        assert!(erle >= 30.0, "echo reduced by only {erle:.1} dB once the talker stopped");
+        let residual = level_db(&room.output, 3.0, 5.0);
+        assert!(residual <= -45.0, "residual echo at {residual:.1} dBFS");
+    }
+
+    #[test]
+    fn shipped_chain_cancels_echo_right_after_the_mic_opens() {
+        let room = run(voice_config(), 2.0, DEVICE_48K, false, None);
+        room.report("echo only from mic-on");
+        let erle = room.erle_db(0.5, 2.0);
+        assert!(erle >= 30.0, "echo reduced by only {erle:.1} dB after mic-on");
+    }
+
+    #[test]
+    fn double_talk_keeps_speech_level_on_the_shipped_chain() {
+        let double_talk = run(voice_config(), 5.0, DEVICE_48K, false, LATE_SPEECH);
+        double_talk.report("double talk");
+        let single_talk = run(voice_config(), 5.0, DEVICE_48K, true, LATE_SPEECH);
+        single_talk.report("single talk");
+        let erle = double_talk.erle_db(2.0, 3.0);
         assert!(erle >= 30.0, "echo reduced by only {erle:.1} dB after 2 s");
-        let drop = level_db(&single_talk.output, 3.5, 5.0) - level_db(&room.output, 3.5, 5.0);
+        let drop = single_talk.talker_db() - double_talk.talker_db();
         assert!(drop < 3.0, "double talk lowered the talker by {drop:.1} dB");
     }
 
     #[test]
-    fn full_chain_keeps_residual_echo_under_the_gain_cap_and_speech_level() {
-        let mut room = Room::new(voice_config(), 5.0, Some(AUDIO_SAMPLE_RATE), false, true);
-        room.run_until(5.0);
-        room.report("double talk, full chain");
-        let residual = level_db(&room.output, 2.0, 3.0);
-        assert!(
-            residual <= -45.0,
-            "residual echo at {residual:.1} dBFS, above AGC2's -50 dBFS noise cap + 5 dB"
-        );
-        let drop = room.speech_drop_db();
-        assert!(drop < 3.0, "double talk lowered the talker by {drop:.1} dB");
-    }
-
-    #[test]
-    fn echo_canceller_converges_when_the_output_runs_at_44k1() {
-        let mut room = Room::new(echo_chain(), 3.0, Some(44_100), false, false);
-        room.run_until(3.0);
+    fn shipped_chain_converges_when_the_output_runs_at_44k1() {
+        let room = run(voice_config(), 3.0, Some(44_100), false, None);
         room.report("44.1 kHz output");
         let erle = room.erle_db(2.0, 3.0);
-        assert!(
-            erle >= 30.0,
-            "echo reduced by only {erle:.1} dB at 44.1 kHz"
-        );
-        assert_eq!(room.voice.stats().playback_streams, 1);
+        assert!(erle >= 30.0, "echo reduced by only {erle:.1} dB at 44.1 kHz");
+        let stats = room.voice.stats();
+        assert_eq!(stats.playback_streams, 1);
+        assert!(stats.echo_delay_ms.is_some(), "{stats:?}");
+        assert_eq!(stats.echo_return_loss_enhancement_db, None, "AEC3 reports ERLE every 10 s");
     }
 
     #[test]
-    fn silent_playback_passes_speech_and_keeps_the_reference_flowing() {
-        let mut room = Room::new(voice_config(), 5.0, Some(AUDIO_SAMPLE_RATE), true, true);
-        room.run_until(5.0);
+    fn silent_playback_leaves_speech_as_the_chain_without_aec_does() {
+        let room = run(voice_config(), 5.0, DEVICE_48K, true, LATE_SPEECH);
         room.report("silent playback");
+        let baseline = run(without_aec(), 5.0, DEVICE_48K, true, LATE_SPEECH);
         let stats = room.voice.stats();
         assert_eq!(stats.capture_frames, 500);
         assert!(stats.reference_frames >= 499, "{stats:?}");
-        let drop = room.speech_drop_db();
-        assert!(drop < 3.0, "talker lowered by {drop:.1} dB");
+        let drop = baseline.talker_db() - room.talker_db();
+        assert!(drop < 3.0, "AEC lowered the talker by {drop:.1} dB with silent playback");
     }
 
     #[test]
-    fn missing_reference_passes_speech_without_waiting() {
-        let mut room = Room::new(voice_config(), 5.0, None, false, true);
-        room.run_until(5.0);
+    fn missing_reference_leaves_speech_as_the_chain_without_aec_does() {
+        let room = run(voice_config(), 5.0, None, false, LATE_SPEECH);
         room.report("no output stream");
+        let baseline = run(without_aec(), 5.0, None, false, LATE_SPEECH);
         let stats = room.voice.stats();
         assert_eq!(stats.capture_frames, 500);
         assert_eq!((stats.reference_frames, stats.playback_streams), (0, 0));
-        let drop = room.speech_drop_db();
-        assert!(drop < 3.0, "talker lowered by {drop:.1} dB");
+        assert_eq!((stats.echo_delay_ms, stats.echo_return_loss_enhancement_db), (None, None));
+        let drop = baseline.talker_db() - room.talker_db();
+        assert!(drop < 3.0, "AEC lowered the talker by {drop:.1} dB without a reference");
     }
 
     #[test]
     fn output_device_switch_resets_and_the_tap_keeps_feeding() {
-        let mut room = Room::new(echo_chain(), 6.0, Some(AUDIO_SAMPLE_RATE), false, false);
+        let mut room = Room::new(voice_config(), 6.0, DEVICE_48K, false, None);
         room.run_until(3.0);
         room.report("before switch");
         let before = room.erle_db(2.0, 3.0);
@@ -532,6 +583,27 @@ mod tests {
             after >= 30.0,
             "echo reduced by only {after:.1} dB after the switch"
         );
+    }
+
+    #[test]
+    fn reference_gap_is_counted_and_the_canceller_keeps_running() {
+        let queue = AudioQueue::default();
+        let mut voice = VoiceProcessor::new(&queue).unwrap();
+        let mut renderer = AudioRenderer::new(queue.clone(), 48_000, 2);
+        let mut frame = [0.0; MIC_FRAME_SAMPLES];
+        renderer.render(&mut [0.0; 960]);
+        voice.process(&mut frame).unwrap();
+        for _ in 0..80 {
+            renderer.render(&mut [0.0; 960]);
+        }
+        voice.process(&mut frame).unwrap();
+        renderer.render(&mut [0.0; 960]);
+        voice.process(&mut frame).unwrap();
+        let stats = voice.stats();
+        assert_eq!(stats.reference_gaps, 1, "{stats:?}");
+        assert!(stats.reference_dropped_samples > 0);
+        assert_eq!(stats.capture_frames, 3);
+        assert_eq!(stats.reference_frames, 2, "one frame before the gap, one after");
     }
 
     #[test]

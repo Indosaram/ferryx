@@ -376,6 +376,10 @@ pub(crate) enum TapRead {
     /// Another output stream (a device switch) feeds the tap from now on, at
     /// `sample_rate`; whatever the previous stream left queued was discarded.
     StreamChanged { sample_rate: u32 },
+    /// The renderer had to drop samples because the reader fell behind. The
+    /// stale backlog in front of the gap was discarded too, so what follows is
+    /// current playback again; the reader realigns from here.
+    Gap,
 }
 
 /// Reader half of the far-end tap: what the renderer of an [`AudioQueue`]
@@ -387,6 +391,7 @@ pub(crate) struct FarEndTap {
     consumer: rtrb::Consumer<f32>,
     shared: Arc<TapShared>,
     generation: u32,
+    seen_dropped_samples: u64,
 }
 
 #[cfg(feature = "voice-processing")]
@@ -402,6 +407,12 @@ impl FarEndTap {
             return TapRead::StreamChanged {
                 sample_rate: self.shared.sample_rate.load(Ordering::Relaxed),
             };
+        }
+        let dropped = self.shared.dropped_samples.load(Ordering::Relaxed);
+        if dropped != self.seen_dropped_samples {
+            self.seen_dropped_samples = dropped;
+            self.discard_queued();
+            return TapRead::Gap;
         }
         let available = self.consumer.slots();
         if available > 0 {
@@ -466,6 +477,7 @@ impl AudioQueue {
             consumer,
             shared,
             generation: 0,
+            seen_dropped_samples: 0,
         }
     }
 }
@@ -760,6 +772,11 @@ impl Drop for AudioRenderer {
         }
     }
 }
+
+/// Device callback scratch, in whole frames: a longer callback is converted in
+/// chunks, so the real-time thread never allocates.
+#[cfg(feature = "cpal-output")]
+const CALLBACK_SCRATCH_FRAMES: usize = 4096;
 
 #[cfg(feature = "cpal-output")]
 fn micros_u32(duration: Duration) -> u32 {
@@ -1087,7 +1104,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let mut renderer = AudioRenderer::new(queue.clone(), config.sample_rate, config.channels);
-    let mut scratch = vec![0.0f32; 8192];
+    let mut scratch = vec![0.0f32; usize::from(config.channels) * CALLBACK_SCRATCH_FRAMES];
     let render_callbacks = callbacks.clone();
     let error_callbacks = callbacks.clone();
     device.build_output_stream(
@@ -1099,13 +1116,12 @@ where
                 #[cfg(feature = "voice-processing")]
                 renderer.note_playback_latency(latency);
             }
-            if scratch.len() < output.len() {
-                scratch.resize(output.len(), 0.0);
-            }
-            let rendered = &mut scratch[..output.len()];
-            render_callbacks.render(&mut renderer, rendered);
-            for (destination, sample) in output.iter_mut().zip(rendered.iter()) {
-                *destination = T::from_sample(*sample);
+            for chunk in output.chunks_mut(scratch.len()) {
+                let rendered = &mut scratch[..chunk.len()];
+                render_callbacks.render(&mut renderer, rendered);
+                for (destination, sample) in chunk.iter_mut().zip(rendered.iter()) {
+                    *destination = T::from_sample(*sample);
+                }
             }
         },
         move |error| error_callbacks.record_error(error.to_string()),
@@ -1746,7 +1762,7 @@ where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    let mut scratch = vec![0.0f32; 8192];
+    let mut scratch = vec![0.0f32; usize::from(config.channels) * CALLBACK_SCRATCH_FRAMES];
     device.build_input_stream(
         config,
         move |input: &[T], info: &cpal::InputCallbackInfo| {
@@ -1754,14 +1770,13 @@ where
             if let Some(latency) = timestamp.callback.duration_since(&timestamp.capture) {
                 writer.note_capture_latency(latency);
             }
-            if scratch.len() < input.len() {
-                scratch.resize(input.len(), 0.0);
+            for chunk in input.chunks(scratch.len()) {
+                let converted = &mut scratch[..chunk.len()];
+                for (destination, sample) in converted.iter_mut().zip(chunk) {
+                    *destination = <f32 as FromSample<T>>::from_sample_(*sample);
+                }
+                writer.write(converted);
             }
-            let converted = &mut scratch[..input.len()];
-            for (destination, sample) in converted.iter_mut().zip(input) {
-                *destination = <f32 as FromSample<T>>::from_sample_(*sample);
-            }
-            writer.write(converted);
         },
         move |error| state.record_stream_error(error),
         None,
@@ -2693,6 +2708,36 @@ mod tests {
         second.render(&mut [0.0; 882]);
         assert_eq!(tap.read(&mut played), TapRead::Samples);
         assert_eq!(played.len(), 441, "played silence is tapped too");
+    }
+
+    #[cfg(feature = "voice-processing")]
+    #[test]
+    fn far_end_tap_overflow_reports_a_gap_and_realigns_on_current_playback() {
+        let queue = AudioQueue::default();
+        let mut tap = queue.attach_far_end_tap();
+        let mut renderer = renderer(&queue).with_target_occupancy_frames(0);
+        let mut played = Vec::new();
+        renderer.render(&mut [0.0; 960]);
+        assert_eq!(
+            tap.read(&mut played),
+            TapRead::StreamChanged {
+                sample_rate: 48_000
+            }
+        );
+        // The reader stalls for longer than the tap ring holds.
+        for _ in 0..TAP_RING_SAMPLES / 480 + 2 {
+            renderer.render(&mut [0.0; 960]);
+        }
+        assert!(tap.dropped_samples() > 0);
+        assert_eq!(tap.read(&mut played), TapRead::Gap);
+        assert!(played.is_empty(), "the stale backlog is discarded");
+        queue.push_samples([0.25, 0.25].repeat(480)).unwrap();
+        renderer.render(&mut [0.0; 960]);
+        assert_eq!(tap.read(&mut played), TapRead::Samples);
+        assert_eq!(played.len(), 480, "only what played after the gap");
+        assert!(played.iter().all(|sample| (sample - 0.25).abs() < 1e-6));
+        assert_eq!(tap.read(&mut played), TapRead::Samples);
+        assert_eq!(played.len(), 480, "no second gap without new drops");
     }
 
     #[cfg(feature = "voice-processing")]
