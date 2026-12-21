@@ -258,13 +258,8 @@ fn trace_export_agent_state() {
     for (input, incoming, expected) in steps {
         let effect = resolve_agent_state(retained.as_ref(), input);
         let after = effect.apply(retained.as_ref(), incoming.as_ref());
-        let recorded = agent_state_trace_record(
-            step,
-            input,
-            incoming.as_ref(),
-            &effect,
-            after.as_ref(),
-        );
+        let recorded =
+            agent_state_trace_record(step, input, incoming.as_ref(), &effect, after.as_ref());
         assert!(
             recorded.contains(&format!("\"effect\":\"{expected}\"")),
             "step {step}: {recorded}"

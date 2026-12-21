@@ -955,7 +955,10 @@ mod tests {
             .collect();
         assert_eq!(
             interrupting,
-            [AgentStateOrigin::ProcessReleased, AgentStateOrigin::ManualReset]
+            [
+                AgentStateOrigin::ProcessReleased,
+                AgentStateOrigin::ManualReset
+            ]
         );
         for origin in ALL_ORIGINS {
             assert_eq!(
@@ -1016,7 +1019,10 @@ mod tests {
             AgentStateWord::parse(" Working "),
             Some(AgentStateWord::Working)
         );
-        assert_eq!(AgentStateWord::parse("waiting"), Some(AgentStateWord::Blocked));
+        assert_eq!(
+            AgentStateWord::parse("waiting"),
+            Some(AgentStateWord::Blocked)
+        );
         assert_eq!(AgentStateWord::parse(" Done"), Some(AgentStateWord::Idle));
         assert_eq!(sanitize_activity_state(" Blocked "), Some("waiting"));
         assert_eq!(sanitize_activity_state("idle"), None);

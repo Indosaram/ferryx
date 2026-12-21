@@ -19854,7 +19854,10 @@ mod tests {
                 .ingest_agent_state_report(&states, &sessions, epoch, report, None)
                 .await;
             step(&mut lines);
-            assert_eq!(states.current(ID).map(|state| state.state), Some(word.to_string()));
+            assert_eq!(
+                states.current(ID).map(|state| state.state),
+                Some(word.to_string())
+            );
             if release {
                 states.release_foreground(ID);
                 step(&mut lines);

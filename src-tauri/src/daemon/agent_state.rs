@@ -232,7 +232,8 @@ impl AgentStateHub {
         let mut retained = self.retained.lock();
         self.note_last_action_locked(&state.session_id, last_action);
         let previous = retained.get(&state.session_id);
-        let Some((_, activity)) = self.decide(previous, AgentStateInput::Report, Some(&state)) else {
+        let Some((_, activity)) = self.decide(previous, AgentStateInput::Report, Some(&state))
+        else {
             return;
         };
         let state = state.with_activity(activity);
@@ -357,7 +358,8 @@ impl AgentStateHub {
         }
         let previous = retained.get(session_id);
         let report = program_report(summary);
-        let Some((_, activity)) = self.decide(previous, AgentStateInput::Protocol(report), None) else {
+        let Some((_, activity)) = self.decide(previous, AgentStateInput::Protocol(report), None)
+        else {
             return false;
         };
         // A report names its own program and question; a clear hands the session back to screen
@@ -385,7 +387,8 @@ impl AgentStateHub {
     pub(crate) fn release_manual(&self, session_id: &str) {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
-        let Some((_, activity)) = self.decide(previous.as_ref(), AgentStateInput::ManualReset, None)
+        let Some((_, activity)) =
+            self.decide(previous.as_ref(), AgentStateInput::ManualReset, None)
         else {
             return;
         };
@@ -408,7 +411,8 @@ impl AgentStateHub {
         let Some(previous) = retained.get(session_id).cloned() else {
             return;
         };
-        let Some((_, activity)) = self.decide(Some(&previous), AgentStateInput::RemoteRelease, None)
+        let Some((_, activity)) =
+            self.decide(Some(&previous), AgentStateInput::RemoteRelease, None)
         else {
             return;
         };
@@ -1626,7 +1630,10 @@ mod tests {
         );
         let mut subscription = hub.subscribe("s1");
         hub.release_remote("s1");
-        let update = subscription.receiver.try_recv().expect("a re-release broadcast");
+        let update = subscription
+            .receiver
+            .try_recv()
+            .expect("a re-release broadcast");
         assert_eq!(update.state.state, "idle");
         assert_eq!(update.state.origin, AgentStateOrigin::ProcessReleased);
         hub.release_remote("s1");
