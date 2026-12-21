@@ -106,14 +106,14 @@ class Harness {
   /** The count the real projection puts on the Dock. */
   dockBadge(): number {
     const open = [...this.sessions].filter(([, session]) => !session.closed);
+    // s2's pane, while s2 is in the fleet: its row is the fleet session's, keyed by the same ref.
+    const bound = open.some(([id]) => id === "s2") ? [{ sessionId: "bound", sessionRef: REFS.s2!, backendSessionId: "s2" }] : [];
     const snapshot = { ...emptyPanelSnapshot(),
       sessions: open.map(([id, session]) => fleetSession(id, session)),
       decisions: [...this.decisions].map(escalation) };
     const items = selectUnifiedInboxItems({ snapshot, nowMs: NOW, isAcknowledged: () => false,
       workspaces: [{ workspaceId: "ws", hostId: "mac",
-        // s2's pane: its row is the fleet session's, keyed by the same ref.
-        sessions: [{ sessionId: "bound", sessionRef: REFS.s2!, backendSessionId: "s2" },
-          ...[...this.panes.keys()].map((key) => ({ sessionId: key }))],
+        sessions: [...bound, ...[...this.panes.keys()].map((key) => ({ sessionId: key }))],
         activityBySessionId: { bound: { state: "waiting", title: "s2", isAgent: true },
           ...Object.fromEntries([...this.panes].map(([key, group]) => [key, { ...PANE_STATE[group], title: key, isAgent: true }])) } }],
       peerWindowItems: [...this.peers].map((key): UnifiedInboxItem => ({ key, kind: "question",

@@ -1086,10 +1086,27 @@ describe("Tauri IPC wrapper contract", () => {
       count: 4_294_967_295,
       clientSeq: expect.any(Number),
     });
+    await setBadgeCount(1);
     const [first, second] = core.invoke.mock.calls
       .filter(([command]: unknown[]) => command === "cmd_notification_set_badge_count")
       .map(([, args]: unknown[]) => (args as { clientSeq: number }).clientSeq);
     expect(second).toBe(first! + 1);
+  });
+
+  it("does not wedge subsequent writes when an earlier setBadgeCount invoke never settles", async () => {
+    core.invoke
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce({ supported: true, count: 6 });
+
+    const pending = setBadgeCount(3);
+    const next = await setBadgeCount(6);
+
+    expect(next).toEqual({ supported: true, count: 6 });
+    const seqs = core.invoke.mock.calls
+      .filter(([command]: unknown[]) => command === "cmd_notification_set_badge_count")
+      .map(([, args]: unknown[]) => (args as { clientSeq: number }).clientSeq);
+    expect(seqs.slice(-2)).toEqual([seqs[seqs.length - 2]!, seqs[seqs.length - 2]! + 1]);
+    void pending;
   });
 
   it("handles non-tauri fallback for setBadgeCount", async () => {

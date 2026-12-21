@@ -33,6 +33,7 @@ ASSUME Primary \in Windows
 Groups == {"needsYou", "unread", "working", "seen"}
 Counts == 0..Cardinality(Sessions)
 NoWindow == "none"
+NoCount == -1
 
 VARIABLES
     group,      \* the session's attention group
@@ -44,13 +45,13 @@ VARIABLES
     net,        \* writes sent and not yet handled by the backend
     latest,     \* backend: per window, the newest write [seq, count] (seq 0 = none)
     focused,    \* backend: the focused app window, or NoWindow
-    wanted,     \* backend: the count the Dock should show
-    applying,   \* backend: an apply is running
-    applyCount, \* backend: the count that apply writes
+    wanted,     \* backend: the count the Dock should show (NoCount before first write)
+    needsApply, \* backend: wanted changed since the last apply started
+    inFlight,   \* backend: counts whose apply is currently running
     badge       \* the count the native side last applied
 
 vars == <<group, stale, closed, decision, dirty, nextSeq, net, latest, focused, wanted,
-          applying, applyCount, badge>>
+          needsApply, inFlight, badge>>
 sessionVars == <<group, stale, closed, decision>>
 
 FleetRow(s) == ~closed[s] /\ (group[s] = "unread" \/ (group[s] = "needsYou" /\ ~stale[s]))
@@ -72,8 +73,8 @@ TargetOf(l, f) ==
 Quiescent ==
     /\ \A w \in Windows : ~dirty[w]
     /\ net = {}
-    /\ ~applying
-    /\ badge = wanted
+    /\ inFlight = {}
+    /\ ~needsApply
 
 Write == [w : Windows, seq : 1..MaxSeq, count : Counts]
 
@@ -87,9 +88,9 @@ TypeOK ==
     /\ net \subseteq Write
     /\ latest \in [Windows -> [seq : 0..MaxSeq, count : Counts]]
     /\ focused \in Windows \cup {NoWindow}
-    /\ wanted \in Counts
-    /\ applying \in BOOLEAN
-    /\ applyCount \in Counts
+    /\ wanted \in Counts \cup {NoCount}
+    /\ needsApply \in BOOLEAN
+    /\ inFlight \subseteq Counts
     /\ badge \in Counts
 
 Init ==
@@ -102,14 +103,14 @@ Init ==
     /\ net = {}
     /\ latest = [w \in Windows |-> [seq |-> 0, count |-> 0]]
     /\ focused = NoWindow
-    /\ wanted = 0
-    /\ applying = FALSE
-    /\ applyCount = 0
+    /\ wanted = NoCount
+    /\ needsApply = FALSE
+    /\ inFlight = {}
     /\ badge = 0
 
 Changed ==
     /\ dirty' = [w \in Windows |-> TRUE]
-    /\ UNCHANGED <<nextSeq, net, latest, focused, wanted, applying, applyCount, badge>>
+    /\ UNCHANGED <<nextSeq, net, latest, focused, wanted, needsApply, inFlight, badge>>
 
 SetGroup(s, g) ==
     /\ ~closed[s] /\ g # group[s]
@@ -141,45 +142,55 @@ Send(w) ==
     /\ dirty' = [dirty EXCEPT ![w] = FALSE]
     /\ net' = net \cup {[w |-> w, seq |-> nextSeq[w], count |-> Projected]}
     /\ nextSeq' = [nextSeq EXCEPT ![w] = @ + 1]
-    /\ UNCHANGED <<latest, focused, wanted, applying, applyCount, badge>>
+    /\ UNCHANGED <<latest, focused, wanted, needsApply, inFlight, badge>>
     /\ UNCHANGED sessionVars
 
 \* The backend handles a write, in whatever order the transport delivers them.
 Arrive(m) ==
     /\ net' = net \ {m}
     /\ IF m.seq > latest[m.w].seq
-       THEN LET l == [latest EXCEPT ![m.w] = [seq |-> m.seq, count |-> m.count]] IN
+       THEN LET l == [latest EXCEPT ![m.w] = [seq |-> m.seq, count |-> m.count]]
+                t == TargetOf(l, focused)
+            IN
             /\ latest' = l
-            /\ wanted' = TargetOf(l, focused)
-       ELSE UNCHANGED <<latest, wanted>>
-    /\ UNCHANGED <<dirty, nextSeq, focused, applying, applyCount, badge>>
+            /\ wanted' = t
+            /\ needsApply' = (needsApply \/ t # wanted)
+       ELSE UNCHANGED <<latest, wanted, needsApply>>
+    /\ UNCHANGED <<dirty, nextSeq, focused, inFlight, badge>>
     /\ UNCHANGED sessionVars
 
 Focus(w) ==
-    /\ focused' = w
-    /\ wanted' = TargetOf(latest, w)
-    /\ UNCHANGED <<dirty, nextSeq, net, latest, applying, applyCount, badge>>
+    /\ focused # w
+    /\ LET t == TargetOf(latest, w) IN
+       /\ focused' = w
+       /\ wanted' = t
+       /\ needsApply' = (needsApply \/ t # wanted)
+    /\ UNCHANGED <<dirty, nextSeq, net, latest, inFlight, badge>>
     /\ UNCHANGED sessionVars
 
 Blur(w) ==
     /\ focused = w
-    /\ focused' = NoWindow
-    /\ wanted' = TargetOf(latest, NoWindow)
-    /\ UNCHANGED <<dirty, nextSeq, net, latest, applying, applyCount, badge>>
+    /\ LET t == TargetOf(latest, NoWindow) IN
+       /\ focused' = NoWindow
+       /\ wanted' = t
+       /\ needsApply' = (needsApply \/ t # wanted)
+    /\ UNCHANGED <<dirty, nextSeq, net, latest, inFlight, badge>>
     /\ UNCHANGED sessionVars
 
 BeginApply ==
-    /\ ~applying /\ badge # wanted
-    /\ applying' = TRUE
-    /\ applyCount' = wanted
+    /\ inFlight = {}
+    /\ needsApply
+    /\ wanted \in Counts
+    /\ inFlight' = inFlight \cup {wanted}
+    /\ needsApply' = FALSE
     /\ UNCHANGED <<dirty, nextSeq, net, latest, focused, wanted, badge>>
     /\ UNCHANGED sessionVars
 
 FinishApply ==
-    /\ applying
-    /\ applying' = FALSE
-    /\ badge' = applyCount
-    /\ UNCHANGED <<dirty, nextSeq, net, latest, focused, wanted, applyCount>>
+    /\ \E c \in inFlight :
+        /\ inFlight' = inFlight \ {c}
+        /\ badge' = c
+    /\ UNCHANGED <<dirty, nextSeq, net, latest, focused, wanted, needsApply>>
     /\ UNCHANGED sessionVars
 
 Next ==

@@ -196,6 +196,23 @@ impl BadgeWriteOrder {
         self.applying = false;
         self.applied_gen = gen;
     }
+
+    /// Releases the apply slot without advancing `applied_gen` when a pump exits early.
+    pub fn cancel_apply(&mut self) {
+        self.applying = false;
+    }
+
+    pub fn wanted_gen(&self) -> u64 {
+        self.wanted_gen
+    }
+
+    pub fn applied_gen(&self) -> u64 {
+        self.applied_gen
+    }
+
+    pub fn is_applying(&self) -> bool {
+        self.applying
+    }
 }
 
 #[cfg(target_os = "macos")]

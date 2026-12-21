@@ -221,6 +221,7 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
       if (!activity) continue;
       const group = groupOf(activity);
       if (group !== "needsYou" && group !== "unread") continue;
+      if (group === "needsYou" && daemon && !isDemandLive(daemon, nowMs)) continue;
       const decision = ref ? decisionByRef.get(ref) ?? null : null;
       const key = ref ?? `${workspace.workspaceId}:${session.sessionId}`;
       put({ ...base(key), sessionRef: ref, backendSessionId: session.backendSessionId ?? null,
