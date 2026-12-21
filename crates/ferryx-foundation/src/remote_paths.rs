@@ -261,9 +261,6 @@ pub const DEVICE_IDLE_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
 pub const TOKEN_ABSOLUTE_LIFETIME_SECS: u64 = 90 * 24 * 60 * 60;
 /// A token used within this window before its absolute expiry is rotated transparently.
 pub const TOKEN_ROTATION_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
-/// How long an expired token is kept so it can still be refused with `TokenExpired` rather than
-/// an indistinguishable `Unauthorized`; after that it is pruned with the rest of the store.
-const EXPIRED_TOKEN_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

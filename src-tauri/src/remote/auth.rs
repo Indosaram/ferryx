@@ -41,6 +41,9 @@ const PAIRING_FAILURE_BUDGET: u32 = 5;
 const PAIRING_GLOBAL_FAILURE_CEILING: u32 = 50;
 /// The longest lifetime any pairing code can have (machine scope).
 const LONGEST_PAIRING_LIFETIME: Duration = Duration::from_secs(600);
+/// How long an expired token is kept so it can still be refused with `TokenExpired` rather than
+/// an indistinguishable `Unauthorized`; after that it is pruned with the rest of the store.
+const EXPIRED_TOKEN_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 /// Budget key for in-process callers that have no network peer (CLI approval, tests).
 const LOCAL_PAIRING_SOURCE: &str = "local";
 const LAST_SEEN_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
