@@ -2851,10 +2851,9 @@ mod tests {
                 &oversized_probe,
                 &clock,
             )
-            .await
-            .expect("fallback maho composer");
+            .await;
         assert!(
-            refused.models.is_none(),
+            refused.is_none(),
             "output beyond TABLE_DISCOVERY_STDOUT_LIMIT must be refused"
         );
     }
