@@ -1945,10 +1945,10 @@ describe("App project workspace flow", () => {
       deadline = setTimeout(() => reject(new Error("Startup update check not received")), 5000);
     });
     try {
-      render(<App />);
       await act(async () => {
-        await Promise.race([request, failure]);
+        render(<App />);
       });
+      await Promise.race([request, failure]);
       expect(updater.check).toHaveBeenCalledOnce();
     } finally {
       clearTimeout(deadline);
