@@ -315,7 +315,7 @@ export function BrowserDownloadsShelf({ browserId, onClose, className = "", refr
               <div className="flex justify-end px-1">
                 <button
                   type="button"
-                  aria-label={`Dismiss error for ${item.filename}`}
+                  aria-label={`Dismiss error for ${item.filePath.split(/[\\/]/).pop() || item.url}`}
                   onClick={() => clearActionError(item.id)}
                   className="text-[10px] text-muted-foreground underline hover:text-foreground"
                 >

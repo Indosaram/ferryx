@@ -50,6 +50,8 @@ vi.mock("../../../lib/browserTauri", () => ({
   }),
 }));
 
+vi.mock("../../ui/sonner", () => ({ toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() } }));
+
 import {
   DEFAULT_SPACE_ID,
   createBrowserStore,
@@ -72,6 +74,7 @@ import {
   MINI_PANE_VIEWPORT_MARGIN,
   saveMahoMiniPaneGeometry,
 } from "../../../lib/mahoMiniPanePrefs";
+import { toast } from "../../ui/sonner";
 import { MahoMiniPane } from "./MahoMiniPane";
 
 function makeStore(): BrowserStore {
@@ -621,5 +624,60 @@ describe("MahoMiniPane as Peek's card", () => {
     lastBrowserPaneOnReload?.({ hard: true });
     expect(vi.mocked(reloadBrowser)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(reloadBrowser)).toHaveBeenCalledWith("mini-1", { hard: true });
+  });
+
+  it("offsets docked mini by rightOffset and keeps dragged mini out of the agent panel and reachable on 900px windows", () => {
+    const originalInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
+    try {
+      const { props } = openMini();
+      render(<MahoMiniPane {...props} rightOffset={320} />);
+      const dockedCard = screen.getByTestId("maho-mini-pane");
+      expect(dockedCard.style.position).toBe("fixed");
+      expect(dockedCard.style.top).toBe("64px");
+      expect(dockedCard.style.right).toBe(`${MINI_PANE_VIEWPORT_MARGIN + 320}px`);
+      expect(dockedCard.style.maxWidth).toBe(`calc(100vw - ${MINI_PANE_VIEWPORT_MARGIN * 2 + 320}px)`);
+
+      // Dragged mini positioned over the panel at x=520 clamps left to 900 - 320 - 380 - 12 = 188px.
+      cleanup();
+      render(
+        <MahoMiniPane
+          {...props}
+          rightOffset={320}
+          initialGeometry={{ width: DEFAULT_MINI_PANE_WIDTH, height: DEFAULT_MINI_PANE_HEIGHT, x: 520, y: 80 }}
+        />,
+      );
+      const clampedDraggedCard = screen.getByTestId("maho-mini-pane");
+      expect(clampedDraggedCard.style.left).toBe("188px");
+      expect(
+        Number.parseInt(clampedDraggedCard.style.left, 10) + Number.parseInt(clampedDraggedCard.style.width, 10),
+      ).toBeLessThanOrEqual(900 - 320 - MINI_PANE_VIEWPORT_MARGIN);
+
+      // Oversized dragged mini at 900px shrinks width to 900 - 320 - 24 = 556px and stays reachable at left=12px.
+      cleanup();
+      render(
+        <MahoMiniPane
+          {...props}
+          rightOffset={320}
+          initialGeometry={{ width: 650, height: DEFAULT_MINI_PANE_HEIGHT, x: 400, y: 80 }}
+        />,
+      );
+      const oversizedCard = screen.getByTestId("maho-mini-pane");
+      expect(oversizedCard.style.width).toBe(`${900 - 320 - MINI_PANE_VIEWPORT_MARGIN * 2}px`);
+      expect(oversizedCard.style.left).toBe(`${MINI_PANE_VIEWPORT_MARGIN}px`);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
+    }
+  });
+
+  it("reports mini reload failures exactly once via reportMahoActionFailure", async () => {
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(reloadBrowser).mockRejectedValueOnce(new Error("mini-reload-boom"));
+    const { props } = openMini();
+    render(<MahoMiniPane {...props} />);
+
+    lastBrowserPaneOnReload?.();
+    await vi.waitFor(() => expect(vi.mocked(toast.error)).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(toast.error)).toHaveBeenCalledWith("Reload failed", { description: "mini-reload-boom" });
   });
 });

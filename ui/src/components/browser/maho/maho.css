@@ -1078,6 +1078,14 @@
 .maho-canvas__overlay {
   display: contents;
 }
+.maho-agent-panel-slot {
+  flex: 0 0 min(var(--maho-agent-panel-width), 42vw);
+  width: min(var(--maho-agent-panel-width), 42vw);
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  border-inline-start: 1px solid var(--border);
+}
 
 /* ---- sidebar parity ---- */
 

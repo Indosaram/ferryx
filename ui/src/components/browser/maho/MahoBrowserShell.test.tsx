@@ -40,6 +40,7 @@ vi.mock("../../ui/sonner", () => ({ toast: { info: vi.fn(), success: vi.fn(), er
 import { isValidElement, type ReactElement } from "react";
 import {
   BROWSER_MODE_SHORTCUT_EVENT,
+  MAHO_AGENT_PANEL_WIDTH,
   MahoBrowserMiniPane,
   createMahoBrowserTab,
   openMiniBrowserTab,
@@ -152,7 +153,7 @@ describe("Maho browser shell parity wiring", () => {
     fireEvent.change(input, { target: { value: ">split down" } });
     expect(screen.queryByRole("option", { name: /Split down/i })).toBeNull();
     fireEvent.change(input, { target: { value: ">split right" } });
-    expect(screen.getByRole("option", { name: /Split right/ })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByRole("option", { name: /Split right/ })).toBeNull();
     fireEvent.keyDown(input, { key: "Escape" });
 
     act(() => {
@@ -729,8 +730,11 @@ describe("Maho browser shell parity wiring", () => {
 
     const overlay = shellCaptured.canvasProps?.rightOverlayPane as ReactElement<{ children?: unknown[] }> | null;
     expect(isValidElement(overlay)).toBe(true);
-    const children = Array.isArray(overlay?.props.children) ? overlay.props.children.filter(Boolean) : [];
+    const children = Array.isArray(overlay?.props.children) ? (overlay.props.children.filter(Boolean) as ReactElement<Record<string, unknown>>[]) : [];
     expect(children).toHaveLength(2);
+    expect(children[0].props["data-testid"]).toBe("maho-agent-panel-slot");
+    expect((children[0].props.style as Record<string, string>)["--maho-agent-panel-width"]).toBe(`${MAHO_AGENT_PANEL_WIDTH}px`);
+    expect(children[1].props.rightOffset).toBe(MAHO_AGENT_PANEL_WIDTH);
 
     vi.mocked(toast.error).mockClear();
     host.invoke.mockRejectedValueOnce({ code: "BROWSER_CREATE_FAILED", message: "boom" });
@@ -836,5 +840,140 @@ describe("Maho browser shell parity wiring", () => {
     expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_capture_thumbnail", { browserId: "secret" });
     const libraryEl = shellCaptured.sidebarProps?.libraryContent as ReactElement<{ thumbnails?: Record<string, string> }> | undefined;
     expect(libraryEl?.props.thumbnails).toEqual({ "tab-0": "data:image/png;base64,tab-0" });
+  });
+
+  it("offsets the docked mini by the real measured agent panel width when rendered in the canvas overlay", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    store.upsertTab({ browserId: "mini:1", title: "Mini", url: "https://mini.test/" });
+    store.setMini("mini:1");
+
+    let resizeCallback: ResizeObserverCallback | null = null;
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(callback: ResizeObserverCallback) { resizeCallback = callback; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      render(<Shell store={store} />);
+      await act(async () => {});
+
+      shortcut("command-bar");
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: ">ask agent" } });
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+
+      const overlay = shellCaptured.canvasProps?.rightOverlayPane as ReactElement;
+      const { container, rerender: rerenderOverlay } = render(overlay);
+      const slot = container.querySelector('[data-testid="maho-agent-panel-slot"]') as HTMLElement;
+      expect(slot).not.toBeNull();
+      expect(slot.style.getPropertyValue("--maho-agent-panel-width")).toBe(`${MAHO_AGENT_PANEL_WIDTH}px`);
+
+      // Simulate real panel layout width (e.g. narrow window or resized panel) and trigger ResizeObserver.
+      slot.getBoundingClientRect = () => ({ width: 356, height: 600, top: 0, left: 644, right: 1000, bottom: 600, x: 644, y: 0, toJSON: () => ({}) } as DOMRect);
+      await act(async () => {
+        resizeCallback?.([], {} as ResizeObserver);
+      });
+      const updatedOverlay = shellCaptured.canvasProps?.rightOverlayPane as ReactElement<{ children?: unknown[] }>;
+      const children = (updatedOverlay.props.children ?? []).filter(Boolean) as ReactElement<Record<string, unknown>>[];
+      expect(children[1].props.rightOffset).toBe(356);
+      rerenderOverlay(updatedOverlay);
+      expect(screen.getByTestId("maho-mini-pane").style.right).toBe("368px");
+    } finally {
+      globalThis.ResizeObserver = OriginalResizeObserver;
+    }
+  });
+
+  it("disables Find, Pick element, Bookmark, Zoom, Print, and DevTools when tab is errored, suspended, unmounted, in library view, or pick capability is false", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    const expectDisabledCommands = (expectedDisabled: string[]) => {
+      shortcut("command-bar");
+      const input = screen.getByRole("combobox");
+      for (const name of expectedDisabled) {
+        fireEvent.change(input, { target: { value: `>${name}` } });
+        expect(screen.queryByRole("option", { name: new RegExp(`^${name}$`, "i") })).toBeNull();
+      }
+      fireEvent.keyDown(input, { key: "Escape" });
+    };
+    const pageCommands = ["Find in page", "Pick element", "Bookmark page", "Zoom in", "Zoom out", "Reset zoom", "Print page", "Developer Tools"];
+
+    // 1. hydrationError
+    store.setHydrationError("tab-0", "SESSION_FAILED");
+    render(<Shell store={store} />);
+    await act(async () => {});
+    expectDisabledCommands(pageCommands);
+
+    // 2. suspended
+    act(() => {
+      store.setHydrationError("tab-0", null);
+      store.setSuspended("tab-0", true);
+    });
+    expectDisabledCommands(pageCommands);
+
+    // 3. no mounted pane when canvas is present without matching pane
+    act(() => {
+      store.setSuspended("tab-0", false);
+      store.touch("tab-0");
+    });
+    const fakeCanvas = document.createElement("div");
+    fakeCanvas.setAttribute("data-testid", "browser-canvas");
+    document.body.appendChild(fakeCanvas);
+    try {
+      expectDisabledCommands(pageCommands);
+
+      // 4. library mode showing instead of the page inside the focused pane
+      const fakePane = document.createElement("div");
+      fakePane.setAttribute("data-testid", "browser-canvas-pane");
+      fakePane.setAttribute("data-browser-id", "tab-0");
+      const fakeLibrary = document.createElement("div");
+      fakeLibrary.setAttribute("data-testid", "browser-library");
+      fakePane.appendChild(fakeLibrary);
+      fakeCanvas.appendChild(fakePane);
+      expectDisabledCommands(pageCommands);
+
+      // Removing library makes page actions available again, except Pick element when pick=false.
+      fakeLibrary.remove();
+      host.invoke.mockImplementation(async (command) => (
+        command === "cmd_browser_snapshot_capability" ? { supported: true, formats: ["png"], pick: false } : null
+      ));
+      act(() => {
+        store.upsertTab({ browserId: "tab-1", title: "Page 1", url: "https://page-1.test/" });
+        store.touch("tab-1");
+        fakePane.setAttribute("data-browser-id", "tab-1");
+      });
+      await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_snapshot_capability", { browserId: "tab-1" }));
+      shortcut("command-bar");
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: ">Find in page" } });
+      expect(screen.getByRole("option", { name: "Find in page" })).toBeInTheDocument();
+      fireEvent.change(input, { target: { value: ">Pick element" } });
+      expect(screen.queryByRole("option", { name: "Pick element" })).toBeNull();
+      fireEvent.keyDown(input, { key: "Escape" });
+    } finally {
+      fakeCanvas.remove();
+    }
+  });
+
+  it("reports reload failures from sidebar and canvas header exactly once each", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    host.invoke.mockRejectedValue(new Error("reload-boom"));
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    vi.mocked(toast.error).mockClear();
+    const sidebarOnReload = shellCaptured.sidebarProps?.onReload as (() => void) | undefined;
+    sidebarOnReload?.();
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "reload-boom" });
+
+    vi.mocked(toast.error).mockClear();
+    const canvasOnReload = shellCaptured.canvasProps?.onReload as ((browserId: string) => void) | undefined;
+    canvasOnReload?.("tab-0");
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "reload-boom" });
   });
 });

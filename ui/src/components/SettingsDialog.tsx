@@ -20,7 +20,7 @@ import {
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { listBrowsers, onBrowserSessionCreated } from "../lib/browserTauri";
-import { hasActiveBrowserViewportClaims, subscribeBrowserViewportClaims } from "../lib/browserViewportCoordinator";
+import { browserViewportCoordinator } from "../lib/browserViewportCoordinator";
 import { listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
 import { useBrowserStore } from "../state/browserStore";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
@@ -141,8 +141,8 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
     hasWorktreeBrowserSession,
   );
   const hasMountedBrowserPane = useSyncExternalStore(
-    subscribeBrowserViewportClaims,
-    hasActiveBrowserViewportClaims,
+    browserViewportCoordinator.subscribeClaims,
+    browserViewportCoordinator.hasActiveClaims,
     () => false,
   );
   const [hasHostBrowserSession, setHasHostBrowserSession] = useState(false);
