@@ -31,6 +31,8 @@
     <ConfigurationType>Driver</ConfigurationType>
     <!-- Signing is a release step (attestation); build.ps1 produces an unsigned catalog. -->
     <SignMode>Off</SignMode>
+    <!-- build.ps1 stages .sys + .inf and runs Inf2Cat on that folder itself. -->
+    <EnableInf2cat>false</EnableInf2cat>
     <SpectreMitigation>false</SpectreMitigation>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
