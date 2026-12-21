@@ -705,7 +705,10 @@ mod tests {
             pending_batches > 0,
             "20,000 rows of scrollback take more than one single-page step"
         );
-        assert_eq!(scheduler.next_wakeup(now), Some(STREAMING_COMPRESSION_MAX_DELAY));
+        assert_eq!(
+            scheduler.next_wakeup(now),
+            Some(STREAMING_COMPRESSION_MAX_DELAY)
+        );
         assert!(!scheduler.is_streaming_inline_due(now));
     }
 
