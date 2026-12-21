@@ -92,22 +92,37 @@ impl ModelTurn for InstalledModel {
     }
 }
 
-pub(super) static INSTALLED: OnceLock<MhcSupervisor> = OnceLock::new();
+pub(super) static INSTALLED: RwLock<Option<MhcSupervisor>> = RwLock::new(None);
 
 /// The process-wide supervisor, created by `make` on first call. Later hub generations reuse it.
 pub fn install_with(make: impl FnOnce() -> MhcSupervisor) -> MhcSupervisor {
-    INSTALLED.get_or_init(make).clone()
+    if let Some(existing) = installed() {
+        return existing;
+    }
+    let created = make();
+    let mut guard = INSTALLED.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = guard.as_ref() {
+        return existing.clone();
+    }
+    *guard = Some(created.clone());
+    created
+}
+
+/// Drops the installed process-wide supervisor handle when switching hosted bots so the next
+/// bot's generation opens its own engine in the new bot's data directory.
+pub fn clear_installed() {
+    *INSTALLED.write().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 pub fn installed() -> Option<MhcSupervisor> {
-    INSTALLED.get().cloned()
+    INSTALLED.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// Tells the installed supervisor's lead to look at its outstanding work again, after the hub
 /// settled work that was keeping it awake (a lane ended, a question was answered). A no-op in a
 /// process that owns no engine; cheap enough for a lane status change.
 pub fn poke_installed_lead() {
-    if let Some(supervisor) = INSTALLED.get() {
+    if let Some(supervisor) = installed() {
         supervisor.poke_lead();
     }
 }
@@ -139,11 +154,11 @@ pub async fn configured_model() -> Option<Arc<dyn ModelTurn>> {
     // Tests never read the developer's hub env file or data directory. The file is read fresh,
     // so an engine turned on after this process started is seen without a restart.
     configured_model_with(|| {
-        !cfg!(test)
-            && configured_in(
-                &crate::hub_env::read_file_env(),
-                super::supervisor::default_state_dir().as_deref(),
-            )
+        let bot = crate::hub_env::active_bot();
+        let state_dir = crate::hub_env::home_dir()
+            .map(|home| crate::supervisor_home::supervisor_home_in(&home, &bot))
+            .or_else(super::supervisor::default_state_dir);
+        !cfg!(test) && configured_in(&crate::hub_env::read_file_env(), state_dir.as_deref())
     })
     .await
 }

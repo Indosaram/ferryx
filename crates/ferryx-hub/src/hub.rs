@@ -39,7 +39,7 @@ impl Hub {
         let path = config
             .database_path
             .clone()
-            .unwrap_or_else(default_database_path);
+            .unwrap_or_else(|| database_path_for(&crate::hub_env::active_bot()));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }

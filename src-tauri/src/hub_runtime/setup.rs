@@ -1084,12 +1084,20 @@ async fn setup_via_daemon(
 /// owner, projects and choices are written; the engine starts with the next hub generation.
 async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
     let fail = |error: SetupError| (error.code().to_owned(), error.to_string());
-    let config = ferryx_hub::HubConfig::load()
+    let hosted = super::read_hosted_bot().await;
+    let Some(bot) = hosted.bot().cloned() else {
+        let refusal = super::not_hosted_failure(
+            &ferryx_hub::supervisor_home::SupervisorId::default(),
+            &hosted,
+        );
+        return Err((refusal.code, refusal.message));
+    };
+    let config = super::load_hub_config_for(&bot)
         .map_err(|error| ("INVALID_REQUEST".to_owned(), format!("hub config: {error}")))?;
     let path = config
         .database_path
         .clone()
-        .unwrap_or_else(ferryx_hub::hub::default_database_path);
+        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             (

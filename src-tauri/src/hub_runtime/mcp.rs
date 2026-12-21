@@ -205,28 +205,38 @@ pub fn run_mcp() -> i32 {
     };
     runtime.block_on(async {
         let bridge = Arc::new(DaemonBridge::new(DaemonClient::new(), None));
-        let config = HubConfig::load().unwrap_or_default();
-        // The same database the daemon's hub opened: the config file path wins, then
-        // FERRYX_HUB_DB, then the default.
-        let path = config
-            .database_path
-            .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // On standby the hub database is not this machine's to serve: supervisor reads and
-        // writes are refused with the holder, and the file is never opened (an empty
-        // in-memory store backs the agent tools only). The role is re-read while serving.
-        // The lease file read is blocking: off the runtime thread; a failed read fails closed.
+        let hosted = read_hosted_bot().await;
+        // On standby (or when this machine hosts no bot), the hub database is not this
+        // machine's to serve: supervisor reads and writes are refused, and the file is never
+        // opened (an empty in-memory store backs the agent tools only).
         let lease_configured = tokio::task::spawn_blocking(mcp_lease_configured)
             .await
             .unwrap_or(true);
-        let standby = mcp_refusal(ask_daemon_role().await.as_ref(), lease_configured);
+        let standby = match hosted.bot() {
+            Some(_) => mcp_refusal(ask_daemon_role().await.as_ref(), lease_configured),
+            None => Some(not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            )),
+        };
         let started_on_standby = standby.is_some();
+        let config = match hosted.bot() {
+            Some(bot) => load_hub_config_for(bot).unwrap_or_default(),
+            None => HubConfig::default(),
+        };
         let opened = if standby.is_some() {
             ferryx_hub::storage::memory().await
         } else {
+            // The same database the daemon's hub opened: the config file path wins, then
+            // FERRYX_HUB_DB, then the hosted bot's default.
+            let bot = hosted.bot().cloned().unwrap_or_default();
+            let path = config
+                .database_path
+                .clone()
+                .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             // A plain open: only the daemon's hub open swaps in a staged checkpoint import.
             // This process runs beside the daemon, whose pool may hold the database.
             open_mcp_pool(&path).await

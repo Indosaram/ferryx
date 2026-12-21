@@ -14,7 +14,10 @@ pub(super) fn daemon_hub_dir() -> std::path::PathBuf {
 pub fn hub_database_path() -> std::path::PathBuf {
     match supervisor_launch() {
         Some(launch) => hub_database(&launch.config),
-        None => hub_database(&HubConfig::load().unwrap_or_default()),
+        None => {
+            let bot = hosted_bot();
+            hub_database(&load_hub_config_for(&bot).unwrap_or_default())
+        }
     }
 }
 
@@ -273,7 +276,7 @@ pub(super) fn hub_dir(launch: &HubLaunch) -> std::path::PathBuf {
         .config
         .database_path
         .clone()
-        .unwrap_or_else(ferryx_hub::hub::default_database_path);
+        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot()));
     database
         .parent()
         .map(std::path::Path::to_path_buf)

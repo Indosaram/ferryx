@@ -89,7 +89,16 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
         }
     };
     runtime.block_on(async move {
-        let config = match HubConfig::load() {
+        let hosted = read_hosted_bot().await;
+        let Some(bot) = hosted.bot().cloned() else {
+            let refusal = not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            );
+            eprintln!("migrate: {}", refusal.message);
+            return 1;
+        };
+        let config = match load_hub_config_for(&bot) {
             Ok(config) => config,
             Err(error) => {
                 eprintln!("config: {error}");
@@ -99,7 +108,7 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
         let path = config
             .database_path
             .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
+            .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
         match ferryx_hub::import::open_and_migrate(
             &path,
             &source,
@@ -208,11 +217,20 @@ pub(super) fn hub_cron_cli(args: &[String]) -> i32 {
         op => op,
     };
     runtime.block_on(async move {
-        let config = HubConfig::load().unwrap_or_default();
+        let hosted = read_hosted_bot().await;
+        let Some(bot) = hosted.bot().cloned() else {
+            let refusal = not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            );
+            eprintln!("cron list: {}", refusal.message);
+            return 1;
+        };
+        let config = load_hub_config_for(&bot).unwrap_or_default();
         let path = config
             .database_path
             .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
+            .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
         if !path.exists() {
             eprintln!("hub database not found at {}", path.display());
             return 1;
@@ -384,12 +402,27 @@ pub(super) fn hub_cron_run_now(request: &RunNow) -> i32 {
     };
     #[cfg(not(unix))]
     let receipt = {
-        let config = HubConfig::load().unwrap_or_default();
-        let path = config
-            .database_path
-            .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
-        run_now_in_process(&path, request)
+        let hosted = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .map(|rt| rt.block_on(read_hosted_bot()))
+            .unwrap_or_else(hosted_state);
+        match hosted.bot().cloned() {
+            Some(bot) => {
+                let config = load_hub_config_for(&bot).unwrap_or_default();
+                let path = config
+                    .database_path
+                    .clone()
+                    .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
+                run_now_in_process(&path, request)
+            }
+            None => Err(not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            )
+            .message),
+        }
     };
     match receipt {
         Ok(receipt) => report_run_now(request, &receipt),

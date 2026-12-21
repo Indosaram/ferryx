@@ -1479,3 +1479,119 @@ fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
     ));
     assert!(hosted_lease_file_for_cli(Some(dir_home.path()), Some(remote.path())).is_err());
 }
+
+#[test]
+fn require_hosted_bot_against_enforces_hosted_default_unhosted_and_preserves_holder() {
+    use ferryx_hub::supervisor_home::{InvalidSupervisorId, SupervisorId};
+    let work = SupervisorId::parse("work").unwrap();
+    let work_hosted = HostedBot::Bot(work.clone());
+
+    // Local entry points (AbsentBot::Hosted) resolve None -> hosted bot, reject foreign/invalid.
+    assert_eq!(
+        require_hosted_bot_against(&work_hosted, None, AbsentBot::Hosted).unwrap(),
+        work
+    );
+    assert_eq!(
+        require_hosted_bot_against(&work_hosted, Some("work"), AbsentBot::Hosted).unwrap(),
+        work
+    );
+    assert_eq!(
+        require_hosted_bot_against(&work_hosted, Some("default"), AbsentBot::Hosted)
+            .unwrap_err()
+            .code,
+        SUPERVISOR_NOT_HOSTED
+    );
+    // Peer entry points (AbsentBot::Default) treat omitted supervisorId as "default", so a
+    // machine hosting "work" refuses an omitted peer supervisorId with SUPERVISOR_NOT_HOSTED.
+    assert_eq!(
+        require_hosted_bot_against(&work_hosted, None, AbsentBot::Default)
+            .unwrap_err()
+            .code,
+        SUPERVISOR_NOT_HOSTED
+    );
+    assert_eq!(
+        require_hosted_bot_against(&work_hosted, Some("bad id"), AbsentBot::Hosted)
+            .unwrap_err()
+            .code,
+        InvalidSupervisorId::CODE
+    );
+
+    // Unhosted refuses any explicit supervisorId and any peer AbsentBot::Default.
+    assert_eq!(
+        require_hosted_bot_against(&HostedBot::Unhosted, Some("default"), AbsentBot::Hosted)
+            .unwrap_err()
+            .code,
+        SUPERVISOR_NOT_HOSTED
+    );
+    assert_eq!(
+        require_hosted_bot_against(&HostedBot::Unhosted, None, AbsentBot::Default)
+            .unwrap_err()
+            .code,
+        SUPERVISOR_NOT_HOSTED
+    );
+
+    // Cached holder details on HOLDER_LOOKUP are preserved in the 409 SUPERVISOR_NOT_HOSTED.
+    let ops = SupervisorId::parse("ops").unwrap();
+    HOLDER_LOOKUP.cache_holder_for_test(
+        &ops,
+        Some(crate::remote::protocol::SupervisorBotHolder {
+            holder_machine_id: "mach-ops".to_owned(),
+            holder_label: Some("Ops Box".to_owned()),
+            fence: 4,
+            expires_in_secs: 60,
+        }),
+    );
+    let err = require_hosted_bot_against(&work_hosted, Some("ops"), AbsentBot::Hosted).unwrap_err();
+    HOLDER_LOOKUP.cache_holder_for_test(&ops, None);
+    assert_eq!(err.code, SUPERVISOR_NOT_HOSTED);
+    assert_eq!(err.status, 409);
+    assert_eq!(
+        err.holder,
+        Some((Some("mach-ops".to_owned()), Some("Ops Box".to_owned())))
+    );
+}
+
+#[tokio::test]
+async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_on_unhost() {
+    use ferryx_hub::supervisor_home::{load_supervisors_in, SupervisorId};
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let prev = set_hosted_state_for_test(None);
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let server = crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    );
+    let opened = Arc::new(std::sync::Mutex::new(Vec::<Option<std::path::PathBuf>>::new()));
+    let work = SupervisorId::parse("work").unwrap();
+
+    let opened_work = Arc::clone(&opened);
+    switch_hosted_bot_in(home.path(), Arc::clone(&server), Some(work.clone()), move |_, cfg| {
+        opened_work.lock().unwrap().push(cfg.database_path);
+        async { Ok(()) }
+    })
+    .await
+    .expect("switch to work");
+
+    assert_eq!(hosted_state(), HostedBot::Bot(work.clone()));
+    assert_eq!(
+        load_supervisors_in(home.path()).unwrap().hosted_bot,
+        Some(work)
+    );
+    assert_eq!(opened.lock().unwrap().len(), 1);
+
+    // Unhost parks without calling open and keeps hub_parked() false so ensure_open stays inert.
+    let opened_unhost = Arc::clone(&opened);
+    switch_hosted_bot_in(home.path(), Arc::clone(&server), None, move |_, cfg| {
+        opened_unhost.lock().unwrap().push(cfg.database_path);
+        async { Ok(()) }
+    })
+    .await
+    .expect("unhost");
+
+    assert_eq!(hosted_state(), HostedBot::Unhosted);
+    assert_eq!(load_supervisors_in(home.path()).unwrap().hosted_bot, None);
+    assert_eq!(opened.lock().unwrap().len(), 1);
+    assert!(!hub_parked());
+    set_hosted_state_for_test(prev);
+}

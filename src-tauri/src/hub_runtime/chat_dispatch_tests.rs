@@ -643,3 +643,76 @@ async fn the_generation_backend_refuses_on_a_standby_and_serves_the_running_hub(
         .expect_err("no hub open");
     assert_eq!(closed.code, "SUPERVISOR_UNAVAILABLE");
 }
+
+#[tokio::test]
+async fn foreign_bot_and_unhosted_chat_are_refused_and_never_queued_in_outbox() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(
+        crate::hub_runtime::HostedBot::Bot(work.clone()),
+    ));
+    let root = tempfile::tempdir().expect("tempdir");
+    let server = crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    );
+    let gateway = Arc::clone(server.remote_state());
+    let send = op(json!({
+        "op": "sendTurn",
+        "threadId": "thr-1",
+        "requestId": "req-foreign-1",
+        "prompt": "hello foreign bot"
+    }));
+    let work_outbox = crate::hub_runtime::chat_outbox::daemon_outbox_for(&work).unwrap();
+    let default_bot = ferryx_hub::supervisor_home::SupervisorId::default();
+    let default_outbox = crate::hub_runtime::chat_outbox::daemon_outbox_for(&default_bot).unwrap();
+    let before_work = work_outbox.entries().await.unwrap().len();
+    let before_default = default_outbox.entries().await.unwrap().len();
+
+    let err = handle_for(
+        &gateway,
+        send.clone(),
+        ChatCaller::Owner,
+        Some("default"),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    .expect_err("foreign bot must be refused");
+    assert_eq!(err.code, crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
+    assert_eq!(err.status, 409);
+    assert_eq!(work_outbox.entries().await.unwrap().len(), before_work);
+    assert_eq!(default_outbox.entries().await.unwrap().len(), before_default);
+
+    crate::hub_runtime::set_hosted_state_for_test(Some(crate::hub_runtime::HostedBot::Unhosted));
+    let unhosted_err = handle_for(
+        &gateway,
+        send,
+        ChatCaller::Owner,
+        None,
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    .expect_err("unhosted machine must be refused without queuing");
+    assert_eq!(unhosted_err.code, crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
+    assert_eq!(work_outbox.entries().await.unwrap().len(), before_work);
+    assert_eq!(default_outbox.entries().await.unwrap().len(), before_default);
+
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+}
+
+#[tokio::test]
+async fn holder_unreachable_is_refused_without_queuing_in_outbox() {
+    let fixture = Fixture::standby(Link::Up);
+    let route = fixture.route();
+    // Simulate a foreign-bot lookup failure (`SUPERVISOR_HOLDER_UNREACHABLE`, HTTP 503):
+    // must NOT be queued into the chat outbox despite status >= 500.
+    assert!(!unreachable(&RequestFailure::new(
+        ferryx_hub::holder::SUPERVISOR_HOLDER_UNREACHABLE,
+        "holder unreachable"
+    )));
+    assert!(!unreachable(&RequestFailure::new(
+        ferryx_hub::holder::SUPERVISOR_NOT_HOSTED,
+        "not hosted"
+    )));
+    assert_eq!(route.outbox.entries().await.unwrap().len(), 0);
+}

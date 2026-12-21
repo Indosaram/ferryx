@@ -294,36 +294,83 @@ fn full(message: String) -> RequestFailure {
     RequestFailure::new(ops::CHAT_OUTBOX_FULL, message)
 }
 
-/// `<data>/supervisor-chat/chat-outbox.json`, outside the bot's hub dir (`ferryx_hub::supervisor_home`).
-fn daemon_path() -> Option<PathBuf> {
-    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)).map(|dir| path_in(&dir))
+/// `<data>/supervisor-chat/chat-outbox.json` (or `chat-outbox-<bot>.json` for non-default
+/// bots), outside each bot's hub dir (`ferryx_hub::supervisor_home`).
+fn daemon_path_for(bot: &ferryx_hub::supervisor_home::SupervisorId) -> Option<PathBuf> {
+    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+        .map(|dir| path_in_for(&dir, bot))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn path_in(data_dir: &Path) -> PathBuf {
-    data_dir.join(DIR_NAME).join(FILE_NAME)
+    path_in_for(
+        data_dir,
+        &ferryx_hub::supervisor_home::SupervisorId::default(),
+    )
 }
 
-/// This daemon's outbox; `None` when no data dir can be named.
+fn path_in_for(data_dir: &Path, bot: &ferryx_hub::supervisor_home::SupervisorId) -> PathBuf {
+    let name = if bot.is_default() {
+        FILE_NAME.to_owned()
+    } else {
+        format!("chat-outbox-{}.json", bot.as_str())
+    };
+    data_dir.join(DIR_NAME).join(name)
+}
+
+/// This daemon's outbox for `bot`; `None` when no data dir can be named.
 #[cfg(not(test))]
-pub(crate) fn daemon_outbox() -> Option<&'static Outbox> {
-    static OUTBOX: std::sync::OnceLock<Option<Outbox>> = std::sync::OnceLock::new();
-    OUTBOX
-        .get_or_init(|| daemon_path().map(Outbox::at))
-        .as_ref()
+pub(crate) fn daemon_outbox_for(
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+) -> Option<&'static Outbox> {
+    static OUTBOXES: std::sync::Mutex<
+        Option<std::collections::HashMap<String, &'static Outbox>>,
+    > = std::sync::Mutex::new(None);
+    let mut guard = OUTBOXES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if let Some(existing) = map.get(bot.as_str()) {
+        return Some(*existing);
+    }
+    let path = daemon_path_for(bot)?;
+    let outbox: &'static Outbox = Box::leak(Box::new(Outbox::at(path)));
+    map.insert(bot.as_str().to_owned(), outbox);
+    Some(outbox)
 }
 
-/// Under `cfg(test)` each test thread has its own outbox in a fresh temp dir, so a test that
-/// reaches `chat_dispatch::handle` never writes the real data dir.
-#[cfg(test)]
+/// This daemon's outbox for the currently hosted bot; `None` when unhosted or no data dir.
 pub(crate) fn daemon_outbox() -> Option<&'static Outbox> {
+    let bot = super::hosted_state().bot()?.clone();
+    daemon_outbox_for(&bot)
+}
+
+/// Under `cfg(test)` each test thread has its own per-bot outbox in a fresh temp dir, so a
+/// test that reaches `chat_dispatch::handle` never writes the real data dir.
+#[cfg(test)]
+pub(crate) fn daemon_outbox_for(
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+) -> Option<&'static Outbox> {
     thread_local! {
-        static OUTBOX: &'static Outbox = Box::leak(Box::new(Outbox::at(
+        static OUTBOXES: std::cell::RefCell<std::collections::HashMap<String, &'static Outbox>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    Some(OUTBOXES.with(|map| {
+        let mut map = map.borrow_mut();
+        if let Some(existing) = map.get(bot.as_str()) {
+            return *existing;
+        }
+        let suffix = if bot.is_default() {
+            FILE_NAME.to_owned()
+        } else {
+            format!("chat-outbox-{}.json", bot.as_str())
+        };
+        let outbox: &'static Outbox = Box::leak(Box::new(Outbox::at(
             std::env::temp_dir()
                 .join(format!("ferryx-chat-outbox-{}", uuid::Uuid::new_v4().simple()))
-                .join(FILE_NAME),
+                .join(suffix),
         )));
-    }
-    Some(OUTBOX.with(|outbox| *outbox))
+        map.insert(bot.as_str().to_owned(), outbox);
+        outbox
+    }))
 }
 
 /// Wakes this daemon's outbox driver (a new holder generation, a holder link that came up).
@@ -421,6 +468,13 @@ pub(crate) async fn serve(route: &ChatRoute<'_>, op: ChatOp) -> Result<Value, Re
 
 /// A refusal that says nothing about the send itself: the holder could not take it now.
 fn transient(failure: &RequestFailure) -> bool {
+    if matches!(
+        failure.code.as_str(),
+        ferryx_hub::holder::SUPERVISOR_HOLDER_UNREACHABLE
+            | ferryx_hub::holder::SUPERVISOR_NOT_HOSTED
+    ) {
+        return false;
+    }
     matches!(
         failure.code.as_str(),
         "SUPERVISOR_UNAVAILABLE"
@@ -491,7 +545,7 @@ pub(crate) async fn drain(
 /// dropped daemon's gateway alive; it ends once the gateway is gone.
 pub(crate) fn spawn_driver(gateway: Weak<RemoteGatewayState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let Some(outbox) = daemon_outbox() else {
+        let Some(default_outbox) = daemon_outbox_for(&ferryx_hub::supervisor_home::SupervisorId::default()) else {
             tracing::warn!("no data directory: queued supervisor chat sends cannot be kept");
             return;
         };
@@ -499,22 +553,27 @@ pub(crate) fn spawn_driver(gateway: Weak<RemoteGatewayState>) -> tokio::task::Jo
             let Some(state) = gateway.upgrade() else {
                 return;
             };
-            let events = |event: ChatEvent| super::chat_events::publish(&state, &event);
-            let machine_id = super::lease_machine_id().await;
-            let route = super::chat_dispatch::ChatRoute::daemon(outbox, machine_id, &events);
-            match drain(&route).await {
-                Ok(done) if !done.is_empty() => {
-                    tracing::debug!(attempts = done.len(), "supervisor chat outbox pass")
-                }
-                Ok(_) => {}
-                Err(failure) => {
-                    tracing::warn!(code = %failure.code, "the supervisor chat outbox could not be read")
+            let active_outbox = super::hosted_state()
+                .bot()
+                .and_then(daemon_outbox_for);
+            if let Some(outbox) = active_outbox {
+                let events = |event: ChatEvent| super::chat_events::publish(&state, &event);
+                let machine_id = super::lease_machine_id().await;
+                let route = super::chat_dispatch::ChatRoute::daemon(outbox, machine_id, &events);
+                match drain(&route).await {
+                    Ok(done) if !done.is_empty() => {
+                        tracing::debug!(attempts = done.len(), "supervisor chat outbox pass")
+                    }
+                    Ok(_) => {}
+                    Err(failure) => {
+                        tracing::warn!(code = %failure.code, "the supervisor chat outbox could not be read")
+                    }
                 }
             }
-            drop(route);
             drop(state);
+            let wake_target = active_outbox.unwrap_or(default_outbox);
             tokio::select! {
-                () = outbox.woken() => {}
+                () = wake_target.woken() => {}
                 () = tokio::time::sleep(TICK) => {}
             }
         }

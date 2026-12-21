@@ -219,3 +219,28 @@ async fn a_corrupt_outbox_is_reported_not_emptied() {
     assert_eq!(failure.code, "STORAGE");
     assert_eq!(std::fs::read(outbox.path()).expect("kept"), b"{not json");
 }
+
+#[test]
+fn outbox_paths_are_isolated_per_bot_and_unreachable_is_not_transient() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let default_bot = ferryx_hub::supervisor_home::SupervisorId::default();
+    let work_bot = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    assert_eq!(
+        path_in_for(dir.path(), &default_bot),
+        dir.path().join("supervisor-chat").join("chat-outbox.json")
+    );
+    assert_eq!(
+        path_in_for(dir.path(), &work_bot),
+        dir.path()
+            .join("supervisor-chat")
+            .join("chat-outbox-work.json")
+    );
+    assert!(!transient(&RequestFailure::new(
+        ferryx_hub::holder::SUPERVISOR_HOLDER_UNREACHABLE,
+        "unreachable"
+    )));
+    assert!(!transient(&RequestFailure::new(
+        ferryx_hub::holder::SUPERVISOR_NOT_HOSTED,
+        "not hosted"
+    )));
+}

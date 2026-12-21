@@ -62,13 +62,33 @@ impl<'a> ChatRoute<'a> {
     }
 }
 
-/// Runs (or forwards, or queues) one chat op for `caller`.
+/// Runs (or forwards, or queues) one chat op for `caller` on the hosted bot.
+/// An explicit foreign `supervisor_id` (or an unhosted machine) is refused before anything
+/// can touch the outbox (D15, D18).
 pub(crate) async fn handle(
     state: &Arc<RemoteGatewayState>,
     op: ChatOp,
     caller: ChatCaller,
 ) -> Result<Value, RequestFailure> {
-    let Some(outbox) = chat_outbox::daemon_outbox() else {
+    handle_for(state, op, caller, None, super::AbsentBot::Hosted).await
+}
+
+/// [`handle`] scoped by `supervisor_id` (`AbsentBot::Hosted` for local/device callers,
+/// `AbsentBot::Default` for paired peers). Foreign bots and unhosted machines never queue
+/// sends in the local chat outbox.
+pub(crate) async fn handle_for(
+    state: &Arc<RemoteGatewayState>,
+    op: ChatOp,
+    caller: ChatCaller,
+    supervisor_id: Option<&str>,
+    absent: super::AbsentBot,
+) -> Result<Value, RequestFailure> {
+    let bot = super::require_hosted_bot_async(Some(state), supervisor_id, absent).await?;
+    let hosted = super::hosted_state();
+    if hosted.bot() != Some(&bot) {
+        return Err(super::not_hosted_failure(&bot, &hosted));
+    }
+    let Some(outbox) = chat_outbox::daemon_outbox_for(&bot) else {
         return Err(RequestFailure::new(
             "SUPERVISOR_UNAVAILABLE",
             "this machine has no data directory for supervisor chat",

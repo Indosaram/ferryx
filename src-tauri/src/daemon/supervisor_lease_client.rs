@@ -199,6 +199,44 @@ impl HolderLookup {
         }
     }
 
+    /// Test-only helper: seeds a live cached holder entry for `supervisor`.
+    #[cfg(test)]
+    pub(crate) fn cache_holder_for_test(
+        &self,
+        supervisor: &SupervisorId,
+        holder: Option<crate::remote::protocol::SupervisorBotHolder>,
+    ) {
+        let mut cache = self.cache.lock();
+        match holder {
+            Some(holder) => {
+                cache.insert(
+                    supervisor.as_str().to_owned(),
+                    CachedHolder {
+                        holder,
+                        until: tokio::time::Instant::now() + Duration::from_secs(60),
+                    },
+                );
+            }
+            None => {
+                cache.remove(supervisor.as_str());
+            }
+        }
+    }
+
+    /// The currently cached live holder of `supervisor`, without contacting the relay.
+    /// Used by `SUPERVISOR_NOT_HOSTED` refusals to preserve known holder details synchronously.
+    pub fn cached(
+        &self,
+        supervisor: &SupervisorId,
+    ) -> Option<crate::remote::protocol::SupervisorBotHolder> {
+        let now = tokio::time::Instant::now();
+        self.cache
+            .lock()
+            .get(supervisor.as_str())
+            .filter(|entry| now < entry.until)
+            .map(|entry| entry.holder.clone())
+    }
+
     /// The machine holding bot `supervisor`'s lease now, `None` when no machine holds it. A
     /// relay without `supervisorLeaseV2` is `SUPERVISOR_RELAY_TOO_OLD` for a bot other than
     /// `default`; for `default` it is `None` (the caller keeps its v1 path). A refusal
