@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
   ClipboardPaste,
   CornerDownLeft,
   Delete,
@@ -14,6 +15,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { haptic } from "../remote/haptics";
 
 export type DockModifierState = "off" | "oneshot" | "locked";
 
@@ -33,8 +35,17 @@ export const HOLD_REPEAT_INTERVAL_MS = 55;
 /** Trackpad drags shorter than the deadzone send nothing; past it, every step sends one arrow. */
 export const TRACKPAD_DEADZONE_PX = 14;
 export const TRACKPAD_STEP_PX = 18;
+/** Upward swipe distance on an arrow key that emits its navigation counterpart (Home/End/PgUp/PgDn). */
+export const ARROW_SWIPE_THRESHOLD_PX = -28;
 
-type ArrowAction = "up" | "down" | "left" | "right";
+export type ArrowAction = "up" | "down" | "left" | "right";
+
+export const ARROW_SWIPE_SEQUENCES: Readonly<Record<ArrowAction, string>> = {
+  left: "\x1b[H",
+  right: "\x1b[F",
+  up: "\x1b[5~",
+  down: "\x1b[6~",
+};
 
 /**
  * Arrow keys for a trackpad drag of (dx, dy) from its anchor: the dominant axis only, one key per
@@ -125,6 +136,8 @@ type MobileKeyDockProps = {
   keyboardOpen?: boolean;
   /** Receives clipboard text read on an explicit Paste tap; the Paste key is shown only with it. */
   onPasteText?: (text: string) => void;
+  /** Blurs the active terminal input sink to dismiss the soft keyboard without losing session focus. */
+  onHideKeyboard?: () => void;
 };
 
 /** Keys that already carry their chord and ignore latched modifiers. */
@@ -165,6 +178,7 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   compact = false,
   keyboardOpen = false,
   onPasteText,
+  onHideKeyboard,
 }) => {
   const [isExpanded, setIsExpanded] = useState(false);
   const [trackpadOpen, setTrackpadOpen] = useState(false);
@@ -187,6 +201,7 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   const repeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const longPressRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressFiredRef = useRef(false);
+  const arrowSwipeRef = useRef<{ action: ArrowAction; startY: number; swiped: boolean } | null>(null);
   const trackpadAnchorRef = useRef<{ x: number; y: number } | null>(null);
   const miniDragRef = useRef<{ startY: number; startTop: number; lastX: number } | null>(null);
   const miniDockRef = useRef<HTMLDivElement | null>(null);
@@ -215,13 +230,17 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   };
 
   const vibrate = () => {
-    if (!("vibrate" in navigator)) return;
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-    try {
-      navigator.vibrate(15);
-    } catch {
-      // Haptics are optional; a refusing platform simply stays silent.
+    haptic("selection");
+  };
+
+  const hideKeyboard = () => {
+    vibrate();
+    if (onHideKeyboard) {
+      onHideKeyboard();
+      return;
     }
+    const active = document.activeElement;
+    if (active instanceof HTMLElement) active.blur();
   };
 
   const toggleModifier = (name: DockModifierName) => {
@@ -392,6 +411,37 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
     />
   );
 
+  const arrowKey = (action: ArrowAction, ariaLabel: string, icon: React.ReactNode) => (
+    <KeyButton
+      icon={icon}
+      ariaLabel={ariaLabel}
+      title={`${ariaLabel} (swipe up for ${
+        action === "left" ? "Home" : action === "right" ? "End" : action === "up" ? "Page Up" : "Page Down"
+      })`}
+      onClick={(event) => {
+        if (event.detail === 0) triggerKey(action);
+      }}
+      onPress={(event) => {
+        arrowSwipeRef.current = { action, startY: event.clientY, swiped: false };
+        startRepeat(action);
+      }}
+      onPointerMove={(event) => {
+        const swipe = arrowSwipeRef.current;
+        if (!swipe || swipe.action !== action || swipe.swiped) return;
+        if (event.clientY - swipe.startY <= ARROW_SWIPE_THRESHOLD_PX) {
+          swipe.swiped = true;
+          stopGestureTimers();
+          haptic("light");
+          onSendKeyRef.current(ARROW_SWIPE_SEQUENCES[action]);
+        }
+      }}
+      onRelease={() => {
+        arrowSwipeRef.current = null;
+        stopGestureTimers();
+      }}
+    />
+  );
+
   return (
     <div
       data-testid="mobile-key-dock"
@@ -507,17 +557,23 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
 
       {showNavigationRow ? (
         <div data-testid="mobile-key-dock-navigation" className="grid grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 px-2 pt-1">
-          {repeatKey("left", "Left", <ArrowLeft className={ARROW_ICON} aria-hidden="true" />)}
-          {repeatKey("up", "Up", <ArrowUp className={ARROW_ICON} aria-hidden="true" />)}
-          {repeatKey("down", "Down", <ArrowDown className={ARROW_ICON} aria-hidden="true" />)}
-          {repeatKey("right", "Right", <ArrowRight className={ARROW_ICON} aria-hidden="true" />)}
+          {arrowKey("left", "Left", <ArrowLeft className={ARROW_ICON} aria-hidden="true" />)}
+          {arrowKey("up", "Up", <ArrowUp className={ARROW_ICON} aria-hidden="true" />)}
+          {arrowKey("down", "Down", <ArrowDown className={ARROW_ICON} aria-hidden="true" />)}
+          {arrowKey("right", "Right", <ArrowRight className={ARROW_ICON} aria-hidden="true" />)}
           {repeatKey("backspace", "Backspace", <Delete className={ARROW_ICON} aria-hidden="true" />)}
           <KeyButton
             icon={<CornerDownLeft className={ARROW_ICON} aria-hidden="true" />}
             ariaLabel="Enter"
             title="Enter"
             onClick={() => triggerKey("enter")}
-            className="col-span-2"
+          />
+          <KeyButton
+            icon={<ChevronDown className={ARROW_ICON} aria-hidden="true" />}
+            ariaLabel="Hide keyboard"
+            title="Hide keyboard"
+            testId="mobile-key-dock-hide-keyboard"
+            onClick={hideKeyboard}
           />
         </div>
       ) : null}
@@ -567,6 +623,7 @@ function KeyButton({
   active,
   onClick,
   onPress,
+  onPointerMove,
   onRelease,
   className = "",
   title,
@@ -581,7 +638,9 @@ function KeyButton({
   active?: boolean;
   onClick: (event: React.MouseEvent<HTMLButtonElement>) => void;
   /** Pointer press, for hold-to-repeat and long-press; focus stays where it was either way. */
-  onPress?: () => void;
+  onPress?: (event: React.PointerEvent<HTMLButtonElement>) => void;
+  /** Pointer movement while pressed (e.g. swipe-up arrow shortcuts). */
+  onPointerMove?: (event: React.PointerEvent<HTMLButtonElement>) => void;
   /** Every way a press can end, so no repeat or long-press timer outlives the finger. */
   onRelease?: () => void;
   className?: string;
@@ -598,8 +657,9 @@ function KeyButton({
       onClick={onClick}
       onPointerDown={(e) => {
         e.preventDefault();
-        onPress?.();
+        onPress?.(e);
       }}
+      onPointerMove={onPointerMove}
       // WebKit on iOS still moves focus on the compatibility mousedown it synthesizes after the
       // tap, even with pointerdown prevented. That blur closes the soft keyboard, the dock jumps
       // down with it, and the click lands on nothing, so the first key after typing was lost.

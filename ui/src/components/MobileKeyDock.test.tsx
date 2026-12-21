@@ -1,7 +1,17 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
+const { mockHaptic } = vi.hoisted(() => ({
+  mockHaptic: vi.fn(),
+}));
+
+vi.mock("../remote/haptics", () => ({
+  haptic: mockHaptic,
+}));
+
 import {
+  ARROW_SWIPE_SEQUENCES,
+  ARROW_SWIPE_THRESHOLD_PX,
   HOLD_REPEAT_INITIAL_DELAY_MS,
   HOLD_REPEAT_INTERVAL_MS,
   MobileKeyDock,
@@ -37,7 +47,10 @@ function useFakeTimers() {
 const button = (name: string) => screen.getByRole("button", { name });
 
 describe("MobileKeyDock", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    mockHaptic.mockReset();
+  });
 
   it("keeps Enter, the arrows, More keys and the Line toggle in fixed grid rows instead of a hidden scroller", () => {
     // Given: a dock with the input-mode toggle
@@ -375,6 +388,75 @@ describe("MobileKeyDock", () => {
       fireEvent.pointerMove(handle, { clientX: 900, clientY: -5_000 });
       fireEvent.pointerUp(handle, { clientX: 900, clientY: -5_000 });
       expect(screen.getByTestId("mobile-key-dock-mini").style.top).toBe("8px");
+    });
+  });
+
+  describe("arrow swipe shortcuts and hide keyboard", () => {
+    it("emits Home/End/PageUp/PageDown on upward swipe (dy <= -28px) on arrow keys with haptic tick", () => {
+      stubPointerEvents();
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+
+      expect(ARROW_SWIPE_THRESHOLD_PX).toBe(-28);
+
+      const cases: ReadonlyArray<[label: string, expected: string]> = [
+        ["Left", ARROW_SWIPE_SEQUENCES.left],
+        ["Right", ARROW_SWIPE_SEQUENCES.right],
+        ["Up", ARROW_SWIPE_SEQUENCES.up],
+        ["Down", ARROW_SWIPE_SEQUENCES.down],
+      ];
+
+      for (const [label, expected] of cases) {
+        onSendKey.mockClear();
+        mockHaptic.mockClear();
+        const arrowBtn = button(label);
+
+        fireEvent.pointerDown(arrowBtn, { clientX: 50, clientY: 100 });
+        fireEvent.pointerMove(arrowBtn, { clientX: 50, clientY: 72 });
+        fireEvent.pointerUp(arrowBtn, { clientX: 50, clientY: 72 });
+
+        expect(onSendKey).toHaveBeenCalledWith(expected);
+        expect(mockHaptic).toHaveBeenCalledWith("light");
+      }
+    });
+
+    it("does not emit swipe-up sequence when upward movement is shorter than 28px", () => {
+      stubPointerEvents();
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+
+      const leftBtn = button("Left");
+      fireEvent.pointerDown(leftBtn, { clientX: 50, clientY: 100 });
+      fireEvent.pointerMove(leftBtn, { clientX: 50, clientY: 80 });
+      fireEvent.pointerUp(leftBtn, { clientX: 50, clientY: 80 });
+
+      expect(onSendKey).toHaveBeenCalledWith("left");
+      expect(onSendKey).not.toHaveBeenCalledWith("\x1b[H");
+    });
+
+    it("calls onHideKeyboard when Hide keyboard button is clicked", () => {
+      const onSendKey = vi.fn();
+      const onHideKeyboard = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} onHideKeyboard={onHideKeyboard} />);
+
+      fireEvent.click(screen.getByTestId("mobile-key-dock-hide-keyboard"));
+
+      expect(onHideKeyboard).toHaveBeenCalledTimes(1);
+      expect(mockHaptic).toHaveBeenCalledWith("selection");
+    });
+
+    it("blurs the active element when Hide keyboard is clicked without onHideKeyboard prop", () => {
+      const onSendKey = vi.fn();
+      const input = document.createElement("input");
+      document.body.appendChild(input);
+      input.focus();
+      const blurSpy = vi.spyOn(input, "blur");
+
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+      fireEvent.click(screen.getByTestId("mobile-key-dock-hide-keyboard"));
+
+      expect(blurSpy).toHaveBeenCalledTimes(1);
+      input.remove();
     });
   });
 });
