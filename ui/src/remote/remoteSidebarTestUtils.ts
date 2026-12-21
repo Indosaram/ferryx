@@ -112,6 +112,13 @@ export function requireSidebarRow(workspaceId: string, slug: string | null, root
 }
 
 /** Waits for one sidebar row and returns its select button. */
+/** The worktree row whose name matches, not one of the session rows listed under it. */
+export function queryWorktreeOption(container: HTMLElement, name: RegExp): HTMLElement | null {
+  return within(container).queryAllByRole("button", { name }).find((button) =>
+    button.closest('[data-testid="remote-sidebar-session-row"]') === null
+    && button.getAttribute("data-testid") !== "remote-sidebar-sessions-expand") ?? null;
+}
+
 export function findSidebarRow(workspaceId: string, slug: string | null): Promise<HTMLElement> {
   return waitFor(() => requireSidebarRow(workspaceId, slug));
 }

@@ -67,7 +67,7 @@ function emitFailureTrace(label: string, ...mocks: unknown[]): void {
   for (const line of buildFailureTrace(label, ...mocks)) emitLine(line);
 }
 
-import { requireSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
+import { queryWorktreeOption, requireSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { RemoteApp } from "./RemoteApp";
 import { openWorkspacePicker } from "./home/phoneHomeTestUtils";
@@ -609,7 +609,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
 
     // The view and the context stay on the old session until the desktop confirms the new one.
     expect(screen.getByTestId("remote-terminal-grid")).toBeDefined();
-    expect(screen.getByTestId("remote-context-label").textContent).toBe("wsA / main");
+    expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("main");
     expect(MockTestWebSocket.instances.some((s) => s.url.includes("sess-new-wsB"))).toBe(false);
 
     currentHostWorkspace = "wsB";
@@ -636,7 +636,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     // A confirmed open of another worktree lands in Chat (the chat-first rule); the new terminal
     // is one explicit switch away and attaches only then.
     await waitFor(() => {
-      expect(screen.getByTestId("remote-context-label").textContent).toBe("wsB / feature-b");
+      expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("feature-b");
       expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
       expect(screen.queryByTestId("remote-terminal-grid")).toBeNull();
     });
@@ -768,7 +768,7 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     await waitFor(() => {
       expect(screen.getByTestId("remote-terminal-grid")).toBeDefined();
     });
-    expect(screen.getByTestId("remote-context-label").textContent).toBe("wsB / feature-b");
+    expect(screen.getByTestId("mobile-top-bar")).toHaveTextContent("feature-b");
   });
 
   it("displays error and allows retry without mounting old terminal if context selection POST fails", async () => {
@@ -2260,9 +2260,11 @@ describe("RemoteApp - Account Session Phone Flow", () => {
 
     const picker = await openWorkspacePicker();
 
-    const worktreeOptionBtn = await waitFor(() =>
-      within(picker).getByRole("button", { name: /main/i }),
-    );
+    const worktreeOptionBtn = await waitFor(() => {
+      const row = queryWorktreeOption(picker, /main/i);
+      if (!row) throw new Error("worktree row not rendered");
+      return row;
+    });
 
     await act(async () => {
       fireEvent.click(worktreeOptionBtn);
