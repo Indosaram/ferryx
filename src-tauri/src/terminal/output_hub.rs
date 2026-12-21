@@ -709,26 +709,23 @@ impl BoundedBuffer {
                     available_from_sequence: self.gap_floor,
                 });
             }
-            if let Some(first) = first {
-                if requested < first.saturating_sub(1) || requested > last.unwrap_or(0) {
-                    Some(ReplayGap {
-                        requested_after_sequence: requested,
-                        available_from_sequence: first,
-                    })
-                } else {
-                    None
-                }
-            } else if requested.checked_add(1) != Some(self.next_sequence()) {
-                // An empty ring (nothing published yet, or one oversized chunk evicted
-                // everything) still has nothing to replay for a client that saw the last
-                // sequence; any other request lost output or is ahead of the stream.
-                Some(ReplayGap {
-                    requested_after_sequence: requested,
-                    available_from_sequence: self.next_sequence(),
-                })
-            } else {
-                None
-            }
+            // The stream's end is the sequence counter, not the ring's last record: the ring can
+            // be empty while the stream is not (an oversized chunk evicts everything).
+            let next = self.next_sequence();
+            let caught_up = requested.checked_add(1) == Some(next);
+            let available_from = match first {
+                _ if caught_up => return None,
+                Some(first) if requested + 1 < first || requested >= next => first,
+                // Retained history covers the cursor and the ring still holds output to
+                // follow it, so a delta continues the client's stream.
+                Some(_) if self.start_sequence().is_some() => return None,
+                // An empty ring has nothing after the cursor to send although output followed.
+                _ => next,
+            };
+            Some(ReplayGap {
+                requested_after_sequence: requested,
+                available_from_sequence: available_from,
+            })
         });
         let full = after_sequence.is_none() || gap.is_some();
         // Full reconstruction uses retained VT units; contiguous deltas and the
