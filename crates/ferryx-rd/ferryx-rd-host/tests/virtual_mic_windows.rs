@@ -27,7 +27,14 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER,
     CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CR_SUCCESS, HCMNOTIFICATION,
 };
-use windows::Win32::Foundation::{CloseHandle, LocalFree, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, WAIT_OBJECT_0};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, WAIT_OBJECT_0,
+};
+use windows::Win32::Media::Audio::{
+    eCapture, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+};
 use windows::Win32::Media::Audio::{AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVINTERFACE_AUDIO_CAPTURE};
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
@@ -35,16 +42,11 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Media::Audio::{
-    eCapture, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
-};
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_LPWSTR;
 
 const ENDPOINT_NAME: &str = "Ferryx Microphone";
@@ -100,7 +102,11 @@ impl CaptureArrivals {
             )
         };
         assert_eq!(result, CR_SUCCESS, "CM_Register_Notification");
-        Self { notify, rx, _tx: tx }
+        Self {
+            notify,
+            rx,
+            _tx: tx,
+        }
     }
 
     /// Returns `check()` once it yields a value, re-checking after every
@@ -350,8 +356,14 @@ fn driver_lifecycle_on_a_test_signed_vm() {
         let raw = raw_control_handle();
         let mut buf = [0u8; 16];
         let mut moved = 0u32;
-        assert!(ReadFile(raw, Some(&mut buf), Some(&mut moved), None).is_err(), "ReadFile");
-        assert!(WriteFile(raw, Some(&buf), Some(&mut moved), None).is_err(), "WriteFile");
+        assert!(
+            ReadFile(raw, Some(&mut buf), Some(&mut moved), None).is_err(),
+            "ReadFile"
+        );
+        assert!(
+            WriteFile(raw, Some(&buf), Some(&mut moved), None).is_err(),
+            "WriteFile"
+        );
         assert!(FlushFileBuffers(raw).is_err(), "FlushFileBuffers");
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // The I/O manager may answer this for the device object itself; the

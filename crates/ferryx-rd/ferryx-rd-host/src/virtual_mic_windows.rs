@@ -93,9 +93,8 @@ mod imp {
         DiUninstallDriverW, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList,
         SetupDiCreateDeviceInfoW, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
         SetupDiGetClassDevsW, SetupDiGetDeviceInstallParamsW, SetupDiGetDeviceRegistryPropertyW,
-        SetupDiGetINFClassW,
-        SetupDiSetDeviceRegistryPropertyW, UpdateDriverForPlugAndPlayDevicesW, DICD_GENERATE_ID,
-        DIF_REGISTERDEVICE, DIF_REMOVE, DIGCF_ALLCLASSES,
+        SetupDiGetINFClassW, SetupDiSetDeviceRegistryPropertyW, UpdateDriverForPlugAndPlayDevicesW,
+        DICD_GENERATE_ID, DIF_REGISTERDEVICE, DIF_REMOVE, DIGCF_ALLCLASSES,
         DIUNINSTALLDRIVER_FLAGS, DI_NEEDREBOOT, DI_NEEDRESTART, HDEVINFO, INSTALLFLAG_FORCE,
         MAX_CLASS_NAME_LEN, SPDRP_HARDWAREID, SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W,
     };
@@ -104,7 +103,6 @@ mod imp {
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows::Win32::System::IO::DeviceIoControl;
-
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
