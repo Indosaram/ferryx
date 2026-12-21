@@ -1547,6 +1547,10 @@ export function RemoteTerminal({
     let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
     let backoffAttempt = 0;
     let reconnectAttempts = 0;
+    // Where the host said its output ended. A redial asks only for what follows it: the screen is
+    // sent whole either way, and replaying a long history leaves hosts without
+    // `without_history` no room for the first screen, which closed every attempt.
+    let attachedEndSequence: string | null = null;
     let disposed = false;
     let dialSequence = 0;
     let wakeMicrotask = false;
@@ -2214,6 +2218,9 @@ export function RemoteTerminal({
 
                 if (addressed) {
                   identityConfirmed = true;
+                  if (typeof parsed.endSequence === "string" && /^[1-9]\d*$/.test(parsed.endSequence)) {
+                    attachedEndSequence = parsed.endSequence;
+                  }
                   currentIncarnation = String(parsed.generation);
                   clearHandshakeTimer();
                   isTerminalReadyRef.current = true;
@@ -2296,7 +2303,7 @@ export function RemoteTerminal({
         const displace = takeoverBudgetRef.current;
         takeoverBudgetRef.current = false;
         if (displace) onTakeoverConsumed?.();
-        const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid${displace ? "&takeover=1" : ""}`;
+        const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid${displace ? "&takeover=1" : ""}${attachedEndSequence ? `&afterSequence=${attachedEndSequence}` : ""}`;
         try {
           const socketOrPromise = createWebSocket(pathAndQuery);
           if (socketOrPromise instanceof Promise) {
@@ -3246,7 +3253,7 @@ export function RemoteTerminal({
           <span className="min-w-0 flex-1">
             <span className="block truncate text-base leading-5">Keep screen on</span>
             <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">
-              {wakeLockSupported ? "Stop the phone from dimming while this terminal is open" : "This browser can't keep the screen on"}
+              {wakeLockSupported ? "Only while this terminal is open" : "This browser can't keep the screen on"}
             </span>
           </span>
           <span
@@ -3303,9 +3310,9 @@ export function RemoteTerminal({
               type="button"
               data-testid="remote-terminal-retry-now"
               onClick={retryTerminal}
-              className="rounded-full border border-chat-border bg-chat-surface px-2 py-0.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 text-xs font-medium leading-tight text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="group inline-flex items-center focus-visible:outline-none [@media(pointer:coarse)]:min-h-11"
             >
-              Retry now
+              <span className="rounded-full bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors group-hover:bg-chat-surface-hover group-focus-visible:ring-1 group-focus-visible:ring-ring">Retry now</span>
             </button>
           ) : null}
           {showKeyDock && !hostedOptions ? (

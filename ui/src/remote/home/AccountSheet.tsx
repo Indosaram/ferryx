@@ -114,10 +114,10 @@ export function AccountSheet({ open, onOpenChange, email, onOpenAppearance, onOp
       {step === "summary" ? (
         <>
           <div className="flex min-h-12 items-center gap-3 px-3 py-2">
-            <UserRound aria-hidden="true" className="size-5 shrink-0 text-chat-foreground-secondary" />
+            <UserRound aria-hidden="true" className="size-[1.125rem] shrink-0 text-chat-foreground-secondary" />
             <span className="min-w-0 flex-1">
-              <span className="block text-sm text-chat-foreground-secondary">Signed in as</span>
-              <span data-testid="account-email" className="block break-all text-base text-chat-foreground">{email ?? "Email unavailable on this device"}</span>
+              <span className="block text-[0.8125rem] text-chat-foreground-secondary">Signed in as</span>
+              <span data-testid="account-email" className="block break-all text-[0.9375rem] leading-5 text-chat-foreground">{email ?? "Email unavailable on this device"}</span>
             </span>
           </div>
           {onOpenAppearance ? (
@@ -151,16 +151,17 @@ export function AccountSheet({ open, onOpenChange, email, onOpenAppearance, onOp
               onSignOut();
             }}
           />
-          <div className="mt-6 border-t border-chat-border pt-2">
+          <div className="mx-3 my-2 border-t border-chat-border" />
+          <div>
             <button
               ref={deleteOpenRef}
               type="button"
               data-testid="account-delete-open"
               onClick={() => goTo("confirm")}
-              className="flex min-h-12 w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-chat-danger transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-danger transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
-              <Trash2 aria-hidden="true" className="size-5 shrink-0" />
-              <span className="text-base">Delete account…</span>
+              <Trash2 aria-hidden="true" className="size-[1.125rem] shrink-0" />
+              <span className="text-[0.9375rem] leading-5">Delete account…</span>
             </button>
           </div>
         </>

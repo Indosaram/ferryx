@@ -254,25 +254,17 @@ export function ModelReasoningSheet({
           <span aria-hidden="true" className="h-1 w-9 rounded-full bg-chat-border/80" />
         </div>
 
-        <div className="flex items-center justify-between px-3 py-2">
-          <button
-            type="button"
-            aria-label="Collapse"
-            onClick={onClose}
-            className="grid size-10 place-items-center rounded-full text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
-          >
-            <ChevronDown aria-hidden="true" className="size-5" />
-          </button>
-          <h2 className="text-[15.5px] font-semibold tracking-[-0.01em] text-chat-foreground">
+        <div className="flex items-center justify-between py-1 pl-4 pr-2">
+          <h2 className="text-[0.9375rem] font-semibold text-chat-foreground">
             Model &amp; reasoning
           </h2>
           <button
             type="button"
             aria-label="Close"
             onClick={onClose}
-            className="grid size-10 place-items-center rounded-full text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
+            className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
           >
-            <X aria-hidden="true" className="size-5" />
+            <X aria-hidden="true" className="size-4" />
           </button>
         </div>
 

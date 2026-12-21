@@ -1,4 +1,4 @@
-import { Palette } from "lucide-react";
+import { Check, Palette } from "lucide-react";
 import { useEffect, useState } from "react";
 import { T3ThemeStoreSection } from "../../components/settings/T3ThemeStoreSection";
 import { ThemeImportDialog } from "../../components/settings/ThemeImportDialog";
@@ -9,6 +9,7 @@ import {
   usePublishedEnvironmentThemes,
   type AppearanceTheme,
 } from "../../lib/appearanceSettings";
+import { cn } from "../../lib/cn";
 import type { ThemeDocumentV1 } from "../../lib/themeDocument";
 import { CURATED_THEMES } from "../../lib/themePalettes";
 import { MobileSheet } from "../chat/MobileSheet";
@@ -29,6 +30,21 @@ export function RemoteAppearanceButton({ open, onOpen }: { open: boolean; onOpen
       className="flex size-11 shrink-0 items-center justify-center rounded-lg text-chat-foreground-secondary hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
       <Palette aria-hidden="true" className="size-4" />
+    </button>
+  );
+}
+
+/** One installed theme; the check slot is always there so choosing never moves a label. */
+function ThemeButton({ label, selected, onSelect }: { label: string; selected: boolean; onSelect: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      onClick={onSelect}
+      className={cn(CONTROL, "flex items-center justify-between gap-2 text-left hover:bg-chat-surface-hover", selected && "bg-chat-surface-raised font-medium")}
+    >
+      <span className="min-w-0 truncate">{label}</span>
+      <Check aria-hidden="true" className={cn("size-4 shrink-0", !selected && "invisible")} />
     </button>
   );
 }
@@ -83,10 +99,10 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
       )}
 
       <section aria-label="Curated T3 Code themes" className="space-y-1.5">
-        <h3 className="text-sm text-chat-foreground">Curated T3 Code themes</h3>
+        <h3 className="text-sm text-chat-foreground">T3 Code themes</h3>
         <div className="grid grid-cols-2 gap-2">
           {CURATED_THEMES.map((theme) => (
-            <button key={theme.id} type="button" className={CONTROL} aria-pressed={settings.activeCustomThemeId === theme.id} onClick={() => selectTheme(theme.id)}>{theme.label}</button>
+            <ThemeButton key={theme.id} label={theme.label} selected={settings.activeCustomThemeId === theme.id} onSelect={() => selectTheme(theme.id)} />
           ))}
         </div>
       </section>
@@ -94,14 +110,14 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
       {settings.customThemes.length > 0 ? (
         <section aria-label="Installed themes" className="space-y-2">
           <h3 className="text-sm text-chat-foreground">Installed themes</h3>
-          {settings.customThemes.map((theme) => <button key={theme.id} type="button" className={CONTROL} aria-pressed={settings.activeCustomThemeId === theme.id} onClick={() => selectTheme(theme.id)}>{theme.name}</button>)}
+          {settings.customThemes.map((theme) => <ThemeButton key={theme.id} label={theme.name} selected={settings.activeCustomThemeId === theme.id} onSelect={() => selectTheme(theme.id)} />)}
         </section>
       ) : null}
 
       {publishedThemes.length > 0 ? (
         <section aria-label="Environment themes" className="space-y-2">
           <h3 className="text-sm text-chat-foreground">Environment themes</h3>
-          {publishedThemes.map(({ doc }) => <button key={doc.id} type="button" className={CONTROL} aria-pressed={settings.activeCustomThemeId === doc.id} onClick={() => selectTheme(doc.id)}>{doc.name}</button>)}
+          {publishedThemes.map(({ doc }) => <ThemeButton key={doc.id} label={doc.name} selected={settings.activeCustomThemeId === doc.id} onSelect={() => selectTheme(doc.id)} />)}
         </section>
       ) : null}
 

@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
-import { AGENT_FAILURE_SOURCE, collapseAgentFailures } from "./agentFailure";
+import { AGENT_FAILURE_SOURCE, collapseAgentFailures, collapseAgentFailureTurns } from "./agentFailure";
 import { MobileChatMessage } from "./MobileChatMessage";
 import type { ReferencePart } from "./referenceTypes";
 
@@ -53,5 +53,16 @@ describe("agent failure notices", () => {
     expect(summary).toContain("The agent hit an error");
     expect(summary).not.toContain("attempts");
     expect(screen.getByText("Recovered and finished.")).toBeInTheDocument();
+  });
+});
+
+describe("collapseAgentFailureTurns", () => {
+  it("draws retries recorded as separate turns as one notice and leaves other turns alone", () => {
+    const failed = (id: string, text: string) => ({ id, role: "assistant", referenceParts: collapseAgentFailures([{ kind: "text" as const, text }]) });
+    const reply = { id: "r", role: "assistant", referenceParts: [{ kind: "text" as const, text: "Done." }] };
+    const out = collapseAgentFailureTurns([failed("a", "Error: 429: slow down"), failed("b", "Error: 429: slow down"), failed("c", "Error: 529 busy"), reply, failed("d", "Error: 429: slow down")]);
+    expect(out.map((turn) => turn.id)).toEqual(["a", "r", "d"]);
+    expect(out[0].referenceParts).toEqual([expect.objectContaining({ source: AGENT_FAILURE_SOURCE, attempts: 3, text: "Error: 429: slow down\n\nError: 529 busy" })]);
+    expect(out[1]).toBe(reply);
   });
 });

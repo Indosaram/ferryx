@@ -69,6 +69,45 @@ export function collapseAgentFailures(parts: readonly ReferencePart[]): readonly
   return out;
 }
 
+/**
+ * An agent may record every retry as its own turn. A run of assistant turns holding nothing but a
+ * failure notice becomes the run's first turn, with every attempt counted in its one notice.
+ */
+export function collapseAgentFailureTurns<T extends { readonly role: string; readonly referenceParts?: readonly ReferencePart[] }>(
+  turns: readonly T[],
+): T[] {
+  const out: T[] = [];
+  let runParts: readonly ReferencePart[] | null = null;
+  for (const turn of turns) {
+    const parts = turn.referenceParts ?? [];
+    const failureOnly =
+      turn.role === "assistant" &&
+      parts.length > 0 &&
+      parts.every((part) => part.kind === "notice" && part.source === AGENT_FAILURE_SOURCE);
+    if (!failureOnly) {
+      runParts = null;
+      out.push(turn);
+      continue;
+    }
+    if (runParts === null) {
+      runParts = parts;
+      out.push(turn);
+      continue;
+    }
+    runParts = [...runParts, ...parts];
+    const notices = runParts.filter((part) => part.kind === "notice");
+    out[out.length - 1] = {
+      ...out[out.length - 1],
+      referenceParts: [{
+        ...notices[0],
+        text: [...new Set(notices.flatMap((part) => part.text.split("\n\n")))].join("\n\n"),
+        attempts: notices.reduce((total, part) => total + (part.attempts ?? 1), 0),
+      }],
+    };
+  }
+  return out;
+}
+
 /** The notice's one line: what went wrong in words a phone user reads, and how many times. */
 export function agentFailureLabel(text: string, attempts: number | null | undefined): string {
   const transport = text.split("\n\n").some((raw) => agentFailureKind(raw) === "transport");

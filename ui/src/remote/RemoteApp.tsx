@@ -400,7 +400,7 @@ import {
   REPAIR_REQUIRED,
 } from "./relayE2E";
 import { userFacingError } from "./userFacingError";
-import { collapseAgentFailures } from "./chat/agentFailure";
+import { collapseAgentFailures, collapseAgentFailureTurns } from "./chat/agentFailure";
 import { remoteVoicePort, type VoiceFetch } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import { createRemoteMailTransport } from "./remoteMailTransport";
@@ -1357,6 +1357,8 @@ export async function fetchChatSessionRows(args: {
 }
 
 const CHAT_REFRESH_WARNING = "Couldn't refresh the chat. Showing the last messages received.";
+/** The same failure while there is nothing on screen yet; the read repeats every few seconds. */
+const CHAT_LOAD_WARNING = "Couldn't load this chat yet. Trying again.";
 const CHAT_UNAVAILABLE_WARNING = "This session's chat can't be shown on this phone.";
 const CHAT_NO_READER_WARNING =
   "No agent is running in this terminal, so there is no chat to show. Open the terminal to see its output.";
@@ -7434,7 +7436,9 @@ export const RemoteHostConnection: React.FC<{
   /** Older pages first, then the newest page and the user's own pending echoes. */
   const chatTranscript = useMemo(
     () => {
-      const all = chatOlderMessages.length === 0 ? chatMessages : [...chatOlderMessages, ...chatMessages];
+      const all = collapseAgentFailureTurns(
+        chatOlderMessages.length === 0 ? chatMessages : [...chatOlderMessages, ...chatMessages],
+      );
       // A turn id is its content, so a repeated turn repeats it: each repeat gets its own key.
       const seen = new Map<string, number>();
       return all.map((message) => {
@@ -7521,6 +7525,11 @@ export const RemoteHostConnection: React.FC<{
     machineDisplayName?: string;
   } | null>(null);
   const newWorktreeSlug = worktreeSlugFrom(newWorktreeName);
+  const newWorktreeProject = workspaceDisplayLabel(newWorktreeTarget?.workspaceId ?? null);
+  const newWorktreeTargetLabel = [
+    newWorktreeProject ? `In ${newWorktreeProject}` : null,
+    newWorktreeTarget?.machineDisplayName ? `on ${newWorktreeTarget.machineDisplayName}` : null,
+  ].filter(Boolean).join(" ");
   const openWorktreeDialogFor = useCallback((target: { machineId: string | null; workspaceId: string; machineDisplayName?: string } | null) => {
     if (!target?.workspaceId || target.workspaceId.startsWith("ssh:")) return;
     setNewWorktreeTarget(target);
@@ -8483,7 +8492,10 @@ export const RemoteHostConnection: React.FC<{
     chatStructuredMode
       ? (agentDisplayNameForType(activeStructuredProvider) ?? activeStructuredProvider)
       : checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
-  const mobileContextLabel = checkoutName ?? contextName(model.context);
+  // Under the checkout the phone names its project: "main" alone is the same in every one.
+  const mobileContextLabel = phoneHome
+    ? workspaceDisplayLabel(model.context.workspaceId) ?? ""
+    : checkoutName ?? contextName(model.context);
   const mobileAgentType = chatStructuredMode ? activeStructuredProvider : (activeTerminalTab?.agentType ?? null);
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
   const handleMobileNewChat = () => {
@@ -9404,7 +9416,7 @@ export const RemoteHostConnection: React.FC<{
                   (!desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode) ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
                     ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING)
-                    : chatWarnings
+                    : chatWarnings.map((warning) => warning === CHAT_REFRESH_WARNING ? CHAT_LOAD_WARNING : warning)
                 }
                 isRunning={
                   !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
@@ -9655,7 +9667,6 @@ export const RemoteHostConnection: React.FC<{
         open={menuOpen}
         onOpenChange={setMenuOpen}
         onOpenSearch={historySearchAvailable ? () => setSearchOpen(true) : undefined}
-        onOpenSwitcher={phoneHome && sessionSheetTabs.length >= 1 ? () => setSwitcherOpen(true) : undefined}
         onOpenChat={viewMode !== "chat" ? () => setViewMode("chat") : undefined}
         onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
         terminalOptionsRef={!desktopSidebar && viewMode === "terminal" ? setTerminalOptionsSlot : undefined}
@@ -9849,6 +9860,9 @@ export const RemoteHostConnection: React.FC<{
               void submitNewWorktree();
             }}
           >
+            {newWorktreeTargetLabel ? (
+              <p data-testid="new-worktree-target" className="text-sm text-chat-foreground-secondary">{newWorktreeTargetLabel}</p>
+            ) : null}
             <label htmlFor="new-worktree-name" className="block text-sm font-medium text-chat-foreground">
               Worktree name
             </label>
@@ -9876,7 +9890,7 @@ export const RemoteHostConnection: React.FC<{
               disabled={newWorktreeBusy || !newWorktreeSlug}
               className="flex h-11 w-full items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
             >
-              {newWorktreeBusy ? "Creating..." : "Create worktree"}
+              {newWorktreeBusy ? "Creating…" : "Create worktree"}
             </button>
           </form>
         )}

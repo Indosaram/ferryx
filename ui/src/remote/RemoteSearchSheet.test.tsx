@@ -108,7 +108,7 @@ describe("RemoteSearchSheet", () => {
 
     fireEvent.change(screen.getByLabelText("Search messages"), { target: { value: " relay " } });
     fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "claude" } });
-    fireEvent.click(screen.getByLabelText("Human only"));
+    fireEvent.click(screen.getByRole("switch", { name: "Only messages I wrote" }));
     fireEvent.change(screen.getByLabelText("Tag"), { target: { value: "ops" } });
     fireEvent.click(screen.getByRole("button", { name: "Search" }));
 

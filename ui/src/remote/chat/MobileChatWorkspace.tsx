@@ -787,7 +787,9 @@ const MobileChatWorkspaceBody: React.FC<
   });
 
   // The project name t3code's draft hero headings carry: the pane's worktree, else the workspace.
-  const heroProject = worktreeLabel?.trim() || workspaceLabel?.trim() || null;
+  const heroProject = workspaceLabel?.trim() || worktreeLabel?.trim() || null;
+  // The checkout under the question, unless the question already named it.
+  const heroCheckout = worktreeLabel?.trim() && worktreeLabel.trim() !== heroProject ? worktreeLabel.trim() : null;
 
   // Zen keeps the reply that closes a turn; a legacy turn carries no phase to say which it is.
   const finalIds = useMemo(() => finalReplyIds(messages), [messages]);
@@ -977,12 +979,12 @@ const MobileChatWorkspaceBody: React.FC<
                   "What should we build?"
                 )}
               </h1>
-              {workspaceLabel || worktreeLabel ? (
+              {heroCheckout ? (
                 <div
                   data-testid="chat-empty-context"
-                  className="mt-2 font-mono text-xs text-chat-foreground-secondary truncate"
+                  className="mt-2 truncate text-sm text-chat-foreground-secondary"
                 >
-                  {[workspaceLabel, worktreeLabel].filter(Boolean).join(" · ")}
+                  {heroCheckout}
                 </div>
               ) : null}
               {emptyStateActions ? (

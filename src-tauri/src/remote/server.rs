@@ -2982,6 +2982,11 @@ async fn machine_terminal_upgrade(
             .attach_machine_output(&target.session_id, query.after_sequence.map(|s| s.0))
             .ok_or("SESSION_NOT_FOUND")?
             .map_err(|_| "CAPACITY_EXCEEDED")?;
+        let attachment = if render_grid {
+            attachment.without_history()
+        } else {
+            attachment
+        };
         services.sessions.validate_machine_target(&target).await?;
         let (mut controllers, _geometry) = loop {
             let controllers = services.sessions.machine_controllers.lock().await;
@@ -3462,10 +3467,8 @@ async fn handle_machine_terminal_socket(
         snapshot: charged_snapshot,
         receiver: mut output,
         history_ranges,
-        deferred,
+        mut deferred,
     } = attachment;
-    // A grid viewer is sent screens, never history; only a byte-stream viewer can use it.
-    let mut deferred = deferred.filter(|_| !render_grid);
     let deferred_offered = deferred.is_some();
     let mut termination = output.termination();
     let snapshot = &charged_snapshot.value;
