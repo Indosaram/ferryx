@@ -723,7 +723,11 @@ mod tests {
 
     #[test]
     fn mic_driver_flags_parse_and_conflict() {
-        let cli = Cli::parse_from(["ferryx-rd-host", "--install-mic-driver", "C:\\drv\\FerryxMic.inf"]);
+        let cli = Cli::parse_from([
+            "ferryx-rd-host",
+            "--install-mic-driver",
+            "C:\\drv\\FerryxMic.inf",
+        ]);
         assert_eq!(
             cli.install_mic_driver.as_deref(),
             Some(std::path::Path::new("C:\\drv\\FerryxMic.inf"))

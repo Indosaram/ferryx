@@ -41,14 +41,19 @@ fn wait_for<T>(what: &str, limit: Duration, mut check: impl FnMut() -> Option<T>
         if let Some(value) = check() {
             return value;
         }
-        assert!(Instant::now() < deadline, "timed out after {limit:?} waiting for {what}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {limit:?} waiting for {what}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 #[test]
 fn probe_agrees_with_interface_presence() {
-    let opened = FerryxMicDevice::open().expect("SetupAPI enumeration").is_some();
+    let opened = FerryxMicDevice::open()
+        .expect("SetupAPI enumeration")
+        .is_some();
     match probe() {
         MicDriverProbe::NotInstalled => assert!(!opened),
         MicDriverProbe::Installed { version } => {
@@ -116,7 +121,11 @@ fn find_endpoint() -> Option<IMMDevice> {
 
 /// Records `duration` of channel 0 from `device` in shared mode while
 /// `feed` runs on another thread. Returns (samples, sample rate).
-fn record_while(device: &IMMDevice, duration: Duration, feed: impl FnOnce() + Send) -> (Vec<f32>, u32) {
+fn record_while(
+    device: &IMMDevice,
+    duration: Duration,
+    feed: impl FnOnce() + Send,
+) -> (Vec<f32>, u32) {
     unsafe {
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).expect("IAudioClient");
         let format_ptr: *mut WAVEFORMATEX = client.GetMixFormat().expect("GetMixFormat");
@@ -188,8 +197,8 @@ fn tone_share(samples: &[f32], rate: u32, hz: f32) -> (f32, f32) {
 #[test]
 #[ignore = "installs a kernel driver; run on a disposable test-signed Windows VM"]
 fn driver_lifecycle_on_a_test_signed_vm() {
-    let inf = std::env::var_os("FERRYXMIC_INF")
-        .expect("set FERRYXMIC_INF to the built FerryxMic.inf");
+    let inf =
+        std::env::var_os("FERRYXMIC_INF").expect("set FERRYXMIC_INF to the built FerryxMic.inf");
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -199,29 +208,54 @@ fn driver_lifecycle_on_a_test_signed_vm() {
     println!("install #1: {first:?}");
     let second = install_mic_driver(inf.as_ref()).expect("second install");
     println!("install #2: {second:?}");
-    assert!(!second.created_devnode, "a second install must not add a devnode");
+    assert!(
+        !second.created_devnode,
+        "a second install must not add a devnode"
+    );
 
-    let device = wait_for("the FerryxMic control interface", Duration::from_secs(30), || {
-        FerryxMicDevice::open().expect("SetupAPI enumeration")
-    });
+    let device = wait_for(
+        "the FerryxMic control interface",
+        Duration::from_secs(30),
+        || FerryxMicDevice::open().expect("SetupAPI enumeration"),
+    );
     assert_eq!(device.version().expect("version"), contract::DRIVER_VERSION);
-    assert_eq!(probe(), MicDriverProbe::Installed { version: contract::DRIVER_VERSION });
+    assert_eq!(
+        probe(),
+        MicDriverProbe::Installed {
+            version: contract::DRIVER_VERSION
+        }
+    );
 
     // Malformed input is refused with STATUS_INVALID_BUFFER_SIZE / BUFFER_TOO_SMALL.
-    for len in [0usize, 4, contract::FRAME_BYTES - 4, contract::FRAME_BYTES + 4] {
+    for len in [
+        0usize,
+        4,
+        contract::FRAME_BYTES - 4,
+        contract::FRAME_BYTES + 4,
+    ] {
         let error = device
             .ioctl(contract::IOCTL_WRITE, &vec![0u8; len], &mut [])
             .expect_err("wrong-size write must fail");
-        assert_eq!(error.raw_os_error(), Some(contract::ERROR_WRONG_FRAME_SIZE), "len {len}: {error}");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(contract::ERROR_WRONG_FRAME_SIZE),
+            "len {len}: {error}"
+        );
     }
     let error = device
         .ioctl(contract::IOCTL_VERSION, &[], &mut [0u8; 2])
         .expect_err("short version buffer must fail");
-    assert_eq!(error.raw_os_error(), Some(contract::ERROR_OUTPUT_TOO_SMALL), "{error}");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(contract::ERROR_OUTPUT_TOO_SMALL),
+        "{error}"
+    );
     let mut hostile = [f32::NAN; contract::FRAME_SAMPLES];
     hostile[1] = f32::INFINITY;
     hostile[2] = -7.5;
-    device.write_frame(&hostile).expect("non-finite samples are sanitized, not refused");
+    device
+        .write_frame(&hostile)
+        .expect("non-finite samples are sanitized, not refused");
 
     // 100 Hz IOCTL loop: p99 call time under 1 ms.
     let mut phase = 0.0f32;
@@ -239,16 +273,27 @@ fn driver_lifecycle_on_a_test_signed_vm() {
     }
     calls.sort();
     let p99 = calls[calls.len() * 99 / 100];
-    println!("IOCTL write p50 {:?} p99 {:?} max {:?}", calls[calls.len() / 2], p99, calls[calls.len() - 1]);
+    println!(
+        "IOCTL write p50 {:?} p99 {:?} max {:?}",
+        calls[calls.len() / 2],
+        p99,
+        calls[calls.len() - 1]
+    );
     assert!(p99 < Duration::from_millis(1), "p99 IOCTL time {p99:?}");
 
     // Tone in, tone out.
-    let endpoint = wait_for("the Ferryx Microphone endpoint", Duration::from_secs(30), find_endpoint);
+    let endpoint = wait_for(
+        "the Ferryx Microphone endpoint",
+        Duration::from_secs(30),
+        find_endpoint,
+    );
     let (samples, rate) = record_while(&endpoint, Duration::from_secs(3), || {
         let mut phase = 0.0f32;
         let start = Instant::now();
         for tick in 0..300u32 {
-            device.write_frame(&tone_frame(&mut phase)).expect("tone write");
+            device
+                .write_frame(&tone_frame(&mut phase))
+                .expect("tone write");
             let next = start + Duration::from_millis(10) * (tick + 1);
             if let Some(wait) = next.checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait);
@@ -256,18 +301,31 @@ fn driver_lifecycle_on_a_test_signed_vm() {
         }
     });
     let settled = &samples[(rate as usize / 2).min(samples.len())..];
-    assert!(settled.len() > rate as usize, "recorded only {} samples", samples.len());
+    assert!(
+        settled.len() > rate as usize,
+        "recorded only {} samples",
+        samples.len()
+    );
     let (share, rms) = tone_share(settled, rate, TONE_HZ);
-    println!("recorded {} samples, 1 kHz share {share:.3}, rms {rms:.3}", samples.len());
+    println!(
+        "recorded {} samples, 1 kHz share {share:.3}, rms {rms:.3}",
+        samples.len()
+    );
     assert!(rms > 0.05, "recorded level too low: rms {rms}");
-    assert!(share > 0.8, "1 kHz is only {share:.3} of the recorded power");
+    assert!(
+        share > 0.8,
+        "1 kHz is only {share:.3} of the recorded power"
+    );
     drop(endpoint);
     drop(device);
 
     // Repeated uninstalls: the second finds nothing.
     let removed = uninstall_mic_driver().expect("first uninstall");
     println!("uninstall #1: {removed:?}");
-    assert!(removed.removed_devnodes >= 1 && !removed.removed_packages.is_empty(), "{removed:?}");
+    assert!(
+        removed.removed_devnodes >= 1 && !removed.removed_packages.is_empty(),
+        "{removed:?}"
+    );
     let again = uninstall_mic_driver().expect("second uninstall");
     println!("uninstall #2: {again:?}");
     assert!(!again.removed_anything(), "{again:?}");

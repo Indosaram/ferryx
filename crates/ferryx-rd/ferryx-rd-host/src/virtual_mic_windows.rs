@@ -93,13 +93,12 @@ mod imp {
         DiUninstallDriverW, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList,
         SetupDiCreateDeviceInfoW, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
         SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInstallParamsW,
-        SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW,
-        SetupDiGetINFClassW, SetupDiSetDeviceRegistryPropertyW,
-        UpdateDriverForPlugAndPlayDevicesW, DICD_GENERATE_ID, DIF_REGISTERDEVICE, DIF_REMOVE,
-        DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, DIUNINSTALLDRIVER_FLAGS,
-        DI_NEEDREBOOT, DI_NEEDRESTART, HDEVINFO, INSTALLFLAG_FORCE, MAX_CLASS_NAME_LEN,
-        SPDRP_HARDWAREID, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
-        SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W,
+        SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW, SetupDiGetINFClassW,
+        SetupDiSetDeviceRegistryPropertyW, UpdateDriverForPlugAndPlayDevicesW, DICD_GENERATE_ID,
+        DIF_REGISTERDEVICE, DIF_REMOVE, DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+        DIUNINSTALLDRIVER_FLAGS, DI_NEEDREBOOT, DI_NEEDRESTART, HDEVINFO, INSTALLFLAG_FORCE,
+        MAX_CLASS_NAME_LEN, SPDRP_HARDWAREID, SP_DEVICE_INTERFACE_DATA,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W,
     };
     use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
     use windows::Win32::Storage::FileSystem::{
@@ -197,7 +196,9 @@ mod imp {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum MicDriverProbe {
         NotInstalled,
-        Installed { version: u32 },
+        Installed {
+            version: u32,
+        },
         /// The interface exists but could not be opened or queried.
         Failed(String),
     }
@@ -322,7 +323,14 @@ mod imp {
         let mut required = 0u32;
         // SAFETY: size query; failing with ERROR_INSUFFICIENT_BUFFER is expected.
         let _ = unsafe {
-            SetupDiGetDeviceInterfaceDetailW(set.0, &interface, None, 0, Some(&mut required as *mut u32), None)
+            SetupDiGetDeviceInterfaceDetailW(
+                set.0,
+                &interface,
+                None,
+                0,
+                Some(&mut required as *mut u32),
+                None,
+            )
         };
         let offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
         if (required as usize) <= offset {
@@ -408,14 +416,19 @@ mod imp {
             ..Default::default()
         };
         // SAFETY: `params` is a correctly sized out-parameter.
-        unsafe { SetupDiGetDeviceInstallParamsW(set.0, Some(data as *const SP_DEVINFO_DATA), &mut params) }.is_ok()
+        unsafe {
+            SetupDiGetDeviceInstallParamsW(set.0, Some(data as *const SP_DEVINFO_DATA), &mut params)
+        }
+        .is_ok()
             && (params.Flags.0 & (DI_NEEDREBOOT.0 | DI_NEEDRESTART.0)) != 0
     }
 
     fn remove_devnode(set: &DevInfoSet, data: &SP_DEVINFO_DATA) -> Result<bool> {
         // SAFETY: `data` belongs to `set`.
-        unsafe { SetupDiCallClassInstaller(DIF_REMOVE, set.0, Some(data as *const SP_DEVINFO_DATA)) }
-            .context("removing the FerryxMic device (DIF_REMOVE)")?;
+        unsafe {
+            SetupDiCallClassInstaller(DIF_REMOVE, set.0, Some(data as *const SP_DEVINFO_DATA))
+        }
+        .context("removing the FerryxMic device (DIF_REMOVE)")?;
         Ok(needs_reboot(set, data))
     }
 
@@ -454,7 +467,11 @@ mod imp {
             .with_context(|| format!("FerryxMic INF {} not found", inf.display()))?;
         let bytes = std::fs::read(&inf).with_context(|| format!("reading {}", inf.display()))?;
         if !inf_names_ferryxmic(&bytes) {
-            bail!("{} does not install {}", inf.display(), contract::HARDWARE_ID);
+            bail!(
+                "{} does not install {}",
+                inf.display(),
+                contract::HARDWARE_ID
+            );
         }
         let inf_wide = wide_path(&inf);
 
@@ -500,8 +517,14 @@ mod imp {
             }
             .context("setting the FerryxMic hardware ID")?;
             // SAFETY: `data` belongs to `set`.
-            unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set.0, Some(&data as *const SP_DEVINFO_DATA)) }
-                .context("registering the FerryxMic device (DIF_REGISTERDEVICE)")?;
+            unsafe {
+                SetupDiCallClassInstaller(
+                    DIF_REGISTERDEVICE,
+                    set.0,
+                    Some(&data as *const SP_DEVINFO_DATA),
+                )
+            }
+            .context("registering the FerryxMic device (DIF_REGISTERDEVICE)")?;
             created = Some((set, data));
         }
 
@@ -630,8 +653,14 @@ mod tests {
             define("FERRYXMIC_FRAME_SAMPLES"),
             contract::FRAME_SAMPLES.to_string()
         );
-        assert_eq!(define("FERRYXMIC_FRAME_BYTES"), "(FERRYXMIC_FRAME_SAMPLES * 4)");
-        assert_eq!(define("FERRYXMIC_RING_SAMPLES"), "(FERRYXMIC_SAMPLE_RATE / 5)");
+        assert_eq!(
+            define("FERRYXMIC_FRAME_BYTES"),
+            "(FERRYXMIC_FRAME_SAMPLES * 4)"
+        );
+        assert_eq!(
+            define("FERRYXMIC_RING_SAMPLES"),
+            "(FERRYXMIC_SAMPLE_RATE / 5)"
+        );
         assert_eq!(contract::RING_SAMPLES, 9_600);
         assert_eq!(
             define("FERRYXMIC_DRIVER_VERSION"),
