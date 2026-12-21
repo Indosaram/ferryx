@@ -94,7 +94,7 @@ ShownOf(s, l, covers) ==
         srcSeen == l.present /\ l.seen = "yes"
         hasLocal == l.present /\ (l.source = "screen" \/ l.seen # "undef")
         matched == MatchedRead(s, l, covers)
-        daemonAck == s.present /\ ~hasLocal /\ srcState # "working" /\ s.read
+        daemonAck == s.present /\ ~hasLocal /\ srcState # "working" /\ (s.group = "seen" \/ s.read)
         leaseLive == s.lease # "expired"
         fallback ==
             CASE srcState = "working" -> "working"

@@ -1486,5 +1486,8 @@ fn a_slim_frame_keeps_the_hosts_clock_domain() {
     assert_eq!(row.updated_at_ms, 5_000);
     stamped["observedAt"] = json!(4_000);
     apply_slim(&mut row, &stamped);
-    assert_eq!(row.updated_at_ms, 5_001, "an older stamp never moves the row back");
+    assert_eq!(
+        row.updated_at_ms, 5_001,
+        "an older stamp never moves the row back"
+    );
 }

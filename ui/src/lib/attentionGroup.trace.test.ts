@@ -272,6 +272,13 @@ describe("attention group trace", () => {
     expect(applyPanelEvent(held, { type: "panel.session", session: repeat } as never)).toBe(held);
   });
 
+  it("never draws a completion the supervisor handles as unread", () => {
+    const frame = { stamp: at(5), axes: axes("none", "stopped", "reported", "unread", "supervisor"), episode: 2, completedAtMs: at(4) };
+    const entry = attentionBySessionIdFor({ ...getSessionStatusSnapshot(), sessions: [fleetSession("local", frame)] }, [])[BACKEND];
+    expect(withAttention(undefined, entry)).toBeUndefined();
+    expect(groupOf({ attention: entry })).toBe("seen");
+  });
+
   it("lets fresh local work beat a stale failure and a remote read clear local waiting", () => {
     const failedSeen = { group: "seen" as const, read: true, outcome: "error" as const, failed: true };
     expect(groupOf({ ...local("working"), attention: failedSeen })).toBe("working");

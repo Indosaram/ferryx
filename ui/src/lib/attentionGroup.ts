@@ -174,6 +174,7 @@ export function attentionBySessionIdOf(sessions: readonly FleetSession[]): Atten
       const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
       result[backendSessionIdOf(session.sessionRef)] = {
         group: session.attention.group,
+        axes: session.attention.axes,
         episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,
         ...(session.health?.type === "failed" ? { failed: true } : {}),
         ...(isPairedSessionStale(session) ? { stale: true } : {}),
