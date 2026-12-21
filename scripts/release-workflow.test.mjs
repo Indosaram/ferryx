@@ -282,6 +282,34 @@ jobs:
   assert.match(combined, /release-local\.mjs/i);
 });
 
+for (const [label, run, expected] of [
+  ["FerryxMic Windows attestation signing", "pwsh -File scripts/drivers/sign-windows-mic.ps1 -CertThumbprint abc", /sign-windows-mic\.ps1/],
+  ["FerryxMic macOS notarization", "bash scripts/drivers/build-macos-mic.sh --identity x --notary-profile y", /build-macos-mic\.sh/],
+  ["signtool EV signing", "signtool.exe sign /fd sha256 /sha1 ABC FerryxMic-x64.cab", /signtool sign/],
+  ["Partner Center hardware submission", "curl -X POST https://manage.devcenter.microsoft.com/v2.0/my/hardware/products", /Partner Center hardware API/],
+]) {
+  test(`rejects ${label} in a workflow`, (t) => {
+    const tempDir = mkdtempSync(join(tmpdir(), "policy-test-"));
+    t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+    const fixturePath = join(tempDir, "driver-signing.yml");
+    writeFileSync(fixturePath, `name: Driver signing\non:\n  pull_request:\njobs:\n  sign:\n    runs-on: windows-latest\n    steps:\n      - run: ${run}\n`, "utf8");
+    const res = runPolicy([fixturePath]);
+    assert.equal(res.status, 1, `Expected exit 1, got ${res.status}`);
+    assert.match(res.stderr + res.stdout, expected);
+  });
+}
+
+test("rejects the FerryxMic signing secrets in a workflow", (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "policy-test-"));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  const fixturePath = join(tempDir, "driver-secrets.yml");
+  writeFileSync(fixturePath, `name: Driver secrets\non:\n  pull_request:\njobs:\n  sign:\n    runs-on: windows-latest\n    env:\n      THUMB: \${{ secrets.FERRYX_EV_CERT_THUMBPRINT }}\n      PC: \${{ secrets.FERRYX_PC_CLIENT_SECRET }}\n    steps:\n      - run: echo hi\n`, "utf8");
+  const res = runPolicy([fixturePath]);
+  assert.equal(res.status, 1, `Expected exit 1, got ${res.status}`);
+  assert.match(res.stderr + res.stdout, /FERRYX_EV_CERT_THUMBPRINT/);
+  assert.match(res.stderr + res.stdout, /FERRYX_PC_CLIENT_SECRET/);
+});
+
 test("rejects reusable job uses of release workflows and secrets: inherit", (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "policy-test-"));
   t.after(() => rmSync(tempDir, { recursive: true, force: true }));
