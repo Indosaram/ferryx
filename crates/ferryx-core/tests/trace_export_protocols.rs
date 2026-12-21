@@ -6,9 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use ferryx_core::protocol_kernels::{
-    apply_agent_state_transition, AgentStateMachine, AgentStateOrigin,
-    AgentStateTransitionDecision, RemoteDesktopLock, SessionLifecycleRegistryKernel,
-    SessionProcessState,
+    agent_state_sanitize_record, agent_state_trace_record, resolve_agent_state, AgentActivity,
+    AgentBlockedKind, AgentStateEffect, AgentStateInput, AgentStateOrigin, ProgramReport,
+    ProgramReportState, RemoteDesktopLock, SessionLifecycleRegistryKernel, SessionProcessState,
 };
 use ferryx_core::ring_buffer::{plan_ring_eviction, validate_chunk_sequence, ReplayGap};
 
@@ -27,15 +27,6 @@ fn write_ndjson(name: &str, lines: &[String]) -> PathBuf {
     content.push('\n');
     fs::write(&path, content).expect("write ndjson trace");
     path
-}
-
-fn origin_name(origin: AgentStateOrigin) -> &'static str {
-    match origin {
-        AgentStateOrigin::Agent => "Agent",
-        AgentStateOrigin::ProcessReleased => "ProcessReleased",
-        AgentStateOrigin::ProcessObserved => "ProcessObserved",
-        AgentStateOrigin::ManualReset => "ManualReset",
-    }
 }
 
 fn state_name(state: SessionProcessState) -> &'static str {
@@ -171,110 +162,173 @@ fn trace_export_session_replay_gap() {
     assert!(neg_path.exists());
 }
 
+fn frame(word: &str, origin: AgentStateOrigin) -> AgentActivity {
+    AgentActivity {
+        word: word.to_string(),
+        origin,
+        outcome: None,
+        kind: None,
+    }
+}
+
+/// Raw activity words the remote gateway may be handed, run through `sanitize_activity_state`.
+const SANITIZE_INPUTS: [&str; 9] = [
+    "working",
+    "waiting",
+    "blocked",
+    "done",
+    "idle",
+    " Blocked ",
+    "DONE",
+    "garbage",
+    "",
+];
+
 #[test]
 fn trace_export_agent_state() {
-    let mut sm = AgentStateMachine::new();
+    let protocol = |state, kind| AgentStateInput::Protocol(Some(ProgramReport { state, kind }));
+    let same_agent = AgentStateInput::ForegroundObserved {
+        sighted: true,
+        other_agent: false,
+        replaced: false,
+    };
+    let discovered = AgentStateInput::Discovered {
+        holds_live_provider: false,
+    };
+    let discovered_frame = frame("idle", AgentStateOrigin::ProcessDiscovered);
+    // Every producer the daemon has, in an order that crosses each precedence rule once.
+    let steps: Vec<(AgentStateInput, Option<AgentActivity>, &str)> = vec![
+        (
+            AgentStateInput::Legacy {
+                is_snapshot: true,
+                unchanged: false,
+            },
+            Some(frame("working", AgentStateOrigin::Agent)),
+            "baseline",
+        ),
+        (
+            AgentStateInput::Legacy {
+                is_snapshot: true,
+                unchanged: false,
+            },
+            Some(frame("idle", AgentStateOrigin::Agent)),
+            "ignore",
+        ),
+        (protocol(ProgramReportState::Working, None), None, "ignore"),
+        (same_agent, None, "ignore"),
+        (discovered, Some(discovered_frame.clone()), "relabel"),
+        (AgentStateInput::ForegroundRelease, None, "replace"),
+        (AgentStateInput::RemoteRelease, None, "ignore"),
+        (same_agent, None, "relabel"),
+        (
+            protocol(
+                ProgramReportState::Blocked,
+                Some(AgentBlockedKind::Permission),
+            ),
+            None,
+            "replace",
+        ),
+        (protocol(ProgramReportState::Done, None), None, "replace"),
+        (discovered, Some(discovered_frame.clone()), "relabel"),
+        (AgentStateInput::Protocol(None), None, "replace"),
+        (AgentStateInput::ManualReset, None, "replace"),
+        (discovered, Some(discovered_frame.clone()), "relabel"),
+        (same_agent, None, "ignore"),
+        (
+            AgentStateInput::ForegroundObserved {
+                sighted: true,
+                other_agent: true,
+                replaced: false,
+            },
+            None,
+            "replace",
+        ),
+        (
+            AgentStateInput::Report,
+            Some(frame("working", AgentStateOrigin::Agent)),
+            "incoming",
+        ),
+        (AgentStateInput::RemoteRelease, None, "replace"),
+        (discovered, Some(discovered_frame), "relabel"),
+    ];
+
+    let mut retained: Option<AgentActivity> = None;
     let mut lines: Vec<String> = Vec::new();
     let mut step: u64 = 1;
-
-    // Step 1: legacy baseline accepted (no prior state)
-    let dec = sm.apply_legacy_baseline(AgentStateOrigin::Agent);
-    assert_eq!(
-        dec,
-        AgentStateTransitionDecision::Accept(AgentStateOrigin::Agent)
-    );
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"legacy_baseline\",\"decision\":\"accept\",\"origin\":\"{}\",\"running\":{}}}",
-        origin_name(sm.origin().unwrap()),
-        sm.running()
-    ));
-    step += 1;
-
-    // Step 2: ProcessObserved while Agent is authoritative -> MUST be ignored
-    let (dec, next_sm) = apply_agent_state_transition(sm, AgentStateOrigin::ProcessObserved);
-    assert_eq!(dec, AgentStateTransitionDecision::Ignore);
-    sm = next_sm;
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"process_observed\",\"decision\":\"ignore\",\"origin\":\"{}\",\"running\":{}}}",
-        origin_name(sm.origin().unwrap()),
-        sm.running()
-    ));
-    step += 1;
-
-    // Step 3: ProcessReleased -> accepted, running = false
-    let (dec, next_sm) = apply_agent_state_transition(sm, AgentStateOrigin::ProcessReleased);
-    assert_eq!(
-        dec,
-        AgentStateTransitionDecision::Accept(AgentStateOrigin::ProcessReleased)
-    );
-    sm = next_sm;
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"process_released\",\"decision\":\"accept\",\"origin\":\"{}\",\"running\":{}}}",
-        origin_name(sm.origin().unwrap()),
-        sm.running()
-    ));
-    step += 1;
-
-    // Step 4: ProcessObserved after ProcessReleased -> accepted, re-arms running = true
-    let (dec, next_sm) = apply_agent_state_transition(sm, AgentStateOrigin::ProcessObserved);
-    assert_eq!(
-        dec,
-        AgentStateTransitionDecision::Accept(AgentStateOrigin::ProcessObserved)
-    );
-    sm = next_sm;
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"process_observed\",\"decision\":\"accept\",\"origin\":\"{}\",\"running\":{}}}",
-        origin_name(sm.origin().unwrap()),
-        sm.running()
-    ));
-    step += 1;
-
-    // Step 5: ManualReset -> accepted, running = false
-    let (dec, next_sm) = apply_agent_state_transition(sm, AgentStateOrigin::ManualReset);
-    assert_eq!(
-        dec,
-        AgentStateTransitionDecision::Accept(AgentStateOrigin::ManualReset)
-    );
-    sm = next_sm;
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"manual_reset\",\"decision\":\"accept\",\"origin\":\"{}\",\"running\":{}}}",
-        origin_name(sm.origin().unwrap()),
-        sm.running()
-    ));
-    step += 1;
-
-    // Step 6: ProcessObserved after ManualReset -> MUST be ignored
-    let (dec, next_sm) = apply_agent_state_transition(sm, AgentStateOrigin::ProcessObserved);
-    assert_eq!(dec, AgentStateTransitionDecision::Ignore);
-    sm = next_sm;
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"process_observed\",\"decision\":\"ignore\",\"origin\":\"{}\",\"running\":{}}}",
-        origin_name(sm.origin().unwrap()),
-        sm.running()
-    ));
-    step += 1;
-
-    // Step 7: Canonical Agent report -> accepted
-    let (dec, next_sm) = apply_agent_state_transition(sm, AgentStateOrigin::Agent);
-    assert_eq!(
-        dec,
-        AgentStateTransitionDecision::Accept(AgentStateOrigin::Agent)
-    );
-    sm = next_sm;
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"agent_report\",\"decision\":\"accept\",\"origin\":\"{}\",\"running\":{}}}",
-        origin_name(sm.origin().unwrap()),
-        sm.running()
-    ));
+    for (input, incoming, expected) in steps {
+        let effect = resolve_agent_state(retained.as_ref(), input);
+        let after = effect.apply(retained.as_ref(), incoming.as_ref());
+        let recorded = agent_state_trace_record(
+            step,
+            input,
+            incoming.as_ref(),
+            Some(&effect),
+            after.as_ref(),
+        );
+        assert!(
+            recorded.contains(&format!("\"effect\":\"{expected}\"")),
+            "step {step}: {recorded}"
+        );
+        if let AgentStateEffect::Ignore = effect {
+            assert_eq!(
+                after, retained,
+                "step {step}: an ignored input changed the state"
+            );
+        }
+        lines.push(recorded);
+        retained = after;
+        step += 1;
+    }
+    let protocol_over_agent = 2;
+    let discovery_over_manual_reset = 13;
+    for raw in SANITIZE_INPUTS {
+        lines.push(agent_state_sanitize_record(step, raw));
+        step += 1;
+    }
 
     let valid_path = write_ndjson("agent_state.valid.ndjson", &lines);
     assert!(valid_path.exists());
 
-    // Negative mutated trace: observe_foreground_agent overwrites authoritative Agent state at step 2
+    // Negative: an OSC 7501 report replaces the live extension report.
     let mut neg_lines = lines.clone();
-    neg_lines[1] =
-        "{\"step\":2,\"event\":\"process_observed\",\"decision\":\"accept\",\"origin\":\"ProcessObserved\",\"running\":false}".to_string();
+    let protocol_working = frame("working", AgentStateOrigin::Protocol);
+    neg_lines[protocol_over_agent] = agent_state_trace_record(
+        protocol_over_agent as u64 + 1,
+        protocol(ProgramReportState::Working, None),
+        None,
+        Some(&AgentStateEffect::Replace(protocol_working.clone())),
+        Some(&protocol_working),
+    );
+    assert_ne!(neg_lines[protocol_over_agent], lines[protocol_over_agent]);
+    assert!(lines[protocol_over_agent].contains("\"origin\":\"Agent\""));
     let neg_path = write_ndjson("agent_state.negative.ndjson", &neg_lines);
+    assert!(neg_path.exists());
+
+    // Negative: discovery lifts a manual reset (the rule before discovery kept it).
+    let mut neg_lines = lines.clone();
+    let lifted = frame("idle", AgentStateOrigin::ProcessDiscovered);
+    neg_lines[discovery_over_manual_reset] = agent_state_trace_record(
+        discovery_over_manual_reset as u64 + 1,
+        discovered,
+        Some(&lifted),
+        Some(&AgentStateEffect::Relabel {
+            origin: AgentStateOrigin::ProcessDiscovered,
+            clear_outcome: false,
+        }),
+        Some(&lifted),
+    );
+    assert!(lines[discovery_over_manual_reset].contains("\"origin\":\"ManualReset\""));
+    let neg_path = write_ndjson("agent_state.negative_discovery.ndjson", &neg_lines);
+    assert!(neg_path.exists());
+
+    // Negative: a dropped word is presented as a blocked one.
+    let mut neg_lines = lines.clone();
+    let sanitize_index = neg_lines.len() - 1;
+    neg_lines[sanitize_index] = format!(
+        "{{\"step\":{},\"event\":\"sanitize\",\"raw\":\"\",\"presented\":\"blocked\"}}",
+        sanitize_index + 1
+    );
+    let neg_path = write_ndjson("agent_state.negative_sanitize.ndjson", &neg_lines);
     assert!(neg_path.exists());
 }
 

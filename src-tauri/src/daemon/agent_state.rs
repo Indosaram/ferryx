@@ -2,6 +2,10 @@ use crate::daemon::protocol::{
     AgentBlockedKind, AgentOutcome, AgentProviderSession, AgentStateOrigin,
 };
 use crate::terminal::program_status::{BlockedKind, ProgramState, ProgramStatusSummary};
+use ferryx_core::protocol_kernels::{
+    resolve_agent_state, AgentActivity, AgentStateEffect, AgentStateInput, ProgramReport,
+    ProgramReportState,
+};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,6 +27,87 @@ pub(crate) struct AgentState {
     pub outcome: Option<AgentOutcome>,
     /// What a `blocked` session needs from the user, when the producer said so.
     pub kind: Option<AgentBlockedKind>,
+}
+
+impl AgentState {
+    /// A session state the daemon produced: `activity` from the kernel, the identity from the caller.
+    fn produced(
+        session_id: &str,
+        activity: AgentActivity,
+        agent: Option<String>,
+        provider_session: Option<AgentProviderSession>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            state: activity.word,
+            agent,
+            provider_session,
+            detail,
+            origin: activity.origin,
+            outcome: activity.outcome,
+            kind: activity.kind,
+        }
+    }
+
+    pub(crate) fn activity(&self) -> AgentActivity {
+        AgentActivity {
+            word: self.state.clone(),
+            origin: self.origin,
+            outcome: self.outcome,
+            kind: self.kind,
+        }
+    }
+
+    fn with_activity(self, activity: AgentActivity) -> Self {
+        Self {
+            state: activity.word,
+            origin: activity.origin,
+            outcome: activity.outcome,
+            kind: activity.kind,
+            ..self
+        }
+    }
+}
+
+/// Runs one input through the precedence kernel (`ferryx_core::protocol_kernels`) and returns
+/// what it does and the activity it leaves, or `None` when it changes nothing.
+fn decide(
+    previous: Option<&AgentState>,
+    input: AgentStateInput,
+    incoming: Option<&AgentState>,
+) -> Option<(AgentStateEffect, AgentActivity)> {
+    let previous = previous.map(AgentState::activity);
+    let effect = resolve_agent_state(previous.as_ref(), input);
+    if effect == AgentStateEffect::Ignore {
+        return None;
+    }
+    let activity = effect.apply(
+        previous.as_ref(),
+        incoming.map(AgentState::activity).as_ref(),
+    )?;
+    Some((effect, activity))
+}
+
+/// The kernel's view of an OSC 7501 summary; `None` once its records are cleared.
+fn program_report(summary: Option<&ProgramStatusSummary>) -> Option<ProgramReport> {
+    let summary = summary?;
+    let state = match summary.state {
+        ProgramState::Clear => return None,
+        ProgramState::Working => ProgramReportState::Working,
+        ProgramState::Blocked => ProgramReportState::Blocked,
+        ProgramState::Done => ProgramReportState::Done,
+        ProgramState::Error => ProgramReportState::Error,
+        ProgramState::Idle => ProgramReportState::Idle,
+    };
+    Some(ProgramReport {
+        state,
+        kind: summary.kind.map(|kind| match kind {
+            BlockedKind::Permission => AgentBlockedKind::Permission,
+            BlockedKind::Question => AgentBlockedKind::Question,
+            BlockedKind::Auth => AgentBlockedKind::Auth,
+        }),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +186,11 @@ impl AgentStateHub {
     ) {
         let mut retained = self.retained.lock();
         self.note_last_action_locked(&state.session_id, last_action);
+        let previous = retained.get(&state.session_id);
+        let Some((_, activity)) = decide(previous, AgentStateInput::Report, Some(&state)) else {
+            return;
+        };
+        let state = state.with_activity(activity);
         retained.insert(state.session_id.clone(), state.clone());
         self.broadcast(state, false);
     }
@@ -167,26 +257,26 @@ impl AgentStateHub {
     /// be replaced by the identity the next agent in the pane is discovered to hold.
     ///
     /// Discovery names the session only. The retained state word and detail are kept, and a
-    /// session whose agent reports its own state keeps that origin, so a discovered id never lifts
-    /// the screen-inference suppression a self-report installed.
+    /// session whose agent reports its own state (or whose activity the user reset) keeps that
+    /// origin, so a discovered id never lifts the screen-inference suppression a self-report
+    /// installed, nor undoes a manual reset.
     pub(crate) fn publish_discovered(
         &self,
         mut state: AgentState,
         baseline: Option<&AgentProviderSession>,
     ) -> bool {
         let mut retained = self.retained.lock();
-        if let Some(previous) = retained.get(&state.session_id) {
-            if holds_live_provider(Some(previous), baseline) {
-                return false;
-            }
-            state.state = previous.state.clone();
+        let previous = retained.get(&state.session_id);
+        let input = AgentStateInput::Discovered {
+            holds_live_provider: holds_live_provider(previous, baseline),
+        };
+        let Some((_, activity)) = decide(previous, input, Some(&state)) else {
+            return false;
+        };
+        if let Some(previous) = previous {
             state.detail = previous.detail.clone();
-            state.outcome = previous.outcome;
-            state.kind = previous.kind;
-            if previous.origin.is_provider_report() {
-                state.origin = previous.origin;
-            }
         }
+        let state = state.with_activity(activity);
         retained.insert(state.session_id.clone(), state.clone());
         self.broadcast(state, false);
         true
@@ -221,62 +311,24 @@ impl AgentStateHub {
             *newest = revision;
         }
         let previous = retained.get(session_id);
-        if previous.is_some_and(|state| state.origin == AgentStateOrigin::Agent) {
+        let report = program_report(summary);
+        let Some((_, activity)) = decide(previous, AgentStateInput::Protocol(report), None) else {
             return false;
-        }
-        let state = match summary.filter(|summary| summary.state != ProgramState::Clear) {
-            Some(reported) => {
-                let (word, outcome) = match reported.state {
-                    ProgramState::Working => ("working", None),
-                    ProgramState::Blocked => ("blocked", None),
-                    ProgramState::Done => ("idle", Some(AgentOutcome::Done)),
-                    ProgramState::Error => ("idle", Some(AgentOutcome::Error)),
-                    ProgramState::Idle | ProgramState::Clear => ("idle", None),
-                };
-                let blocked =
-                    Some(reported).filter(|summary| summary.state == ProgramState::Blocked);
-                AgentState {
-                    session_id: session_id.to_string(),
-                    state: word.to_string(),
-                    agent: reported
-                        .app
-                        .clone()
-                        .or_else(|| previous.and_then(|state| state.agent.clone())),
-                    provider_session: previous.and_then(|state| state.provider_session.clone()),
-                    detail: blocked.and_then(|summary| summary.message.clone()),
-                    origin: AgentStateOrigin::Protocol,
-                    outcome,
-                    kind: blocked
-                        .and_then(|summary| summary.kind)
-                        .map(|kind| match kind {
-                            BlockedKind::Permission => AgentBlockedKind::Permission,
-                            BlockedKind::Question => AgentBlockedKind::Question,
-                            BlockedKind::Auth => AgentBlockedKind::Auth,
-                        }),
-                }
-            }
-            None => {
-                let Some(previous) =
-                    previous.filter(|state| state.origin == AgentStateOrigin::Protocol)
-                else {
-                    return false;
-                };
-                // No record is left, so the program claims nothing any more. A `Protocol`
-                // origin here would suppress screen inference forever. `ProcessObserved` is the
-                // existing wire origin that carries no activity of its own and re-arms
-                // inference, exactly as a process sighting does after a release.
-                AgentState {
-                    session_id: session_id.to_string(),
-                    state: "idle".to_string(),
-                    agent: previous.agent.clone(),
-                    provider_session: previous.provider_session.clone(),
-                    detail: None,
-                    origin: AgentStateOrigin::ProcessObserved,
-                    outcome: None,
-                    kind: None,
-                }
-            }
         };
+        // A report names its own program and question; a clear hands the session back to screen
+        // inference with the identity it had.
+        let reported = summary.filter(|_| report.is_some());
+        let state = AgentState::produced(
+            session_id,
+            activity,
+            reported
+                .and_then(|summary| summary.app.clone())
+                .or_else(|| previous.and_then(|state| state.agent.clone())),
+            previous.and_then(|state| state.provider_session.clone()),
+            reported
+                .filter(|summary| summary.state == ProgramState::Blocked)
+                .and_then(|summary| summary.message.clone()),
+        );
         if previous == Some(&state) {
             return false;
         }
@@ -288,16 +340,17 @@ impl AgentStateHub {
     pub(crate) fn release_manual(&self, session_id: &str) {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
-        let state = AgentState {
-            session_id: session_id.to_string(),
-            state: "idle".to_string(),
-            agent: previous.as_ref().and_then(|s| s.agent.clone()),
-            provider_session: previous.as_ref().and_then(|s| s.provider_session.clone()),
-            detail: None,
-            origin: AgentStateOrigin::ManualReset,
-            outcome: None,
-            kind: None,
+        let Some((_, activity)) = decide(previous.as_ref(), AgentStateInput::ManualReset, None)
+        else {
+            return;
         };
+        let state = AgentState::produced(
+            session_id,
+            activity,
+            previous.as_ref().and_then(|s| s.agent.clone()),
+            previous.as_ref().and_then(|s| s.provider_session.clone()),
+            None,
+        );
         tracing::info!(session_id, reason = "manual_reset",
             previous_state = ?previous.as_ref().map(|s| &s.state),
             "agent activity released");
@@ -310,19 +363,17 @@ impl AgentStateHub {
         let Some(previous) = retained.get(session_id).cloned() else {
             return;
         };
-        if previous.origin == AgentStateOrigin::ProcessReleased && previous.state == "idle" {
+        let Some((_, activity)) = decide(Some(&previous), AgentStateInput::RemoteRelease, None)
+        else {
             return;
-        }
-        let state = AgentState {
-            session_id: session_id.to_string(),
-            state: "idle".to_string(),
-            agent: previous.agent,
-            provider_session: previous.provider_session,
-            detail: None,
-            origin: AgentStateOrigin::ProcessReleased,
-            outcome: None,
-            kind: None,
         };
+        let state = AgentState::produced(
+            session_id,
+            activity,
+            previous.agent,
+            previous.provider_session,
+            None,
+        );
         tracing::info!(
             session_id,
             reason = "remote_session_released",
@@ -337,21 +388,20 @@ impl AgentStateHub {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
         // An agent that left the foreground while its own report still said `working` never
-        // finished its turn: a finished or stopped turn reports `idle` first. That is the
-        // telemetry of a killed or crashed agent, carried as `Error` on the released frame.
-        let died_mid_turn = previous.as_ref().is_some_and(|state| {
-            state.state.trim().eq_ignore_ascii_case("working") && state.origin.is_provider_report()
-        });
-        let state = AgentState {
-            session_id: session_id.to_string(),
-            state: "idle".to_string(),
-            agent: previous.as_ref().and_then(|s| s.agent.clone()),
-            provider_session: previous.as_ref().and_then(|s| s.provider_session.clone()),
-            detail: None,
-            origin: AgentStateOrigin::ProcessReleased,
-            outcome: died_mid_turn.then_some(AgentOutcome::Error),
-            kind: None,
+        // finished its turn: a finished or stopped turn reports `idle` first. The kernel carries
+        // that killed or crashed agent's telemetry as `Error` on the released frame.
+        let Some((_, activity)) =
+            decide(previous.as_ref(), AgentStateInput::ForegroundRelease, None)
+        else {
+            return;
         };
+        let state = AgentState::produced(
+            session_id,
+            activity,
+            previous.as_ref().and_then(|s| s.agent.clone()),
+            previous.as_ref().and_then(|s| s.provider_session.clone()),
+            None,
+        );
         tracing::info!(session_id, reason = "foreground_agent_to_shell",
             previous_state = ?previous.as_ref().map(|s| &s.state),
             "agent activity released");
@@ -384,57 +434,28 @@ impl AgentStateHub {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
         let sighted_id = sighted.map(crate::terminal::foreground::published_agent_id);
-        let state = match previous {
-            // First sighting of any agent in this pane: name it, so a pane whose agent never
-            // reports is tracked from process evidence instead of the screen alone.
-            None => {
-                let Some(agent) = sighted_id else {
-                    return;
-                };
-                AgentState {
-                    session_id: session_id.to_string(),
-                    state: "idle".to_string(),
-                    agent: Some(agent),
-                    provider_session: None,
-                    detail: None,
-                    origin: AgentStateOrigin::ProcessObserved,
-                    outcome: None,
-                    kind: None,
-                }
-            }
-            Some(previous) => {
-                let other_agent = sighted_id.as_deref().is_some_and(|sighted| {
-                    previous.agent.as_deref().is_none_or(|retained| {
-                        !crate::terminal::foreground::same_agent_family(retained, sighted)
-                    })
-                });
-                let released = previous.origin == AgentStateOrigin::ProcessReleased;
-                // A live self-report or protocol report is the sighted process speaking.
-                let reporting = previous.origin.is_provider_report();
-                let rename = other_agent && (replaced || released || !reporting);
-                if !released && !rename {
-                    return;
-                }
-                if rename {
-                    AgentState {
-                        session_id: session_id.to_string(),
-                        state: "idle".to_string(),
-                        agent: sighted_id,
-                        provider_session: None,
-                        detail: None,
-                        origin: AgentStateOrigin::ProcessObserved,
-                        outcome: None,
-                        kind: None,
-                    }
-                } else {
-                    AgentState {
-                        origin: AgentStateOrigin::ProcessObserved,
-                        // A new agent owns the pane: the previous one's failure is history.
-                        outcome: None,
-                        ..previous
-                    }
-                }
-            }
+        let other_agent = sighted_id.as_deref().is_some_and(|sighted| {
+            previous
+                .as_ref()
+                .and_then(|previous| previous.agent.as_deref())
+                .is_none_or(|retained| {
+                    !crate::terminal::foreground::same_agent_family(retained, sighted)
+                })
+        });
+        let input = AgentStateInput::ForegroundObserved {
+            sighted: sighted_id.is_some(),
+            other_agent,
+            replaced,
+        };
+        let Some((effect, activity)) = decide(previous.as_ref(), input, None) else {
+            return;
+        };
+        let state = match (effect, previous) {
+            // The same agent owns the pane again: its identity and detail stay.
+            (AgentStateEffect::Relabel { .. }, Some(previous)) => previous.with_activity(activity),
+            // A first sighting or a different program: the sighted agent is the identity now, and
+            // the previous agent's provider session named the old agent's conversation.
+            _ => AgentState::produced(session_id, activity, sighted_id, None, None),
         };
         tracing::info!(
             session_id,
@@ -457,11 +478,16 @@ impl AgentStateHub {
     /// second attach stream) is not re-broadcast.
     pub fn publish_legacy(&self, state: AgentState, is_snapshot: bool) -> bool {
         let mut retained = self.retained.lock();
-        let baseline = match retained.get(&state.session_id) {
-            None => true,
-            Some(current) if is_snapshot || *current == state => return false,
-            Some(_) => false,
+        let previous = retained.get(&state.session_id);
+        let input = AgentStateInput::Legacy {
+            is_snapshot,
+            unchanged: previous == Some(&state),
         };
+        let Some((effect, activity)) = decide(previous, input, Some(&state)) else {
+            return false;
+        };
+        let baseline = effect == AgentStateEffect::PublishIncoming { baseline: true };
+        let state = state.with_activity(activity);
         retained.insert(state.session_id.clone(), state.clone());
         self.broadcast(state, baseline);
         true
@@ -1518,5 +1544,159 @@ mod tests {
         assert_eq!(hub.last_action("pty-1").as_deref(), Some("Ran cargo test"));
         hub.remove("pty-1");
         assert_eq!(hub.last_action("pty-1"), None);
+    }
+
+    #[test]
+    fn a_discovered_identity_never_undoes_a_manual_reset() {
+        let hub = AgentStateHub::new(8);
+        hub.publish_canonical(state("s1", "working"));
+        hub.release_manual("s1");
+        assert!(hub.publish_discovered(discovered("s1", "omo", "id-1"), None));
+        let current = hub.current("s1").unwrap();
+        assert_eq!(current.provider_session, Some(provider("id-1")));
+        assert_eq!(current.origin, AgentStateOrigin::ManualReset);
+        assert_eq!(current.state, "idle");
+    }
+
+    /// Writes one NDJSON trace for `specs/AgentStateTrace.tla` into `$FERRYX_TRACE_OUT_DIR`.
+    fn write_trace(name: &str, lines: &[String]) {
+        let dir = std::env::var_os("FERRYX_TRACE_OUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ferryx-t5-traces"));
+        std::fs::create_dir_all(&dir).expect("create trace output dir");
+        let mut content = lines.join("\n");
+        content.push('\n');
+        std::fs::write(dir.join(name), content).expect("write ndjson trace");
+    }
+
+    /// Drives every producer through the hub's real publication methods and records the state
+    /// each one leaves, so TLC checks the daemon (not a copy of its rules) against the model.
+    #[test]
+    fn trace_export_agent_state_hub() {
+        use ferryx_core::protocol_kernels::{agent_state_trace_record, AgentStateInput as Input};
+        const ID: &str = "trace";
+
+        fn record(
+            lines: &mut Vec<String>,
+            hub: &AgentStateHub,
+            input: Input,
+            incoming: Option<&AgentState>,
+        ) {
+            let after = hub.current(ID).map(|state| state.activity());
+            lines.push(agent_state_trace_record(
+                lines.len() as u64 + 1,
+                input,
+                incoming.map(AgentState::activity).as_ref(),
+                None,
+                after.as_ref(),
+            ));
+        }
+        fn legacy(hub: &AgentStateHub, frame: &AgentState) -> Input {
+            let unchanged = hub.current(ID).as_ref() == Some(frame);
+            hub.publish_legacy(frame.clone(), true);
+            Input::Legacy {
+                is_snapshot: true,
+                unchanged,
+            }
+        }
+        fn program(hub: &AgentStateHub, summary: Option<ProgramStatusSummary>) -> Input {
+            protocol(hub, ID, summary.as_ref());
+            Input::Protocol(program_report(summary.as_ref()))
+        }
+        fn discover(
+            hub: &AgentStateHub,
+            agent: &str,
+            provider_id: &str,
+            own_baseline: bool,
+        ) -> (Input, AgentState) {
+            let frame = discovered(ID, agent, provider_id);
+            let current = hub.current(ID);
+            let baseline = current
+                .as_ref()
+                .and_then(|state| state.provider_session.clone())
+                .filter(|_| own_baseline);
+            let live = holds_live_provider(current.as_ref(), baseline.as_ref());
+            hub.publish_discovered(frame.clone(), baseline.as_ref());
+            let input = Input::Discovered {
+                holds_live_provider: live,
+            };
+            (input, frame)
+        }
+        fn observed(other_agent: bool) -> Input {
+            Input::ForegroundObserved {
+                sighted: true,
+                other_agent,
+                replaced: false,
+            }
+        }
+
+        let hub = AgentStateHub::new(64);
+        let mut lines = Vec::new();
+        let claude = AgentState {
+            agent: Some("claude".into()),
+            ..state(ID, "working")
+        };
+        let input = legacy(&hub, &claude);
+        record(&mut lines, &hub, input, Some(&claude));
+        let input = legacy(&hub, &claude);
+        record(&mut lines, &hub, input, Some(&claude));
+        let protocol_over_agent = lines.len();
+        let input = program(&hub, Some(summary(ProgramState::Working)));
+        record(&mut lines, &hub, input, None);
+        hub.observe_foreground_agent(ID, Some("claude"), false);
+        record(&mut lines, &hub, observed(false), None);
+        let (input, frame) = discover(&hub, "claude", "id-1", false);
+        record(&mut lines, &hub, input, Some(&frame));
+        hub.release_foreground(ID);
+        record(&mut lines, &hub, Input::ForegroundRelease, None);
+        hub.release_remote(ID);
+        record(&mut lines, &hub, Input::RemoteRelease, None);
+        hub.observe_foreground_agent(ID, Some("claude"), false);
+        record(&mut lines, &hub, observed(false), None);
+        let input = program(&hub, Some(summary(ProgramState::Blocked)));
+        record(&mut lines, &hub, input, None);
+        let input = program(&hub, Some(summary(ProgramState::Done)));
+        record(&mut lines, &hub, input, None);
+        let (input, frame) = discover(&hub, "claude", "id-1", true);
+        record(&mut lines, &hub, input, Some(&frame));
+        let input = program(&hub, None);
+        record(&mut lines, &hub, input, None);
+        hub.release_manual(ID);
+        record(&mut lines, &hub, Input::ManualReset, None);
+        let (input, frame) = discover(&hub, "claude", "id-1", true);
+        record(&mut lines, &hub, input, Some(&frame));
+        hub.observe_foreground_agent(ID, Some("codex"), false);
+        record(&mut lines, &hub, observed(true), None);
+        let codex = AgentState {
+            agent: Some("codex".into()),
+            ..state(ID, "working")
+        };
+        hub.publish_canonical(codex.clone());
+        record(&mut lines, &hub, Input::Report, Some(&codex));
+        hub.release_remote(ID);
+        record(&mut lines, &hub, Input::RemoteRelease, None);
+        let (input, frame) = discover(&hub, "codex", "id-2", false);
+        record(&mut lines, &hub, input, Some(&frame));
+
+        let current = hub.current(ID).unwrap();
+        assert_eq!(current.origin, AgentStateOrigin::ProcessDiscovered);
+        assert_eq!(current.provider_session, Some(provider("id-2")));
+        write_trace("agent_state.hub.ndjson", &lines);
+
+        // Negative: the OSC 7501 report is recorded as replacing the live extension report.
+        let protocol_working = AgentState {
+            origin: AgentStateOrigin::Protocol,
+            ..state(ID, "working")
+        };
+        let mut negative = lines.clone();
+        negative[protocol_over_agent] = agent_state_trace_record(
+            protocol_over_agent as u64 + 1,
+            Input::Protocol(program_report(Some(&summary(ProgramState::Working)))),
+            None,
+            None,
+            Some(&protocol_working.activity()),
+        );
+        assert_ne!(negative, lines);
+        write_trace("agent_state.hub.negative.ndjson", &negative);
     }
 }
