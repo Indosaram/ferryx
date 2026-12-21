@@ -732,9 +732,16 @@ fn team_request(
     let supervisor_account = fields
         .remove("supervisorAccount")
         .and_then(|value| value.as_str().map(str::to_string));
-    let supervisor_id = fields
-        .remove("supervisorId")
-        .and_then(|value| value.as_str().map(str::to_string));
+    let supervisor_id = match fields.remove("supervisorId") {
+        None => None,
+        Some(serde_json::Value::String(id)) => Some(id),
+        Some(_) => {
+            return Err(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                "supervisorId must be a string",
+            ))
+        }
+    };
     fields.insert("op".into(), serde_json::json!(op_name));
     let request = match serde_json::from_value::<AgentControlOp>(body) {
         Ok(request)
@@ -1243,6 +1250,32 @@ mod tests {
             let error = team_request("triage", triage(bad), "studio").unwrap_err();
             assert_eq!(error.code, IpcErrorCode::InvalidArgument);
         }
+        for bad in [
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([]),
+        ] {
+            let body = serde_json::json!({
+                "requestId": "r-bad-bot",
+                "sessionId": "s9",
+                "state": "done",
+                "supervisorId": bad,
+            });
+            let error = team_request("triage", body, "studio").unwrap_err();
+            assert_eq!(error.code, IpcErrorCode::InvalidArgument, "{bad}");
+        }
+        let with_bot = serde_json::json!({
+            "requestId": "r-work-bot",
+            "sessionId": "s9",
+            "state": "done",
+            "supervisorId": "work",
+        });
+        let DaemonRequest::AgentControl { supervisor_id, .. } =
+            team_request("triage", with_bot, "studio").unwrap()
+        else {
+            panic!("not agent control");
+        };
+        assert_eq!(supervisor_id.as_deref(), Some("work"));
     }
 
     #[test]
