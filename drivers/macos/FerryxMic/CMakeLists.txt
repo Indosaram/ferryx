@@ -23,7 +23,7 @@ find_library(LIB_CoreAudio CoreAudio REQUIRED)
 set(LIBASPL_DIR ${CMAKE_CURRENT_LIST_DIR}/../third_party/libASPL)
 file(GLOB LIBASPL_SOURCES CONFIGURE_DEPENDS ${LIBASPL_DIR}/src/*.cpp)
 add_library(libASPL STATIC ${LIBASPL_SOURCES})
-target_include_directories(libASPL PUBLIC ${LIBASPL_DIR}/include PRIVATE ${LIBASPL_DIR}/src)
+target_include_directories(libASPL SYSTEM PUBLIC ${LIBASPL_DIR}/include PRIVATE ${LIBASPL_DIR}/src)
 target_compile_options(libASPL PRIVATE -Wno-invalid-offsetof -Wno-unused-parameter)
 target_link_libraries(libASPL PUBLIC ${LIB_CoreFoundation})
 
