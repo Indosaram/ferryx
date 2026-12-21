@@ -119,8 +119,9 @@ function Find-SignTool {
 function Assert-CabEvSigned([string]$cab) {
   if (-not (Test-Path -LiteralPath $cab -PathType Leaf)) { Fail "missing CAB $cab" }
   $signature = Get-AuthenticodeSignature -LiteralPath $cab
-  if ($signature.Status -eq 'NotSigned') { Fail "CAB $cab is unsigned: Partner Center accepts only EV-signed attestation CABs" }
-  if ($signature.Status -ne 'Valid') { Fail "CAB $cab signature is $($signature.Status): $($signature.StatusMessage)" }
+  if ($signature.Status -ne 'Valid') {
+    Fail "CAB $cab is not validly signed ($($signature.Status): $($signature.StatusMessage)): Partner Center accepts only EV-signed attestation CABs"
+  }
   if (-not (Test-EvCodeSigningCert $signature.SignerCertificate)) {
     Fail "CAB $cab is signed by '$($signature.SignerCertificate.Subject)', which is not an EV code-signing certificate"
   }

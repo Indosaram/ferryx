@@ -44,10 +44,14 @@ function Invoke-Case([string]$name, [string[]]$arguments, [string]$expected, [ha
     [Environment]::SetEnvironmentVariable($key, $null)
   }
   foreach ($key in $environment.Keys) { [Environment]::SetEnvironmentVariable($key, $environment[$key]) }
+  # Windows PowerShell 5.1 turns redirected native stderr into error records; under 'Stop' the
+  # first one would abort this harness instead of being captured.
+  $ErrorActionPreference = 'Continue'
   try {
     $output = & $shell -NoProfile -NonInteractive -File $script @arguments 2>&1 | Out-String
     $code = $LASTEXITCODE
   } finally {
+    $ErrorActionPreference = 'Stop'
     foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
   }
   $matched = $output -match [regex]::Escape($expected)
@@ -69,8 +73,17 @@ try {
 
   $cabs = Join-Path $root 'cabs'
   New-Item -ItemType Directory -Path $cabs | Out-Null
-  foreach ($arch in 'x64', 'arm64') { Set-Content -LiteralPath (Join-Path $cabs "FerryxMic-$arch.cab") -Value 'unsigned cab' }
-  Invoke-Case 'unsigned attestation CAB' @('-SignedCabDir', $cabs) 'is unsigned: Partner Center accepts only EV-signed attestation CABs'
+  foreach ($arch in 'x64', 'arm64') {
+    $source = Join-Path $good "$arch\FerryxMic.inf"
+    & makecab.exe /D CompressionType=MSZIP $source (Join-Path $cabs "FerryxMic-$arch.cab") | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "makecab failed for the $arch test CAB" }
+  }
+  Invoke-Case 'unsigned attestation CAB' @('-SignedCabDir', $cabs) 'is not validly signed (NotSigned'
+
+  $junk = Join-Path $root 'junk-cabs'
+  New-Item -ItemType Directory -Path $junk | Out-Null
+  foreach ($arch in 'x64', 'arm64') { Set-Content -LiteralPath (Join-Path $junk "FerryxMic-$arch.cab") -Value 'not a cabinet' }
+  Invoke-Case 'corrupt attestation CAB' @('-SignedCabDir', $junk) 'Partner Center accepts only EV-signed attestation CABs'
   Invoke-Case 'missing attestation CAB' @('-SignedCabDir', (Join-Path $root 'no-cabs')) 'missing CAB'
 } finally {
   Remove-Item -LiteralPath $root -Recurse -Force
