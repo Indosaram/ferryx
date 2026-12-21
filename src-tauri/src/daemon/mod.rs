@@ -58,6 +58,8 @@ pub mod parent_notice;
 pub(crate) mod perf_counters;
 pub mod protocol;
 pub mod proxy;
+pub mod reaper;
+pub mod rescue;
 // Pane-liveness QA barrier producers (handover transfer/rollback, held remote RPC).
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 pub mod qa_producers;
