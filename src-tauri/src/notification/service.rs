@@ -175,6 +175,12 @@ impl TargetFence {
 pub struct NotificationOrderFence {
     next_seq: AtomicU64,
     targets: parking_lot::Mutex<HashMap<TargetKey, TargetFence>>,
+    /// Held from a fenced decision through the backend call it authorises.
+    ///
+    /// A withdrawal that released the watermark lock before closing the pane let a newer dispatch
+    /// claim and show its banner in between, and the late close then deleted that newer banner.
+    /// Re-entrant so a backend may settle a withdrawal from inside its own fenced submit.
+    delivery: parking_lot::ReentrantMutex<()>,
 }
 
 impl Default for NotificationOrderFence {
@@ -184,6 +190,7 @@ impl Default for NotificationOrderFence {
             // `TargetFence` holds, or the first dispatch would look stale.
             next_seq: AtomicU64::new(1),
             targets: parking_lot::Mutex::new(HashMap::new()),
+            delivery: parking_lot::ReentrantMutex::new(()),
         }
     }
 }
@@ -464,6 +471,9 @@ impl NotificationService {
         }
 
         let content = format_notification(request);
+        // The claim and the banner it authorises form one critical section, so no withdrawal can
+        // settle between them and then close a banner newer than itself.
+        let _delivery = key.as_ref().map(|_| fence.delivery.lock());
         if let Some(key) = &key {
             // Re-check and claim the sequence under the lock so the submit
             // below can never be ordered behind a withdrawal that already
@@ -505,6 +515,9 @@ impl NotificationService {
         fence: &NotificationOrderFence,
         seq: u64,
     ) -> Result<(), String> {
+        // Held through the backend call: a dispatch claimed after this withdrawal settled shows
+        // only once the pane is closed, so this recall can never delete the newer banner.
+        let _delivery = fence.delivery.lock();
         {
             let mut targets = fence.targets.lock();
             let entry = fence_entry(&mut targets, target_key(target));
@@ -1289,5 +1302,330 @@ mod tests {
         // Once 60s have passed since the earliest alert, older entries expire.
         assert!(tracker.record_alert("s1", CHATTY_WINDOW_SECS + 5).is_none());
         assert_eq!(tracker.alert_count("s1", CHATTY_WINDOW_SECS + 5), 4);
+    }
+
+    #[test]
+    fn fenced_backend_effects_run_inside_the_delivery_critical_section() {
+        // A withdrawal that settled its watermark and only then closed the pane let a newer
+        // dispatch show in between, and the late close deleted that newer banner. Each backend
+        // effect must run while another thread cannot enter the fence.
+        struct ProbeBackend {
+            fence: Arc<NotificationOrderFence>,
+            effects_held_out: Arc<std::sync::Mutex<Vec<bool>>>,
+        }
+        impl ProbeBackend {
+            fn record_whether_other_threads_are_held_out(&self) {
+                let held_out = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| self.fence.delivery.try_lock().is_none())
+                        .join()
+                        .expect("probe thread")
+                });
+                self.effects_held_out.lock().expect("probe lock").push(held_out);
+            }
+        }
+        impl NativeNotificationBackend for ProbeBackend {
+            fn submit(&self, _content: &NotificationContent) -> Result<(), String> {
+                self.record_whether_other_threads_are_held_out();
+                Ok(())
+            }
+            fn withdraw(&self, _target: &NotificationTarget) -> Result<(), String> {
+                self.record_whether_other_threads_are_held_out();
+                Ok(())
+            }
+        }
+
+        let fence = Arc::new(NotificationOrderFence::default());
+        let effects_held_out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = NotificationService::new(
+            Box::new(FakePermissionProvider::new(macos_status(
+                NotificationAuthorization::Authorized,
+            ))),
+            Box::new(ProbeBackend {
+                fence: Arc::clone(&fence),
+                effects_held_out: Arc::clone(&effects_held_out),
+            }),
+        );
+        let target = target_of("ws-1", "fe-1");
+
+        let withdraw_seq = fence.next_seq();
+        let dispatch_seq = fence.next_seq();
+        assert_eq!(service.withdraw_sequenced(&target, &fence, withdraw_seq), Ok(()));
+        assert!(
+            service
+                .dispatch_sequenced(&targeted_request("ws-1", "fe-1"), &fence, dispatch_seq)
+                .submitted
+        );
+
+        assert_eq!(
+            *effects_held_out.lock().expect("probe lock"),
+            vec![true, true],
+            "the withdrawal's close and the dispatch's show both ran under the delivery lock"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // TLA+ trace export (specs/NotificationDeliveryTrace.tla)
+    // -----------------------------------------------------------------------
+
+    /// Fake OS notification centre shared by every service in one trace.
+    #[derive(Default)]
+    struct TraceOs {
+        visible: std::sync::Mutex<HashMap<String, usize>>,
+        withdraw_calls: AtomicUsize,
+    }
+
+    impl TraceOs {
+        fn visible(&self, pane: &str) -> usize {
+            self.visible.lock().expect("os lock").get(pane).copied().unwrap_or(0)
+        }
+    }
+
+    #[derive(Default)]
+    struct TraceRecorder {
+        events: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl TraceRecorder {
+        fn push(&self, event: serde_json::Value) {
+            self.events.lock().expect("recorder lock").push(event);
+        }
+
+        fn events(&self) -> Vec<serde_json::Value> {
+            self.events.lock().expect("recorder lock").clone()
+        }
+    }
+
+    /// A withdrawal the backend settles re-entrantly between the fence claim and its banner
+    /// registration: the Linux `submit_fenced` window.
+    struct TraceRace {
+        fence: Arc<NotificationOrderFence>,
+        recorder: Arc<TraceRecorder>,
+        pane: String,
+        dispatch_seq: u64,
+        withdraw_seq: u64,
+    }
+
+    struct TraceBackend {
+        os: Arc<TraceOs>,
+        race: Option<TraceRace>,
+    }
+
+    impl NativeNotificationBackend for TraceBackend {
+        fn submit(&self, content: &NotificationContent) -> Result<(), String> {
+            let pane = content
+                .target
+                .as_ref()
+                .map(|target| target.session_id.clone())
+                .unwrap_or_default();
+            *self.os.visible.lock().expect("os lock").entry(pane).or_default() += 1;
+            Ok(())
+        }
+
+        fn submit_fenced(
+            &self,
+            content: &NotificationContent,
+            superseded: &(dyn Fn() -> bool + Send + Sync),
+        ) -> Result<(), String> {
+            if let Some(race) = &self.race {
+                race.recorder.push(serde_json::json!({
+                    "event": "dispatch_claim", "pane": race.pane, "seq": race.dispatch_seq,
+                }));
+                trace_withdraw(
+                    &trace_service(Arc::clone(&self.os), None),
+                    &race.fence,
+                    &race.recorder,
+                    &self.os,
+                    &race.pane,
+                    race.withdraw_seq,
+                );
+            }
+            if superseded() {
+                return Ok(());
+            }
+            self.submit(content)
+        }
+
+        fn withdraw(&self, target: &NotificationTarget) -> Result<(), String> {
+            self.os.withdraw_calls.fetch_add(1, Ordering::SeqCst);
+            self.os.visible.lock().expect("os lock").insert(target.session_id.clone(), 0);
+            Ok(())
+        }
+    }
+
+    fn trace_service(os: Arc<TraceOs>, race: Option<TraceRace>) -> NotificationService {
+        NotificationService::new(
+            Box::new(FakePermissionProvider::new(macos_status(
+                NotificationAuthorization::Authorized,
+            ))),
+            Box::new(TraceBackend { os, race }),
+        )
+    }
+
+    fn trace_alloc(
+        fence: &NotificationOrderFence,
+        recorder: &TraceRecorder,
+        kind: &str,
+        pane: &str,
+    ) -> u64 {
+        let seq = fence.next_seq();
+        recorder.push(serde_json::json!({
+            "event": "alloc", "kind": kind, "pane": pane, "seq": seq,
+        }));
+        seq
+    }
+
+    fn trace_dispatch(
+        service: &NotificationService,
+        fence: &NotificationOrderFence,
+        recorder: &TraceRecorder,
+        os: &TraceOs,
+        pane: &str,
+        seq: u64,
+    ) -> DispatchNotificationResult {
+        let before = os.visible(pane);
+        let result = service.dispatch_sequenced(&targeted_request("ws", pane), fence, seq);
+        let after = os.visible(pane);
+        recorder.push(serde_json::json!({
+            "event": "dispatch_done", "pane": pane, "seq": seq,
+            "submitted": result.submitted, "shown": after > before, "visible": after,
+        }));
+        result
+    }
+
+    fn trace_withdraw(
+        service: &NotificationService,
+        fence: &NotificationOrderFence,
+        recorder: &TraceRecorder,
+        os: &TraceOs,
+        pane: &str,
+        seq: u64,
+    ) {
+        let calls_before = os.withdraw_calls.load(Ordering::SeqCst);
+        service.withdraw_sequenced(&target_of("ws", pane), fence, seq).expect("trace withdrawal");
+        let applied = os.withdraw_calls.load(Ordering::SeqCst) > calls_before;
+        recorder.push(serde_json::json!({
+            "event": "withdraw_done", "pane": pane, "seq": seq,
+            "applied": applied, "visible": os.visible(pane),
+        }));
+    }
+
+    fn write_trace(name: &str, events: &[serde_json::Value]) -> std::path::PathBuf {
+        let dir = std::env::var_os("FERRYX_TRACE_OUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ferryx-notification-traces"));
+        std::fs::create_dir_all(&dir).expect("create trace output dir");
+        let mut body = String::new();
+        for (index, event) in events.iter().enumerate() {
+            let mut line = event.clone();
+            line.as_object_mut()
+                .expect("trace events are objects")
+                .insert("step".into(), serde_json::json!(index + 1));
+            body.push_str(&line.to_string());
+            body.push('\n');
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write ndjson trace");
+        path
+    }
+
+    fn mutate_trace(
+        events: &[serde_json::Value],
+        event: &str,
+        seq: u64,
+        field: &str,
+        value: serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        let mut mutated = events.to_vec();
+        let line = mutated
+            .iter_mut()
+            .find(|line| line["event"] == event && line["seq"] == seq)
+            .expect("event to mutate");
+        line[field] = value;
+        mutated
+    }
+
+    #[test]
+    fn trace_export_notification_fence() {
+        let os = Arc::new(TraceOs::default());
+        let recorder = Arc::new(TraceRecorder::default());
+        let fence = Arc::new(NotificationOrderFence::default());
+        let service = trace_service(Arc::clone(&os), None);
+
+        // p1: dispatch, recall, newer dispatch stamped in that order; the blocking threads finish
+        // newest first, then the recall, then the oldest dispatch.
+        let stale_dispatch = trace_alloc(&fence, &recorder, "dispatch", "p1");
+        let stale_withdraw = trace_alloc(&fence, &recorder, "withdraw", "p1");
+        let newest = trace_alloc(&fence, &recorder, "dispatch", "p1");
+        assert!(trace_dispatch(&service, &fence, &recorder, &os, "p1", newest).submitted);
+        trace_withdraw(&service, &fence, &recorder, &os, "p1", stale_withdraw);
+        assert_eq!(
+            trace_dispatch(&service, &fence, &recorder, &os, "p1", stale_dispatch),
+            DispatchNotificationResult::suppressed()
+        );
+        assert_eq!(os.visible("p1"), 1, "the newest banner survives the stale recall");
+        let recall = trace_alloc(&fence, &recorder, "withdraw", "p1");
+        trace_withdraw(&service, &fence, &recorder, &os, "p1", recall);
+        assert_eq!(os.visible("p1"), 0);
+
+        // p2: the recall settles before the dispatch it supersedes starts.
+        let early_dispatch = trace_alloc(&fence, &recorder, "dispatch", "p2");
+        let early_withdraw = trace_alloc(&fence, &recorder, "withdraw", "p2");
+        trace_withdraw(&service, &fence, &recorder, &os, "p2", early_withdraw);
+        assert!(!trace_dispatch(&service, &fence, &recorder, &os, "p2", early_dispatch).submitted);
+
+        // p2: a recall lands between the claim and the banner registration.
+        let raced_dispatch = trace_alloc(&fence, &recorder, "dispatch", "p2");
+        let raced_withdraw = trace_alloc(&fence, &recorder, "withdraw", "p2");
+        let racing = trace_service(
+            Arc::clone(&os),
+            Some(TraceRace {
+                fence: Arc::clone(&fence),
+                recorder: Arc::clone(&recorder),
+                pane: "p2".into(),
+                dispatch_seq: raced_dispatch,
+                withdraw_seq: raced_withdraw,
+            }),
+        );
+        assert!(trace_dispatch(&racing, &fence, &recorder, &os, "p2", raced_dispatch).submitted);
+        assert_eq!(os.visible("p2"), 0, "the raced banner was never shown");
+
+        // A fresh prompt after all of that still shows.
+        let fresh = trace_alloc(&fence, &recorder, "dispatch", "p1");
+        assert!(trace_dispatch(&service, &fence, &recorder, &os, "p1", fresh).submitted);
+        assert_eq!(os.visible("p1"), 1);
+
+        let events = recorder.events();
+        write_trace("notification_fence.valid.ndjson", &events);
+        // Mutations TLC must reject: the stale dispatch resurrecting its banner, and an applied
+        // recall that left the banner on screen.
+        let resurrected = mutate_trace(
+            &events,
+            "dispatch_done",
+            stale_dispatch,
+            "submitted",
+            serde_json::json!(true),
+        );
+        let resurrected = mutate_trace(
+            &resurrected,
+            "dispatch_done",
+            stale_dispatch,
+            "shown",
+            serde_json::json!(true),
+        );
+        write_trace(
+            "notification_fence.negative_resurrected_dispatch.ndjson",
+            &mutate_trace(
+                &resurrected,
+                "dispatch_done",
+                stale_dispatch,
+                "visible",
+                serde_json::json!(2),
+            ),
+        );
+        write_trace(
+            "notification_fence.negative_dropped_withdraw.ndjson",
+            &mutate_trace(&events, "withdraw_done", recall, "visible", serde_json::json!(1)),
+        );
     }
 }
