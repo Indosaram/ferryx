@@ -146,6 +146,8 @@ bun run --cwd ui build
 bun run --cwd ui test
 
 # Backend Desktop Dev / Build / Test
+# Never run these on the MacBook Pro (Indoui-MacBookPro-3): it is not a build host and cargo there is blocked.
+# Run them through scripts/build-remote.sh <slug> -- <command> (maho-mac etc.) or scripts/farm-test.sh (GitHub Actions).
 cd src-tauri && cargo tauri dev
 bun scripts/fetch-ffmpeg.mjs   # once per clone: LGPL FFmpeg 9 SDK for the default remote-desktop feature
 cargo check --manifest-path src-tauri/Cargo.toml
