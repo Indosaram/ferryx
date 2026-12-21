@@ -465,9 +465,9 @@ describe("remote sidebar on a phone", () => {
     featNode.path = "/Users/indo/app/feat";
     fixNode.path = "/Users/indo/app/fix";
 
-    const session = (sessionId: string, workspaceId: string, worktreeSlug: string | null, cwd: string, threadTitle: string | null): RemoteSessionInventoryEntry => ({
+    const session = (sessionId: string, workspaceId: string, worktreeSlug: string | null, cwd: string, threadTitle?: string): RemoteSessionInventoryEntry => ({
       machineId: "air", workspaceId, worktreeSlug, worktreeLabel: worktreeSlug, cwd,
-      sessionId, daemonEpoch: "e1", title: null, threadTitle, running: true, agentType: "maho",
+      sessionId, daemonEpoch: "e1", title: null, ...(threadTitle ? { threadTitle } : {}), running: true, agentType: "maho",
       providerSessionId: null, activityState: null,
     });
 
@@ -478,7 +478,7 @@ describe("remote sidebar on a phone", () => {
       sessions: [
         session("s-indo", "ws-indo", null, "/Users/indo", "Investigate model list"),
         session("s-feat", "ws-app", "feat", "/Users/indo/app/feat", "Add tests"),
-        session("s-fix", "ws-app", "fix", "/Users/indo/app/fix", null),
+        session("s-fix", "ws-app", "fix", "/Users/indo/app/fix"),
       ],
     };
     const loadingOther: RemoteSidebarSection = {
