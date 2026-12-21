@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use super::atlas::{GlyphAtlasKey, SharedGlyphAtlas};
+use super::launch_guard::{self, LaunchAdapterPolicy};
 use super::pipeline::RenderPipelines;
 use crate::native_terminal::error::NativeTerminalError;
 
@@ -155,6 +156,42 @@ fn preferred_terminal_surface_format(
     .find(|candidate| formats.contains(candidate))
 }
 
+/// Selects the preferred adapter index under `policy`.
+///
+/// In recovery mode (or when `avoid_adapter` is set), prefer an alternate hardware
+/// adapter before falling back to a software/CPU adapter, and only use the avoided
+/// adapter as a last resort when no other adapter exists.
+fn select_adapter_index(
+    infos: &[wgpu::AdapterInfo],
+    policy: &LaunchAdapterPolicy,
+) -> Option<usize> {
+    if infos.is_empty() {
+        return None;
+    }
+    let is_avoided = |info: &wgpu::AdapterInfo| {
+        policy
+            .avoid_adapter
+            .as_deref()
+            .is_some_and(|avoid| info.name.eq_ignore_ascii_case(avoid))
+    };
+    let is_cpu = |info: &wgpu::AdapterInfo| info.device_type == wgpu::DeviceType::Cpu;
+
+    if policy.force_recovery || policy.avoid_adapter.is_some() {
+        // 1. Alternate hardware adapter not matching `avoid_adapter`.
+        if let Some(idx) = infos.iter().position(|i| !is_cpu(i) && !is_avoided(i)) {
+            return Some(idx);
+        }
+        // 2. Any software/CPU fallback adapter.
+        if let Some(idx) = infos.iter().position(is_cpu) {
+            return Some(idx);
+        }
+        // 3. Last resort: reuse index 0 so startup can still proceed.
+        return Some(0);
+    }
+
+    infos.iter().position(|i| !is_cpu(i)).or(Some(0))
+}
+
 /// Encapsulated GPU context managing wgpu Instance, Adapter, Device, and Queue.
 #[derive(Clone)]
 pub struct GpuContext {
@@ -242,12 +279,20 @@ impl GpuContext {
         }
         let _guard = INSTANCE_LIFECYCLE.lock();
         CONTEXT
-            .get_or_init(|| Self::with_instance(Self::shared_surface_instance()))
+            .get_or_init(|| {
+                let policy = launch_guard::adapter_policy();
+                Self::with_instance_and_policy(Self::shared_surface_instance(), &policy)
+            })
             .clone()
     }
 
     /// Initializes a real wgpu device and queue, selecting the primary native backend.
     pub fn new() -> Result<Self, NativeTerminalError> {
+        Self::new_with_policy(&LaunchAdapterPolicy::default())
+    }
+
+    /// Initializes a real wgpu device and queue honoring `policy` for crash recovery.
+    pub fn new_with_policy(policy: &LaunchAdapterPolicy) -> Result<Self, NativeTerminalError> {
         let _guard = INSTANCE_LIFECYCLE.lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
@@ -256,44 +301,92 @@ impl GpuContext {
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let owner = Arc::new(OwnedInstance(Some(instance.clone())));
-        Self::with_owned_instance(Some(owner), instance)
+        Self::with_owned_instance(Some(owner), instance, policy)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_instance(instance: wgpu::Instance) -> Result<Self, NativeTerminalError> {
-        Self::with_owned_instance(None, instance)
+        Self::with_owned_instance(None, instance, &LaunchAdapterPolicy::default())
+    }
+
+    pub(crate) fn with_instance_and_policy(
+        instance: wgpu::Instance,
+        policy: &LaunchAdapterPolicy,
+    ) -> Result<Self, NativeTerminalError> {
+        Self::with_owned_instance(None, instance, policy)
     }
 
     fn with_owned_instance(
         // Arguments drop in reverse order on failure, after local adapter/device handles.
         owned_instance: Option<Arc<OwnedInstance>>,
         instance: wgpu::Instance,
+        policy: &LaunchAdapterPolicy,
     ) -> Result<Self, NativeTerminalError> {
         // request_adapter / request_device are still loader init, not frame work.
         let _guard = INSTANCE_LIFECYCLE.lock();
         if adapter_forced_unavailable() {
             return Err(forced_adapter_error());
         }
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .or_else(|_| {
+        let adapter = if policy.force_recovery || policy.avoid_adapter.is_some() {
+            let candidates = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+            let infos: Vec<wgpu::AdapterInfo> =
+                candidates.iter().map(wgpu::Adapter::get_info).collect();
+            if let Some(idx) = select_adapter_index(&infos, policy) {
+                candidates.into_iter().nth(idx)
+            } else {
+                None
+            }
+            .or_else(|| {
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::default(),
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                    ..Default::default()
+                }))
+                .ok()
+            })
+            .or_else(|| {
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                }))
+                .ok()
+            })
+            .ok_or_else(|| {
+                NativeTerminalError::GpuAdapterUnavailable(
+                    "No compatible GPU adapter found for native terminal renderer in recovery mode"
+                        .into(),
+                )
+            })?
+        } else {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::default(),
+                power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
-                force_fallback_adapter: true,
+                force_fallback_adapter: false,
                 ..Default::default()
             }))
-        })
-        .map_err(|e| {
-            NativeTerminalError::GpuAdapterUnavailable(format!(
-                "No compatible GPU adapter found for native terminal renderer: {e}"
-            ))
-        })?;
+            .or_else(|_| {
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::default(),
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                    ..Default::default()
+                }))
+            })
+            .map_err(|e| {
+                NativeTerminalError::GpuAdapterUnavailable(format!(
+                    "No compatible GPU adapter found for native terminal renderer: {e}"
+                ))
+            })?
+        };
 
         let adapter_info = adapter.get_info();
+        launch_guard::record_selected_adapter(
+            &adapter_info.name,
+            adapter_info.device_type == wgpu::DeviceType::Cpu,
+        );
         let uncaptured_error = Arc::new(Mutex::new(None));
         let err_slot = Arc::clone(&uncaptured_error);
 
@@ -475,5 +568,46 @@ mod tests {
 
         assert_eq!(format, wgpu::TextureFormat::Rgba8Unorm);
         assert!(GpuContext::check_surface_presentation().is_ok());
+    }
+
+    fn hw_adapter_info(name: &str) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.into(),
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Metal)
+        }
+    }
+
+    #[test]
+    fn recovery_policy_avoids_previous_gpu_for_alternate_hardware_before_cpu() {
+        let infos = vec![
+            hw_adapter_info("VendorX GPU"),
+            hw_adapter_info("VendorY GPU"),
+            software_adapter_info(),
+        ];
+        let policy = LaunchAdapterPolicy {
+            avoid_adapter: Some("VendorX GPU".into()),
+            force_recovery: true,
+        };
+        assert_eq!(select_adapter_index(&infos, &policy), Some(1));
+    }
+
+    #[test]
+    fn recovery_policy_falls_back_to_cpu_when_no_alternate_hardware_exists() {
+        let infos = vec![hw_adapter_info("VendorX GPU"), software_adapter_info()];
+        let policy = LaunchAdapterPolicy {
+            avoid_adapter: Some("vendorx gpu".into()),
+            force_recovery: true,
+        };
+        assert_eq!(select_adapter_index(&infos, &policy), Some(1));
+    }
+
+    #[test]
+    fn recovery_policy_reuses_only_adapter_as_last_resort() {
+        let infos = vec![hw_adapter_info("VendorX GPU")];
+        let policy = LaunchAdapterPolicy {
+            avoid_adapter: Some("VendorX GPU".into()),
+            force_recovery: true,
+        };
+        assert_eq!(select_adapter_index(&infos, &policy), Some(0));
     }
 }

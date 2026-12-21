@@ -63,6 +63,9 @@ impl RowCacheManager {
             let cached = &self.entries[row as usize];
 
             if cached.hash == row_hash && !cached.bg_instances.is_empty() {
+                for inst in &cached.glyph_instances {
+                    atlas.touch_layer(inst.atlas_layer as u32);
+                }
                 reused += 1;
             } else {
                 let (bg, glyph) = match build_row_instances(
