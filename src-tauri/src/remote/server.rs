@@ -3627,7 +3627,14 @@ async fn handle_machine_terminal_socket(
         }
         None
     };
+    let mut viewer_outbox = crate::remote::viewer_outbox::ViewerOutbox::new();
+    let mut history_gate = crate::remote::sync_gate::HistoryGate::new(generation);
     let mut last = snapshot.history_end_sequence;
+    let _ = history_gate.on_snapshot_applied(crate::remote::sync_gate::SyncCursor::new(
+        generation,
+        last.unwrap_or(0),
+        crate::remote::sync_gate::SequenceNumbering(0),
+    ));
     drop(history_ranges);
     drop(charged_snapshot);
 
@@ -3733,10 +3740,22 @@ async fn handle_machine_terminal_socket(
                     ) else {
                         return;
                     };
+                    if viewer_outbox
+                        .try_send(
+                            crate::remote::viewer_outbox::OutboxPool::BulkFrame,
+                            bytes::Bytes::copy_from_slice(&frame),
+                        )
+                        .is_err()
+                    {
+                        return;
+                    }
                     let Ok(frame) = machine_frame(frame, chunk.len()) else {
+                        viewer_outbox.disconnect();
                         return;
                     };
-                    if machine_send(&mut sender, frame, &mut termination).await.is_err() {
+                    let send_result = machine_send(&mut sender, frame, &mut termination).await;
+                    let _ = viewer_outbox.pop_pool(crate::remote::viewer_outbox::OutboxPool::BulkFrame);
+                    if send_result.is_err() {
                         return;
                     }
                     if last {
@@ -3833,13 +3852,24 @@ async fn handle_machine_terminal_socket(
                             ) else {
                                 return;
                             };
-                            let Ok(frame) = machine_frame(frame, chunk.bytes.len()) else {
-                                return;
-                            };
-                            if machine_send(&mut sender, frame, &mut termination)
-                                .await
+                            if viewer_outbox
+                                .try_send(
+                                    crate::remote::viewer_outbox::OutboxPool::Backlog,
+                                    bytes::Bytes::copy_from_slice(&frame),
+                                )
                                 .is_err()
                             {
+                                return;
+                            }
+                            let Ok(frame) = machine_frame(frame, chunk.bytes.len()) else {
+                                viewer_outbox.disconnect();
+                                return;
+                            };
+                            let send_result =
+                                machine_send(&mut sender, frame, &mut termination).await;
+                            let _ = viewer_outbox
+                                .pop_pool(crate::remote::viewer_outbox::OutboxPool::Backlog);
+                            if send_result.is_err() {
                                 return;
                             }
                             last = Some(chunk.sequence);
