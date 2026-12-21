@@ -694,6 +694,22 @@ describe('windows process tree', () => {
     expect(descendantsOf(rows, [99])).toEqual([]);
   });
 
+  test('a process created before its parent is a stranger whose dead parent had the same pid', () => {
+    // Captured shape after a reboot on maho-win: csrss/wininit/winlogon name smss instances (1092,
+    // 1216) that exited at boot. A run whose daemon is later handed pid 1092 must not adopt them.
+    const table = [
+      { pid: 1132, ppid: 1092, comm: 'csrss.exe', created: '134104251990000000' },
+      { pid: 1224, ppid: 1092, comm: 'wininit.exe', created: '134104252000000000' },
+      { pid: 1308, ppid: 1224, comm: 'services.exe', created: '134104252000000001' },
+      { pid: 1092, ppid: 4321, comm: 'ferryx.exe', created: '134104295000000000' },
+      { pid: 5000, ppid: 1092, comm: 'OpenConsole.exe', created: '134104295010000000' },
+      { pid: 5004, ppid: 5000, comm: 'pwsh.exe', created: '134104295020000000' },
+    ];
+    expect(descendantsOf(table, [1092]).map((row) => row.comm)).toEqual(['OpenConsole.exe', 'pwsh.exe']);
+    // Without creation times (Linux /proc rows) the walk is the plain parent-pid walk.
+    expect(descendantsOf(table.map(({ created, ...row }) => row), [1092]).map((row) => row.pid).sort()).toEqual([1132, 1224, 1308, 5000, 5004]);
+  });
+
   test('Get-CimInstance JSON: arrays, a bare object and garbage', () => {
     const text = JSON.stringify([{ ProcessId: 12, ParentProcessId: 10, Name: 'pwsh.exe', Created: '1339' }, { ProcessId: 'x' }]);
     expect(parseWindowsProcessTable(text)).toEqual([{ pid: 12, ppid: 10, comm: 'pwsh.exe', created: '1339' }]);

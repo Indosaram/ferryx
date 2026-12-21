@@ -248,13 +248,21 @@ export function parseWindowsProcessTable(text) {
 }
 
 /**
- * Every descendant of `roots` in a process table (`[{ pid, ppid }]`), roots excluded. Windows never
- * reparents an orphan, so the tree has to be read while the roots are still alive. A pid that is
- * its own parent (the System Idle Process) cannot loop the walk.
+ * Every descendant of `roots` in a process table (`[{ pid, ppid, created? }]`), roots excluded.
+ * Windows never reparents an orphan, so the tree has to be read while the roots are still alive. A
+ * pid that is its own parent (the System Idle Process) cannot loop the walk.
+ *
+ * An orphan keeps its dead parent's pid as its ppid, and Windows hands that pid out again: csrss,
+ * wininit and winlogon all name a long-gone smss instance. When one of the roots is given such a
+ * pid, those critical processes look like its children, and killing them bugchecks the host
+ * (CRITICAL_PROCESS_DIED). A row created before its parent (`created`, FILETIME) is therefore
+ * never a child of it.
  */
 export function descendantsOf(rows, roots) {
   const children = new Map();
+  const created = new Map();
   for (const row of rows) {
+    if (/^\d+$/.test(String(row.created ?? '')) && !created.has(row.pid)) created.set(row.pid, BigInt(row.created));
     if (row.pid === row.ppid) continue;
     if (!children.has(row.ppid)) children.set(row.ppid, []);
     children.get(row.ppid).push(row);
@@ -263,8 +271,10 @@ export function descendantsOf(rows, roots) {
   const found = new Map();
   const queue = [...rootSet];
   while (queue.length > 0) {
-    for (const child of children.get(queue.shift()) ?? []) {
+    const parent = queue.shift();
+    for (const child of children.get(parent) ?? []) {
       if (rootSet.has(child.pid) || found.has(child.pid)) continue;
+      if (created.has(child.pid) && created.has(parent) && created.get(child.pid) < created.get(parent)) continue;
       found.set(child.pid, child);
       queue.push(child.pid);
     }

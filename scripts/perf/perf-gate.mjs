@@ -567,6 +567,12 @@ async function windowsProcessTable() {
   return parseWindowsProcessTable(result.stdout);
 }
 
+/** `taskkill /F` on exactly these pids, never `/T` (see the teardown). */
+async function windowsKill(pids) {
+  if (pids.length === 0) return;
+  await runCommand(['taskkill', '/F', ...pids.flatMap((pid) => ['/PID', String(pid)])], { timeoutMs: 15_000 });
+}
+
 /** Rows of `snapshot` still present in `table` as the same process (same pid and creation time). */
 export function windowsSurvivors(snapshot, table) {
   const now = new Map(table.map((row) => [row.pid, row]));
@@ -1244,13 +1250,16 @@ async function main(argv = process.argv.slice(2)) {
       if (frontend) frontend.stop(true);
       for (const connection of connections) { try { connection.close(); } catch { /* closed */ } }
       // Windows never reparents an orphan, so a root's descendants (ConPTY hosts, session shells,
-      // their children) are read while the roots are alive, the trees are killed with
-      // `taskkill /T /F`, and the snapshot is checked afterwards (pid + creation time).
+      // their children) are read while the roots are alive, every process of that snapshot is
+      // killed by pid, and the snapshot is checked afterwards (pid + creation time). Never
+      // `taskkill /T`: it walks parent pids on its own, and a parent pid can belong to a stranger
+      // (see descendantsOf); only the creation-time-checked snapshot is ours to kill.
       let windowsTree = [];
       if (platform === 'win32') {
         const roots = spawned.filter((entry) => !entry.exited).map((entry) => entry.child.pid);
-        windowsTree = descendantsOf(await windowsProcessTable(), roots);
-        for (const pid of roots) await runCommand(['taskkill', '/PID', String(pid), '/T', '/F'], { timeoutMs: 15_000 });
+        const table = await windowsProcessTable();
+        windowsTree = [...table.filter((row) => roots.includes(row.pid)), ...descendantsOf(table, roots)];
+        await windowsKill(windowsTree.map((row) => row.pid));
       }
       const order = ['gui', 'daemon'];
       const entries = [...spawned].sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
@@ -1274,7 +1283,7 @@ async function main(argv = process.argv.slice(2)) {
             result.errors.push(`teardown: processes survived taskkill: ${alive.map((row) => `${row.comm}(${row.pid})`).join(', ')}`);
             break;
           }
-          for (const row of alive) await runCommand(['taskkill', '/PID', String(row.pid), '/T', '/F'], { timeoutMs: 15_000 });
+          await windowsKill(alive.map((row) => row.pid));
           result.notes.push(`teardown pass ${pass}: killed leftover ${alive.map((row) => `${row.comm}(${row.pid})`).join(', ')}`);
           await sleep(500);
         }
