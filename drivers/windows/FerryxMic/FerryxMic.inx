@@ -43,6 +43,7 @@ Needs    = KS.Registration,WDMAUDIO.Registration
 CopyFiles = FerryxMic.CopyList
 AddReg   = FerryxMic.AddReg
 
+[FerryxMic.NT.Interfaces]
 AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Wave%,     FerryxMic.I.Wave
 AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_Wave%,     FerryxMic.I.Wave
 AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_Wave%,     FerryxMic.I.Wave

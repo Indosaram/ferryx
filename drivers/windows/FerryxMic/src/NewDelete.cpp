@@ -47,14 +47,6 @@ void __cdecl operator delete(_Pre_maybenull_ __drv_freesMem(Mem) PVOID pVoid, _I
     }
 }
 
-void __cdecl operator delete(PVOID pVoid)
-{
-    if (pVoid)
-    {
-        ExFreePoolWithTag(pVoid, FERRYXMIC_POOLTAG);
-    }
-}
-
 void __cdecl operator delete[](_Pre_maybenull_ __drv_freesMem(Mem) PVOID pVoid, _In_ size_t cbSize)
 {
     UNREFERENCED_PARAMETER(cbSize);
