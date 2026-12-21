@@ -2285,7 +2285,10 @@ impl HubRuntime {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let hub_dir = crate::supervisor_home::supervisor_home_in(&home, &crate::supervisor_home::SupervisorId::default());
+        let hub_dir = crate::supervisor_home::supervisor_home_in(
+            &home,
+            &crate::supervisor_home::SupervisorId::default(),
+        );
         Self {
             pool,
             briefs: hub_dir.join("cron-briefs"),

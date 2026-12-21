@@ -97,9 +97,12 @@ pub fn exit_code_for_error_code(code: &str) -> i32 {
 
 /// Where the Mac keeps its account session token.
 pub fn account_session_token_path(home: &Path) -> PathBuf {
-    ferryx_hub::supervisor_home::supervisor_home_in(home, &ferryx_hub::supervisor_home::SupervisorId::default())
-        .join("secrets")
-        .join(ACCOUNT_SESSION_TOKEN_FILE)
+    ferryx_hub::supervisor_home::supervisor_home_in(
+        home,
+        &ferryx_hub::supervisor_home::SupervisorId::default(),
+    )
+    .join("secrets")
+    .join(ACCOUNT_SESSION_TOKEN_FILE)
 }
 
 /// One step of provisioning: an `exec` on the box, named so a failure says which step broke and a

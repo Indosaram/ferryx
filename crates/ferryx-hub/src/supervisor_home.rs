@@ -174,9 +174,7 @@ impl MachineSupervisors {
     /// The group this machine's memory syncs with: the hosted bot, else the named group, else
     /// none.
     pub fn effective_memory_sync_group(&self) -> Option<&SupervisorId> {
-        self.hosted_bot
-            .as_ref()
-            .or(self.memory_sync_group.as_ref())
+        self.hosted_bot.as_ref().or(self.memory_sync_group.as_ref())
     }
 
     fn check(&self, path: &Path) -> Result<(), SupervisorsFileError> {
@@ -247,8 +245,8 @@ pub fn load_supervisors_in(home: &Path) -> Result<MachineSupervisors, Supervisor
         }
         Err(source) => return Err(SupervisorsFileError::Read { path, source }),
     };
-    let settings: MachineSupervisors = serde_json::from_str(&text)
-        .map_err(|source| SupervisorsFileError::Corrupt {
+    let settings: MachineSupervisors =
+        serde_json::from_str(&text).map_err(|source| SupervisorsFileError::Corrupt {
             path: path.clone(),
             source,
         })?;
@@ -381,8 +379,14 @@ mod tests {
         let work = "~/.ferryx/hubs/work/workspace/agents/bot-1";
         let (start, end) = hub_workspace_span(work).unwrap();
         assert_eq!(&work[start..end], "/.ferryx/hubs/work/workspace");
-        assert_eq!(hub_workspace_span("/Users/me/.ferryx/hubs/../workspace"), None);
-        assert_eq!(hub_workspace_span("/Users/me/.ferryx/remote/workspace"), None);
+        assert_eq!(
+            hub_workspace_span("/Users/me/.ferryx/hubs/../workspace"),
+            None
+        );
+        assert_eq!(
+            hub_workspace_span("/Users/me/.ferryx/remote/workspace"),
+            None
+        );
         assert_eq!(hub_workspace_span("/Users/me/project"), None);
     }
 
@@ -414,7 +418,10 @@ mod tests {
         save_supervisors_in(&home.0, &unhosted).unwrap();
         let text = std::fs::read_to_string(supervisors_file_in(&home.0)).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(json["hostedBot"].is_null(), "unhost is written as null: {text}");
+        assert!(
+            json["hostedBot"].is_null(),
+            "unhost is written as null: {text}"
+        );
         assert_eq!(json["memorySyncGroup"], "home");
         assert_eq!(load_supervisors_in(&home.0).unwrap(), unhosted);
         assert_eq!(unhosted.effective_memory_sync_group(), Some(&id("home")));
@@ -441,10 +448,18 @@ mod tests {
         let path = supervisors_file_in(&home.0);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 
-        for corrupt in ["{not json", r#"{"hostedBot":"../x"}"#, r#"{"hostedBot":"Default"}"#] {
+        for corrupt in [
+            "{not json",
+            r#"{"hostedBot":"../x"}"#,
+            r#"{"hostedBot":"Default"}"#,
+        ] {
             std::fs::write(&path, corrupt).unwrap();
             let error = load_supervisors_in(&home.0).unwrap_err();
-            assert_eq!(error.code(), "SUPERVISORS_FILE_CORRUPT", "{corrupt}: {error}");
+            assert_eq!(
+                error.code(),
+                "SUPERVISORS_FILE_CORRUPT",
+                "{corrupt}: {error}"
+            );
         }
 
         std::fs::write(&path, r#"{"hostedBot":"work","memorySyncGroup":"home"}"#).unwrap();

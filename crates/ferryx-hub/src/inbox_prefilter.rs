@@ -22,8 +22,11 @@ pub struct PrefilterRules {
 
 pub fn rules_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| {
-        crate::supervisor_home::supervisor_home_in(Path::new(&home), &crate::supervisor_home::SupervisorId::default())
-            .join("inbox-filters.json")
+        crate::supervisor_home::supervisor_home_in(
+            Path::new(&home),
+            &crate::supervisor_home::SupervisorId::default(),
+        )
+        .join("inbox-filters.json")
     })
 }
 

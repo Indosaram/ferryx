@@ -1949,7 +1949,11 @@ pub fn web_root_from(
         return path.into();
     }
     let home = home.map(std::path::PathBuf::from).unwrap_or_default();
-    crate::supervisor_home::supervisor_home_in(&home, &crate::supervisor_home::SupervisorId::default()).join("web")
+    crate::supervisor_home::supervisor_home_in(
+        &home,
+        &crate::supervisor_home::SupervisorId::default(),
+    )
+    .join("web")
 }
 
 // ---------------------------------------------------------------------------------------

@@ -2444,6 +2444,9 @@ mod tests {
             normalize_target("/Users/me/.ferryx/hubs/work/workspace/agents/bot-1/notes.md"),
             "~/.ferryx/hubs/work/workspace/agents/bot-1/notes.md"
         );
-        assert!(!is_draft_path("/Users/me/.ferryx/hubs/../workspace/x.md", None));
+        assert!(!is_draft_path(
+            "/Users/me/.ferryx/hubs/../workspace/x.md",
+            None
+        ));
     }
 }
