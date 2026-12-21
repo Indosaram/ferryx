@@ -58,6 +58,9 @@ pub mod relay;
 pub mod service_windows;
 pub mod session;
 mod sleep_inhibit;
+pub mod virtual_mic;
+#[cfg(target_os = "linux")]
+pub mod virtual_mic_linux;
 pub mod windows_logic;
 pub mod windows_session;
 pub mod worker_control;
