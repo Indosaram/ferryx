@@ -283,7 +283,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::remote::reference_chat::types::ReferenceTurnRole;
+    use crate::types::ReferenceTurnRole;
 
     /// Every `meta` and `blobs` row of a real `~/.cursor/chats/<hash>/<id>/store.db`, one per line.
     /// Message blobs keep their original ids with redacted bodies (the reader looks blobs up by id

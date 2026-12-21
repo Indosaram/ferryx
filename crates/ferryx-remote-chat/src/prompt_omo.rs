@@ -50,7 +50,7 @@ use super::types::{
     ReferenceAnswerPlanner, ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer,
     ReferencePromptDetector, ReferencePromptKind, ReferencePromptOption, ReferencePromptStep,
 };
-use crate::scoped_contracts::ScopeErrorCode;
+use ferryx_foundation::scoped_contracts::ScopeErrorCode;
 
 /// The lines a narrow pane wraps OmO's form hint onto, at most. Upstream `OMO_HINT_LINES`.
 pub const OMO_HINT_LINES: usize = 5;

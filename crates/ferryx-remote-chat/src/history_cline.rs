@@ -243,7 +243,7 @@ fn tool_result(content: Option<&Value>) -> (String, bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferenceTurnRole;
+    use crate::types::ReferenceTurnRole;
 
     /// Redacted copy of a real `~/.cline/data/sessions/<id>/<id>.messages.json` (Cline CLI 3.0.70).
     const DOCUMENT: &str = include_str!("fixtures/cline/history/1792653340197_ys4yu.messages.json");
@@ -386,7 +386,7 @@ mod tests {
         };
         assert_eq!(
             *status,
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed)
+            Some(crate::types::ReferenceToolStatus::Failed)
         );
         assert!(
             !turns[1]

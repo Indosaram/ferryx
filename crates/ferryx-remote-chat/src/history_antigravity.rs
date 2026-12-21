@@ -207,7 +207,7 @@ fn system_message(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferenceTurnRole;
+    use crate::types::ReferenceTurnRole;
 
     /// Redacted copies of real `brain/<id>/.system_generated/logs/transcript_full.jsonl` files.
     const TOOL_SESSION: &str = include_str!("fixtures/antigravity/history/tool-session.jsonl");
@@ -356,8 +356,8 @@ mod tests {
             turns[1].parts.iter().all(|part| match part {
                 ReferencePart::Tool { status, .. } => !matches!(
                     status,
-                    Some(crate::remote::reference_chat::types::ReferenceToolStatus::Completed)
-                        | Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed)
+                    Some(crate::types::ReferenceToolStatus::Completed)
+                        | Some(crate::types::ReferenceToolStatus::Failed)
                 ),
                 _ => true,
             }),

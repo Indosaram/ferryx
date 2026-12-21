@@ -14,7 +14,7 @@
 //!   Enter submits (footer `enter submit  esc back to options …`, `hook-selector.ts:716`).
 //! * No ordinary tool approval appeared in default config (`remote-gjc.md:57,107`).
 
-use super::prompts::{
+use super::prompts_core::{
     bare_screen_lines, raw_screen_lines, screen_row_moves, strip_box_bars, ReferencePromptFamily,
     ScreenPromptCard,
 };
@@ -104,7 +104,7 @@ pub fn parse_gjc_prompt(screen: &str) -> Option<ScreenPromptCard> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferencePromptAnswer;
+    use crate::types::ReferencePromptAnswer;
 
     const ASK: &str = include_str!("fixtures/gjc/prompt/approval-ask.screen");
     const AFTER_ANSWER: &str = include_str!("fixtures/gjc/prompt/after-answer.screen");

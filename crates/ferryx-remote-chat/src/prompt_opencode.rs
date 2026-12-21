@@ -13,7 +13,7 @@
 //!   select it, starting from `selected:h[0]` (opencode-darwin-arm64 `bin/opencode`, the
 //!   `"Previous permission option"`/`"Next permission option"` bindings).
 
-use super::prompts::{bare_screen_lines, ReferencePromptFamily, ScreenPromptCard};
+use super::prompts_core::{bare_screen_lines, ReferencePromptFamily, ScreenPromptCard};
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
 
 /// The registry id this family reads.
@@ -87,7 +87,7 @@ fn is_button_row(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferencePromptAnswer;
+    use crate::types::ReferencePromptAnswer;
 
     const APPROVAL: &str = include_str!("fixtures/opencode/prompt/approval.screen");
     const APPROVAL_LC: &str = include_str!("fixtures/opencode/prompt/lc-approval.screen");

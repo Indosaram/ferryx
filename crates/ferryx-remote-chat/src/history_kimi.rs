@@ -116,7 +116,7 @@ pub fn parse_kimi_wire(text: &str) -> Vec<ReferenceTurn> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferenceTurnRole;
+    use crate::types::ReferenceTurnRole;
 
     /// Real `~/.kimi/sessions/<hash>/<id>/wire.jsonl` files (no private text to redact).
     const SLASH_COMMAND: &str = include_str!("fixtures/kimi/history/slash-command.wire.jsonl");

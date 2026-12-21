@@ -213,7 +213,7 @@ fn reference_part_is_open_tail(parts: &[ReferencePart], index: usize) -> bool {
 /// `unverifiable`, never failed and never running. `true` promotes only an unanswered call
 /// or in-progress task that is still the open tail. Recorded completed, failed, and
 /// cancelled statuses stay. An omitted unknown word stays absent.
-pub(crate) fn reference_finalize_work_status(turns: &mut [ReferenceTurn], live_owning_tail: bool) {
+pub fn reference_finalize_work_status(turns: &mut [ReferenceTurn], live_owning_tail: bool) {
     let last_turn = turns.len().saturating_sub(1);
     for (turn_index, turn) in turns.iter_mut().enumerate() {
         let on_tail_turn = live_owning_tail && turn_index == last_turn;
@@ -2787,7 +2787,7 @@ fn codex_shell_read_pattern() -> &'static Regex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::{
+    use crate::{
         history_antigravity, history_claude, history_cline, history_copilot, history_crush,
         history_cursor, history_gjc, history_grok, history_kimi, history_omo, history_omp,
         history_opencode, history_pi,

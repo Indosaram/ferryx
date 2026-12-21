@@ -256,7 +256,7 @@ fn string<'a>(data: &'a Value, key: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferenceTurnRole;
+    use crate::types::ReferenceTurnRole;
 
     /// The `messages` rows of the measured session in omarchy's `.crush/crush.db` (crush v0.98.1),
     /// one row per line, home path redacted and the hook metadata trimmed.
@@ -442,7 +442,7 @@ mod tests {
         };
         assert_eq!(
             *status,
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled)
+            Some(crate::types::ReferenceToolStatus::Cancelled)
         );
         assert!(
             !turns[1]

@@ -1,1 +1,2 @@
 crates/ferryx-foundation/Cargo.toml
+crates/ferryx-remote-chat/Cargo.toml

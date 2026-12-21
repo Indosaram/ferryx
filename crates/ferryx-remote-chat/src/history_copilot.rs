@@ -177,7 +177,7 @@ fn field<'a>(data: Option<&'a Value>, key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferenceTurnRole;
+    use crate::types::ReferenceTurnRole;
 
     /// Redacted copy of a real `~/.copilot/session-state/<uuid>.jsonl` (Copilot CLI 0.0.375).
     const SESSION: &str = include_str!("fixtures/copilot/history/session.jsonl");
@@ -302,7 +302,7 @@ mod tests {
         };
         assert_eq!(
             *status,
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled)
+            Some(crate::types::ReferenceToolStatus::Cancelled)
         );
     }
 
@@ -326,7 +326,7 @@ mod tests {
 
     fn copilot_status(
         text: &str,
-    ) -> Option<crate::remote::reference_chat::types::ReferenceToolStatus> {
+    ) -> Option<crate::types::ReferenceToolStatus> {
         parse_copilot_transcript(text).into_iter().find_map(|turn| {
             turn.parts.into_iter().find_map(|part| match part {
                 ReferencePart::Tool { status, .. } => status,
@@ -353,7 +353,7 @@ mod tests {
         );
         assert_eq!(
             copilot_status(&later),
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Unverifiable)
+            Some(crate::types::ReferenceToolStatus::Unverifiable)
         );
     }
 
@@ -362,7 +362,7 @@ mod tests {
         let text = copilot_call("running");
         assert_eq!(
             copilot_status(&text),
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Unverifiable)
+            Some(crate::types::ReferenceToolStatus::Unverifiable)
         );
         let mut turns = parse_copilot_transcript(&text);
         reference_finalize_work_status(&mut turns, true);
@@ -371,7 +371,7 @@ mod tests {
         };
         assert_eq!(
             *status,
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Running)
+            Some(crate::types::ReferenceToolStatus::Running)
         );
     }
 
@@ -379,7 +379,7 @@ mod tests {
     fn copilot_recorded_failure_stays_failed() {
         assert_eq!(
             copilot_status(&copilot_call("failed")),
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed)
+            Some(crate::types::ReferenceToolStatus::Failed)
         );
     }
 
@@ -387,7 +387,7 @@ mod tests {
     fn copilot_recorded_cancel_stays_cancelled() {
         assert_eq!(
             copilot_status(&copilot_call("cancelled")),
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled)
+            Some(crate::types::ReferenceToolStatus::Cancelled)
         );
     }
 }

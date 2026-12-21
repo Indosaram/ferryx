@@ -15533,7 +15533,7 @@ mod protocol_release_tests {
         use std::os::unix::fs::PermissionsExt;
 
         const APPROVAL_SCREEN: &str =
-            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen");
         const IDLE_TURN_SCREEN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
 
         let (root, data_dir) = crate::ipc::run_blocking(|| {
@@ -20762,7 +20762,7 @@ mod tests {
     async fn attach_stream_carries_the_daemons_screen_readings() {
         use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
         const APPROVAL_SCREEN: &str =
-            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen");
         let (directory, script) = crate::ipc::run_blocking(|| {
             let directory = tempfile::tempdir().unwrap();
             let script = directory.path().join("fake-agent");

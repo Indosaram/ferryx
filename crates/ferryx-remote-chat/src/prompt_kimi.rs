@@ -16,7 +16,7 @@
 //! The test screen is rendered from those strings, not captured; the panel's exact padding on a
 //! live terminal is unmeasured, so this reader keys on the strings only, not on columns.
 
-use super::prompts::{
+use super::prompts_core::{
     bare_screen_lines, screen_row_moves, ReferencePromptFamily, ScreenPromptCard,
 };
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
@@ -103,7 +103,7 @@ fn option_label(line: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferencePromptAnswer;
+    use crate::types::ReferencePromptAnswer;
 
     // Live kimi captures (`.omo-parity/facts/screens/kimi/`): no approval was reached.
     const IDLE: &str = include_str!("fixtures/kimi/prompt/idle.screen");

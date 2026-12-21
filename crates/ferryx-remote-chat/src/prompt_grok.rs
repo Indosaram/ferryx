@@ -13,7 +13,7 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-use super::prompts::{bare_screen_lines, ReferencePromptFamily, ScreenPromptCard};
+use super::prompts_core::{bare_screen_lines, ReferencePromptFamily, ScreenPromptCard};
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
 
 /// The registry id this family reads.
@@ -96,7 +96,7 @@ pub fn parse_grok_prompt(screen: &str) -> Option<ScreenPromptCard> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferencePromptAnswer;
+    use crate::types::ReferencePromptAnswer;
 
     const APPROVAL: &str = include_str!("fixtures/grok/prompt/approval.screen");
     const IDLE: &str = include_str!("fixtures/grok/prompt/idle.screen");

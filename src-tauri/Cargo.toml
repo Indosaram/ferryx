@@ -140,6 +140,7 @@ qa-scripted-presence = ["vault-scripted-presence"]
 [dependencies]
 ferryx-core = { path = "../crates/ferryx-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
+ferryx-remote-chat = { path = "../crates/ferryx-remote-chat" }
 ferryx-hub = { path = "../crates/ferryx-hub" }
 # Portable Noise IK attach transport shared with the mobile companion (mobile/src-tauri).
 ferryx-attach-core = { path = "../crates/ferryx-attach-core" }
@@ -510,3 +511,5 @@ debug = "line-tables-only"
 [profile.dev.package.ferryx-foundation]
 debug = "line-tables-only"
 
+[profile.dev.package.ferryx-remote-chat]
+debug = "line-tables-only"

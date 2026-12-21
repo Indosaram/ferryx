@@ -143,7 +143,7 @@ pub fn parse_grok_updates(text: &str) -> Vec<ReferenceTurn> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::{ReferencePart, ReferenceTurnRole};
+    use crate::types::{ReferencePart, ReferenceTurnRole};
 
     /// The head of a real `updates.jsonl` (`.omo-parity/facts/grok-evidence/sample-updates-head.jsonl`).
     const UPDATES: &str = include_str!("fixtures/grok/history/updates.jsonl");
@@ -254,7 +254,7 @@ mod tests {
         };
         assert_eq!(
             *status,
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled)
+            Some(crate::types::ReferenceToolStatus::Cancelled)
         );
         assert!(
             !turns[1]
@@ -285,7 +285,7 @@ mod tests {
 
     fn grok_status(
         text: &str,
-    ) -> Option<crate::remote::reference_chat::types::ReferenceToolStatus> {
+    ) -> Option<crate::types::ReferenceToolStatus> {
         let turns = parse_grok_updates(text);
         turns.into_iter().find_map(|turn| {
             turn.parts.into_iter().find_map(|part| match part {
@@ -312,7 +312,7 @@ mod tests {
         );
         assert_eq!(
             grok_status(&later),
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Unverifiable)
+            Some(crate::types::ReferenceToolStatus::Unverifiable)
         );
     }
 
@@ -321,7 +321,7 @@ mod tests {
         let text = grok_call("running");
         assert_eq!(
             grok_status(&text),
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Unverifiable)
+            Some(crate::types::ReferenceToolStatus::Unverifiable)
         );
         let mut turns = parse_grok_updates(&text);
         reference_finalize_work_status(&mut turns, true);
@@ -330,7 +330,7 @@ mod tests {
         };
         assert_eq!(
             *status,
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Running)
+            Some(crate::types::ReferenceToolStatus::Running)
         );
     }
 
@@ -338,7 +338,7 @@ mod tests {
     fn grok_recorded_failure_stays_failed() {
         assert_eq!(
             grok_status(&grok_call("failed")),
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed)
+            Some(crate::types::ReferenceToolStatus::Failed)
         );
     }
 
@@ -346,7 +346,7 @@ mod tests {
     fn grok_recorded_cancel_stays_cancelled() {
         assert_eq!(
             grok_status(&grok_call("cancelled")),
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled)
+            Some(crate::types::ReferenceToolStatus::Cancelled)
         );
     }
 }

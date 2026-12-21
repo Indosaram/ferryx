@@ -238,7 +238,7 @@ fn parts(message: &Value) -> impl Iterator<Item = &Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferenceTurnRole;
+    use crate::types::ReferenceTurnRole;
 
     /// The `message` and `part` rows of a real session in `~/.local/share/opencode/opencode.db`,
     /// one row per line (`{"table": …, …}`), with the per-message diff summaries left out.
@@ -418,7 +418,7 @@ mod tests {
         };
         assert_eq!(
             *status,
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Completed)
+            Some(crate::types::ReferenceToolStatus::Completed)
         );
         let inline = r#"{"time_created":1,"info":{"role":"assistant","modelID":"m"},"parts":[{"type":"tool","tool":"edit","callID":"e1","state":{"status":"error","input":{"old_string":"a","new_string":"b"}}}]}"#;
         let turns =
@@ -428,7 +428,7 @@ mod tests {
         };
         assert_eq!(
             *status,
-            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed)
+            Some(crate::types::ReferenceToolStatus::Failed)
         );
         assert!(
             !turns[0]

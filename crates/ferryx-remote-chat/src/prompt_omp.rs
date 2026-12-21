@@ -75,7 +75,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::scoped_contracts::ScopeErrorCode;
+use ferryx_foundation::scoped_contracts::ScopeErrorCode;
 
 use super::types::{
     ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer, ReferencePromptDetector,
@@ -850,7 +850,7 @@ mod tests {
         ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer, ReferencePromptKind,
     };
     use super::*;
-    use crate::scoped_contracts::ScopeErrorCode;
+    use ferryx_foundation::scoped_contracts::ScopeErrorCode;
 
     const QUESTION_SINGLE: &str = include_str!("fixtures/omp-prompt/question-single.txt");
     const QUESTION_SINGLE_MOVED: &str =

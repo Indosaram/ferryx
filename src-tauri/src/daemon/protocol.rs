@@ -91,8 +91,10 @@ pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 pub const SETUP_COMMAND_CAPABILITY: &str = "setupCommandV1";
 /// Advertised in `GetCapabilities` by a daemon that serves `AgentMemoryBlock`.
 pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
-/// Advertised by a host that accepts `agentContinue` and builds the continuation argv itself.
-pub const TERMINAL_CONTINUE_CAPABILITY: &str = "terminalContinueV1";
+pub use ferryx_foundation::agent_session::{
+    store_semantics, AgentLauncher, AgentProviderSession, AgentProviderSessionKey, StoreSemantics,
+    TERMINAL_CONTINUE_CAPABILITY,
+};
 /// Advertised in `GetCapabilities` by a daemon that honours `Attach { controlOnly: true }`.
 pub const CONTROL_STREAM_CAPABILITY: &str = "controlStreamV1";
 /// Advertised by a daemon that answers `Attach { binaryOutput: true }` with
@@ -435,53 +437,6 @@ pub fn restore_segmented_history(history: &mut Bytes, segments: &mut [HistorySeg
         start = end;
     }
     *history = flat;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentProviderSessionKey {
-    SessionId,
-    ConversationId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentLauncher {
-    Mhc,
-}
-
-/// Which store layout a provider session's record lives in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoreSemantics {
-    /// The agent's own store, named by its registry entry.
-    Own,
-    /// The pre-split store `mhc` wrote under omo's roots, which a `maho` pane may still use.
-    OmoCompatible,
-}
-
-/// The store layout `agent`'s provider claims, read off the launcher it names.
-///
-/// The launcher is the only field that survives serialization, so it is what this decision can
-/// consult on every path (a replayed report included). `omo` is the pre-split name of the same
-/// store, so it is compatible with itself; `maho` reaches it only when `mhc` - the binary that
-/// wrote there - is the one hosting the pane.
-pub fn store_semantics(agent: &str, launcher: Option<AgentLauncher>) -> StoreSemantics {
-    if agent == "omo" || (agent == "maho" && launcher == Some(AgentLauncher::Mhc)) {
-        StoreSemantics::OmoCompatible
-    } else {
-        StoreSemantics::Own
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentProviderSession {
-    pub key: AgentProviderSessionKey,
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launcher: Option<AgentLauncher>,
 }
 
 fn deserialize_optional_provider_session<'de, D>(

@@ -8,7 +8,7 @@
 //!   `Auto-approve all disabled (Shift+Tab)`) is drawn.
 //! * Keys (`local-3.md:269`): `y` approves (verified twice), `n` denies.
 
-use super::prompts::{bare_screen_lines, ReferencePromptFamily, ScreenPromptCard};
+use super::prompts_core::{bare_screen_lines, ReferencePromptFamily, ScreenPromptCard};
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
 
 /// The registry id this family reads.
@@ -65,7 +65,7 @@ fn is_button_row(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferencePromptAnswer;
+    use crate::types::ReferencePromptAnswer;
 
     const APPROVAL: &str = include_str!("fixtures/cline/prompt/approval.screen");
     const IDLE: &str = include_str!("fixtures/cline/prompt/idle.screen");

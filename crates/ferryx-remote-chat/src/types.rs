@@ -22,7 +22,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::scoped_contracts::{AttachmentMediaType, AttachmentReceipt, DeliveryStage, TargetRef};
+use ferryx_foundation::scoped_contracts::{AttachmentMediaType, AttachmentReceipt, DeliveryStage, TargetRef};
 
 /// Route prefix for the reference-chat surface. Task 13 registers the routes.
 pub const REFERENCE_CHAT_ROUTE_PREFIX: &str = "/api/v1/reference-chat";
@@ -835,7 +835,7 @@ pub enum ReferenceContinueMode {
 pub enum ReferenceSessionStartup {
     AgentContinue {
         agent_type: String,
-        provider_session: crate::daemon::protocol::AgentProviderSession,
+        provider_session: ferryx_foundation::agent_session::AgentProviderSession,
         mode: ReferenceContinueMode,
     },
 }
@@ -1200,7 +1200,7 @@ pub type ReferenceAnswerPlanner = fn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scoped_contracts::Epoch;
+    use ferryx_foundation::scoped_contracts::Epoch;
     use serde_json::json;
 
     fn target() -> TargetRef {
@@ -1839,7 +1839,7 @@ mod tests {
         assert_eq!(REFERENCE_HISTORY_DELTA_V1, "referenceHistoryDeltaV1");
         assert_eq!(REFERENCE_PAYLOAD_V1, "referencePayloadV1");
         assert_eq!(
-            crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY,
+            ferryx_foundation::agent_session::TERMINAL_CONTINUE_CAPABILITY,
             "terminalContinueV1"
         );
         assert_eq!(REFERENCE_HISTORY_CURSOR_AND_AFTER, "INVALID_REQUEST");

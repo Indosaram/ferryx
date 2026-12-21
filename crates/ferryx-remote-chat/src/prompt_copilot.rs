@@ -13,7 +13,7 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-use super::prompts::{
+use super::prompts_core::{
     bare_screen_lines, raw_screen_lines, ReferencePromptFamily, ScreenPromptCard,
 };
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
@@ -104,7 +104,7 @@ pub fn parse_copilot_prompt(screen: &str) -> Option<ScreenPromptCard> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferencePromptAnswer;
+    use crate::types::ReferencePromptAnswer;
 
     const APPROVAL: &str = include_str!("fixtures/copilot/prompt/approval.screen");
     const APPROVAL_LOCAL3: &str = include_str!("fixtures/copilot/prompt/local3-approval.screen");

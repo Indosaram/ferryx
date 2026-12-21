@@ -54,7 +54,7 @@ use super::types::{
     ReferenceAnswerPlanner, ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer,
     ReferencePromptDetector, ReferencePromptKind, ReferencePromptOption,
 };
-use crate::scoped_contracts::ScopeErrorCode;
+use ferryx_foundation::scoped_contracts::ScopeErrorCode;
 
 /// The registry id whose dialogs this lane reads. Upstream matches it exactly (`agent === "pi"`).
 pub const PI_AGENT: &str = "pi";

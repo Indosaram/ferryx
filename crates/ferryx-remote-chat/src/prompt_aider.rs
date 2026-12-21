@@ -13,7 +13,7 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-use super::prompts::{bare_screen_lines, ReferencePromptFamily, ScreenPromptCard};
+use super::prompts_core::{bare_screen_lines, ReferencePromptFamily, ScreenPromptCard};
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
 
 /// The registry id this family reads.
@@ -81,7 +81,7 @@ pub fn parse_aider_prompt(screen: &str) -> Option<ScreenPromptCard> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferencePromptAnswer;
+    use crate::types::ReferencePromptAnswer;
 
     const RUN_SHELL: &str = include_str!("fixtures/aider/prompt/approval-run-shell.screen");
     const ADD_FILE: &str = include_str!("fixtures/aider/prompt/approval-add-file.screen");

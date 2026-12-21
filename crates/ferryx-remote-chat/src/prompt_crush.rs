@@ -10,7 +10,7 @@
 //! * Keys (`remote-crush.md:66-70`, source `internal/ui/dialog/permissions.go:100-160`): `a` = Allow
 //!   (measured: `a` approved the call, `after-allow.screen`), `s` = Allow for Session, `d` = Deny.
 
-use super::prompts::{raw_screen_lines, strip_box_bars, ReferencePromptFamily, ScreenPromptCard};
+use super::prompts_core::{raw_screen_lines, strip_box_bars, ReferencePromptFamily, ScreenPromptCard};
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
 
 /// The registry id this family reads.
@@ -90,7 +90,7 @@ pub fn parse_crush_prompt(screen: &str) -> Option<ScreenPromptCard> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::types::ReferencePromptAnswer;
+    use crate::types::ReferencePromptAnswer;
 
     const APPROVAL: &str = include_str!("fixtures/crush/prompt/approval.screen");
     const IDLE: &str = include_str!("fixtures/crush/prompt/idle.screen");

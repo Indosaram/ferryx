@@ -1711,7 +1711,7 @@ mod tests {
             Some(ReferenceTaskStatus::Unverifiable)
         );
         let mut turns = parse(&text);
-        crate::remote::reference_chat::history_parse::reference_finalize_work_status(
+        crate::history_parse::reference_finalize_work_status(
             &mut turns, true,
         );
         assert_eq!(omp_only_task_from(&turns), ReferenceTaskStatus::Running);

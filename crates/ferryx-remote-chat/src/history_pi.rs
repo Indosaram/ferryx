@@ -1440,7 +1440,7 @@ fn branch_text(bytes: &[u8], segments: &[PiTranscriptSegment]) -> String {
 mod tests {
     use super::super::types::ReferenceToolStatus;
     use super::*;
-    use crate::remote::reference_chat::types::ReferencePartKind;
+    use crate::types::ReferencePartKind;
 
     /// pi's own record shape, written by the pinned runtime: `message` records on an entry tree,
     /// a compaction entry, a runtime notice, a duplicate tool result and a torn tail.

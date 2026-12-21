@@ -16,7 +16,7 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-use super::prompts::{
+use super::prompts_core::{
     bare_screen_lines, raw_screen_lines, ReferencePromptFamily, ScreenPromptCard,
 };
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
@@ -113,10 +113,10 @@ pub fn parse_cursor_prompt(screen: &str) -> Option<ScreenPromptCard> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::reference_chat::prompts::{
+    use crate::prompts_core::{
         detect_reference_prompt_card_in_session, ReferencePromptSession,
     };
-    use crate::remote::reference_chat::types::ReferencePromptAnswer;
+    use crate::types::ReferencePromptAnswer;
 
     const APPROVAL: &str = include_str!("fixtures/cursor/prompt/approval.screen");
     const IDLE: &str = include_str!("fixtures/cursor/prompt/idle.screen");
