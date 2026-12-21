@@ -1,161 +1,823 @@
 #!/usr/bin/env bash
 # ferryx-disk-janitor: periodic, conservative cleanup of a Ferryx Linux build host.
 #
-# Runs only while no cargo/rustc process is alive, and never deletes a path that a running
-# process holds open or uses as its cwd. Each run appends one summary to
-# ~/.local/state/ferryx-janitor.log. Removes:
-#   a) <target>/debug/incremental/<crate>-<hash> with nothing modified in 24h
-#   b) <target>/debug/build/<crate>-<hash> older than 3 days, keeping the newest 2 per crate
-#      (the matching .fingerprint dir goes with it so cargo rebuilds instead of trusting it)
-#   c) ubuntu-owned /tmp entries older than 3 days named kfx-*, ferryx-*, *-gate-*.log, a08-wire-*
-#   d) worktrees under the worktree root idle for 7 days, with no tracked changes and HEAD
-#      contained in a remote branch (git worktree remove, without --force, then prune)
-# Never touches the canonical clone's working tree (only its gitignored cargo target).
+# Decides busy per target (never host-wide) so an active build in one target does not
+# block cleanup of idle targets or stale non-slot .target* directories.
+#   a) non-slot <worktree-root>/.target* dirs idle for 3 days with no process using them
+#      (environ, cmdline, cwd, root, exe, open fds, lsof; unknown/foreign /proc kept),
+#      re-checked immediately before removal
+#   b) persistent targets (.target, .target-slot-*, src-tauri/target): hold .cargo-lock
+#      while pruning stale incremental (24h), deps (3d), and build units (>2 newest, 3d),
+#      still requiring the process check because cargo drops .cargo-lock during test runs
+#   c) /tmp scratch older than 3 days (never daemon socket or picker lock dirs)
+#   d) idle worktrees under <worktree-root> (7 days, clean, contained in remote branch)
 # DRY_RUN=1 prints what would go without deleting.
 set -uo pipefail
 
 CANONICAL="${FERRYX_CANONICAL_ROOT:-$HOME/code/ferryx}"
 WORKTREE_ROOT="${FERRYX_WORKTREE_ROOT:-$HOME/code/ferryx-wt}"
-TARGETS=("${FERRYX_TARGET_DIR:-$WORKTREE_ROOT/.target}" "$CANONICAL/src-tauri/target")
-for slot_t in "$WORKTREE_ROOT"/.target-slot-*; do
-  [ -d "$slot_t" ] && TARGETS+=("$slot_t")
-done
+PROC_DIR="${FERRYX_JANITOR_PROC_DIR:-/proc}"
+MY_UID="${FERRYX_JANITOR_UID:-$(id -u)}"
+USE_LSOF="${FERRYX_JANITOR_LSOF:-auto}"
+if [ "$USE_LSOF" = "auto" ]; then
+  if [ "$PROC_DIR" = "/proc" ] && command -v lsof >/dev/null 2>&1; then
+    USE_LSOF=1
+  else
+    USE_LSOF=0
+  fi
+fi
+
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/ferryx-janitor.log"
 DRY_RUN="${DRY_RUN:-0}"
-INCREMENTAL_MIN=$((24 * 60))
-BUILD_MIN=$((3 * 24 * 60))
-TMP_MIN=$((3 * 24 * 60))
-WORKTREE_MIN=$((7 * 24 * 60))
+INCREMENTAL_MIN="${FERRYX_JANITOR_INCREMENTAL_MIN:-$((24 * 60))}"
+BUILD_MIN="${FERRYX_JANITOR_BUILD_MIN:-$((3 * 24 * 60))}"
+TMP_MIN="${FERRYX_JANITOR_TMP_MIN:-$((3 * 24 * 60))}"
+WORKTREE_MIN="${FERRYX_JANITOR_WORKTREE_MIN:-$((7 * 24 * 60))}"
 
+TMP_DIR="${FERRYX_JANITOR_TMP_DIR:-/tmp}"
 mkdir -p "$(dirname "$LOG")"
-log() { printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG"; [ -t 1 ] && printf '%s\n' "$*"; return 0; }
+log() { printf '%s %s\n' "$(date -Is 2>/dev/null || date +%Y-%m-%dT%H:%M:%S)" "$*" >>"$LOG"; if [ -t 1 ] || [ "$DRY_RUN" = "1" ]; then printf '%s\n' "$*"; fi; return 0; }
 
-exec 9>"${XDG_RUNTIME_DIR:-/tmp}/ferryx-disk-janitor.lock"
-flock -n 9 || { log "skip: another janitor run holds the lock"; exit 0; }
-
-busy() { pgrep -u "$(id -u)" -x cargo >/dev/null 2>&1 || pgrep -x rustc >/dev/null 2>&1 || pgrep -x cargo >/dev/null 2>&1; }
-if busy; then
-  log "skip: cargo/rustc running"
-  exit 0
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"${XDG_RUNTIME_DIR:-/tmp}/ferryx-disk-janitor.lock"
+  flock -n 9 || { log "skip: another janitor run holds the lock"; exit 0; }
 fi
 
 avail_kb() { df -Pk / | awk 'NR==2 {print $4}'; }
 before=$(avail_kb)
 
-# Every path any process has open, plus every process cwd/root/exe. A candidate is kept when
-# one of these lies inside it.
-HELD=$(mktemp)
-trap 'rm -f "$HELD"' EXIT
-{
-  lsof -nP -Fn 2>/dev/null | sed -n 's/^n//p'
-  for p in /proc/[0-9]*; do
-    readlink "$p/cwd" "$p/root" "$p/exe" 2>/dev/null
+stat_uid() {
+  stat -c %u "$1" 2>/dev/null || stat -f %u "$1" 2>/dev/null || true
+}
+
+stat_mtime() {
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
+}
+
+stat_mode() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || true
+}
+
+path_is_other_accessible() {
+  local target="$1" mode last
+  [ -e "$target" ] || return 1
+  mode=$(stat_mode "$target")
+  [ -n "$mode" ] || return 0
+  last="${mode: -1}"
+  case "$last" in
+    1|3|4|5|6|7) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+path_matches_target() {
+  local val="${1% (deleted)}" target="$2"
+  [ -n "$val" ] || return 1
+  [ "$val" = "$target" ] && return 0
+  case "$val" in
+    "$target"/*) return 0 ;;
+  esac
+  return 1
+}
+
+text_mentions_target() {
+  local text="$1" target="$2"
+  case "$text" in
+    *"$target"*) ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$text" | awk -v t="$target" '
+    {
+      s = $0
+      tl = length(t)
+      while ((idx = index(s, t)) > 0) {
+        before = (idx == 1) ? "" : substr(s, idx - 1, 1)
+        after = substr(s, idx + tl, 1)
+        if ((before == "" || before ~ /[[:space:]=:'\''"\/]/) && (after == "" || after ~ /[[:space:]\/:'\''"]/)) {
+          found = 1
+          exit 0
+        }
+        s = substr(s, idx + 1)
+      }
+    }
+    END { exit (found ? 0 : 1) }
+  '
+}
+
+LSOF_SNAP=$(mktemp)
+trap 'rm -f "$LSOF_SNAP"' EXIT
+refresh_lsof() {
+  : >"$LSOF_SNAP"
+  if [ "$USE_LSOF" = "1" ]; then
+    lsof -nP -Fn 2>/dev/null | sed -n 's/^n//p' | sed 's/ (deleted)$//' | sort -u >"$LSOF_SNAP" || true
+  fi
+}
+refresh_lsof
+
+lsof_holds() {
+  [ -s "$LSOF_SNAP" ] || return 1
+  awk -v p="$1" 'BEGIN{n=length(p)} $0==p || substr($0,1,n+1)==p"/" {found=1; exit} END{exit !found}' "$LSOF_SNAP"
+}
+
+could_foreign_use() {
+  local cmdline="$1" comm="$2" target="$3"
+  if [ -n "$target" ] && [ -n "$cmdline" ] && text_mentions_target "$cmdline" "$target"; then
+    return 0
+  fi
+  case " $comm $cmdline " in
+    *[[:space:]/]cargo[[:space:]]*|*[[:space:]/]cargo-*|*[[:space:]/]rustc[[:space:]]*|*[[:space:]/]rustdoc[[:space:]]*|*[[:space:]/]clippy-driver[[:space:]]*|*[[:space:]/]zig[[:space:]]*|*[[:space:]/]nextest[[:space:]]*|*[[:space:]/]cc[[:space:]]*|*[[:space:]/]gcc[[:space:]]*|*[[:space:]/]clang[[:space:]]*|*[[:space:]/]ld[[:space:]]*|*[[:space:]/]ld.lld[[:space:]]*|*[[:space:]/]lld[[:space:]]*|*[[:space:]/]rust-lld[[:space:]]*|*[[:space:]/]mold[[:space:]]*)
+      return 0 ;;
+  esac
+  return 1
+}
+
+# Echoes status on stdout and returns:
+#   0  idle (safe to clean)
+#   1  busy:<reason> (known active process using target)
+#   2  unknown:<reason> (unreadable /proc or foreign process that could be using target)
+target_usage_status() {
+  local target="$1"
+  local self_pid="$$"
+
+  [ -d "$PROC_DIR" ] || {
+    if lsof_holds "$target"; then
+      echo "busy:lsof"
+      return 1
+    fi
+    echo "idle"
+    return 0
+  }
+
+  local p pid ppid state proc_uid cmdline comm link_name link_target env_text fd_e fd_t exe_target="" exe_base="" is_sccache=0
+  local cmd_unreadable=0 _sline _k _u
+  for p in "$PROC_DIR"/[0-9]*; do
+    [ -d "$p" ] || continue
+    pid="${p##*/}"
+    [ "$pid" = "$self_pid" ] && continue
+    [ "$pid" = "${BASHPID:-}" ] && continue
+
+    ppid="" state=""
+    if [ -r "$p/stat" ]; then
+      { stat_line=$(<"$p/stat"); } 2>/dev/null || stat_line=""
+      if [ -n "$stat_line" ]; then
+        stat_tail="${stat_line##*) }"
+        read -r state ppid _ <<< "$stat_tail"
+        [ "$ppid" = "$self_pid" ] && continue
+        [ "$state" = "Z" ] && continue
+      fi
+    fi
+
+    proc_uid=""
+    if [ -r "$p/status" ]; then
+      { while IFS= read -r _sline; do
+        case "$_sline" in
+          Uid:*)
+            read -r _k proc_uid _u <<< "$_sline"
+            break
+            ;;
+        esac
+      done < "$p/status"; } 2>/dev/null || true
+    fi
+    if [ -z "$proc_uid" ]; then
+      proc_uid=$(stat_uid "$p")
+    fi
+    [ -d "$p" ] || continue
+    if [ -z "$proc_uid" ]; then
+      echo "unknown:uid-unreadable(pid=$pid)"
+      return 2
+    fi
+
+    comm=""
+    if [ -r "$p/comm" ]; then
+      { comm=$(<"$p/comm"); } 2>/dev/null || comm=""
+      comm="${comm%$'\n'}"
+    fi
+
+    cmdline=""
+    cmd_unreadable=0
+    if [ -e "$p/cmdline" ]; then
+      if [ ! -r "$p/cmdline" ]; then
+        cmd_unreadable=1
+      else
+        cmdline=$({ tr '\0' ' ' < "$p/cmdline"; } 2>/dev/null || { cmd_unreadable=1; true; })
+      fi
+    else
+      cmd_unreadable=1
+    fi
+
+    if { [ "$pid" = "2" ] || [ "$ppid" = "2" ]; } && [ -z "$cmdline" ] && [ "$cmd_unreadable" -eq 0 ]; then
+      continue
+    fi
+
+    if [ "$cmd_unreadable" -eq 1 ]; then
+      if [ -z "$comm" ] || could_foreign_use "" "$comm" "$target"; then
+        echo "unknown:cmdline-unreadable(pid=$pid${comm:+,comm=$comm})"
+        return 2
+      fi
+      continue
+    fi
+
+    if [ -n "$cmdline" ] && text_mentions_target "$cmdline" "$target"; then
+      echo "busy:cmdline(pid=$pid${comm:+,comm=$comm})"
+      return 1
+    fi
+
+    exe_target=""
+    is_sccache=0
+    if [ -L "$p/exe" ]; then
+      exe_target=$(readlink "$p/exe" 2>/dev/null || true)
+    fi
+    exe_base="${exe_target##*/}"
+    exe_base="${exe_base% (deleted)}"
+    if [ "$exe_base" = "sccache" ] || [ "$exe_base" = "sccache.exe" ] || [ "$comm" = "sccache" ]; then
+      is_sccache=1
+    fi
+
+    for link_name in cwd root exe; do
+      if [ -L "$p/$link_name" ]; then
+        link_target=$(readlink "$p/$link_name" 2>/dev/null) || {
+          [ -L "$p/$link_name" ] || continue
+          if could_foreign_use "$cmdline" "$comm" "$target"; then
+            echo "unknown:${link_name}-unreadable(pid=$pid${comm:+,comm=$comm})"
+            return 2
+          fi
+          continue
+        }
+        if path_matches_target "$link_target" "$target"; then
+          echo "busy:${link_name}(pid=$pid${comm:+,comm=$comm})"
+          return 1
+        fi
+      elif [ -e "$p/$link_name" ] && [ ! -r "$p/$link_name" ]; then
+        if could_foreign_use "$cmdline" "$comm" "$target"; then
+          echo "unknown:${link_name}-unreadable(pid=$pid${comm:+,comm=$comm})"
+          return 2
+        fi
+      fi
+    done
+
+    if [ "$is_sccache" -eq 0 ] && [ -e "$p/environ" ]; then
+      if [ ! -r "$p/environ" ]; then
+        if could_foreign_use "$cmdline" "$comm" "$target"; then
+          echo "unknown:environ-unreadable(pid=$pid${comm:+,comm=$comm})"
+          return 2
+        fi
+      else
+        env_text=$({ tr '\0' '\n' < "$p/environ"; } 2>/dev/null) || {
+          if could_foreign_use "$cmdline" "$comm" "$target"; then
+            echo "unknown:environ-unreadable(pid=$pid${comm:+,comm=$comm})"
+            return 2
+          fi
+          env_text=""
+        }
+        if [ -n "$env_text" ] && text_mentions_target "$env_text" "$target"; then
+          echo "busy:environ(pid=$pid${comm:+,comm=$comm})"
+          return 1
+        fi
+      fi
+    fi
+
+    if [ -d "$p/fd" ]; then
+      if [ ! -r "$p/fd" ] || [ ! -x "$p/fd" ]; then
+        if could_foreign_use "$cmdline" "$comm" "$target"; then
+          echo "unknown:fd-unreadable(pid=$pid${comm:+,comm=$comm})"
+          return 2
+        fi
+      else
+        for fd_e in "$p/fd"/*; do
+          [ -e "$fd_e" ] || [ -L "$fd_e" ] || continue
+          if [ -L "$fd_e" ]; then
+            fd_t=$(readlink "$fd_e" 2>/dev/null) || {
+              [ -L "$fd_e" ] || continue
+              if could_foreign_use "$cmdline" "$comm" "$target"; then
+                echo "unknown:fd-entry-unreadable(pid=$pid${comm:+,comm=$comm})"
+                return 2
+              fi
+              continue
+            }
+            if path_matches_target "$fd_t" "$target"; then
+              echo "busy:fd(pid=$pid${comm:+,comm=$comm})"
+              return 1
+            fi
+          elif [ ! -r "$fd_e" ]; then
+            if could_foreign_use "$cmdline" "$comm" "$target"; then
+              echo "unknown:fd-entry-unreadable(pid=$pid${comm:+,comm=$comm})"
+              return 2
+            fi
+          fi
+        done
+      fi
+    elif [ -e "$p/fd" ]; then
+      if could_foreign_use "$cmdline" "$comm" "$target"; then
+        echo "unknown:fd-unreadable(pid=$pid${comm:+,comm=$comm})"
+        return 2
+      fi
+    fi
   done
-} | sed 's/ (deleted)$//' | sort -u >"$HELD"
 
-held() { # held <path>: true when a running process uses <path> or anything below it
-  awk -v p="$1" 'BEGIN{n=length(p)} $0==p || substr($0,1,n+1)==p"/" {found=1; exit} END{exit !found}' "$HELD"
+  if lsof_holds "$target"; then
+    echo "busy:lsof"
+    return 1
+  fi
+
+  echo "idle"
+  return 0
 }
 
-removed=0; kept_held=0
-remove() { # remove <path> <reason>
-  if held "$1"; then
-    kept_held=$((kept_held + 1)); log "keep (in use): $1"; return 1
-  fi
-  if [ "$DRY_RUN" = 1 ]; then
-    log "would remove [$2]: $1"
-  else
-    rm -rf -- "$1" && log "removed [$2]: $1"
-  fi
-  removed=$((removed + 1))
-}
-
-recent() { # recent <dir> <find -mmin/-mtime args...>: true when anything inside is newer
+recent() {
   local d="$1"; shift
   [ -n "$(find "$d" "$@" -print -quit 2>/dev/null)" ]
 }
 
-for t in "${TARGETS[@]}"; do
-  [ -d "$t/debug" ] || continue
+removed=0; kept_busy=0
+remove_if_idle() {
+  local path="$1" reason="$2" scope="${3:-$1}" st=""
+  refresh_lsof
+  st=$(target_usage_status "$scope")
+  if [ "$?" -ne 0 ]; then
+    kept_busy=$((kept_busy + 1))
+    log "keep ($st): $path"
+    return 1
+  fi
+  if [ "$DRY_RUN" = 1 ]; then
+    log "would remove [$reason]: $path"
+  else
+    rm -rf -- "$path" && log "removed [$reason]: $path"
+  fi
+  removed=$((removed + 1))
+}
 
-  # a) incremental caches
-  if [ -d "$t/debug/incremental" ]; then
-    for d in "$t"/debug/incremental/*/; do
+declare -a PERSISTENT_TARGETS=()
+declare -a NON_SLOT_TARGETS=()
+seen_targets=":"
+
+add_persistent_target() {
+  local t="$1"
+  [ -d "$t" ] || return 0
+  case "$seen_targets" in
+    *":$t:"*) return 0 ;;
+  esac
+  seen_targets="${seen_targets}$t:"
+  PERSISTENT_TARGETS+=("$t")
+}
+
+[ -n "${FERRYX_TARGET_DIR:-}" ] && add_persistent_target "$FERRYX_TARGET_DIR"
+add_persistent_target "$WORKTREE_ROOT/.target"
+add_persistent_target "$CANONICAL/src-tauri/target"
+
+if [ -d "$WORKTREE_ROOT" ]; then
+  for wt_t in "$WORKTREE_ROOT"/.target*; do
+    [ -d "$wt_t" ] || continue
+    base_t="${wt_t##*/}"
+    case "$seen_targets" in
+      *":$wt_t:"*) continue ;;
+    esac
+    case "$base_t" in
+      .target|.target-slot-*)
+        add_persistent_target "$wt_t"
+        ;;
+      *)
+        seen_targets="${seen_targets}$wt_t:"
+        NON_SLOT_TARGETS+=("$wt_t")
+        ;;
+    esac
+  done
+fi
+
+for t in ${NON_SLOT_TARGETS[@]+"${NON_SLOT_TARGETS[@]}"}; do
+  st=$(target_usage_status "$t")
+  if [ "$?" -ne 0 ]; then
+    kept_busy=$((kept_busy + 1))
+    log "keep ($st): $t"
+    continue
+  fi
+  if recent "$t" -mmin "-$BUILD_MIN"; then
+    [ "$DRY_RUN" = "1" ] && log "keep (recent): $t"
+    continue
+  fi
+  lock_held=0
+  if command -v flock >/dev/null 2>&1; then
+    for lf in "$t"/*/.cargo-lock "$t/.cargo-lock"; do
+      [ -f "$lf" ] || continue
+      if ! flock -n "$lf" true 2>/dev/null; then
+        lock_held=1
+        break
+      fi
+    done
+  fi
+  if [ "$lock_held" -eq 1 ]; then
+    kept_busy=$((kept_busy + 1))
+    log "keep (busy:cargo-lock): $t"
+    continue
+  fi
+  remove_if_idle "$t" "non-slot-target" "$t" || true
+done
+
+prune_target_debug() {
+  local t="$1"
+  local dbg="$t/debug"
+  [ -d "$dbg" ] || return 0
+
+  local st=""
+  st=$(target_usage_status "$t")
+  if [ "$?" -ne 0 ]; then
+    kept_busy=$((kept_busy + 1))
+    log "keep ($st): $t"
+    return 0
+  fi
+
+  local -a cands=()
+  local -a fp_cands=()
+  local inc_cnt=0 deps_cnt=0 build_cnt=0
+
+  if [ -d "$dbg/incremental" ]; then
+    for d in "$dbg"/incremental/*/; do
       d="${d%/}"; [ -d "$d" ] || continue
       recent "$d" -mmin "-$INCREMENTAL_MIN" && continue
-      remove "$d" incremental
+      cands+=("$d")
+      inc_cnt=$((inc_cnt + 1))
     done
   fi
 
-  # a2) stale compiled deps/test binaries older than BUILD_MIN (3 days)
-  if [ -d "$t/debug/deps" ]; then
-    while read -r f; do
+  if [ -d "$dbg/deps" ]; then
+    while IFS= read -r f; do
       [ -n "$f" ] || continue
-      remove "$f" deps
-    done < <(find "$t/debug/deps" -mindepth 1 -maxdepth 1 -type f -mmin "+$BUILD_MIN" -print 2>/dev/null)
+      cands+=("$f")
+      deps_cnt=$((deps_cnt + 1))
+    done < <(find "$dbg/deps" -mindepth 1 -maxdepth 1 -type f -mmin "+$BUILD_MIN" -print 2>/dev/null)
   fi
 
-  # b) build units, newest 2 per crate kept. Two cargo layouts exist: the classic
-  #    build/<crate>-<hash> (fingerprint in .fingerprint/<crate>-<hash>) and the newer build-dir
-  #    layout build/<crate>/<hash>/{fingerprint,out}. Removing a unit with its fingerprint only
-  #    makes cargo rebuild it.
-  if [ -d "$t/debug/build" ]; then
-    while read -r unit; do
+  if [ -d "$dbg/build" ]; then
+    while IFS= read -r unit; do
+      [ -n "$unit" ] || continue
       recent "$unit" -mmin "-$BUILD_MIN" && continue
-      remove "$unit" build && [ "$DRY_RUN" != 1 ] && rm -rf -- "$t/debug/.fingerprint/${unit##*/}"
+      cands+=("$unit")
+      build_cnt=$((build_cnt + 1))
+      [ -e "$dbg/.fingerprint/${unit##*/}" ] && fp_cands+=("$dbg/.fingerprint/${unit##*/}")
     done < <(
-      for d in "$t"/debug/build/*/; do
-        d="${d%/}"; base="${d##*/}"
+      for d in "$dbg"/build/*/; do
+        d="${d%/}"; [ -d "$d" ] || continue
+        base="${d##*/}"
         if [[ "$base" =~ ^(.+)-[0-9a-f]{16}$ ]]; then
-          printf '%s %s %s\n' "$(stat -c %Y "$d")" "${BASH_REMATCH[1]}" "$d"
+          printf '%s %s %s\n' "$(stat_mtime "$d")" "${BASH_REMATCH[1]}" "$d"
         else
-          find "$d" -mindepth 1 -maxdepth 1 -type d -printf "%T@ $base %p\n" 2>/dev/null
+          for h in "$d"/*/; do
+            h="${h%/}"; [ -d "$h" ] || continue
+            printf '%s %s %s\n' "$(stat_mtime "$h")" "$base" "$h"
+          done
         fi
       done | sort -k1,1rn | awk '++seen[$2] > 2 { print $3 }')
   fi
+
+  local total_cnt=${#cands[@]}
+  if [ "$total_cnt" -eq 0 ]; then
+    log "clean: $t (0 stale entries)"
+    return 0
+  fi
+
+  refresh_lsof
+  st=$(target_usage_status "$t")
+  if [ "$?" -ne 0 ]; then
+    kept_busy=$((kept_busy + 1))
+    log "keep ($st): $t ($total_cnt candidates skipped)"
+    return 0
+  fi
+
+  local cand_bytes=0
+  cand_bytes=$(printf '%s\0' "${cands[@]}" ${fp_cands[@]+"${fp_cands[@]}"} | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{printf "%d", s*1024}' || echo 0)
+
+  if [ "$DRY_RUN" = 1 ]; then
+    log "would prune [$t]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
+  else
+    printf '%s\0' "${cands[@]}" ${fp_cands[@]+"${fp_cands[@]}"} | xargs -0 rm -rf -- 2>/dev/null || true
+    log "pruned [$t]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
+  fi
+  removed=$((removed + total_cnt))
+}
+
+for t in ${PERSISTENT_TARGETS[@]+"${PERSISTENT_TARGETS[@]}"}; do
+  if [ ! -d "$t/debug" ]; then
+    [ "$DRY_RUN" = "1" ] && log "clean: $t (no debug dir)"
+    continue
+  fi
+  st=$(target_usage_status "$t")
+  if [ "$?" -ne 0 ]; then
+    kept_busy=$((kept_busy + 1))
+    log "keep ($st): $t"
+    continue
+  fi
+
+  lock_file="$t/debug/.cargo-lock"
+  if [ -f "$lock_file" ] && command -v flock >/dev/null 2>&1; then
+    if exec 8>"$lock_file" 2>/dev/null && flock -n 8; then
+      prune_target_debug "$t"
+      flock -u 8 2>/dev/null || true
+      exec 8>&-
+    else
+      exec 8>&- 2>/dev/null || true
+      kept_busy=$((kept_busy + 1))
+      log "keep (busy:cargo-lock): $t"
+    fi
+  else
+    prune_target_debug "$t"
+  fi
 done
 
-# c) scratch under /tmp. ferryx-<uid> holds the daemon socket and ferryx-build-host-locks the
-#    picker claims: never candidates even when idle.
-while read -r p; do
-  [ -d "$p" ] && recent "$p" -mmin "-$TMP_MIN" && continue
-  remove "$p" tmp
-done < <(find /tmp -mindepth 1 -maxdepth 1 -user "$(id -un)" \
-  \( -name 'kfx-*' -o -name 'ferryx-*' -o -name '*-gate-*.log' -o -name 'a08-wire-*' \) \
-  ! -name "ferryx-$(id -u)" ! -name 'ferryx-build-host-locks' ! -name 'ferryx-disk-janitor.lock' \
-  -mmin "+$TMP_MIN" -print 2>/dev/null)
+# c) scratch under /tmp. ferryx-<uid> holds the daemon socket, ferryx-build-host-locks the
+#    picker claims, and ferryx-build-runs the remote run heartbeats: never candidates even when idle.
+#    Take one /proc + lsof snapshot across all /tmp candidates, re-check once before batch delete,
+#    and log one summary line instead of per-entry output.
+snapshot_tmp_used_paths() {
+  local out_file="$1"
+  local self_pid="$$"
+  : > "$out_file"
 
-# d) stale worktrees of the canonical clone under the worktree root
-if [ -d "$CANONICAL/.git" ]; then
-  git -C "$CANONICAL" worktree list --porcelain 2>/dev/null |
-    awk '/^worktree /{print substr($0, 10)}' |
-    while read -r wt; do
-      case "$wt" in "$WORKTREE_ROOT"/*) ;; *) continue ;; esac
-      [ -d "$wt" ] || continue
-      # Idle = no file modified in the window, ignoring build output and dependencies.
-      if [ -n "$(find "$wt" \( -name target -o -name node_modules -o -name .git \) -prune -o \
-          -mmin "-$WORKTREE_MIN" -print -quit 2>/dev/null)" ]; then
-        continue
+  if [ -s "$LSOF_SNAP" ]; then
+    awk -v td="$TMP_DIR" 'index($0, td "/") == 1 {print $0}' "$LSOF_SNAP" >> "$out_file"
+  fi
+  [ -d "$PROC_DIR" ] || return 0
+
+  local p pid ppid state proc_uid cmdline comm link_name link_target env_text fd_e fd_t exe_target exe_base is_sccache
+  local cmd_unreadable _sline _k _u
+  for p in "$PROC_DIR"/[0-9]*; do
+    [ -d "$p" ] || continue
+    pid="${p##*/}"
+    [ "$pid" = "$self_pid" ] && continue
+    [ "$pid" = "${BASHPID:-}" ] && continue
+
+    ppid="" state=""
+    if [ -r "$p/stat" ]; then
+      { stat_line=$(<"$p/stat"); } 2>/dev/null || stat_line=""
+      if [ -n "$stat_line" ]; then
+        stat_tail="${stat_line##*) }"
+        read -r state ppid _ <<< "$stat_tail"
+        [ "$ppid" = "$self_pid" ] && continue
+        [ "$state" = "Z" ] && continue
       fi
-      if [ -n "$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-        log "keep (tracked changes): $wt"; continue
-      fi
-      if [ -z "$(git -C "$wt" branch -r --contains HEAD 2>/dev/null)" ]; then
-        log "keep (HEAD not on a remote branch): $wt"; continue
-      fi
-      if held "$wt"; then
-        kept_held=$((kept_held + 1)); log "keep (in use): $wt"; continue
-      fi
-      if [ "$DRY_RUN" = 1 ]; then
-        log "would remove [worktree]: $wt"
-      elif out=$(git -C "$CANONICAL" worktree remove "$wt" 2>&1); then
-        log "removed [worktree]: $wt"
+    fi
+
+    proc_uid=""
+    if [ -r "$p/status" ]; then
+      { while IFS= read -r _sline; do
+        case "$_sline" in
+          Uid:*) read -r _k proc_uid _u <<< "$_sline"; break ;;
+        esac
+      done < "$p/status"; } 2>/dev/null || true
+    fi
+    [ -n "$proc_uid" ] || proc_uid=$(stat_uid "$p")
+    [ -d "$p" ] || continue
+    if [ -z "$proc_uid" ]; then
+      echo "unknown:uid-unreadable(pid=$pid)"
+      return 2
+    fi
+
+    comm=""
+    if [ -r "$p/comm" ]; then
+      { comm=$(<"$p/comm"); } 2>/dev/null || comm=""
+      comm="${comm%$'\n'}"
+    fi
+
+    cmdline=""
+    cmd_unreadable=0
+    if [ -e "$p/cmdline" ]; then
+      if [ ! -r "$p/cmdline" ]; then
+        cmd_unreadable=1
       else
-        log "keep (worktree remove refused: ${out//$'\n'/ }): $wt"
+        cmdline=$({ tr '\0' ' ' < "$p/cmdline"; } 2>/dev/null || { cmd_unreadable=1; true; })
+      fi
+    else
+      cmd_unreadable=1
+    fi
+    if { [ "$pid" = "2" ] || [ "$ppid" = "2" ]; } && [ -z "$cmdline" ] && [ "$cmd_unreadable" -eq 0 ]; then
+      continue
+    fi
+    if [ "$cmd_unreadable" -eq 1 ]; then
+      if [ -z "$comm" ] || could_foreign_use "" "$comm" ""; then
+        echo "unknown:cmdline-unreadable(pid=$pid${comm:+,comm=$comm})"
+        return 2
+      fi
+      continue
+    fi
+    case "$cmdline" in
+      *"$TMP_DIR/"*) printf '%s\n' "$cmdline" >> "$out_file" ;;
+    esac
+
+    exe_target=""
+    is_sccache=0
+    [ -L "$p/exe" ] && exe_target=$(readlink "$p/exe" 2>/dev/null || true)
+    exe_base="${exe_target##*/}"
+    exe_base="${exe_base% (deleted)}"
+    if [ "$exe_base" = "sccache" ] || [ "$exe_base" = "sccache.exe" ] || [ "$comm" = "sccache" ]; then
+      is_sccache=1
+    fi
+
+    for link_name in cwd root exe; do
+      if [ -L "$p/$link_name" ]; then
+        link_target=$(readlink "$p/$link_name" 2>/dev/null) || {
+          [ -L "$p/$link_name" ] || continue
+          if could_foreign_use "$cmdline" "$comm" ""; then
+            echo "unknown:${link_name}-unreadable(pid=$pid${comm:+,comm=$comm})"
+            return 2
+          fi
+          continue
+        }
+        case "$link_target" in
+          "$TMP_DIR"/*) printf '%s\n' "${link_target% (deleted)}" >> "$out_file" ;;
+        esac
+      elif [ -e "$p/$link_name" ] && [ ! -r "$p/$link_name" ]; then
+        if could_foreign_use "$cmdline" "$comm" ""; then
+          echo "unknown:${link_name}-unreadable(pid=$pid${comm:+,comm=$comm})"
+          return 2
+        fi
       fi
     done
+
+    if [ "$is_sccache" -eq 0 ] && [ -e "$p/environ" ]; then
+      if [ ! -r "$p/environ" ]; then
+        if could_foreign_use "$cmdline" "$comm" ""; then
+          echo "unknown:environ-unreadable(pid=$pid${comm:+,comm=$comm})"
+          return 2
+        fi
+      else
+        env_text=$({ tr '\0' '\n' < "$p/environ"; } 2>/dev/null) || {
+          if could_foreign_use "$cmdline" "$comm" ""; then
+            echo "unknown:environ-unreadable(pid=$pid${comm:+,comm=$comm})"
+            return 2
+          fi
+          env_text=""
+        }
+        case "$env_text" in
+          *"$TMP_DIR/"*) printf '%s\n' "$env_text" | awk -v td="$TMP_DIR" 'index($0, td "/") > 0 {print $0}' >> "$out_file" ;;
+        esac
+      fi
+    fi
+
+    if [ -d "$p/fd" ]; then
+      if [ ! -r "$p/fd" ] || [ ! -x "$p/fd" ]; then
+        if could_foreign_use "$cmdline" "$comm" ""; then
+          echo "unknown:fd-unreadable(pid=$pid${comm:+,comm=$comm})"
+          return 2
+        fi
+      else
+        for fd_e in "$p/fd"/*; do
+          [ -e "$fd_e" ] || [ -L "$fd_e" ] || continue
+          if [ -L "$fd_e" ]; then
+            fd_t=$(readlink "$fd_e" 2>/dev/null) || {
+              [ -L "$fd_e" ] || continue
+              if could_foreign_use "$cmdline" "$comm" ""; then
+                echo "unknown:fd-entry-unreadable(pid=$pid${comm:+,comm=$comm})"
+                return 2
+              fi
+              continue
+            }
+            case "$fd_t" in
+              "$TMP_DIR"/*) printf '%s\n' "${fd_t% (deleted)}" >> "$out_file" ;;
+            esac
+          elif [ ! -r "$fd_e" ]; then
+            if could_foreign_use "$cmdline" "$comm" ""; then
+              echo "unknown:fd-entry-unreadable(pid=$pid${comm:+,comm=$comm})"
+              return 2
+            fi
+          fi
+        done
+      fi
+    elif [ -e "$p/fd" ]; then
+      if could_foreign_use "$cmdline" "$comm" ""; then
+        echo "unknown:fd-unreadable(pid=$pid${comm:+,comm=$comm})"
+        return 2
+      fi
+    fi
+  done
+  return 0
+}
+
+filter_tmp_candidates_against_snapshot() {
+  local cands_file="$1" snap_file="$2" idle_out="$3"
+  : > "$idle_out"
+  awk -v sf="$snap_file" -v io="$idle_out" '
+    BEGIN {
+      n = 0
+      while ((getline l < sf) > 0) {
+        if (l != "") lines[++n] = l
+      }
+      close(sf)
+      busy = 0
+    }
+    {
+      t = $0
+      if (t == "") next
+      tl = length(t)
+      in_use = 0
+      for (i = 1; i <= n; i++) {
+        s = lines[i]
+        idx = index(s, t)
+        while (idx > 0) {
+          before = (idx == 1) ? "" : substr(s, idx - 1, 1)
+          after = substr(s, idx + tl, 1)
+          if ((before == "" || before ~ /[[:space:]=:\047"]/) && (after == "" || after ~ /[[:space:]\/:\047"]/)) {
+            in_use = 1
+            break
+          }
+          s = substr(s, idx + 1)
+          idx = index(s, t)
+        }
+        if (in_use) break
+      }
+      if (in_use) {
+        busy++
+      } else {
+        print t > io
+      }
+    }
+    END { print busy }
+  ' "$cands_file"
+}
+
+tmp_cands_file=$(mktemp)
+tmp_snap_file=$(mktemp)
+tmp_idle_file=$(mktemp)
+tmp_final_file=$(mktemp)
+trap 'rm -f "$LSOF_SNAP" "$tmp_cands_file" "$tmp_snap_file" "$tmp_idle_file" "$tmp_final_file"' EXIT
+
+while read -r p; do
+  [ -n "$p" ] || continue
+  [ -d "$p" ] && recent "$p" -mmin "-$TMP_MIN" && continue
+  printf '%s\n' "$p" >> "$tmp_cands_file"
+done < <(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -user "$(id -un)" \
+  \( -name 'kfx-*' -o -name 'ferryx-*' -o -name '*-gate-*.log' -o -name 'a08-wire-*' \) \
+  ! -name "ferryx-$(id -u)" ! -name 'ferryx-build-host-locks' ! -name 'ferryx-disk-janitor.lock' ! -name 'ferryx-build-runs' \
+  -mmin "+$TMP_MIN" -print 2>/dev/null)
+
+if [ -s "$tmp_cands_file" ]; then
+  if tmp_st=$(snapshot_tmp_used_paths "$tmp_snap_file"); then
+    tmp_busy_1=$(filter_tmp_candidates_against_snapshot "$tmp_cands_file" "$tmp_snap_file" "$tmp_idle_file")
+    kept_busy=$((kept_busy + ${tmp_busy_1:-0}))
+    if [ -s "$tmp_idle_file" ]; then
+      refresh_lsof
+      if tmp_st2=$(snapshot_tmp_used_paths "$tmp_snap_file"); then
+        tmp_busy_2=$(filter_tmp_candidates_against_snapshot "$tmp_idle_file" "$tmp_snap_file" "$tmp_final_file")
+        kept_busy=$((kept_busy + ${tmp_busy_2:-0}))
+        if [ -s "$tmp_final_file" ]; then
+          declare -a tmp_final_arr=()
+          while IFS= read -r _tf_line; do
+            [ -n "$_tf_line" ] && tmp_final_arr+=("$_tf_line")
+          done < "$tmp_final_file"
+          tmp_count=${#tmp_final_arr[@]}
+          tmp_bytes=$(printf '%s\0' "${tmp_final_arr[@]}" | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{printf "%d", s*1024}')
+          tmp_bytes=${tmp_bytes:-0}
+          if [ "$DRY_RUN" = 1 ]; then
+            log "would remove [tmp]: count=$tmp_count bytes=$tmp_bytes kept_busy=$((${tmp_busy_1:-0} + ${tmp_busy_2:-0}))"
+          else
+            printf '%s\0' "${tmp_final_arr[@]}" | xargs -0 rm -rf -- 2>/dev/null || true
+            removed=$((removed + tmp_count))
+            log "removed [tmp]: count=$tmp_count bytes=$tmp_bytes kept_busy=$((${tmp_busy_1:-0} + ${tmp_busy_2:-0}))"
+          fi
+        else
+          log "keep [tmp]: count=0 bytes=0 kept_busy=$((${tmp_busy_1:-0} + ${tmp_busy_2:-0}))"
+        fi
+      else
+        tmp_total=$(wc -l < "$tmp_idle_file" | tr -d ' ')
+        kept_busy=$((kept_busy + tmp_total))
+        log "keep ($tmp_st2) [tmp]: count=$tmp_total"
+      fi
+    else
+      log "keep [tmp]: count=0 bytes=0 kept_busy=${tmp_busy_1:-0}"
+    fi
+  else
+    tmp_total=$(wc -l < "$tmp_cands_file" | tr -d ' ')
+    kept_busy=$((kept_busy + tmp_total))
+    log "keep ($tmp_st) [tmp]: count=$tmp_total"
+  fi
+fi
+
+if [ -d "$CANONICAL/.git" ]; then
+  while read -r wt; do
+    [ -n "$wt" ] || continue
+    case "$wt" in "$WORKTREE_ROOT"/*) ;; *) continue ;; esac
+    [ -d "$wt" ] || continue
+    if [ -n "$(find "$wt" \( -name target -o -name node_modules -o -name .git \) -prune -o \
+        -mmin "-$WORKTREE_MIN" -print -quit 2>/dev/null)" ]; then
+      continue
+    fi
+    if [ -n "$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+      log "keep (tracked changes): $wt"; continue
+    fi
+    if [ -z "$(git -C "$wt" branch -r --contains HEAD 2>/dev/null)" ]; then
+      log "keep (HEAD not on a remote branch): $wt"; continue
+    fi
+    st=$(target_usage_status "$wt")
+    if [ "$?" -ne 0 ]; then
+      kept_busy=$((kept_busy + 1)); log "keep ($st): $wt"; continue
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+      log "would remove [worktree]: $wt"
+    elif out=$(git -C "$CANONICAL" worktree remove "$wt" 2>&1); then
+      log "removed [worktree]: $wt"
+    else
+      log "keep (worktree remove refused: ${out//$'\n'/ }): $wt"
+    fi
+  done < <(git -C "$CANONICAL" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10)}')
   [ "$DRY_RUN" = 1 ] || git -C "$CANONICAL" worktree prune
 fi
 
 after=$(avail_kb)
-log "run done: freed $(( (after - before) / 1024 )) MiB (avail $(( before / 1024 )) -> $(( after / 1024 )) MiB), $removed target/tmp entries, $kept_held kept in use, dry_run=$DRY_RUN"
+log "run done: freed $(( (after - before) / 1024 )) MiB (avail $(( before / 1024 )) -> $(( after / 1024 )) MiB), $removed target/tmp entries, $kept_busy kept in use, dry_run=$DRY_RUN"

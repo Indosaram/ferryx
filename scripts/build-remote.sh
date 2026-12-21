@@ -363,6 +363,10 @@ scc_stage=$(mktemp -d) || exit 1
 for f in install-host.sh sccache-wrap s3.toml; do
   cat "$HERE/sccache/$f" >"$scc_stage/$f" || { rm -rf "$scc_stage"; echo "build-remote: missing $HERE/sccache/$f" >&2; exit 2; }
 done
+if [ "${FERRYX_INSTALL_JANITOR:-1}" = "1" ] && [ -f "$HERE/ferryx-disk-janitor.sh" ] && [ -f "$HERE/lib/install-disk-janitor.sh" ]; then
+  cat "$HERE/ferryx-disk-janitor.sh" >"$scc_stage/ferryx-disk-janitor.sh"
+  cat "$HERE/lib/install-disk-janitor.sh" >"$scc_stage/install-disk-janitor.sh"
+fi
 [ ! -f "$HOME/.config/sccache/s3.env" ] || cat "$HOME/.config/sccache/s3.env" >"$scc_stage/s3.env"
 scc_script="fx_scc_payload='$(COPYFILE_DISABLE=1 tar --no-xattrs -czf - -C "$scc_stage" . | base64 | tr -d '\n')'
 $(cat "$HERE/sccache/ensure-host.sh")"
