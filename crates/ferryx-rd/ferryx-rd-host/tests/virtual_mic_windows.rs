@@ -320,28 +320,51 @@ fn driver_lifecycle_on_a_test_signed_vm() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    let silence = [0.0f32; contract::FRAME_SAMPLES];
 
-    // Repeated installs: the second one updates the same devnode.
+    // The endpoint appears after the adapter's StartDevice, which creates
+    // the control device, has returned.
     let arrivals = CaptureArrivals::register();
     let first = install_mic_driver(inf.as_ref()).expect("first install");
     println!("install #1: {first:?}");
+    arrivals.wait_for(
+        "the Ferryx Microphone endpoint",
+        Duration::from_secs(30),
+        find_endpoint,
+    );
+
+    // Repeated installs: the second one updates and restarts the same
+    // devnode while a control handle from the first stays open. That handle's
+    // device is gone, so its IOCTLs must fail (STATUS_DEVICE_REMOVED) rather
+    // than reach PortCls/KS, and closing it must not crash.
+    let stale = FerryxMicDevice::open()
+        .expect("open the control device")
+        .expect("control device present once the endpoint exists");
+    stale.write_frame(&silence).expect("write before reinstall");
     let second = install_mic_driver(inf.as_ref()).expect("second install");
     println!("install #2: {second:?}");
     assert!(
         !second.created_devnode,
         "a second install must not add a devnode"
     );
+    let after_reinstall = stale.write_frame(&silence);
+    println!("IOCTL on a handle opened before reinstall: {after_reinstall:?}");
+    assert!(
+        after_reinstall.is_err(),
+        "an IOCTL on a pre-reinstall handle must fail"
+    );
+    drop(stale);
 
-    // The endpoint appears after the adapter's StartDevice, which creates
-    // the control device, has returned.
     let endpoint = arrivals.wait_for(
-        "the Ferryx Microphone endpoint",
+        "the Ferryx Microphone endpoint after reinstall",
         Duration::from_secs(30),
         find_endpoint,
     );
-    let device = FerryxMicDevice::open()
-        .expect("open the control device")
-        .expect("control device present once the endpoint exists");
+    let device = arrivals.wait_for(
+        "the control device after reinstall",
+        Duration::from_secs(30),
+        || FerryxMicDevice::open().expect("open the control device"),
+    );
     assert_eq!(device.version().expect("version"), contract::DRIVER_VERSION);
     assert_eq!(
         probe(),
@@ -471,11 +494,18 @@ fn driver_lifecycle_on_a_test_signed_vm() {
         "1 kHz is only {share:.3} of the recorded power"
     );
     drop(endpoint);
-    drop(device);
 
-    // Repeated uninstalls: the second finds nothing.
+    // Repeated uninstalls with a control handle still open: the second finds
+    // nothing, and the held handle's IOCTLs fail without a crash.
     let removed = uninstall_mic_driver().expect("first uninstall");
     println!("uninstall #1: {removed:?}");
+    let after_uninstall = device.write_frame(&silence);
+    println!("IOCTL on a handle held across uninstall: {after_uninstall:?}");
+    assert!(
+        after_uninstall.is_err(),
+        "an IOCTL after uninstall must fail"
+    );
+    drop(device);
     assert!(
         removed.removed_devnodes >= 1 && !removed.removed_packages.is_empty(),
         "{removed:?}"
