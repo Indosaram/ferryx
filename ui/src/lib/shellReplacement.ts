@@ -79,7 +79,9 @@ function isReplaceableShellSession(session: TerminalSession | null | undefined):
   // An SSH pane is replaceable only once its backend is confirmed gone (standby/null): a live or
   // merely disconnected SSH target is reattached, never replaced. The daemon resolves the SSH
   // workspace to its remote host, so the new shell starts there, never locally.
-  if (isRemoteWorkspaceId(session.workspaceId) && !hasConfirmedGoneBackend(session)) return false;
+  // A pane whose start failed never had a target at all, so starting it again takes nothing over.
+  if (isRemoteWorkspaceId(session.workspaceId) && !hasConfirmedGoneBackend(session) &&
+      session.recoveryState?.phase !== "startFailed") return false;
   // A paired pane spawns on the paired daemon, which needs the project registration that maps the
   // workspace to that host. Without it there is nowhere to start the shell, so the pane keeps its
   // recovery actions and the pane restart affordance instead.
