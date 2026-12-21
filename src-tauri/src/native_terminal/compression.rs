@@ -21,7 +21,7 @@ pub const COMPRESSION_STEP_INTERVAL: Duration = Duration::from_millis(8);
 /// Longest a terminal fed by continuous output waits before a pass starts anyway. Each output still
 /// restarts the idle delay, but never past this bound from the first output the last pass did not
 /// see, so a session that never goes quiet for [`COMPRESSION_IDLE_DELAY`] is still compressed.
-pub const STREAMING_COMPRESSION_MAX_DELAY: Duration = Duration::from_secs(18);
+pub const STREAMING_COMPRESSION_MAX_DELAY: Duration = Duration::from_secs(20);
 
 /// Scheduling result of one incremental compression step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,9 +130,11 @@ impl CompressionScheduler {
     /// [`Self::mark_activity`] does, but never past [`STREAMING_COMPRESSION_MAX_DELAY`] after the
     /// first activity the last pass did not cover. Once output has kept coming for the idle delay
     /// the pass is armed straight at that bound, so the owner sleeps once instead of waking every
-    /// time the idle deadline moves. A pass already due keeps its deadline, and the next step does
-    /// not treat the changed activity token as a reason to restart it, so a pass under continuous
-    /// output still runs to completion.
+    /// time the idle deadline moves. A pass already due keeps its deadline, and so does a deadline
+    /// armed later than the one this activity would set (the window an inline pass opened), so
+    /// output never pulls an owner's sleep in. The next step does not treat the changed activity
+    /// token as a reason to restart a pass, so a pass under continuous output still runs to
+    /// completion.
     ///
     /// Returns true when this activity armed a scheduler that had nothing scheduled, so an owner
     /// parked until the next activity must be woken; false when a deadline was already armed.
@@ -143,12 +145,13 @@ impl CompressionScheduler {
         let was_unarmed = self.due_at.is_none();
         let first = *self.first_uncompressed_activity.get_or_insert(now);
         let max_deadline = first + STREAMING_COMPRESSION_MAX_DELAY;
-        if !self.due_at.is_some_and(|due| due <= now) {
-            self.due_at = if now.saturating_duration_since(first) >= COMPRESSION_IDLE_DELAY {
-                Some(max_deadline)
-            } else {
-                Some((now + COMPRESSION_IDLE_DELAY).min(max_deadline))
-            };
+        let next_due = if now.saturating_duration_since(first) >= COMPRESSION_IDLE_DELAY {
+            max_deadline
+        } else {
+            (now + COMPRESSION_IDLE_DELAY).min(max_deadline)
+        };
+        if !self.due_at.is_some_and(|due| due <= now || due >= next_due) {
+            self.due_at = Some(next_due);
         }
         self.continuing = false;
         was_unarmed && self.due_at.is_some()
@@ -240,7 +243,9 @@ impl CompressionScheduler {
     /// A pass that completes opens the next streaming window at `now` with its deadline armed
     /// [`STREAMING_COMPRESSION_MAX_DELAY`] ahead instead of disarming, so the next output does not
     /// count as arming an idle scheduler and wake a parked driver. A pass still pending after
-    /// `max_steps` stays armed [`COMPRESSION_STEP_INTERVAL`] ahead.
+    /// `max_steps` keeps its streaming window open, so the next output runs the next batch inline,
+    /// and is armed one idle delay ahead instead of one step interval, so a driver only finishes
+    /// it once output stops.
     pub fn run_streaming_inline_steps<E: TerminalEngine + ?Sized>(
         &mut self,
         now: Instant,
@@ -265,10 +270,17 @@ impl CompressionScheduler {
             }
             last = self.step(now, engine).inspect_err(|_| self.disarm())?;
         }
-        if last == Some(CompressionStep::Complete) {
-            self.first_uncompressed_activity = Some(now);
-            self.due_at = Some(now + STREAMING_COMPRESSION_MAX_DELAY);
-            self.continuing = false;
+        match last {
+            Some(CompressionStep::Complete) => {
+                self.first_uncompressed_activity = Some(now);
+                self.due_at = Some(now + STREAMING_COMPRESSION_MAX_DELAY);
+                self.continuing = false;
+            }
+            Some(CompressionStep::Pending) => {
+                self.due_at = Some(now + COMPRESSION_IDLE_DELAY);
+                self.continuing = false;
+            }
+            Some(CompressionStep::Unsupported) | None => {}
         }
         Ok(last)
     }
@@ -599,6 +611,11 @@ mod tests {
                     !scheduler.mark_streaming_activity(now + Duration::from_secs(1)),
                     "output after an inline pass must not wake a parked driver"
                 );
+                assert_eq!(
+                    scheduler.next_wakeup(now + Duration::from_secs(1)),
+                    Some(STREAMING_COMPRESSION_MAX_DELAY - Duration::from_secs(1)),
+                    "output must not pull the next window back to the idle delay"
+                );
             }
             CompressionStep::Unsupported => {
                 assert!(!scheduler.is_supported());
@@ -631,6 +648,65 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn compression_scheduler_pending_inline_batch_is_finished_by_the_next_output() {
+        let mut terminal = NativeTerminal::new(80, 24).unwrap();
+        terminal.set_scrollback_limit_lines(Some(50_000)).unwrap();
+        let mut input = String::with_capacity(20_000 * 64);
+        for i in 0..20_000 {
+            input.push_str(&format!(
+                "line {i:06} repeated and compressible terminal history\r\n"
+            ));
+        }
+        terminal.feed_str(&input).unwrap();
+
+        let mut scheduler = CompressionScheduler::default();
+        let start = Instant::now();
+        scheduler.mark_streaming_activity(start);
+        let mut now = start + STREAMING_COMPRESSION_MAX_DELAY - COMPRESSION_IDLE_DELAY;
+        let mut pending_batches = 0;
+        loop {
+            let last = scheduler
+                .run_streaming_inline_steps(now, true, 1, &mut terminal)
+                .unwrap();
+            match last.expect("a due inline batch must step") {
+                CompressionStep::Pending => {
+                    pending_batches += 1;
+                    assert!(pending_batches < 100_000, "the pass never completed");
+                    assert!(
+                        scheduler.is_streaming_inline_due(now),
+                        "a pending inline pass keeps its streaming window open"
+                    );
+                    assert_eq!(
+                        scheduler.next_wakeup(now),
+                        Some(COMPRESSION_IDLE_DELAY),
+                        "a pending inline pass waits the idle delay, not the step interval"
+                    );
+                    let next = now + Duration::from_secs(1);
+                    assert!(!scheduler.mark_streaming_activity(next));
+                    assert_eq!(
+                        scheduler.next_wakeup(next),
+                        Some(COMPRESSION_IDLE_DELAY - Duration::from_secs(1)),
+                        "output must not move a pending inline pass's deadline"
+                    );
+                    now = next;
+                }
+                CompressionStep::Complete => break,
+                CompressionStep::Unsupported => {
+                    assert!(!scheduler.is_supported());
+                    assert_eq!(scheduler.next_wakeup(now), None);
+                    return;
+                }
+            }
+        }
+        assert!(
+            pending_batches > 0,
+            "20,000 rows of scrollback take more than one single-page step"
+        );
+        assert_eq!(scheduler.next_wakeup(now), Some(STREAMING_COMPRESSION_MAX_DELAY));
+        assert!(!scheduler.is_streaming_inline_due(now));
     }
 
     #[test]

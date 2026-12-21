@@ -967,8 +967,9 @@ pub struct SessionHub {
     /// after a gap until the next logged chunk.
     pub(crate) log_offset: Option<u64>,
     /// Headless parser fed with every published chunk. `None` only when the parser could not be
-    /// created, in which case full attaches fall back to retained replay.
-    pub(crate) screen: Option<parking_lot::Mutex<super::screen_mirror::ScreenMirror>>,
+    /// created, in which case full attaches fall back to retained replay. Shared so the output path
+    /// can compress it inline after releasing this hub's lock.
+    pub(crate) screen: Option<Arc<parking_lot::Mutex<super::screen_mirror::ScreenMirror>>>,
     /// True when this daemon owns the PTY (local, keeper, adopted, or SSH bridge) and therefore
     /// answers VT queries through `screen` whenever `native_query_owners == 0`.
     pub(crate) daemon_query_replies_enabled: bool,
@@ -1093,7 +1094,13 @@ fn spawn_screen_compression(hub: &Arc<RwLock<SessionHub>>) -> Option<tokio::task
 /// Compression steps one wakeup of the mirror's driver runs while the pass stays pending. A step
 /// compresses at most one page, so a batch holds the mirror's lock only briefly, and a pass over
 /// a busy session's scrollback costs a few wakeups instead of one per page.
-const SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP: usize = 64;
+const SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP: usize = 16;
+
+/// Compression steps one published chunk runs inline on the output path. Smaller than a driver
+/// batch: the publisher runs on a runtime worker, and a long burst there stalls it long enough for
+/// the runtime to unpark idle workers to drain other sessions. A pass still pending afterwards is
+/// continued by the next chunk.
+const SCREEN_MIRROR_INLINE_COMPRESSION_STEPS: usize = 8;
 
 async fn drive_screen_compression(
     hub: Weak<RwLock<SessionHub>>,
@@ -1150,23 +1157,21 @@ async fn drive_screen_compression(
     }
 }
 
-/// Runs a streaming compression pass on `session_hub`'s mirror from the output path, after the
+/// Runs a streaming compression pass on a session's mirror from the output path, after the
 /// publish released the hub's write lock. Output that never pauses would otherwise have its pass
 /// run by [`drive_screen_compression`], which contends with the publisher for the hub and screen
 /// locks and is woken again after every pass; here the pass starts shortly before the driver's
 /// deadline and re-arms the next window, so the driver stays asleep while output keeps coming.
 /// The preference is read with no hub or screen lock held.
-fn compress_streaming_screen_inline(session_hub: &RwLock<SessionHub>) {
+fn compress_streaming_screen_inline(
+    screen: &parking_lot::Mutex<super::screen_mirror::ScreenMirror>,
+) {
     let enabled = super::cached_terminal_preferences().scrollback_compression;
-    let hub = session_hub.read();
-    let Some(screen) = hub.screen.as_ref() else {
-        return;
-    };
     let mut screen = screen.lock();
     if let Err(error) = screen.run_streaming_inline_compression_batch(
         std::time::Instant::now(),
         enabled,
-        SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP,
+        SCREEN_MIRROR_INLINE_COMPRESSION_STEPS,
     ) {
         tracing::warn!(%error, "screen mirror inline scrollback compression failed");
     }
@@ -1967,7 +1972,8 @@ impl TerminalOutputHub {
             ended: false,
             published_bytes: 0,
             log_offset: None,
-            screen: super::screen_mirror::ScreenMirror::new(80, 24).map(parking_lot::Mutex::new),
+            screen: super::screen_mirror::ScreenMirror::new(80, 24)
+                .map(|mirror| Arc::new(parking_lot::Mutex::new(mirror))),
             daemon_query_replies_enabled: false,
             remote_host_answers_vt_queries: false,
             native_query_owners: 0,
@@ -2082,13 +2088,14 @@ impl TerminalOutputHub {
         let chunk = hub
             .buffer
             .push_with_read_timestamp(chunk_bytes, metrics_read_unix_micros)?;
-        let mut compression_due = false;
+        let mut inline_screen = None;
         let ingest = hub.screen.as_ref().map(|screen| {
-            let mut screen = screen.lock();
-            screen.feed(&chunk.bytes);
-            let now = std::time::Instant::now();
-            compression_due = screen.is_streaming_compression_inline_due(now);
-            (screen.take_program_status(), screen.take_bell_count())
+            let mut guard = screen.lock();
+            guard.feed(&chunk.bytes);
+            if guard.is_streaming_compression_inline_due(std::time::Instant::now()) {
+                inline_screen = Some(Arc::clone(screen));
+            }
+            (guard.take_program_status(), guard.take_bell_count())
         });
         hub.replay_gap = None;
         if hub.history_incomplete && resets_whole_screen(&chunk.bytes) {
@@ -2109,8 +2116,8 @@ impl TerminalOutputHub {
         // number `retained_bytes` would return, without a second map lookup and session lock.
         let retained = hub.buffer.retained.retained_bytes();
         drop(hub);
-        if compression_due {
-            compress_streaming_screen_inline(&session_hub);
+        if let Some(screen) = inline_screen {
+            compress_streaming_screen_inline(&screen);
         }
         let (ingest, bells) = ingest.unwrap_or_default();
         if bells > 0 {
@@ -2725,7 +2732,7 @@ impl TerminalOutputHub {
             ended: false,
             published_bytes: 0,
             log_offset: None,
-            screen: screen.map(parking_lot::Mutex::new),
+            screen: screen.map(|mirror| Arc::new(parking_lot::Mutex::new(mirror))),
             daemon_query_replies_enabled: false,
             remote_host_answers_vt_queries: false,
             native_query_owners: 0,
