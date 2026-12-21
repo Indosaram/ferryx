@@ -114,6 +114,7 @@ fn agent_control(host_id: Option<&str>, request: AgentControlOp) -> DaemonReques
         host_id: host_id.map(str::to_owned),
         supervisor_fence: None,
         supervisor_account: None,
+        supervisor_id: None,
     }
 }
 
@@ -385,6 +386,7 @@ async fn local_rows_stay_local_on_a_standby() {
         host_id: Some(pro()),
         supervisor_fence: Some(7),
         supervisor_account: Some("acct".into()),
+        supervisor_id: None,
     };
     let local = [
         DaemonRequest::SupervisorReadV1 {

@@ -5337,6 +5337,7 @@ mod long_poll_ask_tests {
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         }
     }
 
@@ -13193,9 +13194,9 @@ impl DaemonServer {
                         Err(message) => daemon_error(message),
                     }
                 }
-                Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account }) => {
+                Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account, supervisor_id }) => {
                     let serve = async {
-                        match crate::agent_control::fence::SupervisorFence::from_wire(supervisor_fence, supervisor_account) {
+                        match crate::agent_control::fence::SupervisorFence::from_wire_for(supervisor_fence, supervisor_account, supervisor_id) {
                             Err(refusal) => crate::remote::server::agent_control_service::fence_response(&refusal),
                             Ok(fence) => {
                                 // A recovery card is answered by this daemon's scheduler wherever its

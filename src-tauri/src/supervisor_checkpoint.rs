@@ -75,9 +75,25 @@ pub fn supervisor_conversation_provider() -> Option<ferryx_hub::checkpoint::Prov
     })
 }
 
-/// `<data>/supervisor-checkpoint`, `None` when the data dir cannot be resolved.
+/// The hosted bot's checkpoint store ([`checkpoint_dir_for`]), `None` when the data dir
+/// cannot be resolved.
 pub fn checkpoint_dir() -> Option<PathBuf> {
-    crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(CHECKPOINT_DIR))
+    checkpoint_dir_for(&crate::hub_runtime::hosted_bot())
+}
+
+/// Bot `bot`'s checkpoint store: `<data>/supervisor-checkpoint` for `default` (unchanged),
+/// `<data>/supervisor-checkpoint-<id>` otherwise. A checkpoint is pulled from and imported
+/// into machines hosting the same bot only, so stores of different bots never mix.
+pub fn checkpoint_dir_for(bot: &ferryx_hub::supervisor_home::SupervisorId) -> Option<PathBuf> {
+    crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(checkpoint_dir_name(bot)))
+}
+
+pub(crate) fn checkpoint_dir_name(bot: &ferryx_hub::supervisor_home::SupervisorId) -> String {
+    if bot.is_default() {
+        CHECKPOINT_DIR.to_owned()
+    } else {
+        format!("{CHECKPOINT_DIR}-{bot}")
+    }
 }
 
 /// The checkpoint id of an archive: lowercase sha256 hex of its bytes.

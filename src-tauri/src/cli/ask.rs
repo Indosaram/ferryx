@@ -227,6 +227,7 @@ impl AskDaemon for DaemonAsk {
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         };
         let request = serde_json::to_value(&request)
             .map_err(|error| AskFailure::new("INTERNAL", error.to_string()))?;

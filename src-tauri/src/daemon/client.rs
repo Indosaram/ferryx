@@ -9527,6 +9527,7 @@ mod tests {
             host_id: host_id.map(str::to_owned),
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         };
         assert_eq!(
             request_timeout(&stop(Some("omarchy"))),
@@ -9547,6 +9548,7 @@ mod tests {
             host_id: Some("omarchy".into()),
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         };
         assert_eq!(
             request_timeout(&answer),
@@ -9567,6 +9569,7 @@ mod tests {
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         };
         for observe_ms in [0, delivery::TURN_START_MAX_MS] {
             let request = deliver(observe_ms);

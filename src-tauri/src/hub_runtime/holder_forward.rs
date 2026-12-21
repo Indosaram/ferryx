@@ -93,6 +93,7 @@ fn inbox_ask_of(request: &DaemonRequest) -> Option<&str> {
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         } => Some(ask_id.as_str()),
         _ => None,
     }
@@ -246,6 +247,7 @@ pub(crate) async fn respond(
             host_id: Some(host_id),
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         } => {
             if reached_directly(route, host_id).await {
                 return None;
@@ -264,6 +266,7 @@ pub(crate) async fn respond(
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         } => (
             HolderCall::Control(C::Team {
                 host_id: None,

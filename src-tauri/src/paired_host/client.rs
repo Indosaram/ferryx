@@ -165,10 +165,14 @@ pub enum Operation {
         document_generation: Option<String>,
     },
     /// A new supervisor lease holder raises the host's fence for its account
-    /// (`POST supervisor/fence`, `supervisorFenceV1`).
+    /// (`POST supervisor/fence`, `supervisorFenceV1`). `supervisor_id` names a bot other than
+    /// `default` and is sent only to a `supervisorBotsV1` host; an older host is refused
+    /// `SUPERVISOR_PEER_TOO_OLD` before anything is sent.
     SupervisorFence {
         account: String,
         fence: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One supervisor request envelope for the machine holding the supervisor lease
     /// (`POST supervisor/request`), sent by a standby on behalf of its owner's CLI or MCP.
@@ -576,6 +580,9 @@ struct Route {
     query: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     capability: Option<&'static str>,
+    /// `supervisorBotsV1` when the body names a supervisor bot other than `default`: a host
+    /// without it is refused `SUPERVISOR_PEER_TOO_OLD` before anything is sent (D21).
+    bots_capability: Option<&'static str>,
     request_id: Option<String>,
     response_limit: usize,
     /// Safe to resend over the relay after a direct transport loss.
@@ -647,6 +654,7 @@ impl Operation {
             query: vec![],
             body: None,
             capability: None,
+            bots_capability: None,
             request_id: None,
             response_limit: m::MACHINE_JSON_MAX_BYTES,
             idempotent: true,
@@ -908,9 +916,13 @@ impl Operation {
                 path = "capabilities";
                 r.capability = Some(crate::remote::ssh_server::SSH_CAPABILITY);
             }
-            Self::SupervisorFence { .. } => {
+            Self::SupervisorFence { supervisor_id, .. } => {
                 path = "supervisor/fence";
                 r.capability = Some(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
+                if supervisor_id.is_some() {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                }
             }
             Self::VaultLeaseRequest { .. } => {
                 path = "vault/lease";
@@ -1218,6 +1230,13 @@ impl Operation {
                     serde_json::to_vec(&agent_control_body(op, fence.as_ref()))
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
+                if fence
+                    .as_ref()
+                    .is_some_and(|fence| fence.peer_supervisor_id().is_some())
+                {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                }
             }
             Self::VaultLeaseRequest { request } => {
                 r.method = Method::POST;
@@ -1226,11 +1245,18 @@ impl Operation {
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
-            Self::SupervisorFence { account, fence } => {
+            Self::SupervisorFence {
+                account,
+                fence,
+                supervisor_id,
+            } => {
                 r.method = Method::POST;
+                let mut body = serde_json::json!({ "account": account, "fence": fence });
+                if let Some(supervisor_id) = supervisor_id {
+                    body["supervisorId"] = serde_json::json!(supervisor_id);
+                }
                 r.body = Some(
-                    serde_json::to_vec(&serde_json::json!({ "account": account, "fence": fence }))
-                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
             _ => {}
@@ -1836,6 +1862,7 @@ impl MachineClient {
             query: vec![],
             body: Some(b"{}".to_vec()),
             capability: None,
+            bots_capability: None,
             request_id: None,
             response_limit: REMOTE_DESKTOP_PAIR_MAX_BYTES,
             // The host creates or returns the same record for this device.
@@ -3206,11 +3233,18 @@ impl MachineClient {
             false
         };
         if let Some(missing) = route
-            .capability
+            .bots_capability
             .into_iter()
+            .chain(route.capability)
             .chain(additional_capability)
             .find(|c| !satisfies_capability(c))
         {
+            // A bot other than `default` is never fenced on a host that cannot tell bots apart.
+            if Some(missing) == route.bots_capability {
+                return Err(ClientError::local(
+                    crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+                ));
+            }
             // An old peer without sealed remote leases gets the plan's stable code, before any
             // lease payload is built or sent.
             if missing == crate::vault::VAULT_REMOTE_LEASE_CAPABILITY {
@@ -3772,6 +3806,9 @@ fn agent_control_body(
     if let (Some(fence), Some(fields)) = (fence, body.as_object_mut()) {
         fields.insert("supervisorFence".into(), serde_json::json!(fence.fence));
         fields.insert("supervisorAccount".into(), serde_json::json!(fence.account));
+        if let Some(supervisor_id) = fence.peer_supervisor_id() {
+            fields.insert("supervisorId".into(), serde_json::json!(supervisor_id));
+        }
     }
     body
 }

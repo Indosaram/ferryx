@@ -658,6 +658,7 @@ pub async fn cmd_agent_spawn(
         // The owner's own hand-off: never a supervisor request, so it carries no lease fence.
         supervisor_fence: None,
         supervisor_account: None,
+        supervisor_id: None,
     };
     control_result(daemon_client.send_request(request).await?)
 }
@@ -731,6 +732,9 @@ fn team_request(
     let supervisor_account = fields
         .remove("supervisorAccount")
         .and_then(|value| value.as_str().map(str::to_string));
+    let supervisor_id = fields
+        .remove("supervisorId")
+        .and_then(|value| value.as_str().map(str::to_string));
     fields.insert("op".into(), serde_json::json!(op_name));
     let request = match serde_json::from_value::<AgentControlOp>(body) {
         Ok(request)
@@ -752,6 +756,7 @@ fn team_request(
         host_id,
         supervisor_fence,
         supervisor_account,
+        supervisor_id,
     })
 }
 
@@ -767,6 +772,7 @@ fn deliver_request(session_id: String, text: String, request_id: String) -> Daem
         // The owner's own send: never a supervisor request, so it carries no lease fence.
         supervisor_fence: None,
         supervisor_account: None,
+        supervisor_id: None,
     }
 }
 
@@ -868,6 +874,7 @@ fn stop_request(
         // The owner's own stop: never a supervisor request, so it carries no lease fence.
         supervisor_fence: None,
         supervisor_account: None,
+        supervisor_id: None,
     })
 }
 
@@ -895,6 +902,7 @@ fn acknowledge_request(
             // The owner's own read: never a supervisor request, so it carries no lease fence.
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         },
     })
 }
@@ -925,6 +933,7 @@ fn answer_request(
         // The owner's own tap: never a supervisor request, so it carries no lease fence.
         supervisor_fence: None,
         supervisor_account: None,
+        supervisor_id: None,
     })
 }
 
@@ -1298,6 +1307,7 @@ mod tests {
             host_id,
             supervisor_fence,
             supervisor_account,
+            supervisor_id,
         } = request
         else {
             panic!("a deliver is an agent control request");
@@ -1314,6 +1324,7 @@ mod tests {
         assert_eq!(host_id, None);
         assert!(supervisor_fence.is_none());
         assert!(supervisor_account.is_none());
+        assert!(supervisor_id.is_none());
     }
 
     #[test]

@@ -257,13 +257,17 @@ struct PendingLease {
     boot_wait_passed: std::sync::atomic::AtomicBool,
     /// Whether the remote gateway mode is not Relay (read at each status).
     relay_mode_off: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Why this pending lease never runs a generation (no hosted bot, or a bot that needs an
+    /// account); `None` for a lease the relay will arbitrate.
+    blocked: Option<(&'static str, &'static str)>,
 }
 
 /// What boot reads to decide whether this machine needs the lease: whether it is enrolled in
-/// an account, and its persisted lease state.
+/// an account, the one bot it hosts, and that bot's persisted lease state.
 struct BootLeaseFacts {
     enrolled: bool,
     persisted: Option<crate::daemon::supervisor_lease_role::PersistedLease>,
+    hosted: HostedBot,
 }
 
 hub_slot! {

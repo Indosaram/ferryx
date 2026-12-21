@@ -21,6 +21,21 @@ pub(crate) fn install_hosts(hosts: PairedHostService) {
     *HOSTS.write().unwrap_or_else(|e| e.into_inner()) = Some(hosts);
 }
 
+/// The env file a move's import writes for bot `bot`: `default`'s configured file (else its
+/// home's `env`), and only the bot's own home `env` for any other bot, never `default`'s.
+fn move_env_file(
+    home: &std::path::Path,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+    default_env: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    let own = || ferryx_hub::supervisor_home::supervisor_home_in(home, bot).join("env");
+    if bot.is_default() {
+        default_env.unwrap_or_else(own)
+    } else {
+        own()
+    }
+}
+
 /// The installed inventory, `None` before the hub opened.
 pub(crate) fn installed_hosts() -> Option<PairedHostService> {
     HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -295,15 +310,13 @@ impl cp::MoveImport for HubMoveImport {
                 "neither HOME nor USERPROFILE names a home directory",
             )
         })?;
+        // A move carries only the hosted bot's home (D11): `default` keeps its configured env
+        // file, any other bot writes only `~/.ferryx/hubs/<id>/env`.
+        let bot = crate::hub_runtime::hosted_bot();
+        let env_file = move_env_file(&home, &bot, ferryx_hub::hub_env::env_file_path());
         let options = || ferryx_hub::checkpoint_import::ImportOptions {
             memory_root: home.join(".omo").join("memory").join("agents"),
-            env_file: ferryx_hub::hub_env::env_file_path().unwrap_or_else(|| {
-                ferryx_hub::supervisor_home::supervisor_home_in(
-                    &home,
-                    &ferryx_hub::supervisor_home::SupervisorId::default(),
-                )
-                .join("env")
-            }),
+            env_file: env_file.clone(),
             profile_omo_jsonc: None,
             now_ts: crate::hub_runtime::unix_now() as i64,
             write_private: ferryx_hub::checkpoint_import::default_private_writer(),
@@ -1871,5 +1884,36 @@ mod tests {
                 .exists(),
             "the legacy archive is staged"
         );
+    }
+
+    /// D11: a move of `work` writes only `work`'s own env file, never `default`'s configured
+    /// one; a move of `default` keeps the configured file.
+    #[test]
+    fn a_move_writes_only_the_hosted_bots_env_file() {
+        let home = Path::new("/home/owner");
+        let configured = Some(PathBuf::from("/etc/ferryx/hub.env"));
+        let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+        assert_eq!(
+            move_env_file(home, &work, configured.clone()),
+            ferryx_hub::supervisor_home::supervisor_home_in(home, &work).join("env")
+        );
+        assert_ne!(
+            move_env_file(home, &work, configured.clone()),
+            move_env_file(home, &Default::default(), None)
+        );
+        assert_eq!(
+            move_env_file(home, &Default::default(), configured.clone()),
+            configured.unwrap()
+        );
+        assert_eq!(
+            move_env_file(home, &Default::default(), None),
+            ferryx_hub::supervisor_home::supervisor_home_in(home, &Default::default()).join("env")
+        );
+        // The checkpoint store a move publishes, pulls and imports from is the bot's own.
+        assert_eq!(
+            cp::checkpoint_dir_name(&Default::default()),
+            "supervisor-checkpoint"
+        );
+        assert_eq!(cp::checkpoint_dir_name(&work), "supervisor-checkpoint-work");
     }
 }

@@ -82,14 +82,31 @@ impl PendingLease {
             provisional: std::sync::atomic::AtomicBool::new(false),
             boot_wait_passed: std::sync::atomic::AtomicBool::new(false),
             relay_mode_off,
+            blocked: None,
+        }
+    }
+
+    /// A pending lease that never runs a generation, not even provisionally: this machine
+    /// leases no bot, or its bot cannot be leased without an account. `why` is its status.
+    pub(super) fn blocked(
+        why: Option<(&'static str, &'static str)>,
+        relay_mode_off: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            unreachable_role: crate::daemon::supervisor_lease_role::Role::standby_unknown(),
+            blocked: why,
+            ..Self::new(
+                &crate::daemon::supervisor_lease_role::PersistedLease::default(),
+                relay_mode_off,
+            )
         }
     }
 
     /// The boot wait passed without a relay client: applies the provisional rule. True when
     /// this machine may now run the hub provisionally.
     pub(super) fn relay_unreachable(&self) -> bool {
-        let provisional =
-            self.unreachable_role == crate::daemon::supervisor_lease_role::Role::Provisional;
+        let provisional = self.blocked.is_none()
+            && self.unreachable_role == crate::daemon::supervisor_lease_role::Role::Provisional;
         self.boot_wait_passed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.provisional
@@ -123,6 +140,9 @@ impl LeaseGate for PendingLease {
     }
 
     fn unavailable(&self) -> Option<(&'static str, &'static str)> {
+        if let Some(blocked) = self.blocked {
+            return Some(blocked);
+        }
         if (self.relay_mode_off)() {
             return Some((LEASE_RELAY_MODE_OFF, "relay mode off"));
         }
@@ -136,23 +156,118 @@ impl LeaseGate for PendingLease {
     }
 }
 
-/// Reads [`BootLeaseFacts`] from this machine's data directory.
+/// The one supervisor bot this daemon hosts (plan per-supervisor-lease D14), read from
+/// `~/.ferryx/supervisors.json` at boot. The lease client, the boot pending lease, the role
+/// latch and the standby state all belong to this bot alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostedBot {
+    /// The bot this machine leases (a missing file hosts `default`, today's behaviour).
+    Bot(ferryx_hub::supervisor_home::SupervisorId),
+    /// `hostedBot: null` (`unhost`): this machine leases no bot and runs no generation.
+    Unhosted,
+    /// The file cannot be used (its error code). Nothing is leased rather than competing for
+    /// `default` by mistake.
+    Unreadable(&'static str),
+}
+
+impl HostedBot {
+    pub(crate) fn bot(&self) -> Option<&ferryx_hub::supervisor_home::SupervisorId> {
+        match self {
+            Self::Bot(bot) => Some(bot),
+            Self::Unhosted | Self::Unreadable(_) => None,
+        }
+    }
+
+    /// Why this machine leases no bot (status code and message); `None` while it hosts one.
+    fn not_leased(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Bot(_) => None,
+            Self::Unhosted => Some((
+                SUPERVISOR_NOT_HOSTED,
+                "this machine hosts no supervisor bot (ferryx-cli supervisor bots host <id>)",
+            )),
+            Self::Unreadable(code) => Some((
+                code,
+                "~/.ferryx/supervisors.json cannot be used, so this machine leases no supervisor bot",
+            )),
+        }
+    }
+}
+
+/// Status code of a machine that hosts no supervisor bot: it follows no lease.
+pub(crate) const SUPERVISOR_NOT_HOSTED: &str = "SUPERVISOR_NOT_HOSTED";
+
+/// The bot this machine hosts, as the last boot read it (`default` before any read). Every
+/// per-bot path of this daemon (lease file, checkpoint store) follows it.
+static HOSTED_BOT: std::sync::RwLock<Option<ferryx_hub::supervisor_home::SupervisorId>> =
+    std::sync::RwLock::new(None);
+
+/// The bot this daemon hosts; `default` until boot read `supervisors.json` and on a machine
+/// that hosts none (whose lease gate never runs a generation).
+pub(crate) fn hosted_bot() -> ferryx_hub::supervisor_home::SupervisorId {
+    HOSTED_BOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+/// Reads the hosted bot from `<home>/.ferryx/supervisors.json` (blocking file I/O on a
+/// blocking thread). No home directory hosts `default`, as a missing file does.
+pub(crate) async fn read_hosted_bot() -> HostedBot {
+    let read = crate::ipc::run_blocking(|| {
+        Ok(match ferryx_hub::hub_env::home_dir() {
+            None => Ok(ferryx_hub::supervisor_home::MachineSupervisors::default()),
+            Some(home) => ferryx_hub::supervisor_home::load_supervisors_in(&home),
+        })
+    })
+    .await;
+    let hosted = match read {
+        Ok(Ok(settings)) => match settings.hosted_bot {
+            Some(bot) => HostedBot::Bot(bot),
+            None => HostedBot::Unhosted,
+        },
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the hosted supervisor bot is unknown; no lease is followed");
+            HostedBot::Unreadable(error.code())
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the hosted supervisor bot was not read; no lease is followed");
+            HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE")
+        }
+    };
+    if let Some(bot) = hosted.bot() {
+        *HOSTED_BOT.write().unwrap_or_else(|e| e.into_inner()) = Some(bot.clone());
+    }
+    hosted
+}
+
+/// Reads [`BootLeaseFacts`] from this machine's data directory: the hosted bot first, then
+/// that bot's own lease file.
 pub(super) async fn boot_lease_facts() -> BootLeaseFacts {
-    use crate::daemon::supervisor_lease_client::{lease_file_path, load_persisted};
+    use crate::daemon::supervisor_lease_client::{lease_file_path_for, load_persisted};
     let enrolled = crate::ipc::run_blocking(|| {
         Ok(crate::account::enroll_client::load_enrollment_record().is_some())
     })
     .await
     .unwrap_or(false);
-    let persisted = load_persisted(lease_file_path()).await;
+    let hosted = read_hosted_bot().await;
+    let persisted = match hosted.bot() {
+        Some(bot) => load_persisted(lease_file_path_for(bot)).await,
+        None => None,
+    };
     BootLeaseFacts {
         enrolled,
         persisted,
+        hosted,
     }
 }
 
 /// The pending lease a boot without a relay client holds, `None` for an account-less install
-/// that never saw a lease-capable relay (it runs unleased with fence 0, as before).
+/// that hosts `default` and never saw a lease-capable relay (it runs unleased with fence 0, as
+/// before). A machine hosting another bot always holds one (that bot is never unleased; without
+/// an account it stays stopped), and a machine hosting no bot holds one that never runs a
+/// generation.
 pub(super) fn boot_pending_lease(
     facts: BootLeaseFacts,
     remote: Arc<RemoteGatewayState>,
@@ -160,17 +275,54 @@ pub(super) fn boot_pending_lease(
     let BootLeaseFacts {
         enrolled,
         persisted,
+        hosted,
     } = facts;
-    if !crate::daemon::supervisor_lease_role::boot_requires_lease(enrolled, persisted.as_ref()) {
-        return None;
-    }
     let relay_mode_off = Box::new(move || {
         remote.config.read().mode != crate::remote::state::RemoteNetworkMode::Relay
     });
+    let bot = match hosted.bot() {
+        Some(bot) => bot,
+        None => {
+            return Some(Arc::new(PendingLease::blocked(
+                hosted.not_leased(),
+                relay_mode_off,
+            )))
+        }
+    };
+    if !bot.is_default() {
+        if !enrolled {
+            return Some(Arc::new(PendingLease::blocked(
+                Some((
+                    crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED,
+                    "a supervisor bot other than default needs this machine enrolled in an account",
+                )),
+                relay_mode_off,
+            )));
+        }
+    } else if !crate::daemon::supervisor_lease_role::boot_requires_lease(
+        enrolled,
+        persisted.as_ref(),
+    ) {
+        return None;
+    }
     Some(Arc::new(PendingLease::new(
         &persisted.unwrap_or_default(),
         relay_mode_off,
     )))
+}
+
+/// The gate a relay binds to when this machine leases no bot: the same never-running pending
+/// lease, so a published relay never starts a lease client for a bot this machine does not
+/// host. The task ends at once.
+pub(super) fn unleased_bot_gate(
+    hosted: &HostedBot,
+) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
+    let gate: Arc<dyn LeaseGate> = Arc::new(PendingLease::blocked(
+        hosted.not_leased(),
+        Box::new(|| false),
+    ));
+    install_holder_gate(Some(Arc::clone(&gate)));
+    (gate, tokio::spawn(async {}))
 }
 
 /// Waits [`BOOT_UNREACHABLE_AFTER`] for a relay client; without one the pending lease applies
@@ -831,11 +983,14 @@ impl crate::daemon::supervisor_lease_client::HubSwitch for HubLeaseSwitch {
 }
 
 /// Starts the lease client over `relay`'s control channel; the caller tracks its task.
+/// The client leases `supervisor`, the one bot this machine hosts: its frames name that bot,
+/// its role latch and standby state are that bot's, and its fence stamps that bot's inputs.
 pub(super) async fn spawn_lease_client(
     relay: crate::remote::relay_client::RelayClient,
     wanted: tokio::sync::watch::Sender<bool>,
     handover_manager: Arc<crate::daemon::handover::HandoverManager>,
     carried: Option<crate::daemon::supervisor_lease_client::LiveGrant>,
+    supervisor: ferryx_hub::supervisor_home::SupervisorId,
 ) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
     use crate::daemon::supervisor_lease_client::spawn_supervisor_lease_client;
     let enrollment =
@@ -848,7 +1003,7 @@ pub(super) async fn spawn_lease_client(
     // A handover successor renews the lease its predecessor handed over at commit (same
     // machine id and fence) instead of acquiring a new one; a rebind finds it already taken.
     let own_machine_id = machine_id.clone();
-    let config = lease_client_config(machine_id, account, &handover_manager);
+    let config = lease_client_config(machine_id, account, supervisor, &handover_manager);
     // One Arc for the switch and the stop signal: `stand_down_now` sends on the watch the
     // switch drives (clones of a watch sender share its channel, so `follow_relay`'s too).
     let wanted = Arc::new(wanted);
@@ -1334,15 +1489,18 @@ pub(super) async fn follow_relay<C, R, B, Fut>(
     }
 }
 
-/// Production lease client settings. A handover successor renews the lease its predecessor
-/// handed over at commit (same machine id and fence) instead of acquiring a new one.
+/// Production lease client settings for the hosted bot `supervisor`. A handover successor
+/// renews the lease its predecessor handed over at commit (same machine id, bot and fence)
+/// instead of acquiring a new one; a handed lease of another bot is ignored by the client.
 pub(super) fn lease_client_config(
     machine_id: String,
     account: Option<String>,
+    supervisor: ferryx_hub::supervisor_home::SupervisorId,
     handover_manager: &crate::daemon::handover::HandoverManager,
 ) -> crate::daemon::supervisor_lease_client::LeaseClientConfig {
-    let mut config =
-        crate::daemon::supervisor_lease_client::LeaseClientConfig::system(machine_id, account);
+    let mut config = crate::daemon::supervisor_lease_client::LeaseClientConfig::system_for(
+        machine_id, account, supervisor,
+    );
     config.handed_over = handover_manager.take_handed_supervisor_lease();
     config
 }

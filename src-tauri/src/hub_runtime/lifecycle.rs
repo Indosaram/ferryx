@@ -101,10 +101,11 @@ pub(super) async fn park() {
 }
 
 /// Whether a machine with a stopped hub may still follow another machine's supervisor lease:
-/// enrolled, and not known to be its account's only lease machine. Its stopped hub stays open
+/// it hosts a bot, is enrolled, and is not known to be its account's only lease machine. Its stopped hub stays open
 /// so the lease client keeps naming the holder that pane observations are forwarded to.
 pub(super) fn follows_holder(facts: &BootLeaseFacts) -> bool {
-    facts.enrolled
+    facts.hosted.bot().is_some()
+        && facts.enrolled
         && facts
             .persisted
             .as_ref()
@@ -698,6 +699,7 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     let remote = Arc::clone(server.remote_state());
     let handover = Arc::clone(&server.handover_manager);
     let facts = boot_lease_facts().await;
+    let hosted = facts.hosted.clone();
     let followers = start_booted(
         HubLaunch {
             server,
@@ -720,9 +722,17 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
             // The cron scheduler learns from the relay's sessions whether any relay arbitrates
             // the lease; one that never does leaves this machine the single job writer.
             follow_relay_lease(&relay);
+            let hosted = hosted.clone();
             async move {
-                let (gate, task) =
-                    spawn_lease_client(relay, wanted, handover_manager, carried).await;
+                // Only the bot this machine hosts is leased; hosting none binds a gate that
+                // never runs a generation.
+                let (gate, task) = match hosted.bot() {
+                    Some(bot) => {
+                        spawn_lease_client(relay, wanted, handover_manager, carried, bot.clone())
+                            .await
+                    }
+                    None => unleased_bot_gate(&hosted),
+                };
                 BOOT_TASKS.track(&task);
                 (gate, task)
             }

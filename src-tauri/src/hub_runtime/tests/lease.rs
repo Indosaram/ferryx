@@ -261,6 +261,7 @@ fn the_lease_client_config_carries_the_lease_handed_over_at_commit() {
         machine_id: "rec-a".into(),
         fence: 7,
         deadline_unix_ms: 1_800_000_105_000,
+        supervisor_id: "default".into(),
     };
     let mut record = HandoverTransaction::new_simple(&identity, &identity, 1, 0, 0, 0, &identity);
     record.state = HandoverState::Retired;
@@ -273,13 +274,23 @@ fn the_lease_client_config_carries_the_lease_handed_over_at_commit() {
 
     let successor = HandoverManager::new(root.path().join("successor.sock"));
     successor.adopt_recorded_supervisor_lease(&legacy);
-    let config = lease_client_config("rec-a".to_owned(), Some("acct".to_owned()), &successor);
+    let config = lease_client_config(
+        "rec-a".to_owned(),
+        Some("acct".to_owned()),
+        Default::default(),
+        &successor,
+    );
     assert_eq!(config.handed_over, Some(lease));
     assert_eq!(
         (config.machine_id.as_str(), config.account.as_deref()),
         ("rec-a", Some("acct"))
     );
-    let again = lease_client_config("rec-a".to_owned(), Some("acct".to_owned()), &successor);
+    let again = lease_client_config(
+        "rec-a".to_owned(),
+        Some("acct".to_owned()),
+        Default::default(),
+        &successor,
+    );
     assert_eq!(again.handed_over, None, "handed over once");
 }
 
@@ -790,20 +801,24 @@ fn only_an_enrolled_machine_that_may_share_its_account_follows_a_holder() {
     };
     assert!(!follows_holder(&BootLeaseFacts {
         enrolled: false,
-        persisted: Some(shared.clone())
+        persisted: Some(shared.clone()),
+        hosted: HostedBot::Bot(Default::default()),
     }));
     assert!(!follows_holder(&BootLeaseFacts {
         enrolled: true,
-        persisted: Some(alone)
+        persisted: Some(alone),
+        hosted: HostedBot::Bot(Default::default()),
     }));
     assert!(follows_holder(&BootLeaseFacts {
         enrolled: true,
-        persisted: Some(shared)
+        persisted: Some(shared),
+        hosted: HostedBot::Bot(Default::default()),
     }));
     assert!(
         follows_holder(&BootLeaseFacts {
             enrolled: true,
-            persisted: None
+            persisted: None,
+            hosted: HostedBot::Bot(Default::default()),
         }),
         "unknown account size"
     );
@@ -829,6 +844,7 @@ async fn a_surface_during_the_boot_decision_never_opens_the_hub_a_second_time() 
             BootLeaseFacts {
                 enrolled: true,
                 persisted: None,
+                hosted: HostedBot::Bot(Default::default()),
             }
         }
     };

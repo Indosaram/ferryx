@@ -1049,6 +1049,7 @@ pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Val
         host_id,
         supervisor_fence: None,
         supervisor_account: None,
+        supervisor_id: None,
     };
     match serde_json::to_value(&request) {
         Ok(request) => request_daemon_value(request, required).await,
@@ -1230,6 +1231,7 @@ mod tests {
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(
@@ -1250,6 +1252,7 @@ mod tests {
             crate::daemon::protocol::DaemonRequest::AgentControl {
                 supervisor_fence: None,
                 supervisor_account: None,
+                supervisor_id: None,
                 ..
             }
         ));
@@ -1261,6 +1264,7 @@ mod tests {
             host_id: None,
             supervisor_fence: Some(3),
             supervisor_account: Some("user-1".into()),
+            supervisor_id: None,
         };
         let json = serde_json::to_string(&fenced).unwrap();
         assert_eq!(

@@ -4018,8 +4018,13 @@ async fn control_fenced(
     authorize: AsyncAuthorizer,
     fence: Option<u64>,
     account: Option<String>,
+    supervisor_id: Option<String>,
 ) -> Response {
-    let fence = match crate::agent_control::fence::SupervisorFence::from_wire(fence, account) {
+    let fence = match crate::agent_control::fence::SupervisorFence::from_wire_for(
+        fence,
+        account,
+        supervisor_id,
+    ) {
         Ok(fence) => fence,
         Err(refusal) => return fence_refusal(&refusal),
     };
@@ -4034,6 +4039,9 @@ async fn control_fenced(
 pub(crate) struct FenceBody {
     account: String,
     fence: u64,
+    /// The bot whose lease raised the fence; absent = `default` (an older holder).
+    #[serde(default)]
+    supervisor_id: Option<String>,
 }
 
 /// `POST /api/v1/supervisor/fence`: a new lease holder raises this machine's fence for its
@@ -4057,9 +4065,10 @@ pub(crate) async fn http_supervisor_fence(
             )
         }
     };
-    let fence = match crate::agent_control::fence::SupervisorFence::from_wire(
+    let fence = match crate::agent_control::fence::SupervisorFence::from_wire_for(
         Some(body.fence),
         Some(body.account),
+        body.supervisor_id,
     ) {
         Ok(Some(fence)) => fence,
         Ok(None) => {
@@ -4069,11 +4078,16 @@ pub(crate) async fn http_supervisor_fence(
     };
     match state.supervisor_fence.admit_push(&fence).await {
         Ok(()) => {
-            tracing::info!(device = %device.id, fence = fence.fence, "a supervisor lease holder raised this machine's fence");
-            control_json(serde_json::json!({
-                "account": fence.account,
-                "fence": state.supervisor_fence.max_for(&fence.account).await,
-            }))
+            tracing::info!(device = %device.id, fence = fence.fence, supervisor = %fence.supervisor_id, "a supervisor lease holder raised this machine's fence");
+            let max = state
+                .supervisor_fence
+                .max_for_bot(&fence.account, &fence.supervisor_id)
+                .await;
+            let mut answer = serde_json::json!({ "account": fence.account, "fence": max });
+            if let Some(supervisor_id) = fence.peer_supervisor_id() {
+                answer["supervisorId"] = serde_json::json!(supervisor_id);
+            }
+            control_json(answer)
         }
         Err(refusal) => fence_refusal(&refusal),
     }
@@ -4281,6 +4295,9 @@ pub(crate) struct SendBody {
     supervisor_fence: Option<u64>,
     #[serde(default)]
     supervisor_account: Option<String>,
+    /// The bot whose lease issued the fence; absent = `default`.
+    #[serde(default)]
+    supervisor_id: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -4295,6 +4312,9 @@ pub(crate) struct AnswerBody {
     supervisor_fence: Option<u64>,
     #[serde(default)]
     supervisor_account: Option<String>,
+    /// The bot whose lease issued the fence; absent = `default`.
+    #[serde(default)]
+    supervisor_id: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -4306,6 +4326,9 @@ pub(crate) struct StopBody {
     supervisor_fence: Option<u64>,
     #[serde(default)]
     supervisor_account: Option<String>,
+    /// The bot whose lease issued the fence; absent = `default`.
+    #[serde(default)]
+    supervisor_id: Option<String>,
 }
 
 fn query_error(rejection: QueryRejection) -> Response {
@@ -4476,6 +4499,7 @@ pub(crate) async fn http_send(
         authorize,
         body.supervisor_fence,
         body.supervisor_account,
+        body.supervisor_id,
     )
     .await
 }
@@ -4508,6 +4532,9 @@ pub(crate) async fn http_team(
         .and_then(|value| value.as_u64());
     let account = fields
         .remove("supervisorAccount")
+        .and_then(|value| value.as_str().map(str::to_string));
+    let supervisor_id = fields
+        .remove("supervisorId")
         .and_then(|value| value.as_str().map(str::to_string));
     fields.insert("op".into(), serde_json::json!(op_name));
     let op = match serde_json::from_value::<AgentControlOp>(body) {
@@ -4557,7 +4584,7 @@ pub(crate) async fn http_team(
                 policy::authorize_agent_control_op(&device, &checked, switch.permits(&device.id))
             }
         }));
-    control_fenced(&state, op, &device.id, authorize, fence, account).await
+    control_fenced(&state, op, &device.id, authorize, fence, account, supervisor_id).await
 }
 
 #[derive(serde::Deserialize)]
@@ -4582,6 +4609,9 @@ pub(crate) struct SpawnBody {
     supervisor_fence: Option<u64>,
     #[serde(default)]
     supervisor_account: Option<String>,
+    /// The bot whose lease issued the fence; absent = `default`.
+    #[serde(default)]
+    supervisor_id: Option<String>,
 }
 
 /// `POST /api/v1/agent-control/spawn`: open an agent pane on this machine, optionally as the
@@ -4622,6 +4652,7 @@ pub(crate) async fn http_spawn(
         authorize,
         body.supervisor_fence,
         body.supervisor_account,
+        body.supervisor_id,
     )
     .await
 }
@@ -4659,6 +4690,7 @@ pub(crate) async fn http_answer(
         authorize,
         body.supervisor_fence,
         body.supervisor_account,
+        body.supervisor_id,
     )
     .await
 }
@@ -4702,6 +4734,7 @@ async fn stop_session(
         op,
         body.supervisor_fence,
         body.supervisor_account,
+        body.supervisor_id,
     )
     .await
 }
@@ -4719,13 +4752,28 @@ async fn control_ref_op(
     op: AgentControlOp,
     fence: Option<u64>,
     account: Option<String>,
+    supervisor_id: Option<String>,
 ) -> Response {
     let authorize = http_reauthorize(state, headers);
     match host_id {
-        None => control_fenced(state, op, &device.id, authorize, fence, account).await,
+        None => {
+            control_fenced(
+                state,
+                op,
+                &device.id,
+                authorize,
+                fence,
+                account,
+                supervisor_id,
+            )
+            .await
+        }
         Some(host_id) => {
-            let fence =
-                match crate::agent_control::fence::SupervisorFence::from_wire(fence, account) {
+            let fence = match crate::agent_control::fence::SupervisorFence::from_wire_for(
+                fence,
+                account,
+                supervisor_id,
+            ) {
                     Ok(fence) => fence,
                     Err(refusal) => return fence_refusal(&refusal),
                 };
@@ -4965,6 +5013,7 @@ pub(crate) async fn http_decision_answer(
         &device,
         host_id,
         decision_answer_op(session_id, body),
+        None,
         None,
         None,
     )
@@ -8077,6 +8126,7 @@ mod tests {
                 observe_ms: None,
                 supervisor_fence: None,
                 supervisor_account: None,
+                supervisor_id: None,
             }))
         };
 
@@ -8270,6 +8320,7 @@ mod tests {
             Ok(Json(FenceBody {
                 account: "user-1".into(),
                 fence: 5,
+                supervisor_id: None,
             })),
         )
         .await;
@@ -8285,6 +8336,7 @@ mod tests {
                 observe_ms: None,
                 supervisor_fence: Some(4),
                 supervisor_account: Some("user-1".into()),
+                supervisor_id: None,
             })),
         )
         .await;
@@ -8310,10 +8362,65 @@ mod tests {
             Ok(Json(FenceBody {
                 account: "user-1".into(),
                 fence: 3,
+                supervisor_id: None,
             })),
         )
         .await;
         assert_eq!(lowered.status(), StatusCode::CONFLICT);
+
+        // Another bot's lease has its own fence sequence: its first fence is not stale
+        // against the default bot's maximum, and the answer names the bot.
+        let work = http_supervisor_fence(
+            State(Arc::clone(&state)),
+            headers.clone(),
+            Ok(Json(FenceBody {
+                account: "user-1".into(),
+                fence: 1,
+                supervisor_id: Some("work".into()),
+            })),
+        )
+        .await;
+        assert_eq!(work.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(work.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(
+            body,
+            serde_json::json!({ "account": "user-1", "fence": 1, "supervisorId": "work" })
+        );
+        assert_eq!(state.supervisor_fence.max_for("user-1").await, 5);
+        // A malformed bot id is refused before anything is typed.
+        let malformed = http_send(
+            State(Arc::clone(&state)),
+            headers.clone(),
+            AxumPath(session_id.to_string()),
+            Ok(Json(SendBody {
+                text: "echo hi".into(),
+                request_id: Some("paired-malformed".into()),
+                observe_ms: None,
+                supervisor_fence: Some(9),
+                supervisor_account: Some("user-1".into()),
+                supervisor_id: Some("../work".into()),
+            })),
+        )
+        .await;
+        assert_ne!(malformed.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(malformed.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(body["error"]["code"], "INVALID_REQUEST", "{body}");
+        assert_eq!(
+            backend
+                .write_attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
 
         let manual = http_send(
             State(Arc::clone(&state)),
@@ -8325,6 +8432,7 @@ mod tests {
                 observe_ms: None,
                 supervisor_fence: None,
                 supervisor_account: None,
+                supervisor_id: None,
             })),
         )
         .await;

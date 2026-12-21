@@ -429,6 +429,49 @@ async fn capability_absence_fails_closed() {
     cleanup(root, task).await;
 }
 
+/// D21: a host that does not advertise supervisorBotsV1 (every host before it) never receives a
+/// fence of a bot other than `default`: the send and the fence push are refused with
+/// SUPERVISOR_PEER_TOO_OLD before anything is sent.
+#[tokio::test]
+async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
+    let (root, service, host, task) = fixture(Router::new()).await;
+    let work = || crate::agent_control::fence::SupervisorFence::new("user-1", 2).for_bot("work");
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::AgentControl {
+                    op: crate::agent_control::AgentControlOp::Send {
+                        session_id: "s-1".into(),
+                        text: "hi".into(),
+                        request_id: Some("work-send".into()),
+                    },
+                    fence: Some(work()),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD);
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorFence {
+                    account: "user-1".into(),
+                    fence: 2,
+                    supervisor_id: Some("work".into()),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD);
+    cleanup(root, task).await;
+}
+
 /// A peer that does not advertise vaultRemoteLeaseV1 (an older build) is refused with the plan's
 /// stable code before any lease payload is sent: the fixture host lists no vault capability.
 #[tokio::test]
@@ -2077,28 +2120,57 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             text: "hi".into(),
             request_id: Some("fenced-id".into()),
         },
-        fence: Some(crate::agent_control::fence::SupervisorFence {
-            account: "user-1".into(),
-            fence: 7,
-        }),
+        fence: Some(crate::agent_control::fence::SupervisorFence::new("user-1", 7)),
     };
     let route = fenced.route().expect("fenced send route");
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
     assert_eq!(body["supervisorFence"], 7);
     assert_eq!(body["supervisorAccount"], "user-1");
     assert_eq!(body["requestId"], "fenced-id");
+    // The default bot's fence never names the bot, so an older host reads it unchanged.
+    assert!(body.get("supervisorId").is_none());
+    assert_eq!(route.bots_capability, None);
+
+    // Another bot's fence names it and needs a host that tells bots apart.
+    let work = Operation::AgentControl {
+        op: AgentControlOp::Send {
+            session_id: "s-1".into(),
+            text: "hi".into(),
+            request_id: Some("work-id".into()),
+        },
+        fence: Some(crate::agent_control::fence::SupervisorFence::new("user-1", 2).for_bot("work")),
+    };
+    let route = work.route().expect("work send route");
+    let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["supervisorId"], "work");
+    assert_eq!(body["supervisorFence"], 2);
+    assert_eq!(route.bots_capability, Some("supervisorBotsV1"));
 
     // A new holder's fence push rides POST supervisor/fence behind its own capability.
     let push = Operation::SupervisorFence {
         account: "user-1".into(),
         fence: 8,
+        supervisor_id: None,
     };
     let route = push.route().expect("fence push route");
     assert_eq!(route.capability, Some("supervisorFenceV1"));
+    assert_eq!(route.bots_capability, None);
     assert_eq!(route.segments, vec!["supervisor", "fence"]);
     assert_eq!(route.method, Method::POST);
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
     assert_eq!(body, serde_json::json!({ "account": "user-1", "fence": 8 }));
+    let push = Operation::SupervisorFence {
+        account: "user-1".into(),
+        fence: 3,
+        supervisor_id: Some("work".into()),
+    };
+    let route = push.route().expect("work fence push route");
+    assert_eq!(route.bots_capability, Some("supervisorBotsV1"));
+    let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "account": "user-1", "fence": 3, "supervisorId": "work" })
+    );
 
     let wait = Operation::AgentControl {
         op: AgentControlOp::Wait {
