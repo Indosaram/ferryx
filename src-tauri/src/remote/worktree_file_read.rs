@@ -308,7 +308,10 @@ pub fn read_in_root(
     // Refused before any filesystem access, so a path outside the root learns nothing about
     // what exists there. An absolute path may spell the root either way (e.g. macOS `/var`
     // and `/private/var`).
-    if !(candidate.starts_with(&lexical_root) || candidate.starts_with(&canonical_root)) {
+    let comparable_candidate = comparable(&candidate);
+    if !(comparable_candidate.starts_with(comparable(&lexical_root))
+        || comparable_candidate.starts_with(comparable(&canonical_root)))
+    {
         return Err(WorktreeFileReadError::OutsideWorktree);
     }
     let canonical = std::fs::canonicalize(&candidate).map_err(io_error)?;
