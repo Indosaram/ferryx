@@ -648,8 +648,6 @@ const ROUTE_LABEL: Record<CandidateEndpointType, string> = {
   tailscale: "Tailscale direct",
   relay: "Relay",
 };
-/** The key a shell overlay's history entry carries; the phone screens use their own key. */
-const OVERLAY_HISTORY_KEY = "ferryxOverlay";
 /** How long a tapped phone alert waits for its session before it is reported as gone. */
 const ALERT_TAP_TIMEOUT_MS = 10000;
 
