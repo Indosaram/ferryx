@@ -120,6 +120,8 @@ export type LocalRecoveryAdmissionResult =
   | { kind: "ready"; session: TerminalSession }
   | { kind: "blocked"; reason: LocalRecoveryBlockReason }
   | { kind: "exited" }
+  /** The session now carries its owner's current identity; the pane re-attaches under that binding. */
+  | { kind: "rebound" }
   | { kind: "cancelled" };
 /**
  * Map an owner's raw block code onto a block reason. A code this build does not know is still a

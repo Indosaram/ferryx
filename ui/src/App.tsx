@@ -3434,11 +3434,31 @@ function WorkspaceApp({
           });
         }).then((outcome) => {
           if (!outcome || !live || settled || !checkCurrent()) return;
-          if (outcome.blocked || outcome.staleTuple) {
+          if (outcome.staleTuple) {
+            // The proxy id hashes the exact host, machine, epoch and session, while its incarnation
+            // is minted again whenever the local daemon is replaced (an app update). A live proxy
+            // under the same id is therefore the same remote session: take its new incarnation.
+            return tauriApi.describeTerminal(captured.backendSessionId).then((details) => {
+              if (!live || settled || !checkCurrent()) return;
+              if (details?.sessionId !== captured.backendSessionId || !details.isPairedProxy ||
+                  !details.incarnation || details.incarnation === captured.incarnation) {
+                settle({ kind: "blocked", reason: "identity_conflict" });
+                return;
+              }
+              dispatchToWorkspace(captured.workspaceId, {
+                type: "REBIND_SESSION_BACKEND",
+                sessionId,
+                backendSessionId: captured.backendSessionId,
+                daemonEpoch: captured.daemonEpoch,
+                incarnation: details.incarnation,
+              });
+              settle({ kind: "rebound" });
+            });
+          }
+          if (outcome.blocked) {
             // A block carries the owner's own reason (a revoked pairing, a control conflict, a
-            // protocol rejection); a stale tuple is a genuine identity mismatch. Naming the real
-            // cause is the difference between an actionable message and "identity conflict" for
-            // every distinct failure.
+            // protocol rejection). Naming the real cause is the difference between an actionable
+            // message and "identity conflict" for every distinct failure.
             const reason = localRecoveryBlockReason(outcome.blockedCode);
             settle({ kind: "blocked", reason });
           } else if (outcome.affirmativeExit) {
@@ -3517,6 +3537,7 @@ function WorkspaceApp({
           case "pending":
             return;
           case "ready":
+          case "rebound":
           case "exited":
             settled = true;
             resolve();
