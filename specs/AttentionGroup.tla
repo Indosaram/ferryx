@@ -1,57 +1,55 @@
 ---- MODULE AttentionGroup ----
 (*
- * Ferryx formal model of one session's attention group over time: the daemon's judgment and the
- * UI's fusion of that judgment with local terminal evidence.
+ * One session's attention group over time: the daemon's judgment, the panel feed that carries
+ * it, and the desktop's fusion of it with local terminal evidence.
  *
  * Mirrors:
- *   - crates/ferryx-hub/src/supervisor/panel_contract.rs
- *       attention_group           -> GroupOf
- *       effective_attention_group -> EffectiveOf
- *   - ui/src/lib/attentionGroup.ts
- *       attentionBySessionIdOf + withAttention + groupOf -> ShownOf
- *   - ui/src/lib/activity.ts
- *       summarizeActivities (stale paired sessions)     -> SumWorking / SumWaiting
+ *   crates/ferryx-hub/src/supervisor/panel_contract.rs
+ *     attention_group -> GroupOf, effective_attention_group -> EffectiveOf
+ *   src-tauri/src/agent_control/events.rs AgentEventBus::attention_record
+ *     a frame's content and its observedAt stamp are read under one lock -> Publish
+ *   ui/src/lib/sessionStatusStore.ts
+ *     apply (a frame no newer than the held one is dropped) -> Deliver
+ *     derive (expired lease demotes working/needsYou; an optimistic ack shows seen) -> DeriveOf
+ *   ui/src/state/workspaceStore.ts attentionBySessionIdFor, ui/src/lib/attentionGroup.ts
+ *     withAttention + groupOf -> ShownOf
+ *   ui/src/lib/activity.ts summarizeActivities -> SumOf
  *
- * Abstractions (the trace producers map real values onto them):
- *   - Timestamps: `compl` is "none" (no completedAtMs), "unseen" (completedAtMs with no
- *     lastSeenAtMs or after it) or "seen". `lease` is whether the snapshot's lease is live at the
- *     moment the UI judges it; a paired session has no lease on this machine, so it is always live.
- *   - Episodes: a new completion or a new prompt opens a new, unread episode (the daemon's read
- *     store, src-tauri/src/remote/agent_control_service.rs `read_for`).
- *   - Snapshots reach the UI in order (one feed). A snapshot can lag behind the daemon and behind
- *     local evidence, which updates at once: that lag is the "older snapshot arriving late".
- *   - Local evidence carries no completedAtMs/lastSeenAtMs, no failure and no outcome `error`.
- *     Failure display is not modelled.
- *
- * Decision: an open demand under supervisor ownership has the group `seen` (the hub handles it)
- * and the effective group `needsYou` (demands wake). SupervisorOwnedNeverNeedsYou constrains
- * the group, DemandWakes the effective group; the supervisor taking a session over is an allowed
- * way out of needsYou besides read, answer and a new episode.
+ * Abstractions:
+ *   - Time is an episode counter. `lastSeenEp` is the episode current when the daemon last
+ *     recorded a read; a local attention entry's `sinceEp` the episode current when it began
+ *     (`episodeAtMs`). A read covers the entry when lastSeenEp >= sinceEp.
+ *   - `compl` abstracts completedAtMs against lastSeenAtMs: none, unseen or seen.
+ *   - `lease` is none (null: never expires), live or expired at the moment the UI judges it.
+ *     A paired session's lease never counts here, so it is always none.
+ *   - The store also drops frames of an acknowledged episode once its optimistic ack is gone;
+ *     those frames derive seen anyway, so the filter is not modelled.
+ *   - Failure display and local completion timestamps are not modelled.
  *)
-EXTENDS Naturals
+EXTENDS Naturals, FiniteSets
 
-CONSTANT MaxEpisode
+CONSTANTS MaxEpisode, MaxStamp
 
 VARIABLES
-    truth,  \* the daemon's current facts for the session
-    snap,   \* the snapshot the UI currently holds
-    local,  \* the pane's local activity entry
-    env,    \* host kind, paired-host reachability, whether a local pane exists
-    ghost   \* uiReadEp: the newest episode the UI received a read snapshot for
+    truth,     \* the daemon's current facts
+    clock,     \* the newest observedAt the daemon handed out
+    inflight,  \* frames published and not yet delivered, in any order
+    snap,      \* the frame the UI holds
+    local,     \* the pane's local activity entry
+    acked,     \* episodes acknowledged on this device (sessionStatusStore dismissed acks)
+    env,       \* host kind, reachability, pane
+    ghost      \* uiReadEp: newest episode whose read the UI received
 
-vars == <<truth, snap, local, env, ghost>>
+vars == <<truth, clock, inflight, snap, local, acked, env, ghost>>
 
 Groups == {"needsYou", "unread", "working", "seen"}
-Demands == {"none", "question"}
-Activities == {"working", "stopped"}
-Ownerships == {"owner", "supervisor"}
 Episodes == 1..MaxEpisode
 Compls == {"none", "unseen", "seen"}
+Leases == {"none", "live", "expired"}
 
 ----------------------------------------------------------------------------
-\* Pure judgments, shared with AttentionGroupTrace through INSTANCE.
+\* Pure judgments, reused by AttentionGroupTrace through INSTANCE.
 
-\* attention_group(axes)
 GroupOf(ax) ==
     IF ax.ownership = "supervisor"
     THEN IF ax.activity = "working" THEN "working" ELSE "seen"
@@ -61,52 +59,60 @@ GroupOf(ax) ==
     ELSE IF ax.completion = "reported" /\ ax.read = "unread" THEN "unread"
     ELSE "seen"
 
-\* effective_attention_group(axes, settled_for_episode, snoozed_active)
 EffectiveOf(ax, settled, snoozed) ==
     IF ax.demand # "none" THEN "needsYou"
     ELSE IF GroupOf(ax) = "unread" /\ (settled \/ snoozed) THEN "seen"
     ELSE GroupOf(ax)
 
-\* Local screen/title evidence of live work the owner has not looked at.
+\* sessionStatusStore derive: the group, read flag and completion the store hands on.
+DeriveOf(s, isAcked) ==
+    LET eff == IF s.lease = "expired" /\ s.group \in {"working", "needsYou"} THEN "seen" ELSE s.group
+        ack == isAcked /\ eff # "working"
+        g == IF ack THEN "seen" ELSE eff
+    IN  IF g = s.group /\ ~(ack /\ s.compl = "unseen") THEN s
+        ELSE [s EXCEPT !.group = g,
+                       !.read = IF ack \/ g = "seen" THEN TRUE ELSE @,
+                       !.compl = IF ack /\ @ = "unseen" THEN "seen" ELSE @]
+
 LiveLocal(l) ==
     /\ l.present
     /\ l.source = "screen"
     /\ l.state \in {"working", "waiting"}
     /\ l.seen # "yes"
 
-\* The snapshot's read is for the same episode the local entry names.
-EpisodeMatchedRead(s, l) ==
+\* attentionGroup.ts episodeMatchedRead.
+MatchedRead(s, l, covers) ==
     /\ s.present
     /\ s.read
-    /\ s.ep # 0
     /\ l.present
-    /\ s.ep = l.ep
+    /\ \/ (s.ep # 0 /\ s.ep = l.ep)
+       \/ (l.ep = 0 /\ l.state = "waiting" /\ covers)
 
-\* groupOf(withAttention(local, attentionBySessionIdOf(snapshot))) at one instant.
-ShownOf(s, l) ==
+\* groupOf(withAttention(local, derived frame)) at one instant.
+ShownOf(s, l, covers) ==
     LET srcState == IF l.present THEN l.state ELSE "none"
         srcSeen == l.present /\ l.seen = "yes"
         hasLocal == l.present /\ (l.source = "screen" \/ l.seen # "undef")
-        matched == EpisodeMatchedRead(s, l)
-        daemonAck == s.present /\ ~hasLocal /\ srcState # "working" /\ s.read
+        matched == MatchedRead(s, l, covers)
+        daemonAck == s.present /\ ~hasLocal /\ srcState # "working" /\ (s.group = "seen" \/ s.read)
+        leaseLive == s.lease # "expired"
         fallback ==
             CASE srcState = "working" -> "working"
               [] srcState = "waiting" -> IF srcSeen THEN "seen" ELSE "needsYou"
               [] srcState = "done" -> IF srcSeen THEN "seen" ELSE "unread"
               [] OTHER -> "seen"
     IN  IF s.present /\ s.group \in {"needsYou", "unread"} THEN s.group
-        ELSE IF s.present /\ s.group = "working" /\ s.lease THEN "working"
-        ELSE IF s.present
-        THEN IF s.group = "seen" /\ LiveLocal(l) /\ ~matched
+        ELSE IF s.present /\ s.group = "working" /\ leaseLive THEN "working"
+        ELSE IF s.present /\ s.group = "seen" /\ LiveLocal(l) /\ ~matched
              THEN IF srcState = "working" THEN "working" ELSE "needsYou"
-             ELSE IF s.group = "seen" /\ (daemonAck \/ matched) THEN "seen"
+        ELSE IF s.present
+        THEN IF s.group = "seen" /\ (srcSeen \/ daemonAck \/ matched) THEN "seen"
              ELSE IF s.compl # "none"
              THEN IF s.compl = "unseen" THEN "unread" ELSE "seen"
              ELSE IF s.group = "seen" THEN "seen"
              ELSE fallback
         ELSE fallback
 
-\* summarizeActivities over the one session: a stale paired session's live group counts nowhere.
 SumOf(shown, stale, group) ==
     IF shown = group /\ ~(stale /\ shown \in {"working", "needsYou"}) THEN 1 ELSE 0
 
@@ -117,200 +123,216 @@ Axes(t) ==
      read |-> t.read, ownership |-> t.ownership]
 
 Group == GroupOf(Axes(truth))
-Effective == EffectiveOf(Axes(truth), truth.settled, truth.snoozed)
+Effective == EffectiveOf(Axes(truth), FALSE, FALSE)
 
-SnapOf(t) ==
-    [present |-> TRUE, group |-> GroupOf(Axes(t)), read |-> t.read = "read", ep |-> t.ep,
-     compl |-> t.compl, lease |-> IF env.host = "paired" THEN TRUE ELSE t.lease]
+FrameOf(t, stamp) ==
+    [present |-> TRUE, stamp |-> stamp, group |-> GroupOf(Axes(t)), read |-> t.read = "read",
+     ep |-> t.ep, compl |-> t.compl, lastSeenEp |-> t.lastSeenEp,
+     lease |-> IF env.host = "paired" THEN "none" ELSE t.lease]
 
-NoSnap == [present |-> FALSE, group |-> "seen", read |-> FALSE, ep |-> 0, compl |-> "none", lease |-> FALSE]
-NoLocal == [present |-> FALSE, source |-> "agent", state |-> "done", seen |-> "undef", ep |-> 0]
+NoFrame == [present |-> FALSE, stamp |-> 0, group |-> "seen", read |-> FALSE, ep |-> 0,
+            compl |-> "none", lastSeenEp |-> 0, lease |-> "none"]
+NoLocal == [present |-> FALSE, source |-> "agent", state |-> "done", seen |-> "undef", ep |-> 0,
+            sinceEp |-> 0]
 
-Shown == ShownOf(snap, local)
+Derived == IF snap.present THEN DeriveOf(snap, snap.ep \in acked) ELSE snap
+Covers == Derived.lastSeenEp >= local.sinceEp /\ local.sinceEp > 0
+Shown == ShownOf(Derived, local, Covers)
 StaleAttention == env.stale /\ snap.present
 SumWorking == SumOf(Shown, StaleAttention, "working")
 SumWaiting == SumOf(Shown, StaleAttention, "needsYou")
 
 TypeOK ==
-    /\ truth \in [demand: Demands, activity: Activities, completion: {"reported", "none"},
-                  read: {"read", "unread"}, ownership: Ownerships, ep: Episodes, compl: Compls,
-                  lease: BOOLEAN, settled: BOOLEAN, snoozed: BOOLEAN]
-    /\ snap \in [present: BOOLEAN, group: Groups, read: BOOLEAN, ep: 0..MaxEpisode, compl: Compls,
-                 lease: BOOLEAN]
-    /\ local \in [present: BOOLEAN, source: {"agent", "screen"}, state: {"working", "waiting", "done"},
-                  seen: {"undef", "no", "yes"}, ep: 0..MaxEpisode]
-    /\ env \in [host: {"local", "paired"}, stale: BOOLEAN, pane: BOOLEAN]
-    /\ ghost \in [uiReadEp: 0..MaxEpisode]
+    /\ truth.ep \in Episodes
+    /\ truth.lease \in Leases
+    /\ truth.compl \in Compls
+    /\ clock \in 0..MaxStamp
+    /\ \A f \in inflight : f.stamp \in 1..MaxStamp
+    /\ snap.group \in Groups
+    /\ acked \subseteq Episodes
+    /\ ghost.uiReadEp \in 0..MaxEpisode
 
 Init ==
     /\ truth = [demand |-> "none", activity |-> "stopped", completion |-> "none", read |-> "read",
-                ownership |-> "owner", ep |-> 1, compl |-> "none", lease |-> FALSE,
-                settled |-> FALSE, snoozed |-> FALSE]
-    /\ snap = NoSnap
+                ownership |-> "owner", ep |-> 1, compl |-> "none", lastSeenEp |-> 0,
+                lease |-> "none"]
+    /\ clock = 0
+    /\ inflight = {}
+    /\ snap = NoFrame
     /\ local = NoLocal
+    /\ acked = {}
     /\ env \in [host: {"local", "paired"}, stale: {FALSE}, pane: BOOLEAN]
     /\ ghost = [uiReadEp |-> 0]
 
-\* The pane's activity entry follows the agent at once; its producer may or may not know the episode.
-SetLocal(state, seens, ep) ==
+\* The pane follows the agent at once; a new attention state starts a local episode.
+\* ("screen", "undef") and ("screen", "no") behave identically in every operator.
+SetLocal(state, seens) ==
     IF env.pane
-    THEN \E src \in {"agent", "screen"}, sn \in seens, le \in {0, ep} :
-            local' = [present |-> TRUE, source |-> src, state |-> state, seen |-> sn, ep |-> le]
+    THEN \E pair \in ({"screen"} \X {"no"}) \cup ({"agent"} \X seens) :
+            local' = [present |-> TRUE, source |-> pair[1], state |-> state, seen |-> pair[2], ep |-> 0,
+                      sinceEp |-> IF state \in {"waiting", "done"}
+                                  THEN (IF local.present /\ local.state = state THEN local.sinceEp
+                                        ELSE truth'.ep)
+                                  ELSE 0]
     ELSE UNCHANGED local
 
-\* An agent report: a turn runs (or a running turn renews its lease).
+LiveLease == IF env.host = "paired" THEN "none" ELSE "live"
+
+\* A turn runs or renews its lease; a reported completion stays until the next episode.
 AgentWorks ==
     /\ truth.demand = "none"
-    /\ ~(truth.activity = "working" /\ truth.lease)
-    /\ truth' = [truth EXCEPT !.activity = "working", !.completion = "none", !.lease = TRUE]
-    /\ SetLocal("working", {"undef", "no"}, truth.ep)
-    /\ UNCHANGED <<snap, env, ghost>>
+    /\ ~(truth.activity = "working" /\ (truth.lease = "live" \/ env.host = "paired"))
+    /\ truth' = [truth EXCEPT !.activity = "working", !.lease = LiveLease]
+    /\ SetLocal("working", {"undef", "no"})
+    /\ UNCHANGED <<clock, inflight, snap, acked, env, ghost>>
 
-\* An agent report: the turn stopped without reporting a completion.
 AgentIdles ==
     /\ truth.activity = "working"
-    /\ truth' = [truth EXCEPT !.activity = "stopped", !.lease = FALSE]
-    /\ UNCHANGED <<snap, local, env, ghost>>
+    /\ truth' = [truth EXCEPT !.activity = "stopped", !.lease = "none"]
+    /\ UNCHANGED <<clock, inflight, snap, local, acked, env, ghost>>
 
-\* A new episode: the turn completed.
 AgentCompletes ==
     /\ truth.ep < MaxEpisode
     /\ truth.demand = "none"
-    /\ LET nt == [truth EXCEPT !.ep = @ + 1, !.activity = "stopped", !.completion = "reported",
-                               !.read = "unread", !.compl = "unseen", !.lease = FALSE,
-                               !.settled = FALSE, !.snoozed = FALSE]
-       IN /\ truth' = nt
-          /\ SetLocal("done", {"undef", "no", "yes"}, nt.ep)
-    /\ UNCHANGED <<snap, env, ghost>>
+    /\ truth' = [truth EXCEPT !.ep = @ + 1, !.activity = "stopped", !.completion = "reported",
+                              !.read = "unread", !.compl = "unseen", !.lease = "none"]
+    /\ SetLocal("done", {"undef", "no"})
+    /\ ghost' = [uiReadEp |-> 0]
+    /\ UNCHANGED <<clock, inflight, snap, acked, env>>
 
-\* A new episode: the agent asks the owner.
 AgentAsks ==
     /\ truth.ep < MaxEpisode
     /\ truth.demand = "none"
-    /\ LET nt == [truth EXCEPT !.ep = @ + 1, !.demand = "question", !.activity = "stopped",
-                               !.read = "unread", !.lease = FALSE, !.settled = FALSE,
-                               !.snoozed = FALSE]
-       IN /\ truth' = nt
-          /\ SetLocal("waiting", {"undef", "no"}, nt.ep)
-    /\ UNCHANGED <<snap, env, ghost>>
+    /\ truth' = [truth EXCEPT !.ep = @ + 1, !.demand = "question", !.activity = "stopped",
+                              !.read = "unread", !.lease = LiveLease]
+    /\ SetLocal("waiting", {"undef", "no"})
+    /\ ghost' = [uiReadEp |-> 0]
+    /\ UNCHANGED <<clock, inflight, snap, acked, env>>
 
-\* The owner reads the episode (tab activation and the daemon's read store).
-UserReads ==
-    /\ truth.read = "unread"
-    /\ truth' = [truth EXCEPT !.read = "read", !.compl = IF @ = "unseen" THEN "seen" ELSE @]
+ReadTruth(t) == [t EXCEPT !.read = "read", !.lastSeenEp = t.ep,
+                          !.compl = IF @ = "unseen" THEN "seen" ELSE @]
+
+\* The owner opens the tab on this device: the pane is seen, the store acks the episode the UI
+\* shows, and the daemon records the read only when that is still its current episode.
+UserReadsHere ==
+    /\ snap.present
+    /\ acked' = acked \cup {snap.ep}
     /\ local' = IF local.present THEN [local EXCEPT !.seen = "yes"] ELSE local
-    /\ UNCHANGED <<snap, env, ghost>>
+    /\ truth' = IF snap.ep = truth.ep THEN ReadTruth(truth) ELSE truth
+    /\ UNCHANGED <<clock, inflight, snap, env, ghost>>
 
-\* The owner answers the demand; the agent resumes.
+\* The owner reads the episode on another device.
+UserReadsElsewhere ==
+    /\ truth.read = "unread"
+    /\ truth' = ReadTruth(truth)
+    /\ UNCHANGED <<clock, inflight, snap, local, acked, env, ghost>>
+
 UserAnswers ==
     /\ truth.demand # "none"
-    /\ truth' = [truth EXCEPT !.demand = "none", !.activity = "working", !.completion = "none",
-                              !.lease = TRUE]
-    /\ SetLocal("working", {"undef", "no"}, truth.ep)
-    /\ UNCHANGED <<snap, env, ghost>>
+    /\ truth' = [truth EXCEPT !.demand = "none", !.activity = "working", !.lease = LiveLease]
+    /\ SetLocal("working", {"undef", "no"})
+    /\ UNCHANGED <<clock, inflight, snap, acked, env, ghost>>
 
-Settle ==
-    /\ ~truth.settled
-    /\ truth' = [truth EXCEPT !.settled = TRUE]
-    /\ UNCHANGED <<snap, local, env, ghost>>
+Ownership ==
+    /\ truth' = [truth EXCEPT !.ownership = IF @ = "owner" THEN "supervisor" ELSE "owner"]
+    /\ UNCHANGED <<clock, inflight, snap, local, acked, env, ghost>>
 
-ToggleSnooze ==
-    /\ truth' = [truth EXCEPT !.snoozed = ~@]
-    /\ UNCHANGED <<snap, local, env, ghost>>
-
-SupervisorTakes ==
-    /\ truth.ownership = "owner"
-    /\ truth' = [truth EXCEPT !.ownership = "supervisor"]
-    /\ UNCHANGED <<snap, local, env, ghost>>
-
-SupervisorReleases ==
-    /\ truth.ownership = "supervisor"
-    /\ truth' = [truth EXCEPT !.ownership = "owner"]
-    /\ UNCHANGED <<snap, local, env, ghost>>
-
-\* Time passes the daemon's lease; every snapshot carries a lease no later than the daemon's.
+\* Time passes a lease the daemon holds; the frames already out carry their own deadline.
 LeaseExpires ==
     /\ env.host = "local"
-    /\ truth.lease
-    /\ truth' = [truth EXCEPT !.lease = FALSE]
-    /\ snap' = [snap EXCEPT !.lease = FALSE]
-    /\ UNCHANGED <<local, env, ghost>>
+    /\ truth.lease = "live"
+    /\ truth' = [truth EXCEPT !.lease = "expired"]
+    /\ UNCHANGED <<clock, inflight, snap, local, acked, env, ghost>>
 
-\* Time passes an older snapshot's lease while the daemon has renewed its own.
-SnapLeaseExpires ==
-    /\ env.host = "local"
-    /\ snap.present
-    /\ snap.lease
-    /\ snap' = [snap EXCEPT !.lease = FALSE]
-    /\ UNCHANGED <<truth, local, env, ghost>>
+\* Time passes the held frame's lease.
+FrameLeaseExpires ==
+    /\ snap.lease = "live"
+    /\ snap' = [snap EXCEPT !.lease = "expired"]
+    /\ UNCHANGED <<truth, clock, inflight, local, acked, env, ghost>>
 
-Deliver(s) ==
-    /\ snap' = s
-    /\ ghost' = [uiReadEp |-> IF s.read THEN s.ep ELSE ghost.uiReadEp]
-
-\* The daemon's current judgment reaches the UI.
+\* A reader takes the content and its stamp in one step (attention_record).
 Publish ==
     /\ ~env.stale
-    /\ SnapOf(truth) # snap
-    /\ Deliver(SnapOf(truth))
-    /\ UNCHANGED <<truth, local, env>>
+    /\ clock < MaxStamp
+    /\ Cardinality(inflight) < 2
+    /\ clock' = clock + 1
+    /\ inflight' = inflight \cup {FrameOf(truth, clock + 1)}
+    /\ UNCHANGED <<truth, snap, local, acked, env, ghost>>
+
+\* Any published frame may arrive, late ones included; the store keeps only a newer stamp.
+Deliver ==
+    \E f \in inflight :
+        /\ inflight' = inflight \ {f}
+        /\ IF f.stamp > snap.stamp
+           THEN /\ snap' = f
+                /\ ghost' = [uiReadEp |-> IF f.read THEN f.ep ELSE ghost.uiReadEp]
+           ELSE UNCHANGED <<snap, ghost>>
+        /\ UNCHANGED <<truth, clock, local, acked, env>>
 
 HostLoss ==
     /\ env.host = "paired"
     /\ ~env.stale
     /\ env' = [env EXCEPT !.stale = TRUE]
-    /\ UNCHANGED <<truth, snap, local, ghost>>
+    /\ UNCHANGED <<truth, clock, inflight, snap, local, acked, ghost>>
 
 HostReconnect ==
     /\ env.stale
     /\ env' = [env EXCEPT !.stale = FALSE]
-    /\ Deliver(SnapOf(truth))
-    /\ UNCHANGED <<truth, local>>
+    /\ UNCHANGED <<truth, clock, inflight, snap, local, acked, ghost>>
 
 Next ==
-    \/ AgentWorks
-    \/ AgentIdles
-    \/ AgentCompletes
-    \/ AgentAsks
-    \/ UserReads
-    \/ UserAnswers
-    \/ Settle
-    \/ ToggleSnooze
-    \/ SupervisorTakes
-    \/ SupervisorReleases
-    \/ LeaseExpires
-    \/ SnapLeaseExpires
-    \/ Publish
-    \/ HostLoss
-    \/ HostReconnect
+    \/ AgentWorks \/ AgentIdles \/ AgentCompletes \/ AgentAsks
+    \/ UserReadsHere \/ UserReadsElsewhere \/ UserAnswers \/ Ownership
+    \/ LeaseExpires \/ FrameLeaseExpires
+    \/ Publish \/ Deliver \/ HostLoss \/ HostReconnect
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Publish) /\ WF_vars(HostReconnect)
+\* The feed is fair while it is up; a lost host may never come back.
+Spec == Init /\ [][Next]_vars /\ WF_vars(Publish) /\ WF_vars(Deliver)
 
 ----------------------------------------------------------------------------
 \* Safety
 
-\* Once the UI holds a read for the current episode, it never shows it unread again.
-NoResurrectedSeen == ghost.uiReadEp = truth.ep => Shown # "unread"
+\* Plan form: once the current episode is read, it is never shown unread until a new episode,
+\* for a read made here (the ack covers the delay) or one the UI has received.
+NoResurrectedSeen ==
+    (truth.read = "read" /\ (truth.ep \in acked \/ ghost.uiReadEp = truth.ep)) => Shown # "unread"
 
-\* A stale paired session never counts as working or needsYou in the summary.
 StaleNeverLive == StaleAttention => SumWorking = 0 /\ SumWaiting = 0
 
-\* An expired working lease alone never draws working; only local working evidence can.
+\* An expired lease alone never draws working; only fresh local working evidence can.
 ExpiredLeaseNotWorking ==
-    (snap.present /\ snap.group = "working" /\ ~snap.lease /\ Shown = "working")
+    (snap.present /\ snap.lease = "expired" /\ Shown = "working")
         => (local.present /\ local.state = "working")
 
-\* A seen snapshot of an older episode never hides live local working or waiting.
+\* Fresh local working is drawn working over any frame that asks nothing of the owner (a stale
+\* failure included), and a seen older frame never hides live local waiting.
 LocalWorkBeatsOldSeen ==
-    (snap.present /\ snap.group = "seen" /\ LiveLocal(local) /\ ~EpisodeMatchedRead(snap, local))
-        => Shown \in {"working", "needsYou"}
+    /\ (LiveLocal(local) /\ local.state = "working" /\ Derived.group \notin {"needsYou", "unread"})
+        => Shown = "working"
+    /\ (snap.present /\ Derived.group = "seen" /\ LiveLocal(local)
+        /\ ~MatchedRead(Derived, local, Covers)) => Shown \in {"working", "needsYou"}
 
 SupervisorOwnedNeverNeedsYou == truth.ownership = "supervisor" => Group \in {"working", "seen"}
 
-\* A demand is needsYou in the effective group whatever the triage.
-DemandWakes == truth.demand # "none" => Effective = "needsYou"
+DemandWakes ==
+    \A settled, snoozed \in BOOLEAN :
+        truth.demand # "none" => EffectiveOf(Axes(truth), settled, snoozed) = "needsYou"
 
-\* needsYou is left only by a read, an answer, a new episode or the supervisor taking over.
+\* Triage hides only an unread completion, and only while settled or snoozed.
+TriageHidesOnlyUnread ==
+    \A settled, snoozed \in BOOLEAN :
+        truth.demand = "none" =>
+            EffectiveOf(Axes(truth), settled, snoozed) =
+                IF Group = "unread" /\ (settled \/ snoozed) THEN "seen" ELSE Group
+
+\* A running turn of an owner's session is working whatever its last completion.
+RunningTurnIsWorking ==
+    (truth.activity = "working" /\ truth.ownership # "supervisor" /\ truth.demand = "none")
+        => Group = "working"
+
+\* The store never replaces its frame with an older one.
+NoStaleFrameAccepted == [][snap'.stamp >= snap.stamp]_vars
+
 NeedsYouLeavesOnlyByResolution ==
     [][(Group = "needsYou" /\ GroupOf(Axes(truth')) # "needsYou")
         => \/ truth'.read = "read"
@@ -318,12 +340,12 @@ NeedsYouLeavesOnlyByResolution ==
            \/ truth'.ep # truth.ep
            \/ truth'.ownership = "supervisor"]_vars
 
-\* Once the shown episode is read, answered or superseded, the UI eventually stops drawing it
-\* as needsYou.
+\* Liveness on what the owner sees: a needsYou session whose question was read, answered or
+\* superseded stops being drawn needsYou, unless its host is unreachable or its stamps ran out.
+Resolved == truth.read = "read" \/ truth.demand = "none"
 NeedsYouEventuallyLeaves ==
     \A e \in Episodes :
-        (snap.present /\ snap.group = "needsYou" /\ snap.ep = e
-            /\ (truth.ep # e \/ truth.read = "read" \/ truth.demand = "none"))
-        ~> (snap.group # "needsYou" \/ snap.ep # e)
+        (Shown = "needsYou" /\ truth.ep = e /\ Resolved)
+            ~> (Shown # "needsYou" \/ truth.ep # e \/ env.stale \/ clock = MaxStamp)
 
 ====

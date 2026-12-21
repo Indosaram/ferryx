@@ -1230,7 +1230,7 @@ function createMemo<R>(): (deps: readonly unknown[], compute: () => R) => R {
   };
 }
 
-function attentionBySessionIdFor(
+export function attentionBySessionIdFor(
   sessionStatus: SessionStatusSnapshot,
   registeredProjects: readonly RegisteredProject[],
 ): AttentionBySessionId {

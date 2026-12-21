@@ -904,7 +904,8 @@ describe("App unified attention E2E", () => {
     // 4. Prompt resolved -> completion (unread + completedAtMs + episodeId) -> Sidebar shows "done",
     // Inbox renders card, all 3 badges match, and 2s banner grace is respected via fake timers.
     native.dispatchNotification.mockClear();
-    const completedAt = Date.now();
+    // The daemon stamps every read uniquely; the completion is read after the prompt frame.
+    const completedAt = promptSession.updatedAtMs + 1;
     const doneSession = makeFleetSession({
       ...promptSession,
       state: "idle",
@@ -983,7 +984,8 @@ describe("App unified attention E2E", () => {
         screenRevision: "rev-2",
       },
       episodeId: "ep-repeat-1",
-      updatedAtMs: Date.now(),
+      // Newer than the stale completion frame re-emitted at this same instant above.
+      updatedAtMs: Date.now() + 1,
       leaseExpiresAtMs: Date.now() + 60_000,
       attention: {
         axes: { demand: "question", activity: "stopped", completion: "none", read: "unread", ownership: "owner" },
@@ -1013,7 +1015,7 @@ describe("App unified attention E2E", () => {
 
     // Repeated same promptId cannot resurrect.
     act(() => {
-      emitPanel({ type: "panel.session", session: { ...repeatPromptSession, updatedAtMs: Date.now() } });
+      emitPanel({ type: "panel.session", session: { ...repeatPromptSession, updatedAtMs: Date.now() + 2 } });
       emitPanel({ type: "panel.decision", sessionRef: "local:backend-1", decision: { ...repeatEscalation, createdAtMs: Date.now() } });
     });
     await flushMicrotasks(4);
@@ -1034,7 +1036,7 @@ describe("App unified attention E2E", () => {
         screenRevision: "rev-3",
       },
       episodeId: "ep-fresh-1",
-      updatedAtMs: Date.now() + 1,
+      updatedAtMs: Date.now() + 3,
       leaseExpiresAtMs: Date.now() + 60_000,
     });
     const freshEscalation = makeEscalation({
