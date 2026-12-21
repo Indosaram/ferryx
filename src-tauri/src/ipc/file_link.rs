@@ -650,9 +650,510 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Operating system perspective used when normalizing cross-platform WSL/Windows paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOs {
+    Windows,
+    Linux,
+    MacOs,
+}
+
+impl HostOs {
+    /// Returns the host OS this binary was compiled for.
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+fn is_valid_wsl_distro(distro: &str) -> bool {
+    !distro.is_empty()
+        && distro != "."
+        && distro != ".."
+        && distro
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn split_and_validate_segments(rest: &str) -> Result<Vec<&str>, IpcError> {
+    let mut segments = Vec::new();
+    for seg in rest.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == ".." {
+            return Err(invalid_argument(
+                "path traversal ('..') is not allowed in normalized path",
+            ));
+        }
+        if seg != "." {
+            segments.push(seg);
+        }
+    }
+    Ok(segments)
+}
+
+fn strip_wsl_unc_prefix(token: &str) -> Option<&str> {
+    let lower = token.to_ascii_lowercase();
+    for prefix in [
+        "\\\\wsl.localhost\\",
+        "//wsl.localhost/",
+        "\\\\wsl$\\",
+        "//wsl$/",
+    ] {
+        if lower.starts_with(prefix) {
+            return Some(&token[prefix.len()..]);
+        }
+    }
+    None
+}
+
+/// Normalizes Windows drive paths, slash-prefixed `/C:/...` paths, and WSL UNC
+/// paths (`\\wsl.localhost\<distro>\...`, `\\wsl$\<distro>\...`) for `host_os`.
+///
+/// Rejects empty or invalid WSL distro names, `..` path-traversal segments, NUL
+/// bytes, and remote specs recognized by [`reject_remote_path_spec`].
+pub fn normalize_wsl_and_windows_path(raw: &str, host_os: HostOs) -> Result<String, IpcError> {
+    let token = sanitize_path_token(raw)?;
+    reject_remote_path_spec(token)?;
+
+    // 1. WSL UNC paths: \\wsl.localhost\<distro>\... or \\wsl$\<distro>\...
+    if let Some(after_prefix) = strip_wsl_unc_prefix(token) {
+        let sep_idx = after_prefix.find(['\\', '/']);
+        let (distro, rest) = match sep_idx {
+            Some(idx) => (&after_prefix[..idx], &after_prefix[idx + 1..]),
+            None => (after_prefix, ""),
+        };
+        if !is_valid_wsl_distro(distro) {
+            return Err(invalid_argument(format!(
+                "invalid WSL distro name '{distro}'"
+            )));
+        }
+        let segments = split_and_validate_segments(rest)?;
+        return Ok(match host_os {
+            HostOs::Windows => {
+                if segments.is_empty() {
+                    format!(r"\\wsl.localhost\{distro}")
+                } else {
+                    format!(r"\\wsl.localhost\{distro}\{}", segments.join(r"\"))
+                }
+            }
+            HostOs::Linux | HostOs::MacOs => {
+                if segments.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", segments.join("/"))
+                }
+            }
+        });
+    }
+
+    // 2. Slash-prefixed Windows drive path: /C:/Users/... or /c:\Users\...
+    let bytes = token.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        let drive = bytes[1] as char;
+        let segments = split_and_validate_segments(&token[4..])?;
+        return Ok(format_drive_path(drive, &segments, host_os));
+    }
+
+    // 3. Plain Windows drive path: C:\Users\... or C:/Users/...
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let drive = bytes[0] as char;
+        let segments = split_and_validate_segments(&token[3..])?;
+        return Ok(format_drive_path(drive, &segments, host_os));
+    }
+
+    // 4. WSL /mnt/<drive>/... path
+    if let Some(rest) = token.strip_prefix("/mnt/") {
+        let rest_bytes = rest.as_bytes();
+        if rest_bytes.len() >= 2
+            && rest_bytes[0].is_ascii_alphabetic()
+            && rest_bytes[1] == b'/'
+        {
+            let drive = rest_bytes[0] as char;
+            let segments = split_and_validate_segments(&rest[2..])?;
+            return Ok(match host_os {
+                HostOs::Windows => format_drive_path(drive, &segments, HostOs::Windows),
+                HostOs::Linux | HostOs::MacOs => {
+                    if segments.is_empty() {
+                        format!("/mnt/{}", drive.to_ascii_lowercase())
+                    } else {
+                        format!(
+                            "/mnt/{}/{}",
+                            drive.to_ascii_lowercase(),
+                            segments.join("/")
+                        )
+                    }
+                }
+            });
+        }
+    }
+
+    // 5. General path: validate against traversal segments while preserving leading slash.
+    if token.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(invalid_argument(
+            "path traversal ('..') is not allowed in normalized path",
+        ));
+    }
+    Ok(token.to_string())
+}
+
+fn format_drive_path(drive: char, segments: &[&str], host_os: HostOs) -> String {
+    match host_os {
+        HostOs::Windows => {
+            if segments.is_empty() {
+                format!("{}:\\", drive.to_ascii_uppercase())
+            } else {
+                format!("{}:\\{}", drive.to_ascii_uppercase(), segments.join(r"\"))
+            }
+        }
+        HostOs::Linux | HostOs::MacOs => {
+            if segments.is_empty() {
+                format!("/mnt/{}", drive.to_ascii_lowercase())
+            } else {
+                format!(
+                    "/mnt/{}/{}",
+                    drive.to_ascii_lowercase(),
+                    segments.join("/")
+                )
+            }
+        }
+    }
+}
+
+/// Bounded queue capacity for [`PathlinkWorker`].
+pub const PATHLINK_QUEUE_CAPACITY: usize = 64;
+
+/// Request submitted to [`PathlinkWorker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathlinkRequest {
+    pub raw_path: String,
+    pub cwd: Option<String>,
+    pub host_os: HostOs,
+}
+
+/// Outcome returned for a [`PathlinkRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathlinkOutcome {
+    /// Path normalized and resolved (with whether it exists on disk).
+    Resolved {
+        generation: u64,
+        normalized: String,
+        resolved: PathBuf,
+        exists: bool,
+    },
+    /// Rejected during normalization/validation.
+    Rejected { generation: u64, reason: String },
+    /// Superseded by a newer request before filesystem work ran.
+    Cancelled { generation: u64 },
+}
+
+struct PathlinkJob {
+    generation: u64,
+    request: PathlinkRequest,
+    reply: std::sync::mpsc::SyncSender<PathlinkOutcome>,
+}
+
+struct PathlinkQueueState {
+    queue: std::collections::VecDeque<PathlinkJob>,
+    shutdown: bool,
+}
+
+/// Dedicated single-thread background worker for non-blocking file-link resolution.
+///
+/// Uses a bounded queue ([`PATHLINK_QUEUE_CAPACITY`]) with latest-request-wins
+/// generation cancellation so rapid hover floods never block the UI/Tokio runtime
+/// or accumulate unbounded memory.
+pub struct PathlinkWorker {
+    state: std::sync::Arc<(std::sync::Mutex<PathlinkQueueState>, std::sync::Condvar)>,
+    latest_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PathlinkWorker {
+    /// Spawns a worker using the real filesystem resolver.
+    pub fn new_default() -> Self {
+        let home = home_dir();
+        Self::with_resolver(move |req| {
+            let normalized = normalize_wsl_and_windows_path(&req.raw_path, req.host_os)
+                .map_err(|err| err.message)?;
+            let resolved = resolve_file_link(&normalized, req.cwd.as_deref(), home.clone());
+            let exists = resolved.exists();
+            Ok((normalized, resolved, exists))
+        })
+    }
+
+    /// Spawns a worker backed by a custom resolver closure (useful for tests).
+    pub fn with_resolver<F>(resolver: F) -> Self
+    where
+        F: Fn(&PathlinkRequest) -> Result<(String, PathBuf, bool), String> + Send + 'static,
+    {
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(PathlinkQueueState {
+                queue: std::collections::VecDeque::with_capacity(PATHLINK_QUEUE_CAPACITY),
+                shutdown: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let latest_generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let worker_state = std::sync::Arc::clone(&state);
+        let worker_gen = std::sync::Arc::clone(&latest_generation);
+        let thread = std::thread::Builder::new()
+            .name("ferryx-pathlink".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                loop {
+                    let job = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.queue.is_empty() && !guard.shutdown {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if guard.shutdown && guard.queue.is_empty() {
+                            break;
+                        }
+                        guard.queue.pop_front()
+                    };
+                    let Some(job) = job else {
+                        continue;
+                    };
+                    let latest = worker_gen.load(std::sync::atomic::Ordering::Acquire);
+                    if job.generation < latest {
+                        let _ = job.reply.try_send(PathlinkOutcome::Cancelled {
+                            generation: job.generation,
+                        });
+                        continue;
+                    }
+                    let outcome = match resolver(&job.request) {
+                        Ok((normalized, resolved, exists)) => PathlinkOutcome::Resolved {
+                            generation: job.generation,
+                            normalized,
+                            resolved,
+                            exists,
+                        },
+                        Err(reason) => PathlinkOutcome::Rejected {
+                            generation: job.generation,
+                            reason,
+                        },
+                    };
+                    let _ = job.reply.try_send(outcome);
+                }
+            })
+            .expect("spawn ferryx-pathlink worker thread");
+
+        Self {
+            state,
+            latest_generation,
+            thread: Some(thread),
+        }
+    }
+
+    /// Enqueues a new pathlink request, assigning the next monotonic generation.
+    ///
+    /// When the queue reaches [`PATHLINK_QUEUE_CAPACITY`], the oldest queued job
+    /// is evicted and immediately answered with [`PathlinkOutcome::Cancelled`].
+    pub fn submit(
+        &self,
+        request: PathlinkRequest,
+    ) -> (u64, std::sync::mpsc::Receiver<PathlinkOutcome>) {
+        let generation = self
+            .latest_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (lock, cvar) = &*self.state;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.queue.len() >= PATHLINK_QUEUE_CAPACITY {
+                if let Some(evicted) = guard.queue.pop_front() {
+                    let _ = evicted.reply.try_send(PathlinkOutcome::Cancelled {
+                        generation: evicted.generation,
+                    });
+                }
+            }
+            guard.queue.push_back(PathlinkJob {
+                generation,
+                request,
+                reply: tx,
+            });
+            cvar.notify_one();
+        }
+        (generation, rx)
+    }
+
+    /// Returns the number of currently queued (unstarted) requests.
+    pub fn pending_len(&self) -> usize {
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).queue.len()
+    }
+}
+
+impl Drop for PathlinkWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            for job in guard.queue.drain(..) {
+                let _ = job.reply.try_send(PathlinkOutcome::Cancelled {
+                    generation: job.generation,
+                });
+            }
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(all(test, feature = "desktop"))]
 #[path = "file_link_tests.rs"]
 mod file_link_tests;
+
+#[cfg(test)]
+mod wsl_and_pathlink_worker_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn normalizes_wsl_unc_and_windows_drive_paths() {
+        assert_eq!(
+            normalize_wsl_and_windows_path(
+                r"\\wsl.localhost\Ubuntu\home\user\app.rs",
+                HostOs::Linux
+            )
+            .expect("valid wsl.localhost path"),
+            "/home/user/app.rs"
+        );
+        assert_eq!(
+            normalize_wsl_and_windows_path(r"\\wsl$\Debian\tmp\a.txt", HostOs::Windows)
+                .expect("valid wsl$ path"),
+            r"\\wsl.localhost\Debian\tmp\a.txt"
+        );
+        assert_eq!(
+            normalize_wsl_and_windows_path("/C:/Users/alice/main.rs", HostOs::Linux)
+                .expect("valid slash-prefixed drive path"),
+            "/mnt/c/Users/alice/main.rs"
+        );
+        assert_eq!(
+            normalize_wsl_and_windows_path("/c:/Users/alice/main.rs", HostOs::Windows)
+                .expect("valid slash-prefixed drive path on windows"),
+            r"C:\Users\alice\main.rs"
+        );
+        assert_eq!(
+            normalize_wsl_and_windows_path("/mnt/d/work/lib.rs", HostOs::Windows)
+                .expect("valid mnt path on windows"),
+            r"D:\work\lib.rs"
+        );
+    }
+
+    #[test]
+    fn rejects_traversal_invalid_distro_and_remote_specs() {
+        assert!(normalize_wsl_and_windows_path(
+            r"\\wsl.localhost\Ubuntu\..\..\etc\passwd",
+            HostOs::Linux
+        )
+        .is_err());
+        assert!(normalize_wsl_and_windows_path(
+            r"\\wsl.localhost\..\etc\passwd",
+            HostOs::Linux
+        )
+        .is_err());
+        assert!(
+            normalize_wsl_and_windows_path(r"\\wsl.localhost\\home\user", HostOs::Linux).is_err()
+        );
+        assert!(normalize_wsl_and_windows_path(
+            r"\\wsl.localhost\bad:distro\home\user",
+            HostOs::Linux
+        )
+        .is_err());
+        assert!(
+            normalize_wsl_and_windows_path("/C:/Users/../Windows/System32", HostOs::Linux)
+                .is_err()
+        );
+        assert!(
+            normalize_wsl_and_windows_path("https://example.com/file.rs", HostOs::Linux).is_err()
+        );
+        assert!(normalize_wsl_and_windows_path("user@host:/tmp/file.rs", HostOs::Linux).is_err());
+    }
+
+    #[test]
+    fn pathlink_worker_cancels_stale_requests_under_flood() {
+        let resolved_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&resolved_count);
+        let worker = PathlinkWorker::with_resolver(move |req| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(2));
+            Ok((req.raw_path.clone(), PathBuf::from(&req.raw_path), true))
+        });
+
+        let mut receivers = Vec::with_capacity(100);
+        for i in 0..100 {
+            let (gen, rx) = worker.submit(PathlinkRequest {
+                raw_path: format!("/tmp/file_{i}.rs"),
+                cwd: None,
+                host_os: HostOs::Linux,
+            });
+            receivers.push((gen, rx));
+        }
+        assert!(worker.pending_len() <= PATHLINK_QUEUE_CAPACITY);
+
+        let mut cancelled = 0usize;
+        let mut resolved = 0usize;
+        let mut last_outcome = None;
+        for (gen, rx) in receivers {
+            let outcome = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker must reply to every request");
+            match &outcome {
+                PathlinkOutcome::Cancelled { generation } => {
+                    assert_eq!(*generation, gen);
+                    cancelled += 1;
+                }
+                PathlinkOutcome::Resolved { generation, .. } => {
+                    assert_eq!(*generation, gen);
+                    resolved += 1;
+                }
+                PathlinkOutcome::Rejected { .. } => panic!("unexpected rejection"),
+            }
+            last_outcome = Some(outcome);
+        }
+
+        assert!(cancelled > 0, "expected stale flood requests to cancel");
+        assert!(resolved >= 1, "expected at least the final request to resolve");
+        match last_outcome.expect("last outcome") {
+            PathlinkOutcome::Resolved {
+                generation,
+                normalized,
+                exists,
+                ..
+            } => {
+                assert_eq!(generation, 100);
+                assert_eq!(normalized, "/tmp/file_99.rs");
+                assert!(exists);
+            }
+            other => panic!("expected final request to resolve, got {other:?}"),
+        }
+        assert!(resolved_count.load(Ordering::Relaxed) < 100);
+    }
+}
 
 #[cfg(test)]
 mod bundled_cli_platform_tests {
