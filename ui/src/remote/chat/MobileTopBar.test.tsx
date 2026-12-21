@@ -330,5 +330,20 @@ describe("MobileTopBar", () => {
     expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("title", "Back to chat");
     expect(screen.getByRole("button", { name: "More actions" })).toHaveAttribute("title", "More actions");
   });
-});
 
+  it("hides the duplicate context subtitle when it matches the title", () => {
+    renderTopBar({ title: "mhc", contextLabel: "mhc" });
+    expect(screen.getByText("mhc")).toBeInTheDocument();
+    expect(screen.queryByTestId("remote-context-label")).not.toBeInTheDocument();
+  });
+
+  it("still shows the host badge without a leading separator when context matches title", () => {
+    renderTopBar({
+      title: "mhc",
+      contextLabel: "MHC",
+      hostBadge: { label: "macbook", transport: "lan", ariaLabel: "Connected to macbook over LAN" },
+    });
+    expect(screen.queryByTestId("remote-context-label")).not.toBeInTheDocument();
+    expect(screen.getByTestId("remote-connection-badge-label")).toHaveTextContent("macbook");
+  });
+});

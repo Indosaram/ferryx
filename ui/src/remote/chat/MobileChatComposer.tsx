@@ -429,7 +429,7 @@ export const MobileChatComposer = React.forwardRef<
         <div
           data-slot="composer-host"
           className={cn(
-            "composer-tiptap border border-chat-composer-border bg-chat-composer-surface shadow-sm transition-colors focus-within:border-chat-foreground-secondary/45",
+            "composer-tiptap border border-chat-composer-border bg-chat-composer-surface shadow-sm transition-colors focus-within:border-chat-foreground-secondary/70",
             desktop ? "rounded-2xl" : "rounded-[20px]",
           )}
         >
@@ -492,7 +492,7 @@ export const MobileChatComposer = React.forwardRef<
           />
           <ComposerCitationChips text={text} onReplace={replaceCitation} />
 
-          <div className={cn("flex items-center justify-between gap-2", desktop ? "px-2 pb-2 pt-1" : "px-1.5 pb-1.5")}>
+          <div className={cn("flex items-center justify-between gap-2", desktop ? "px-2 pb-2 pt-1" : "px-2 pb-1.5 pt-0.5")}>
             <div className={cn("flex min-w-0 flex-1 items-center", desktop ? "flex-wrap gap-1.5" : "flex-nowrap gap-1 overflow-x-auto scrollbar-none")}>
               {!stopInPrimarySlot ? stopButton : null}
               {showAttachments ? (

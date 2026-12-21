@@ -51,7 +51,7 @@ export const MessageActionsBar: React.FC<{
       )}
     >
       {formattedTime && (
-        <span className="font-mono text-xs text-chat-foreground-secondary select-none">
+        <span className="font-mono text-[11px] tabular-nums text-chat-foreground-tertiary select-none">
           {formattedTime}
         </span>
       )}

@@ -843,7 +843,7 @@ const InlineCode: React.FC<CodeBlockProps> = ({ className, children, ...props })
   return (
     <code
       className={cn(
-        "bg-chat-surface-raised text-chat-code px-1 py-0.5 rounded font-mono text-[0.875em]",
+        "bg-chat-surface-raised border border-chat-border/40 text-chat-code px-1.5 py-0.5 rounded-md font-mono text-[0.875em]",
         className
       )}
       {...props}
@@ -910,20 +910,20 @@ export const CHAT_MARKDOWN_COMPONENTS = {
           (typeof child.type === "string" && ["div", "pre", "blockquote", "ul", "ol", "table"].includes(child.type)))
     );
     if (hasBlockChild) {
-      return <div className="mb-2 last:mb-0">{children}</div>;
+      return <div className="mb-2.5 last:mb-0">{children}</div>;
     }
-    return <p className="mb-2 last:mb-0">{children}</p>;
+    return <p className="mb-2.5 last:mb-0">{children}</p>;
   },
-  ul: ({ children }: any) => <ul className="list-disc pl-4 mb-2 space-y-1">{children}</ul>,
-  ol: ({ children }: any) => <ol className="list-decimal pl-4 mb-2 space-y-1">{children}</ol>,
+  ul: ({ children }: any) => <ul className="list-disc pl-4 mb-2.5 space-y-1.5">{children}</ul>,
+  ol: ({ children }: any) => <ol className="list-decimal pl-4 mb-2.5 space-y-1.5">{children}</ol>,
   h1: ({ children }: any) => (
-    <h1 className="mt-1 mb-2 text-xl font-semibold tracking-tight first:mt-0">{children}</h1>
+    <h1 className="mt-4 mb-2 text-xl font-semibold tracking-tight first:mt-0">{children}</h1>
   ),
   h2: ({ children }: any) => (
-    <h2 className="mt-1 mb-2 text-lg font-semibold tracking-tight first:mt-0">{children}</h2>
+    <h2 className="mt-3.5 mb-2 text-lg font-semibold tracking-tight first:mt-0">{children}</h2>
   ),
   h3: ({ children }: any) => (
-    <h3 className="mt-1 mb-2 text-base font-semibold tracking-tight first:mt-0">{children}</h3>
+    <h3 className="mt-3 mb-1.5 text-base font-semibold tracking-tight first:mt-0">{children}</h3>
   ),
   h4: ({ children }: any) => (
     <h4 className="mt-1 mb-2 text-sm font-semibold tracking-tight first:mt-0">{children}</h4>
@@ -1531,7 +1531,7 @@ export const ReferencePartView: React.FC<{
         <ReferenceProse
           text={part.text}
           assistant={mathInProse}
-          className={cn("text-base leading-relaxed text-chat-foreground", className)}
+          className={cn("text-base leading-[1.6] text-chat-foreground", className)}
         />
       );
     case "thinking":
