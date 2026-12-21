@@ -129,7 +129,7 @@ pub const REFERENCE_OMO_AGENT: &str = "omo";
 pub const REFERENCE_PROMPT_CARD_LIMIT: usize = 256;
 
 /// How many answered cards the single-use ledger remembers.
-pub pub const REFERENCE_ANSWER_LEDGER_LIMIT: usize = 256;
+pub const REFERENCE_ANSWER_LEDGER_LIMIT: usize = 256;
 
 /// How long an answer waits for a folded form to open, or for the screen to show the card's own
 /// menu (upstream `SETTLE_MS`, `server/prompt.ts:149087`).
