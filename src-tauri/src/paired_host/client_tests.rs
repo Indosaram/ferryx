@@ -478,6 +478,53 @@ async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
     cleanup(root, task).await;
 }
 
+/// D8/D20: a non-default bot memory exchange never goes to a peer without `supervisorBotsV1`.
+#[tokio::test]
+async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old() {
+    let default_route = Operation::SupervisorPeerMemorySync {
+        exchange: json!({ "fromMachineId": "mach-a", "pushed": [], "pullSince": 0 }),
+    }
+    .route()
+    .unwrap();
+    assert_eq!(default_route.bots_capability, None);
+
+    let work_route = Operation::SupervisorPeerMemorySync {
+        exchange: json!({
+            "fromMachineId": "mach-a",
+            "pushed": [],
+            "pullSince": 0,
+            "supervisorId": "work"
+        }),
+    }
+    .route()
+    .unwrap();
+    assert_eq!(work_route.bots_capability, Some("supervisorBotsV1"));
+
+    let (root, service, host, task) = fixture(Router::new()).await;
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorPeerMemorySync {
+                    exchange: json!({
+                        "fromMachineId": "mach-a",
+                        "pushed": [],
+                        "pullSince": 0,
+                        "supervisorId": "work"
+                    }),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+    );
+    cleanup(root, task).await;
+}
+
 /// A peer that does not advertise vaultRemoteLeaseV1 (an older build) is refused with the plan's
 /// stable code before any lease payload is sent: the fixture host lists no vault capability.
 #[tokio::test]

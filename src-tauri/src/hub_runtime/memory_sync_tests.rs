@@ -64,6 +64,7 @@ impl ExchangeLedger for FakeLedger {
             pushed: Vec::new(),
             pull_since: *self.pulled_through.lock().unwrap(),
             limit: None,
+            supervisor_id: None,
         })
     }
 
@@ -119,6 +120,7 @@ fn page(rows: usize, rows_through: i64, more: bool) -> Result<Value, RequestFail
             .collect(),
         rows_through,
         more,
+        supervisor_id: None,
     })
     .unwrap())
 }
@@ -487,7 +489,9 @@ async fn the_store_ledger_converges_with_a_holder_store_in_pages() {
 #[tokio::test]
 async fn a_standby_stamps_memory_writes_with_its_lease_machine_id() {
     let store = MemoryStore::in_memory().await.unwrap();
-    super::super::slot_set(&STORE, Some(store.clone()));
+    let default_bot = SupervisorId::default();
+    set_store_for(&default_bot, Some(store.clone()));
+    set_active_bot(Some(default_bot.clone()));
     use_test_lease_machine_id(Some("mach-standby-real"));
     let backend = StoreMemoryBackend;
     let (put, forgot) = ops::scope_machine_id(ops::UNLEASED_MACHINE_ID.to_owned(), async {
@@ -510,7 +514,8 @@ async fn a_standby_stamps_memory_writes_with_its_lease_machine_id() {
     })
     .await;
     use_test_lease_machine_id(None);
-    super::super::slot_set(&STORE, None);
+    set_store_for(&default_bot, None);
+    set_active_bot(None);
 
     assert_eq!(put["memory"]["originHostId"], "mach-standby-real");
     let id = put["memory"]["memoryId"].as_str().unwrap();
@@ -525,7 +530,9 @@ async fn a_standby_stamps_memory_writes_with_its_lease_machine_id() {
 /// writes fail, and the open failure is in the status.
 #[tokio::test]
 async fn a_generation_without_a_store_serves_no_memory_from_hub_sqlite() {
-    super::super::slot_set(&STORE, None);
+    let default_bot = SupervisorId::default();
+    set_store_for(&default_bot, None);
+    set_active_bot(None);
     let hub_pool = ferryx_hub::storage::memory().await.unwrap();
     // The old fallback: `hub.sqlite`'s own memory table answers reads.
     let legacy = ferryx_hub::sync::MemoryStore::from_hub_pool(hub_pool.clone());
@@ -592,11 +599,14 @@ async fn the_snapshot_reports_an_outdated_holder_and_the_sync_peers() {
 async fn a_new_generation_is_handed_this_machines_store() {
     let store = MemoryStore::in_memory().await.unwrap();
     put(&store, "mem-kept", "the store, not hub.sqlite").await;
-    super::super::slot_set(&STORE, Some(store));
+    let default_bot = SupervisorId::default();
+    set_store_for(&default_bot, Some(store));
+    set_active_bot(Some(default_bot.clone()));
     let hub_pool = ferryx_hub::storage::memory().await.unwrap();
 
     let served = on_generation_open(&hub_pool).await;
-    super::super::slot_set(&STORE, None);
+    set_store_for(&default_bot, None);
+    set_active_bot(None);
 
     assert!(sync::get_memory(&served, "mem-kept")
         .await
@@ -647,5 +657,305 @@ fn a_staged_checkpoint_swap_never_moves_the_store() {
     assert_eq!(
         std::fs::read(hub.path().join(STORE_FILE)).unwrap(),
         b"memory store"
+    );
+}
+
+fn bot(raw: &str) -> SupervisorId {
+    SupervisorId::parse(raw).unwrap()
+}
+
+#[test]
+fn store_paths_match_d23_for_default_and_named_bots() {
+    let data = Path::new("/tmp/ferryx-data");
+    assert_eq!(
+        store_path_in(data, &SupervisorId::default()),
+        data.join("supervisor-memory.sqlite")
+    );
+    assert_eq!(
+        store_path_in(data, &bot("work")),
+        data.join("supervisor-memory-work.sqlite")
+    );
+    assert_eq!(
+        store_path_in(data, &bot("home-2")),
+        data.join("supervisor-memory-home-2.sqlite")
+    );
+}
+
+#[test]
+fn memory_group_follows_hosted_bot_sync_group_or_refuses_bad_file() {
+    let work = bot("work");
+    let lab = bot("lab");
+    assert_eq!(
+        memory_group_from(Ok(MachineSupervisors::default())),
+        MemoryGroup::Bot {
+            bot: SupervisorId::default(),
+            hosted: true,
+        }
+    );
+    assert_eq!(
+        memory_group_from(Ok(MachineSupervisors {
+            hosted_bot: Some(work.clone()),
+            memory_sync_group: Some(work.clone()),
+        })),
+        MemoryGroup::Bot {
+            bot: work,
+            hosted: true,
+        }
+    );
+    assert_eq!(
+        memory_group_from(Ok(MachineSupervisors {
+            hosted_bot: None,
+            memory_sync_group: Some(lab.clone()),
+        })),
+        MemoryGroup::Bot {
+            bot: lab,
+            hosted: false,
+        }
+    );
+    assert_eq!(
+        memory_group_from(Ok(MachineSupervisors {
+            hosted_bot: None,
+            memory_sync_group: None,
+        })),
+        MemoryGroup::None
+    );
+    let missing = ferryx_hub::supervisor_home::load_supervisors_in(
+        &tempfile::tempdir().unwrap().path().join("bad-dir"),
+    );
+    assert!(missing.is_ok());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ferryx_hub::supervisor_home::supervisors_file_in(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(&cfg, "{corrupt json").unwrap();
+    let corrupt = memory_group_from(ferryx_hub::supervisor_home::load_supervisors_in(dir.path()));
+    assert!(matches!(
+        corrupt,
+        MemoryGroup::Unreadable {
+            code: "SUPERVISORS_FILE_CORRUPT",
+            ..
+        }
+    ));
+}
+
+/// Two bots write disjoint SQLite memory files on disk, and peer exchange for bot A never reads
+/// bot B's rows or falls back to another bot's store.
+#[tokio::test]
+async fn two_bots_write_disjoint_memory_dbs_and_sync_never_crosses_bots() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let default_bot = SupervisorId::default();
+    let work_bot = bot("work");
+    let default_path = store_path_in(&data, &default_bot);
+    let work_path = store_path_in(&data, &work_bot);
+    assert_ne!(default_path, work_path);
+
+    let default_store = open_store_at(&default_path).await.unwrap();
+    let work_store = open_store_at(&work_path).await.unwrap();
+    put(&default_store, "mem-default", "default secret note").await;
+    put(&work_store, "mem-work", "work secret note").await;
+    drop(default_store);
+    drop(work_store);
+
+    // Reopen from disk to prove the two files hold disjoint rows.
+    let default_store = open_store_at(&default_path).await.unwrap();
+    let work_store = open_store_at(&work_path).await.unwrap();
+    assert!(sync::get_memory(&default_store, "mem-work")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(sync::get_memory(&work_store, "mem-default")
+        .await
+        .unwrap()
+        .is_none());
+
+    set_store_for(&default_bot, Some(default_store));
+    set_store_for(&work_bot, Some(work_store));
+    let backend = StoreMemoryBackend;
+
+    let work_answer = backend
+        .apply_exchange(MemoryExchangeRequest {
+            from_machine_id: "peer-work".into(),
+            pushed: Vec::new(),
+            pull_since: 0,
+            limit: None,
+            supervisor_id: Some("work".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(work_answer.supervisor_id.as_deref(), Some("work"));
+    let work_ids: Vec<&str> = work_answer
+        .rows
+        .iter()
+        .map(|row| row.memory_id.as_str())
+        .collect();
+    assert_eq!(work_ids, ["mem-work"]);
+
+    let default_answer = backend
+        .apply_exchange(MemoryExchangeRequest {
+            from_machine_id: "peer-default".into(),
+            pushed: Vec::new(),
+            pull_since: 0,
+            limit: None,
+            supervisor_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(default_answer.supervisor_id.as_deref(), Some("default"));
+    let default_ids: Vec<&str> = default_answer
+        .rows
+        .iter()
+        .map(|row| row.memory_id.as_str())
+        .collect();
+    assert_eq!(default_ids, ["mem-default"]);
+
+    // Host holding only `default` refuses `work` with SUPERVISOR_NOT_HOSTED (409).
+    set_store_for(&work_bot, None);
+    let refused_work = backend
+        .apply_exchange(MemoryExchangeRequest {
+            from_machine_id: "peer-work".into(),
+            pushed: Vec::new(),
+            pull_since: 0,
+            limit: None,
+            supervisor_id: Some("work".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused_work.code, super::super::SUPERVISOR_NOT_HOSTED);
+    assert_eq!(refused_work.status, 409);
+
+    // Host holding only `work` refuses absent (`default`) and explicit `default`.
+    set_store_for(&default_bot, None);
+    set_store_for(&work_bot, Some(open_store_at(&work_path).await.unwrap()));
+    for req_bot in [None, Some("default".to_owned())] {
+        let refused_default = backend
+            .apply_exchange(MemoryExchangeRequest {
+                from_machine_id: "peer-default".into(),
+                pushed: Vec::new(),
+                pull_since: 0,
+                limit: None,
+                supervisor_id: req_bot,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refused_default.code, super::super::SUPERVISOR_NOT_HOSTED);
+        assert_eq!(refused_default.status, 409);
+    }
+
+    let invalid = backend
+        .apply_exchange(MemoryExchangeRequest {
+            from_machine_id: "peer".into(),
+            pushed: Vec::new(),
+            pull_since: 0,
+            limit: None,
+            supervisor_id: Some("../bad".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, "INVALID_REQUEST");
+    assert_eq!(invalid.status, 400);
+
+    set_store_for(&work_bot, None);
+    set_active_bot(None);
+}
+
+#[tokio::test]
+async fn driver_refuses_answer_from_another_bot_and_never_merges_it() {
+    let work_bot = bot("work");
+    let work_store = MemoryStore::in_memory().await.unwrap();
+    let ledger = Arc::new(StoreLedger::over_bot(
+        work_bot.clone(),
+        work_store.clone(),
+        "mach-work",
+        10,
+    ));
+    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+    let foreign_row = row("from-default", 5, "mach-default");
+    let channel = Arc::new(FakeChannel {
+        holder: Mutex::new(Some("mach-holder".into())),
+        script: Mutex::new(VecDeque::from([
+            // Older responder omitting supervisorId (treated as `default`).
+            Ok(serde_json::to_value(MemoryExchangeResponse {
+                applied: 0,
+                skipped: 0,
+                rejected_secrets: 0,
+                rows: vec![foreign_row.clone()],
+                rows_through: 5,
+                more: false,
+                supervisor_id: None,
+            })
+            .unwrap()),
+            // Responder answering for a different bot.
+            Ok(serde_json::to_value(MemoryExchangeResponse {
+                applied: 0,
+                skipped: 0,
+                rejected_secrets: 0,
+                rows: vec![foreign_row.clone()],
+                rows_through: 5,
+                more: false,
+                supervisor_id: Some("home".into()),
+            })
+            .unwrap()),
+            // Responder answering for the same bot.
+            Ok(serde_json::to_value(MemoryExchangeResponse {
+                applied: 0,
+                skipped: 0,
+                rejected_secrets: 0,
+                rows: vec![row("from-work", 6, "mach-holder")],
+                rows_through: 6,
+                more: false,
+                supervisor_id: Some("work".into()),
+            })
+            .unwrap()),
+        ])),
+        fallback: Mutex::new(Box::new(unreachable)),
+        sent: sent_tx,
+    });
+    let driver = Driver {
+        channel,
+        ledger,
+        paired: Box::new(|| true),
+        on_applied: Box::new(|_| {}),
+        wake: Arc::new(Notify::new()),
+        status: Arc::new(Mutex::new(SyncStatus::default())),
+    };
+
+    for _ in 0..2 {
+        let err = driver.round("mach-holder").await.unwrap_err();
+        let RoundError::Failed(failure) = err else {
+            panic!("expected RoundError::Failed, got {err:?}");
+        };
+        assert_eq!(failure.code, super::super::SUPERVISOR_NOT_HOSTED);
+        let (_, sent) = sent_rx.recv().await.unwrap();
+        assert_eq!(sent.supervisor_id.as_deref(), Some("work"));
+    }
+    assert!(sync::get_memory(&work_store, "from-default")
+        .await
+        .unwrap()
+        .is_none());
+
+    let applied = driver.round("mach-holder").await.unwrap();
+    assert_eq!(applied, 1);
+    assert!(sync::get_memory(&work_store, "from-work")
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn driver_skips_holder_that_refuses_peer_too_old() {
+    let too_old = || {
+        Err(RequestFailure::new(
+            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+            "the holder predates supervisorBotsV1",
+        ))
+    };
+    let (harness, driver) = Harness::new(Some("mach-holder"), true, Box::new(too_old));
+    assert!(matches!(
+        driver.round("mach-holder").await,
+        Err(RoundError::Skipped)
+    ));
+    assert_eq!(
+        harness.status.lock().unwrap().holder_outdated.as_deref(),
+        Some("mach-holder")
     );
 }

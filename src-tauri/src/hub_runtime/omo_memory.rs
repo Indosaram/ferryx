@@ -24,6 +24,7 @@ use ferryx_hub::supervisor::memory_import::{self, ImportReport};
 use ferryx_hub::supervisor::owner_memory::{self, MemoryKind, MirrorFile, MirrorReport};
 use ferryx_hub::supervisor::reference_docs::{self, IndexReport, ReferenceDoc};
 use ferryx_hub::supervisor::SupervisorError;
+use ferryx_hub::supervisor_home::SupervisorId;
 use serde_json::json;
 
 /// Largest file read.
@@ -176,9 +177,66 @@ fn core_paragraphs(body: &str) -> Vec<String> {
         .collect()
 }
 
-/// Reads `<home>/.omo/memory/agents/*/repo`. Core files are merged by content; the first path
-/// in name order keeps a shared content.
-fn scan(home: &Path) -> Scan {
+/// Which agent memory directories one scan reads (plan `per-supervisor-lease` D17/D23).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OmoMemoryScope {
+    /// The bot whose own memory identity repo is mirrored here.
+    pub bot: SupervisorId,
+    /// Project repos are mirrored only into the store of this machine's `memorySyncGroup`.
+    pub include_projects: bool,
+}
+
+impl OmoMemoryScope {
+    pub(crate) fn for_group(bot: SupervisorId) -> Self {
+        Self {
+            bot,
+            include_projects: true,
+        }
+    }
+
+    pub(crate) fn for_bot(bot: SupervisorId, include_projects: bool) -> Self {
+        Self {
+            bot,
+            include_projects,
+        }
+    }
+}
+
+/// Whether `agent_name` belongs to the reserved supervisor memory identity namespace
+/// (`ferryx-supervisor` or `ferryx-supervisor-*`), so another bot's repo is never read as a
+/// project repo.
+fn is_supervisor_agent_dir(agent_name: &str) -> bool {
+    let base = ferryx_hub::supervisor::MEMORY_NAME;
+    agent_name == base
+        || agent_name
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// Whether `agent_name` is `bot`'s own memory identity dir (bare or hash-suffixed as written by
+/// omo and [`ferryx_hub::checkpoint::memory_agent_dir`]).
+fn is_bot_own_agent_dir(agent_name: &str, bot: &SupervisorId) -> bool {
+    let own_name = ferryx_hub::supervisor::memory_name_for(bot);
+    let own_hashed = ferryx_hub::checkpoint::memory_agent_dir(Path::new(""), &own_name)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    agent_name == own_name || own_hashed.as_deref() == Some(agent_name)
+}
+
+fn scope_includes_agent(scope: &OmoMemoryScope, agent_name: &str) -> bool {
+    if is_bot_own_agent_dir(agent_name, &scope.bot) {
+        true
+    } else if is_supervisor_agent_dir(agent_name) {
+        false
+    } else {
+        scope.include_projects
+    }
+}
+
+/// Reads `<home>/.omo/memory/agents/*/repo` filtered by `scope`: only `scope.bot`'s own memory
+/// identity repo, plus project repos when `scope.include_projects` is true (D17/D23). Core files
+/// are merged by content; the first path in name order keeps a shared content.
+fn scan_for(home: &Path, scope: &OmoMemoryScope) -> Scan {
     let root = home.join(".omo").join("memory");
     // The stored reference is `/`-separated on every OS: it is an identifier shared by every
     // host's mirror and index, not a local path.
@@ -205,6 +263,9 @@ fn scan(home: &Path) -> Scan {
             continue;
         }
         let agent_name = agent.file_name().to_string_lossy().into_owned();
+        if !scope_includes_agent(scope, &agent_name) {
+            continue;
+        }
         let mut files = Vec::new();
         markdown_files(&repo, &mut files);
         for path in files {
@@ -267,15 +328,26 @@ fn scan(home: &Path) -> Scan {
     scan
 }
 
-/// One pass: indexes the reference files and mirrors the core files into owner memory, with no
-/// engine call; the pass summary (mirror and index counts) is recorded in `hub_meta`. Only
-/// counts are logged.
+/// One pass for the `default` bot group (including project repos).
+#[cfg(test)]
 pub(crate) async fn seed_omo_memory(
     pool: &ferryx_hub::goals::SqlitePool,
     home: PathBuf,
 ) -> Result<OmoMemoryReport, SupervisorError> {
+    seed_omo_memory_for(pool, home, OmoMemoryScope::for_group(SupervisorId::default())).await
+}
+
+/// One pass filtered by `scope`: indexes the reference files and mirrors the core files into
+/// owner memory, with no engine call; the pass summary (mirror and index counts) is recorded in
+/// `hub_meta`. Only counts are logged.
+pub(crate) async fn seed_omo_memory_for(
+    pool: &ferryx_hub::goals::SqlitePool,
+    home: PathBuf,
+    scope: OmoMemoryScope,
+) -> Result<OmoMemoryReport, SupervisorError> {
     let started_at = ferryx_hub::storage::now_rfc3339();
-    let scan = tokio::task::spawn_blocking(move || scan(&home))
+    let scan_scope = scope.clone();
+    let scan = tokio::task::spawn_blocking(move || scan_for(&home, &scan_scope))
         .await
         .map_err(|error| {
             tracing::warn!(%error, "reading the agent memory failed");
@@ -312,6 +384,28 @@ pub(crate) async fn seed_omo_memory(
     Ok(OmoMemoryReport { mirror, index })
 }
 
+async fn resolve_scope(home: PathBuf) -> Option<OmoMemoryScope> {
+    let settings = crate::ipc::run_blocking(move || {
+        Ok(ferryx_hub::supervisor_home::load_supervisors_in(&home))
+    })
+    .await;
+    match settings {
+        Ok(Ok(settings)) => {
+            let bot = settings.hosted_bot?;
+            let include_projects = settings.memory_sync_group.as_ref().is_none_or(|g| g == &bot);
+            Some(OmoMemoryScope::for_bot(bot, include_projects))
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "supervisors.json cannot be used; skipping agent memory pass");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "supervisors.json was not read; skipping agent memory pass");
+            None
+        }
+    }
+}
+
 /// Runs a pass when an owner exists: the agent-memory mirror when memory import is on, then the
 /// owner-memory digest when one is due.
 pub(crate) async fn pass_if_wanted(
@@ -319,6 +413,9 @@ pub(crate) async fn pass_if_wanted(
     pool: &ferryx_hub::goals::SqlitePool,
     home: PathBuf,
 ) {
+    let Some(scope) = resolve_scope(home.clone()).await else {
+        return;
+    };
     let status = match ferryx_hub::supervisor::setup::setup_status(pool, Default::default()).await {
         Ok(status) => status,
         Err(error) => {
@@ -333,7 +430,7 @@ pub(crate) async fn pass_if_wanted(
         return;
     }
     if status.memory_import.enabled {
-        match seed_omo_memory(pool, home).await {
+        match seed_omo_memory_for(pool, home, scope).await {
             Ok(report) => tracing::debug!(
                 added = report.mirror.added,
                 unchanged = report.mirror.unchanged,
@@ -701,5 +798,95 @@ mod tests {
             .await
             .expect("loop ends with its channel")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scan_scopes_own_bot_identity_and_group_projects_without_other_bots() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join(".omo").join("memory").join("agents");
+        let default_bot = SupervisorId::default();
+        let work_bot = SupervisorId::parse("work").unwrap();
+        let home_bot = SupervisorId::parse("home").unwrap();
+
+        let dir_for = |bot: &SupervisorId| {
+            let name = ferryx_hub::supervisor::memory_name_for(bot);
+            ferryx_hub::checkpoint::memory_agent_dir(&agents, &name)
+        };
+        write(
+            &dir_for(&default_bot).join("repo/system/human.md"),
+            "default identity fact\n",
+        );
+        write(
+            &dir_for(&work_bot).join("repo/system/human.md"),
+            "work identity fact\n",
+        );
+        write(
+            &dir_for(&home_bot).join("repo/system/human.md"),
+            "home identity fact\n",
+        );
+        write(
+            &agents.join("ferryx-f3088a01/repo/system/human.md"),
+            "shared project fact\n",
+        );
+        write(
+            &agents.join("ferryx-f3088a01/repo/notes/proj.md"),
+            "---\ndescription: Project note\n---\nproject detail\n",
+        );
+
+        let work_pool = store().await;
+        let report = seed_omo_memory_for(
+            &work_pool,
+            home.path().to_path_buf(),
+            OmoMemoryScope::for_group(work_bot.clone()),
+        )
+        .await
+        .unwrap();
+        let work_rows = rows(&work_pool).await;
+        let work_texts: Vec<String> = work_rows.into_iter().map(|(_, t, _)| t).collect();
+        assert!(work_texts.contains(&"work identity fact".to_owned()), "{work_texts:?}");
+        assert!(work_texts.contains(&"shared project fact".to_owned()), "{work_texts:?}");
+        assert!(!work_texts.contains(&"default identity fact".to_owned()), "{work_texts:?}");
+        assert!(!work_texts.contains(&"home identity fact".to_owned()), "{work_texts:?}");
+        assert_eq!(report.index.indexed, 1);
+
+        let work_only_pool = store().await;
+        let work_only_report = seed_omo_memory_for(
+            &work_only_pool,
+            home.path().to_path_buf(),
+            OmoMemoryScope::for_bot(work_bot.clone(), false),
+        )
+        .await
+        .unwrap();
+        let work_only_texts: Vec<String> = rows(&work_only_pool)
+            .await
+            .into_iter()
+            .map(|(_, t, _)| t)
+            .collect();
+        assert_eq!(work_only_texts, ["work identity fact"]);
+        assert_eq!(work_only_report.index.indexed, 0);
+
+        let default_pool = store().await;
+        seed_omo_memory_for(
+            &default_pool,
+            home.path().to_path_buf(),
+            OmoMemoryScope::for_group(default_bot.clone()),
+        )
+        .await
+        .unwrap();
+        let default_texts: Vec<String> = rows(&default_pool)
+            .await
+            .into_iter()
+            .map(|(_, t, _)| t)
+            .collect();
+        assert!(default_texts.contains(&"default identity fact".to_owned()), "{default_texts:?}");
+        assert!(default_texts.contains(&"shared project fact".to_owned()), "{default_texts:?}");
+        assert!(!default_texts.contains(&"work identity fact".to_owned()), "{default_texts:?}");
+        assert!(!default_texts.contains(&"home identity fact".to_owned()), "{default_texts:?}");
+
+        // Corrupt supervisors.json refuses to fall back to `default`.
+        let cfg = ferryx_hub::supervisor_home::supervisors_file_in(home.path());
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, "{bad json").unwrap();
+        assert_eq!(resolve_scope(home.path().to_path_buf()).await, None);
     }
 }

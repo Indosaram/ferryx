@@ -26,6 +26,7 @@ impl FakeBackend {
                 rows: Vec::new(),
                 rows_through: 9,
                 more: false,
+                supervisor_id: None,
             },
         }
     }
@@ -220,4 +221,58 @@ async fn a_malformed_round_is_400_and_exchanges_nothing() {
         assert_eq!(answer["error"]["code"], "INVALID_REQUEST");
     }
     assert!(backend.seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_malformed_or_foreign_bot_round_is_refused() {
+    let (_root, daemon) = daemon();
+    let state = daemon.remote_state();
+    let token = machine_peer_token(state, "mach-standby");
+    let backend = FakeBackend::answering(1);
+
+    let malformed = json!({
+        "fromMachineId": "mach-standby",
+        "pushed": [],
+        "pullSince": 0,
+        "supervisorId": "../escape"
+    })
+    .to_string()
+    .into_bytes();
+    let response = serve_peer_memory_sync(state, &bearer(&token), &malformed, &backend).await;
+    let (status, answer) = json_body(response).await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(answer["error"]["code"], "INVALID_REQUEST");
+    assert!(backend.seen().is_empty());
+
+    struct ForeignBackend;
+    #[async_trait::async_trait]
+    impl MemoryBackend for ForeignBackend {
+        async fn run(
+            &self,
+            op: ferryx_hub::supervisor_chat::ops::ChatOp,
+        ) -> Result<Value, RequestFailure> {
+            panic!("unexpected memory op: {}", op.name());
+        }
+        async fn apply_exchange(
+            &self,
+            _request: MemoryExchangeRequest,
+        ) -> Result<MemoryExchangeResponse, RequestFailure> {
+            Err(RequestFailure::new(
+                "SUPERVISOR_NOT_HOSTED",
+                "not hosted here",
+            ))
+        }
+    }
+    let work = json!({
+        "fromMachineId": "mach-standby",
+        "pushed": [],
+        "pullSince": 0,
+        "supervisorId": "work"
+    })
+    .to_string()
+    .into_bytes();
+    let response = serve_peer_memory_sync(state, &bearer(&token), &work, &ForeignBackend).await;
+    let (status, answer) = json_body(response).await;
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(answer["error"]["code"], "SUPERVISOR_NOT_HOSTED");
 }

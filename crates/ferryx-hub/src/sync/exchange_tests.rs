@@ -97,6 +97,7 @@ async fn an_echoed_version_is_skipped_without_a_revision_bump() {
             pushed: vec![stored.clone()],
             pull_since: stored.revision,
             limit: None,
+            supervisor_id: None,
         },
     )
     .await
@@ -331,6 +332,7 @@ async fn an_oversize_row_never_holds_up_the_stream() {
             pushed: vec![huge],
             pull_since: 0,
             limit: None,
+            supervisor_id: None,
         },
     )
     .await
@@ -424,6 +426,7 @@ async fn secrets_are_blocked_on_push_and_on_pull() {
             pushed: vec![smuggled],
             pull_since: 0,
             limit: None,
+            supervisor_id: None,
         },
     )
     .await
@@ -796,5 +799,47 @@ async fn three_stores_converge_under_random_interleavings() {
             let extra = round(&stores[spoke], MACHINES[spoke], &stores[0], "holder", None).await;
             assert_eq!(extra.transferred(), 0, "seed {seed}: {extra:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_exchange_for_omits_default_and_tags_named_bots() {
+        let store = MemoryStore::in_memory().await.unwrap();
+        let default_bot = crate::supervisor_home::SupervisorId::default();
+        let work_bot = crate::supervisor_home::SupervisorId::parse("work").unwrap();
+
+        let default_req = prepare_exchange_for(&store, &default_bot, "alpha", "holder", None)
+            .await
+            .unwrap()
+            .request;
+        assert_eq!(default_req.supervisor_id, None);
+        assert_eq!(default_req.parse_supervisor_id().unwrap(), default_bot);
+        assert!(serde_json::to_value(&default_req)
+            .unwrap()
+            .get("supervisorId")
+            .is_none());
+
+        let work_req = prepare_exchange_for(&store, &work_bot, "alpha", "holder", None)
+            .await
+            .unwrap()
+            .request;
+        assert_eq!(work_req.supervisor_id.as_deref(), Some("work"));
+        assert_eq!(work_req.parse_supervisor_id().unwrap(), work_bot);
+        assert_eq!(
+            serde_json::to_value(&work_req).unwrap()["supervisorId"],
+            "work"
+        );
+
+        let bad = MemoryExchangeRequest {
+            from_machine_id: "alpha".into(),
+            pushed: Vec::new(),
+            pull_since: 0,
+            limit: None,
+            supervisor_id: Some("../escape".into()),
+        };
+        assert!(bad.parse_supervisor_id().is_err());
+
+        let answer = apply_exchange(&store, work_req).await.unwrap();
+        assert!(answer.matches_supervisor_id(&work_bot));
+        assert!(!answer.matches_supervisor_id(&default_bot));
     }
 }

@@ -48,6 +48,16 @@ mod store;
 /// Native mhc memory name of the supervisor. It is never a machine or chat-thread id.
 pub const MEMORY_NAME: &str = "ferryx-supervisor";
 
+/// Native mhc memory name for `bot`: [`MEMORY_NAME`] for `default`, `ferryx-supervisor-<id>`
+/// otherwise (plan `per-supervisor-lease` D8). The default identity is never renamed.
+pub fn memory_name_for(bot: &crate::supervisor_home::SupervisorId) -> String {
+    if bot.is_default() {
+        MEMORY_NAME.to_owned()
+    } else {
+        format!("{MEMORY_NAME}-{}", bot.as_str())
+    }
+}
+
 /// Continuation-turn budget of a newly admitted goal until the owner changes it.
 pub const DEFAULT_TURN_LIMIT: u32 = 20;
 

@@ -36,8 +36,8 @@ mod exchange_tests;
 
 pub use exchange::{
     apply_exchange, complete_exchange, import_from_hub, list_sync_peers, prepare_exchange,
-    record_exchange_failure, ExchangeOutcome, MemorySyncPeer, PreparedExchange, EXCHANGE_BODY_MAX,
-    EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
+    prepare_exchange_for, record_exchange_failure, ExchangeOutcome, MemorySyncPeer,
+    PreparedExchange, EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
 };
 
 /// Most bytes one memory's text (content, project binding and thread id together) may hold.
@@ -233,6 +233,24 @@ pub struct MemoryExchangeRequest {
     pub pull_since: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Supervisor bot whose store this round addresses. Absent means `default` (older peers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_id: Option<String>,
+}
+
+impl MemoryExchangeRequest {
+    /// Parses [`Self::supervisor_id`]; absent means `default`, malformed is an error.
+    pub fn parse_supervisor_id(
+        &self,
+    ) -> std::result::Result<
+        crate::supervisor_home::SupervisorId,
+        crate::supervisor_home::InvalidSupervisorId,
+    > {
+        match self.supervisor_id.as_deref() {
+            None => Ok(crate::supervisor_home::SupervisorId::default()),
+            Some(raw) => crate::supervisor_home::SupervisorId::parse(raw),
+        }
+    }
 }
 
 /// The responder's answer: what it merged from `pushed`, and one page of its own rows newer than
@@ -246,6 +264,20 @@ pub struct MemoryExchangeResponse {
     pub rows: Vec<SyncedMemory>,
     pub rows_through: i64,
     pub more: bool,
+    /// Supervisor bot whose store produced this answer. Absent from older peers means `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_id: Option<String>,
+}
+
+impl MemoryExchangeResponse {
+    /// Whether this answer came from `expected`. An absent id (older peer) matches only
+    /// `default`, so a non-default requester never merges a default store's rows.
+    pub fn matches_supervisor_id(&self, expected: &crate::supervisor_home::SupervisorId) -> bool {
+        match self.supervisor_id.as_deref() {
+            None => expected.is_default(),
+            Some(actual) => actual == expected.as_str(),
+        }
+    }
 }
 
 async fn migrate_store(pool: &SqlitePool) -> Result<()> {

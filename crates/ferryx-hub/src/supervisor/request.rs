@@ -131,6 +131,7 @@ pub fn status_for_code(code: &str) -> u16 {
         | "RUN_MISMATCH"
         | "SESSION_MISMATCH"
         | "TURN_IN_FLIGHT"
+        | "SUPERVISOR_NOT_HOSTED"
         | NOTHING_TO_RELEASE
         | super::memory::MEMORY_CONTENT_RETAINED
         | super::memory::MEMORY_REFUSED

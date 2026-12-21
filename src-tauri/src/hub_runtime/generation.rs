@@ -681,7 +681,8 @@ pub(super) async fn spawn_generation(
                 )
             });
             ferryx_hub::meta::mhc_supervisor::MhcSupervisor::new(
-                ferryx_hub::meta::mhc_profile::MhcProfile::new(&data_dir, config),
+                ferryx_hub::meta::mhc_profile::MhcProfile::new(&data_dir, config)
+                    .with_supervisor_id(crate::hub_runtime::hosted_bot()),
                 std::sync::Arc::new(ferryx_hub::meta::mhc_supervisor::ProcessLauncher::new()),
             )
         })
