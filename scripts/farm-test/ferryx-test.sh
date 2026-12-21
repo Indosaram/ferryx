@@ -37,7 +37,7 @@ if [ "$(os)" = windows ] && [ -x /c/Strawberry/perl/bin/perl.exe ]; then
 fi
 ensure_sccache
 [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
-if [ "$(os)" = linux ]; then
+if [ "$(os)" = linux ] || [ "$(os)" = windows ]; then
   # Multi-GB staticlib/cdylib outputs overflow the runner disk; tests need only the rlib.
   [ -f src-tauri/Cargo.toml ] && sed -i 's/^crate-type = .*/crate-type = ["rlib"]/' src-tauri/Cargo.toml
 fi

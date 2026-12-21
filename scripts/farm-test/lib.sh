@@ -156,7 +156,10 @@ ensure_voice_build_tools() {
   rustup component add llvm-tools >/dev/null
   if [ "$(os)" = windows ]; then
     ensure_msvc_env
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-C:/t}"
+    # Hosted runners keep the workspace on D:, which has room for a debug target; C: does not.
+    local drive=C
+    [ -d /d ] && drive=D
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$drive:/t}"
   fi
   if ! command -v meson >/dev/null || ! command -v ninja >/dev/null; then
     case "$(os)" in
