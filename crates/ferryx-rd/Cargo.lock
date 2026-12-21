@@ -1081,6 +1081,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-rd-voice"
+version = "0.1.0"
+dependencies = [
+ "audiopus_sys",
+ "opus",
+]
+
+[[package]]
 name = "ffmpeg-next"
 version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
