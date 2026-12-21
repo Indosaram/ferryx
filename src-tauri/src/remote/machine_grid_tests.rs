@@ -599,13 +599,16 @@ async fn machine_terminal_rejects_malformed_render_and_geometry() {
 #[tokio::test]
 async fn machine_terminal_grid_emits_initial_replay_and_live_grid() {
     let fixture = MachineTestFixture::new().await;
+    // The session runs a real shell whose prompt can land before this output; under a long
+    // cwd it fills most of the row, and a marker written after it wraps onto the next row where
+    // a per-row match never finds it. Each marker therefore starts its own line.
     fixture
         .owner
         .terminal_service()
         .output_hub()
         .publish(
             &fixture.session_id,
-            b"\x1b[32mINITIAL_REPLAY_GRID\x1b[0m\r\n".to_vec(),
+            b"\r\n\x1b[32mINITIAL_REPLAY_GRID\x1b[0m\r\n".to_vec(),
         )
         .expect("publish replay output");
 
@@ -648,7 +651,7 @@ async fn machine_terminal_grid_emits_initial_replay_and_live_grid() {
         .output_hub()
         .publish(
             &fixture.session_id,
-            b"\x1b[31mLIVE_GRID_OUTPUT\x1b[0m\r\n".to_vec(),
+            b"\r\n\x1b[31mLIVE_GRID_OUTPUT\x1b[0m\r\n".to_vec(),
         )
         .expect("publish live output");
 
