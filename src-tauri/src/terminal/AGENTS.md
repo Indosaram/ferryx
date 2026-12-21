@@ -39,13 +39,37 @@ daemon-side parse of each session's screen.
   a restarted GUI replays from scratch, split into whole VT units with separate text (512 KiB,
   5,000 lines) and image (16x text) budgets, under the daemon-wide `scrollback_budget.rs` ceiling.
   Do not try to serve full replay from the ring or delta replay from retained history.
+- **Retained text is LZ4-compressed** (`lz4_flex`). A text record is compressed once it is sealed:
+  either its block fills, or `seal()` closes it at an addressable boundary. A block is full at
+  `text_block_bytes` (2-32 KiB on budgets of 8 KiB or more) or at 1/64 of the line cap.
+  Records shorter than 512 B (`MIN_COMPRESS_RECORD_BYTES`) stay raw, and so does any record that
+  would not shrink. Eviction drops whole front records until three caps all hold:
+  - Resident (compressed) bytes against the text budget.
+  - Retained lines against the line cap.
+  - Raw bytes against `UNCOMPRESSED_TEXT_RATIO` (4) times the budget, so a compressible flood
+    cannot make a replay or handover export materialize an unbounded buffer.
+
+  Evicted records reach the prelude recorder decompressed. Readers (`records()`, `RetainedPiece::bytes()`)
+  return `Cow<[u8]>`: raw records are borrowed and compressed ones are decoded on read.
+  `FERRYX_RETAINED_COMPRESSION=0` (or `false`), read once per process, keeps every record raw
+  for rollback and A/B runs. Tests that pin raw byte budgets use `with_compression(.., false)`.
 - **Fan-out**. Subscribers receive the reader's own allocation as `Bytes` (no per-subscriber copy)
   over one broadcast per session (64 chunks deep; `Lagged` is recovered through `ReplayGap`).
 - **ScreenMirror** (`screen_mirror.rs`). The only daemon-side libghostty instance per session. Full
   attaches ship its screen, and `SubscribeGrid` frames, the title signal (`screen_title`, titles
   capped at 1024 bytes), the agent observer (`visible_screen_text`) and the reference-chat screen
-  cache all read it. Its scrollback is compressed once the session goes quiet. Never build a
-  second private parser for a session in the daemon.
+  cache all read it. Never build a second private parser for a session in the daemon.
+- **Screen-mirror compression driver** (`output_hub.rs`). A mirror's scrollback is compressed
+  once the session goes quiet, but mirrors only arm deadlines. One task per hub,
+  `drive_hub_screen_compression`, runs them:
+  - It sleeps until the earliest due mirror plus `SCREEN_MIRROR_COALESCING_SLACK` (250 ms).
+  - Each wakeup runs up to `SCREEN_MIRROR_COMPRESSION_STEPS_PER_WAKEUP` (64) steps on every due
+    mirror.
+  - It parks when nothing is scheduled, and holds the session map weakly.
+  - It follows the `scrollback_compression` terminal preference, not
+    `FERRYX_RETAINED_COMPRESSION`.
+
+  A burst of sessions arming at once costs one wakeup. The output path itself never compresses.
 
 ## FOREGROUND DETECTION
 - The process listing is read in process: Linux `/proc`, macOS one `sysctl(KERN_PROC_ALL)`,
@@ -55,6 +79,22 @@ daemon-side parse of each session's screen.
 - A busy pane asks for a listing at most once per `FOREGROUND_LISTING_INTERVAL` (2 s,
   `src-tauri/src/daemon/server.rs`). Sampling frequency is not a state timeout: only positive process evidence
   changes state.
+- **Unchanged-marker backoff (Unix).** The foreground observer lives in
+  `src-tauri/src/daemon/server.rs`, not in this directory. Each pane has a cheap marker: its
+  foreground process group (`tcgetpgrp`). A pane that keeps streaming with the marker the last
+  listing saw waits `FOREGROUND_UNCHANGED_MARKER_INTERVAL` (15 s) between listings instead of
+  2 s. `FERRYX_FOREGROUND_UNCHANGED_MARKER_SECS` takes positive whole seconds, up to 3600;
+  anything else keeps 15 s.
+  - The marker is still re-read every `FOREGROUND_POLL` (250 ms), so a changed marker is listed
+    at once.
+  - Touches from such a pane wake no observer pass of their own.
+  - A pane that falls quiet goes back to the 2 s listing.
+- **Safety listing.** The 30 s listing (`FOREGROUND_SAFETY_REFRESH`) runs only within 60 s
+  (`FOREGROUND_SAFETY_WINDOW`) of a marker change, so an idle daemon lists nothing. Past that
+  window, an active pane is still listed at the unchanged-marker interval. That listing catches
+  an `exec` or an OSC 7501 reporter exiting inside an unchanged group.
+- **ConPTY.** Windows has no marker, so a missing marker never counts as unchanged. ConPTY panes
+  keep the 2 s activity-driven listings however long they stream. Tests pin all three behaviours.
 
 ## COMMANDS
 ```bash
