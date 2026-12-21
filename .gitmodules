@@ -1,3 +1,6 @@
 [submodule "src-tauri/vendor/ghostty"]
 	path = src-tauri/vendor/ghostty
 	url = https://github.com/Indosaram/ghostty.git
+[submodule "drivers/macos/third_party/libASPL"]
+	path = drivers/macos/third_party/libASPL
+	url = https://github.com/gavv/libASPL
