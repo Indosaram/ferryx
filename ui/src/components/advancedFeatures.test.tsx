@@ -153,7 +153,7 @@ const CORE_ENTRIES = {
   // level) that every chat pane reads, so it must be reachable on a fresh install.
   // Order follows the grouped nav (Workspace, Agents, Connections, Account). Plan stays disabled
   // without an account session, which no test here stores.
-  settingsSections: ["General", "Appearance", "Terminal", "Keyboard Shortcuts", "Chat", "Agents", "Voice", "Remote", "Vault", "Permissions"],
+  settingsSections: ["General", "Appearance", "Terminal", "Keyboard Shortcuts", "Chat", "Agents", "Voice", "Remote", "MCP Server", "Vault", "Permissions"],
   newBrowserTab: false,
   dagBadge: false,
 };
@@ -170,6 +170,7 @@ const ALL_ENTRIES = {
     "Agents",
     "Voice",
     "Remote",
+    "MCP Server",
     "Browser",
     "Notifications",
     "Vault",
