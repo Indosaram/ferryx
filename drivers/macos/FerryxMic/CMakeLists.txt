@@ -14,11 +14,18 @@ endif()
 set(FERRYXMIC_VERSION "1.0.0")
 set(FERRYXMIC_FACTORY_UUID "2DCF459A-1608-435B-A1E4-08FE3B58CBA4")
 
-set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../third_party/libASPL libASPL EXCLUDE_FROM_ALL)
-
 find_library(LIB_CoreFoundation CoreFoundation REQUIRED)
 find_library(LIB_CoreAudio CoreAudio REQUIRED)
+
+# libASPL is compiled from its sources (the generated *.g.cpp files are committed
+# upstream) instead of through its own CMakeLists, which needs git tags that a shallow
+# submodule checkout does not have.
+set(LIBASPL_DIR ${CMAKE_CURRENT_LIST_DIR}/../third_party/libASPL)
+file(GLOB LIBASPL_SOURCES CONFIGURE_DEPENDS ${LIBASPL_DIR}/src/*.cpp)
+add_library(libASPL STATIC ${LIBASPL_SOURCES})
+target_include_directories(libASPL PUBLIC ${LIBASPL_DIR}/include PRIVATE ${LIBASPL_DIR}/src)
+target_compile_options(libASPL PRIVATE -Wno-invalid-offsetof -Wno-unused-parameter)
+target_link_libraries(libASPL PUBLIC ${LIB_CoreFoundation})
 
 add_library(FerryxMic MODULE src/FerryxMic.cpp)
 target_compile_options(FerryxMic PRIVATE -Wall -Wextra -Wno-four-char-constants)
