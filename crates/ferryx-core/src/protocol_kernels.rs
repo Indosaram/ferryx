@@ -924,9 +924,15 @@ mod tests {
 
     #[test]
     fn activity_words_are_whitelisted() {
-        assert_eq!(AgentStateWord::admit("working"), Some(AgentStateWord::Working));
+        assert_eq!(
+            AgentStateWord::admit("working"),
+            Some(AgentStateWord::Working)
+        );
         assert_eq!(AgentStateWord::admit("Working"), None);
-        assert_eq!(AgentStateWord::parse(" Working "), Some(AgentStateWord::Working));
+        assert_eq!(
+            AgentStateWord::parse(" Working "),
+            Some(AgentStateWord::Working)
+        );
         assert_eq!(sanitize_activity_state(" Blocked "), Some("waiting"));
         assert_eq!(sanitize_activity_state("idle"), None);
     }

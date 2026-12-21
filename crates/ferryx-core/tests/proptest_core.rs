@@ -9,10 +9,10 @@ use ferryx_core::handover::{
     HandoverTransaction, SessionInventoryEntry,
 };
 use ferryx_core::protocol_kernels::{
-    resolve_agent_state, sanitize_activity_state, AgentActivity, AgentBlockedKind,
-    AgentOutcome, AgentStateEffect, AgentStateInput, AgentStateOrigin, AgentStateWord,
-    EpochFenceError, ProgramReport, ProgramReportState, RemoteDesktopLock,
-    SessionLifecycleRegistryKernel, SessionProcessState,
+    resolve_agent_state, sanitize_activity_state, AgentActivity, AgentBlockedKind, AgentOutcome,
+    AgentStateEffect, AgentStateInput, AgentStateOrigin, AgentStateWord, EpochFenceError,
+    ProgramReport, ProgramReportState, RemoteDesktopLock, SessionLifecycleRegistryKernel,
+    SessionProcessState,
 };
 use ferryx_core::ring_buffer::{
     chunk_byte_offset, plan_ring_eviction, validate_chunk_sequence, ReplayGap,
@@ -629,10 +629,9 @@ fn arb_agent_state_step() -> impl Strategy<Value = (AgentStateInput, AgentActivi
                 unchanged,
             }
         }),
-        prop::option::of((report_state, arb_kind()))
-            .prop_map(|report| AgentStateInput::Protocol(
-                report.map(|(state, kind)| ProgramReport { state, kind })
-            )),
+        prop::option::of((report_state, arb_kind())).prop_map(|report| AgentStateInput::Protocol(
+            report.map(|(state, kind)| ProgramReport { state, kind })
+        )),
         Just(AgentStateInput::ManualReset),
         Just(AgentStateInput::RemoteRelease),
         Just(AgentStateInput::ForegroundRelease),
@@ -849,14 +848,13 @@ proptest! {
             }
             let became_working = next.as_ref().is_some_and(|after| after.word == "working")
                 && !previous.as_ref().is_some_and(|before| before.word == "working");
-            if became_working {
-                prop_assert!(matches!(
-                    input,
-                    AgentStateInput::Report
-                        | AgentStateInput::Legacy { .. }
-                        | AgentStateInput::Protocol(_)
-                ));
-            }
+            let reported = matches!(
+                input,
+                AgentStateInput::Report
+                    | AgentStateInput::Legacy { .. }
+                    | AgentStateInput::Protocol(_)
+            );
+            prop_assert!(!became_working || reported, "{input:?} made the session run");
             retained = next;
         }
         if let Some(presented) = sanitize_activity_state(&raw) {

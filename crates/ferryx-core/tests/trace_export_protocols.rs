@@ -173,14 +173,20 @@ fn frame(word: &str, origin: AgentStateOrigin) -> AgentActivity {
 
 /// Raw activity words the remote gateway may be handed, run through `sanitize_activity_state`.
 const SANITIZE_INPUTS: [&str; 9] = [
-    "working", "waiting", "blocked", "done", "idle", " Blocked ", "DONE", "garbage", "",
+    "working",
+    "waiting",
+    "blocked",
+    "done",
+    "idle",
+    " Blocked ",
+    "DONE",
+    "garbage",
+    "",
 ];
 
 #[test]
 fn trace_export_agent_state() {
-    let protocol = |state, kind| {
-        AgentStateInput::Protocol(Some(ProgramReport { state, kind }))
-    };
+    let protocol = |state, kind| AgentStateInput::Protocol(Some(ProgramReport { state, kind }));
     let same_agent = AgentStateInput::ForegroundObserved {
         sighted: true,
         other_agent: false,
@@ -264,7 +270,10 @@ fn trace_export_agent_state() {
             "step {step}: {recorded}"
         );
         if let AgentStateEffect::Ignore = effect {
-            assert_eq!(after, retained, "step {step}: an ignored input changed the state");
+            assert_eq!(
+                after, retained,
+                "step {step}: an ignored input changed the state"
+            );
         }
         lines.push(recorded);
         retained = after;
