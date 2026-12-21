@@ -180,6 +180,7 @@ impl Harness {
             output_name: None,
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(false)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES,
         };
         let (host, observer) = HostServer::bind_synthetic_for_test(

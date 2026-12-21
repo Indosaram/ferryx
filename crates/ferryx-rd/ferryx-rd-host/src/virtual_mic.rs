@@ -2,8 +2,8 @@
 //! host programs record from while a guest talks.
 //!
 //! The host mixer writes one 10 ms block of 48 kHz mono `f32` at a time. Each
-//! OS has its own sink; a target without one yet gets [`UnsupportedSink`], so
-//! callers never need a `cfg` of their own.
+//! OS has its own sink; any other target gets [`UnsupportedSink`], so callers
+//! never need a `cfg` of their own.
 
 use ferryx_rd_proto::MicSinkState;
 
@@ -39,7 +39,15 @@ pub fn open_virtual_mic() -> Box<dyn VirtualMicSink> {
     {
         Box::new(crate::virtual_mic_linux::PipeWireMicSink::open())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(crate::virtual_mic_macos::HalMicSink::open())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::virtual_mic_windows::open_sink()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         Box::new(UnsupportedSink)
     }
@@ -51,7 +59,15 @@ pub fn probe_virtual_mic() -> MicSinkState {
     {
         crate::virtual_mic_linux::probe()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::virtual_mic_macos::probe()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::virtual_mic_windows::probe_sink_state()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         MicSinkState::Unsupported
     }
