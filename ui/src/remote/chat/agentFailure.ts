@@ -1,0 +1,77 @@
+import { userFacingError } from "../userFacingError";
+import type { ReferencePart } from "./referenceTypes";
+
+/**
+ * The agent's own failed requests, told apart from its replies.
+ *
+ * The wire has no typed error part. When a request fails (`stopReason: "error"`), the omo, omp,
+ * gjc and pi history readers record its `errorMessage` as a plain text part `Error: <message>`
+ * (`src-tauri/src/remote/reference_chat/history_omo.rs`). An agent that retries a dead provider
+ * leaves one such part per attempt, and the chat drew each as an assistant paragraph.
+ *
+ * Only two narrow shapes count, both after the reader's exact `Error: ` prefix:
+ * - a transport failure: `transport error`, or a connect-level failure (connection refused, tcp
+ *   connect error, ECONNREFUSED, timed out);
+ * - a provider status failure: an HTTP status first (`Error: 529 {...}`) or a JSON error body.
+ * Anything else, including a reply that starts with "Error: the build failed", stays a reply.
+ */
+export const AGENT_FAILURE_SOURCE = "agent-failure";
+
+const TRANSPORT_FAILURE =
+  /^Error: (?:transport error\b|[^\n]*\b(?:connection refused|tcp connect error|ECONNREFUSED|timed out)\b)/i;
+const PROVIDER_STATUS_FAILURE = /^Error: (?:[1-5]\d\d\b|\{\s*"(?:type|error)"\s*:)/;
+
+type AgentFailureKind = "transport" | "provider";
+
+function agentFailureKind(text: string): AgentFailureKind | null {
+  const trimmed = text.trim();
+  if (TRANSPORT_FAILURE.test(trimmed)) return "transport";
+  if (PROVIDER_STATUS_FAILURE.test(trimmed)) return "provider";
+  return null;
+}
+
+/** Whether a text part is one of the agent's failed requests rather than something it said. */
+export function isAgentFailureText(text: string): boolean {
+  return agentFailureKind(text) !== null;
+}
+
+/**
+ * Each run of consecutive failed requests becomes one notice part: its unique raw texts (in
+ * order) are the details, and `attempts` counts the run. Every other part is kept as it was.
+ */
+export function collapseAgentFailures(parts: readonly ReferencePart[]): readonly ReferencePart[] {
+  if (!parts.some((part) => part.kind === "text" && isAgentFailureText(part.text))) return parts;
+  const out: ReferencePart[] = [];
+  let run: { texts: string[]; attempts: number; id?: string | null } | null = null;
+  const flush = () => {
+    if (run === null) return;
+    out.push({
+      kind: "notice",
+      text: run.texts.join("\n\n"),
+      source: AGENT_FAILURE_SOURCE,
+      attempts: run.attempts,
+      ...(run.id ? { id: run.id } : {}),
+    });
+    run = null;
+  };
+  for (const part of parts) {
+    if (part.kind === "text" && isAgentFailureText(part.text)) {
+      const text = part.text.trim();
+      if (run === null) run = { texts: [], attempts: 0, id: part.id };
+      run.attempts += 1;
+      if (!run.texts.includes(text)) run.texts.push(text);
+      continue;
+    }
+    flush();
+    out.push(part);
+  }
+  flush();
+  return out;
+}
+
+/** The notice's one line: what went wrong in words a phone user reads, and how many times. */
+export function agentFailureLabel(text: string, attempts: number | null | undefined): string {
+  const transport = text.split("\n\n").some((raw) => agentFailureKind(raw) === "transport");
+  const sentence = userFacingError({ code: transport ? "AGENT_PROVIDER_UNREACHABLE" : "AGENT_FAILED" });
+  return attempts !== null && attempts !== undefined && attempts > 1 ? `${sentence} · ${attempts} attempts` : sentence;
+}

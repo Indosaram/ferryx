@@ -524,7 +524,8 @@ function PhoneWorktreeRows({ section, sidebar, project, node, live, locked, mach
             <ThreadRowBody
               leading={<GitBranch aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />}
               title={nodeLabel}
-              subtitle={[terminalsText ?? (slot ? null : "No agent running"), prText].filter(Boolean).join(" · ")}
+              // An idle worktree is just its branch name; "No agent running" on every row was noise.
+              subtitle={[terminalsText, prText].filter(Boolean).join(" · ")}
               active={live.active}
               trailing={reason ?? (live.supervisorTyping ? (
                 <span data-testid="worktree-supervisor-slot" className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground">

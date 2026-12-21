@@ -252,7 +252,8 @@ describe("remote sidebar on a phone", () => {
     render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
     const button = screen.getByRole("button", { name: /main/ });
     expect(button).toHaveClass("min-h-12");
-    expect(button).toHaveTextContent("No agent running · #42 open");
+    expect(button).toHaveTextContent("#42 open");
+    expect(button).not.toHaveTextContent("No agent running");
   });
 
   it("does not select an out-of-date worktree in grouped touch mode", () => {

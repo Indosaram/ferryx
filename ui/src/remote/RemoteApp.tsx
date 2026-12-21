@@ -397,6 +397,7 @@ import {
   REPAIR_REQUIRED,
 } from "./relayE2E";
 import { userFacingError } from "./userFacingError";
+import { collapseAgentFailures } from "./chat/agentFailure";
 import { remoteVoicePort, type VoiceFetch } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import { createRemoteMailTransport } from "./remoteMailTransport";
@@ -1479,7 +1480,9 @@ function chatSlideJoin(previous: readonly MobileChatMessageProps[], next: readon
 function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[] {
   return page.turns.map((turn) => {
     const seed = chatTurnSeed(turn);
-    const text = turn.parts
+    // The agent's own failed requests arrive as `Error: ...` text; they are notices, not prose.
+    const parts = turn.role === "assistant" ? collapseAgentFailures(turn.parts) : turn.parts;
+    const text = parts
       .map((part) =>
         part.kind === "text" || part.kind === "thinking" || part.kind === "compact" ? part.text : null,
       )
@@ -1490,7 +1493,7 @@ function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[]
       role: turn.role,
       content: text,
       timestamp: turn.startedAt ?? undefined,
-      referenceParts: turn.parts,
+      referenceParts: parts,
       referenceSource: turn.source ?? null,
       referenceAbandoned: turn.abandoned ?? null,
       referenceMeta: turn.meta ?? null,

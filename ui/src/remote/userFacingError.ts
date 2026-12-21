@@ -61,6 +61,8 @@ const CODE_COPY: Record<string, CodeCopy> = {
   PLAN_LIMIT: { message: "Your plan's limit has been reached." },
   HUB_UNAVAILABLE: { message: "The supervisor isn't running on that computer." },
   UNSUPPORTED: { message: "That computer's Ferryx version doesn't support this yet.", hint: "Update Ferryx on it." },
+  AGENT_PROVIDER_UNREACHABLE: { message: "The agent couldn't reach its model provider" },
+  AGENT_FAILED: { message: "The agent hit an error" },
   BROWSER_INVALID_REFERENCE: { message: "That page element is no longer there.", hint: "Refresh the page view and try again." },
 };
 
