@@ -15,17 +15,26 @@ fi
 $SUDO apt-get update -qq
 $SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl git unzip xz-utils zstd \
   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
-  libxdo-dev libasound2-dev protobuf-compiler clang libclang-dev \
+  libxdo-dev libasound2-dev protobuf-compiler clang libclang-dev meson ninja-build \
   libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libva-dev libdrm-dev \
   pipewire pipewire-bin wireplumber pipewire-pulse \
   libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
   libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev \
   libxrandr-dev libxfixes-dev libxtst-dev libxi-dev \
   fonts-dejavu-core fonts-noto-color-emoji
+# webrtc-audio-processing's meson.build needs meson >= 0.63 and Ubuntu 22.04 ships 0.61: take a
+# newer one from PyPI into a venv (PEP 668 refuses system pip) and link it ahead of /usr/bin.
+meson_version=$(meson --version 2>/dev/null || echo 0)
+if [ "$(printf '%s\n' 0.63 "$meson_version" | sort -V | head -n1)" != 0.63 ]; then
+  $SUDO apt-get install -y -qq --no-install-recommends python3-venv
+  $SUDO python3 -m venv /opt/ferryx-meson
+  $SUDO /opt/ferryx-meson/bin/pip install --quiet --upgrade 'meson>=0.63'
+  $SUDO ln -sf /opt/ferryx-meson/bin/meson /usr/local/bin/meson
+fi
 # The rustc rust-toolchain.toml pins (CI and every host use it, so they share sccache
 # entries); clippy/rustfmt are what the gate commands need, and --profile minimal excludes them.
 if ! command -v cargo >/dev/null 2>&1; then
-  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --component clippy --component rustfmt
+  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --component clippy --component rustfmt --component llvm-tools
 fi
 # Present only when rustup installed into $HOME; images with a system Rust (instabox: /opt/rust
 # behind /usr/local/bin/cargo) have none and already put cargo on PATH.

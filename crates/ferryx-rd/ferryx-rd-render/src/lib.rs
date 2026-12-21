@@ -7,8 +7,12 @@
 //! No alternative sink or format conversion is supplied by this crate.
 
 mod audio;
+#[cfg(feature = "voice-processing")]
+mod voice;
 
 pub use audio::*;
+#[cfg(feature = "voice-processing")]
+pub use voice::{VoiceProcessor, VoiceStats};
 
 /// Cursor overlay state consumed by the platform renderer.
 #[derive(Debug, Clone, Copy, PartialEq)]

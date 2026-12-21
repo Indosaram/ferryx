@@ -67,7 +67,7 @@ log "package manager: $PKG_MANAGER"
 #    each distro's package names.
 PACMAN_PKGS=(
   base-devel curl wget file git rsync unzip xz zstd jq patchelf pkgconf cmake
-  clang llvm
+  clang llvm meson ninja
   gtk3 webkit2gtk-4.1 libayatana-appindicator librsvg
   alsa-lib pipewire libpipewire wireplumber pipewire-pulse dbus libva libdrm mesa
   libxcb libx11 libxext libxrandr libxfixes libxtst libxi libevdev systemd-libs
@@ -79,9 +79,12 @@ log "installing native dependencies"
 # APT_PKGS mirrors the Linux list in .github/workflows/build-test.yml, plus the tools a build
 # host needs that the CI image happens to ship already (git, rsync, jq, cmake, pkg-config,
 # xz/unzip). libwebkit2gtk-4.1-dev pulls in the gtk3 headers, exactly as it does in CI.
+# meson + ninja build the bundled libwebrtc-audio-processing (ferryx-rd-render feature
+# `voice-processing`); on macOS that is `brew install meson ninja`, on Windows
+# `pip install meson ninja` (scripts/farm-test/lib.sh ensure_voice_build_tools does both).
 APT_PKGS=(
   build-essential pkg-config curl wget file git rsync unzip xz-utils zstd jq patchelf cmake
-  clang libclang-dev mold
+  clang libclang-dev mold meson ninja-build
   libwebkit2gtk-4.1-dev libxdo-dev libssl-dev
   libayatana-appindicator3-dev librsvg2-dev
   libasound2-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev
@@ -123,6 +126,17 @@ if [ "$PKG_MANAGER" = apt ]; then
       $SUDO apt-get install -y -qq --no-install-recommends libspa-0.2-dev libpipewire-0.3-dev
     fi
   fi
+
+  # webrtc-audio-processing's meson.build needs meson >= 0.63 and Ubuntu 22.04 ships 0.61: take a
+  # newer one from PyPI into a venv (PEP 668 refuses system pip) and link it ahead of /usr/bin.
+  meson_version=$(meson --version 2>/dev/null || echo 0)
+  if [ "$(printf '%s\n' 0.63 "$meson_version" | sort -V | head -n1)" != 0.63 ]; then
+    log "meson is $meson_version; installing meson >= 0.63 from PyPI"
+    $SUDO apt-get install -y -qq --no-install-recommends python3-venv
+    $SUDO python3 -m venv /opt/ferryx-meson
+    $SUDO /opt/ferryx-meson/bin/pip install --quiet --upgrade 'meson>=0.63'
+    $SUDO ln -sf /opt/ferryx-meson/bin/meson /usr/local/bin/meson
+  fi
 else
   # A partial upgrade (`pacman -Sy <pkgs>`) breaks Arch's rolling-release dependency
   # invariants - pipewire/systemd version pins reject it. Do the full upgrade the distro
@@ -156,6 +170,8 @@ if ! "$HOME/.cargo/bin/rustup" toolchain list | grep -q '^1\.100\.1'; then
   "$HOME/.cargo/bin/rustup" toolchain install 1.100.1 --component clippy --component rustfmt
 fi
 "$HOME/.cargo/bin/rustup" default 1.100.1 >/dev/null
+# rust-objcopy for the bundled webrtc-audio-processing build (rust-toolchain.toml lists it too).
+"$HOME/.cargo/bin/rustup" component add --toolchain 1.100.1 llvm-tools >/dev/null
 # The installers only edit shell rc files, which a non-interactive SSH session never
 # sources; put the toolchains on this script's PATH explicitly.
 export PATH="$HOME/.cargo/bin:$PATH"
