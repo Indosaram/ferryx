@@ -1359,9 +1359,12 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
         }
     }
 
-    // Bot, key and fingerprint rows are written by `account::supervisor_bots` with targeted SQL;
-    // a whole-store save only adds rows it does not find, never renames, revives or removes one,
-    // so an older snapshot cannot undo a rename, a delete or a token claim. A deletion is final.
+    // Bot and key rows are written by `account::supervisor_bots` with targeted SQL. Neither is
+    // ever removed, so a whole-store save only adds rows it does not find and never renames or
+    // revives one: an older snapshot cannot undo a rename or a delete (a deletion is final).
+    // Token fingerprints are not saved at all: a claim replacement or a delete removes rows, and
+    // only `supervisor_bots` may write the set, so a stale snapshot cannot bring a dropped claim
+    // back.
     if table_exists(tx, "supervisor_registry")? {
         let mut stmt = tx
             .prepare(
@@ -1403,33 +1406,6 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
                 .map_err(|e| {
                     format!("Failed to insert supervisor token key {}: {e}", key.user_id)
                 })?;
-        }
-    }
-    if table_exists(tx, "supervisor_token_fingerprints")? {
-        let mut stmt = tx
-            .prepare(
-                "INSERT INTO supervisor_token_fingerprints (user_id, supervisor_id, fingerprint, \
-                 platform) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(user_id, fingerprint) DO NOTHING",
-            )
-            .map_err(|e| format!("Failed to prepare supervisor_token_fingerprints insert: {e}"))?;
-        for claim in store
-            .supervisor_token_fingerprints
-            .values()
-            .flat_map(|claims| claims.values())
-        {
-            stmt.execute(params![
-                claim.user_id,
-                claim.supervisor_id,
-                claim.fingerprint,
-                claim.platform
-            ])
-            .map_err(|e| {
-                format!(
-                    "Failed to insert supervisor token fingerprint {}/{}: {e}",
-                    claim.user_id, claim.supervisor_id
-                )
-            })?;
         }
     }
 

@@ -1468,6 +1468,22 @@ fn primary_lease_step(
     }
 }
 
+/// The lease capabilities an account-enabled relay advertises for the store in `dir`:
+/// `supervisorLeaseV1` always, and `supervisorLeaseV2` only when the store has the bot
+/// registry. A read-only replica that predates schema v9 knows bot `default` only, and a client
+/// that believed it served bots would read every other bot as deleted.
+fn supervisor_lease_capabilities(dir: &std::path::Path) -> Vec<String> {
+    let mut capabilities = vec![SUPERVISOR_LEASE_CAPABILITY.to_string()];
+    match lease::lease_read(dir, |conn| bots::registry_exists(conn)) {
+        Ok(true) => capabilities.push(SUPERVISOR_LEASE_V2_CAPABILITY.to_string()),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%error, "supervisor bot registry check failed; not advertising v2")
+        }
+    }
+    capabilities
+}
+
 /// Advances the supervisor lease epoch of the account store in `dir` and returns the new epoch.
 ///
 /// A standby promotion runs this (`ferryx-relay bump-lease-epoch`) after the relay is stopped
@@ -6826,13 +6842,13 @@ async fn authenticate_control_socket(
         audience: Some(state.inner.control_audience.clone()),
         // Only an account-enabled relay can answer lease requests; without account state a
         // daemon keeps today's single-machine behavior.
-        capabilities: if state.account_state().is_some() {
-            vec![
-                SUPERVISOR_LEASE_CAPABILITY.to_string(),
-                SUPERVISOR_LEASE_V2_CAPABILITY.to_string(),
-            ]
-        } else {
-            Vec::new()
+        capabilities: match state.account_state() {
+            Some(account) => crate::ipc::run_blocking(move || {
+                Ok(supervisor_lease_capabilities(&account.data_dir))
+            })
+            .await
+            .unwrap_or_else(|_| vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]),
+            None => Vec::new(),
         },
     };
     // Set false when a refusal is not the caller's credential (billing, suspension, disk).
@@ -19307,6 +19323,45 @@ mod tests {
         assert_eq!(create.reason_code.as_deref(), Some(LEASE_READ_ONLY));
         let lookup = state.answer_supervisor_bot("owned-machine", &lookup_req("work"), LEASE_T0);
         assert_eq!(lookup.outcome, SupervisorBotOutcome::Ok);
+        set_standby(&account, false);
+    }
+
+    /// A store with the bot registry advertises `supervisorLeaseV2`; a read-only replica that
+    /// predates schema v9 advertises v1 only and answers a non-default bot as unsupported, never
+    /// as unknown.
+    #[test]
+    fn a_pre_v9_standby_advertises_v1_only_and_reports_other_bots_unsupported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, account) = lease_relay(tmp.path());
+        assert_eq!(
+            supervisor_lease_capabilities(&account.data_dir),
+            vec![
+                SUPERVISOR_LEASE_CAPABILITY.to_string(),
+                SUPERVISOR_LEASE_V2_CAPABILITY.to_string()
+            ]
+        );
+        // Turn the store into a pre-v9 replica: drop the registry tables and stop migrations.
+        {
+            let conn = rusqlite::Connection::open(
+                crate::account::store::store_sqlite::sqlite_store_path(&account.data_dir),
+            )
+            .unwrap();
+            conn.execute_batch(
+                "DROP TABLE supervisor_registry; DROP TABLE supervisor_token_keys; \
+                 DROP TABLE supervisor_token_fingerprints; PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        }
+        set_standby(&account, true);
+        assert_eq!(
+            supervisor_lease_capabilities(&account.data_dir),
+            vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]
+        );
+        let ack = state.answer_supervisor_lease("owned-machine", &query_bot_req("work"), LEASE_T0);
+        assert_eq!(ack.outcome, SupervisorLeaseOutcome::Unavailable);
+        assert_eq!(ack.reason_code.as_deref(), Some(lease::LEASE_UNSUPPORTED));
+        let default = state.answer_supervisor_lease("owned-machine", &query_req(), LEASE_T0);
+        assert_eq!(default.outcome, SupervisorLeaseOutcome::Released);
         set_standby(&account, false);
     }
 
