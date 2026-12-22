@@ -163,6 +163,7 @@ if [ "$prep_rc" -ne 0 ]; then
 fi
 
 merged_sha="$FX_BATCH_MERGED_SHA"
+base_sha="$FX_BATCH_BASE_SHA"
 ci_ref="$FX_BATCH_CI_REF"
 gate_rc=0
 dispatch_one "$ci_ref" "$cmd_str" || gate_rc=$?
@@ -183,7 +184,9 @@ if [ "$attribute" -eq 1 ]; then
   for r in "${refs[@]}"; do
     r_sha=$(fx_batch_resolve_ref "$repo_root" "$r" 2>/dev/null || echo "$r")
     r_rc=0
-    dispatch_one "$r" "$cmd_str" || r_rc=$?
+    # Each ref is tested as the batch was: merged onto the same base commit.
+    fx_batch_prepare "$repo_root" "$base_sha" 1 "$r" && dispatch_one "$FX_BATCH_CI_REF" "$cmd_str" || r_rc=$?
+    fx_batch_cleanup
     if [ "$r_rc" -eq 0 ]; then
       attr_lines+=("  PASS  $r ($r_sha)")
     else

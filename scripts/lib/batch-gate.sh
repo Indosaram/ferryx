@@ -165,13 +165,15 @@ EOF
 
   if [ "$need_push" -eq 1 ]; then
     FX_BATCH_CI_REF="ci/batch-$(date +%s)-$$-$RANDOM"
+    # Set before the push: a signal during it must still delete the ref.
+    FX_BATCH_PUSHED=1
     if ! git -C "$FX_BATCH_WT" push --quiet -f origin "HEAD:refs/heads/$FX_BATCH_CI_REF" >/dev/null 2>&1; then
       echo "batch-gate: failed to push temporary ref $FX_BATCH_CI_REF to origin" >&2
       FX_BATCH_CI_REF=""
+      FX_BATCH_PUSHED=0
       return 1
     fi
     git -C "$repo" fetch --quiet origin "refs/heads/$FX_BATCH_CI_REF:refs/remotes/origin/$FX_BATCH_CI_REF" >/dev/null 2>&1 || true
-    FX_BATCH_PUSHED=1
   fi
 
   echo "batch-gate: merged ${#ref_list[@]} refs onto $base ($FX_BATCH_BASE_SHA) -> $FX_BATCH_MERGED_SHA (${FX_BATCH_CI_REF:-local-only})" >&2
@@ -217,13 +219,15 @@ fx_batch_prepare_single() {
 
   if [ "$need_push" -eq 1 ]; then
     FX_BATCH_CI_REF="ci/batch-$(date +%s)-$$-$RANDOM"
+    # Set before the push: a signal during it must still delete the ref.
+    FX_BATCH_PUSHED=1
     if ! git -C "$FX_BATCH_WT" push --quiet -f origin "HEAD:refs/heads/$FX_BATCH_CI_REF" >/dev/null 2>&1; then
       echo "batch-gate: failed to push temporary ref $FX_BATCH_CI_REF to origin" >&2
       FX_BATCH_CI_REF=""
+      FX_BATCH_PUSHED=0
       return 1
     fi
     git -C "$repo" fetch --quiet origin "refs/heads/$FX_BATCH_CI_REF:refs/remotes/origin/$FX_BATCH_CI_REF" >/dev/null 2>&1 || true
-    FX_BATCH_PUSHED=1
   fi
   return 0
 }

@@ -258,6 +258,11 @@ test("batch gate failure reports tested revision without guessing culprit, and -
   expect(rAttr.code).toBe(1);
   expect(rAttr.err).toContain("PASS  feat/a");
   expect(rAttr.err).toContain("FAIL  feat/b");
+  // The merged run and both reruns compare against the exact base commit.
+  const base = git(f.repo, ["rev-parse", "origin/main"]);
+  const sent = readFileSync(`${sshLog}.scripts`, "utf8");
+  expect(sent.match(new RegExp(`export FERRYX_PREFLIGHT_BASE=[^;]*${base}`, "g"))).toHaveLength(3);
+  expect(rAttr.err.match(/merged 1 refs onto/g)).toHaveLength(2);
   const calls = readFileSync(f.callsLog, "utf8").trim().split("\n");
   expect(calls).toHaveLength(3);
   expect(calls[1]).toContain("ref=feat/a");
@@ -358,7 +363,7 @@ echo stubhost
     join(sBin, "ssh"),
     `#!/usr/bin/env bash
 if [ "\${*: -1}" = "sh -s" ]; then cat >/dev/null; echo __FERRYX_SCCACHE_READY__; exit 0; fi
-cat >/dev/null
+cat >>"$SSH_CALLS_LOG.scripts"
 echo "ssh_call" >> "$SSH_CALLS_LOG"
 count=$(wc -l < "$SSH_CALLS_LOG" | tr -d ' ')
 if [ "$count" -eq 1 ]; then
@@ -499,4 +504,24 @@ HOME="${remoteHome}" bash -l -s
   expect(rOk.code).toBe(0);
   expect(rOk.out + rOk.err).toContain("batch-gate: remote testing ");
   expect(git(remoteClone, ["worktree", "list", "--porcelain"])).not.toContain("/batch-");
+});
+
+test("SIGTERM during the ci ref push leaves no ref on origin", async () => {
+  const f = setupBatchGitFixture("term-push");
+  const pushed = join(f.root, "pushed");
+  // The first receive (the ci ref) stalls after the ref exists, while the client still waits.
+  writeFileSync(join(f.origin, "hooks", "post-receive"), `#!/bin/sh\ncat >/dev/null\n[ -e '${pushed}' ] && exit 0\ntouch '${pushed}'\nsleep 2\n`);
+  chmodSync(join(f.origin, "hooks", "post-receive"), 0o755);
+  const started = new Promise(resolve => {
+    const watcher = watch(f.root, () => existsSync(pushed) && (watcher.close(), resolve()));
+  });
+  const child = spawn("bash", ["-c", `. '${join(SCRIPTS, "lib", "batch-gate.sh")}'
+trap 'fx_batch_cleanup' EXIT
+trap 'fx_batch_cleanup; exit 143' TERM
+FERRYX_BATCH_WT_ROOT='${f.wtRoot}' fx_batch_prepare '${f.repo}' origin/main 1 feat/a`]);
+  const closed = new Promise(resolve => child.on("close", resolve));
+  await started;
+  child.kill("SIGTERM");
+  expect(await closed).toBe(143);
+  expect(git(f.origin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ci/"])).toBe("");
 });

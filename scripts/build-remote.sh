@@ -109,6 +109,8 @@ if [ "${#batch_refs[@]}" -gt 0 ]; then
     fx_batch_cleanup
     exit "$prep_rc"
   fi
+  # The exact base commit, which the pushed ref carries to the host; a host's origin/main may be old.
+  batch_base_sha=${FX_BATCH_BASE_SHA:-$(git -C "$batch_repo" merge-base "$batch_base" "$FX_BATCH_MERGED_SHA" 2>/dev/null || echo "$batch_base")}
   if [ "${FX_BATCH_PUSHED:-0}" -eq 1 ] && [ -n "${FX_BATCH_CI_REF:-}" ]; then
     export FERRYX_BUILD_REV="$FX_BATCH_CI_REF"
   fi
@@ -313,7 +315,7 @@ fi
 if [ -n "${FERRYX_PREFLIGHT_BASE:-}" ]; then
   preflight_env="${preflight_env}export FERRYX_PREFLIGHT_BASE=$(fx_shquote "$FERRYX_PREFLIGHT_BASE"); "
 elif [ "$batch_mode" -eq 1 ]; then
-  preflight_env="${preflight_env}export FERRYX_PREFLIGHT_BASE=$(fx_shquote "$batch_base"); "
+  preflight_env="${preflight_env}export FERRYX_PREFLIGHT_BASE=$(fx_shquote "$batch_base_sha"); "
 fi
 
 if [ -n "$gate_preflight" ]; then
@@ -968,7 +970,7 @@ if [ "$batch_mode" -eq 1 ] && [ "${#batch_refs[@]}" -ge 2 ] && [ "$status" -ne 0
       declare -a rerun_args=()
       [ -n "$pick_os" ] && rerun_args+=(--os "$pick_os")
       [ "$no_preflight" = "1" ] && rerun_args+=(--no-preflight)
-      rerun_args+=(--ref "$r" "$slug" -- "${cmd_argv[@]}")
+      rerun_args+=(--base "$batch_base_sha" --ref "$r" "$slug" -- "${cmd_argv[@]}")
       "$0" "${rerun_args[@]}" || r_rc=$?
       if [ "$r_rc" -eq 0 ]; then
         attr_lines+=("  PASS  $r ($r_sha)")
