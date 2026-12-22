@@ -10,9 +10,9 @@ use crate::ipc::{run_blocking, IpcError};
 use crate::notification::format_badge_label;
 use crate::notification::{
     open_system_notification_settings, open_system_notification_settings_with_launcher,
-    picked_audio_file, BadgeStamp, BadgeWriteDecision, BadgeWriteOrder, DispatchNotificationRequest,
-    DispatchNotificationResult, NativeNotificationBackend, NotificationActivations,
-    NotificationAudioPlayer, NotificationContent, NotificationOrderFence,
+    picked_audio_file, BadgeStamp, BadgeWriteDecision, BadgeWriteOrder,
+    DispatchNotificationRequest, DispatchNotificationResult, NativeNotificationBackend,
+    NotificationActivations, NotificationAudioPlayer, NotificationContent, NotificationOrderFence,
     NotificationPermissionRequestDto, NotificationPermissionStatusDto, NotificationPlatform,
     NotificationProbeResult, NotificationService, NotificationSound, NotificationTarget,
     OpenSystemSettingsResult, PickedAudioFile, PlaySoundResult, SetBadgeCountResult,
@@ -1365,9 +1365,8 @@ mod tests {
         let app = mock_app();
         let order = faked_order();
         order.fake_dock.as_ref().unwrap().lock().failures = 1;
-        let write = |seq| {
-            set_badge_count_from(app.handle().clone(), &order, "main", stamp(1, seq), 3)
-        };
+        let write =
+            |seq| set_badge_count_from(app.handle().clone(), &order, "main", stamp(1, seq), 3);
 
         // When: a count is written
         let refused = write(1).await;

@@ -12,7 +12,7 @@
  *       open {window} (a page started loading)       close {window}
  *       settled {badge}   (badge = the count the Dock finally holds)
  *)
-EXTENDS Naturals, Sequences, FiniteSets, Json, IOUtils, TLC
+EXTENDS Integers, Sequences, FiniteSets, Json, IOUtils, TLC
 
 Trace == ndJsonDeserialize(IOEnv.TRACE_PATH)
 
@@ -52,7 +52,6 @@ Rows(s, d, p, q) ==
 Expected(s, d, p, q) == Cardinality(Rows(s, d, p, q))
 
 Put(f, k, v) == [x \in DOMAIN f \cup {k} |-> IF x = k THEN v ELSE f[x]]
-Drop(f, k) == [x \in DOMAIN f \ {k} |-> f[x]]
 
 NoCount == -1
 Last(s) == IF s = <<>> THEN NoWindow ELSE s[Len(s)]

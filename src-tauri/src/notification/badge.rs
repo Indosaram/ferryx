@@ -188,7 +188,10 @@ impl BadgeWriteOrder {
     /// One write from `label`, dropped unless newer than that window's last one.
     pub fn write(&mut self, label: &str, stamp: BadgeStamp, count: u32) -> BadgeWriteDecision {
         if self.closed.contains(label)
-            || self.latest.get(label).is_some_and(|last| stamp <= last.stamp)
+            || self
+                .latest
+                .get(label)
+                .is_some_and(|last| stamp <= last.stamp)
         {
             return BadgeWriteDecision::Stale;
         }
@@ -629,4 +632,3 @@ mod tests {
         assert_eq!(order.begin_apply(), None);
     }
 }
-
