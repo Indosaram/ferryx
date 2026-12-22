@@ -63,7 +63,11 @@ fn bot_with_token(home: &Path, name: &str, token: &str, api: &str) -> Supervisor
     let bot_home = supervisor_home_in(home, &bot);
     std::fs::create_dir_all(bot_home.join("secrets")).unwrap();
     std::fs::write(bot_home.join("secrets/slack-bot-token"), token).unwrap();
-    std::fs::write(bot_home.join("env"), format!("FERRYX_HUB_SLACK_API={api}\n")).unwrap();
+    std::fs::write(
+        bot_home.join("env"),
+        format!("FERRYX_HUB_SLACK_API={api}\n"),
+    )
+    .unwrap();
     bot
 }
 
