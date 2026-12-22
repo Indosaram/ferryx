@@ -7,6 +7,29 @@ permissions:
   contents: read
   actions: read
 jobs:
+  deps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Download the test packages
+        run: |
+          set -euo pipefail
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "20";\n' | sudo tee /etc/apt/apt.conf.d/99-ci-retries
+          sudo apt-get clean
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --download-only \
+            libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
+            libpipewire-0.3-dev libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev \
+            libswscale-dev libswresample-dev libavdevice-dev \
+            pipewire pipewire-bin pipewire-pulse pipewire-alsa wireplumber pulseaudio-utils xvfb dbus iproute2 espeak-ng
+          mkdir qa-debs
+          cp /var/cache/apt/archives/*.deb qa-debs/
+          ls qa-debs | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qa-debs
+          path: qa-debs
+          retention-days: 7
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -42,12 +65,18 @@ jobs:
           path: qa-bin.tar.gz
           retention-days: 7
   measure:
-    needs: build
+    needs: [build, deps]
     strategy:
       fail-fast: false
       matrix:
         scenario: [direct, relay]
         attempt: [1, 2, 3, 4, 5]
+        include:
+          - { scenario: q1024, attempt: 1 }
+          - { scenario: q1024, attempt: 2 }
+          - { scenario: q2048, attempt: 1 }
+          - { scenario: load, attempt: 1 }
+          - { scenario: load, attempt: 2 }
     name: measure (${{ matrix.scenario }} ${{ matrix.attempt }})
     runs-on: ubuntu-latest
     timeout-minutes: 50
@@ -58,16 +87,18 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: qa-bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: qa-debs
+          path: qa-debs
       - name: Dependencies
-        timeout-minutes: 15
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           source scripts/farm-test/lib.sh
           ensure_bun
-          ensure_tauri_linux_deps
-          ensure_ferryx_linux_deps
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pipewire pipewire-bin pipewire-pulse pipewire-alsa wireplumber pulseaudio-utils xvfb dbus iproute2 espeak-ng
-          sudo modprobe sch_netem || sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-modules-extra-$(uname -r)"
+          # The packages were downloaded once by the deps job: no mirror is touched here.
+          sudo env DEBIAN_FRONTEND=noninteractive dpkg -i qa-debs/*.deb >/dev/null
           echo "BUN=$(command -v bun)" >> "$GITHUB_ENV"
           tar -xzf qa-bin.tar.gz
           ls -l qa-bin/lib qa-bin/bin
@@ -91,15 +122,17 @@ jobs:
           S: ${{ matrix.scenario }}
         run: |
           set +e -uo pipefail
-          flags=""; case $S in nogrant) flags="--grant off";; relay) flags="--relay-only";; impaired) flags="--impair";; long-direct) flags="--chirps 600";; long-relay) flags="--relay-only --chirps 600";; esac
+          flags=""; case $S in nogrant) flags="--grant off";; relay) flags="--relay-only";; impaired) flags="--impair";; q1024) flags="--quantum 1024";; q2048) flags="--quantum 2048";; long-direct) flags="--chirps 600";; long-relay) flags="--relay-only --chirps 600";; esac
           o="$PWD/out/$S"; mkdir -p "$o"; B="$PWD/qa-bin/bin"
           echo "SCENARIO $S nproc=$(nproc) load=$(cat /proc/loadavg) caps=CPUQuota300%,MemoryMax9G"
           ( while sleep 10; do echo "SAMPLE $(date -u +%T) load=$(cat /proc/loadavg) availMB=$(free -m | awk '/Mem:/{print $7}')"; done ) & s=$!
+          hogs=()
+          if [ "$S" = load ]; then for _ in $(seq $(( $(nproc) * 2 ))); do yes >/dev/null & hogs+=($!); done; fi
           rc=0
           sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=9G -p MemorySwapMax=1G -p CPUQuota=300% \
             env PATH="$PATH" HOME="$HOME" USER="$USER" \
             timeout 1500 "$BUN" scripts/qa/rd-mic-testbed.mjs --ferryx "$B/ferryx" --cli "$B/ferryx-cli" --relay-bin "$B/ferryx-relay" --out "$o" $flags 2>&1 | tee "$o/console.log" || rc=$?
-          kill $s
+          kill $s "${hogs[@]}"
           echo "SCENARIO $S end load=$(cat /proc/loadavg) EXIT=$rc"
           if [ -f "$o/harness.json" ]; then echo "JSON-BEGIN $S"; cat "$o/harness.json"; echo; echo "JSON-END $S"; fi
           for f in "$o"/*.log; do echo "LOG-BEGIN $f"; tail -40 "$f"; echo LOG-END; done

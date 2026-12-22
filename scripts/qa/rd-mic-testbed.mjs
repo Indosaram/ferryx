@@ -6,6 +6,7 @@
 //     [--relay-only]                 keep everything on the relay (no direct route or media path)
 //     [--grant off]                  leave the owner's microphone grant off
 //     [--impair]                     run the harness's netem pass on the viewer's veth
+//     [--quantum <frames>]           force the PipeWire graph's cycle size
 //
 // Host and viewer are separate Ferryx daemons (own runtime, data and home directories) in two
 // network namespaces joined by a veth pair this script creates, sharing one private PipeWire
@@ -40,6 +41,7 @@ const { values: args } = parseArgs({
     "relay-only": { type: "boolean", default: false },
     chirps: { type: "string", default: "60" },
     impair: { type: "boolean", default: false },
+    quantum: { type: "string" },
     forward: { type: "string" },
   },
 });
@@ -171,6 +173,7 @@ async function main() {
     // The session manager and the Pulse server exit if the PipeWire socket is not there yet.
     start("pipewire", hostNs, hostEnv, ["pipewire"]);
     await retryUntil("the private PipeWire server", () => tool(["pw-cli", "info", "0"]));
+    if (args.quantum) await tool(["pw-metadata", "-n", "settings", "0", "clock.force-quantum", args.quantum]);
     start("wireplumber", hostNs, hostEnv, ["wireplumber"]);
     start("pipewire-pulse", hostNs, hostEnv, ["pipewire-pulse"]);
     await retryUntil("the private Pulse server", () => tool(["pactl", "info"]));
