@@ -1949,7 +1949,11 @@ export async function setDirectAutoTrustDisabled(disabled: boolean): Promise<Dir
 
 
 export async function dispatchNotification(req: import('./types').DispatchNotificationArgs): Promise<import('./types').DispatchNotificationResult> {
-  return invokeCommand<import('./types').DispatchNotificationResult>('cmd_notification_dispatch', { request: req });
+  const stamp = await takePageStamp().catch(() => ({}));
+  return invokeCommand<import('./types').DispatchNotificationResult>('cmd_notification_dispatch', {
+    request: req,
+    ...stamp,
+  });
 }
 
 /**
@@ -1958,7 +1962,8 @@ export async function dispatchNotification(req: import('./types').DispatchNotifi
  */
 export async function withdrawNotification(target: import('./types').NotificationTarget): Promise<void> {
   if (!isTauri()) return;
-  await invokeCommand<void>('cmd_notification_withdraw', { target });
+  const stamp = await takePageStamp().catch(() => ({}));
+  await invokeCommand<void>('cmd_notification_withdraw', { target, ...stamp });
 }
 
 /**
@@ -2075,19 +2080,31 @@ export function normalizeBadgeCount(count: number): number {
 
 /** This window's badge write order, stamped at send: the backend drops a write not newer than
  * the last one from the same window, since invokes may arrive in any order. */
-let badgeClientSeq = 0;
-let badgePageGenerationPromise: Promise<number> | undefined;
+let pageClientSeq = 0;
+let pageGenerationPromise: Promise<number> | undefined;
 
 /** Fetches a monotonically increasing page generation from the backend process once per page
  * and memoizes the promise; a failed fetch is cleared so a later call can retry. */
-function getBadgePageGeneration(): Promise<number> {
-  if (!badgePageGenerationPromise) {
-    badgePageGenerationPromise = invokeCommand<number>("cmd_notification_page_generation").catch((err) => {
-      badgePageGenerationPromise = undefined;
+function getPageGeneration(): Promise<number> {
+  if (!pageGenerationPromise) {
+    pageGenerationPromise = invokeCommand<number>("cmd_notification_page_generation").catch((err) => {
+      pageGenerationPromise = undefined;
       throw err;
     });
   }
-  return badgePageGenerationPromise;
+  return pageGenerationPromise;
+}
+
+if (isTauri()) {
+  void getPageGeneration().catch(() => undefined);
+}
+
+/** This page's own order of a backend write. clientSeq is taken synchronously before awaiting
+ * the backend page generation so request order is preserved even across concurrent calls. */
+async function takePageStamp(): Promise<{ pageGeneration: number; clientSeq: number }> {
+  const clientSeq = ++pageClientSeq;
+  const pageGeneration = await getPageGeneration();
+  return { pageGeneration, clientSeq };
 }
 
 /** Sends this window's attention count; the backend shows the badge leader's newest count. */
@@ -2096,12 +2113,10 @@ export async function setBadgeCount(count: number): Promise<SetBadgeCountResult 
   if (!isTauri()) {
     return { supported: false, count: normalizedCount };
   }
-  const clientSeq = ++badgeClientSeq;
-  const pageGeneration = await getBadgePageGeneration();
+  const stamp = await takePageStamp();
   return invokeCommand("cmd_notification_set_badge_count", {
     count: normalizedCount,
-    pageGeneration,
-    clientSeq,
+    ...stamp,
   });
 }
 

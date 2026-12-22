@@ -97,7 +97,7 @@ export const FORK_NATIVE_PROVIDERS = Object.freeze(["claude", "codex"]);
 /**
  * Registry ids with a native reader. Port of
  * `ReferenceNativeHistoryKind::from_registry_id`
- * (src-tauri/src/remote/reference_chat/types.rs:201-220). Anything else is
+ * (crates/ferryx-remote-chat/src/types.rs:201-220). Anything else is
  * `Unavailable` (types.rs:1496-1502: droid, aider, mimo-code, prime-agent,
  * openclaw). history.rs:411-424 shows that pane as scrollback, not a
  * provider-attributed rich row.

@@ -82,12 +82,12 @@ describe("buildMahoCommandBarResults", () => {
       spaceColor: "#6C8CFF",
     });
     expect(results[0].score).toBeGreaterThan(results[1].score);
-    expect(results.map((row) => row.source)).toEqual(["tab", "bookmark", "history", "action"]);
+    expect(results.map((row) => row.source)).toEqual(["tab", "history", "action", "bookmark"]);
 
-    // The search row is the fallback: present, and last.
-    const action = results[results.length - 1];
+    // Strong host prefixes outrank the fallback search row; loose title/path matches stay listed below it.
+    const action = results.find((row) => row.source === "action");
     expect(action).toMatchObject({ source: "action", isSearch: true });
-    expect(action.url).toBe("https://duckduckgo.com/?q=git");
+    expect(action?.url).toBe("https://duckduckgo.com/?q=git");
   });
 
   it("keeps a favorite tab ahead of a plain open tab with the same match", () => {
@@ -314,6 +314,46 @@ describe("MahoCommandBar", () => {
     expect(onNavigate).not.toHaveBeenCalled();
   });
 
+  it("navigates the mini page instead of opening it as a tab when its own address is entered", () => {
+    browserStore.upsertTab({ browserId: "mini:1", url: "https://mini.test/", title: "Mini" });
+    browserStore.setMini("mini:1");
+    const onNavigate = vi.fn();
+    const onSelectOpenTab = vi.fn();
+    render(<MahoCommandBar open activeBrowserId="mini:1" initialQuery="https://mini.test/"
+      onClose={vi.fn()} onNavigate={onNavigate} onSelectOpenTab={onSelectOpenTab} />);
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads the page again when its own address is entered", () => {
+    browserStore.upsertTab({ browserId: "tab-1", url: "https://own.test/", title: "Own" });
+    const onNavigate = vi.fn();
+    const onSelectOpenTab = vi.fn();
+    render(<MahoCommandBar open activeBrowserId="tab-1" initialQuery="https://own.test/"
+      onClose={vi.fn()} onNavigate={onNavigate} onSelectOpenTab={onSelectOpenTab} />);
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenCalledWith("https://own.test/", "current");
+
+    // Part of the address only finds the page; loading it again would lose what was typed in it.
+    onNavigate.mockClear();
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "own" } });
+    fireEvent.click(screen.getByText("Own"));
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(onSelectOpenTab).toHaveBeenCalledWith("tab-1");
+  });
+
+  it("runs a command matched by a later word of its title on Enter", () => {
+    const run = vi.fn();
+    render(<MahoCommandBar open commands={[{ id: "devtools", title: "Developer Tools", run }]}
+      onClose={vi.fn()} onNavigate={vi.fn()} onSelectOpenTab={vi.fn()} />);
+    const field = screen.getByRole("combobox");
+    fireEvent.change(field, { target: { value: ">tools" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("routes domain queries and supports Tab entry and Escape exit from site search", () => {
     const { onNavigate, onClose } = renderBar();
     const field = screen.getByRole("combobox");
@@ -405,6 +445,8 @@ describe("MahoCommandBar", () => {
 
     fireEvent.change(field, { target: { value: "f3pub" } });
     await screen.findByRole("option", { name: /127\.0\.0\.1:5000\/target\?f3pub/ });
+    // Loose query-string history stays listed below the default search row; arrowing down selects it.
+    fireEvent.keyDown(field, { key: "ArrowDown" });
     fireEvent.keyDown(field, { key: "Enter", metaKey: true });
     expect(onNavigate).toHaveBeenLastCalledWith("http://127.0.0.1:5000/target?f3pub", "new-tab", "private");
   });
@@ -612,5 +654,322 @@ describe("MahoCommandBar", () => {
     fireEvent.change(field, { target: { value: "Compare with @API-docs please" } });
     fireEvent.keyDown(field, { key: "Enter" });
     expect(onAskPage).toHaveBeenCalledWith("Compare with @API-docs please", ["tab-docs"]);
+  });
+
+  it("keeps literal search as default when only loose title or subsequence matches exist", () => {
+    browserStore.upsertTab({ browserId: "tab-notes", url: "https://notes.example.com/page", title: "Rust architecture notes" });
+    browserStore.upsertTab({ browserId: "tab-gh", url: "https://github.com/ferryx", title: "Ferryx" });
+    const { onNavigate, onSelectOpenTab } = renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+
+    // Loose title match ("rust") and subsequence match ("ghub") must stay listed but never preselected.
+    fireEvent.change(field, { target: { value: "rust" } });
+    const rustOptions = screen.getAllByRole("option");
+    expect(rustOptions[0]).toHaveAttribute("aria-selected", "true");
+    expect(rustOptions[0]).toHaveAttribute("data-source", "action");
+    expect(rustOptions.some((opt) => opt.textContent?.includes("Rust architecture notes"))).toBe(true);
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenLastCalledWith("https://duckduckgo.com/?q=rust", "current");
+  });
+
+  it("never switches to an existing tab by default in new-tab mode", () => {
+    browserStore.upsertTab({ browserId: "tab-github", url: "https://github.com/ferryx/ferryx", title: "GitHub" });
+    const { onNavigate, onSelectOpenTab } = renderBar({ open: true, mode: "new-tab" });
+    const field = screen.getByTestId("maho-command-bar-input");
+
+    fireEvent.change(field, { target: { value: "github.com" } });
+    const options = screen.getAllByRole("option");
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+    expect(options[0]).toHaveAttribute("data-source", "action");
+    expect(options.some((opt) => opt.getAttribute("data-browser-id") === "tab-github")).toBe(true);
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenLastCalledWith("https://github.com", "new-tab");
+  });
+
+  it("opens a history row in a new tab in new-tab mode, never over the current page", async () => {
+    ipc.invoke.mockImplementation(async (command: string) => (
+      command === "cmd_browser_history_list" ? [visit("https://github.com/indosaram", "Indosaram", 10)] : null
+    ));
+    const { onNavigate } = renderBar({ open: true, mode: "new-tab" });
+    const field = screen.getByTestId("maho-command-bar-input");
+    fireEvent.change(field, { target: { value: "github.com/ind" } });
+    fireEvent.click(await screen.findByText("Indosaram"));
+    expect(onNavigate).toHaveBeenLastCalledWith("https://github.com/indosaram", "new-tab");
+  });
+
+  it("opens a new tab rather than switching when tab, bookmark, and history share one URL in new-tab mode", async () => {
+    browserStore.upsertTab({ browserId: "tab-shared", url: "https://example.com/", title: "Example" });
+    ipc.invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_browser_bookmarks_get") {
+        return {
+          tree: { version: 1, folders: [], bookmarks: [bookmark("bm-shared", "https://example.com/", "Example")] },
+          recovery: null,
+        };
+      }
+      if (command === "cmd_browser_history_list") {
+        return [visit("https://example.com/", "Example", 10)];
+      }
+      return null;
+    });
+
+    const { onNavigate, onSelectOpenTab } = renderBar({ open: true, mode: "new-tab" });
+    const field = screen.getByTestId("maho-command-bar-input");
+    fireEvent.change(field, { target: { value: "example.com" } });
+    await act(async () => {});
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenLastCalledWith("https://example.com/", "new-tab");
+  });
+
+  it("preserves hash, trailing slash, scheme, www, query, and path case as default Enter target", async () => {
+    browserStore.upsertTab({ browserId: "tab-ex", url: "https://example.com/", title: "Example" });
+    ipc.invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_browser_bookmarks_get") {
+        return {
+          tree: {
+            version: 1,
+            folders: [],
+            bookmarks: [
+              bookmark("bm-ex", "https://example.com/", "Example"),
+              bookmark("bm-path", "https://example.com/path", "Path"),
+            ],
+          },
+          recovery: null,
+        };
+      }
+      if (command === "cmd_browser_history_list") {
+        return [visit("https://example.com/", "Example", 10)];
+      }
+      return null;
+    });
+
+    const { onNavigate, onSelectOpenTab } = renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+    await act(async () => {});
+
+    for (const [typed, expectedUrl] of [
+      ["example.com#sec", "https://example.com#sec"],
+      ["example.com/path/", "https://example.com/path/"],
+      ["http://example.com/", "http://example.com/"],
+      ["www.example.com", "https://www.example.com"],
+      ["example.com/?a=1", "https://example.com/?a=1"],
+      ["example.com/Path", "https://example.com/Path"],
+    ]) {
+      onNavigate.mockClear();
+      onSelectOpenTab.mockClear();
+      fireEvent.change(field, { target: { value: typed } });
+      await act(async () => {});
+      expect(screen.getAllByRole("option").some((opt) => opt.getAttribute("aria-selected") === "true")).toBe(true);
+      fireEvent.keyDown(field, { key: "Enter" });
+      expect(onSelectOpenTab).not.toHaveBeenCalled();
+      expect(onNavigate).toHaveBeenCalledWith(expectedUrl, "current");
+    }
+  });
+
+  it("does not change which row Enter activates when async history arrives after typing or moving selection", async () => {
+    let resolveHistory: ((entries: HostHistoryEntry[]) => void) | null = null;
+    ipc.invoke.mockImplementation((command: string) => {
+      if (command === "cmd_browser_history_list") {
+        return new Promise<HostHistoryEntry[]>((resolve) => {
+          resolveHistory = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    browserStore.upsertTab({ browserId: "tab-docs", url: "https://docs.example.com/start", title: "Start" });
+    const { onNavigate } = renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+
+    fireEvent.change(field, { target: { value: "git" } });
+    // Before async history resolves, the search row is the active default.
+    expect(screen.getAllByRole("option")[0]).toHaveAttribute("data-source", "action");
+
+    // Flush the microtask queued by the history effect before resolving the in-flight query.
+    await act(async () => {});
+    expect(resolveHistory).not.toBeNull();
+
+    // Async arrival of a strong host match ("git-scm.com") inserts at top, but must NOT hijack Enter.
+    await act(async () => {
+      resolveHistory?.([visit("https://git-scm.com/", "Git", 10)]);
+    });
+    const optionsAfter = await screen.findAllByRole("option");
+    expect(optionsAfter[0]).toHaveTextContent("Git");
+    expect(optionsAfter[0]).toHaveAttribute("aria-selected", "false");
+    expect(optionsAfter[1]).toHaveAttribute("data-source", "action");
+    expect(optionsAfter[1]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onNavigate).toHaveBeenCalledWith("https://duckduckgo.com/?q=git", "current");
+  });
+
+  it("opens the typed address when only a deeper page or lookalike host exists", () => {
+    browserStore.upsertTab({ browserId: "tab-evil", url: "https://example.com.evil.com/", title: "Evil" });
+    browserStore.upsertTab({ browserId: "tab-deep", url: "https://example.com/deeper", title: "Deeper" });
+    const { onNavigate, onSelectOpenTab } = renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+
+    fireEvent.change(field, { target: { value: "example.com" } });
+    const options = screen.getAllByRole("option");
+    expect(options[0]).toHaveAttribute("data-source", "action");
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenCalledWith("https://example.com", "current");
+  });
+
+  it("keeps the action target after ArrowDown when late history dedupes the action row", async () => {
+    let resolveHistory: ((entries: HostHistoryEntry[]) => void) | null = null;
+    ipc.invoke.mockImplementation((command: string) => {
+      if (command === "cmd_browser_history_list") {
+        return new Promise<HostHistoryEntry[]>((resolve) => {
+          resolveHistory = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    browserStore.upsertTab({ browserId: "tab-www", url: "https://www.example.com/", title: "WWW Example" });
+    const { onNavigate, onSelectOpenTab } = renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+
+    fireEvent.change(field, { target: { value: "example.com" } });
+    expect(screen.getAllByRole("option")[0]).toHaveAttribute("data-browser-id", "tab-www");
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    expect(screen.getAllByRole("option")[1]).toHaveAttribute("data-source", "action");
+    expect(screen.getAllByRole("option")[1]).toHaveAttribute("aria-selected", "true");
+
+    await act(async () => {});
+    expect(resolveHistory).not.toBeNull();
+
+    await act(async () => {
+      resolveHistory?.([visit("https://example.com/", "Example", 10)]);
+    });
+
+    const optionsAfter = await screen.findAllByRole("option");
+    expect(optionsAfter[0]).toHaveAttribute("data-browser-id", "tab-www");
+    expect(optionsAfter[0]).toHaveAttribute("aria-selected", "false");
+    expect(optionsAfter[1]).toHaveAttribute("data-source", "history");
+    expect(optionsAfter[1]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenCalledWith("https://example.com/", "current");
+  });
+
+  it("keeps a pinned default action target when late results add both a deduping row and a higher-scoring row", async () => {
+    let resolveBookmarks: ((view: { tree: { version: number; folders: unknown[]; bookmarks: Bookmark[] }; recovery: null }) => void) | null = null;
+    let resolveHistory: ((entries: HostHistoryEntry[]) => void) | null = null;
+    ipc.invoke.mockImplementation((command: string) => {
+      if (command === "cmd_browser_bookmarks_get") {
+        return new Promise((resolve) => {
+          resolveBookmarks = resolve;
+        });
+      }
+      if (command === "cmd_browser_history_list") {
+        return new Promise<HostHistoryEntry[]>((resolve) => {
+          resolveHistory = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { onNavigate } = renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+    fireEvent.change(field, { target: { value: "example.com" } });
+    expect(screen.getAllByRole("option")[0]).toHaveAttribute("data-source", "action");
+
+    await act(async () => {});
+    expect(resolveBookmarks).not.toBeNull();
+    expect(resolveHistory).not.toBeNull();
+
+    await act(async () => {
+      resolveBookmarks?.({
+        tree: { version: 1, folders: [], bookmarks: [bookmark("bm-www", "https://www.example.com/", "WWW Example")] },
+        recovery: null,
+      });
+      resolveHistory?.([visit("https://example.com/", "Example", 10)]);
+    });
+
+    const optionsAfter = await screen.findAllByRole("option");
+    expect(optionsAfter[0]).toHaveAttribute("data-source", "bookmark");
+    expect(optionsAfter[0]).toHaveAttribute("aria-selected", "false");
+    expect(optionsAfter[1]).toHaveAttribute("data-source", "history");
+    expect(optionsAfter[1]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onNavigate).toHaveBeenCalledWith("https://example.com/", "current");
+  });
+
+  it("keeps all-tabs mode selecting its first tab", () => {
+    browserStore.upsertTab({ browserId: "tab-a", url: "https://a.test", title: "Alpha" });
+    browserStore.upsertTab({ browserId: "tab-b", url: "https://b.test", title: "Beta" });
+    renderBar({ open: true, mode: "all-tabs" });
+
+    const options = screen.getAllByRole("option");
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+    expect(options[0]).toHaveAttribute("data-source", "tab");
+  });
+
+  it("supports Korean/CJK queries and blocks Enter submission during IME and WebKit post-composition keyCode 229", () => {
+    browserStore.upsertTab({ browserId: "tab-loose-kr", url: "https://portal.test/home", title: "오늘의 한글 뉴스" });
+    const { onNavigate, onSelectOpenTab } = renderBar();
+    const field = screen.getByTestId("maho-command-bar-input");
+
+    fireEvent.compositionStart(field);
+    fireEvent.change(field, { target: { value: "한글" } });
+    fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    expect(onNavigate).not.toHaveBeenCalled();
+
+    // WebKit fires compositionEnd before the trailing keydown with keyCode 229.
+    fireEvent.compositionEnd(field);
+    fireEvent.keyDown(field, { key: "Enter", keyCode: 229, isComposing: false });
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+
+    fireEvent.change(field, { target: { value: "한글 뉴스" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+    expect(onNavigate).toHaveBeenCalledWith("https://duckduckgo.com/?q=%ED%95%9C%EA%B8%80%20%EB%89%B4%EC%8A%A4", "current");
+  });
+
+  it("preselects the best command for loose and prefix matches so Enter runs it", () => {
+    const runToggle = vi.fn();
+    const runReload = vi.fn();
+    render(
+      <MahoCommandBar
+        open
+        mode="commands"
+        onClose={vi.fn()}
+        onNavigate={vi.fn()}
+        onSelectOpenTab={vi.fn()}
+        commands={[
+          { id: "toggle-sidebar", title: "Toggle sidebar", run: runToggle },
+          { id: "reload", title: "Reload tab", run: runReload },
+        ]}
+      />,
+    );
+    const field = screen.getByTestId("maho-command-bar-input");
+
+    // Loose subsequence "tsb" matches only "Toggle sidebar".
+    fireEvent.change(field, { target: { value: "tsb" } });
+    const looseOptions = screen.getAllByRole("option");
+    expect(looseOptions[0]).toHaveTextContent("Toggle sidebar");
+    expect(looseOptions[0]).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(runToggle).toHaveBeenCalledTimes(1);
+
+    // Title prefix "tog".
+    fireEvent.change(field, { target: { value: "tog" } });
+    expect(screen.getAllByRole("option")[0]).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(runToggle).toHaveBeenCalledTimes(2);
+    expect(runReload).not.toHaveBeenCalled();
   });
 });

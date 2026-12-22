@@ -46,6 +46,16 @@ on:
         required: false
         default: ''
         type: string
+      no_preflight:
+        description: 'Skip preflight rustfmt and cargo check steps'
+        required: false
+        default: false
+        type: boolean
+      preflight_check:
+        description: 'Preflight cargo check mode (auto, always, never)'
+        required: false
+        default: 'auto'
+        type: string
 
 permissions:
   contents: read
@@ -71,6 +81,8 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
           BUILD_PROFILE: ${{ inputs.profile }}
           BF_CMD: ${{ inputs.cmd }}
+          FERRYX_NO_PREFLIGHT: ${{ inputs.no_preflight && '1' || '0' }}
+          FERRYX_PREFLIGHT_CHECK: ${{ inputs.preflight_check || 'auto' }}
         run: |
           set -euo pipefail
           if [ ! -f scripts/farm-test/ferryx-test.sh ]; then

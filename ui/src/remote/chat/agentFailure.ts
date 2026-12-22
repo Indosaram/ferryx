@@ -6,7 +6,7 @@ import type { ReferencePart } from "./referenceTypes";
  *
  * The wire has no typed error part. When a request fails (`stopReason: "error"`), the omo, omp,
  * gjc and pi history readers record its `errorMessage` as a plain text part `Error: <message>`
- * (`src-tauri/src/remote/reference_chat/history_omo.rs`). An agent that retries a dead provider
+ * (`crates/ferryx-remote-chat/src/history_omo.rs`). An agent that retries a dead provider
  * leaves one such part per attempt, and the chat drew each as an assistant paragraph.
  *
  * Only two narrow shapes count, both after the reader's exact `Error: ` prefix:
@@ -36,16 +36,18 @@ export function isAgentFailureText(text: string): boolean {
 }
 
 /**
- * Each run of consecutive failed requests becomes one notice part: its unique raw texts (in
- * order) are the details, and `attempts` counts the run. Every other part is kept as it was.
+ * Each run of failed requests becomes one notice part where the last of them was: its unique raw
+ * texts (in order) are the details, and `attempts` counts the run. Thinking and tool calls do not
+ * end a run: the chat folds them away, which left the failures between them stacked in a row.
+ * Every other part is kept as it was.
  */
 export function collapseAgentFailures(parts: readonly ReferencePart[]): readonly ReferencePart[] {
   if (!parts.some((part) => part.kind === "text" && isAgentFailureText(part.text))) return parts;
   const out: ReferencePart[] = [];
-  let run: { texts: string[]; attempts: number; id?: string | null } | null = null;
+  let run: { texts: string[]; attempts: number; at: number; id?: string | null } | null = null;
   const flush = () => {
     if (run === null) return;
-    out.push({
+    out.splice(run.at, 0, {
       kind: "notice",
       text: run.texts.join("\n\n"),
       source: AGENT_FAILURE_SOURCE,
@@ -57,21 +59,27 @@ export function collapseAgentFailures(parts: readonly ReferencePart[]): readonly
   for (const part of parts) {
     if (part.kind === "text" && isAgentFailureText(part.text)) {
       const text = part.text.trim();
-      if (run === null) run = { texts: [], attempts: 0, id: part.id };
+      if (run === null) run = { texts: [], attempts: 0, at: out.length, id: part.id };
       run.attempts += 1;
+      run.at = out.length;
       if (!run.texts.includes(text)) run.texts.push(text);
       continue;
     }
-    flush();
+    if (part.kind !== "thinking" && part.kind !== "tool") flush();
     out.push(part);
   }
   flush();
   return out;
 }
 
+function isFailureNotice(part: ReferencePart): part is Extract<ReferencePart, { kind: "notice" }> {
+  return part.kind === "notice" && part.source === AGENT_FAILURE_SOURCE;
+}
+
 /**
- * An agent may record every retry as its own turn. A run of assistant turns holding nothing but a
- * failure notice becomes the run's first turn, with every attempt counted in its one notice.
+ * An agent may record every retry as its own turn, with or without the work it did first. A run of
+ * assistant turns that ended in nothing but failure becomes the run's first turn: the work of all
+ * of them, then one notice counting every attempt.
  */
 export function collapseAgentFailureTurns<T extends { readonly role: string; readonly referenceParts?: readonly ReferencePart[] }>(
   turns: readonly T[],
@@ -80,25 +88,20 @@ export function collapseAgentFailureTurns<T extends { readonly role: string; rea
   let runParts: readonly ReferencePart[] | null = null;
   for (const turn of turns) {
     const parts = turn.referenceParts ?? [];
-    const failureOnly =
+    const failed =
       turn.role === "assistant" &&
-      parts.length > 0 &&
-      parts.every((part) => part.kind === "notice" && part.source === AGENT_FAILURE_SOURCE);
-    if (!failureOnly) {
-      runParts = null;
-      out.push(turn);
-      continue;
-    }
-    if (runParts === null) {
-      runParts = parts;
+      parts.some(isFailureNotice) &&
+      parts.every((part) => isFailureNotice(part) || part.kind === "thinking" || part.kind === "tool");
+    if (!failed || runParts === null) {
+      runParts = failed ? parts : null;
       out.push(turn);
       continue;
     }
     runParts = [...runParts, ...parts];
-    const notices = runParts.filter((part) => part.kind === "notice");
+    const notices = runParts.filter(isFailureNotice);
     out[out.length - 1] = {
       ...out[out.length - 1],
-      referenceParts: [{
+      referenceParts: [...runParts.filter((part) => !isFailureNotice(part)), {
         ...notices[0],
         text: [...new Set(notices.flatMap((part) => part.text.split("\n\n")))].join("\n\n"),
         attempts: notices.reduce((total, part) => total + (part.attempts ?? 1), 0),
@@ -112,5 +115,5 @@ export function collapseAgentFailureTurns<T extends { readonly role: string; rea
 export function agentFailureLabel(text: string, attempts: number | null | undefined): string {
   const transport = text.split("\n\n").some((raw) => agentFailureKind(raw) === "transport");
   const sentence = userFacingError({ code: transport ? "AGENT_PROVIDER_UNREACHABLE" : "AGENT_FAILED" });
-  return attempts !== null && attempts !== undefined && attempts > 1 ? `${sentence} · ${attempts} attempts` : sentence;
+  return attempts !== null && attempts !== undefined && attempts > 1 ? `${sentence} · ${attempts} times` : sentence;
 }

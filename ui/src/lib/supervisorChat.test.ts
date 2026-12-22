@@ -194,7 +194,7 @@ describe("phone transport", () => {
   it("reports a thrown fetch as OFFLINE", async () => {
     const transport = phoneChatTransport({ fetch: async () => Promise.reject(new Error("relay down")), machineId: "m1", bus: createSupervisorFrameBus() });
     const result = await transport.run({ op: "outboxList" });
-    expect(result).toMatchObject({ ok: false, error: { code: CHAT_OFFLINE, message: "relay down" } });
+    expect(result).toMatchObject({ ok: false, error: { code: CHAT_OFFLINE, message: "Could not reach the supervisor." } });
   });
 });
 
@@ -247,5 +247,15 @@ describe("turn attachments", () => {
     expect(pdf.ok ? null : pdf.error.code).toBe("INVALID_REQUEST");
     const one = await fake.run({ op: "sendTurn", threadId: "t1", input: { prompt: "x", effortOverride: "high", attachments: [png] } });
     expect(one.ok).toBe(true);
+  });
+
+  it("never passes a bare code on as the sentence to show", async () => {
+    const missing = { status: 404, body: JSON.stringify({ error: { code: "NOT_FOUND", message: "NOT_FOUND" } }) };
+    const transport = phoneChatTransport({ fetch: async () => missing, machineId: "m1", bus: createSupervisorFrameBus() });
+    const result = await transport.run({ op: "outboxList" });
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: "NOT_FOUND", status: 404, message: "The supervisor couldn't answer that. Try again." },
+    });
   });
 });

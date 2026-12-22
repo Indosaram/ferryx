@@ -213,7 +213,39 @@ PRIMARY_BUNDLE_URL="${FERRYX_ORIGIN}/download/${BUNDLE_ARTIFACT_NAME}${VERSION_Q
 GITHUB_BUNDLE_URL="${RELEASE_BASE_URL}/${BUNDLE_ARTIFACT_NAME}"
 
 # 5. Temporary download location
-TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'ferryx-install')"
+make_tmp_dir() {
+  d="$(mktemp -d 2>/dev/null || mktemp -d -t 'ferryx-install' 2>/dev/null)" || d=""
+  need_fallback=0
+  if [ -z "$d" ]; then
+    need_fallback=1
+  elif [ -z "${TMPDIR:-}" ] && command -v df >/dev/null 2>&1; then
+    avail_kb="$(df -Pk "$d" 2>/dev/null | awk 'NR==2 {print $4}')" || avail_kb=""
+    case "$avail_kb" in
+      ''|*[!0-9]*) ;;
+      *)
+        # Require at least 64 MiB free in the default temp mount for the CLI archive;
+        # otherwise fall back to a private temp dir under $HOME/.ferryx.
+        if [ "$avail_kb" -lt 65536 ]; then
+          need_fallback=1
+        fi
+        ;;
+    esac
+  fi
+  if [ "$need_fallback" -eq 1 ] && [ -n "${HOME:-}" ]; then
+    mkdir -p "${HOME}/.ferryx" 2>/dev/null || true
+    alt="$(mktemp -d "${HOME}/.ferryx/install.XXXXXX" 2>/dev/null || TMPDIR="${HOME}/.ferryx" mktemp -d 2>/dev/null)" || alt=""
+    if [ -n "$alt" ]; then
+      if [ -n "$d" ]; then
+        rm -rf "$d"
+      fi
+      printf '%s\n' "$alt"
+      return 0
+    fi
+  fi
+  [ -n "$d" ] || return 1
+  printf '%s\n' "$d"
+}
+TMP_DIR="$(make_tmp_dir)"
 TMP_BIN="${TMP_DIR}/ferryx-cli"
 TMP_BUNDLE="${TMP_DIR}/ferryx-cli-bundle.tar.gz"
 TMP_BUNDLE_DIR="${TMP_DIR}/bundle"
@@ -230,7 +262,16 @@ download() (
   url="$1"
   dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$dest"
+    rc=0
+    curl -fsSL "$url" -o "$dest" || rc=$?
+    if [ "$rc" -eq 23 ]; then
+      # Snap-confined curl can fail with exit 23 when opening -o paths directly;
+      # retrying via shell stdout redirection lets the shell own the destination fd.
+      rm -f "$dest"
+      curl -fsSL "$url" > "$dest"
+    else
+      return "$rc"
+    fi
   elif command -v wget >/dev/null 2>&1; then
     wget -qO "$dest" "$url"
   else

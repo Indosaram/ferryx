@@ -60,7 +60,7 @@
 //!
 //! The contract section 3 widening - ScopeErrorCode::OperationOutcomeUnknown with an explicit
 //! serde rename to OPERATION_OUTCOME_UNKNOWN - belongs to the owner of
-//! src-tauri/src/scoped_contracts.rs (contract section 8), not to this file. Until it lands, the
+//! crates/ferryx-foundation/src/scoped_contracts.rs (contract section 8), not to this file. Until it lands, the
 //! unknown outcome is carried by this lane's own variant with the wire string
 //! [REFERENCE_OUTCOME_UNKNOWN_CODE] that types.rs already ships (and reference_is_outcome_unknown
 //! already recognises); once the variant exists it maps 1:1 onto

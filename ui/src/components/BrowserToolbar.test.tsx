@@ -389,16 +389,17 @@ describe("BrowserToolbar", () => {
     expect(readout).toHaveTextContent("110%");
   });
 
-  it("surfaces a rejected site zoom with its structured code", async () => {
+  it("surfaces a rejected site zoom with plain-words error text", async () => {
     browserSystem.applyBrowserSiteZoom.mockRejectedValueOnce({ code: "BROWSER_NOT_FOUND", message: "gone" });
     const { rerender } = render(<BrowserToolbar tab={mockTab} onNavigate={vi.fn()} onReload={vi.fn()} />);
     rerender(<BrowserToolbar tab={{ ...mockTab, url: "https://next.example.com/" }} onNavigate={vi.fn()} onReload={vi.fn()} />);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Site zoom failed: BROWSER_NOT_FOUND");
+    expect(alert).toHaveTextContent("Site zoom failed: This tab is no longer open.");
+    expect(alert).not.toHaveTextContent("BROWSER_NOT_FOUND");
   });
 
-  it("calls focusBrowser on focus button click", async () => {
+  it("does not render developer-only Focus webview or Sync browser state buttons", () => {
     render(
       <BrowserToolbar
         tab={mockTab}
@@ -407,30 +408,11 @@ describe("BrowserToolbar", () => {
       />
     );
 
-    const focusBtn = screen.getByLabelText("Focus webview");
-    fireEvent.click(focusBtn);
-    await waitFor(() => {
-      expect(browserNative.focusBrowser).toHaveBeenCalledWith("b-1");
-    });
+    expect(screen.queryByLabelText("Focus webview")).toBeNull();
+    expect(screen.queryByLabelText("Sync browser state")).toBeNull();
   });
 
-  it("fetches browser state via getBrowserState during state sync / reload", async () => {
-    render(
-      <BrowserToolbar
-        tab={mockTab}
-        onNavigate={vi.fn()}
-        onReload={vi.fn()}
-      />
-    );
-
-    const syncBtn = screen.getByLabelText("Sync browser state");
-    fireEvent.click(syncBtn);
-    await waitFor(() => {
-      expect(browserNative.getBrowserState).toHaveBeenCalledWith("b-1");
-    });
-  });
-
-  it("surfaces a rejected zoom with its structured code and restores the previous zoom", async () => {
+  it("surfaces a rejected zoom with plain-words text, allows dismissing, and restores the previous zoom", async () => {
     browserSystem.stepBrowserZoom.mockRejectedValueOnce({
       code: "BROWSER_ZOOM_FAILED",
       message: "failed to set browser webview zoom",
@@ -446,18 +428,29 @@ describe("BrowserToolbar", () => {
     fireEvent.click(screen.getByLabelText("Zoom in"));
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Zoom failed: BROWSER_ZOOM_FAILED");
+    expect(alert).toHaveTextContent("Zoom failed: Zoom couldn't be changed on this page.");
+    expect(alert).not.toHaveTextContent("BROWSER_ZOOM_FAILED");
     // The optimistic 110% must not survive the rejected IPC.
     expect(screen.getByText("100%")).toBeInTheDocument();
 
-    // The next successful action clears the alert.
-    fireEvent.click(screen.getByLabelText("Back"));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Triggering and resolving the same action clears its failure.
+    browserSystem.stepBrowserZoom.mockRejectedValueOnce({
+      code: "BROWSER_ZOOM_FAILED",
+      message: "failed again",
+    });
+    fireEvent.click(screen.getByLabelText("Zoom in"));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText("Zoom in"));
     await waitFor(() => {
       expect(screen.queryByRole("alert")).toBeNull();
     });
   });
 
-  it("surfaces a rejected back navigation with its structured code", async () => {
+  it("surfaces a rejected back navigation with plain-words text", async () => {
     browserNative.goBackBrowser.mockRejectedValueOnce({
       code: "BROWSER_NOT_FOUND",
       message: "browser session is gone",
@@ -473,7 +466,8 @@ describe("BrowserToolbar", () => {
     fireEvent.click(screen.getByLabelText("Back"));
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Back failed: BROWSER_NOT_FOUND");
+    expect(alert).toHaveTextContent("Back failed: This tab is no longer open.");
+    expect(alert).not.toHaveTextContent("BROWSER_NOT_FOUND");
   });
 
   it("surfaces a failed shortcut listener registration instead of discarding it", async () => {
@@ -490,7 +484,8 @@ describe("BrowserToolbar", () => {
     );
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Shortcut listener failed: EVENT_LISTEN_FAILED");
+    expect(alert).toHaveTextContent("Shortcut listener failed: Live updates couldn't start.");
+    expect(alert).not.toHaveTextContent("EVENT_LISTEN_FAILED");
   });
 
   it("subscribes to native shortcuts once across re-renders with new inline callbacks", async () => {
@@ -567,5 +562,46 @@ describe("BrowserToolbar", () => {
 
     await waitFor(() => expect(screen.getByTestId("browser-zoom-readout")).toHaveTextContent("110%"));
     expect(browserSystem.stepBrowserZoom).toHaveBeenCalledExactlyOnceWith("b-1", "in");
+  });
+
+  it("does not show a late failure of the previous tab after switching tabs", async () => {
+    let rejectBack!: (error: unknown) => void;
+    browserNative.goBackBrowser.mockImplementationOnce(
+      () => new Promise<undefined>((_resolve, reject) => { rejectBack = reject; }),
+    );
+    const view = render(<BrowserToolbar tab={mockTab} onNavigate={vi.fn()} onReload={vi.fn()} />);
+    fireEvent.click(screen.getByLabelText("Back"));
+    view.rerender(<BrowserToolbar tab={{ ...mockTab, browserId: "another-tab" }} onNavigate={vi.fn()} onReload={vi.fn()} />);
+
+    await act(async () => rejectBack({ code: "BROWSER_NOT_FOUND", message: "gone" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("lets actionError be dismissed and blocks an older async action from clearing a newer alert", async () => {
+    let resolveOlderBack!: () => void;
+    browserNative.goBackBrowser.mockImplementationOnce(
+      () => new Promise<undefined>((resolve) => { resolveOlderBack = () => resolve(undefined); }),
+    );
+    browserNative.goBackBrowser.mockRejectedValueOnce({ code: "INTERNAL_ERROR", message: "back failed" });
+
+    const view = render(<BrowserToolbar tab={mockTab} onNavigate={vi.fn()} onReload={vi.fn()} />);
+
+    fireEvent.click(screen.getByLabelText("Back"));
+    fireEvent.click(screen.getByLabelText("Back"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Back failed: An internal browser error occurred.");
+
+    await act(async () => {
+      resolveOlderBack();
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Back failed: An internal browser error occurred.");
+
+    // A zoom the host pushes says nothing about the failed action.
+    view.rerender(<BrowserToolbar tab={{ ...mockTab, zoomFactor: 1.5 }} onNavigate={vi.fn()} onReload={vi.fn()} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Back failed: An internal browser error occurred.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

@@ -442,7 +442,7 @@ it("lets the header of an all-stale project open and close while its rows still 
     />,
   );
 
-  const toggle = container.querySelector("button[aria-expanded]")!;
+  const toggle = container.querySelector('button[aria-label^="Collapse "], button[aria-label^="Expand "]')!;
   const header = toggle.nextElementSibling as HTMLButtonElement;
   const expandedBefore = toggle.getAttribute("aria-expanded");
   fireEvent.click(header);

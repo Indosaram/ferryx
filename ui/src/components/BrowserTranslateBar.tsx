@@ -7,6 +7,7 @@ import {
   type PageTranslationSnapshot,
   type PageTranslationUnavailableReason,
 } from "../lib/browserPageTranslation";
+import { describeBrowserError } from "../lib/browserErrorText";
 import { extractBrowserErrorCode } from "../lib/browserTauri";
 import { browserSessionOpening } from "../state/browserSessionHydration";
 import {
@@ -88,36 +89,42 @@ export function BrowserTranslateBar({
   url,
   loading,
   sessionReady,
+  privateTab = false,
   onClose,
 }: {
   browserId: string;
   url: string;
   loading: boolean;
   sessionReady: boolean;
+  privateTab?: boolean;
   onClose: () => void;
 }) {
   const [snapshot, setSnapshot] = useState<PageTranslationSnapshot | null>(null);
-  const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [targetLang, setTargetLang] = useState<LanguageCode>(getTranslationTargetLang);
   const [loadsEnded, setLoadsEnded] = useState(0);
   const wasLoadingRef = useRef(loading);
   const requestRef = useRef(0);
+  const privateTabRef = useRef(privateTab);
+  privateTabRef.current = privateTab;
 
   const run = useCallback(
     (request: PageTranslationRequest) => {
       const id = ++requestRef.current;
-      setErrorCode(null);
       const send = () => {
         void runPageTranslation(browserId, request).then(
           (next) => {
-            if (id === requestRef.current) setSnapshot(next);
+            if (id === requestRef.current) {
+              setErrorMessage(null);
+              setSnapshot(next);
+            }
           },
           (error: unknown) => {
             if (id !== requestRef.current) return;
             const code = extractBrowserErrorCode(error);
             const opening = code === "BROWSER_NOT_FOUND" ? browserSessionOpening(browserId) : undefined;
             if (!opening) {
-              setErrorCode(code);
+              setErrorMessage(`Translation failed: ${describeBrowserError(error, { context: "Translate page", privateTab: privateTabRef.current })}`);
               return;
             }
             void opening.then(
@@ -125,7 +132,9 @@ export function BrowserTranslateBar({
                 if (id === requestRef.current) send();
               },
               () => {
-                if (id === requestRef.current) setErrorCode(code);
+                if (id === requestRef.current) {
+                  setErrorMessage(`Translation failed: ${describeBrowserError(error, { context: "Translate page", privateTab: privateTabRef.current })}`);
+                }
               },
             );
           },
@@ -143,9 +152,9 @@ export function BrowserTranslateBar({
 
   useEffect(() => {
     setSnapshot(null);
+    setErrorMessage(null);
     if (!sessionReady) {
       requestRef.current += 1;
-      setErrorCode(null);
       return;
     }
     run({ op: "detect" });
@@ -186,7 +195,7 @@ export function BrowserTranslateBar({
         data-testid="browser-translate-status"
         title={snapshot?.phase === "failed" ? snapshot.message : undefined}
       >
-        {errorCode ? `Translation failed: ${errorCode}` : statusText(snapshot)}
+        {errorMessage ?? statusText(snapshot)}
       </span>
       {snapshot?.phase === "downloading" ? (
         <div

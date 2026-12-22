@@ -119,7 +119,7 @@ export function supervisorLeaseNotices(supervisor: Pick<PhoneSupervisor, "machin
       const unmapped = hub.unmappedHosts ?? [];
       text(
         `unmapped:${machine.machineId}`,
-        `Some goals run on ${computersText(unmapped, nameHost)}, which ${machine.label} is not paired to. I'm holding those goals until ${unmapped.length === 1 ? "it is" : "they are"} paired.`,
+        `Some goals run on ${computersText(unmapped, nameHost)} not paired to ${machine.label}. I'm holding those goals until ${unmapped.length === 1 ? "it is" : "they are"} paired.`,
       );
     }
     for (const notice of leaseNotices(hub, machine.label, nameHost)) {

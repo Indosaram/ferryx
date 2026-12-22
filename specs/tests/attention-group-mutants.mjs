@@ -92,4 +92,36 @@ checkMutants("AttentionGroup", {
     "    ELSE IF ax.demand # \"none\" /\\ ax.completion # \"reported\"\n",
     { alone: true, module: "AttentionGroupDemand" },
   ],
+  expired_completion_drawn_seen: [
+    "ExpiredLeaseKeepsUnseenCompletion",
+    'THEN IF s.compl = "unseen" THEN "unread" ELSE "seen"',
+    'THEN "seen"',
+    { alone: true },
+  ],
+  no_evidence_ignores_read: [
+    "NoEvidenceFollowsRead",
+    ' \\/ (~hasLocal /\\ s.read))',
+    ")",
+    { alone: true },
+  ],
+  remote_read_covers_working_pane: [
+    "LocalWorkBeatsOldSeen",
+    '(l.ep = 0 /\\ l.state = "waiting" /\\ covers)',
+    "(l.ep = 0 /\\ covers)",
+    { alone: true },
+  ],
+  // Equivalent, not a gap: with a live pane this line is reached only when the row's group is
+  // seen and a read covers the pane (a supervised row is working or seen, derive turns an expired
+  // working into seen, and an uncovered seen row under a live pane returned one line earlier).
+  // The next branch draws exactly that case seen too. TLC compares both judgments in every
+  // reachable state.
+  ...Object.fromEntries(["AttentionGroup", "AttentionGroupDemand"].map((module) => [
+    `supervisor_seen_over_live_pane_${module}`,
+    [
+      null,
+      's.ownership = "supervisor" /\\ ~LiveLocal(l) THEN "seen"',
+      's.ownership = "supervisor" THEN "seen"',
+      { equivalent: "ShownOf", module },
+    ],
+  ])),
 });

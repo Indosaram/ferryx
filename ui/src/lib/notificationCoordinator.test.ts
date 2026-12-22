@@ -1059,7 +1059,7 @@ describe("banner withdrawal on leaving attention", () => {
     expect(String(onError.mock.calls[0]?.[0])).toContain("withdraw failed");
   });
 
-  it("sends the new dispatch instead of a stale withdrawal when attention returns mid-flight", async () => {
+  it("invokes a recall between the dispatches it separates when attention returns mid-flight", async () => {
     let resolveFirstDispatch: (value: DispatchNotificationResult) => void = () => {};
     dispatchMock.mockImplementationOnce(
       () => new Promise((resolve) => {
@@ -1069,7 +1069,7 @@ describe("banner withdrawal on leaving attention", () => {
     const { instance } = coordinator({ getSettings: () => settings({ agentTaskComplete: true }) });
 
     // needsYou (#1) dispatches in this turn and then stays in flight while attention leaves and
-    // returns: the recall must not overtake #2, and #2 must wait behind its own recall.
+    // returns: the recall is invoked before #2, so the backend stamps it older and spares #2.
     instance.handleAgentStateChange(attention({ previousGroup: "working", group: "needsYou" }));
     expect(dispatchMock).toHaveBeenCalledTimes(1);
     instance.handleAgentStateChange(attention({ previousGroup: "needsYou", group: "working" }));
@@ -1080,7 +1080,108 @@ describe("banner withdrawal on leaving attention", () => {
 
     expect(dispatchMock).toHaveBeenCalledTimes(2);
     expect(dispatchMock.mock.calls[1][0]).toMatchObject({ target });
-    // #2 superseded the banner #1 raised, so recalling it would delete the live one.
-    expect(withdrawMock).not.toHaveBeenCalled();
+    expect(withdrawMock).toHaveBeenCalledTimes(1);
+    expect(withdrawMock.mock.invocationCallOrder[0]).toBeLessThan(dispatchMock.mock.invocationCallOrder[1]);
+  });
+
+  it("keeps the unread settle timer alive when a same-group re-report carries a different local state", async () => {
+    const { instance } = coordinator({ completionSettleMs: undefined });
+    instance.handleAgentStateChange({
+      ...attention({ previousGroup: "working", group: "unread" }),
+      previousState: "working",
+      nextState: "done",
+    });
+
+    await vi.advanceTimersByTimeAsync(500);
+    // emitActivityChanges emits the unchanged daemon group alongside a local activity state update.
+    expect(instance.handleAgentStateChange({
+      ...attention({ previousGroup: "unread", group: "unread" }),
+      previousState: "done",
+      nextState: "idle",
+    })).toEqual({ accepted: false });
+
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(dispatchMock).toHaveBeenCalledTimes(1);
+    expect(soundMock).toHaveBeenCalledTimes(1);
+    instance.dispose();
+  });
+
+  it("notifies once, from the new leader, when leadership moves mid-settle", async () => {
+    let leader = "a";
+    const windows = ["a", "b"].map((label) =>
+      coordinator({ completionSettleMs: undefined, isNotificationLeader: () => leader === label }).instance,
+    );
+    const dispatchedBy: string[] = [];
+    dispatchMock.mockImplementation(async () => {
+      dispatchedBy.push(leader);
+      return { submitted: true };
+    });
+    for (const instance of windows) {
+      instance.handleAgentStateChange({
+        ...attention({ previousGroup: "working", group: "unread" }),
+        previousState: "working",
+        nextState: "done",
+      });
+    }
+
+    await vi.advanceTimersByTimeAsync(500);
+    leader = "b";
+    await vi.advanceTimersByTimeAsync(1500);
+
+    expect(dispatchedBy).toEqual(["b"]);
+    expect(soundMock).toHaveBeenCalledTimes(1);
+    for (const instance of windows) instance.dispose();
+  });
+
+  it("cancels the pending completion on a local working edge the daemon has not judged yet", async () => {
+    const { instance } = coordinator({ completionSettleMs: undefined });
+    instance.handleAgentStateChange({
+      ...attention({ previousGroup: "working", group: "unread" }),
+      previousState: "working",
+      nextState: "done",
+    });
+
+    await vi.advanceTimersByTimeAsync(500);
+    instance.handleAgentStateChange({
+      ...attention({ previousGroup: "unread", group: "unread" }),
+      previousState: "done",
+      nextState: "working",
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(dispatchMock).not.toHaveBeenCalled();
+    expect(soundMock).not.toHaveBeenCalled();
+    instance.dispose();
+  });
+
+  it("recalls at request time, not after this window's own in-flight dispatch", async () => {
+    const calls: string[] = [];
+    let release!: () => void;
+    const held = new Promise<{ submitted: boolean }>((resolve) => {
+      release = () => resolve({ submitted: true });
+    });
+    dispatchMock.mockImplementationOnce(() => {
+      calls.push("dispatch a");
+      return held;
+    });
+    dispatchMock.mockImplementation(async () => {
+      calls.push("dispatch b");
+      return { submitted: true };
+    });
+    withdrawMock.mockImplementation(async () => {
+      calls.push("withdraw a");
+    });
+    const [a, b] = [0, 1].map(() => coordinator({ getSettings: () => settings({ agentTaskComplete: true }) }).instance);
+    const needsYou = attention({ previousGroup: "working", group: "needsYou" });
+
+    a.handleAgentStateChange(needsYou);
+    a.withdrawForTarget(target);
+    b.handleAgentStateChange(needsYou);
+    release();
+    await flush();
+
+    expect(calls).toEqual(["dispatch a", "withdraw a", "dispatch b"]);
+    a.dispose();
+    b.dispose();
   });
 });

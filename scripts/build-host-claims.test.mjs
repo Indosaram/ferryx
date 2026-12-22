@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { spawn } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, watch, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, watch, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -697,7 +697,7 @@ function liveRemote(t) {
   };
   const pick = () => collect(spawn("bash", [join(real, "pick-build-host.sh")],
     { env: { ...env, FERRYX_BUILD_OWNER_PID: String(process.pid) } }));
-  return { dir, runs, mark, build, pick };
+  return { root, scripts, dir, runs, mark, env, build, pick };
 }
 
 test("a remote command runs under a heartbeat that ends with it", async t => {
@@ -707,6 +707,24 @@ test("a remote command runs under a heartbeat that ends with it", async t => {
   assert.match(r.out, /^\d{10}\n$/, "the heartbeat held the current epoch while the command ran");
   assert.deepEqual(readdirSync(runs), [], "the heartbeat is gone once the command ended");
   assert.equal(existsSync(join(dir, "stubhost")), false, "and so is the claim");
+});
+
+const canPrune = spawnSync("sh", ["-c", "command -v flock && test -d /proc/self"]).status === 0;
+
+test("a slot run prunes the slot target it builds into", { skip: !canPrune && "needs flock and /proc" }, async t => {
+  const { root, scripts, env, build } = liveRemote(t);
+  copyFileSync(join(SCRIPTS, "lib", "prune-shared-target.sh"), join(scripts, "lib", "prune-shared-target.sh"));
+  const profile = join(root, "home", "code", "ferryx-wt", ".target-slot-1", "debug");
+  const stale = join(profile, "incremental", "ferryx_lib-1old");
+  mkdirSync(stale, { recursive: true });
+  const old = new Date(Date.now() - 72 * 3600 * 1000);
+  utimesSync(stale, old, old);
+  writeFileSync(join(profile, ".cargo-lock"), "");
+  Object.assign(env, { HOME: join(root, "home"), CARGO_TARGET_DIR: "", FERRYX_SHARED_TARGET: "" });
+  const r = await build('echo "$CARGO_TARGET_DIR"').done;
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /\.target-slot-1$/m);
+  assert.equal(existsSync(stale), false, r.err);
 });
 
 // The case wall-clock leases used to guess at: the driver is killed outright while its

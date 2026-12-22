@@ -1078,6 +1078,14 @@
 .maho-canvas__overlay {
   display: contents;
 }
+.maho-agent-panel-slot {
+  flex: 0 0 min(var(--maho-agent-panel-width), 42vw);
+  width: min(var(--maho-agent-panel-width), 42vw);
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  border-inline-start: 1px solid var(--border);
+}
 
 /* ---- sidebar parity ---- */
 
@@ -1493,21 +1501,21 @@
 .maho-library-download-actions progress { width: 48px; height: 3px; accent-color: var(--maho-space-accent, var(--primary)); }
 .maho-library-download-actions button { border-radius: 6px; padding: 3px; }
 .maho-library-download-actions button:hover { background: var(--maho-space-surface-hover, var(--surface-hover)); }
-.maho-mini-bar { display: flex; flex-shrink: 0; height: 46px; align-items: center; gap: 6px; padding: 0 8px; border-bottom: 1px solid var(--border); background: var(--background); font-size: 12px; cursor: grab; touch-action: none; }
+.maho-mini-bar { container: maho-mini-bar / inline-size; display: flex; flex-shrink: 0; height: 46px; align-items: center; gap: 6px; padding: 0 8px; border-bottom: 1px solid var(--border); background: var(--background); font-size: 12px; cursor: grab; touch-action: none; }
 /* Peek's card: a rounded, shadowed panel floating over the canvas edge, not a split column. */
 .maho-mini-card { z-index: 40; border: 1px solid var(--border); border-radius: 16px; background: var(--background); box-shadow: 0 18px 48px -12px rgb(0 0 0 / 0.45), 0 4px 14px -6px rgb(0 0 0 / 0.3); }
 .maho-mini-card[data-docked="true"] .maho-mini-bar:active { cursor: grabbing; }
 .maho-mini-card[data-visible="false"] { visibility: hidden; }
 .maho-mini-resize { display: block; position: absolute; inset-block-end: 0; inset-inline-end: 0; width: 16px; height: 16px; cursor: nwse-resize; touch-action: none; background: linear-gradient(135deg, transparent 50%, var(--border) 50%); border-end-end-radius: 16px; }
 .maho-mini-resize:hover { background: linear-gradient(135deg, transparent 50%, var(--maho-space-accent, var(--primary)) 50%); }
-.maho-mini-integrated { display: flex; flex: 1; min-width: 0; height: 32px; align-items: center; gap: 6px; padding: 0 6px; border: 1px solid var(--border); border-radius: 10px; background: var(--muted); }
+.maho-mini-integrated { display: flex; flex: 1 1 164px; min-width: 0; height: 32px; align-items: center; gap: 6px; padding: 0 6px; border: 1px solid var(--border); border-radius: 10px; background: var(--muted); }
 .maho-mini-space { display: flex; min-width: 0; max-width: 96px; align-items: center; gap: 5px; padding: 4px 6px; color: var(--muted-foreground); }
-.maho-mini-address { flex: 1; min-width: 0; max-width: 112px; height: 26px; margin-inline: auto; background: transparent; text-align: center; outline: none; }
+.maho-mini-address { flex: 1 1 88px; min-width: 88px; height: 26px; background: transparent; text-align: center; outline: none; }
 .maho-mini-copy.maho-top-bar__button { width: 24px; height: 24px; flex-shrink: 0; }
 .maho-mini-copy svg { width: 14px; height: 14px; }
-.maho-mini-promote-control { display: flex; width: 210px; max-width: 42%; height: 28px; flex-shrink: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--muted); overflow: hidden; }
+.maho-mini-promote-control { display: flex; flex: 0 1 auto; min-width: 0; max-width: 42%; height: 28px; border: 1px solid var(--border); border-radius: 8px; background: var(--muted); overflow: hidden; }
 .maho-mini-promote { display: flex; flex: 1; min-width: 0; align-items: center; justify-content: center; gap: 6px; padding: 0 7px; }
-.maho-mini-promote kbd { border: 0; font: inherit; white-space: nowrap; color: var(--muted-foreground); }
+.maho-mini-promote-icon { display: none; }
 .maho-mini-choose { display: flex; width: 30px; align-items: center; justify-content: center; position: relative; border-inline-start: 1px solid var(--border); }
 .maho-mini-choose > svg { width: 10px; height: 10px; }
 .maho-mini-choose select { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; }
@@ -1515,8 +1523,21 @@
 .maho-mini-pane[data-compact="true"] .maho-mini-space,
 .maho-mini-pane[data-compact="true"] .maho-mini-copy,
 .maho-mini-pane[data-compact="true"] .maho-mini-promote-control,
-.maho-mini-pane[data-compact="true"] .maho-mini-page { display: none; }
-.maho-mini-pane[data-compact="true"] .maho-mini-address { max-width: none; }
+.maho-mini-pane[data-compact="true"] .maho-mini-page,
+.maho-mini-pane[data-compact="true"] .maho-mini-resize { display: none; }
+.maho-mini-pane[data-compact="true"] .maho-mini-bar { border-bottom: 0; }
+/* The bar of a default-width card has no room for the Space name beside a readable host: the
+   chip keeps its icon and the name stays available to assistive tech. */
+@container maho-mini-bar (max-width: 520px) {
+  .maho-mini-space { flex-shrink: 0; }
+  .maho-mini-space-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+/* Near the minimum card width the chip goes and the promote button becomes its icon. */
+@container maho-mini-bar (max-width: 340px) {
+  .maho-mini-space, .maho-mini-promote-label { display: none; }
+  .maho-mini-promote-icon { display: block; }
+  .maho-mini-address { min-width: 0; }
+}
 .maho-now-playing { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 12px; color: var(--maho-space-foreground, var(--foreground)); background: var(--maho-space-surface-hover, var(--muted)); }
 .maho-now-playing__metadata { display: none; }
 .maho-now-playing:hover .maho-now-playing__metadata, .maho-now-playing:focus-within .maho-now-playing__metadata { display: block; }

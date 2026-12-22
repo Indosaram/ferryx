@@ -79,10 +79,10 @@ pub const AGENT_PROMPT_CAPABILITY: &str = "agentPromptV1";
 /// all. The caller therefore negotiates this name on the very connection that would carry the
 /// request, instead of inferring support from the older name.
 pub const AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY: &str = "agentPromptResolveAmbiguousV1";
-/// Advertised in `GetCapabilities` by a daemon that serves `ReferenceChatFile` and
-/// `StructuredChatForward`, the requests that forward a pane's chat to the paired host owning it.
+/// Advertised in `GetCapabilities` by a daemon that serves `ReferenceChatFile`, the request that
+/// forwards a pane's chat file operations to the paired host owning it.
 ///
-/// A daemon older than the GUI cannot decode either request and answers it with a code-less
+/// A daemon older than the GUI cannot decode the request and answers it with a code-less
 /// `Malformed request`, so the GUI negotiates this name first and never sends one to it.
 pub const PANE_CHAT_FORWARD_CAPABILITY: &str = "paneChatForwardV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::AgentLaunch`.
@@ -91,8 +91,10 @@ pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 pub const SETUP_COMMAND_CAPABILITY: &str = "setupCommandV1";
 /// Advertised in `GetCapabilities` by a daemon that serves `AgentMemoryBlock`.
 pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
-/// Advertised by a host that accepts `agentContinue` and builds the continuation argv itself.
-pub const TERMINAL_CONTINUE_CAPABILITY: &str = "terminalContinueV1";
+pub use ferryx_foundation::agent_session::{
+    store_semantics, AgentLauncher, AgentProviderSession, AgentProviderSessionKey, StoreSemantics,
+    TERMINAL_CONTINUE_CAPABILITY,
+};
 /// Advertised in `GetCapabilities` by a daemon that honours `Attach { controlOnly: true }`.
 pub const CONTROL_STREAM_CAPABILITY: &str = "controlStreamV1";
 /// Advertised by a daemon that answers `Attach { binaryOutput: true }` with
@@ -435,53 +437,6 @@ pub fn restore_segmented_history(history: &mut Bytes, segments: &mut [HistorySeg
         start = end;
     }
     *history = flat;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentProviderSessionKey {
-    SessionId,
-    ConversationId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentLauncher {
-    Mhc,
-}
-
-/// Which store layout a provider session's record lives in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoreSemantics {
-    /// The agent's own store, named by its registry entry.
-    Own,
-    /// The pre-split store `mhc` wrote under omo's roots, which a `maho` pane may still use.
-    OmoCompatible,
-}
-
-/// The store layout `agent`'s provider claims, read off the launcher it names.
-///
-/// The launcher is the only field that survives serialization, so it is what this decision can
-/// consult on every path (a replayed report included). `omo` is the pre-split name of the same
-/// store, so it is compatible with itself; `maho` reaches it only when `mhc` - the binary that
-/// wrote there - is the one hosting the pane.
-pub fn store_semantics(agent: &str, launcher: Option<AgentLauncher>) -> StoreSemantics {
-    if agent == "omo" || (agent == "maho" && launcher == Some(AgentLauncher::Mhc)) {
-        StoreSemantics::OmoCompatible
-    } else {
-        StoreSemantics::Own
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentProviderSession {
-    pub key: AgentProviderSessionKey,
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launcher: Option<AgentLauncher>,
 }
 
 fn deserialize_optional_provider_session<'de, D>(
@@ -2376,13 +2331,6 @@ pub enum DaemonRequest {
         session_id: String,
         op: ReferenceChatFileOp,
     },
-    /// One Structured Chat op for a session that runs on a paired host, forwarded to that host's
-    /// own route. Answered with [`DaemonResponse::StructuredChatForwardOk`].
-    #[serde(rename_all = "camelCase")]
-    StructuredChatForward {
-        route: StructuredChatRoute,
-        request: crate::structured_chat::StructuredChatRequest,
-    },
     /// The agent guard rules in effect. Gated by [`AGENT_GUARD_V1`].
     #[serde(rename_all = "camelCase")]
     AgentGuardRulesGet {
@@ -2502,20 +2450,6 @@ fn deserialize_desktop_reference_target<'de, D: serde::Deserializer<'de>>(
 pub struct DesktopReferenceChatReply {
     pub status: u16,
     pub body: serde_json::Value,
-}
-
-/// Which paired host a forwarded Structured Chat op goes to.
-///
-/// `Pane` names a proxy pane and is accepted only for `openForPane`: the host comes from this
-/// daemon's descriptor for the pane, once, when the session opens. Every later op names the
-/// `Host` the open answered, so a session stays drivable after its terminal pane exits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum StructuredChatRoute {
-    #[serde(rename_all = "camelCase")]
-    Pane { backend_session_id: String },
-    #[serde(rename_all = "camelCase")]
-    Host { host_id: String },
 }
 
 /// One chat-file operation the desktop lens asks the daemon to forward for a proxy pane.
@@ -2911,6 +2845,10 @@ pub enum DaemonResponse {
     RemoteSessionDetailsOk {
         details: Option<Box<crate::terminal::remote::RemoteSessionDetails>>,
         legacy_direct_ssh: bool,
+        /// Set instead of `details` for a pane that runs on its SSH target's own daemon, reached
+        /// through a paired proxy. Daemons older than this field omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paired: Option<crate::terminal::paired_runtime::PairedSessionStatus>,
     },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
@@ -3280,15 +3218,6 @@ pub enum DaemonResponse {
     ReferenceChatFileOk {
         #[serde(default)]
         reply: Option<DesktopChatFileReply>,
-    },
-    /// The owning host's answer to one forwarded Structured Chat op, or this daemon's refusal in
-    /// the same `{ error: { code, message, details } }` shape. `host_id` is empty when no host
-    /// was resolved.
-    #[serde(rename_all = "camelCase")]
-    StructuredChatForwardOk {
-        host_id: String,
-        status: u16,
-        body: serde_json::Value,
     },
     #[serde(rename_all = "camelCase")]
     AgentGuardRulesOk {
@@ -4672,12 +4601,21 @@ mod tests {
         let manifest: toml::Value =
             toml::from_str(include_str!("../../Cargo.toml")).expect("manifest");
         let features = manifest["features"].as_table().expect("features");
+        // It only forwards to the crate that holds the runtime paths, which must not default to it.
         assert_eq!(
-            features["local-split-qa"]
-                .as_array()
-                .expect("QA feature")
-                .len(),
-            0
+            features["local-split-qa"],
+            toml::Value::from(vec!["ferryx-foundation/local-split-qa"])
+        );
+        let foundation: toml::Value =
+            toml::from_str(include_str!("../../../crates/ferryx-foundation/Cargo.toml"))
+                .expect("foundation manifest");
+        assert_eq!(
+            foundation["features"]["default"],
+            toml::Value::Array(vec![])
+        );
+        assert_eq!(
+            foundation["features"]["local-split-qa"],
+            toml::Value::Array(vec![])
         );
         assert!(!features["default"]
             .as_array()
@@ -5289,74 +5227,6 @@ mod tests {
         let bare: DaemonResponse = serde_json::from_value(bare).unwrap();
         let wire = serde_json::to_value(bare).unwrap();
         assert_eq!(wire["reply"], serde_json::Value::Null);
-    }
-
-    #[test]
-    fn a_structured_chat_forward_request_and_reply_round_trip_on_the_daemon_wire() {
-        let open: crate::structured_chat::StructuredChatRequest =
-            serde_json::from_value(serde_json::json!({
-                "op": "openForPane",
-                "body": { "provider": "codex" },
-            }))
-            .unwrap();
-        let turn: crate::structured_chat::StructuredChatRequest =
-            serde_json::from_value(serde_json::json!({
-                "op": "turn",
-                "sessionId": "sc-1",
-                "body": { "text": "hi" },
-            }))
-            .unwrap();
-        let requests = [
-            (
-                DaemonRequest::StructuredChatForward {
-                    route: StructuredChatRoute::Pane {
-                        backend_session_id: "daemon-session:abc".into(),
-                    },
-                    request: open,
-                },
-                serde_json::json!({
-                    "type": "structuredChatForward",
-                    "route": { "pane": { "backendSessionId": "daemon-session:abc" } },
-                    "request": { "op": "openForPane", "body": { "provider": "codex" } },
-                }),
-            ),
-            (
-                DaemonRequest::StructuredChatForward {
-                    route: StructuredChatRoute::Host {
-                        host_id: "host-1".into(),
-                    },
-                    request: turn,
-                },
-                serde_json::json!({
-                    "type": "structuredChatForward",
-                    "route": { "host": { "hostId": "host-1" } },
-                    "request": { "op": "turn", "sessionId": "sc-1", "body": { "text": "hi" } },
-                }),
-            ),
-        ];
-        for (request, wire) in requests {
-            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
-            let decoded: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
-        }
-
-        let response = DaemonResponse::StructuredChatForwardOk {
-            host_id: "host-1".into(),
-            status: 410,
-            body: serde_json::json!({ "error": { "code": "TARGET_EXPIRED" } }),
-        };
-        let wire = serde_json::to_value(&response).unwrap();
-        assert_eq!(
-            wire,
-            serde_json::json!({
-                "type": "structuredChatForwardOk",
-                "hostId": "host-1",
-                "status": 410,
-                "body": { "error": { "code": "TARGET_EXPIRED" } },
-            })
-        );
-        let decoded: DaemonResponse = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
     }
 
     #[test]

@@ -10,7 +10,7 @@
  * This module is types plus pure helpers: no fetch, no DOM, no storage.
  *
  * Frozen contract: `docs/chat/herdr-port-contract.md`. The Rust twin is
- * `src-tauri/src/remote/reference_chat/types.rs`; a wire field added here must be
+ * `crates/ferryx-remote-chat/src/types.rs`; a wire field added here must be
  * added there in the same change.
  *
  * Revision 3 (§10) is additive. Absent rev3 fields stay absent so a rev2 page is unchanged.

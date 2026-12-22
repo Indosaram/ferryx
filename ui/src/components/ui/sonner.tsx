@@ -20,6 +20,7 @@ import {
   subscribeThemeDraftPreview,
 } from "../../lib/appearanceSettings";
 import { cn } from "../../lib/cn";
+import { notifyNativeSurfaceOcclusionChanged } from "../../lib/nativeTerminalVisibility";
 import "./sonner.css";
 
 /**
@@ -132,7 +133,14 @@ const Toaster = ({ ...props }: ToasterProps) => {
   const { toasts } = useSonner();
   const hasToasts = toasts.length > 0;
 
+  React.useLayoutEffect(() => {
+    notifyNativeSurfaceOcclusionChanged();
+  }, [toasts]);
+
   return (
+    // Keep data-native-terminal-yield="off": toasts never take focus or hide/detach terminals.
+    // Browser views sit above the DOM, so individual toast cards and the Clear all pill mask
+    // overlapping browser panes via browser-only rect occlusion without touching terminals.
     <div data-native-terminal-yield="off" className="selectable ferryx-toaster">
       <Sonner
         theme={theme}
@@ -174,6 +182,7 @@ const Toaster = ({ ...props }: ToasterProps) => {
           type="button"
           className="toast-clear-all transition hover:brightness-110 active:brightness-95"
           data-testid="toast-clear-all"
+          data-native-browser-occlusion="rect"
           aria-label="Dismiss all notifications"
           title="Dismiss all notifications"
           onClick={() => toast.dismiss()}

@@ -88,7 +88,7 @@ desktop = [
 # Task 3 private QA barrier channel for the pane-liveness diagnostic
 # classifier headless harness. Compile-time gated; never enabled in release
 # builds. No code outside #[cfg(feature = "local-split-qa")] is reachable.
-local-split-qa = []
+local-split-qa = ["ferryx-foundation/local-split-qa"]
 # Gates the relay/account server binaries (`ferryx-relay`, `ferryx-account`). Off by default so
 # tauri-cli, which skips bins whose required features are off, keeps them out of the desktop
 # bundle. Build them with `--no-default-features --features server`.
@@ -138,7 +138,12 @@ vault-scripted-presence = ["keyferryx-core/scripted-presence"]
 qa-scripted-presence = ["vault-scripted-presence"]
 
 [dependencies]
+ferryx-browser = { path = "../crates/ferryx-browser" }
 ferryx-core = { path = "../crates/ferryx-core" }
+ferryx-foundation = { path = "../crates/ferryx-foundation" }
+ferryx-remote-chat = { path = "../crates/ferryx-remote-chat" }
+ferryx-cloud-host = { path = "../crates/ferryx-cloud-host" }
+ferryx-vault = { path = "../crates/ferryx-vault" }
 ferryx-hub = { path = "../crates/ferryx-hub" }
 # Portable Noise IK attach transport shared with the mobile companion (mobile/src-tauri).
 ferryx-attach-core = { path = "../crates/ferryx-attach-core" }
@@ -419,6 +424,7 @@ javascriptcore = { package = "javascriptcore-rs", version = "=1.1.2", default-fe
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
+ferryx-vault = { path = "../crates/ferryx-vault", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 proptest = "1"
@@ -506,3 +512,17 @@ debug = 0
 [profile.dev.package.ferryx]
 debug = "line-tables-only"
 
+[profile.dev.package.ferryx-browser]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-foundation]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-chat]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-cloud-host]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-vault]
+debug = "line-tables-only"

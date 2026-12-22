@@ -3389,10 +3389,13 @@ dependencies = [
  "ece",
  "ed25519-dalek 2.2.0",
  "ferryx-attach-core",
+ "ferryx-browser",
  "ferryx-browser-engine-protocol",
  "ferryx-browser-import",
  "ferryx-calendar",
+ "ferryx-cloud-host",
  "ferryx-core",
+ "ferryx-foundation",
  "ferryx-hub",
  "ferryx-mail",
  "ferryx-ptykeeper",
@@ -3402,6 +3405,8 @@ dependencies = [
  "ferryx-rd-net",
  "ferryx-rd-proto",
  "ferryx-rd-render",
+ "ferryx-remote-chat",
+ "ferryx-vault",
  "flate2",
  "futures-util",
  "gdk",
@@ -3512,6 +3517,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-browser"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "base64 0.23.1",
+ "chacha20poly1305 0.10.1",
+ "ferryx-foundation",
+ "futures-util",
+ "hmac 0.12.1",
+ "parking_lot",
+ "rand 0.8.7",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "ferryx-browser-engine-protocol"
 version = "0.1.0"
 
@@ -3569,10 +3600,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-cloud-host"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "ferryx-foundation",
+ "futures-util",
+ "libc",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ferryx-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "ferryx-foundation"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek 2.2.0",
+ "ferryx-attach-core",
+ "libc",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3815,6 +3886,47 @@ dependencies = [
  "cpal",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "ferryx-remote-chat"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ferryx-foundation",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ferryx-vault"
+version = "0.1.0"
+dependencies = [
+ "age",
+ "base64 0.23.1",
+ "dirs",
+ "ed25519-dalek 2.2.0",
+ "ferryx-foundation",
+ "keyferryx-core",
+ "libc",
+ "rand 0.8.7",
+ "reqwest 0.12.28",
+ "security-framework 3.7.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
