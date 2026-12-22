@@ -424,6 +424,16 @@ impl CheckpointState {
         self.inner.lock().local = local;
     }
 
+    /// Forgets everything known of the bot hosted before, so the next one never reports or
+    /// releases with its checkpoint. The next open records its own `hub_stopped`.
+    pub fn reset_for_bot(&self) {
+        let mut inner = self.inner.lock();
+        *inner = Inner {
+            hub_stopped: inner.hub_stopped,
+            ..Inner::default()
+        };
+    }
+
     pub fn hub_stopped(&self) -> bool {
         self.inner.lock().hub_stopped
     }

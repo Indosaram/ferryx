@@ -1361,7 +1361,7 @@ impl crate::daemon::supervisor_lease_client::HubSwitch for HubLeaseSwitch {
     }
 }
 
-/// Starts the lease client over `relay`'s control channel; the caller tracks its task.
+/// Starts the lease client over `relay`'s control channel.
 /// The client leases `supervisor`, the one bot this machine hosts: its frames name that bot,
 /// its role latch and standby state are that bot's, and its fence stamps that bot's inputs.
 pub(super) async fn spawn_lease_client(
@@ -1371,7 +1371,6 @@ pub(super) async fn spawn_lease_client(
     carried: Option<crate::daemon::supervisor_lease_client::LiveGrant>,
     supervisor: ferryx_hub::supervisor_home::SupervisorId,
 ) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
-    use crate::daemon::supervisor_lease_client::spawn_supervisor_lease_client;
     let enrollment =
         crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
             .await
@@ -1381,20 +1380,34 @@ pub(super) async fn spawn_lease_client(
     let machine_id = lease_machine_id().await;
     // A handover successor renews the lease its predecessor handed over at commit (same
     // machine id and fence) instead of acquiring a new one; a rebind finds it already taken.
-    let own_machine_id = machine_id.clone();
-    let config = lease_client_config(machine_id, account, supervisor, &handover_manager);
+    let config = crate::daemon::supervisor_lease_client::LeaseClientConfig {
+        // A rebind to a replaced relay resumes the grant the replaced client still held.
+        resumed: carried,
+        ..lease_client_config(machine_id, account, supervisor, &handover_manager)
+    };
+    bind_lease_client(config, Arc::new(relay), wanted, handover_manager).await
+}
+
+/// Runs the lease client `config` describes over `relay` and installs everything that follows
+/// it: the hub switch, the handover source, the input fence, the move handle and the holder gate.
+pub(super) async fn bind_lease_client<T>(
+    config: crate::daemon::supervisor_lease_client::LeaseClientConfig,
+    relay: Arc<T>,
+    wanted: tokio::sync::watch::Sender<bool>,
+    handover_manager: Arc<crate::daemon::handover::HandoverManager>,
+) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>)
+where
+    T: crate::daemon::supervisor_lease_client::LeaseTransport + ?Sized,
+{
+    use crate::daemon::supervisor_lease_client::spawn_supervisor_lease_client;
+    let own_machine_id = config.machine_id.clone();
     // One Arc for the switch and the stop signal: `stand_down_now` sends on the watch the
     // switch drives (clones of a watch sender share its channel, so `follow_relay`'s too).
     let wanted = Arc::new(wanted);
     install_lease_stop(Some(Arc::clone(&wanted)));
-    // A rebind to a replaced relay resumes the grant the replaced client still held.
-    let config = crate::daemon::supervisor_lease_client::LeaseClientConfig {
-        resumed: carried,
-        ..config
-    };
     let (handle, task) =
-        spawn_supervisor_lease_client(config, Arc::new(relay), Arc::new(HubLeaseSwitch { wanted }))
-            .await;
+        spawn_supervisor_lease_client(config, relay, Arc::new(HubLeaseSwitch { wanted })).await;
+    LEASE_CLIENT.track(&task);
     // A later handover commit freezes this client and hands its lease to the successor.
     let handover: Arc<dyn crate::daemon::handover::SupervisorLeaseHandover> =
         Arc::new(handle.state().clone());

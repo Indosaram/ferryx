@@ -777,16 +777,32 @@ async fn follow_mcp_role_skips_unchanged_updates_and_slows_when_unleased() {
 async fn the_stored_stop_is_read_without_opening_the_hub() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("hub.sqlite");
+    let default = ferryx_hub::supervisor_home::SupervisorId::default();
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
     assert!(
-        stored_stop(&database).await,
+        stored_stop(&database, &default).await,
         "no database is a fresh install, stopped"
+    );
+    assert!(
+        !stored_stop(&database, &work).await,
+        "a hosted bot is started by hosting it"
     );
     assert!(!database.exists(), "reading the flag created no database");
     let pool = ferryx_hub::storage::connect(&database).await.unwrap();
-    ferryx_hub::control::clear_stopped(&pool).await.unwrap();
-    assert!(!stored_stop(&database).await, "hub start persisted");
+    assert!(
+        settle_stop(&pool, &default).await,
+        "default waits for hub start"
+    );
+    assert!(!settle_stop(&pool, &work).await);
+    assert!(
+        !stored_stop(&database, &default).await,
+        "the start of a hosted bot is recorded"
+    );
     ferryx_hub::control::mark_stopped(&pool).await.unwrap();
-    assert!(stored_stop(&database).await, "hub stop persisted");
+    for bot in [&default, &work] {
+        assert!(stored_stop(&database, bot).await, "hub stop persisted");
+        assert!(settle_stop(&pool, bot).await, "hub stop stands");
+    }
     ferryx_hub::storage::close_fully(&pool).await;
 }
 

@@ -2,8 +2,13 @@ use super::*;
 use ferryx_hub::supervisor::request::RequestFailure;
 
 /// The tasks an open hub runs besides its generation and the control listener: the checkpoint
-/// publisher and the lease client with its followers. Aborted when the hub parks again.
+/// publisher and the lease client's followers. Aborted when the hub parks again.
 pub(super) static BOOT_TASKS: ferryx_hub::lifecycle::TaskRegistry =
+    ferryx_hub::lifecycle::TaskRegistry::new();
+
+/// The lease client itself, apart from [`BOOT_TASKS`]: a bot switch ends the followers first and
+/// the client only after it sent the release ([`close_hosted_hub`]).
+pub(super) static LEASE_CLIENT: ferryx_hub::lifecycle::TaskRegistry =
     ferryx_hub::lifecycle::TaskRegistry::new();
 
 /// Serializes opening and parking the hub.
@@ -91,6 +96,7 @@ pub(super) async fn park() {
         return;
     }
     BOOT_TASKS.abort_all();
+    LEASE_CLIENT.abort_all();
     CRON_TASKS.abort_all();
     forget_cron_pool();
     *LEASE_HANDLE.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -164,15 +170,44 @@ pub(super) async fn existing_pool(
     }
 }
 
-/// The persisted `hub_stopped` flag, read without opening the hub. A missing or unreadable
-/// database counts as stopped, as [`ferryx_hub::control::is_stopped`] fails closed.
-pub(super) async fn stored_stop(database: &std::path::Path) -> bool {
+/// The persisted `hub_stopped` flag of `bot`, read without opening the hub. A missing or
+/// unreadable database counts as stopped for `default`, as [`ferryx_hub::control::is_stopped`]
+/// fails closed; for any other bot only the owner's stop counts (see [`settle_stop`]).
+pub(super) async fn stored_stop(
+    database: &std::path::Path,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+) -> bool {
     let Some(pool) = existing_pool(database).await else {
-        return true;
+        return bot.is_default();
     };
-    let stopped = ferryx_hub::control::is_stopped(&pool).await.unwrap_or(true);
+    let stopped = if bot.is_default() {
+        ferryx_hub::control::is_stopped(&pool).await
+    } else {
+        ferryx_hub::control::stopped_by_owner(&pool).await
+    }
+    .unwrap_or(true);
     ferryx_hub::storage::close_fully(&pool).await;
     stopped
+}
+
+/// Whether `bot`'s opened hub stays stopped. A hub of `default` that was never started stays
+/// stopped until `hub start` (it must not open Slack next to omo-gateway). Every other bot is
+/// here because the owner hosted it, which starts its hub (D14), so a database without the flag is
+/// recorded as started. A `hub stop` the owner made stands for every bot.
+pub(super) async fn settle_stop(
+    pool: &ferryx_hub::goals::SqlitePool,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+) -> bool {
+    if !bot.is_default()
+        && !ferryx_hub::control::stopped_by_owner(pool)
+            .await
+            .unwrap_or(true)
+    {
+        if let Err(error) = ferryx_hub::control::clear_stopped(pool).await {
+            tracing::warn!(%error, %bot, "the hosted bot's hub was not recorded as started");
+        }
+    }
+    ferryx_hub::control::is_stopped(pool).await.unwrap_or(true)
 }
 
 /// Puts back `hub_stopped=0` after stopping a predecessor's hub persisted a stop.
@@ -564,11 +599,7 @@ pub(super) async fn promote_generation() -> Option<Generation> {
         }
     }
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
-    if !forced_on
-        && ferryx_hub::control::is_stopped(&launch.hub.pool)
-            .await
-            .unwrap_or(true)
-    {
+    if !forced_on && settle_stop(&launch.hub.pool, &hosted_bot_or_default()).await {
         tracing::info!("supervisor lease held; hub stays stopped until hub start");
         return None;
     }
@@ -602,7 +633,9 @@ pub async fn start_supervisor(state: &RemoteGatewayState, by: &str) -> Result<bo
 pub fn retire_for_handover() {
     // The lease client is aborted with the other hub tasks, without a release: the handover
     // (plan todo 9) freezes the lease and hands it to the successor on commit.
-    let boot = BOOT_TASKS.retire().unwrap_or(0) + CRON_TASKS.retire().unwrap_or(0);
+    let boot = BOOT_TASKS.retire().unwrap_or(0)
+        + LEASE_CLIENT.retire().unwrap_or(0)
+        + CRON_TASKS.retire().unwrap_or(0);
     if let Some(aborted) = HUB_TASKS.retire().map(|aborted| aborted + boot) {
         tracing::info!(aborted, "hub stopped at handover commit; the successor owns Slack, cron, :9119 and control.sock");
     }
@@ -677,7 +710,20 @@ where
         return Ok(None);
     }
     close_hosted_hub(&server).await;
-    let Err(error) = enter_hosted(&server, wanted, config, Some(&open)).await else {
+    // A handover can commit while the old bot ends. The successor reads supervisors.json, which
+    // already names the new bot, and this daemon must not open a hub beside it.
+    if HUB_TASKS.is_retired() {
+        set_hosted_state(wanted);
+        return Err(handed_over_midway());
+    }
+    let entered = enter_hosted(&server, wanted.clone(), config, Some(&open)).await;
+    if HUB_TASKS.is_retired() {
+        // The hub it may have opened ends here; its tasks ended with the registries.
+        close_hosted_hub(&server).await;
+        set_hosted_state(wanted);
+        return Err(handed_over_midway());
+    }
+    let Err(error) = entered else {
         return Ok(Some(previous));
     };
 
@@ -740,6 +786,13 @@ pub(super) async fn set_memory_sync_group(
     Ok(())
 }
 
+fn handed_over_midway() -> RequestFailure {
+    RequestFailure::new(
+        "OPERATION_OUTCOME_UNKNOWN",
+        "this daemon handed the hub over to its successor during the switch; list the bots to see which one it hosts",
+    )
+}
+
 fn file_failure(error: ferryx_hub::supervisor_home::SupervisorsFileError) -> RequestFailure {
     RequestFailure::new(error.code(), error.to_string())
 }
@@ -754,45 +807,52 @@ async fn settings_step<T: Send + 'static>(
         .map_err(|error| RequestFailure::new("INTERNAL", error.message))?
 }
 
+/// How long a switch waits for the relay to answer the old bot's release.
+const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Ends the hosted bot's generation and closes its hub; HUB_TASKS (control.sock) and every PTY
 /// session remain untouched. No bot is served until [`enter_hosted`] sets the next one.
 async fn close_hosted_hub(server: &Arc<DaemonServer>) {
-    // The lease follower goes first so nothing restarts the generation.
+    // The lease follower goes first so nothing restarts the generation. The lease client stays
+    // until it sent the release: without it no release leaves this machine.
     BOOT_TASKS.abort_all();
     CRON_TASKS.abort_all();
     let previous_lease = LEASE_HANDLE
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    if let Some((_, running)) = slot_get(&SUPERVISOR_VIEW) {
-        let holder = previous_lease
-            .as_ref()
-            .filter(|handle| handle.current_fence() != 0 && handle.is_holder_now());
-        let launch = slot_get(&SUPERVISOR_LAUNCH);
-        match holder.zip(launch.as_ref()) {
-            // As `hub stop`: the final checkpoint holds every write and precedes the release. An
-            // unreachable relay leaves the lease to expire and the switch goes on.
-            Some((handle, launch)) => {
-                stand_down_then_release(
-                    &running,
-                    || publish_checkpoint(launch),
-                    || async move {
-                        tokio::time::timeout(std::time::Duration::from_secs(2), handle.release())
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|role| !role.runs_hub())
-                    },
-                )
-                .await;
-            }
-            None => {
-                stand_down(&running).await;
-            }
+    // An unreachable relay leaves the lease to expire and the switch goes on.
+    let release = || async {
+        let handle = previous_lease.as_ref()?;
+        tokio::time::timeout(RELEASE_WAIT, handle.release())
+            .await
+            .ok()
+            .flatten()
+    };
+    let holds = previous_lease
+        .as_ref()
+        .is_some_and(|handle| handle.current_fence() != 0 && handle.is_holder_now());
+    let view = slot_get(&SUPERVISOR_VIEW);
+    match (&view, slot_get(&SUPERVISOR_LAUNCH)) {
+        // As `hub stop`: the final checkpoint holds every write and precedes the release.
+        (Some((_, running)), Some(launch)) if holds => {
+            stand_down_then_release(
+                running,
+                || publish_checkpoint(&launch),
+                || async { release().await.is_some_and(|role| !role.runs_hub()) },
+            )
+            .await;
         }
-    } else if let Some(handle) = previous_lease {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle.release()).await;
+        (view, _) => {
+            if let Some((_, running)) = view {
+                stand_down(running).await;
+            }
+            // Gives up a grant that is still on its way to this standby.
+            release().await;
+        }
     }
+    LEASE_CLIENT.abort_all();
+    crate::supervisor_checkpoint::shared().reset_for_bot();
     // Neither bot is served until the new one is set below.
     set_hosted_state(HostedBot::Unreadable("SUPERVISOR_SWITCHING"));
     holder_link::LINK.note_holder(None);
@@ -937,7 +997,7 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
     server.handover_manager.on_commit(retire_for_handover);
     let database = hub_database(&config);
     // Read before a predecessor's hub is stopped below: that stop persists hub_stopped=1.
-    let persisted_stop = stored_stop(&database).await;
+    let persisted_stop = stored_stop(&database, &active_bot).await;
     #[cfg(unix)]
     {
         let control = ferryx_hub::control::control_socket(&home_dir());
@@ -1007,9 +1067,9 @@ where
 /// lease client with its followers, and the boot generation unless the owner stopped the hub.
 /// Called under [`HUB_TRANSITION`], at daemon start or when a parked hub is needed.
 pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Result<(), String> {
-    if hosted_state().bot().is_none() {
+    let Some(bot) = hosted_state().bot().cloned() else {
         return Err("no hosted supervisor bot configured".to_owned());
-    }
+    };
     // launchd gives the daemon a minimal PATH; resolve the login-shell PATH once so inbox
     // watchers, cron scripts, and every other hub child find imsg, zele, bun, and friends.
     if let Err(error) = tokio::task::spawn_blocking(ferryx_hub::child_env::init).await {
@@ -1037,11 +1097,8 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     if let Err(error) = ferryx_hub::lanes::kibitzer::ensure_schema(&hub.pool).await {
         tracing::warn!(%error, "kibitzer schema was not created");
     }
-    // Fail closed: a fresh or unreadable hub database does not open Slack next to omo.
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
-    let persisted_stop = ferryx_hub::control::is_stopped(&hub.pool)
-        .await
-        .unwrap_or(true);
+    let persisted_stop = settle_stop(&hub.pool, &bot).await;
     let stopped = !forced_on && persisted_stop;
     // Only machines whose owner has not stopped the hub take part in auto-promotion.
     crate::supervisor_checkpoint::shared().set_hub_stopped(persisted_stop);
@@ -1091,7 +1148,6 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
                     }
                     None => unleased_bot_gate(&hosted),
                 };
-                BOOT_TASKS.track(&task);
                 (gate, task)
             }
         },

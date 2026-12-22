@@ -129,14 +129,27 @@ async fn run_action(
         SupervisorBotsAction::Host { supervisor_id } => {
             let bot = parse(&supervisor_id)?;
             let server = switching_daemon()?;
-            let holder = known_holder(state, &bot).await?;
+            known_holder(state, &bot).await?;
             let hosted = bot.clone();
-            let changed = detached(super::switch_hosted_bot(server, Some(bot)))
-                .await?
-                .is_some();
-            tracing::info!(by, bot = %hosted, changed, "supervisor bot hosted");
+            let (changed, stopped) = detached(async move {
+                let changed = super::switch_hosted_bot(server, Some(bot)).await?.is_some();
+                let stopped = crate::supervisor_checkpoint::shared().hub_stopped();
+                if changed && !stopped {
+                    lease_settled().await;
+                }
+                Ok((changed, stopped))
+            })
+            .await?;
+            tracing::info!(by, bot = %hosted, changed, stopped, "supervisor bot hosted");
             publish(state);
-            Ok(json!({ "hostedBot": hosted.as_str(), "changed": changed, "holder": holder }))
+            // Asked again: the bot's own lease client has just taken the lease or found its holder.
+            let holder = known_holder(state, &hosted).await.unwrap_or(Value::Null);
+            Ok(json!({
+                "hostedBot": hosted.as_str(),
+                "changed": changed,
+                "holder": holder,
+                "stopped": stopped,
+            }))
         }
         SupervisorBotsAction::Unhost => {
             let server = switching_daemon()?;
@@ -163,6 +176,17 @@ async fn run_action(
             operation,
         } => call(state, parse(&supervisor_id)?, *operation).await,
     }
+}
+
+/// Waits until the relay answered the lease client of the bot just hosted, so the answer of
+/// `host` and a list right after it name the holder. A relay that does not answer in time only
+/// leaves the holder unknown for now.
+async fn lease_settled() {
+    let Some(handle) = super::lease_handle() else {
+        return;
+    };
+    let mut settled = handle.state().subscribe_view_settled();
+    let _ = tokio::time::timeout(LEASE_CLIENT_WAIT, settled.wait_for(|settled| *settled)).await;
 }
 
 fn parse(raw: &str) -> Result<SupervisorId, RequestFailure> {
