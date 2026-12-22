@@ -21,7 +21,8 @@ import { BROWSER_AUTO_ARCHIVE_HOURS_STORAGE_KEY } from "../../../lib/storageKeys
 import {
   browserStore,
   type BrowserStore,
-  type BrowserStoreState, type BrowserStoreTab,
+  type BrowserStoreState,
+  type BrowserStoreTab,
 } from "../../../state/browserStore";
 
 /** Idle window before a Today tab is archived, when nothing else is configured. */
