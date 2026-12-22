@@ -111,8 +111,6 @@ pub mod remote_file;
 pub mod session;
 pub mod ssh;
 pub mod ssh_tunnel;
-#[cfg(feature = "desktop")]
-pub mod structured_chat;
 pub mod summary;
 #[cfg(feature = "desktop")]
 pub mod supervisor;

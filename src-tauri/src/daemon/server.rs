@@ -10494,21 +10494,6 @@ impl DaemonServer {
                         .await,
                     }
                 }
-                Ok(DaemonRequest::StructuredChatForward { route, request }) => {
-                    let descriptor = match &route {
-                        crate::daemon::protocol::StructuredChatRoute::Pane { backend_session_id } => {
-                            self.terminal_service.paired().descriptor(backend_session_id)
-                        }
-                        crate::daemon::protocol::StructuredChatRoute::Host { .. } => None,
-                    };
-                    crate::remote::structured_chat_forward::forward(
-                        self.paired_hosts(),
-                        descriptor,
-                        &route,
-                        &request,
-                    )
-                    .await
-                }
                 Ok(DaemonRequest::AgentGuardRulesGet { request }) => team_machine::agent_guard_rules_get(request).await,
                 Ok(DaemonRequest::AgentGuardRulesSet { request }) => team_machine::agent_guard_rules_set(request).await,
                 Ok(DaemonRequest::CommitOwnerResolve { request }) => {
