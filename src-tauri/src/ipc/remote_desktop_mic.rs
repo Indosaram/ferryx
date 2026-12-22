@@ -11,7 +11,7 @@
 //! stopping a stream joins its capture thread; frames stop the moment the microphone is not
 //! wanted, before either finishes.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -353,21 +353,28 @@ impl OpenJob {
 }
 
 enum StateSend {
-    State(bool),
+    /// The switch, and the link it was turned on.
+    State(bool, u64),
     #[cfg(test)]
     Flush(SyncSender<()>),
 }
 
 /// Tells the host the viewer's switch, in order, on a thread of its own: the control channel can
 /// stall with its link, and nothing that holds a microphone or switchboard lock may wait for it.
-fn spawn_state_sender(transport: Arc<dyn MicTransport>) -> mpsc::Sender<StateSend> {
+/// A state queued for a link that has since dropped is discarded: the new host session starts
+/// with the switch off.
+fn spawn_state_sender(
+    transport: Arc<dyn MicTransport>,
+    link: Arc<AtomicU64>,
+) -> mpsc::Sender<StateSend> {
     let (states, pending) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("ferryx-rd-mic-state".to_owned())
         .spawn(move || {
             while let Ok(message) = pending.recv() {
                 match message {
-                    StateSend::State(enabled) => {
+                    StateSend::State(_, queued_on) if queued_on != link.load(Ordering::SeqCst) => {}
+                    StateSend::State(enabled, _) => {
                         if let Err(error) = transport.send_mic_state(enabled) {
                             tracing::debug!(%error, enabled, "microphone state not sent");
                         }
@@ -387,6 +394,8 @@ fn spawn_state_sender(transport: Arc<dyn MicTransport>) -> mpsc::Sender<StateSen
 pub struct RdMicUplink {
     transport: Arc<dyn MicTransport>,
     states: mpsc::Sender<StateSend>,
+    /// Counts dropped links.
+    link: Arc<AtomicU64>,
     source: Arc<dyn MicSource>,
     /// The session's playback queue; its renderer feeds the echo canceller.
     playback: AudioQueue,
@@ -418,8 +427,10 @@ impl RdMicUplink {
         playback: AudioQueue,
         peer_supported: bool,
     ) -> Result<Self, ferryx_rd_voice::Error> {
+        let link = Arc::new(AtomicU64::new(0));
         Ok(Self {
-            states: spawn_state_sender(Arc::clone(&transport)),
+            states: spawn_state_sender(Arc::clone(&transport), Arc::clone(&link)),
+            link,
             transport,
             source,
             playback,
@@ -500,6 +511,7 @@ impl RdMicUplink {
         self.peer_supported = peer_supported;
         if !peer_supported {
             self.status = None;
+            self.link.fetch_add(1, Ordering::SeqCst);
         }
         self.reconcile(Instant::now());
     }
@@ -587,7 +599,13 @@ impl RdMicUplink {
         if !self.peer_supported {
             return;
         }
-        if self.states.send(StateSend::State(self.enabled)).is_err() {
+        if self
+            .states
+            .send(StateSend::State(
+                self.enabled,
+                self.link.load(Ordering::SeqCst),
+            ))
+            .is_err() {
             tracing::debug!(enabled = self.enabled, "microphone state not sent");
         }
     }
@@ -1395,6 +1413,71 @@ pub(crate) mod tests {
         );
         uplink.flush_states();
         assert_eq!(host.states(), vec![true]);
+    }
+
+    /// A link whose first state send stalls until released.
+    struct StallingHost {
+        epoch: Instant,
+        entered: SyncSender<()>,
+        release: Mutex<Receiver<()>>,
+        states: Mutex<Vec<bool>>,
+    }
+
+    impl MicTransport for StallingHost {
+        fn send_mic_frame(&self, _frame: &MicFrame) -> Result<(), SessionError> {
+            Ok(())
+        }
+
+        fn send_mic_state(&self, enabled: bool) -> Result<(), SessionError> {
+            let first = {
+                let mut states = self.states.lock();
+                states.push(enabled);
+                states.len() == 1
+            };
+            if first {
+                self.entered.send(()).expect("the test waits for the send");
+                // Returns when the test drops the sender.
+                let _ = self.release.lock().recv();
+            }
+            Ok(())
+        }
+
+        fn clock_epoch(&self) -> Result<Instant, SessionError> {
+            Ok(self.epoch)
+        }
+    }
+
+    #[test]
+    fn remote_desktop_mic_states_queued_before_a_reconnect_are_not_sent_after_it() {
+        let (entered, sending) = mpsc::sync_channel(1);
+        let (release, stalled) = mpsc::sync_channel(1);
+        let host = Arc::new(StallingHost {
+            epoch: Instant::now(),
+            entered,
+            release: Mutex::new(stalled),
+            states: Mutex::new(Vec::new()),
+        });
+        let mut uplink = RdMicUplink::new(
+            Arc::clone(&host) as Arc<dyn MicTransport>,
+            Arc::new(FakeMic::default()),
+            AudioQueue::default(),
+            true,
+        )
+        .unwrap();
+        uplink.on_status(granted(MicSinkState::Ready));
+        uplink.set_enabled(true);
+        sending
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first state is being sent");
+        uplink.set_enabled(false);
+        uplink.set_enabled(true);
+
+        uplink.reset_link(false);
+        uplink.reset_link(true);
+        drop(release);
+        uplink.flush_states();
+
+        assert_eq!(*host.states.lock(), [true]);
     }
 
     #[test]
