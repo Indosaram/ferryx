@@ -1605,10 +1605,11 @@ pub mod viewer {
     use serde::{Deserialize, Serialize};
     use tauri::ipc::{Channel, Response};
 
+    use super::mic::{MicPane, MicReporter, SWITCHBOARD};
     use super::wire::{self, RdDisplayInfo, RdDisplayModes, RdSessionMeta};
     use crate::ipc::remote_desktop_codec::{CodecAction, RdCodecPolicy};
     use crate::ipc::remote_desktop_media::{RdAudioPlayer, RdClipboardBridge, RdCursorEncoder};
-    use crate::ipc::remote_desktop_mic::{CpalMicSource, MicTransport, RdMicUplink};
+    use crate::ipc::remote_desktop_mic::{CpalMicSource, MicTransport, RdMicState, RdMicUplink};
     use crate::ipc::remote_desktop_stats::RdTelemetry;
     use crate::ipc::remote_desktop_surface::RdNativeSurface;
 
@@ -1650,6 +1651,7 @@ pub mod viewer {
         host_name: Mutex<String>,
         frames: Channel<Response>,
         shared: ViewerShared,
+        mic_reporter: Mutex<MicReporter>,
     }
 
     impl ViewerRuntime {
@@ -1663,6 +1665,18 @@ pub mod viewer {
                 host_name: Mutex::new(String::new()),
                 frames,
                 shared,
+                mic_reporter: Mutex::default(),
+            }
+        }
+
+        /// Where this session's microphone state goes.
+        pub fn on_mic_state(&self, listener: impl Fn(RdMicState) + Send + 'static) {
+            self.mic_reporter.lock().listen(listener);
+        }
+
+        fn report_mic(&self) {
+            if let Some(state) = SWITCHBOARD.state(&self.shared.mic) {
+                self.mic_reporter.lock().report(state, Instant::now());
             }
         }
 
@@ -2015,8 +2029,8 @@ pub mod viewer {
         /// Requested scale, viewport, codec and the request-id / reject-fallback state.
         pub stream: Arc<Mutex<StreamController>>,
         pub audio: Arc<Mutex<RdAudioPlayer>>,
-        /// The viewer microphone, present while a session is connected.
-        pub mic: Arc<Mutex<Option<RdMicUplink>>>,
+        /// The viewer microphone, filled while a session is connected.
+        pub mic: Arc<MicPane>,
         pub surface_slot: Arc<Mutex<SurfaceSlot>>,
         pub frame_queue: Arc<FrameQueueSlot>,
         /// Set while connected, so commands can query stats or send control messages.
@@ -2057,7 +2071,7 @@ pub mod viewer {
                     StreamCodecPreference::Auto,
                 ))),
                 audio: Arc::new(Mutex::new(RdAudioPlayer::default())),
-                mic: Arc::new(Mutex::new(None)),
+                mic: SWITCHBOARD.pane(),
                 surface_slot: Arc::new(Mutex::new(SurfaceSlot::default())),
                 frame_queue: Arc::new(FrameQueueSlot::new(FrameQueueConfig::for_fps(
                     target_fps, playout,
@@ -2855,7 +2869,7 @@ pub mod viewer {
             playback,
             session.supports_mic_uplink(),
         ) {
-            Ok(mic) => *shared.mic.lock() = Some(mic),
+            Ok(mic) => shared.mic.install(mic),
             Err(error) => tracing::warn!(%error, "remote desktop microphone unavailable"),
         }
         let initial_codec = codec_policy.lock().initial_preference();
@@ -2946,14 +2960,10 @@ pub mod viewer {
                         shared.resolve_sas(response);
                     }
                     Ok(SessionEvent::MicStatus(status)) => {
-                        if let Some(mic) = shared.mic.lock().as_mut() {
-                            mic.on_status(status);
-                        }
+                        shared.mic.with(|mic| mic.on_status(status));
                     }
                     Ok(SessionEvent::MicStats { latency_us, .. }) => {
-                        if let Some(mic) = shared.mic.lock().as_mut() {
-                            mic.on_stats(latency_us);
-                        }
+                        shared.mic.with(|mic| mic.on_stats(latency_us));
                     }
                     Ok(SessionEvent::Clipboard(text)) => {
                         remote_clipboard_writer.push(RemoteClipboardWrite::Text(text.clone()));
@@ -2972,9 +2982,8 @@ pub mod viewer {
                 last_housekeeping.is_none_or(|at| at.elapsed() >= HOUSEKEEPING_INTERVAL);
             if housekeeping_due {
                 last_housekeeping = Some(Instant::now());
-                if let Some(mic) = shared.mic.lock().as_mut() {
-                    mic.poll(Instant::now());
-                }
+                shared.mic.with(|mic| mic.poll(Instant::now()));
+                runtime.report_mic();
             }
             let clipboard_image = if housekeeping_due {
                 session.take_clipboard_image()
@@ -3003,10 +3012,10 @@ pub mod viewer {
             if now_reconnecting != reconnecting {
                 reconnecting = now_reconnecting;
                 signals.reconnecting.store(reconnecting, Ordering::SeqCst);
-                if let Some(mic) = shared.mic.lock().as_mut() {
-                    // A new host session starts without this viewer's grant or switch.
-                    mic.reset_link(!reconnecting && session.supports_mic_uplink());
-                }
+                // A new host session starts without this viewer's grant or switch.
+                shared
+                    .mic
+                    .with(|mic| mic.reset_link(!reconnecting && session.supports_mic_uplink()));
                 if reconnecting {
                     shared.clear_sas();
                     // A recovered reconnect never reaches the end record, so a loop of them
@@ -3113,7 +3122,7 @@ pub mod viewer {
         }
         shared.clear_sas();
         // Closes the microphone stream before the session goes away.
-        shared.mic.lock().take();
+        shared.mic.close();
         let _ = tcp_runtime.stop();
         ended
     }
@@ -3882,6 +3891,9 @@ impl RemoteDesktopState {
     }
 }
 
+#[cfg(feature = "remote-desktop")]
+pub mod mic;
+
 /// Registered in `lib.rs` by full path so tauri's per-command macros resolve.
 #[cfg(feature = "remote-desktop")]
 pub mod commands {
@@ -4473,6 +4485,18 @@ pub mod commands {
             bridge_stop.subscribe(),
         );
         let runtime = Arc::new(ViewerRuntime::new(initial_route, frames, shared.clone()));
+        let mic_window = window.clone();
+        let mic_session_id = rd_session_id.clone();
+        runtime.on_mic_state(move |state| {
+            use tauri::Emitter as _;
+            let event = super::mic::RdMicStateEvent {
+                rd_session_id: mic_session_id.clone(),
+                state,
+            };
+            if let Err(error) = mic_window.emit(super::mic::MIC_STATE_EVENT, event) {
+                tracing::debug!(%error, "microphone state not delivered");
+            }
+        });
         let transfer_target = match &bridge_kind {
             transport::BridgeKind::Paired {
                 host_id,
@@ -4865,6 +4889,53 @@ pub mod commands {
             audio
                 .set_output_device(device_name)
                 .map_err(|error| rd_error(RD_INVALID_OPTIONS, error.to_string()))
+        })
+        .await
+    }
+
+    fn mic_not_ready() -> IpcError {
+        rd_error(
+            RD_CONNECT_FAILED,
+            "The microphone is not ready for this session yet",
+        )
+    }
+
+    /// The viewer's microphone switch; `rd-mic-state` carries the result.
+    #[tauri::command]
+    pub async fn cmd_rd_set_mic(rd_session_id: String, enabled: bool) -> Result<(), IpcError> {
+        let entry = session_or_not_found(&rd_session_id)?;
+        // Waits for a capture frame in progress, so it stays off the reactor.
+        crate::ipc::run_blocking(move || {
+            super::mic::SWITCHBOARD
+                .set_enabled(&entry.shared.mic, enabled)
+                .ok_or_else(mic_not_ready)
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_list_mic_devices(
+    ) -> Result<Vec<crate::ipc::remote_desktop_media::RdAudioDeviceInfo>, IpcError> {
+        crate::ipc::run_blocking(|| {
+            crate::ipc::remote_desktop_media::list_audio_input_devices()
+                .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
+        })
+        .await
+    }
+
+    /// Selects the input device by name; `None` follows the system default. Never turns it on.
+    #[tauri::command]
+    pub async fn cmd_rd_set_mic_device(
+        rd_session_id: String,
+        device_name: Option<String>,
+    ) -> Result<(), IpcError> {
+        let entry = session_or_not_found(&rd_session_id)?;
+        crate::ipc::run_blocking(move || {
+            entry
+                .shared
+                .mic
+                .with(|mic| mic.set_device(device_name))
+                .ok_or_else(mic_not_ready)
         })
         .await
     }
@@ -5692,6 +5763,12 @@ pub mod commands {
             );
             assert_not_found(
                 cmd_rd_set_audio_device(MISSING.into(), Some("Built-in".into()))
+                    .await
+                    .unwrap_err(),
+            );
+            assert_not_found(cmd_rd_set_mic(MISSING.into(), true).await.unwrap_err());
+            assert_not_found(
+                cmd_rd_set_mic_device(MISSING.into(), None)
                     .await
                     .unwrap_err(),
             );

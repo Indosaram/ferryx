@@ -3095,6 +3095,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 | "cmd_rd_set_audio"
                 | "cmd_rd_list_audio_devices"
                 | "cmd_rd_set_audio_device"
+                | "cmd_rd_set_mic"
+                | "cmd_rd_list_mic_devices"
+                | "cmd_rd_set_mic_device"
                 | "cmd_rd_wake_on_lan"
                 | "cmd_rd_clipboard_send"
                 | "cmd_rd_surface_attach"
@@ -3124,6 +3127,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 crate::ipc::remote_desktop::commands::cmd_rd_set_audio,
                 crate::ipc::remote_desktop::commands::cmd_rd_list_audio_devices,
                 crate::ipc::remote_desktop::commands::cmd_rd_set_audio_device,
+                crate::ipc::remote_desktop::commands::cmd_rd_set_mic,
+                crate::ipc::remote_desktop::commands::cmd_rd_list_mic_devices,
+                crate::ipc::remote_desktop::commands::cmd_rd_set_mic_device,
                 crate::ipc::remote_desktop::commands::cmd_rd_wake_on_lan,
                 crate::ipc::remote_desktop::commands::cmd_rd_clipboard_send,
                 crate::ipc::remote_desktop::commands::cmd_rd_surface_attach,
