@@ -336,7 +336,9 @@ async function main() {
     const from = Date.now();
     await play(work, `${name}-chirps`, chirpTrain(count));
     const until = Date.now();
-    const [sent, returned, direct] = await stop();
+    const channels = await stop();
+    log(`${name} levels dB: ${channels.map((samples) => db(rms(samples)).toFixed(1)).join(" ")}`);
+    const [sent, returned, direct] = channels;
     return { name, count, from, until, sent, returned, direct };
   };
   const stopLoopback = host.start(host.commands.loopback);
