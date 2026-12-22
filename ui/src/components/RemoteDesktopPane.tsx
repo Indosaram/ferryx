@@ -3462,18 +3462,6 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           </div>
         ) : null}
         <RemoteDesktopStatsOverlay rdSessionId={rdSessionId} open={statsOpen} visible={surfaceVisible} />
-        {status === "connected" && (meta?.inputUnavailable || meta?.inputAllowed === false) ? (
-          <div
-            role="status"
-            data-testid="rd-view-only"
-            data-reason={meta.inputUnavailable ? "unavailable" : "not-allowed"}
-            className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2 rounded-lg border border-border bg-popover px-3.5 py-2 text-[12.5px] text-foreground shadow-elevation-3"
-          >
-            {meta.inputUnavailable
-              ? "View only: that machine cannot control its keyboard and mouse (no input device access and no X display). Fix it there, then reconnect."
-              : "View only: keyboard and mouse control is not allowed on this connection."}
-          </div>
-        ) : null}
         {renderError ? (
           <div role="alert" className="absolute bottom-4 left-4 z-20 flex items-center gap-3 rounded-lg border border-border bg-popover px-3.5 py-2.5 text-[12.5px] text-destructive shadow-elevation-3">
             <p>{renderError}</p>
