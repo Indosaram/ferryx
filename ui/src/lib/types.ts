@@ -259,7 +259,9 @@ export type RemoteConnectionState = "connected" | "reconnecting" | "disconnected
 export type SessionRecoveryState =
   | { phase: "recovering"; reason: string }
   | { phase: "blocked"; reason: string }
-  | { phase: "exited"; reason: string | null };
+  | { phase: "exited"; reason: string | null }
+  /** The pane's process never started, so nothing exited and there is nothing to recover. */
+  | { phase: "startFailed"; reason: string };
 export type RemoteFailure = {
   kind: "network" | "transport" | "authentication" | "missing" | "expired" | "protocol" | "busy" | "staleGeneration" | "disconnected";
   message: string;

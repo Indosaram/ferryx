@@ -1889,6 +1889,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
     void Promise.resolve(onRestartPane(session.id)).then(
       () => setRestartError(null),
       (error: unknown) => {
+        // A pane without a process shows the failed start in its own status bar.
+        if (session.backendSessionId === null) return;
         // The pane keeps its original process: surface the failure here instead of closing it.
         // The restart path rejects with the structured { code, message, details } shape, which is
         // not an Error instance, so read the message through the shared parser rather than
@@ -2341,7 +2343,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
         <div
           data-testid="pane-restart-error"
           role="alert"
-          className="absolute inset-x-0 top-5 z-30 flex items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px] text-destructive"
+          className="absolute inset-x-0 top-5 z-30 flex items-center gap-2 border-b border-destructive/40 bg-card px-2 py-1 text-[11px] text-destructive"
         >
           <span className="min-w-0 flex-1 truncate">{restartError}</span>
           <button type="button" className="rounded px-1.5 py-0.5 underline hover:bg-destructive/20" onClick={() => { setRestartError(null); runRestart(); }}>

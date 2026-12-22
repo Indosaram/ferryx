@@ -3,7 +3,8 @@
 //!
 //! The decision is the [`crate::ssh::daemon_probe`] result. `Daemon` continues: the desktop
 //! pairs with that daemon over an SSH forward and opens the session there as a paired session.
-//! `NotInstalled` and `Incompatible` install the desktop's own `ferryx-cli` release with no
+//! `NotInstalled` and `Incompatible` install the desktop's `ferryx-cli` version, or the newest
+//! stable release when this build was never published, with no
 //! account (`ipc::ssh::install_ferryx_daemon`), start its service, probe again and continue.
 //! `service install` never stops a running daemon, so after upgrading the CLI over an older
 //! daemon the probe reads the new CLI while that daemon keeps serving; `remote ssh-grant` then

@@ -155,6 +155,7 @@ export function SidebarView({
     isRowActive: (node) => live.rows[node.key]?.active === true,
   });
   const showTitlebar = Boolean(titlebarLeading || actions.hideSidebar || actions.addProject || actions.openInbox);
+  const showFilterTrigger = !touch && !worktreesHidden;
   const inboxCount = actions.inboxCount ?? 0;
 
   const sections = visibleSections.map(({ project, rows, expanded, blocks }) => {
@@ -264,7 +265,14 @@ export function SidebarView({
         </div>
       ) : null}
 
-      {contextChip ? <div className="flex h-7 shrink-0 items-center px-2.5">{contextChip}</div> : null}
+      {contextChip ? (
+        <div className="flex h-7 shrink-0 items-center gap-1.5 px-2.5">
+          {contextChip}
+          {showFilterTrigger ? (
+            <SidebarFilter value={filter.query} onChange={filter.onChange} density={density} className="ml-auto" />
+          ) : null}
+        </div>
+      ) : null}
 
       {supervisor && actions.onViewChange ? <SidebarViewTabs view={activeView} onViewChange={actions.onViewChange} padTop={!showTitlebar} /> : null}
 
@@ -287,14 +295,20 @@ export function SidebarView({
         hidden={worktreesHidden || undefined}
         className={cn("min-h-0 flex-1 flex-col", worktreesHidden ? "hidden" : "flex")}
       >
-        {touch ? null : <SidebarFilter value={filter.query} onChange={filter.onChange} density={density} />}
         {touch ? (
           <h3 className="flex min-h-8 shrink-0 items-center gap-1.5 px-4 text-sm font-semibold text-chat-foreground">
             Projects
             <span className="text-xs font-normal tabular-nums text-chat-foreground-secondary">{model.projects.length}</span>
           </h3>
         ) : (
-          <SectionHeader title="Projects" count={model.projects.length} className="shrink-0" />
+          <SectionHeader
+            title="Projects"
+            count={model.projects.length}
+            actions={showFilterTrigger && !contextChip ? (
+              <SidebarFilter value={filter.query} onChange={filter.onChange} density={density} />
+            ) : undefined}
+            className="shrink-0"
+          />
         )}
         <div className={cn("min-h-0 flex-1 overflow-x-hidden px-2 pb-2", touch ? null : "overflow-y-auto scrollbar-sleek")}>
           {model.emptyState === "noProjects" ? (
