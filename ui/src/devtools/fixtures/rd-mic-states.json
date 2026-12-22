@@ -75,7 +75,7 @@
     "rdSessionId": "rd-qa-1",
     "available": false,
     "reason": "device_error",
-    "enabled": false,
+    "enabled": true,
     "levelDb": null,
     "latencyMs": null,
     "stats": null
@@ -85,6 +85,15 @@
     "available": true,
     "reason": "other_pane_active",
     "enabled": false,
+    "levelDb": null,
+    "latencyMs": null,
+    "stats": null
+  },
+  "opening": {
+    "rdSessionId": "rd-qa-1",
+    "available": true,
+    "reason": null,
+    "enabled": true,
     "levelDb": null,
     "latencyMs": null,
     "stats": null

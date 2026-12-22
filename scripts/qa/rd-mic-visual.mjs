@@ -25,6 +25,9 @@ const STATES = [
   { name: "on", mic: "on", pressed: "true", blocked: "false", live: "true" },
   { name: "not_granted", mic: "not_granted", pressed: "false", blocked: "true", live: "false" },
   { name: "permission_denied", mic: "permission_denied", pressed: "false", blocked: "false", live: "false" },
+  { name: "opening", mic: "opening", pressed: "true", blocked: "false", live: "true" },
+  { name: "device_error", mic: "device_error", pressed: "true", blocked: "false", live: "false" },
+  { name: "other_pane_active", mic: "other_pane_active", pressed: "false", blocked: "false", live: "false" },
   { name: "device-picker", mic: "off", pressed: "false", blocked: "false", live: "false", picker: true },
 ];
 
