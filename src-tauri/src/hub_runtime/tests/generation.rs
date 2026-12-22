@@ -430,6 +430,8 @@ async fn the_control_socket_start_is_refused_on_standby() {
 /// the view and the next generation use keeps hub_stopped=0; regaining runs one again.
 #[tokio::test]
 async fn a_stand_down_leaves_the_published_hub_unstopped_and_regaining_starts_it() {
+    // A lost lease forgets the checkpoint this process published.
+    let _shared = HOSTED_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let config = HubConfig {

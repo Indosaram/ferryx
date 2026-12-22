@@ -696,10 +696,10 @@ fn handed_over() -> bool {
     HUB_TASKS.is_retired()
 }
 
-/// Stands in for a handover commit on this test thread: retiring [`HUB_TASKS`] is final for the
-/// whole process.
 #[cfg(test)]
 thread_local! {
+    /// Stands in for a handover commit on this test thread: retiring [`HUB_TASKS`] is final for
+    /// the whole process.
     pub(super) static TEST_HANDED_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

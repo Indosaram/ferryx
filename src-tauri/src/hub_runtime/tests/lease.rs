@@ -1345,6 +1345,8 @@ async fn a_failed_move_starts_no_generation_that_was_not_running() {
 /// Not cfg(unix): the stand-down must stop the hub on Windows too.
 #[tokio::test]
 async fn losing_the_lease_aborts_the_generation_and_regaining_runs_it_again() {
+    // A lost lease forgets the checkpoint this process published.
+    let _shared = HOSTED_TEST_LOCK.lock().await;
     let pool = ferryx_hub::storage::memory().await.unwrap();
     ferryx_hub::control::clear_stopped(&pool).await.unwrap();
     let (generation, ended) = pending_generation();
