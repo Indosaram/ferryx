@@ -636,8 +636,10 @@ fn boundary_sessions(frame: &Value) -> Option<HashSet<String>> {
 /// Applies a slim `panel.session` frame to its row: state, timestamps, read flag, and a prompt
 /// that went away. A new prompt id is left to the read the caller issues.
 fn apply_slim(row: &mut FleetSession, frame: &Value) {
+    use ferryx_core::protocol_kernels::AgentStateWord;
+
     if let Some(state) = frame.get("state").and_then(Value::as_str) {
-        if matches!(state, "working" | "blocked" | "idle" | "unknown") {
+        if state == "unknown" || AgentStateWord::admit(state).is_some() {
             state.clone_into(&mut row.state);
         }
     }
@@ -669,10 +671,10 @@ fn apply_slim(row: &mut FleetSession, frame: &Value) {
     let read = frame.get("read").and_then(Value::as_bool);
     if let Some(attention) = row.attention.as_mut() {
         let axes = &mut attention.axes;
-        axes.activity = match row.state.as_str() {
-            "working" => AttentionActivity::Working,
-            "blocked" | "idle" => AttentionActivity::Stopped,
-            _ => AttentionActivity::Unknown,
+        axes.activity = match AgentStateWord::admit(&row.state) {
+            Some(AgentStateWord::Working) => AttentionActivity::Working,
+            Some(AgentStateWord::Blocked | AgentStateWord::Idle) => AttentionActivity::Stopped,
+            None => AttentionActivity::Unknown,
         };
         if let Some(read) = read {
             axes.read = if read {

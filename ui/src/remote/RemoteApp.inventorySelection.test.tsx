@@ -1,5 +1,5 @@
 import { openRemoteChatView, openRemoteSessionSwitcher, openRemoteTerminalView, hasRemoteWorkspaceHeader } from "./testOpenTerminal";
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import { findSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { RemoteApp } from "./RemoteApp";
@@ -682,8 +682,7 @@ describe("RemoteApp machine inventory selection", () => {
       await act(async () => { fireEvent.click(main); });
       await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
       openRemoteTerminalView();
-      // The phone shows the terminal's tab strip only in the terminal view.
-      await screen.findByTestId("remote-terminal-tab-strip");
+      await screen.findByTestId("remote-terminal-connection-status");
       return harness;
     }
 
@@ -694,19 +693,52 @@ describe("RemoteApp machine inventory selection", () => {
       await act(async () => { fireEvent.click(feature); });
       await waitFor(() => {
         expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
-        expect(screen.queryByTestId("remote-terminal-tab-strip")).toBeNull();
+        expect(screen.queryByTestId("remote-terminal-connection-status")).toBeNull();
       });
     });
 
-    it("keeps the terminal when the computer refuses the other worktree", async () => {
+    it("says on the phone why the other worktree did not open and offers another try", async () => {
       const harness = await attachMainInTerminal([session(SID_FIRST, "alpha-shell")]);
-      // No running session there and a partial listing: the open is refused, not attached.
       harness.setSessions([session(SID_FIRST, "alpha-shell")], "partial");
       await openWorkspacePicker();
       const feature = await findSidebarRow("ws-ferryx", "feature");
       await act(async () => { fireEvent.click(feature); });
       await screen.findByText(/still listing its terminals/);
-      expect(screen.getByTestId("remote-terminal-tab-strip")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+      expect(screen.queryByTestId("mobile-chat-workspace")).toBeNull();
+      expect(harness.sessionCreatePosts()).toEqual([]);
+    });
+
+    it("keeps the open terminal on a wide screen when the computer refuses the other worktree", async () => {
+      const listeners = new Set<(event: MediaQueryListEvent) => void>();
+      let wide = false;
+      const matchMedia = vi.fn((query: string) => ({
+        media: query,
+        get matches() { return wide && query === "(min-width: 768px)"; },
+        addEventListener: (_: string, listener: (event: MediaQueryListEvent) => void) => {
+          if (query === "(min-width: 768px)") listeners.add(listener);
+        },
+        removeEventListener: (_: string, listener: (event: MediaQueryListEvent) => void) => { listeners.delete(listener); },
+        addListener: () => {},
+        removeListener: () => {},
+      }));
+      const previousMatchMedia = window.matchMedia;
+      Object.defineProperty(window, "matchMedia", { configurable: true, writable: true, value: matchMedia });
+      onTestFinished(() => {
+        Object.defineProperty(window, "matchMedia", { configurable: true, writable: true, value: previousMatchMedia });
+      });
+      const widen = () => {
+        wide = true;
+        listeners.forEach((listener) => listener({ matches: true } as MediaQueryListEvent));
+      };
+      const harness = await attachMainInTerminal([session(SID_FIRST, "alpha-shell")]);
+      // No running session there and a partial listing: the open is refused, not attached.
+      harness.setSessions([session(SID_FIRST, "alpha-shell")], "partial");
+      act(() => widen());
+      const feature = within(await screen.findByTestId("remote-desktop-sidebar")).getByText("feature");
+      await act(async () => { fireEvent.click(feature); });
+      await screen.findByText(/still listing its terminals/);
+      expect(screen.getByTestId("remote-terminal-connection-status")).toBeInTheDocument();
       expect(screen.queryByTestId("mobile-chat-workspace")).toBeNull();
       expect(harness.sessionCreatePosts()).toEqual([]);
     });
@@ -883,16 +915,18 @@ describe("RemoteApp machine inventory selection", () => {
     });
     await ensureSessionRowsVisible();
     await waitFor(() => {
-      const selectedSession = document.querySelector(`[data-session-id="${SID_SECOND}"]`);
+      const selectedSession = sessionRow(new RegExp(SID_SECOND));
       if (!selectedSession) {
-        throw new Error(`selected session ${SID_SECOND} missing exact data-session-id element\n  timeline:\n    ${harness.timeline()}`);
+        throw new Error(`selected session ${SID_SECOND} missing exact session row\n  rows: ${inventoryRowTexts()}\n  timeline:\n    ${harness.timeline()}`);
       }
-      expect(selectedSession).not.toBeNull();
+      expect(selectedSession).toHaveAttribute("aria-current", "true");
     });
-    const selectedSession = document.querySelector(`[data-session-id="${SID_SECOND}"]`);
+    const selectedSession = sessionRow(new RegExp(SID_SECOND));
     expect(selectedSession).not.toBeNull();
-    const otherSession = document.querySelector(`[data-session-id="${SID_FIRST}"]`);
+    expect(selectedSession).toHaveAttribute("aria-current", "true");
+    const otherSession = sessionRow(new RegExp(SID_FIRST));
     expect(otherSession).not.toBeNull();
+    expect(otherSession).not.toHaveAttribute("aria-current");
     expect(harness.terminalPaths()).toEqual(terminalsBeforeEventPaths);
     expect(harness.sessionCreatePosts()).toEqual([]);
   });

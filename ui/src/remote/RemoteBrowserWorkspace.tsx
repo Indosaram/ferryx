@@ -633,7 +633,10 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
         const code = routeCode(err);
         if (code === "BROWSER_ENGINE_NOT_INSTALLED") setPhase({ kind: "needsInstall" });
         else if (code === "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED") setPhase({ kind: "offscreenUnsupported" });
-        else setPhase({ kind: "form", error: err instanceof Error ? err : new Error(String(err)) });
+        else {
+          console.warn("remote browser: the tab could not be opened", err);
+          setPhase({ kind: "form", error: err instanceof Error ? err : new Error(String(err)) });
+        }
       }
     },
     [request, onOpened, setPhase],
@@ -730,10 +733,10 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
       } else if (code === "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED") {
         setPhase({ kind: "offscreenUnsupported" });
       } else if (code === "BROWSER_ENGINE_NOT_INSTALLED") {
-        setPhase({ kind: "installFailed", reason: "unsupported", message: err instanceof Error ? err.message : "" });
+        setPhase({ kind: "installFailed", reason: "unsupported", message: "" });
       } else {
-        const message = err instanceof Error ? err.message : String(err);
-        setPhase({ kind: "installFailed", reason: null, message });
+        console.warn("remote browser: the engine install request failed", err);
+        setPhase({ kind: "installFailed", reason: null, message: userFacingError(err) });
       }
     }
   }, [request, finishInstall, setPhase]);
@@ -881,12 +884,13 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
           className={`w-full rounded-lg bg-chat-screen border border-chat-border text-chat-foreground text-base sm:text-sm px-3 ${touchTarget} ${focus}`}
         />
         {error && (
-          <div role="alert" data-testid="remote-browser-new-tab-error" className="flex flex-col gap-1 text-sm text-chat-danger">
-            <span>{openTabErrorText(error)}</span>
-            <details className="text-xs text-chat-foreground-secondary">
-              <summary className={`cursor-pointer w-fit rounded ${focus}`}>Details</summary>
-              <span className="mt-1 block font-mono break-words">{error.message}</span>
-            </details>
+          <div
+            role="alert"
+            data-testid="remote-browser-new-tab-error"
+            data-error-code={(error as { code?: string }).code}
+            className="text-sm text-chat-danger"
+          >
+            {openTabErrorText(error)}
           </div>
         )}
         <div className="flex flex-wrap gap-2">

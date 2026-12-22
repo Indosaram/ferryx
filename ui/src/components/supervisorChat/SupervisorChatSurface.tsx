@@ -767,7 +767,7 @@ export function SupervisorChatSurface({
     ) : null;
 
   const feedColumn = (
-    <div ref={feedRef} className={cn("min-h-0 flex-1 overflow-y-auto scrollbar-sleek", mobile ? "px-3" : "px-6")} data-testid="chat-feed">
+    <div ref={feedRef} className={cn("min-h-0 flex-1 overflow-y-auto", mobile ? "scrollbar-none px-5" : "scrollbar-sleek px-6")} data-testid="chat-feed">
       {emptyIntro}
       {selectedId !== null && detail === null && !detailError ? (
         <div role="status" aria-label="Loading conversation" className="mx-auto flex max-w-[672px] flex-col gap-4 py-6">
@@ -837,7 +837,7 @@ export function SupervisorChatSurface({
   );
 
   const composer = (
-    <form onSubmit={onSubmit} className={cn("shrink-0", mobile ? "px-3 pb-3 pt-2" : "px-6 pb-5 pt-2")}>
+    <form onSubmit={onSubmit} className={cn("shrink-0", mobile ? "px-4 pb-3 pt-2" : "px-6 pb-5 pt-2")}>
       <div className={cn("mx-auto flex w-full flex-col gap-1.5", !mobile && "max-w-[672px]")}>
         {sendError ? (
           <div className="flex flex-wrap items-center gap-2 px-1">
@@ -890,7 +890,7 @@ export function SupervisorChatSurface({
   );
 
   const topBar = (
-    <div className={cn("flex shrink-0 items-center gap-2 border-b border-chat-border", mobile ? "px-2 py-1.5" : "h-12 px-4")}>
+    <div className={cn("flex shrink-0 items-center gap-2 border-b border-chat-border", mobile ? cn("py-1.5 pr-2.5", selectedId ? "pl-2" : "pl-5") : "h-12 px-4")}>
       {mobile && selectedId ? (
         <button
           type="button"
@@ -925,7 +925,7 @@ export function SupervisorChatSurface({
     <div data-testid="chat-main-panel" className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
       {topBar}
       {mobile ? null : memoryDrawer}
-      {banner ? <div className={cn("shrink-0", mobile ? "px-3 pt-2" : "px-6 pt-3")}><div className={cn("mx-auto flex w-full flex-col gap-2", !mobile && "max-w-[672px]")}>{banner}</div></div> : null}
+      {banner ? <div className={cn("shrink-0", mobile ? "px-5 pt-2" : "px-6 pt-3")}><div className={cn("mx-auto flex w-full flex-col gap-2", !mobile && "max-w-[672px]")}>{banner}</div></div> : null}
       {detailError ? (
         <p role="alert" data-testid="chat-detail-error" className={cn("shrink-0 px-6 pt-3 text-chat-danger", textSm)}>
           {detailError}

@@ -241,7 +241,7 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
               <h1 className="text-2xl font-semibold leading-tight tracking-tight text-foreground">
                 Sign in to Ferryx
               </h1>
-              <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+              <p className="mt-2 text-balance text-sm leading-relaxed text-muted-foreground">
                 Follow and answer the agents running on your computer.
               </p>
             </div>

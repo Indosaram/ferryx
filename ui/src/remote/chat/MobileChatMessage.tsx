@@ -371,7 +371,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
             aria-label={turnLabel}
             data-message-role="user"
             className={cn(
-              "group/message mb-5 flex flex-col items-end gap-1 max-w-[88%] ml-auto",
+              "group/message mb-5 flex min-w-0 flex-col items-end gap-1 max-w-[88%] ml-auto",
               className
             )}
           >
@@ -380,7 +380,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               data-testid="user-message-bubble"
               data-user-message-bubble=""
               className={cn(
-                "min-w-0 gap-2 border border-chat-border/50 bg-chat-user-bubble text-chat-foreground leading-[1.6] break-words select-text",
+                "min-w-0 max-w-full gap-2 border border-chat-border/50 bg-chat-user-bubble text-chat-foreground leading-[1.6] [overflow-wrap:anywhere] select-text",
                 desktopDensity ? "rounded-xl px-3.5 py-2 text-[15px]" : "rounded-2xl px-3.5 py-2.5 text-base",
               )}
             >

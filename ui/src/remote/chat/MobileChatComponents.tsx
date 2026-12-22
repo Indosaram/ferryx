@@ -58,6 +58,7 @@ import { ThinkingLoader, ThinkingRays } from "./ThinkingLoader";
 import { MermaidCodeBlock } from "./messages/mermaidBlock";
 import { ZoomableImage } from "./messages/imageLightbox";
 import { MarkdownLink } from "./messages/markdownLinks";
+import { AGENT_FAILURE_SOURCE, agentFailureLabel } from "./agentFailure";
 import { MarkdownTable } from "./messages/markdownTable";
 import { ProposedPlanCard } from "./messages/planCard";
 import { HtmlRenderFrame } from "./messages/htmlRenderFrame";
@@ -678,8 +679,9 @@ export const REFERENCE_ABANDONED_NOTE =
   "The agent kept them in the session file but answers from the branch you chose. Use /tree in the terminal to go back.";
 
 /** What a runtime notice was: a background result by name, anything else by its first line. */
-export function referenceNoticeLabel(notice: { text: string; source?: string | null }): string {
+export function referenceNoticeLabel(notice: { text: string; source?: string | null; attempts?: number }): string {
   const source = notice.source;
+  if (source === AGENT_FAILURE_SOURCE) return agentFailureLabel(notice.text, notice.attempts);
   if (source === undefined || source === null || source === "" || source === "async-result") {
     return "Background result delivered";
   }
@@ -1125,26 +1127,33 @@ export const ReferenceAbandonedBranchDisclosure: React.FC<{
 export const ReferenceNoticeDisclosure: React.FC<{
   text: string;
   source?: string | null;
+  attempts?: number;
   timestamp?: string | number | null;
   className?: string;
-}> = ({ text, source, timestamp, className }) => {
+}> = ({ text, source, attempts, timestamp, className }) => {
   const time = formatReferenceTimestamp(timestamp);
+  const agentFailure = source === AGENT_FAILURE_SOURCE;
   return (
     <details
-      data-testid="reference-notice"
+      data-testid={agentFailure ? "reference-agent-failure" : "reference-notice"}
       className={cn(
         "rounded-lg border border-chat-border bg-chat-surface px-3 my-1.5",
         className,
       )}
     >
       <summary className="flex min-h-11 items-center gap-1.5 cursor-pointer rounded text-xs font-medium text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
-        <Info aria-hidden="true" className="size-3.5 shrink-0" />
-        <span className="min-w-0 truncate">{referenceNoticeLabel({ text, source })}</span>
+        {agentFailure ? (
+          <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
+        ) : (
+          <Info aria-hidden="true" className="size-3.5 shrink-0" />
+        )}
+        <span className="min-w-0 truncate">{referenceNoticeLabel({ text, source, attempts })}</span>
         {time && (
           <span className="ml-auto shrink-0 font-mono text-xs text-chat-foreground-secondary">
             {time}
           </span>
         )}
+        {agentFailure && <span className={cn("shrink-0", !time && "ml-auto")}>Details</span>}
       </summary>
       <pre className="pb-2 whitespace-pre-wrap break-words font-mono text-[0.8125rem] text-chat-foreground select-text">
         {text}
@@ -1553,6 +1562,7 @@ export const ReferencePartView: React.FC<{
         <ReferenceNoticeDisclosure
           text={part.text}
           source={part.source}
+          attempts={part.attempts}
           timestamp={timestamp}
           className={className}
         />

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
+import { sidebarMachineToggleId } from "../components/sidebar/sidebarModel";
+import type { SidebarLaneLifecycle } from "../lib/sidebarPersistence";
 import type { RegisteredProject, Worktree } from "../lib/types";
-import { listShortcutWorktrees } from "./shortcutLadder";
+import { listShortcutTargets, listShortcutWorktrees } from "./shortcutLadder";
 import type { SshHost } from "../lib/sshHosts";
 import type { RemoteHostState } from "./remoteHostStore";
 
@@ -85,7 +87,7 @@ describe("listShortcutWorktrees", () => {
     expect(dragged.map((row) => row.path)).toEqual(["/repo/ferryx-wt/b", "/repo/ferryx", "/repo/ferryx-wt/a"]);
   });
 
-  it("keeps collapsed projects on the ladder so digits still reach them", () => {
+  it("skips collapsed project groups so visible rows receive contiguous digits", () => {
     const ladder = listShortcutWorktrees({
       projects,
       activeProjectId: "ferryx",
@@ -94,17 +96,186 @@ describe("listShortcutWorktrees", () => {
         mahoquot: [worktree("/repo/mahoquot")],
         noveling: [worktree("/repo/noveling")],
       },
+      collapsedGroupIds: new Set(["mahoquot"]),
     });
 
     expect(ladder.map((row) => row.path)).toEqual([
       "/repo/ferryx",
       "/repo/ferryx-wt/a",
-      "/repo/mahoquot",
       "/repo/noveling",
     ]);
   });
 
-  it("keeps a project on the ladder when no snapshot or listing has loaded", () => {
+  it("keeps local projects on their top-to-bottom slots even when nine or more remote projects follow", () => {
+    const topRemote = pairedProject("daemon:ferryx-pro", "/Users/pro/ferryx", "/Users/pro/ferryx");
+    const localFolder = project("indo", "/Users/indo", null);
+    const collapsedRemote = pairedProject("daemon:piratetalk", "/home/indo/piratetalk", "/home/indo/piratetalk");
+    const trailingRemotes = Array.from({ length: 10 }, (_, index) =>
+      pairedProject(`daemon:remote-${index + 1}`, `/srv/remote-${index + 1}`, `/srv/remote-${index + 1}`),
+    );
+
+    const ladder = listShortcutWorktrees({
+      projects: [topRemote, localFolder, collapsedRemote, ...trailingRemotes],
+      activeProjectId: "daemon:ferryx-pro",
+      activeWorktrees: [
+        worktree("/Users/pro/ferryx", "daemon:ferryx-pro"),
+        worktree("/Users/pro/ferryx-wt/hidden-1", "daemon:ferryx-pro"),
+        worktree("/Users/pro/ferryx-wt/hidden-2", "daemon:ferryx-pro"),
+      ],
+      activeWorktreePath: "/Users/pro/ferryx",
+      collapsedGroupIds: new Set(["daemon:piratetalk"]),
+      showWorktrees: false,
+    });
+
+    expect(ladder).toHaveLength(9);
+    expect(ladder.slice(0, 4).map((row) => `${row.workspaceId ?? "local"}|${row.path}`)).toEqual([
+      "daemon:ferryx-pro|/Users/pro/ferryx",
+      "local|/Users/indo",
+      "daemon:remote-1|/srv/remote-1",
+      "daemon:remote-2|/srv/remote-2",
+    ]);
+  });
+
+  it("excludes child worktrees hidden behind machine toggles until expanded, active, pinned, or searched", () => {
+    const gitProjects = [
+      project("ferryx", "/repo/ferryx", "/repo/ferryx"),
+      project("indo", "/Users/indo", null),
+    ];
+    const activeRows = [
+      worktree("/repo/ferryx"),
+      worktree("/repo/ferryx-wt/alpha"),
+      worktree("/repo/ferryx-wt/bravo"),
+    ];
+
+    const collapsedWorktrees = listShortcutWorktrees({
+      projects: gitProjects,
+      activeProjectId: "ferryx",
+      activeWorktrees: activeRows,
+      activeWorktreePath: "/repo/ferryx",
+      showWorktrees: false,
+    });
+    expect(collapsedWorktrees.map((row) => row.path)).toEqual([
+      "/repo/ferryx",
+      "/Users/indo",
+    ]);
+
+    const activeChildShown = listShortcutWorktrees({
+      projects: gitProjects,
+      activeProjectId: "ferryx",
+      activeWorktrees: activeRows,
+      activeWorktreePath: "/repo/ferryx-wt/bravo",
+      showWorktrees: false,
+    });
+    expect(activeChildShown.map((row) => row.path)).toEqual([
+      "/repo/ferryx",
+      "/repo/ferryx-wt/bravo",
+      "/Users/indo",
+    ]);
+
+    const pinnedLifecycles: Record<string, SidebarLaneLifecycle> = {
+      "p:ferryx/repo/ferryx-wt/alpha": { state: "pinned" },
+    };
+    const pinnedChildShown = listShortcutWorktrees({
+      projects: gitProjects,
+      activeProjectId: "ferryx",
+      activeWorktrees: activeRows,
+      activeWorktreePath: "/repo/ferryx",
+      laneLifecycles: pinnedLifecycles,
+      showWorktrees: false,
+    });
+    expect(pinnedChildShown.map((row) => row.path)).toEqual([
+      "/repo/ferryx",
+      "/repo/ferryx-wt/alpha",
+      "/Users/indo",
+    ]);
+
+    const machineOpened = listShortcutWorktrees({
+      projects: gitProjects,
+      activeProjectId: "ferryx",
+      activeWorktrees: activeRows,
+      activeWorktreePath: "/repo/ferryx",
+      showWorktrees: false,
+      openMachines: new Set([sidebarMachineToggleId("ferryx", "local")]),
+    });
+    expect(machineOpened.map((row) => row.path)).toEqual([
+      "/repo/ferryx",
+      "/repo/ferryx-wt/alpha",
+      "/repo/ferryx-wt/bravo",
+      "/Users/indo",
+    ]);
+  });
+
+  it("hides settled, snoozed, and archived rows outside search and force-expands matching rows on search", () => {
+    const lifecycles: Record<string, SidebarLaneLifecycle> = {
+      "w:ferryx/settled": { state: "settled" },
+      "w:ferryx/snoozed": { state: "snoozed" },
+      "w:ferryx/archived": { state: "archived" },
+    };
+    const rows: Worktree[] = [
+      worktree("/repo/ferryx"),
+      { ...worktree("/repo/ferryx-wt/settled"), branch: "refs/heads/ferryx/ferryx/settled" },
+      { ...worktree("/repo/ferryx-wt/snoozed"), branch: "refs/heads/ferryx/ferryx/snoozed" },
+      { ...worktree("/repo/ferryx-wt/archived"), branch: "refs/heads/ferryx/ferryx/archived" },
+    ];
+    const inactive = {
+      mahoquot: [
+        worktree("/repo/mahoquot"),
+        { ...worktree("/repo/mahoquot-wt/billing"), branch: "refs/heads/ferryx/mahoquot/billing" },
+      ],
+    };
+
+    const normal = listShortcutWorktrees({
+      projects,
+      activeProjectId: "ferryx",
+      activeWorktrees: rows,
+      inactiveProjectWorktrees: inactive,
+      laneLifecycles: lifecycles,
+      collapsedGroupIds: new Set(["mahoquot"]),
+      showWorktrees: true,
+    });
+    expect(normal.map((row) => row.path)).toEqual(["/repo/ferryx", "/repo/noveling"]);
+
+    // Matching only a collapsed project's header keeps its rows collapsed on screen, so no row gets a digit.
+    const headerOnlyMatch = listShortcutWorktrees({
+      projects,
+      activeProjectId: "ferryx",
+      activeWorktrees: rows,
+      inactiveProjectWorktrees: inactive,
+      laneLifecycles: lifecycles,
+      collapsedGroupIds: new Set(["mahoquot"]),
+      showWorktrees: false,
+      filterQuery: "mahoquot",
+    });
+    expect(headerOnlyMatch).toEqual([]);
+
+    // Matching a row inside a collapsed project force-expands that project and assigns Cmd+1.
+    const rowMatchInCollapsedGroup = listShortcutWorktrees({
+      projects,
+      activeProjectId: "ferryx",
+      activeWorktrees: rows,
+      inactiveProjectWorktrees: inactive,
+      laneLifecycles: lifecycles,
+      collapsedGroupIds: new Set(["mahoquot"]),
+      showWorktrees: false,
+      filterQuery: "billing",
+    });
+    expect(rowMatchInCollapsedGroup.map((row) => row.path)).toEqual(["/repo/mahoquot-wt/billing"]);
+
+    // Searching also surfaces settled/snoozed/archived rows so they can be reopened via Cmd+1..9.
+    const settledMatch = listShortcutWorktrees({
+      projects,
+      activeProjectId: "ferryx",
+      activeWorktrees: rows,
+      inactiveProjectWorktrees: inactive,
+      laneLifecycles: lifecycles,
+      collapsedGroupIds: new Set(["mahoquot"]),
+      showWorktrees: false,
+      filterQuery: "settled",
+    });
+    expect(settledMatch.map((row) => row.path)).toEqual(["/repo/ferryx-wt/settled"]);
+  });
+
+  it("keeps a non-git folder project on the ladder when no snapshot or listing has loaded", () => {
     const ladder = listShortcutWorktrees({
       projects,
       activeProjectId: "ferryx",
@@ -168,24 +339,27 @@ describe("listShortcutWorktrees", () => {
     ]);
   });
 
-  it("caps each project's share so one project cannot take every digit", () => {
+  it("numbers the first nine visible rows consecutively when a project's worktrees are expanded", () => {
     const many = Array.from({ length: 12 }, (_, index) => worktree(`/repo/ferryx-wt/wt-${index + 1}`));
     const ladder = listShortcutWorktrees({
       projects: projects.slice(0, 2),
       activeProjectId: "ferryx",
       activeWorktrees: many,
       inactiveProjectWorktrees: { mahoquot: [worktree("/repo/mahoquot")] },
+      showWorktrees: true,
     });
 
-    expect(ladder.length).toBeLessThanOrEqual(9);
-    // Two projects share nine digits: four each, so mahoquot is still reachable at digit 5.
+    expect(ladder).toHaveLength(9);
     expect(ladder.map((row) => row.path)).toEqual([
-      // The sidebar's stable path order, which the digits follow.
       "/repo/ferryx-wt/wt-1",
       "/repo/ferryx-wt/wt-10",
       "/repo/ferryx-wt/wt-11",
       "/repo/ferryx-wt/wt-12",
-      "/repo/mahoquot",
+      "/repo/ferryx-wt/wt-2",
+      "/repo/ferryx-wt/wt-3",
+      "/repo/ferryx-wt/wt-4",
+      "/repo/ferryx-wt/wt-5",
+      "/repo/ferryx-wt/wt-6",
     ]);
   });
 
@@ -247,21 +421,20 @@ describe("listShortcutWorktrees", () => {
     ]);
   });
 
-  it("adopts a cached remote root row instead of adding a duplicate", () => {
+  it("adopts a cached remote root row on a standalone SSH project without exposing unrendered child rows", () => {
     const mac = sshProject("ferryx-mac", "/Users/me/ferryx", "/Users/me/ferryx");
-    const ladder = listShortcutWorktrees({
+    const ladder = listShortcutTargets({
       projects: [project("ferryx", "/repo/ferryx"), mac],
       activeProjectId: "ferryx",
       activeWorktrees: [worktree("/repo/ferryx")],
-      // Backend listings drop the owner, so the root arrives without a workspaceId.
+      // Backend listings drop the owner, so the root arrives without a workspaceId; standalone SSH
+      // groups render a single root row in the sidebar.
       inactiveProjectWorktrees: { "ferryx-mac": [worktree("/Users/me/ferryx"), worktree("/Users/me/ferryx-wt/a")] },
     });
 
-    expect(ladder.filter((row) => row.path === "/Users/me/ferryx")).toHaveLength(1);
-    expect(ladder.map((row) => row.path)).toEqual([
-      "/repo/ferryx",
-      "/Users/me/ferryx",
-      "/Users/me/ferryx-wt/a",
+    expect(ladder.map((entry) => `${entry.workspaceId}|${entry.worktree.path}`)).toEqual([
+      "ferryx|/repo/ferryx",
+      "ferryx-mac|/Users/me/ferryx",
     ]);
   });
 

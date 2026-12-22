@@ -16,7 +16,7 @@ import { SshWorkspaceStatus } from "./components/SshWorkspaceStatus";
 import { AddProjectDialog, AddWorktreeDialog, RemoveProjectDialog, type WorktreeAgentLaunch } from "./components/ProjectDialogs";
 import { ExternalWorktreeImportDialog } from "./components/ExternalWorktreeImportDialog";
 import { useExternalWorktreePrompt } from "./state/useExternalWorktreePrompt";
-import { Sidebar } from "./components/Sidebar";
+import { Sidebar, type SidebarShortcutViewState } from "./components/Sidebar";
 import { SupervisorPanelHost } from "./components/supervisorPanel/SupervisorPanelHost";
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
@@ -32,7 +32,9 @@ import { pairedHostInventory } from "./lib/pairedHostInventory";
 import { WorktreeDeleteDialog } from "./components/WorktreeDeleteDialog";
 import { isSameWorktreePath } from "./components/sidebar/sidebarSupervisor";
 import { sidebarSyncStatus } from "./components/sidebar/sidebarSyncStatus";
-import { useAccountCollapse } from "./components/sidebar/useAccountCollapse";
+import { effectiveCollapsedGroupIds, seedCollapsedProjects } from "./components/sidebar/sidebarRows";
+import { liveAccountCollapse, useAccountCollapse } from "./components/sidebar/useAccountCollapse";
+import { getAccountSidebarView } from "./lib/accountSidebarView";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
 import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
 import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
@@ -44,6 +46,8 @@ import { Toaster, toast } from "./components/ui/sonner";
 import { cn } from "./lib/cn";
 import {
   loadActivityMode,
+  loadCollapsedProjects,
+  loadCollapseOverrides,
   loadWorktreeOrder,
   saveActivityMode,
   type ActivityMode,
@@ -89,7 +93,7 @@ import { registerBrowserAgentAttachHost } from "./lib/browserAgentAttach";
 import { findBrowserLeaf, planAttachedAgentSplit } from "./state/browserAgentPlacement";
 import { safeRandomUUID } from "./lib/uuid";
 import { activateMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
-import { loadRevealOnWorktreeCreate, useGeneralSettings } from "./lib/generalSettings";
+import { loadRevealOnWorktreeCreate, loadSidebarShowWorktrees, useGeneralSettings } from "./lib/generalSettings";
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
 import { startSupervisorFeed } from "./lib/supervisor";
 import { startDaemonAttentionFeed } from "./lib/attentionFeed";
@@ -334,7 +338,7 @@ import { clearHmrWorkspaceState, getHmrWorkspaceState } from "./state/hmrWorkspa
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
 import { createOwnedWorkspaceAccess } from "./state/workspaceOwnerAccess";
 import { emptySidebarWorkspaceIds } from "./state/sidebarWorkspaceState";
-import { describeLadderRow, listShortcutWorktrees } from "./state/shortcutLadder";
+import { describeLadderRow, listShortcutTargets, type ShortcutTarget } from "./state/shortcutLadder";
 import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { publishPersistedLayouts } from "./state/layoutSync";
@@ -2020,10 +2024,19 @@ function WorkspaceApp({
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   const laneOrderRef = useRef(laneOrder);
   laneOrderRef.current = laneOrder;
+  const laneLifecyclesRef = useRef(laneLifecycles);
+  laneLifecyclesRef.current = laneLifecycles;
   // Rows are keyed by their owning machine only once the holder answered with key format 2.
   const laneOwners = renderedLaneOwners(state);
   const laneOwnersRef = useRef(laneOwners);
   laneOwnersRef.current = laneOwners;
+  const [sidebarOpenMachines, setSidebarOpenMachines] = useState<ReadonlySet<string>>(() => new Set());
+  const sidebarOpenMachinesRef = useRef(sidebarOpenMachines);
+  sidebarOpenMachinesRef.current = sidebarOpenMachines;
+  const sidebarShortcutViewRef = useRef<SidebarShortcutViewState | null>(null);
+  const handleSidebarShortcutViewChange = useCallback((view: SidebarShortcutViewState | null) => {
+    sidebarShortcutViewRef.current = view;
+  }, []);
   // Shown in the sidebar footer and published with the snapshot: the account store's status, the
   // lane holder's reachability, and whether this machine's daemon or the holder is too old.
   const laneHolderUnreachable = state.laneHolderUnreachable === true;
@@ -3417,11 +3430,31 @@ function WorkspaceApp({
           });
         }).then((outcome) => {
           if (!outcome || !live || settled || !checkCurrent()) return;
-          if (outcome.blocked || outcome.staleTuple) {
+          if (outcome.staleTuple) {
+            // The proxy id hashes the exact host, machine, epoch and session, while its incarnation
+            // is minted again whenever the local daemon is replaced (an app update). A live proxy
+            // under the same id is therefore the same remote session: take its new incarnation.
+            return tauriApi.describeTerminal(captured.backendSessionId).then((details) => {
+              if (!live || settled || !checkCurrent()) return;
+              if (details?.sessionId !== captured.backendSessionId || !details.isPairedProxy ||
+                  !details.incarnation || details.incarnation === captured.incarnation) {
+                settle({ kind: "blocked", reason: "identity_conflict" });
+                return;
+              }
+              dispatchToWorkspace(captured.workspaceId, {
+                type: "REBIND_SESSION_BACKEND",
+                sessionId,
+                backendSessionId: captured.backendSessionId,
+                daemonEpoch: captured.daemonEpoch,
+                incarnation: details.incarnation,
+              });
+              settle({ kind: "rebound" });
+            });
+          }
+          if (outcome.blocked) {
             // A block carries the owner's own reason (a revoked pairing, a control conflict, a
-            // protocol rejection); a stale tuple is a genuine identity mismatch. Naming the real
-            // cause is the difference between an actionable message and "identity conflict" for
-            // every distinct failure.
+            // protocol rejection). Naming the real cause is the difference between an actionable
+            // message and "identity conflict" for every distinct failure.
             const reason = localRecoveryBlockReason(outcome.blockedCode);
             settle({ kind: "blocked", reason });
           } else if (outcome.affirmativeExit) {
@@ -3500,6 +3533,7 @@ function WorkspaceApp({
           case "pending":
             return;
           case "ready":
+          case "rebound":
           case "exited":
             settled = true;
             resolve();
@@ -5291,36 +5325,74 @@ function WorkspaceApp({
     window.dispatchEvent(new CustomEvent<TerminalCopyModeEventDetail>(TERMINAL_COPY_MODE_EVENT, { detail: { sessionId } }));
   }, []);
 
+  const resolveShortcutTargets = useCallback((): ShortcutTarget[] => {
+    const current = stateRef.current;
+    const currentProjects = projectsRef.current;
+    const currentActiveProjectId = activeProjectRef.current.workspaceId;
+    const hosts = sshHostsRef.current;
+    const remoteState = remoteHostStore.getState();
+    const protectedIds = liveSshWorkspaceIdsRef.current;
+    const view = sidebarShortcutViewRef.current;
+    let collapsedGroupIds: ReadonlySet<string>;
+    let showWorktrees: boolean;
+    if (view) {
+      collapsedGroupIds = view.collapsedGroupIds;
+      showWorktrees = view.showWorktrees;
+    } else {
+      const deduped = deduplicateSidebarProjects(currentProjects, hosts, remoteState, protectedIds);
+      const groups = groupProjects(deduped);
+      const liveAccount = liveAccountCollapse();
+      collapsedGroupIds = liveAccount
+        ? effectiveCollapsedGroupIds(groups, liveAccount.account, loadCollapseOverrides(liveAccount.view.accountId))
+        : (loadCollapsedProjects() ?? seedCollapsedProjects(new Set(), deduped, currentActiveProjectId));
+      showWorktrees = getAccountSidebarView()?.sync.getSnapshot().document?.showWorktrees ?? loadSidebarShowWorktrees();
+    }
+    const activeLaneOrder = view?.laneOrder ?? laneOrderRef.current;
+    return listShortcutTargets({
+      projects: currentProjects,
+      activeProjectId: currentActiveProjectId,
+      activeWorktrees: current.worktrees,
+      activeWorktreePath: current.activeWorktreePath,
+      inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
+      worktreeOrder: view?.worktreeOrder ?? loadWorktreeOrder(),
+      collapsedGroupIds,
+      showWorktrees,
+      openMachines: view?.openMachines ?? sidebarOpenMachinesRef.current,
+      filterQuery: view?.filterQuery ?? "",
+      hosts,
+      remoteState,
+      protectedWorkspaceIds: protectedIds,
+      ...(activeLaneOrder ? { laneOrder: activeLaneOrder } : {}),
+      ...(laneLifecyclesRef.current ? { laneLifecycles: laneLifecyclesRef.current } : {}),
+      ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
+    });
+  }, [stateRef]);
+
   const handleSelectWorktreeByIndex = useCallback(
     (index: number) => {
       if (activeRemoteHostRef.current) {
         switchDebug("worktree.shortcut.ignored", { reason: "remote-host", index });
         return;
       }
-      const ladder = listShortcutWorktrees({
-        projects: projectsRef.current,
-        activeProjectId: activeProjectRef.current.workspaceId,
-        activeWorktrees: stateRef.current.worktrees,
-        inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
-        worktreeOrder: loadWorktreeOrder(),
-        hosts: sshHostsRef.current,
-        remoteState: remoteHostStore.getState(),
-        protectedWorkspaceIds: liveSshWorkspaceIdsRef.current,
-        ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
-        ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
-      });
-      const target = ladder[index];
+      const ladder = resolveShortcutTargets();
+      const entry = ladder[index];
       switchDebug("worktree.shortcut.select", {
         index,
         ladderLength: ladder.length,
-        target: describeLadderRow(target),
+        target: describeLadderRow(entry?.worktree),
       });
-      if (!target) return;
+      if (!entry) return;
       // The worktree opens in Worktrees mode; selected from another Activity Mode it would stay hidden.
       if (activityModeRef.current !== "worktrees") selectActivityMode("worktrees");
+      const target =
+        !entry.worktree.workspaceId
+        && entry.workspaceId !== activeProjectRef.current.workspaceId
+        && resolveWorktreeOwnerId(entry.worktree, projectsRef.current) !== entry.workspaceId
+          ? { ...entry.worktree, workspaceId: entry.workspaceId }
+          : entry.worktree;
       handleSelectWorktree(target);
     },
-    [handleSelectWorktree, selectActivityMode],
+    [handleSelectWorktree, resolveShortcutTargets, selectActivityMode],
   );
 
   const { settings: terminalSettings, updateSettings: updateTerminalSettings } = useTerminalSettings();
@@ -7590,18 +7662,7 @@ function WorkspaceApp({
           return {
             tabIds: Array.from({ length: 9 }, (_, index) => group?.tabIds[index] ?? current.layout.tabs[index]?.id ?? ""),
             closeTabId: activeTab && !activeTab.pinned && (!paneLayout || paneLayout.root.type === "leaf") ? activeTab.id : null,
-            worktrees: listShortcutWorktrees({
-              projects: projectsRef.current,
-              activeProjectId: activeProjectRef.current.workspaceId,
-              activeWorktrees: current.worktrees,
-              inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
-              worktreeOrder: loadWorktreeOrder(),
-              hosts: sshHostsRef.current,
-              remoteState: remoteHostStore.getState(),
-              protectedWorkspaceIds: liveSshWorkspaceIdsRef.current,
-              ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
-              ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
-            }),
+            worktrees: resolveShortcutTargets().map((entry) => entry.worktree),
           };
         }}
       />
@@ -7721,6 +7782,9 @@ function WorkspaceApp({
               onAcknowledgeAllInbox={handleAcknowledgeAllInbox}
               revealGroupRequest={revealGroupRequest}
               onRevealGroupHandled={handleRevealGroupHandled}
+              openMachines={sidebarOpenMachines}
+              onOpenMachinesChange={setSidebarOpenMachines}
+              onShortcutViewChange={handleSidebarShortcutViewChange}
               footerSlot={
                 !activeRemoteHost && setupProgressCtx && !setupProgressDismissed ? (
                   <SetupProgressPanel

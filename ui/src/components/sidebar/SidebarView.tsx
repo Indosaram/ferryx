@@ -7,7 +7,7 @@ import { isMacShortcutPlatform, shortcutLabel } from "../../lib/shortcuts";
 import { IconButton } from "../ui/IconButton";
 import { SectionHeader } from "../ui/SectionHeader";
 import { SIDEBAR_EMPTY_TEXT } from "./sidebarLabels";
-import { filterSidebarModel, sidebarMachineBlocks, type SidebarLive, type SidebarModel, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebarModel";
+import { resolveVisibleSidebarSections, type SidebarLive, type SidebarModel, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebarModel";
 import { SidebarFilter } from "./SidebarFilter";
 import { SidebarHoverCardProvider } from "./SidebarHoverCard";
 import { SidebarFooter } from "./SidebarFooter";
@@ -103,6 +103,9 @@ export type SidebarViewProps = {
   /** Container-supplied row; the default is a plain SidebarWorktreeRow. */
   readonly renderRow?: (project: SidebarProjectNode, node: SidebarWorktreeNode, live: SidebarRowLive) => ReactNode;
   readonly reorder?: SidebarReorder;
+  /** Optional controlled per-machine `> N worktrees` expansion state so keyboard shortcuts match the view. */
+  readonly openMachines?: ReadonlySet<string>;
+  readonly onOpenMachinesChange?: (openMachines: ReadonlySet<string>) => void;
 };
 
 /** The sidebar body both apps render: titlebar actions, view tabs, panel, filter, project tree, footer. */
@@ -124,6 +127,8 @@ export function SidebarView({
   renderRow,
   reorder,
   hoverCardDisabled = false,
+  openMachines: controlledOpenMachines,
+  onOpenMachinesChange,
 }: SidebarViewProps) {
   const touch = density === "touch";
   const isMac = isMacShortcutPlatform();
@@ -132,24 +137,27 @@ export function SidebarView({
   const addProjectChord = shortcuts.addProject === "project.add"
     ? shortcutLabel("project.add", isMac, shortcutOverrides, shortcutPreset)
     : "";
-  // Worktrees stay out of the way until asked for; which machines are open lives with this view.
-  const [openMachines, setOpenMachines] = useState<ReadonlySet<string>>(() => new Set());
-  const toggleMachine = (id: string) => setOpenMachines((current) => {
-    const next = new Set(current);
+  // Worktrees stay out of the way until asked for; which machines are open lives with this view
+  // unless an owning container coordinates it with keyboard shortcuts.
+  const [uncontrolledOpenMachines, setUncontrolledOpenMachines] = useState<ReadonlySet<string>>(() => new Set());
+  const openMachines = controlledOpenMachines ?? uncontrolledOpenMachines;
+  const toggleMachine = (id: string) => {
+    const next = new Set(openMachines);
     if (!next.delete(id)) next.add(id);
-    return next;
-  });
-  const searching = filter.query.trim() !== "";
-  const listAll = model.showWorktrees !== false;
+    if (controlledOpenMachines === undefined) setUncontrolledOpenMachines(next);
+    onOpenMachinesChange?.(next);
+  };
   const activeView: SidebarViewId = view === "supervisor" && !supervisor ? "worktrees" : view;
   const worktreesHidden = activeView !== "worktrees";
-  const collapsed = new Set(model.collapsedGroupIds);
-  const entries = filterSidebarModel(model, filter.query);
+  const visibleSections = resolveVisibleSidebarSections(model, {
+    filterQuery: filter.query,
+    openMachines,
+    isRowActive: (node) => live.rows[node.key]?.active === true,
+  });
   const showTitlebar = Boolean(titlebarLeading || actions.hideSidebar || actions.addProject || actions.openInbox);
   const inboxCount = actions.inboxCount ?? 0;
 
-  const sections = entries.map(({ group: project, rows, forceExpanded }) => {
-    const expanded = forceExpanded || !collapsed.has(project.groupId);
+  const sections = visibleSections.map(({ project, rows, expanded, blocks }) => {
     const { onCreateWorktree, ...chrome } = projectChrome?.(project, rows) ?? {};
     const header = (
       <SidebarProjectHeader
@@ -176,21 +184,14 @@ export function SidebarView({
         </Fragment>
       );
     };
-    const blocks = sidebarMachineBlocks(
-      rows,
-      (node) => listAll || searching || live.rows[node.key]?.active === true || node.lifecycle === "pinned",
-    );
     const renderedRows: SidebarWorktreeNode[] = [];
     const rowElements = blocks.map((block) => {
-      const toggleId = `${project.groupId}\0${block.machineKey}`;
-      const open = openMachines.has(toggleId);
-      const visible = open ? block.rows : block.shown;
-      renderedRows.push(...visible);
+      renderedRows.push(...block.visible);
       return (
-        <Fragment key={toggleId}>
-          {visible.map(renderNode)}
+        <Fragment key={block.toggleId}>
+          {block.visible.map(renderNode)}
           {block.hidden.length > 0 ? (
-            <WorktreesToggle open={open} count={block.hidden.length} density={density} onToggle={() => toggleMachine(toggleId)} />
+            <WorktreesToggle open={block.open} count={block.hidden.length} density={density} onToggle={() => toggleMachine(block.toggleId)} />
           ) : null}
         </Fragment>
       );

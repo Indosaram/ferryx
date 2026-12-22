@@ -2,6 +2,7 @@ import { X, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
+import { useOverlayHistory } from "../home/usePhoneNavigation";
 import { useDragDismiss } from "../useDragDismiss";
 import "../remoteMotion.css";
 
@@ -96,6 +97,8 @@ export function MobileSheet({
   testId,
   fullHeight = false,
 }: MobileSheetProps) {
+  // Every sheet closes on the platform back gesture; a caller cannot forget to ask for it.
+  useOverlayHistory(open, () => onOpenChange(false));
   const panelRef = useRef<HTMLDivElement | null>(null);
   const layerRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);

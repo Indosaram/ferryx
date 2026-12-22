@@ -211,13 +211,16 @@ class EventWebSocket {
 }
 
 async function openWorktreeSheet(): Promise<HTMLElement> {
-  const existing = screen.queryByRole("tablist", { name: /terminal tabs/i });
+  const existing = screen.queryByTestId("mobile-session-switcher-sheet");
   if (existing) return existing;
   // act() flushes the sheet open without touching timers, which some suites fake.
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: /Change workspace context/i }));
+    const trigger =
+      screen.queryByRole("button", { name: /^Sessions \(/ }) ??
+      screen.getByTestId("mobile-topbar-session-switcher");
+    fireEvent.click(trigger);
   });
-  return screen.getByRole("tablist", { name: /terminal tabs/i });
+  return screen.getByTestId("mobile-session-switcher-sheet");
 }
 
 function eventSocket(): EventWebSocket {
@@ -394,8 +397,9 @@ describe("RemoteAttention Affordance", () => {
       });
       expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", targetTab.sessionId);
       const paneList = await openWorktreeSheet();
-      expect(within(paneList).getByRole("tab", { name: /Target terminal/i })).toHaveAttribute("aria-selected", "true");
-      expect(within(paneList).getByRole("tab", { name: /Current terminal/i })).toBeEnabled();
+      expect(within(paneList).getByRole("button", { name: /Target terminal/i })).toHaveAttribute("aria-current", "true");
+      expect(within(paneList).getByRole("button", { name: /Current terminal/i })).toBeEnabled();
+      expect(within(paneList).getByRole("button", { name: /Current terminal/i })).not.toHaveAttribute("aria-current");
       expect(posts).toEqual([expectedRequest]);
     } finally {
       clearTimeout(timer);

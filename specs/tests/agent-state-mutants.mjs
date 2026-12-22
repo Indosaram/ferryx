@@ -29,7 +29,7 @@ const MUTANTS = {
   M3_same_agent_sighting_relabels_live_report: [
     "NoClobberAuthoritative",
     `ELSE IF released THEN Put("relabel", Relabel(cur, "ProcessObserved", TRUE))`,
-    `ELSE IF TRUE THEN Put("relabel", Relabel(cur, "ProcessObserved", TRUE))`,
+    `ELSE IF released \\/ ~inp.other THEN Put("relabel", Relabel(cur, "ProcessObserved", TRUE))`,
   ],
   M4_first_sighting_runs: [
     "NoRunningWithoutReport",
@@ -75,6 +75,26 @@ const MUTANTS = {
     "ManualResetReleases",
     `[] inp.event = "manual_reset" -> Put("replace", Idle("ManualReset"))`,
     `[] inp.event = "manual_reset" -> Keep(cur)`,
+  ],
+  N1_release_drops_dead_turn_error: [
+    "MidTurnReleaseIsError",
+    `THEN "error" ELSE "none",`,
+    `THEN "none" ELSE "none",`,
+  ],
+  N3_discovery_ignores_live_identity: [
+    "DiscoveryKeepsLiveIdentity",
+    `ELSE IF inp.live THEN Keep(cur)`,
+    `ELSE IF FALSE THEN Keep(cur)`,
+  ],
+  N4_other_agent_sighting_renames_live_report: [
+    "OtherSightingKeepsLiveReport",
+    `rename == inp.other /\\ (inp.replaced \\/ released \\/ ~ProviderReport(cur.origin))`,
+    `rename == inp.other`,
+  ],
+  N5_report_ignored_after_manual_reset: [
+    "ReportAlwaysApplies",
+    `CASE inp.event = "report" -> Put("incoming", inp.frame)`,
+    `CASE inp.event = "report" -> (IF cur.present /\\ cur.origin = "ManualReset" THEN Keep(cur) ELSE Put("incoming", inp.frame))`,
   ],
 };
 

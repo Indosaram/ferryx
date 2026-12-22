@@ -713,6 +713,8 @@ async fn recover_keeper_session(
         start_sequence: Epoch(0),
         end_sequence: Epoch(0),
         pid: None,
+        thread_title: None,
+        foreground: None,
     };
     service
         .workspace_service

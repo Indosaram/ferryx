@@ -15,7 +15,7 @@ import {
 import { getOrCreateAttachKey, type AttachKeyPair } from "./accountAttach";
 import { TunnelError, type TunnelResponse, type TunnelTransport } from "./attachTunnel";
 import { suggestDeviceName } from "./deviceIdentity";
-import { userFacingCode, userFacingError } from "./userFacingError";
+import { HOST_UNKNOWN, isHostUnknownError, userFacingCode, userFacingError } from "./userFacingError";
 import { getOrCreateInstallationId } from "../lib/storageKeys";
 import { isOpaqueMachineId, machineDisplayLabel } from "../lib/machineLabel";
 import { type RemoteContextOption } from "./RemoteSessionList";
@@ -226,6 +226,11 @@ export interface MachineDiscoveryStatus {
   projectRepoRoots?: Record<string, string>;
   desktopLocalSnapshotExists?: boolean;
   memberWorkspaceIds?: string[];
+}
+
+/** A computer the relay no longer knows (removed, or a stale name) is offline, never an error. */
+function unknownHostStatus(machine: AccountMachineView): MachineDiscoveryStatus {
+  return { machine, status: "offline", error: userFacingError({ code: HOST_UNKNOWN }), errorCode: HOST_UNKNOWN, options: [] };
 }
 
 export interface UseAccountWorktreesResult {
@@ -790,7 +795,7 @@ export function useAccountWorktrees(
           if (limitState) onPlanLimitRef.current?.(limitState);
           setMachineStatuses((prev) => ({
             ...prev,
-            [machine.machineId]: {
+            [machine.machineId]: isHostUnknownError(err) ? unknownHostStatus(machine) : {
               ...prev[machine.machineId],
               machine,
               status: "error",
@@ -943,7 +948,7 @@ export function useAccountWorktrees(
         if (isRetryAlive()) {
           setMachineStatuses((prev) => ({
             ...prev,
-            [machine.machineId]: {
+            [machine.machineId]: isHostUnknownError(err) ? unknownHostStatus(machine) : {
               ...prev[machine.machineId],
               machine,
               status: "error",
@@ -1030,7 +1035,9 @@ export function useAccountWorktrees(
           onPlanLimitRef.current?.(limitState);
           return { ok: false, code: "PLAN_LIMIT", message: userFacingError({ code: "PLAN_LIMIT" }) };
         }
-        const code = err instanceof AccountSessionError || err instanceof TunnelError ? err.code : userFacingCode(err);
+        const code = isHostUnknownError(err)
+          ? HOST_UNKNOWN
+          : err instanceof AccountSessionError || err instanceof TunnelError ? err.code : userFacingCode(err);
         const message = userFacingError(err, { action: "connect to this computer" });
         if (isRateLimitedError(err)) {
           const retryAfterSeconds = retryAfterSecondsFrom(err);
@@ -1049,8 +1056,8 @@ export function useAccountWorktrees(
           case "MISSING_MACHINE":
           case "DIRECT_ROUTE_UNAVAILABLE":
             return { ok: false, code, message };
-          case "MACHINE_NOT_FOUND":
-            return { ok: false, code: "MISSING_MACHINE", message: userFacingError({ code: "NOT_FOUND" }) };
+          case HOST_UNKNOWN:
+            return { ok: false, code: "MISSING_MACHINE", message: userFacingError({ code: HOST_UNKNOWN }) };
           default:
             return { ok: false, code: "TRANSPORT_ERROR", message };
         }

@@ -6,8 +6,11 @@
  * HTTP. Matches are rendered as React `<mark>` runs from the host's byte offsets, and no host
  * path is ever shown.
  */
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { useOverlayHistory } from "./home/usePhoneNavigation";
+import { ChevronDown, Search } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Switch } from "../components/ui/switch";
+import { cn } from "../lib/cn";
+import { MobileSheet } from "./chat/MobileSheet";
 import {
   AGENT_HISTORY_PROVIDERS,
   agentHistoryProviderLabel,
@@ -19,6 +22,8 @@ import { remoteFetchE2E } from "./relayE2E";
 export const HISTORY_SEARCH_CAPABILITY = "historySearchV1";
 export const REMOTE_HISTORY_SEARCH_PATH = "/api/v1/agent-history/search";
 const PAGE_LIMIT = 30;
+const FIELD =
+  "h-11 w-full rounded-lg border border-chat-border bg-chat-surface-raised text-phone-input text-chat-foreground placeholder:text-chat-foreground-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 export interface RemoteHistorySearchRequest {
@@ -171,8 +176,9 @@ function Snippet({ hit }: { readonly hit: RemoteHistoryHit }) {
 }
 
 export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose }: RemoteSearchSheetProps) {
-  useOverlayHistory(open, onClose);
-  const titleId = useId();
+  const onOpenChange = useCallback((next: boolean) => {
+    if (!next) onClose();
+  }, [onClose]);
   const [query, setQuery] = useState("");
   const [provider, setProvider] = useState<AgentHistoryProvider | null>(null);
   const [humanOnly, setHumanOnly] = useState(false);
@@ -182,16 +188,8 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
 
   useEffect(() => () => abortRef.current?.abort(), []);
   useEffect(() => {
-    if (!open) {
-      abortRef.current?.abort();
-      return;
-    }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, onClose]);
+    if (!open) abortRef.current?.abort();
+  }, [open]);
 
   const trimmedTag = tag.trim();
   const tagValid = trimmedTag === "" || TAG_PATTERN.test(trimmedTag);
@@ -254,72 +252,49 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
     }
   }, [available, humanOnly, loadingMore, provider, query, search, state, tagValid, trimmedTag]);
 
-  if (!open) return null;
-
   return (
-    <>
-      <button
-        type="button"
-        aria-label="Close search history"
-        data-testid="remote-search-backdrop"
-        onClick={onClose}
-        className="fixed inset-0 z-40 bg-black/50"
-      />
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        data-testid="remote-search-sheet"
-        className="fixed inset-x-0 bottom-0 z-50 flex max-h-[85dvh] flex-col rounded-t-2xl border-t border-chat-border bg-chat-surface pb-safe text-chat-foreground shadow-lg"
-      >
-      <div className="flex items-center gap-2 px-4 pt-3 pb-2">
-        <h2 id={titleId} className="min-w-0 flex-1 text-base font-semibold">Search history</h2>
-        <button
-          type="button"
-          onClick={onClose}
-          className="flex h-11 items-center rounded-lg px-3 text-sm font-medium hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          Close
-        </button>
-      </div>
+    <MobileSheet open={open} onOpenChange={onOpenChange} title="Search history" ariaLabel="Search history" testId="remote-search-sheet">
       {!available ? (
-        <p role="status" data-testid="remote-search-unavailable" className="px-4 pb-[calc(env(safe-area-inset-bottom,0px)+24px)] text-sm text-chat-foreground-secondary">
+        <p role="status" data-testid="remote-search-unavailable" className="px-2 pb-3 text-sm text-chat-foreground-secondary">
           History search needs an end-to-end encrypted connection to a computer whose Ferryx supports it.
         </p>
       ) : (
         <>
           <form
             role="search"
-            className="space-y-2 px-4 pb-2"
+            className="flex flex-col gap-2 px-2 pb-2"
             onSubmit={(event) => {
               event.preventDefault();
               void run();
             }}
           >
-            <input
-              type="search"
-              aria-label="Search messages"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search messages"
-              className="h-11 w-full rounded-lg border border-chat-border bg-chat-surface-raised px-3 text-phone-input text-chat-foreground placeholder:text-chat-foreground-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label="Provider"
-                value={provider ?? ""}
-                onChange={(event) => setProvider(event.target.value === "" ? null : event.target.value as AgentHistoryProvider)}
-                className="h-11 rounded-lg border border-chat-border bg-chat-surface-raised px-2 text-phone-input text-chat-foreground"
-              >
-                <option value="">All providers</option>
-                {AGENT_HISTORY_PROVIDERS.map((id) => (
-                  <option key={id} value={id}>{agentHistoryProviderLabel(id)}</option>
-                ))}
-              </select>
-              <label className="flex h-11 items-center gap-2 px-1 text-sm">
-                <input type="checkbox" checked={humanOnly} onChange={(event) => setHumanOnly(event.target.checked)} />
-                Human only
-              </label>
+            <div className="relative">
+              <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-chat-foreground-secondary" />
+              <input
+                type="search"
+                enterKeyHint="search"
+                aria-label="Search messages"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Search messages"
+                className={cn(FIELD, "pl-9 pr-3")}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="relative">
+                <select
+                  aria-label="Provider"
+                  value={provider ?? ""}
+                  onChange={(event) => setProvider(event.target.value === "" ? null : event.target.value as AgentHistoryProvider)}
+                  className={cn(FIELD, "appearance-none truncate pl-3 pr-8")}
+                >
+                  <option value="">All agents</option>
+                  {AGENT_HISTORY_PROVIDERS.map((id) => (
+                    <option key={id} value={id}>{agentHistoryProviderLabel(id)}</option>
+                  ))}
+                </select>
+                <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 text-chat-foreground-secondary" />
+              </div>
               <input
                 type="text"
                 aria-label="Tag"
@@ -327,24 +302,29 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
                 value={tag}
                 onChange={(event) => setTag(event.target.value)}
                 placeholder="Tag"
-                className="h-11 w-28 rounded-lg border border-chat-border bg-chat-surface-raised px-2 text-phone-input text-chat-foreground placeholder:text-chat-foreground-secondary"
+                autoCapitalize="none"
+                className={cn(FIELD, "px-3")}
               />
-              <button
-                type="submit"
-                disabled={!tagValid}
-                className="flex h-11 items-center rounded-lg bg-chat-surface-raised px-3 text-sm font-medium hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                Search
-              </button>
             </div>
+            <label className="flex min-h-11 items-center justify-between gap-3 px-1 text-sm text-chat-foreground">
+              Only messages I wrote
+              <Switch aria-label="Only messages I wrote" checked={humanOnly} onCheckedChange={setHumanOnly} />
+            </label>
+            <button
+              type="submit"
+              disabled={!tagValid}
+              className="flex h-11 w-full items-center justify-center rounded-lg bg-chat-foreground px-3 text-sm font-medium text-chat-screen hover:opacity-90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              Search
+            </button>
             {!tagValid ? (
               <p role="alert" data-testid="remote-search-tag-error" className="text-xs text-chat-danger">
                 Tags can only contain letters, numbers, dots, underscores, or hyphens.
               </p>
             ) : null}
           </form>
-          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-[calc(env(safe-area-inset-bottom,0px)+16px)]">
-            {state.kind === "loading" ? <p role="status" className="px-2 py-3 text-sm text-chat-foreground-secondary">Searching...</p> : null}
+          <div className="pb-2">
+            {state.kind === "loading" ? <p role="status" className="px-2 py-3 text-sm text-chat-foreground-secondary">Searching…</p> : null}
             {state.kind === "failed" ? <p role="alert" className="px-2 py-3 text-sm text-chat-foreground">Couldn't search right now. Try again.</p> : null}
             {state.kind === "ready" ? (
               <>
@@ -393,7 +373,6 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
           </div>
         </>
       )}
-      </div>
-    </>
+    </MobileSheet>
   );
 }
