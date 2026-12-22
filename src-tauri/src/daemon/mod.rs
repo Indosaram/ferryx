@@ -56,6 +56,7 @@ pub(crate) mod owner_admission;
 pub(crate) mod paired_ssh_panes;
 pub mod parent_notice;
 pub(crate) mod perf_counters;
+pub mod process_growth_breaker;
 pub mod protocol;
 pub mod proxy;
 pub mod reaper;
