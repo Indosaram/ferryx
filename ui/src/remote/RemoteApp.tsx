@@ -2658,6 +2658,12 @@ export const RemoteHostConnection: React.FC<{
   } = accountDiscovery;
   const accountDiscoveryRef = useRef(accountDiscovery);
   accountDiscoveryRef.current = accountDiscovery;
+  // Moving to another computer closes the previous one's connection; it is linked again at once,
+  // because the account supervisor may be running there.
+  const relinkComputers = accountDiscovery.relink;
+  useEffect(() => {
+    void relinkComputers();
+  }, [activeTunnelConnection, relinkComputers]);
   // Phone home: the signed-in account email (Account sheet) and the per-machine fan-out of
   // `/api/v1/events` frames the supervisor feed listens to.
   const [accountEmail, setAccountEmail] = useState<string | null>(() => getStoredAccountEmail());
@@ -8369,8 +8375,6 @@ export const RemoteHostConnection: React.FC<{
       return false;
     }
 
-    // acquireConnection transferred ownership, so this only closes exploratory tunnels.
-    accountDiscovery.closeAllExcept(null);
     // Everything below belonged to the previous machine; the replaced connection is
     // closed by the activeTunnelConnection effect cleanup.
     clearPendingSelection();
