@@ -194,6 +194,9 @@ impl HostedBot {
     }
 }
 
+const ACCOUNT_REQUIRED_MESSAGE: &str =
+    "a supervisor bot other than default needs this machine enrolled in an account";
+
 /// Status code of a machine that hosts no supervisor bot: it follows no lease.
 pub(crate) const SUPERVISOR_NOT_HOSTED: &str = "SUPERVISOR_NOT_HOSTED";
 
@@ -308,7 +311,7 @@ pub(super) fn boot_pending_lease(
             return Some(Arc::new(PendingLease::blocked(
                 Some((
                     crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED,
-                    "a supervisor bot other than default needs this machine enrolled in an account",
+                    ACCOUNT_REQUIRED_MESSAGE,
                 )),
                 relay_mode_off,
             )));
@@ -669,6 +672,50 @@ pub(super) fn standby_holder() -> Option<(Option<String>, Option<String>)> {
         } => Some((holder_machine_id, holder_label)),
         _ => Some((None, None)),
     }
+}
+
+/// Why a daemon with no lease gate installed (a parked hub) must not let a local reader serve
+/// supervisor state, with the codes boot uses: only `default` may be served unleased. `None`
+/// while a gate is installed (its role answers) or the hosted bot is `default`.
+pub(super) async fn ungated_role_refusal(
+    home: Option<std::path::PathBuf>,
+    remote_dir: Option<std::path::PathBuf>,
+) -> Option<(&'static str, &'static str)> {
+    if lease_gate().is_some() {
+        return None;
+    }
+    let read = crate::ipc::run_blocking(move || {
+        let hosted = read_hosted_bot_in(home.as_deref());
+        let Some(bot) = hosted.bot() else {
+            return Ok(hosted.not_leased());
+        };
+        if bot.is_default() {
+            return Ok(None);
+        }
+        let enrolled = remote_dir
+            .as_deref()
+            .and_then(crate::account::enroll_client::load_enrollment_record_in)
+            .is_some();
+        Ok(Some(if enrolled {
+            (
+                "SUPERVISOR_UNAVAILABLE",
+                "this daemon follows no lease for its hosted supervisor bot (the supervisor hub is not running)",
+            )
+        } else {
+            (
+                crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED,
+                ACCOUNT_REQUIRED_MESSAGE,
+            )
+        }))
+    })
+    .await;
+    read.unwrap_or_else(|error| {
+        tracing::warn!(%error, "the hosted supervisor bot was not read; refusing its state");
+        Some((
+            "SUPERVISOR_UNAVAILABLE",
+            "the hosted supervisor bot could not be read",
+        ))
+    })
 }
 
 /// SUPERVISOR_STANDBY (409) naming the holder, when this daemon is on standby.

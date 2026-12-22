@@ -53,6 +53,23 @@ pub(super) fn mcp_lease_configured_for(
     }
 }
 
+/// Whether this machine hosts `default`, the one bot an unleased daemon may serve.
+fn mcp_hosts_default() -> bool {
+    let home = ferryx_hub::hub_env::home_dir();
+    matches!(read_hosted_bot_in(home.as_deref()), HostedBot::Bot(bot) if bot.is_default())
+}
+
+/// The daemon's `role` `answer` as far as this process may rely on it. For any bot but
+/// `default`, an older daemon's "serving" answer never checked the hosted bot, so it counts as
+/// no answer; a standby answer still names its holder.
+pub(super) fn trusted_role(answer: Option<Value>, hosts_default: bool) -> Option<Value> {
+    answer.filter(|role| {
+        hosts_default
+            || role["hostedBotChecked"].as_bool() == Some(true)
+            || role["standby"].as_bool() == Some(true)
+    })
+}
+
 /// The refusal `ferryx-cli mcp` answers supervisor state with, from the daemon's `answer`.
 /// Fails closed: with a lease client configured, a daemon that cannot answer may be a
 /// standby, so supervisor state is refused (SUPERVISOR_UNAVAILABLE). Without one (an
@@ -116,6 +133,14 @@ pub(super) async fn follow_mcp_role<A, Fut, S>(
 pub(super) fn mcp_role_refusal(
     role: &Value,
 ) -> Option<ferryx_hub::supervisor::request::RequestFailure> {
+    if let Some(code) = role["refusal"]["code"].as_str() {
+        return Some(ferryx_hub::supervisor::request::RequestFailure::new(
+            code,
+            role["refusal"]["message"]
+                .as_str()
+                .unwrap_or("the daemon refuses supervisor state on this machine"),
+        ));
+    }
     if role["standby"].as_bool() != Some(true) {
         return None;
     }
@@ -220,10 +245,12 @@ pub fn run_mcp() -> i32 {
         // writes are refused with the holder, and the file is never opened (an empty
         // in-memory store backs the agent tools only). The role is re-read while serving.
         // The lease file read is blocking: off the runtime thread; a failed read fails closed.
-        let lease_configured = tokio::task::spawn_blocking(mcp_lease_configured)
-            .await
-            .unwrap_or(true);
-        let role = ask_daemon_role().await;
+        let (lease_configured, hosts_default) =
+            tokio::task::spawn_blocking(|| (mcp_lease_configured(), mcp_hosts_default()))
+                .await
+                .unwrap_or((true, false));
+        let ask = move || async move { trusted_role(ask_daemon_role().await, hosts_default) };
+        let role = ask().await;
         let (opened, standby) = open_mcp_pool_for(&path, lease_configured, role.as_ref()).await;
         let started_on_standby = standby.is_some();
         ferryx_hub::holder::set_standby(standby);
@@ -248,7 +275,7 @@ pub fn run_mcp() -> i32 {
         let follower = follow_mcp_role(
             started_on_standby,
             lease_configured,
-            ask_daemon_role,
+            ask,
             ferryx_hub::holder::set_standby,
         );
         tokio::select! {

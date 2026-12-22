@@ -660,6 +660,6 @@ pub async fn supervisor_read_local(
         SupervisorReadAction::Fleet => {
             Ok(json!({ "sessions": panel_autonomy::fleet_sessions(state).await }))
         }
-        SupervisorReadAction::Role => Ok(supervisor_role()),
+        SupervisorReadAction::Role => Ok(supervisor_role().await),
     }
 }
