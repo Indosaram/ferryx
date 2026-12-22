@@ -511,3 +511,15 @@ test("split crates get --all-features and only target selectors they have", asyn
   renameSync(join(repo, "crates/split-a/src/lib.rs"), join(repo, "crates/split-a/src/main.rs"));
   expect(await splitCall(command)).toEndWith("--all-features --bins");
 });
+
+test("a wrapper installed inside another wrapper still reaches the real cargo", async () => {
+  const { repo, bin, log } = makeFixtureRepo("nested");
+  const install = `. '${PREFLIGHT_LIB}' && fx_preflight_install_shim`;
+  const r = await runBash(
+    `${install} && bash -c "${install} && timeout 20 cargo build --manifest-path src-tauri/Cargo.toml"`,
+    repo,
+    { PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log },
+  );
+  expect(r.code).toBe(0);
+  expect(readFileSync(log, "utf8")).toContain("build --manifest-path");
+});

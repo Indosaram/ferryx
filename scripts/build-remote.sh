@@ -339,6 +339,7 @@ export FERRYX_PREFLIGHT_SHIM_DIR="\$_fx_pf_dir"
 . \"\$_fx_pf_dir/lib.sh\"
 fx_preflight_cargo_wrapper \"\\\$@\"
 __FX_SHIM_EOF_9F3A__
+: >\"\$_fx_pf_dir/.fx-cargo-shim\"
 chmod +x \"\$_fx_pf_dir/cargo\"
 export PATH=\"\$_fx_pf_dir:\$PATH\"
 export FERRYX_PREFLIGHT_SHIM_DIR=\"\$_fx_pf_dir\"

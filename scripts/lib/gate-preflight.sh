@@ -30,6 +30,8 @@ fx_preflight_real_cargo() {
   for d in $PATH; do
     [ -n "$d" ] || continue
     [ "$d" = "$shim_dir" ] && continue
+    # A nested install leaves an older wrapper on PATH; picking it would loop forever.
+    [ -e "$d/.fx-cargo-shim" ] && continue
     if [ -z "$new_path" ]; then new_path="$d"; else new_path="$new_path:$d"; fi
   done
   IFS="$old_ifs"
@@ -641,6 +643,7 @@ export FERRYX_PREFLIGHT_SHIM_DIR='$shim_dir'
 . '$lib_file'
 fx_preflight_cargo_wrapper "\$@"
 SHIM
+  : >"$shim_dir/.fx-cargo-shim"
   chmod +x "$shim_dir/cargo"
   export FERRYX_PREFLIGHT_SHIM_DIR="$shim_dir"
   export PATH="$shim_dir:$PATH"
