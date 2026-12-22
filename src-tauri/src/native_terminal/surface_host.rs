@@ -3606,7 +3606,15 @@ impl ReplayRequestToken {
     /// A rolling handover hands the PTY and its sequence space to a successor daemon with a new
     /// epoch. The resident grid is still exact, so a continuation must not reset it: resetting
     /// would replay a ring that starts mid-frame and lose everything above the first cursor-up.
+    ///
+    /// A paired proxy never continues across epochs. Its incarnation names the remote session,
+    /// while its sequence space belongs to the serving daemon's hub and restarts with that daemon.
     pub fn continues_pty_lifetime(&self) -> bool {
+        if self.attach_tuple.as_ref().is_some_and(|tuple| {
+            crate::terminal::paired_runtime::Runtime::owns(&tuple.backend_session_id)
+        }) {
+            return false;
+        }
         let incoming = self
             .attach_tuple
             .as_ref()
@@ -4078,6 +4086,68 @@ mod pane_liveness_native_binding_tests {
             Some(12)
         );
         state.teardown();
+    }
+
+    /// Attaches a paired pane at epoch 7, rebinds it with the same incarnation at `epoch`, and
+    /// returns the visible rows and the cursor afterwards.
+    async fn paired_rebind(
+        epoch: u64,
+        range: (u64, u64),
+        bytes: &'static [u8],
+    ) -> (Vec<String>, Option<u64>) {
+        let state = super::NativeTerminalSurfaceHostState::default();
+        let mut binding = tuple();
+        binding.backend_session_id = "daemon-session:rebind".into();
+        let id = binding.backend_session_id.clone();
+        state
+            .attach_test_session_for_liveness(&id, 7, None)
+            .unwrap();
+        for (serving, (start, end), output) in [
+            (
+                7,
+                (1, 10),
+                b"top line\r\nmiddle line\r\nlast line\r\n".as_slice(),
+            ),
+            (epoch, range, bytes),
+        ] {
+            let token = state
+                .begin_replay_request_with_tuple(&id, Some(binding.clone()))
+                .unwrap();
+            let (offer, _output) = resident_offer(&id, serving, start, end, output);
+            state
+                .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                    &id,
+                    offer,
+                    None,
+                    None,
+                    Some(token),
+                )
+                .unwrap();
+            binding.attempt_generation += 1;
+        }
+        let rows = visible_text(&state, &id);
+        let cursor = state.test_session(&id).lock().last_sequence;
+        state.teardown();
+        (rows, cursor)
+    }
+
+    #[tokio::test]
+    async fn paired_rebind_under_a_new_serving_epoch_rebuilds_the_grid() {
+        // A replaced daemon numbers the proxy's output from 1 again, below the resident cursor.
+        let (rows, cursor) = paired_rebind(8, (1, 4), b"fresh one\r\nfresh two\r\n").await;
+        assert_eq!(&rows[..2], ["fresh one", "fresh two"]);
+        assert!(
+            rows[2..].iter().all(|row| row.trim().is_empty()),
+            "no row of the old grid may remain: {rows:?}"
+        );
+        assert_eq!(cursor, Some(4));
+    }
+
+    #[tokio::test]
+    async fn paired_rebind_under_the_same_serving_epoch_keeps_the_grid() {
+        let (rows, cursor) = paired_rebind(7, (11, 12), b"\x1b[1A\rrewritten\x1b[K").await;
+        assert_eq!(&rows[..3], ["top line", "middle line", "rewritten"]);
+        assert_eq!(cursor, Some(12));
     }
 
     #[tokio::test]

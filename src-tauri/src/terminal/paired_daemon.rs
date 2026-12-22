@@ -173,7 +173,7 @@ pub struct PairedRouteReceipt {
     pub after_sequence: Option<Epoch>,
 }
 impl Proxy {
-    pub fn new(descriptor: Descriptor, hub: Arc<TerminalOutputHub>) -> Result<Self> {
+    pub fn new(mut descriptor: Descriptor, hub: Arc<TerminalOutputHub>) -> Result<Self> {
         let id = m::proxy_backend_id(&descriptor.host_id, &descriptor.target)
             .map_err(|_| error("INVALID_REQUEST"))?;
         // R4-N3: live-transport ownership is fenced separately from the retained
@@ -187,6 +187,9 @@ impl Proxy {
         // the old broadcast sender.
         if !hub.has_session(&id) {
             hub.register_session(&id);
+            // The stored cursor is only meaningful next to the output it continues. A new hub (a
+            // replaced daemon) holds none, so the host must send its history from the start.
+            descriptor.after_sequence = None;
         }
         Ok(Self {
             id,

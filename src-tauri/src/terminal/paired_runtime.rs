@@ -2116,6 +2116,13 @@ mod tests {
             },
             after_sequence: Some(Epoch(42)),
         };
+        hub.register_session(
+            &crate::remote::machine_protocol::proxy_backend_id(
+                &descriptor.host_id,
+                &descriptor.target,
+            )
+            .unwrap(),
+        );
         let proxy = Proxy::new(descriptor.clone(), hub.clone()).unwrap();
         let id = runtime.install(proxy).unwrap();
 
@@ -2156,6 +2163,13 @@ mod tests {
         let id = {
             let runtime = Runtime::new(Some(store_path.clone()));
             let hub = Arc::new(TerminalOutputHub::new(32));
+            hub.register_session(
+                &crate::remote::machine_protocol::proxy_backend_id(
+                    &descriptor.host_id,
+                    &descriptor.target,
+                )
+                .unwrap(),
+            );
             let proxy = Proxy::new(descriptor.clone(), hub).unwrap();
             let id = runtime.install(proxy).unwrap();
             runtime.flush_descriptors().await.unwrap();
@@ -2174,6 +2188,31 @@ mod tests {
         assert_eq!(recovered.generation, descriptor.generation);
         assert_eq!(recovered.target, descriptor.target);
         assert_eq!(recovered.after_sequence, Some(Epoch(100)));
+    }
+
+    #[test]
+    fn paired_fresh_hub_requests_full_history() {
+        let descriptor = Descriptor {
+            host_id: "https://relay.example.com".into(),
+            generation: Epoch(1),
+            target: RemoteTerminalTarget {
+                machine_id: "history-machine".into(),
+                daemon_epoch: Epoch(10),
+                session_id: "history-session".into(),
+            },
+            after_sequence: Some(Epoch(42)),
+        };
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let fresh = Proxy::new(descriptor.clone(), hub.clone()).unwrap();
+        assert_eq!(
+            fresh.descriptor().after_sequence,
+            None,
+            "a hub without the earlier output must ask the host for all of it"
+        );
+        drop(fresh);
+        // The hub entry outlives a proxy that ended without a confirmed exit.
+        let retained = Proxy::new(descriptor, hub).unwrap();
+        assert_eq!(retained.descriptor().after_sequence, Some(Epoch(42)));
     }
 
     #[tokio::test]
@@ -2761,6 +2800,13 @@ mod tests {
             after_sequence: Some(Epoch(31)),
         };
         let hub = Arc::new(TerminalOutputHub::new(32));
+        hub.register_session(
+            &crate::remote::machine_protocol::proxy_backend_id(
+                &descriptor.host_id,
+                &descriptor.target,
+            )
+            .unwrap(),
+        );
         let mut proxy = Proxy::new(descriptor.clone(), hub).unwrap();
         proxy.set_recovery(PairedHostService::open_test_loopback(
             root.path().join("authority"),
@@ -3811,6 +3857,20 @@ mod tests {
             RetryOwnedResult::admitted(),
             "a binding saved under the previous actor must be admitted"
         );
+
+        let mut other_session = descriptor.clone();
+        other_session.target.session_id = "another-session".into();
+        let mut other_epoch = descriptor;
+        other_epoch.target.daemon_epoch = Epoch(11);
+        for other in [other_session, other_epoch] {
+            let id = runtime
+                .install(Proxy::new(other, Arc::new(TerminalOutputHub::new(32))).unwrap())
+                .unwrap();
+            assert_ne!(
+                runtime.session_incarnation(&id).as_deref(),
+                Some(incarnation.as_str())
+            );
+        }
     }
 
     #[tokio::test]
@@ -3857,20 +3917,6 @@ mod tests {
                 session_id: "cancel-session".into(),
             },
             after_sequence: None,
-
-        let mut other_session = descriptor.clone();
-        other_session.target.session_id = "another-session".into();
-        let mut other_epoch = descriptor;
-        other_epoch.target.daemon_epoch = Epoch(11);
-        for other in [other_session, other_epoch] {
-            let id = runtime
-                .install(Proxy::new(other, Arc::new(TerminalOutputHub::new(32))).unwrap())
-                .unwrap();
-            assert_ne!(
-                runtime.session_incarnation(&id).as_deref(),
-                Some(incarnation.as_str())
-            );
-        }
         };
         let id = runtime
             .install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap())

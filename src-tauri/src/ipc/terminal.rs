@@ -6069,13 +6069,11 @@ async fn terminal_attach<R: Runtime>(
             .paired_terminal_descriptor(session_id.clone())
             .await
         {
-            Ok(Some(mut descriptor)) => {
+            Ok(Some(descriptor)) => {
+                // `descriptor.after_sequence` is a cursor in the paired machine's sequence space
+                // and `after_seq` one in the local hub's, so neither may stand in for the other.
                 let host_id = descriptor.host_id.clone();
                 let generation = descriptor.generation;
-                if let Some(seq) = after_seq {
-                    descriptor.after_sequence = Some(crate::scoped_contracts::Epoch(seq));
-                }
-                let effective_after_seq = after_seq.or(descriptor.after_sequence.map(|e| e.0));
 
                 let (proxy_session_id, proxy_gen) = daemon_client
                     .paired_terminal_reattach(descriptor)
@@ -6090,7 +6088,7 @@ async fn terminal_attach<R: Runtime>(
 
                 loop {
                     match daemon_client
-                        .attach_stream(&proxy_session_id, effective_after_seq, control_only)
+                        .attach_stream(&proxy_session_id, after_seq, control_only)
                         .await
                     {
                         Ok(att) => break (att, proxy_session_id),
@@ -6545,9 +6543,9 @@ pub async fn cmd_terminal_list(
                 session_id: entry.session_id,
                 worktree_path: entry.cwd.map(PathBuf::from),
                 running: entry.running,
-                target_epoch: entry.target_epoch,
                 daemon_epoch: entry.daemon_epoch,
                 incarnation: entry.incarnation,
+                target_epoch: entry.target_epoch,
             })
             .collect());
     }
@@ -6562,9 +6560,9 @@ pub async fn cmd_terminal_list(
                 session_id,
                 worktree_path: details.cwd.map(PathBuf::from),
                 running: details.running,
-                target_epoch: details.target_epoch,
                 daemon_epoch,
                 incarnation: details.incarnation,
+                target_epoch: details.target_epoch,
             })
         })
         .buffered(DESCRIBE_CONCURRENCY)
@@ -6929,9 +6927,9 @@ mod tests {
                             last_output_age_ms: None,
                             suspended: false,
                         },
-                    details.target_epoch = Some("5".into());
                     );
                     details.incarnation = Some("owner-incarnation".into());
+                    details.target_epoch = Some("5".into());
                     let response = match (step, request) {
                         (0, DaemonRequest::Handshake { .. }) => DaemonResponse::HandshakeOk {
                             version: DAEMON_PROTOCOL_VERSION,
@@ -6955,17 +6953,17 @@ mod tests {
                                         session_id: "owned".into(),
                                         cwd: Some("/workspace".into()),
                                         running: true,
-                                        target_epoch: Some("5".into()),
                                         daemon_epoch: Some("9007199254740993".into()),
                                         incarnation: Some("owner-incarnation".into()),
+                                        target_epoch: Some("5".into()),
                                     },
                                     SessionSummaryEntry {
                                         session_id: "legacy".into(),
                                         cwd: None,
                                         running: false,
-                                        target_epoch: None,
                                         daemon_epoch: None,
                                         incarnation: Some("legacy-incarnation".into()),
+                                        target_epoch: None,
                                     },
                                 ],
                             }
@@ -6985,9 +6983,9 @@ mod tests {
                         (3, DaemonRequest::DescribeSession { session_id })
                             if session_id == "legacy" =>
                         {
-                            details.target_epoch = None;
                             details.session_id = session_id;
                             details.incarnation = Some("legacy-incarnation".into());
+                            details.target_epoch = None;
                             DaemonResponse::DescribeSessionOk {
                                 session: details,
                                 daemon_epoch: None,
@@ -7012,10 +7010,10 @@ mod tests {
                 cmd_terminal_list(app.state::<Arc<DaemonClient>>()),
             )
             .await
-            assert_eq!(summaries[0].target_epoch.as_deref(), Some("5"));
-            assert_eq!(summaries[1].target_epoch, None);
             .unwrap()
             .unwrap();
+            assert_eq!(summaries[0].target_epoch.as_deref(), Some("5"));
+            assert_eq!(summaries[1].target_epoch, None);
             assert_eq!(
                 summaries[0].daemon_epoch.as_deref(),
                 Some("9007199254740993")
