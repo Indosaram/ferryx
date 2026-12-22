@@ -89,6 +89,7 @@ async function main() {
       FERRYX_RD_STUN_SERVERS: "",
       FERRYX_MACHINE_TOKEN: "rd-mic-testbed-token",
       FERRYX_DEPLOYMENT_MODE: "selfhost",
+      RUST_LOG: "info",
     };
     const instance = async (name) => {
       const dirs = Object.fromEntries(
@@ -156,7 +157,6 @@ async function main() {
     const display = await start("xvfb", hostNs, hostEnv, ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x720x24", "-nolisten", "tcp"], /^(\d+)$/m);
     hostEnv.DISPLAY = `:${display[1]}`;
 
-    let relayOrigin;
     let port = GATEWAY_PORT;
     if (args["relay-bin"]) {
       port = RELAY_PORT;
@@ -181,9 +181,12 @@ async function main() {
       allowMicrophone: args.grant !== "off",
     });
     console.log(`host grant: allowMicrophone=${state.state.allowMicrophone}`);
+    const gateway = await hostRpc({ type: "remoteGetStatus" });
+    console.log(`host gateway: ${JSON.stringify({ mode: gateway.status?.mode, port: gateway.status?.port, running: gateway.status?.isRunning, bound: gateway.status?.boundAddress, gate: gateway.status?.gateReason, relay: gateway.status?.relayConnected })}`);
     // In relay mode the daemon's relay connection is still being established here.
     const code = await retryUntil("a pairing code", () => hostRpc({ type: "remoteCreateMachinePairingCode" }));
-    relayOrigin = `http://127.0.0.1:${port}${args["relay-bin"] ? `/host/${code.machineId}` : ""}`;
+    // Both the LAN gateway and the relay take the bare origin; the relay routes by the PIN.
+    const relayOrigin = `http://127.0.0.1:${port}`;
     const viewerRpc = await daemon(viewerEnv);
     const paired = await viewerRpc({
       type: "pairedHostPair",
@@ -259,7 +262,10 @@ async function daemon(env) {
     socket.write(`${JSON.stringify(body)}\n`);
     await bounded(new Promise((resolve) => (waiting = () => lines.length && resolve())), `the daemon's reply to ${body.type}`);
     const reply = JSON.parse(lines.shift());
-    if (/error/i.test(reply.type)) throw new Error(`${body.type}: ${reply.code ?? ""} ${reply.message ?? ""}`);
+    if (/error/i.test(reply.type)) {
+      const { code = "", message = "" } = reply.error ?? reply;
+      throw new Error(`${body.type}: ${code} ${message}`);
+    }
     return reply;
   };
   await request({ type: "handshake", version: PROTOCOL_VERSION });
