@@ -10,6 +10,7 @@ import {
   MessageSquare,
   Mic,
   Palette,
+  Plug,
   Radio,
   Search,
   Settings2,
@@ -33,6 +34,7 @@ import { AppearanceSection } from "./settings/AppearanceSection";
 import { BrowserSection } from "./settings/BrowserSection";
 import { ChatSection } from "./settings/ChatSection";
 import { GeneralSection } from "./settings/GeneralSection";
+import { McpSection } from "./settings/McpSection";
 import { NotificationsSection } from "./settings/NotificationsSection";
 import { PermissionsSection } from "./settings/PermissionsSection";
 import { VoiceSection } from "./settings/VoiceSection";
@@ -79,6 +81,7 @@ const VALID_SECTIONS: readonly SectionId[] = [
   "browser",
   "notifications",
   "remote",
+  "mcp",
   "permissions",
   "ssh",
   "voice",
@@ -381,6 +384,7 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
           ) : null}
           {section === "vault" ? <VaultSection /> : null}
           {section === "browser" ? <BrowserSection /> : null}
+          {section === "mcp" ? <McpSection /> : null}
           {section === "notifications" ? <NotificationsSection /> : null}
           {section === "permissions" ? <PermissionsSection /> : null}
           {section === "voice" ? <VoiceSection /> : null}
@@ -445,6 +449,7 @@ const NAV_GROUPS: NavGroup[] = [
     heading: "Connections",
     items: [
       { id: "remote", label: "Remote", icon: Radio, iconClass: "bg-status-working", sub: "Machines and pairing", keywords: "remote machine ssh pairing discovered tailscale" },
+      { id: "mcp", label: "MCP Server", icon: Plug, iconClass: "bg-status-success", sub: "Local agent bridge", keywords: "mcp server loopback token bearer claude codex cursor audit" },
       { id: "browser", label: "Browser", icon: Globe, iconClass: "bg-accent", sub: "Engine and extensions", keywords: "browser engine default extensions passwords sync site" },
       { id: "notifications", label: "Notifications", icon: Bell, iconClass: "bg-destructive", sub: "Sounds and alerts", keywords: "notifications sound volume bell alert" },
     ],
@@ -529,4 +534,5 @@ export { AgentsSection, AgentsSection as AgentsSettings } from "./settings/Agent
 export { BrowserSection, BrowserSection as BrowserSettings, BrowserSection as BrowserSettingsPanel } from "./settings/BrowserSection";
 export { VaultSection, VaultSection as VaultSettings } from "./settings/VaultSection";
 export { NotificationsSection, NotificationsSection as NotificationSettings } from "./settings/NotificationsSection";
+export { McpSection, McpSection as McpSettings } from "./settings/McpSection";
 export { RemoteAccessSection, RemoteAccessSection as RemoteAccessSettings } from "./settings/RemoteAccessSection";

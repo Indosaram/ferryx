@@ -6269,11 +6269,12 @@ impl DaemonSessionService {
                     is_paired_proxy: Some(false),
                     generation: Some(details.generation.to_string()),
                     stream_attachments: None,
+                    target_epoch: None,
                 },
             };
         }
         if super::super::terminal::paired_runtime::Runtime::owns(session_id) {
-            if let Some(_descriptor) = self.terminal_service.paired().descriptor(session_id) {
+            if let Some(descriptor) = self.terminal_service.paired().descriptor(session_id) {
                 let (start_sequence, end_sequence) = self
                     .terminal_service
                     .output_hub()
@@ -6283,7 +6284,7 @@ impl DaemonSessionService {
                 let (outcome, generation, exit_code, reason) =
                     status.unwrap_or_else(|| ("owner_unavailable".into(), None, None, None));
                 let running = outcome == "proxy_attached";
-                // The proxy actor's own lifetime incarnation. Reporting `None` here left the
+                // The live proxy's session identity. Reporting `None` here left the
                 // attach fence unable to prove identity, so every paired attach was rejected as
                 // unprovable (`Attach binding incarnation cannot be proven`, ipc/terminal.rs).
                 let incarnation = self
@@ -6322,6 +6323,7 @@ impl DaemonSessionService {
                         is_paired_proxy: Some(true),
                         generation: generation.map(|g| g.0.to_string()),
                         stream_attachments: None,
+                        target_epoch: Some(descriptor.target.daemon_epoch.0.to_string()),
                     },
                 };
             }
@@ -6457,6 +6459,7 @@ impl DaemonSessionService {
                 is_paired_proxy: Some(false),
                 generation: None,
                 stream_attachments: None,
+                target_epoch: None,
             },
         }
     }
@@ -6535,6 +6538,7 @@ fn keeper_describe_ok(
             is_paired_proxy: Some(false),
             generation: Some(status.epoch.to_string()),
             stream_attachments: None,
+            target_epoch: None,
         },
     }
 }
@@ -6815,6 +6819,11 @@ mod tests {
         assert!(
             !incarnation.is_empty(),
             "an incarnation must be a real value"
+        );
+        assert_eq!(
+            first.target_epoch.as_deref(),
+            Some("10"),
+            "a paired describe names the epoch its pane binding must carry"
         );
         assert_eq!(
             Some(incarnation.clone()),

@@ -8,6 +8,14 @@ describe("sessionLabel", () => {
     expect(sessionLabel({ title: "bun dev", foreground: { name: "zsh", shell: true } })).toBe("bun dev");
   });
 
+  it("drops maho code's own name from its titles", () => {
+    expect(sessionLabel({ title: "maho code - Fix the login bug", agentType: "maho" })).toBe("Fix the login bug");
+  });
+
+  it("names a pane by its agent, not by the shell wrapper Ferryx started it with", () => {
+    expect(sessionLabel({ agentType: "maho", foreground: { name: 'sh shell="$1";', shell: true }, cwd: "." }, "main")).toBe("Maho");
+  });
+
   it("names an agent session by its first prompt when its title only names the agent", () => {
     expect(sessionLabel({ title: "⠋ Claude Code", agentType: "claude", threadTitle: "add a retry to the uploader" }))
       .toBe("add a retry to the uploader");
@@ -33,6 +41,15 @@ describe("sessionLabel", () => {
     expect(sessionLabel({ title: "main", worktreeLabel: "main" })).toBe("Terminal");
     expect(sessionLabel({ title: "feature" }, "feature")).toBe("Terminal");
     expect(sessionLabel({})).toBe("Terminal");
+  });
+
+  it("names an agent's pane by the agent, not by the program the agent is running", () => {
+    expect(sessionLabel({ title: null, agentType: "codex", foreground: { name: "ssh", shell: false } })).toBe("Codex");
+  });
+
+  it("does not name an agent by the flags it was started with", () => {
+    expect(sessionLabel({ title: "agy --dangerously-skip-permissions", agentType: "codex" })).toBe("Codex");
+    expect(sessionLabel({ title: "fix the -v flag", agentType: "codex" })).toBe("fix the -v flag");
   });
 
   it("is stable when run again on its own output", () => {

@@ -42,11 +42,12 @@ jobs:
     # Public repositories use this standard ARM64 runner without runner-minute charges.
     # Pin the OS; do not select a paid -xlarge runner or change the aarch64 target.
     runs-on: macos-15
-    # Allow a full hour for single-job test compilation, in addition to setup and test execution.
-    timeout-minutes: 110
-    # Keep test compilation within the ephemeral runner's disk budget. Assertions remain on.
+    # Allow sufficient headroom for test compilation, setup, and test execution.
+    timeout-minutes: 130
+    # Keep test compilation within the ephemeral runner's disk/memory budget (no debuginfo)
+    # while using 2 jobs on the 3-vCPU macos-15 runner so cold-cache compilation does not time out.
     env:
-      CARGO_BUILD_JOBS: '1'
+      CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -174,11 +175,11 @@ jobs:
       # completed compiler log. Both stages use precisely the same suite list.
       - name: Compile Rust test targets
         shell: bash
-        timeout-minutes: 62
+        timeout-minutes: 82
         env:
           TEST_SUITE: ${{ inputs.suite || 'full' }}
           CARGO_BUILD_TARGET: aarch64-apple-darwin
-        run: python3 scripts/ci-run-bounded.py --timeout-seconds 3600 --log "$RUNNER_TEMP/ferryx-ci-logs/rust-compile.log" -- bash scripts/ci-native-tests.sh compile
+        run: python3 scripts/ci-run-bounded.py --timeout-seconds 4800 --log "$RUNNER_TEMP/ferryx-ci-logs/rust-compile.log" -- bash scripts/ci-native-tests.sh compile
 
       - name: Preserve successful native compilation if later tests fail
         # Keep the existing dependency cache scope; runtime fixture state is not cached.
@@ -457,6 +458,7 @@ jobs:
             patchelf \
             libasound2-dev \
             clang \
+            lld \
             libclang-dev \
             libpipewire-0.3-dev \
             libspa-0.2-dev \
@@ -478,6 +480,15 @@ jobs:
             libxi-dev \
             libevdev-dev \
             libudev-dev
+
+      # GNU ld spikes memory when linking the Linux ferryx test binaries on hosted ubuntu-latest
+      # runners (killing the runner with exit 143). Use clang + lld for x86_64-unknown-linux-gnu.
+      - name: Configure lld linker (Linux)
+        if: matrix.os_name == 'linux'
+        shell: bash
+        run: |
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2

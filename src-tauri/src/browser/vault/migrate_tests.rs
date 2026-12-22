@@ -711,3 +711,77 @@ fn verified_lease_binds_strictly_to_signed_token_payload_and_blocks_substitution
         AgentFillError::OriginMismatch { .. }
     ));
 }
+
+#[test]
+fn concurrent_open_or_migrate_serializes_without_spurious_failure() {
+    const CALLERS: usize = 4;
+
+    for _round in 0..5 {
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let legacy_keystore = MemoryKeyStore::default();
+        let expected = seed_fifty_legacy_logins(legacy_dir.path(), &legacy_keystore);
+        let legacy_path = legacy_dir.path().join(STORE_FILE);
+        let original_bytes = std::fs::read(&legacy_path).unwrap();
+        let broker = TestBroker::start_with(home.path(), vec![Ok(PresenceMethod::Scripted); 1]);
+        let barrier = std::sync::Barrier::new(CALLERS);
+
+        let outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let owner = Box::new(broker.clone());
+                        barrier.wait();
+                        open_or_migrate_with_owner(legacy_dir.path(), owner, &legacy_keystore)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worker thread completes"))
+                .collect::<Vec<_>>()
+        });
+
+        let mut migrated = 0usize;
+        let mut already_migrated = 0usize;
+        for result in outcomes {
+            let outcome = result.expect("concurrent open_or_migrate must not error");
+            assert!(
+                outcome.store.is_unified(),
+                "every concurrent caller must receive the unified broker store"
+            );
+            assert_eq!(outcome.store.list(None).len(), expected.len());
+            match outcome.status {
+                MigrationStatus::Migrated {
+                    migrated_count,
+                    backup_path,
+                } => {
+                    assert_eq!(migrated_count, expected.len());
+                    assert_eq!(std::fs::read(&backup_path).unwrap(), original_bytes);
+                    migrated += 1;
+                }
+                MigrationStatus::NoLegacyStore => already_migrated += 1,
+                other => panic!("unexpected concurrent migration status: {other:?}"),
+            }
+        }
+
+        assert_eq!(migrated, 1, "exactly one caller should perform migration");
+        assert_eq!(
+            already_migrated,
+            CALLERS - 1,
+            "all other callers should observe the completed migration cleanly"
+        );
+        assert!(
+            !legacy_path.exists(),
+            "vault.json must be renamed after migration"
+        );
+        let backups = migrated_backups(legacy_dir.path());
+        assert_eq!(backups.len(), 1, "exactly one backup file must be created");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), original_bytes);
+        assert_eq!(
+            legacy_keystore.slots.lock().len(),
+            1,
+            "legacy keystore key must never be deleted"
+        );
+    }
+}

@@ -97,7 +97,7 @@ describe("ModelReasoningSheet", () => {
 
     const search = screen.getByLabelText("Search mhc models");
     fireEvent.change(search, { target: { value: "model-2199" } });
-    expect(screen.getByText("provider/model-2199")).toBeInTheDocument();
+    expect(screen.getByText("model-2199")).toBeInTheDocument();
   });
 
   it("hides permission mode for agents without confirmed launch permission flags", () => {

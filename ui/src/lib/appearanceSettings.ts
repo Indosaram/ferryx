@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { isDesktopShell } from "./clientRuntime";
+import { deriveAccentRingHex, parseHexRgb, pickAccessibleForeground, type ThemeMode } from "./contrastAudit";
 import { isSettingsRuntimeBridgeInstalled } from "./settingsRuntimeBridge";
 import { APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY, APPEARANCE_SETTINGS_STORAGE_KEY } from "./storageKeys";
 import { loadRenderMath, PANE_CHAT_RENDER_MATH_STORAGE_KEY } from "./paneChatPreferences";
@@ -42,6 +43,7 @@ export type AppearanceSettingsState = {
   appearanceContrast?: number;
   appearanceSource?: "user" | "environment";
   legacyCssDropped?: boolean;
+  syncSystemAccent?: boolean;
 };
 
 export function appearanceModeOf(theme: AppearanceTheme): AppearanceMode {
@@ -79,6 +81,7 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettingsState = {
   theme: "charcoal",
   customThemes: [],
   activeCustomThemeId: null,
+  syncSystemAccent: false,
 };
 
 export const APPEARANCE_SETTINGS_EVENT = "ferryx:appearance-settings";
@@ -244,6 +247,7 @@ function normalizeAppearanceSettings(value: unknown): AppearanceSettingsLoadResu
       : DEFAULT_APPEARANCE_SETTINGS.theme,
     customThemes,
     activeCustomThemeId: activeId,
+    syncSystemAccent: source.syncSystemAccent === true,
     ...(themeHalves ? { themeHalves } : {}),
     ...(glassOpacity !== undefined ? { glassOpacity } : {}),
     ...(appearanceContrast !== undefined ? { appearanceContrast } : {}),
@@ -514,6 +518,60 @@ export function applyThemeBackgroundUrl(
   }
 }
 
+const SYSTEM_ACCENT_PROPERTIES = [
+  "--primary",
+  "--primary-rgb",
+  "--primary-foreground",
+  "--primary-foreground-rgb",
+  "--ring",
+  "--ring-rgb",
+  "--sidebar-primary",
+  "--sidebar-primary-rgb",
+  "--sidebar-primary-foreground",
+  "--sidebar-primary-foreground-rgb",
+] as const;
+
+const appliedSystemAccentRoots = new WeakSet<HTMLElement>();
+
+function formatNormalizedHex(rgb: [number, number, number]): string {
+  return `#${rgb.map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
+}
+
+export function applyResolvedSystemAccent(
+  hex: string | null,
+  theme: ThemeMode,
+  root: HTMLElement | null = typeof document !== "undefined" ? document.documentElement : null,
+): boolean {
+  if (!root) return false;
+  const rgb = hex ? parseHexRgb(hex) : null;
+  if (!rgb) {
+    if (!appliedSystemAccentRoots.has(root)) return false;
+    for (const property of SYSTEM_ACCENT_PROPERTIES) {
+      root.style.removeProperty(property);
+    }
+    appliedSystemAccentRoots.delete(root);
+    return false;
+  }
+  const normalizedHex = formatNormalizedHex(rgb);
+  const fg = pickAccessibleForeground(normalizedHex);
+  const fgRgb = parseHexRgb(fg) ?? [250, 250, 250];
+  const ring = deriveAccentRingHex(normalizedHex, theme);
+  const ringRgb = parseHexRgb(ring) ?? rgb;
+
+  root.style.setProperty("--primary", normalizedHex);
+  root.style.setProperty("--primary-rgb", rgb.join(" "));
+  root.style.setProperty("--primary-foreground", fg);
+  root.style.setProperty("--primary-foreground-rgb", fgRgb.join(" "));
+  root.style.setProperty("--ring", ring);
+  root.style.setProperty("--ring-rgb", ringRgb.join(" "));
+  root.style.setProperty("--sidebar-primary", normalizedHex);
+  root.style.setProperty("--sidebar-primary-rgb", rgb.join(" "));
+  root.style.setProperty("--sidebar-primary-foreground", fg);
+  root.style.setProperty("--sidebar-primary-foreground-rgb", fgRgb.join(" "));
+  appliedSystemAccentRoots.add(root);
+  return true;
+}
+
 export function applyAppearanceSettings(
   settings: AppearanceSettingsState,
   root: HTMLElement | null = typeof document !== "undefined" ? document.documentElement : null,
@@ -527,6 +585,9 @@ export function applyAppearanceSettings(
   const scopeId = activeTheme?.id ?? "custom-css";
   clearCustomAppearance(root);
   const fallbackTheme = choice.doc ? resolvedTheme(settings.theme) : choice.effectiveTheme;
+  if (settings.syncSystemAccent !== true) {
+    applyResolvedSystemAccent(null, fallbackTheme, root);
+  }
   const activeAppearance: ThemeAppearance | null = activeTheme
     ? (choice.appearance !== activeTheme.appearance && activeTheme.variants?.[choice.appearance]
         ? choice.appearance

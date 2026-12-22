@@ -168,6 +168,21 @@ describe("sessionPersistence v3 serialization and migration", () => {
     expect(restored?.layout.layoutsByTabId["tab-1"].sessionIdsByLeafId).toEqual(state.layout.layoutsByTabId["tab-1"].sessionIdsByLeafId);
   });
 
+  it.each([
+    ["a paired proxy with its machine's epoch", "daemon-session:proxy", "target"],
+    ["an SSH session with the serving daemon's epoch", "ssh-backend", "serving"],
+  ])("restores %s", (_label, backendSessionId, daemonEpoch) => {
+    const workspaceId = "ssh:host:project";
+    const state = workspaceState();
+    state.sessions["sess-1"] = { ...state.sessions["sess-1"], workspaceId, backendSessionId,
+      daemonEpoch: "target", lastOutputSequence: "12" };
+    const saved = serializeWorkspaceState(workspaceId, "/workspace/main", state);
+    const restored = deserializeWorkspaceState(workspaceId, saved, [
+      { sessionId: backendSessionId, worktreePath: "/workspace/main", daemonEpoch: "serving", running: true },
+    ]);
+    expect(restored?.sessions["sess-1"]).toMatchObject({ backendSessionId, daemonEpoch, lastOutputSequence: null });
+  });
+
   it("restores a local pane saved asleep as process-absent, not as a reconnecting session", () => {
     // The standby id is frontend-only: read back as a real id, recovery confirmed it absent and
     // the shell pane stayed exited for good on the restore after a crash.

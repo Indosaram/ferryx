@@ -82,12 +82,18 @@ struct PromoteState {
     failures: u32,
 }
 
+struct PromotingSlot {
+    base_slot_id: u64,
+    direct_only: bool,
+    done: watch::Receiver<Option<Option<AttachPath>>>,
+}
+
 struct Registry {
     live: HashMap<MuxKey, LiveSlot>,
     dialing: HashMap<MuxKey, watch::Receiver<Option<DialOutcome>>>,
     legacy_no_mux: HashMap<MuxKey, LegacyPin>,
     promote: HashMap<MuxKey, PromoteState>,
-    promoting: HashMap<MuxKey, u64>,
+    promoting: HashMap<MuxKey, PromotingSlot>,
     next_slot_id: u64,
 }
 
@@ -136,13 +142,15 @@ pub struct PromotePermit {
     registry: RegistryRef,
     key: MuxKey,
     base_slot_id: u64,
+    direct_only: bool,
+    done_tx: Option<watch::Sender<Option<Option<AttachPath>>>>,
     active: bool,
 }
 
 impl PromotePermit {
-    /// Completes the promotion attempt with the newly dialed non-relay mux (`Some`) or failure
+    /// Completes the promotion attempt with the newly dialed faster mux (`Some`) or failure
     /// (`None`). Returns the promoted [`AttachPath`] only when the registry's live entry was
-    /// actually swapped from the original `Relay` mux to the faster path.
+    /// actually swapped from the original slot to the faster path.
     pub fn finish(self, outcome: Option<(Arc<RelayMuxClient>, AttachPath)>) -> Option<AttachPath> {
         self.finish_at(outcome, Instant::now())
     }
@@ -155,16 +163,31 @@ impl PromotePermit {
         self.active = false;
         let (promoted_path, obsolete_client) = {
             let mut reg = self.registry.lock();
-            if reg.promoting.get(&self.key) == Some(&self.base_slot_id) {
+            if reg
+                .promoting
+                .get(&self.key)
+                .is_some_and(|p| p.base_slot_id == self.base_slot_id)
+            {
                 reg.promoting.remove(&self.key);
             }
-            let still_same_relay = reg.live.get(&self.key).is_some_and(|slot| {
+            let still_same_base = reg.live.get(&self.key).is_some_and(|slot| {
                 slot.id == self.base_slot_id
-                    && slot.entry.path == AttachPath::Relay
                     && slot.entry.client.is_live()
+                    && if self.direct_only {
+                        slot.entry.path != AttachPath::Direct
+                    } else {
+                        slot.entry.path == AttachPath::Relay
+                    }
             });
-            match (still_same_relay, outcome) {
-                (true, Some((client, path))) if path != AttachPath::Relay && client.is_live() => {
+            let accepted_target = |path: AttachPath| {
+                if self.direct_only {
+                    path == AttachPath::Direct
+                } else {
+                    path != AttachPath::Relay
+                }
+            };
+            match (still_same_base, outcome) {
+                (true, Some((client, path))) if accepted_target(path) && client.is_live() => {
                     let new_id = reg.alloc_slot_id();
                     let old = reg.live.insert(
                         self.key.clone(),
@@ -189,6 +212,10 @@ impl PromotePermit {
             }
         };
 
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(Some(promoted_path));
+        }
+
         if let Some(client) = obsolete_client {
             if promoted_path.is_some() {
                 // Dropping the registry's `Arc` keeps open `RelayMuxStream`s running; once the
@@ -196,7 +223,7 @@ impl PromotePermit {
                 // writer queue dead so the writer task and socket exit cleanly without leaking.
                 drop(client);
             } else {
-                // Discarded newly dialed mux (evicted/changed during dial or invalid Relay path).
+                // Discarded newly dialed mux (evicted/changed during dial or invalid target path).
                 client.mark_dead();
             }
         }
@@ -210,23 +237,36 @@ impl Drop for PromotePermit {
         if !self.active {
             return;
         }
-        let mut reg = self.registry.lock();
-        if reg.promoting.get(&self.key) == Some(&self.base_slot_id) {
-            reg.promoting.remove(&self.key);
-            let still_same_relay = reg.live.get(&self.key).is_some_and(|slot| {
-                slot.id == self.base_slot_id
-                    && slot.entry.path == AttachPath::Relay
-                    && slot.entry.client.is_live()
-            });
-            if still_same_relay {
-                let now = Instant::now();
-                let state = reg.promote.entry(self.key.clone()).or_insert(PromoteState {
-                    next_promote_at: now,
-                    failures: 0,
+        {
+            let mut reg = self.registry.lock();
+            if reg
+                .promoting
+                .get(&self.key)
+                .is_some_and(|p| p.base_slot_id == self.base_slot_id)
+            {
+                reg.promoting.remove(&self.key);
+                let still_same_base = reg.live.get(&self.key).is_some_and(|slot| {
+                    slot.id == self.base_slot_id
+                        && slot.entry.client.is_live()
+                        && if self.direct_only {
+                            slot.entry.path != AttachPath::Direct
+                        } else {
+                            slot.entry.path == AttachPath::Relay
+                        }
                 });
-                state.failures = state.failures.saturating_add(1);
-                state.next_promote_at = now + promote_backoff(state.failures);
+                if still_same_base {
+                    let now = Instant::now();
+                    let state = reg.promote.entry(self.key.clone()).or_insert(PromoteState {
+                        next_promote_at: now,
+                        failures: 0,
+                    });
+                    state.failures = state.failures.saturating_add(1);
+                    state.next_promote_at = now + promote_backoff(state.failures);
+                }
             }
+        }
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(Some(None));
         }
     }
 }
@@ -249,6 +289,78 @@ pub fn active_path(host_id: &str) -> Option<AttachPath> {
         .map(|(_, slot)| slot.entry.path)
 }
 
+/// True when `host_id` currently has a live `FXMUX1` client backed by `AttachPath::Direct`.
+pub fn is_direct_live(host_id: &str) -> bool {
+    active_path(host_id) == Some(AttachPath::Direct)
+}
+
+pub enum DirectPromotionAction {
+    AlreadyDirect,
+    NotNeeded,
+    Backoff,
+    Wait(watch::Receiver<Option<Option<AttachPath>>>),
+    Dial(PromotePermit),
+}
+
+/// Claims or joins a `Direct`-only promotion for `key` when a live non-`Direct` mux (`Relay` or
+/// `SshForward`) exists and its direct promotion cooldown has elapsed.
+pub fn begin_or_wait_direct_promotion(key: &MuxKey) -> DirectPromotionAction {
+    begin_or_wait_direct_promotion_at(RegistryRef::Global, key, Instant::now())
+}
+
+#[cfg(test)]
+fn begin_or_wait_direct_promotion_in(
+    registry: &Arc<Mutex<Registry>>,
+    key: &MuxKey,
+    now: Instant,
+) -> DirectPromotionAction {
+    begin_or_wait_direct_promotion_at(RegistryRef::Local(Arc::clone(registry)), key, now)
+}
+
+fn begin_or_wait_direct_promotion_at(
+    registry: RegistryRef,
+    key: &MuxKey,
+    now: Instant,
+) -> DirectPromotionAction {
+    let mut reg = registry.lock();
+    let Some(slot) = reg.live.get(key) else {
+        return DirectPromotionAction::NotNeeded;
+    };
+    if !slot.entry.client.is_live() {
+        return DirectPromotionAction::NotNeeded;
+    }
+    if slot.entry.path == AttachPath::Direct {
+        return DirectPromotionAction::AlreadyDirect;
+    }
+    let slot_id = slot.id;
+    if let Some(in_flight) = reg.promoting.get(key) {
+        return DirectPromotionAction::Wait(in_flight.done.clone());
+    }
+    if let Some(next_at) = reg.promote.get(key).map(|state| state.next_promote_at) {
+        if now < next_at {
+            return DirectPromotionAction::Backoff;
+        }
+    }
+    let (tx, rx) = watch::channel(None);
+    reg.promoting.insert(
+        key.clone(),
+        PromotingSlot {
+            base_slot_id: slot_id,
+            direct_only: true,
+            done: rx,
+        },
+    );
+    drop(reg);
+    DirectPromotionAction::Dial(PromotePermit {
+        registry,
+        key: key.clone(),
+        base_slot_id: slot_id,
+        direct_only: true,
+        done_tx: Some(tx),
+        active: true,
+    })
+}
+
 /// Claims the exclusive background promotion slot for `key` if it currently holds a live `Relay`
 /// mux whose promotion cooldown has elapsed and no promotion dial is already in flight.
 pub fn try_begin_promotion(key: &MuxKey) -> Option<PromotePermit> {
@@ -269,7 +381,7 @@ fn try_begin_promotion_at(
     key: &MuxKey,
     now: Instant,
 ) -> Option<PromotePermit> {
-    let base_slot_id = {
+    let (base_slot_id, done_tx) = {
         let mut reg = registry.lock();
         let slot = reg.live.get(key)?;
         if slot.entry.path != AttachPath::Relay || !slot.entry.client.is_live() {
@@ -293,13 +405,23 @@ fn try_begin_promotion_at(
                 return None;
             }
         }
-        reg.promoting.insert(key.clone(), slot_id);
-        slot_id
+        let (tx, rx) = watch::channel(None);
+        reg.promoting.insert(
+            key.clone(),
+            PromotingSlot {
+                base_slot_id: slot_id,
+                direct_only: false,
+                done: rx,
+            },
+        );
+        (slot_id, tx)
     };
     Some(PromotePermit {
         registry,
         key: key.clone(),
         base_slot_id,
+        direct_only: false,
+        done_tx: Some(done_tx),
         active: true,
     })
 }
@@ -352,6 +474,101 @@ fn evict_generation_in(registry: &Mutex<Registry>, host_id: &str, generation: u6
 
 pub fn evict_generation(host_id: &str, generation: u64) {
     evict_generation_in(&GLOBAL_RELAY_MUXES, host_id, generation);
+}
+
+fn evict_generation_if_dead_in(registry: &Mutex<Registry>, host_id: &str, generation: u64) -> bool {
+    let key = MuxKey {
+        host_id: host_id.to_owned(),
+        generation,
+    };
+    let removed = {
+        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if reg
+            .live
+            .get(&key)
+            .is_some_and(|slot| slot.entry.client.is_live())
+        {
+            return false;
+        }
+        reg.legacy_no_mux.remove(&key);
+        reg.promote.remove(&key);
+        reg.promoting.remove(&key);
+        reg.live.remove(&key).map(|slot| slot.entry)
+    };
+    if let Some(entry) = removed {
+        entry.client.mark_dead();
+    }
+    true
+}
+
+/// Evicts `(host_id, generation)` ONLY when its live mux is already dead (or absent).
+/// Prevents a single channel's clean EOF/reset on a healthy mux from killing every other
+/// multiplexed terminal stream sharing that connection.
+pub fn evict_generation_if_dead(host_id: &str, generation: u64) -> bool {
+    evict_generation_if_dead_in(&GLOBAL_RELAY_MUXES, host_id, generation)
+}
+
+fn evict_direct_for_host_in(registry: &Mutex<Registry>, host_id: &str) {
+    let removed: Vec<MuxEntry> = {
+        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let keys: Vec<MuxKey> = reg
+            .live
+            .iter()
+            .filter(|(k, slot)| k.host_id == host_id && slot.entry.path == AttachPath::Direct)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &keys {
+            reg.promote.remove(k);
+            reg.promoting.remove(k);
+        }
+        keys.into_iter()
+            .filter_map(|k| reg.live.remove(&k).map(|slot| slot.entry))
+            .collect()
+    };
+    for entry in removed {
+        entry.client.mark_dead();
+    }
+}
+
+/// Evicts any live `AttachPath::Direct` mux for `host_id` when its QUIC direct route drops,
+/// leaving `Relay` and `SshForward` muxes untouched.
+pub fn evict_direct_for_host(host_id: &str) {
+    evict_direct_for_host_in(&GLOBAL_RELAY_MUXES, host_id);
+}
+
+fn clear_promote_backoff_for_in(registry: &Mutex<Registry>, host_id: &str, now: Instant) {
+    let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+    for (key, state) in reg.promote.iter_mut() {
+        if key.host_id == host_id {
+            state.failures = 0;
+            state.next_promote_at = now;
+        }
+    }
+    let live_non_direct: Vec<MuxKey> = reg
+        .live
+        .iter()
+        .filter(|(k, slot)| {
+            k.host_id == host_id
+                && slot.entry.path != AttachPath::Direct
+                && slot.entry.client.is_live()
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in live_non_direct {
+        reg.promote.insert(
+            key,
+            PromoteState {
+                next_promote_at: now,
+                failures: 0,
+            },
+        );
+    }
+}
+
+/// Clears promotion cooldown for `host_id` (and seeds an immediate retry window for any live
+/// `Relay`/`SshForward` mux on `host_id`) when a verified QUIC `Direct` route is published.
+pub fn clear_promote_backoff_for(host_id: &str) {
+    clear_promote_backoff_for_in(&GLOBAL_RELAY_MUXES, host_id, Instant::now());
 }
 
 fn clear_promote_backoff_all_in(registry: &Mutex<Registry>, now: Instant) {
@@ -456,15 +673,21 @@ where
             let live = &reg.live;
             reg.promote.retain(|k, _| {
                 live.get(k).is_some_and(|slot| {
-                    slot.entry.path == AttachPath::Relay && slot.entry.client.is_live()
+                    slot.entry.path != AttachPath::Direct && slot.entry.client.is_live()
                 })
             });
         }
         if !reg.promoting.is_empty() {
             let live = &reg.live;
-            reg.promoting.retain(|k, slot_id| {
-                live.get(k)
-                    .is_some_and(|slot| slot.id == *slot_id && slot.entry.path == AttachPath::Relay)
+            reg.promoting.retain(|k, in_flight| {
+                live.get(k).is_some_and(|slot| {
+                    slot.id == in_flight.base_slot_id
+                        && if in_flight.direct_only {
+                            slot.entry.path != AttachPath::Direct
+                        } else {
+                            slot.entry.path == AttachPath::Relay
+                        }
+                })
             });
         }
         let now = now_override.unwrap_or_else(Instant::now);

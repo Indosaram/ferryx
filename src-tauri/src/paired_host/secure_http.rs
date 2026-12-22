@@ -609,6 +609,7 @@ pub struct SecureHttpSession {
 enum CandidateScope {
     All,
     NonRelayOnly,
+    DirectOnly,
 }
 
 /// The candidate paths for one attach attempt: a verified direct route for `host_id`, plus the
@@ -659,11 +660,13 @@ fn attach_candidates_for_scope(
             candidates.push(direct);
         }
     }
-    candidates.extend(
-        published
-            .into_iter()
-            .filter(|candidate| candidate.path != AttachPath::Relay),
-    );
+    if scope != CandidateScope::DirectOnly {
+        candidates.extend(
+            published
+                .into_iter()
+                .filter(|candidate| candidate.path != AttachPath::Relay),
+        );
+    }
     if scope == CandidateScope::All {
         // The relay is appended exactly once, with the bearer: it is the guaranteed last resort.
         candidates.push(CandidatePath::with_expected_machine_id(
@@ -802,7 +805,7 @@ async fn establish_stream_with_path(
             published_origins,
             scope,
         );
-        if host_id.is_some() {
+        if host_id.is_some() && scope != CandidateScope::DirectOnly {
             let ssh_candidates = super::ssh_forward::candidates_for_paired(
                 machine_id,
                 ssh_host_id,
@@ -821,7 +824,7 @@ async fn establish_stream_with_path(
         }
         let has_non_relay = candidates.iter().any(|c| c.path != AttachPath::Relay);
         if !has_non_relay {
-            if scope == CandidateScope::NonRelayOnly {
+            if scope != CandidateScope::All {
                 return Err(ClientError::local("HOST_UNAVAILABLE"));
             }
             let session_id =
@@ -1172,28 +1175,11 @@ fn transport_failure(mut error: ClientError, reached: bool, idempotent: bool) ->
     error
 }
 
-/// A WebSocket upgrade the gateway refuses with 401 or 403 is an auth decision about this
-/// credential and is mapped exactly like an operation's refusal; any other upgrade failure only
-/// says the host could not be reached.
+/// Maps a tunnel/mux WebSocket upgrade failure using the same machine-error mapping as direct
+/// upgrades so 400/401/403/404/409/410/429 gateway refusals keep their structured codes while
+/// 502/503 and transport drops remain `HOST_UNAVAILABLE`.
 fn websocket_upgrade_error(error: tungstenite::Error) -> ClientError {
-    if let tungstenite::Error::Http(response) = &error {
-        let status = response.status().as_u16();
-        if let (401 | 403, Ok(status)) = (status, reqwest::StatusCode::from_u16(status)) {
-            let content_type = response
-                .headers()
-                .get("content-type")
-                .and_then(|value| reqwest::header::HeaderValue::from_bytes(value.as_bytes()).ok());
-            let body = response.body().as_deref().unwrap_or_default();
-            return super::client::map_operation_http_error(
-                status,
-                content_type.as_ref(),
-                None,
-                body,
-            );
-        }
-    }
-    tracing::warn!("paired host websocket upgrade failed: {error}");
-    ClientError::local("HOST_UNAVAILABLE")
+    super::client::map_websocket_upgrade_error(error, true)
 }
 
 fn has_non_relay_candidates(target: &SecureTarget<'_>) -> bool {
@@ -1330,9 +1316,175 @@ async fn open_mux_channel(
         }
         if *path == AttachPath::Relay {
             maybe_spawn_relay_promotion(target, &key);
+        } else if *path != AttachPath::Direct
+            && super::direct_route::GLOBAL_DIRECT_ROUTES
+                .origin_for(target.host_id)
+                .is_some()
+        {
+            maybe_spawn_direct_promotion(target, &key);
         }
     }
     Ok(outcome)
+}
+
+async fn dial_direct_promotion_mux(
+    http: &reqwest::Client,
+    host_id: &str,
+    generation: u64,
+    relay_origin: &str,
+    bearer: &str,
+    machine_id: &str,
+    display_label: &str,
+    ssh_host_id: Option<&str>,
+    attach: &HostAttach,
+    published_origins: &[PublishedOrigin],
+    deadline: tokio::time::Instant,
+) -> Option<(
+    std::sync::Arc<crate::remote::relay_mux::RelayMuxClient>,
+    AttachPath,
+)> {
+    match establish_stream_with_path(
+        http,
+        Some(host_id),
+        relay_origin,
+        bearer,
+        machine_id,
+        StreamTarget {
+            attach,
+            kind: SessionKind::Http,
+            display_label,
+            ssh_host_id,
+            deadline,
+            scope: CandidateScope::DirectOnly,
+        },
+        published_origins,
+    )
+    .await
+    {
+        Ok((secure, path)) if path == AttachPath::Direct => {
+            let handshake = relay_mux::handshake_stream(secure);
+            match tokio::time::timeout_at(deadline, handshake).await {
+                Ok(Ok(mux)) => Some((mux, path)),
+                Ok(Err(error)) => {
+                    tracing::debug!(
+                        host_id = %host_id,
+                        generation,
+                        ?error,
+                        "paired host direct mux promotion handshake failed"
+                    );
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        host_id = %host_id,
+                        generation,
+                        "paired host direct mux promotion handshake timed out"
+                    );
+                    None
+                }
+            }
+        }
+        Ok(_) | Err(_) => None,
+    }
+}
+
+fn maybe_spawn_direct_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
+    let relay_mux::DirectPromotionAction::Dial(permit) =
+        relay_mux::begin_or_wait_direct_promotion(key)
+    else {
+        return;
+    };
+    let http = target.http.clone();
+    let host_id = target.host_id.to_owned();
+    let generation = target.generation;
+    let relay_origin = target.relay_origin.to_owned();
+    let bearer = target.bearer.to_owned();
+    let machine_id = target.machine_id.to_owned();
+    let display_label = target.display_label.to_owned();
+    let ssh_host_id = target.ssh_host_id.map(str::to_owned);
+    let attach = target.attach.clone();
+    let published_origins = target.published_origins.to_vec();
+
+    tokio::spawn(async move {
+        let deadline = establish_deadline();
+        let dialed = dial_direct_promotion_mux(
+            &http,
+            &host_id,
+            generation,
+            &relay_origin,
+            &bearer,
+            &machine_id,
+            &display_label,
+            ssh_host_id.as_deref(),
+            &attach,
+            &published_origins,
+            deadline,
+        )
+        .await;
+        if let Some(promoted_path) = permit.finish(dialed) {
+            tracing::info!(
+                host_id = %host_id,
+                generation,
+                path = ?promoted_path,
+                "promoted paired host mux to direct"
+            );
+        }
+    });
+}
+
+/// Promotes a live non-`Direct` mux (`Relay` or `SshForward`) onto the verified QUIC `Direct`
+/// route synchronously, coalescing concurrent callers (such as 38 paired terminal upgrades) onto
+/// one `FXMUX1` handshake.
+pub async fn promote_mux_to_direct(target: &SecureTarget<'_>) -> bool {
+    if super::direct_route::GLOBAL_DIRECT_ROUTES
+        .origin_for(target.host_id)
+        .is_none()
+    {
+        return false;
+    }
+    let key = MuxKey {
+        host_id: target.host_id.to_owned(),
+        generation: target.generation,
+    };
+    match relay_mux::begin_or_wait_direct_promotion(&key) {
+        relay_mux::DirectPromotionAction::AlreadyDirect => true,
+        relay_mux::DirectPromotionAction::NotNeeded | relay_mux::DirectPromotionAction::Backoff => {
+            false
+        }
+        relay_mux::DirectPromotionAction::Wait(mut rx) => {
+            let _ =
+                tokio::time::timeout_at(establish_deadline(), rx.wait_for(|done| done.is_some()))
+                    .await;
+            relay_mux::active_path(target.host_id) == Some(AttachPath::Direct)
+        }
+        relay_mux::DirectPromotionAction::Dial(permit) => {
+            let deadline = establish_deadline();
+            let dialed = dial_direct_promotion_mux(
+                target.http,
+                target.host_id,
+                target.generation,
+                target.relay_origin,
+                target.bearer,
+                target.machine_id,
+                target.display_label,
+                target.ssh_host_id,
+                target.attach,
+                target.published_origins,
+                deadline,
+            )
+            .await;
+            let promoted = permit.finish(dialed);
+            if let Some(promoted_path) = promoted {
+                tracing::info!(
+                    host_id = %target.host_id,
+                    generation = target.generation,
+                    path = ?promoted_path,
+                    "promoted paired host mux to direct"
+                );
+            }
+            promoted == Some(AttachPath::Direct)
+        }
+    }
 }
 
 pub(crate) async fn mux_http_request(
@@ -1410,11 +1562,10 @@ pub async fn shared_request(
             {
                 Ok(response) => return Ok(response),
                 Err((error, reached)) if error.code == "HOST_UNAVAILABLE" => {
-                    relay_mux::evict_generation(target.host_id, target.generation);
+                    relay_mux::evict_generation_if_dead(target.host_id, target.generation);
                     if may_replay(idempotent, reached) {
-                        // One fresh mux dial first when the channel had been reused: it is
-                        // cheaper than a whole new legacy session, and the previous stream may
-                        // simply have aged out.
+                        // One fresh mux dial (or fresh channel when the mux stayed alive and only
+                        // this single channel hit EOF) before falling back to a legacy session.
                         if reused {
                             match open_mux_channel(target, deadline).await {
                                 Ok(OpenChannelOutcome::Stream {
@@ -1432,7 +1583,7 @@ pub async fn shared_request(
                                     {
                                         Ok(response) => return Ok(response),
                                         Err((error, sent)) if error.code == "HOST_UNAVAILABLE" => {
-                                            relay_mux::evict_generation(
+                                            relay_mux::evict_generation_if_dead(
                                                 target.host_id,
                                                 target.generation,
                                             );
@@ -1533,13 +1684,24 @@ pub async fn shared_request(
     }
 }
 
-/// Opens a WebSocket to the machine's gateway inside its own fresh encrypted session.
-/// The bearer travels inside the tunnel, so no socket ticket is minted.
+/// Opens a WebSocket to the machine's gateway inside the shared `FXMUX1` mux (or a fresh
+/// encrypted session for RemoteDesktop / legacy daemons). The bearer travels inside the tunnel,
+/// so no socket ticket is minted.
 pub async fn open_secure_websocket(
     target: &SecureTarget<'_>,
     path_and_query: &str,
     config: WebSocketConfig,
 ) -> Result<PairedSocket, ClientError> {
+    open_secure_websocket_with_path(target, path_and_query, config)
+        .await
+        .map(|(socket, _)| socket)
+}
+
+pub async fn open_secure_websocket_with_path(
+    target: &SecureTarget<'_>,
+    path_and_query: &str,
+    config: WebSocketConfig,
+) -> Result<(PairedSocket, AttachPath), ClientError> {
     let invalid = || ClientError::local("INVALID_REQUEST");
     let build_request = || -> Result<tungstenite::handshake::client::Request, ClientError> {
         let mut request = format!("ws://localhost{path_and_query}")
@@ -1561,8 +1723,11 @@ pub async fn open_secure_websocket(
 
     let deadline = establish_deadline();
     if target.session_kind != SessionKind::RemoteDesktop {
-        if let OpenChannelOutcome::Stream { stream, reused, .. } =
-            open_mux_channel(target, deadline).await?
+        if let OpenChannelOutcome::Stream {
+            stream,
+            path,
+            reused,
+        } = open_mux_channel(target, deadline).await?
         {
             let request = build_request()?;
             let first = tokio::time::timeout(
@@ -1575,13 +1740,13 @@ pub async fn open_secure_websocket(
             )
             .await;
             match first {
-                Ok(Ok((socket, _))) => return Ok(socket),
+                Ok(Ok((socket, _))) => return Ok((socket, path)),
                 Ok(Err(error @ tungstenite::Error::Http(_))) => {
                     return Err(websocket_upgrade_error(error));
                 }
                 _ if reused => {
-                    relay_mux::evict_generation(target.host_id, target.generation);
-                    if let OpenChannelOutcome::Stream { stream, .. } =
+                    relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    if let OpenChannelOutcome::Stream { stream, path, .. } =
                         open_mux_channel(target, deadline).await?
                     {
                         let request = build_request()?;
@@ -1596,7 +1761,7 @@ pub async fn open_secure_websocket(
                         .await
                         .map_err(|_| ClientError::local("TIMEOUT"))?
                         .map_err(websocket_upgrade_error)?;
-                        return Ok(socket);
+                        return Ok((socket, path));
                     }
                 }
                 Err(_) => return Err(ClientError::local("TIMEOUT")),
@@ -1605,7 +1770,7 @@ pub async fn open_secure_websocket(
         }
     }
 
-    let secure = establish_stream(
+    let (secure, path) = establish_stream_with_path(
         target.http,
         Some(target.host_id),
         target.relay_origin,
@@ -1648,7 +1813,7 @@ pub async fn open_secure_websocket(
     .await
     .map_err(|_| ClientError::local("TIMEOUT"))?
     .map_err(websocket_upgrade_error)?;
-    Ok(socket)
+    Ok((socket, path))
 }
 
 static REPAIR_WARNED: LazyLock<Mutex<HashSet<(String, u64)>>> = LazyLock::new(Default::default);
@@ -2377,5 +2542,61 @@ mod tests {
         relay_mux::evict_host(host_id);
         GLOBAL_DIRECT_ROUTES.reset(host_id);
         srv.abort();
+    }
+
+    #[test]
+    fn direct_only_candidate_scope_keeps_only_verified_direct_route() {
+        use super::super::direct_route::{DirectGuard, GLOBAL_DIRECT_ROUTES};
+        use super::super::inventory::PublishedOriginKind;
+
+        let host_id = "direct-only-scope-test-host";
+        let route = "http://127.0.0.1:43829";
+        let epoch = GLOBAL_DIRECT_ROUTES
+            .begin_attempt(host_id, std::time::Instant::now())
+            .expect("fresh test host");
+        assert!(GLOBAL_DIRECT_ROUTES.publish(host_id, epoch, route.into(), DirectGuard::default()));
+
+        let now = super::super::direct_wire::unix_now_ms();
+        let published = vec![PublishedOrigin {
+            kind: PublishedOriginKind::Lan,
+            origin: "http://192.168.1.50:43821".to_owned(),
+            observed_at: now,
+        }];
+        let candidates = attach_candidates_for_scope(
+            Some(host_id),
+            "https://relay.example.com",
+            "m-direct-only",
+            "tok",
+            &published,
+            CandidateScope::DirectOnly,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, AttachPath::Direct);
+        assert_eq!(candidates[0].base_origin, route);
+
+        GLOBAL_DIRECT_ROUTES.reset(host_id);
+    }
+
+    #[test]
+    fn websocket_upgrade_error_preserves_machine_refusals_like_capacity_exceeded() {
+        let body = serde_json::json!({
+            "error": {
+                "code": "CAPACITY_EXCEEDED",
+                "message": "replay budget exceeded",
+                "retryable": false,
+                "requestId": "req-1",
+                "details": {}
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let response = tungstenite::http::Response::builder()
+            .status(400)
+            .header("content-type", "application/json")
+            .body(Some(body))
+            .unwrap();
+        let mapped = websocket_upgrade_error(tungstenite::Error::Http(Box::new(response)));
+        assert_eq!(mapped.code, "CAPACITY_EXCEEDED");
+        assert!(mapped.machine_error.is_some());
     }
 }

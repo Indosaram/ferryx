@@ -26,6 +26,12 @@ pub mod supervisor_request;
 pub mod theme;
 pub mod why;
 
+pub const MCP_SUBCOMMAND: &str = "mcp";
+
+pub fn run_mcp_cli(args: &[String]) -> i32 {
+    crate::mcp::stdio::run_mcp_stdio_cli(args)
+}
+
 pub use billing::AccountCliError;
 pub use direct_trust::{
     parse_direct_trust_cli, run_direct_trust_cli, DirectTrustCliCommand, DIRECT_TRUST_USAGE,
@@ -6930,6 +6936,27 @@ where
     LaunchMode::Gui
 }
 
+/// CLI flag that launches Ferryx in isolated demo preview mode.
+pub const DEMO_FLAG: &str = "--demo";
+
+/// Whether `args` (the full command line) is an explicit isolated demo launch (`ferryx --demo`).
+///
+/// macOS may still append a `-psn_<id>` process serial number when Launch Services starts the
+/// bundle. Any other extra flag is rejected so `ferryx --demo --bogus` still exits with
+/// `UNKNOWN_COMMAND`.
+pub fn is_demo_launch<T: AsRef<str>>(args: &[T]) -> bool {
+    let mut saw_demo = false;
+    for arg in args.iter().skip(1) {
+        let value = arg.as_ref();
+        if value == DEMO_FLAG {
+            saw_demo = true;
+        } else if !value.starts_with("-psn_") {
+            return false;
+        }
+    }
+    saw_demo
+}
+
 /// Whether `args` (the full command line) is a plain app launch rather than a command.
 ///
 /// Only the bare executable opens the window. macOS may still append a `-psn_<id>` process serial
@@ -9143,6 +9170,19 @@ mod tests {
         assert!(!is_bare_gui_launch(&["ferryx", "--version"]));
         assert!(!is_bare_gui_launch(&["ferryx", "--help"]));
         assert!(!is_bare_gui_launch(&["ferryx", "-psn_0_1", "agents"]));
+        assert!(!is_bare_gui_launch(&["ferryx", "--demo"]));
+    }
+
+    #[test]
+    fn demo_launch_flag_is_recognized_only_without_unknown_args() {
+        assert!(is_demo_launch(&["ferryx", "--demo"]));
+        assert!(is_demo_launch(&["ferryx", "-psn_0_12345", "--demo"]));
+        assert!(is_demo_launch(&["ferryx", "--demo", "-psn_0_9"]));
+        assert!(!is_demo_launch(&["ferryx"]));
+        assert!(!is_demo_launch(&["ferryx", "-psn_0_12345"]));
+        assert!(!is_demo_launch(&["ferryx", "--bogus"]));
+        assert!(!is_demo_launch(&["ferryx", "--demo", "--bogus"]));
+        assert!(!is_demo_launch(&["ferryx", "agents", "--demo"]));
     }
 
     #[test]

@@ -29,6 +29,7 @@ fn details(workspace_id: Option<&str>, cwd: Option<&str>) -> DaemonSessionDetail
         is_paired_proxy: None,
         generation: None,
         stream_attachments: None,
+        target_epoch: None,
     }
 }
 

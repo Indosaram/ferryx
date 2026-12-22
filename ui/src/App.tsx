@@ -7,6 +7,8 @@ import { useDesktopContinuity } from "./lib/useDesktopContinuity";
 import { deriveContinuitySelection } from "./lib/continuitySelection";
 
 import { BootSplash } from "./components/BootSplash";
+import { DemoModeBanner } from "./components/DemoModeBanner";
+import { createDemoWorkspaceFixture, isDemoModeSearch } from "./lib/demoMode";
 import { CommandPalette } from "./components/CommandPalette";
 import { ACTIVITY_BAR_MODES, DesktopActivityBar, MAC_TRAFFIC_LIGHT_OVERHANG } from "./components/activity/DesktopActivityBar";
 import { BrowserAgentApprovalCard } from "./components/BrowserAgentApprovalCard";
@@ -209,6 +211,7 @@ import {
   getInitialProject,
   listRemoteDevices,
   getSystemPermissionsStatus,
+  isDemoMode,
   isTauriRuntime,
   listWorktrees,
   loadSession,
@@ -696,14 +699,21 @@ export function secondaryWindowBootstrap(
 }
 
 /**
- * The live proxy that took over a pane's proxy id, or null when nothing was replaced. The id hashes
- * the exact host, machine, epoch and session, while its incarnation is minted again whenever the
- * local daemon is replaced (an app update), so a live proxy under the same id is the same session.
+ * The binding a pane must take over from the live proxy under its proxy id, or null when it already
+ * matches or no proxy is live. The id hashes the exact host, machine, epoch and session, so the
+ * proxy is the same session; only a binding an older build saved can differ, by a random
+ * incarnation or by the local daemon's epoch in place of the paired machine's.
  */
-async function replacedProxy(captured: { backendSessionId: string; incarnation?: string | null }) {
+async function movedProxyBinding(captured: {
+  backendSessionId: string;
+  daemonEpoch?: string | null;
+  incarnation?: string | null;
+}) {
   const details = await tauriApi.describeTerminal(captured.backendSessionId);
-  return details?.sessionId === captured.backendSessionId && details.isPairedProxy &&
-    details.incarnation && details.incarnation !== captured.incarnation ? details : null;
+  if (details?.sessionId !== captured.backendSessionId || !details.isPairedProxy || !details.incarnation) return null;
+  const daemonEpoch = details.targetEpoch ?? captured.daemonEpoch;
+  return details.incarnation !== captured.incarnation || daemonEpoch !== captured.daemonEpoch
+    ? { daemonEpoch, incarnation: details.incarnation } : null;
 }
 
 /** A paired host key is `<relay origin>/host/<machineId>`; a descriptor's target names the bare machine id. */
@@ -842,30 +852,47 @@ const LANE_ACTION_LABELS: Record<LaneLifecycleAction, string> = {
 export function App() {
   useApplyAppearanceSettings();
   const [isNativeRuntime] = useState(() => isTauriRuntime());
+  const initialWebDemoMode = !isNativeRuntime && typeof window !== "undefined" && isDemoModeSearch(window.location.search);
+  const [demoMode, setDemoMode] = useState<boolean>(() => initialWebDemoMode);
+  const [demoResolved, setDemoResolved] = useState<boolean>(() => !isNativeRuntime);
+  const demoFixture = useMemo(() => (demoMode ? createDemoWorkspaceFixture() : null), [demoMode]);
   const [bootstrap, setBootstrap] = useState<ProjectBootstrap | null>(() =>
-    isNativeRuntime ? null : loadProjectBootstrap(),
+    isNativeRuntime || initialWebDemoMode ? null : loadProjectBootstrap(),
   );
+
+  useEffect(() => {
+    if (!isNativeRuntime) return;
+    let cancelled = false;
+    void isDemoMode().then((active) => {
+      if (cancelled) return;
+      setDemoMode(active);
+      setDemoResolved(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isNativeRuntime]);
 
   // Once-per-app startup effects run only in the primary window; a secondary window ("ws-<id>")
   // must not poll for updates or show the Store migration notice a second time.
   const [isPrimary] = useState(() => isPrimaryWindow());
 
   useEffect(() => {
-    if (isNativeRuntime && isPrimary) return startUpdatePolling();
-  }, [isNativeRuntime, isPrimary]);
+    if (isNativeRuntime && isPrimary && demoResolved && !demoMode) return startUpdatePolling();
+  }, [isNativeRuntime, isPrimary, demoResolved, demoMode]);
 
   useEffect(() => {
-    if (isNativeRuntime && isPrimary) void maybeShowWindowsStoreMigrationNotice();
-  }, [isNativeRuntime, isPrimary]);
+    if (isNativeRuntime && isPrimary && demoResolved && !demoMode) void maybeShowWindowsStoreMigrationNotice();
+  }, [isNativeRuntime, isPrimary, demoResolved, demoMode]);
 
   useEffect(() => {
-    if (isNativeRuntime && isPrimary) {
+    if (isNativeRuntime && isPrimary && demoResolved && !demoMode) {
       return startBrowserSyncBridge((error) => console.warn("browser sync bridge", error));
     }
-  }, [isNativeRuntime, isPrimary]);
+  }, [isNativeRuntime, isPrimary, demoResolved, demoMode]);
 
   useEffect(() => {
-    if (!isNativeRuntime) {
+    if (!isNativeRuntime || !demoResolved || demoMode) {
       return;
     }
     let cancelled = false;
@@ -1004,7 +1031,99 @@ export function App() {
       cancelled = true;
       void corruptionReady.then((dispose) => dispose());
     };
-  }, [isNativeRuntime, isPrimary]);
+  }, [isNativeRuntime, isPrimary, demoResolved, demoMode]);
+
+  if (!demoResolved) return <BootSplash label="Initializing project" />;
+
+  if (demoMode && demoFixture) {
+    const handleExitDemo = () => {
+      if (isNativeRuntime) {
+        window.close();
+        return;
+      }
+      setDemoMode(false);
+    };
+    return (
+      <div className="flex h-screen w-screen flex-col bg-background text-foreground overflow-hidden">
+        <DemoModeBanner onExit={handleExitDemo} />
+        <div className="flex flex-1 min-h-0">
+          <aside className="w-60 shrink-0 border-r border-border bg-card p-3 flex flex-col gap-3">
+            <div>
+              <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                Workspace
+              </div>
+              <div className="mt-1 text-[13px] font-medium text-foreground">
+                {demoFixture.workspace.workspaceId}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                Worktrees
+              </div>
+              <div className="mt-1.5 flex flex-col gap-1.5">
+                {demoFixture.worktrees.map((wt) => (
+                  <div
+                    key={wt.path}
+                    className="rounded border border-border bg-background px-2 py-1.5 text-[12px]"
+                  >
+                    <div className="font-medium text-foreground truncate">
+                      {wt.branch?.replace(/^refs\/heads\//, "") ?? wt.path}
+                    </div>
+                    <div className="text-[11px] text-muted-foreground truncate">{wt.head}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </aside>
+          <main className="flex-1 min-w-0 grid grid-cols-1 lg:grid-cols-2 gap-px bg-border">
+            <div className="flex flex-col bg-background min-h-0">
+              {demoFixture.panes.map((pane) => (
+                <section
+                  key={pane.id}
+                  className="flex-1 min-h-0 border-b border-border last:border-b-0 flex flex-col"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5 text-[12px]">
+                    <span className="font-medium truncate">{pane.title}</span>
+                    <span
+                      className={cn(
+                        "text-[11px]",
+                        pane.status === "done" ? "text-status-success" : "text-status-warning",
+                      )}
+                    >
+                      {pane.status}
+                    </span>
+                  </div>
+                  <pre className="flex-1 overflow-auto p-3 font-mono text-[12px] leading-relaxed text-foreground">
+                    {pane.lines.join("\n")}
+                  </pre>
+                </section>
+              ))}
+            </div>
+            <section className="flex flex-col bg-background min-h-0">
+              <div className="flex items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5 text-[12px]">
+                <span className="font-medium truncate">{demoFixture.previewTab.title}</span>
+                <span className="text-[11px] text-muted-foreground truncate">
+                  {demoFixture.previewTab.worktreeSlug}
+                </span>
+              </div>
+              <div className="flex-1 p-6 flex flex-col items-start justify-center gap-2">
+                <div className="text-[13px] font-medium text-foreground">
+                  Isolated Split Preview
+                </div>
+                <p className="text-[12px] text-muted-foreground max-w-md">
+                  Demo mode runs purely in memory without touching real Git worktrees,
+                  session_state.json, or any running Ferryx daemon PTYs.
+                </p>
+                <code className="rounded border border-border bg-card px-2 py-1 text-[11px] text-foreground">
+                  {demoFixture.previewTab.url}
+                </code>
+              </div>
+            </section>
+          </main>
+        </div>
+      </div>
+    );
+  }
 
   if (!bootstrap) return <BootSplash label="Initializing project" />;
 
@@ -3470,9 +3589,9 @@ function WorkspaceApp({
         }).then((outcome) => {
           if (!outcome || !live || settled || !checkCurrent()) return;
           if (outcome.staleTuple) {
-            return replacedProxy(captured).then((details) => {
+            return movedProxyBinding(captured).then((binding) => {
               if (!live || settled || !checkCurrent()) return;
-              if (!details) {
+              if (!binding) {
                 settle({ kind: "blocked", reason: "identity_conflict" });
                 return;
               }
@@ -3480,8 +3599,7 @@ function WorkspaceApp({
                 type: "REBIND_SESSION_BACKEND",
                 sessionId,
                 backendSessionId: captured.backendSessionId,
-                daemonEpoch: captured.daemonEpoch,
-                incarnation: details.incarnation,
+                ...binding,
               });
               settle({ kind: "rebound" });
             });
@@ -3545,11 +3663,11 @@ function WorkspaceApp({
             ? current : null;
         };
         // An SSH project's pane can still run through a paired proxy. The SSH retry carries no
-        // identity, so a replaced proxy has to be recognized before it, or attach keeps refusing.
-        const replaced = isPairedProxySessionId(captured.backendSessionId)
-          ? replacedProxy(captured) : Promise.resolve(null);
-        void replaced.then(async (details) => {
-          const status = details ? null : await operation.promise;
+        // identity, so a stale binding has to be recognized before it, or attach keeps refusing.
+        const moved = isPairedProxySessionId(captured.backendSessionId)
+          ? movedProxyBinding(captured) : Promise.resolve(null);
+        void moved.then(async (binding) => {
+          const status = binding ? null : await operation.promise;
           if (!live || activeProjectRef.current.workspaceId !== session.workspaceId) return;
           const current = currentOwner();
           if (!current) {
@@ -3561,9 +3679,7 @@ function WorkspaceApp({
               type: "REBIND_SESSION_BACKEND",
               sessionId,
               backendSessionId: captured.backendSessionId,
-              // These panes are fenced on the serving daemon's epoch, which moved with the proxy.
-              daemonEpoch: details?.daemonEpoch ?? captured.daemonEpoch,
-              incarnation: details?.incarnation,
+              ...binding,
             });
             onResult({ kind: "rebound" });
             return;
@@ -6322,6 +6438,7 @@ function WorkspaceApp({
             cwd,
             workspaceId,
             incarnation: described?.incarnation ?? null,
+            targetEpoch: described?.targetEpoch ?? null,
             worktree: described?.worktree ?? null,
           },
           { frontendSessionId: `session:${safeRandomUUID()}`, newLeafId: `pane:${safeRandomUUID()}` },

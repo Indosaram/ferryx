@@ -144,7 +144,24 @@ describe("account sidebar presence", () => {
     remoteHostStore.reset();
   });
 
-  it("keeps an online machine's worktrees listed, without offline wording, after another machine's selection closed its tunnel", async () => {
+  it("keeps another computer linked while one is open, and links it again after the relay drops it", async () => {
+    const opened = mountAccount([A, B]);
+    const home = await openWorkspacePicker({ timeout: 5000 });
+    const rowA = await waitFor(() => requireSidebarRow(A.workspaceId, "main", machineSection(home, A.machineId)), { timeout: 5000 });
+    await waitFor(() => requireSidebarRow(B.workspaceId, "main", machineSection(home, B.machineId)), { timeout: 5000 });
+    await act(async () => {
+      fireEvent.click(rowA);
+    });
+    expect(opened[B.machineId]?.some((transport) => !transport.isClosed)).toBe(true);
+
+    opened[B.machineId]?.forEach((transport) => transport.close());
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => expect(opened[B.machineId]?.some((transport) => !transport.isClosed)).toBe(true), { timeout: 5000 });
+  }, 20000);
+
+  it("keeps an online machine's worktrees listed, without offline wording, after its tunnel closed", async () => {
     const opened = mountAccount([A, B]);
     const home = await openWorkspacePicker({ timeout: 5000 });
     await waitFor(() => requireSidebarRow(B.workspaceId, "main", machineSection(home, B.machineId)), { timeout: 5000 });
@@ -154,11 +171,9 @@ describe("account sidebar presence", () => {
       fireEvent.click(rowA);
     });
 
-    // The selection owns a fresh tunnel to A and closed every exploratory one, B's included.
-    await waitFor(() => {
-      expect(opened[B.machineId]?.length).toBeGreaterThan(0);
-      expect(opened[B.machineId]?.every((transport) => transport.isClosed)).toBe(true);
-    }, { timeout: 5000 });
+    // The relay drops B's idle tunnel.
+    expect(opened[B.machineId]?.length).toBeGreaterThan(0);
+    opened[B.machineId]?.forEach((transport) => transport.close());
     const picker = await openWorkspacePicker({ timeout: 5000 });
     const sectionB = machineSection(picker, B.machineId);
     expect(requireSidebarRow(B.workspaceId, "main", sectionB)).toBeEnabled();
@@ -174,10 +189,8 @@ describe("account sidebar presence", () => {
       fireEvent.click(rowA);
     });
 
-    await waitFor(() => {
-      expect(opened[B.machineId]?.length).toBeGreaterThan(0);
-      expect(opened[B.machineId]?.every((transport) => transport.isClosed)).toBe(true);
-    }, { timeout: 5000 });
+    expect(opened[B.machineId]?.length).toBeGreaterThan(0);
+    opened[B.machineId]?.forEach((transport) => transport.close());
     const picker = await openWorkspacePicker({ timeout: 5000 });
     const sectionB = machineSection(picker, B.machineId);
     await waitFor(() => expect(requireSidebarRow(B.workspaceId, "main", sectionB)).toBeEnabled(), { timeout: 5000 });

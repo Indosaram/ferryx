@@ -128,6 +128,8 @@ export interface ChatDensityClasses {
   /** Header title and subtitle/breadcrumb container layout. */
   readonly headerTitleGroup: string;
   /** Header primary title typography. */
+  /** With no back button before it, the title lines up with the messages below. */
+  readonly headerTitleAlone: string;
   readonly headerTitle: string;
   /** Header subtitle / breadcrumb context typography. */
   readonly headerSubtitle: string;
@@ -192,6 +194,7 @@ const DESKTOP: ChatDensityClasses = {
   continuationButton: "h-7 px-2.5 text-xs",
   header: "h-11 px-3",
   headerTitleGroup: "flex-1 items-center gap-1.5",
+  headerTitleAlone: "",
   headerTitle: "text-sm font-medium",
   headerSubtitle: "text-sm text-chat-foreground-secondary",
   headerTokenUsage: "h-7 px-1.5 text-xs",
@@ -213,7 +216,7 @@ const MOBILE: ChatDensityClasses = {
   composerSurface: "rounded-[20px]",
   input: "min-h-11 px-3.5 pt-2.5 text-base",
   composerControlsRow: "px-2 pb-1.5 pt-0.5",
-  composerLeftGroup: "min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none",
+  composerLeftGroup: "min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)]",
   composerRightGroup: "shrink-0 items-center gap-1",
   sessionOptionsWrap: "shrink-0 flex-nowrap gap-1",
   pill: "min-h-11 rounded-full bg-chat-surface-raised px-3.5 text-[13.5px] text-chat-foreground hover:bg-chat-surface-hover",
@@ -252,6 +255,7 @@ const MOBILE: ChatDensityClasses = {
   continuationButton: "h-11 px-3 text-sm",
   header: "px-1 py-1",
   headerTitleGroup: "flex-col",
+  headerTitleAlone: "pl-2",
   headerTitle: "text-sm font-semibold",
   headerSubtitle: "font-mono text-xs text-chat-foreground-secondary",
   headerTokenUsage: "",

@@ -252,7 +252,20 @@ pub fn proxy_backend_id(
 ) -> Result<String, serde_json::Error> {
     let epoch = target.daemon_epoch.0.to_string();
     let bytes = serde_json::to_vec(&[host_key, &target.machine_id, &epoch, &target.session_id])?;
-    Ok(format!("daemon-session:{:x}", Sha256::digest(bytes)))
+    Ok(format!("{PROXY_BACKEND_PREFIX}{:x}", Sha256::digest(bytes)))
+}
+
+const PROXY_BACKEND_PREFIX: &str = "daemon-session:";
+
+/// The identity a paired proxy proves to a pane binding. The backend id hashes the exact host,
+/// machine, target epoch and session, so the same remote session keeps this value across proxy
+/// actors and local daemon replacements, and no other session shares it. It says nothing about
+/// the local output sequence space, which belongs to the serving daemon.
+pub fn proxy_incarnation(backend_id: &str) -> String {
+    let digest = backend_id
+        .strip_prefix(PROXY_BACKEND_PREFIX)
+        .unwrap_or(backend_id);
+    format!("paired:{digest}")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

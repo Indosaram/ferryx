@@ -49,6 +49,17 @@ describe("attached agent placement", () => {
     expect(findBrowserLeaf(state.layout, "")).toBeNull();
   });
 
+  it("binds a paired proxy to its machine's epoch instead of the sibling's", () => {
+    const epochOf = (targetEpoch: string | null) => planAttachedAgentSplit(
+      stateWithBrowserSplit(),
+      { tabId: "tab-a", leafId: "leaf-browser" },
+      { backendSessionId: "daemon-session:agent", agent: "claude", cwd: "/repo", workspaceId: "ws-1", targetEpoch },
+      { frontendSessionId: "session:agent", newLeafId: "leaf-agent" },
+    )?.session?.daemonEpoch;
+    expect(epochOf("3")).toBe("3");
+    expect(epochOf(null)).toBeUndefined();
+  });
+
   it("splits the live agent session beside the browser pane with its worktree identity", () => {
     const state = stateWithBrowserSplit();
     const action = planAttachedAgentSplit(

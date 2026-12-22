@@ -11,6 +11,7 @@ const SECTION_FILES = [
   "CodecPinnedSitesGroup.tsx",
   "BrowserExtensionsGroup.tsx",
   "GeneralSection.tsx",
+  "McpSection.tsx",
   "NotificationsSection.tsx",
   "RemoteAccessSection.tsx",
   "ShortcutsSection.tsx",

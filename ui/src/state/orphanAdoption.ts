@@ -47,7 +47,7 @@ export function planOrphanAdoption(
       worktree,
       backend: {
         sessionId,
-        daemonEpoch: summary.daemonEpoch ?? null,
+        daemonEpoch: summary.targetEpoch ?? summary.daemonEpoch ?? null,
         incarnation: summary.incarnation ?? null,
         ...(attemptGenerations[sessionId] !== undefined ? { attemptGeneration: attemptGenerations[sessionId] } : {}),
       },
@@ -120,7 +120,7 @@ export function planWorktreeSessionAdoption(
       worktree,
       backend: {
         sessionId: summary.sessionId,
-        daemonEpoch: summary.daemonEpoch ?? null,
+        daemonEpoch: summary.targetEpoch ?? summary.daemonEpoch ?? null,
         incarnation: summary.incarnation ?? null,
       },
     };

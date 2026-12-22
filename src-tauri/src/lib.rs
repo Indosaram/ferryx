@@ -31,11 +31,13 @@ pub mod ipc;
 pub mod linux_file_drop;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos_file_drop;
+pub mod mcp;
 pub mod mhc_install;
 pub mod native_terminal;
 pub mod notification;
 pub mod paired_host;
 pub mod permissions;
+pub mod platform_accent;
 pub mod power;
 /// Front end of the remote desktop host, reached as `ferryx rd-host`.
 #[cfg(feature = "remote-desktop")]
@@ -2221,8 +2223,35 @@ fn build_isolated_main_window<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::
     Ok(())
 }
 
+/// Launch options passed from `main.rs` into the desktop GUI runtime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuiRunOptions {
+    pub demo: bool,
+}
+
+/// Tauri managed state indicating whether the current GUI process was launched with `--demo`.
+/// When `true`, session persistence writes are safe no-ops and background daemon connections are
+/// skipped so live user sessions and `session_state.json` remain untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DemoModeState(pub bool);
+
+impl DemoModeState {
+    pub fn is_demo(self) -> bool {
+        self.0
+    }
+}
+
 #[cfg(feature = "desktop")]
 pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    create_app_with_options(builder, GuiRunOptions::default())
+}
+
+#[cfg(feature = "desktop")]
+pub fn create_app_with_options<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    options: GuiRunOptions,
+) -> tauri::Builder<R> {
+    let demo_mode = options.demo;
     let daemon_client = Arc::new(DaemonClient::new());
     let bridge_daemon_client = Arc::clone(&daemon_client);
     let remote_manager = Arc::new(ipc::remote::RemoteGatewayManager::from_daemon(Arc::clone(
@@ -2561,7 +2590,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             // platform without a tray reports `supported: false` through `cmd_tray_status`.
             let tray_status = crate::tray::install(app.handle());
             tracing::info!(?tray_status, "Tray initialized");
-            if crate::ipc::window::multi_window_enabled() {
+            if !demo_mode && crate::ipc::window::multi_window_enabled() {
                 let restore_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     match crate::ipc::window::restore_saved_windows(&restore_app).await {
@@ -2578,26 +2607,43 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             #[cfg(all(target_os = "macos", feature = "native-terminal"))]
             install_macos_terminal_focus_monitor(app)?;
             #[cfg(all(target_os = "macos", feature = "native-terminal"))]
-            install_macos_terminal_scroll_monitor(app, Arc::clone(&scroll_daemon_client))?;
+            if !demo_mode {
+                install_macos_terminal_scroll_monitor(app, Arc::clone(&scroll_daemon_client))?;
+            }
             #[cfg(all(target_os = "windows", feature = "native-terminal"))]
             install_windows_terminal_focus_monitor(app)?;
-            ipc::browser_cli::start_browser_cli_server(
-                app.handle().clone(),
-                Arc::clone(&browser_cli_manager),
-            )?;
+            if !demo_mode {
+                ipc::browser_cli::start_browser_cli_server(
+                    app.handle().clone(),
+                    Arc::clone(&browser_cli_manager),
+                )?;
+            }
             ipc::native_menu::register_menu_event_forwarder(app.handle());
             crate::browser::download::register_download_event_forwarder(app.handle());
-            ipc::browser_sync::start_sync_loop(app.handle().clone());
-            start_remote_event_bridge(app.handle().clone(), Arc::clone(&bridge_daemon_client));
-            // P10/P11: schedule the ambiguous-close and pending-create reapers
-            // for the whole app lifetime. Both run their first pass immediately
-            // so restart-time leftovers are resolved without waiting a tick.
-            tauri::async_runtime::spawn(async move {
-                ipc::terminal::start_cleanup_reaper(cleanup_reaper_client).await;
-            });
-            tauri::async_runtime::spawn(async move {
-                ipc::terminal::start_pending_create_reaper(pending_create_reaper_client).await;
-            });
+            if !demo_mode {
+                ipc::browser_sync::start_sync_loop(app.handle().clone());
+                start_remote_event_bridge(app.handle().clone(), Arc::clone(&bridge_daemon_client));
+                // P10/P11: schedule the ambiguous-close and pending-create reapers
+                // for the whole app lifetime. Both run their first pass immediately
+                // so restart-time leftovers are resolved without waiting a tick.
+                tauri::async_runtime::spawn(async move {
+                    ipc::terminal::start_cleanup_reaper(cleanup_reaper_client).await;
+                });
+                tauri::async_runtime::spawn(async move {
+                    ipc::terminal::start_pending_create_reaper(pending_create_reaper_client).await;
+                });
+            } else {
+                let _ = (
+                    bridge_daemon_client,
+                    cleanup_reaper_client,
+                    pending_create_reaper_client,
+                );
+                #[cfg(all(target_os = "macos", feature = "native-terminal"))]
+                let _ = scroll_daemon_client;
+                tracing::info!(
+                    "Demo mode active: skipping daemon bridge, reapers, and browser CLI socket"
+                );
+            }
             // Task 3 (local-split-qa): install the private QA barrier channel on
             // the GUI boot path and settle `fixture-setup` from the real
             // isolated-profile session inventory. No-op without the runner env.
@@ -2641,6 +2687,23 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 remote_mgr.set_browser_backend(Arc::clone(&in_process_backend_setup)
                     as Arc<dyn crate::remote::browser_backend::RemoteBrowserBackend>);
             }
+            let mcp_manager = if app
+                .try_state::<DemoModeState>()
+                .map(|s| s.is_demo())
+                .unwrap_or(false)
+            {
+                crate::mcp::McpManager::new(None, Arc::new(crate::mcp::UnavailableMcpBackend))
+            } else {
+                let mcp_config_path = crate::ipc::mcp::resolve_gui_mcp_config_path(app.handle());
+                let mcp_backend = Arc::new(crate::ipc::mcp::TauriMcpBackend::new(
+                    app.handle().clone(),
+                    app.state::<Arc<DaemonClient>>().inner().clone(),
+                    app.state::<WorkspaceRegistry>().inner().clone(),
+                    Arc::clone(&browser_cli_manager),
+                ));
+                crate::mcp::McpManager::new(mcp_config_path, mcp_backend)
+            };
+            app.manage(mcp_manager);
             Ok(())
         })
         // Rust-side plugins only. The frontend uses rorca's own typed commands,
@@ -2678,6 +2741,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 Arc::clone(&daemon_client),
             )) as Arc<dyn crate::ipc::browser::DaemonReclaimTransport>,
         )
+        .manage(DemoModeState(demo_mode))
         .manage(daemon_client)
         .manage(remote_manager)
         .manage(workspace_registry)
@@ -2716,6 +2780,11 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     let builder = builder.manage(crate::ipc::remote_desktop::RemoteDesktopState::default());
 
     #[tauri::command]
+    fn cmd_app_is_demo_mode(state: tauri::State<'_, DemoModeState>) -> bool {
+        state.is_demo()
+    }
+
+    #[tauri::command]
     fn cmd_native_qa_enabled() -> bool {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         {
@@ -2727,6 +2796,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         }
     }
     let product_handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
+        cmd_app_is_demo_mode,
         cmd_native_qa_enabled,
         cmd_shortcuts_set_native_table,
         cmd_menu_set_table,
@@ -2751,6 +2821,12 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::summary::cmd_summary_set_enabled,
         crate::ipc::agent_history::cmd_agent_history_index_status,
         crate::ipc::agent_history::cmd_agent_history_index_rebuild,
+        crate::ipc::mcp::cmd_mcp_status,
+        crate::ipc::mcp::cmd_mcp_set_enabled,
+        crate::ipc::mcp::cmd_mcp_rotate_token,
+        crate::ipc::mcp::cmd_mcp_get_client_snippets,
+        crate::ipc::mcp::cmd_mcp_audit_list,
+        crate::ipc::mcp::cmd_mcp_audit_clear,
         crate::attribution::cmd_attribution_why,
         crate::ipc::account::cmd_account_enrollment_status,
         crate::ipc::account::cmd_account_enroll_this_machine,
@@ -2830,6 +2906,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_theme_set_environment,
         cmd_theme_clear_environment,
         cmd_theme_read_background,
+        cmd_platform_get_accent,
         cmd_native_terminal_attach,
         cmd_native_terminal_attach_viewer,
         cmd_native_terminal_detach,
@@ -4536,6 +4613,11 @@ fn handle_run_event<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>, event: 
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_options(GuiRunOptions { demo: false });
+}
+
+#[cfg(feature = "desktop")]
+pub fn run_with_options(options: GuiRunOptions) {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_max_level(tracing::Level::INFO)
@@ -4599,10 +4681,27 @@ pub fn run() {
             .expect("error while building the app's async runtime"),
     ));
     tauri::async_runtime::set(runtime.handle().clone());
-    create_app(tauri::Builder::default())
+    create_app_with_options(tauri::Builder::default(), options)
         .build(context)
         .expect("error while building tauri application")
         .run(|app_handle, event| handle_run_event(app_handle, &event));
+}
+
+#[cfg(test)]
+mod demo_mode_tests {
+    use super::{DemoModeState, GuiRunOptions};
+
+    #[test]
+    fn gui_run_options_defaults_to_non_demo() {
+        assert!(!GuiRunOptions::default().demo);
+    }
+
+    #[test]
+    fn demo_mode_state_reports_configured_flag() {
+        assert!(!DemoModeState::default().is_demo());
+        assert!(!DemoModeState(false).is_demo());
+        assert!(DemoModeState(true).is_demo());
+    }
 }
 
 /// Todo 7 regression pin: quitting the app or destroying its window never sends a request to

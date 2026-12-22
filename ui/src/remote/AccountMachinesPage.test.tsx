@@ -305,21 +305,6 @@ describe("useAccountWorktrees hook", () => {
     ).toBe(false);
   });
 
-  it("closes all other exploratory tunnels when closeAllExcept is invoked", async () => {
-    const { result } = renderHook(() =>
-      useAccountWorktrees(relayUrl, sessionToken, true),
-    );
-
-    await act(async () => {});
-
-    act(() => {
-      result.current.closeAllExcept(machine1.machineId);
-    });
-
-    expect(mockTunnel2.close).toHaveBeenCalledTimes(1);
-    expect(mockTunnel1.close).not.toHaveBeenCalled();
-  });
-
   it("closes tunnels on unmount when component unmounts while exploratory probes are pending", async () => {
     vi.spyOn(accountSessionModule, "listMachines").mockResolvedValue([machine1]);
 

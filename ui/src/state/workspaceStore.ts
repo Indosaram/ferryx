@@ -28,7 +28,7 @@ import { switchDebug } from "../lib/switchDebug";
 import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
-import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
+import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { groupProjects, repoFolderName } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
@@ -2208,6 +2208,7 @@ function useWorkspaceStoreCore({
       if (disposed || mountedWorkspaceIdRef.current !== workspaceId) return;
       const plan = planSpawnedAgentAdoption(stateRef.current, event, {
         incarnation: described?.incarnation ?? null,
+        targetEpoch: described?.targetEpoch ?? null,
         frontendSessionId: createId("session"),
         newLeafId: createId("pane"),
       });
@@ -5601,7 +5602,9 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           changed = true;
           continue;
         }
-        const epochChanged = action.daemonEpoch != null && action.daemonEpoch !== session.daemonEpoch;
+        // The status names the serving daemon, but a proxy pane stores the paired machine's epoch.
+        const daemonEpoch = isPairedProxySessionId(session.backendSessionId) ? null : action.daemonEpoch;
+        const epochChanged = daemonEpoch != null && daemonEpoch !== session.daemonEpoch;
         const lifecycle = action.status.state === "connected" ? "running" : session.lifecycle;
         const clearsPause = action.status.state === "connected" && session.remoteAutoRetryPaused === true;
         // A repeated status must keep the state identity, or every repeat invalidates the
@@ -5622,7 +5625,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           remoteFailure: action.status.failure,
           remoteReplayGap: action.status.replayGap,
           lifecycle,
-          ...(action.daemonEpoch != null ? { daemonEpoch: action.daemonEpoch } : {}),
+          ...(daemonEpoch != null ? { daemonEpoch } : {}),
           ...(epochChanged ? { lastOutputSequence: null } : {}),
         };
       }
@@ -7044,7 +7047,7 @@ export type SpawnedAgentAdoption =
 export function planSpawnedAgentAdoption(
   state: WorkspaceState,
   event: AgentSpawnedEvent,
-  identity: { incarnation: string | null; frontendSessionId: string; newLeafId: string },
+  identity: { incarnation: string | null; targetEpoch: string | null; frontendSessionId: string; newLeafId: string },
 ): SpawnedAgentAdoption | null {
   if (!event.parentSessionId) return null;
   if (state.workspaceId !== undefined && state.workspaceId !== event.workspaceId) return null;
@@ -7052,10 +7055,12 @@ export function planSpawnedAgentAdoption(
   if (sessions.some((session) => session.backendSessionId === event.sessionId)) return null;
   const parent = sessions.find((session) => session.backendSessionId === event.parentSessionId);
   if (!parent) return null;
+  // The event names the serving daemon; a proxy pane is bound to the paired machine's epoch.
+  const daemonEpoch = isPairedProxySessionId(event.sessionId) ? identity.targetEpoch : event.daemonEpoch;
   const backend: PreSpawnedBackend = {
     sessionId: event.sessionId,
     ...(event.agent ? { agentType: event.agent } : {}),
-    daemonEpoch: event.daemonEpoch,
+    daemonEpoch,
     incarnation: identity.incarnation,
   };
   const placed = locateSessionLeaf(state.layout, parent.id);
@@ -7071,7 +7076,7 @@ export function planSpawnedAgentAdoption(
     worktree: parent.worktree,
     backendSessionId: event.sessionId,
     ...(event.agent ? { agentType: event.agent } : {}),
-    ...(event.daemonEpoch !== null ? { daemonEpoch: event.daemonEpoch } : {}),
+    ...(daemonEpoch !== null ? { daemonEpoch } : {}),
     ...(identity.incarnation !== null ? { incarnation: identity.incarnation } : {}),
     lifecycle: "working",
   };

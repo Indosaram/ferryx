@@ -1,7 +1,8 @@
 //! One sync cycle: pull the change feed, merge into the local stores, upload what differs.
 //!
 //! The pull decrypts each change with the sync key, checks it against its collection, id and
-//! version, and records the version and a hash of the plaintext in the mirror. The merge runs
+//! version, and queues its version and plaintext hash for the mirror. Once the merge commits into
+//! the local stores, the queued mirror entries and advanced feed cursor are persisted. The merge runs
 //! inside each store's own lock, so a bookmark edit or a visit recorded meanwhile is never lost.
 //! The upload sends every local record whose plaintext hash differs from the mirror, naming the
 //! mirrored version as `expectedVersion`; when another device wrote first the server refuses the
@@ -68,6 +69,13 @@ fn unfill(device_id: &str, local: &str) -> String {
     }
 }
 
+struct MirrorEntry {
+    collection: String,
+    id: String,
+    version: i64,
+    hash: String,
+}
+
 #[derive(Default)]
 struct Pulled {
     bookmarks: Vec<BookmarkRecord>,
@@ -75,6 +83,8 @@ struct Pulled {
     ranges: Vec<ClearedRange>,
     settings: Vec<SettingRecord>,
     tabs: Vec<TabsRecord>,
+    mirrors: Vec<MirrorEntry>,
+    cursor: i64,
 }
 
 /// Loads the config and key and checks the account still uses that key.
@@ -114,7 +124,8 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
     loop {
         attempt += 1;
         let pulled = pull(ctx, &state, &key, &mut report)?;
-        apply(ctx, &state, &config, pulled, &mut report)?;
+        let (mirrors, cursor) = apply(ctx, &state, &config, pulled, &mut report)?;
+        commit_pulled(&state, mirrors, cursor)?;
         match push(ctx, &state, &config, &key, &mut report) {
             Ok(()) => break,
             Err(WriteFailure::Conflict(conflicts)) if attempt < MAX_ATTEMPTS => {
@@ -150,28 +161,46 @@ fn pull(
     report: &mut SyncReport,
 ) -> Result<Pulled, SyncError> {
     let mut pulled = Pulled::default();
-    let mut config = state.config()?;
+    let config = state.config()?;
+    let mut cursor = config.cursor;
     loop {
-        let page = ctx.server.changes(config.cursor, FEED_PAGE)?;
+        let page = ctx.server.changes(cursor, FEED_PAGE)?;
         for change in &page.changes {
             report.pulled += 1;
-            if let Err(error) = take(state, key, &config, change, &mut pulled) {
+            if let Err(error) = take(key, &config, change, &mut pulled) {
                 tracing::warn!(collection = %change.collection, id = %change.id, %error, "skipping an unreadable sync record");
                 report.undecryptable += 1;
             }
         }
-        config.cursor = page.cursor.max(config.cursor);
-        state.set_config(&config)?;
+        cursor = page.cursor.max(cursor);
         if !page.more {
             break;
         }
     }
+    pulled.cursor = cursor;
     Ok(pulled)
 }
 
-/// Decrypts and parses one change, records it in the mirror and queues it for the merge.
-fn take(
+/// Persists pulled mirror entries and advances the feed cursor after `apply` succeeds.
+fn commit_pulled(
     state: &SyncState,
+    mirrors: Vec<MirrorEntry>,
+    cursor: i64,
+) -> Result<(), SyncError> {
+    for entry in mirrors {
+        state.set_mirror(&entry.collection, &entry.id, entry.version, &entry.hash)?;
+    }
+    let mut config = state.config()?;
+    let next_cursor = cursor.max(config.cursor);
+    if next_cursor != config.cursor {
+        config.cursor = next_cursor;
+        state.set_config(&config)?;
+    }
+    Ok(())
+}
+
+/// Decrypts and parses one change, queuing it for the merge and its mirror entry for commit.
+fn take(
     key: &SyncKey,
     config: &SyncConfig,
     change: &SyncChange,
@@ -182,7 +211,13 @@ fn take(
         .map_err(SyncError::local)?;
     if change.collection == KEYS {
         let sealed: SealedSyncKey = serde_json::from_slice(&blob).map_err(SyncError::local)?;
-        return state.set_mirror(KEYS, &change.id, change.version, &sealed_hash(&sealed));
+        pulled.mirrors.push(MirrorEntry {
+            collection: KEYS.to_string(),
+            id: change.id.clone(),
+            version: change.version,
+            hash: sealed_hash(&sealed),
+        });
+        return Ok(());
     }
     let plaintext = open_record(key, &change.collection, &change.id, change.version, &blob)
         .map_err(SyncError::local)?;
@@ -228,12 +263,13 @@ fn take(
         }
         other => return Err(SyncError::Local(format!("unknown collection {other}"))),
     };
-    state.set_mirror(
-        &change.collection,
-        &change.id,
-        change.version,
-        &hash(&canonical),
-    )
+    pulled.mirrors.push(MirrorEntry {
+        collection: change.collection.clone(),
+        id: change.id.clone(),
+        version: change.version,
+        hash: hash(&canonical),
+    });
+    Ok(())
 }
 
 /// The plaintext must name the record it is stored as; the AEAD binding covers the server's
@@ -255,7 +291,7 @@ fn apply(
     config: &SyncConfig,
     pulled: Pulled,
     report: &mut SyncReport,
-) -> Result<(), SyncError> {
+) -> Result<(Vec<MirrorEntry>, i64), SyncError> {
     let me = config.device_id.as_str();
     let now = now_ms();
     if !pulled.bookmarks.is_empty() {
@@ -325,7 +361,7 @@ fn apply(
     for remote in &pulled.tabs {
         report.tabs_changed |= state.put_remote_tabs(remote)?;
     }
-    Ok(())
+    Ok((pulled.mirrors, pulled.cursor))
 }
 
 /// Every local record as `(collection, id, canonical plaintext)`.
@@ -526,4 +562,214 @@ fn share_key(
         Err(WriteFailure::Other(error)) => report.key_share_error = Some(error.to_string()),
     }
     report.uploaded = before;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::account::browser_sync::{SyncChanges, SyncMeta, SyncWriteResult};
+    use crate::browser::library::BrowserLibrary;
+    use crate::browser::sync::transport::{KeyBroker, KeySlot, SyncServer};
+
+    struct StaticServer {
+        account_id: String,
+        key_id: String,
+        changes: Vec<SyncChange>,
+        cursor: i64,
+    }
+
+    impl SyncServer for StaticServer {
+        fn meta(&self) -> Result<SyncMeta, SyncError> {
+            Ok(SyncMeta {
+                account_id: self.account_id.clone(),
+                key_id: Some(self.key_id.clone()),
+                cursor: self.cursor,
+                used_bytes: 0,
+                record_count: self.changes.len() as u64,
+                quota_bytes: 1_000_000,
+                quota_records: 1_000,
+                devices: Vec::new(),
+            })
+        }
+
+        fn put_key(
+            &self,
+            _expected_key_id: Option<&str>,
+            _key_id: &str,
+        ) -> Result<SyncMeta, SyncError> {
+            unreachable!("not used in pull test")
+        }
+
+        fn put_device(&self, _device_id: &str, _name: &str) -> Result<(), SyncError> {
+            Ok(())
+        }
+
+        fn delete_device(&self, _device_id: &str) -> Result<(), SyncError> {
+            unreachable!("not used in pull test")
+        }
+
+        fn delete_all(&self) -> Result<(), SyncError> {
+            unreachable!("not used in pull test")
+        }
+
+        fn changes(&self, since: i64, _limit: usize) -> Result<SyncChanges, SyncError> {
+            if since >= self.cursor {
+                return Ok(SyncChanges {
+                    changes: Vec::new(),
+                    cursor: self.cursor,
+                    more: false,
+                });
+            }
+            Ok(SyncChanges {
+                changes: self.changes.clone(),
+                cursor: self.cursor,
+                more: false,
+            })
+        }
+
+        fn record(&self, _collection: &str, _id: &str) -> Result<Option<SyncChange>, SyncError> {
+            Ok(None)
+        }
+
+        fn write(
+            &self,
+            _key_id: &str,
+            _batch: &SyncWriteBatch,
+        ) -> Result<SyncWriteResult, WriteFailure> {
+            Ok(SyncWriteResult {
+                cursor: self.cursor,
+                written: Vec::new(),
+            })
+        }
+    }
+
+    struct NoopBroker;
+
+    impl KeyBroker for NoopBroker {
+        fn device_id(&self) -> Result<String, SyncError> {
+            Ok("local-device".into())
+        }
+
+        fn seal(&self, _account_id: &str, _key: &SyncKey) -> Result<Vec<SealedSyncKey>, SyncError> {
+            Ok(Vec::new())
+        }
+
+        fn unseal(&self, _account_id: &str, _sealed: &SealedSyncKey) -> Result<SyncKey, SyncError> {
+            unreachable!("not used in pull test")
+        }
+    }
+
+    struct FixedKeySlot(SyncKey);
+
+    impl KeySlot for FixedKeySlot {
+        fn load(&self, _account_id: &str) -> Result<Option<SyncKey>, SyncError> {
+            Ok(Some(SyncKey::from_bytes(*self.0.bytes())))
+        }
+
+        fn store(&self, _account_id: &str, _key: &SyncKey) -> Result<(), SyncError> {
+            Ok(())
+        }
+
+        fn delete(&self, _account_id: &str) -> Result<(), SyncError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pull_does_not_advance_cursor_or_mirror_when_apply_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SyncKey::generate();
+        let key_id = key.key_id();
+        let account_id = "acct-1".to_string();
+
+        let state_path = SyncState::default_path(dir.path());
+        let state = SyncState::open(&state_path).unwrap();
+        state
+            .set_config(&SyncConfig {
+                enabled: true,
+                account_id: account_id.clone(),
+                account_origin: "https://account.test".into(),
+                key_id: key_id.clone(),
+                cursor: 0,
+                device_id: "local-device".into(),
+                device_name: "Local".into(),
+                last_sync_at: None,
+            })
+            .unwrap();
+
+        let remote_setting = SettingRecord {
+            key: "homePage".into(),
+            value: json!("https://home.example/"),
+            updated_at: 100,
+            device_id: "remote-device".into(),
+            deleted: false,
+        };
+        let plaintext = encode(&remote_setting).unwrap();
+        let ciphertext = BASE64.encode(seal_record(&key, SETTINGS, "homePage", 1, &plaintext));
+        let server = Arc::new(StaticServer {
+            account_id,
+            key_id,
+            changes: vec![SyncChange {
+                collection: SETTINGS.into(),
+                id: "homePage".into(),
+                version: 1,
+                seq: 10,
+                ciphertext,
+            }],
+            cursor: 10,
+        });
+
+        let ctx = SyncContext {
+            data_dir: dir.path().to_path_buf(),
+            library: Arc::new(BrowserLibrary::new(dir.path())),
+            server,
+            broker: Arc::new(NoopBroker),
+            key_slot: Arc::new(FixedKeySlot(key)),
+        };
+
+        // Simulate an apply() failure when committing pulled settings into local SQLite state.
+        let conn = rusqlite::Connection::open(&state_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_settings_insert BEFORE INSERT ON settings
+             BEGIN SELECT RAISE(ABORT, 'simulated apply failure'); END;",
+        )
+        .unwrap();
+
+        let err = sync_once(&ctx).unwrap_err();
+        assert!(
+            matches!(err, SyncError::Local(ref msg) if msg.contains("simulated apply failure")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            state.config().unwrap().cursor,
+            0,
+            "cursor must not advance when apply() fails"
+        );
+        assert_eq!(
+            state.mirror(SETTINGS, "homePage").unwrap(),
+            None,
+            "mirror must not be updated when apply() fails"
+        );
+        assert_eq!(state.setting("homePage").unwrap(), None);
+
+        // Removing the failure lets the retry re-pull from cursor 0, apply, and commit state.
+        conn.execute_batch("DROP TRIGGER fail_settings_insert;")
+            .unwrap();
+
+        let report = sync_once(&ctx).unwrap();
+        assert!(report.settings_changed, "{report:?}");
+        assert_eq!(
+            state.setting("homePage").unwrap().unwrap().value,
+            json!("https://home.example/")
+        );
+        assert_eq!(state.config().unwrap().cursor, 10);
+        assert!(matches!(
+            state.mirror(SETTINGS, "homePage").unwrap(),
+            Some((1, _))
+        ));
+    }
 }

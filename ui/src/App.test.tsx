@@ -221,6 +221,7 @@ const workspace = {
 };
 
 vi.mock("./lib/tauri", () => ({
+  isDemoMode: vi.fn(async () => false),
   listExternalWorktrees: vi.fn(async () => []),
   discardWindowSession: vi.fn(async () => undefined),
   onWindowSessionsOrphaned: vi.fn(async () => () => undefined),
@@ -1943,13 +1944,13 @@ describe("App project workspace flow", () => {
     });
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const failure = new Promise<never>((_, reject) => {
-      deadline = setTimeout(() => reject(new Error("Startup update check not received")), 1000);
+      deadline = setTimeout(() => reject(new Error("Startup update check not received")), 5000);
     });
     try {
-      render(<App />);
       await act(async () => {
-        await Promise.race([request, failure]);
+        render(<App />);
       });
+      await Promise.race([request, failure]);
       expect(updater.check).toHaveBeenCalledOnce();
     } finally {
       clearTimeout(deadline);

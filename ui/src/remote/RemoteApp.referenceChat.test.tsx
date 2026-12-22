@@ -144,7 +144,7 @@ interface Harness {
 }
 
 function installFetch(options: {
-  page?: () => unknown;
+  page?: (registryId: string) => unknown;
   prompt?: () => unknown;
   historyStatus?: number;
   historyErrorCode?: string;
@@ -230,13 +230,14 @@ function installFetch(options: {
     }
     if (url.includes("/reference-chat/") && url.includes("/history")) {
       // The host's history route requires a registry id: an empty one is a 400 INVALID_REQUEST.
-      if (new URL(url, "http://harness.invalid").searchParams.get("registryId") === "") {
+      const registryId = new URL(url, "http://harness.invalid").searchParams.get("registryId") ?? "";
+      if (registryId === "") {
         return jsonResponse({ error: { code: "INVALID_REQUEST" } }, false, 400);
       }
       if (options.historyStatus !== undefined) {
         return jsonResponse({ error: { code: options.historyErrorCode ?? "FORBIDDEN" } }, false, options.historyStatus);
       }
-      return jsonResponse((options.page ?? nativePage)());
+      return jsonResponse(options.page ? options.page(registryId) : nativePage());
     }
     if (url.includes("/reference-chat/") && url.includes("/prompt")) {
       return jsonResponse((options.prompt ?? (() => ({ prompt: null, screenRevision: "rev-1", cols: 80, rows: 24 })))());
@@ -405,6 +406,43 @@ describe("reference chat lane (task 12)", () => {
     expect(history!.url).toContain(`ownerId=${REFERENCE_OWNER_ID}`);
     // the legacy agent-history path is not used by the chat any more
     expect(harness.calls.some((call) => call.url.includes("/api/v1/agent-history/"))).toBe(false);
+  });
+
+  const mhcState = () => ({
+    activeContext: {
+      ...remoteState.activeContext,
+      terminalTabs: [{ ...remoteState.activeContext.terminalTabs[0], label: "mhc", agentType: "maho" }],
+    },
+  });
+  const historyIds = (harness: Harness) =>
+    harness.calls
+      .filter((call) => call.url.includes("/history?"))
+      .map((call) => new URL(call.url, "http://harness.invalid").searchParams.get("registryId"));
+
+  it("reads an mhc pane as maho, so the host lists models with the mhc CLI", async () => {
+    setWidth(390);
+    const harness = installFetch({ state: mhcState, page: () => nativePage({ source: "omo-transcript" }) });
+    render(<RemoteApp />);
+
+    expect(await screen.findByText("The parser now streams line by line.")).toBeInTheDocument();
+    expect(new Set(historyIds(harness))).toEqual(new Set(["maho"]));
+  });
+
+  it("still shows an mhc transcript from a host that knows it only as omo", async () => {
+    setWidth(390);
+    const harness = installFetch({
+      state: mhcState,
+      capabilities: { apiVersion: 1, machineId: "mach-1", daemonEpoch: "41", referenceOwnerId: REFERENCE_OWNER_ID, platform: "linux" },
+      sessions: () => [{ sessionId: SESSION_ID, daemonEpoch: "41", running: true }],
+      page: (registryId) =>
+        registryId === "omo"
+          ? nativePage({ source: "omo-transcript" })
+          : nativePage({ source: "scrollback", availability: "scrollback", turns: [], unavailableReason: "unsupported-agent" }),
+    });
+    render(<RemoteApp />);
+
+    expect(await screen.findByText("The parser now streams line by line.")).toBeInTheDocument();
+    expect(historyIds(harness).slice(0, 2)).toEqual(["maho", "omo"]);
   });
 
   it("todo 9: a chat file link opens the read-only viewer under this pane's session", async () => {

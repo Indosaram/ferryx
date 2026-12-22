@@ -4465,6 +4465,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                                     is_paired_proxy: None,
                                     generation: None,
                                     stream_attachments: None,
+                                    target_epoch: None,
                                 },
                             })
                             .unwrap()
@@ -4804,6 +4805,7 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
                                     is_paired_proxy: None,
                                     generation: None,
                                     stream_attachments: None,
+                                    target_epoch: None,
                                 },
                             })
                             .unwrap()

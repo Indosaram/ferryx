@@ -34,6 +34,9 @@ pub fn configure(command: &mut std::process::Command, parent: isize) {
     }
 }
 
+/// Switches every Linux engine (windowed or headless) needs for its layout: none.
+pub fn configure_launch(_command: &mut std::process::Command, _engine_dir: &std::path::Path) {}
+
 /// What the engine of `window` is started with: its X window id, or [`OFFSCREEN_PARENT`] on a
 /// native Wayland window that can show off-screen tabs. The error says why neither works.
 pub fn engine_parent<R: tauri::Runtime>(

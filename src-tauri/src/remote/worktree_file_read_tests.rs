@@ -362,8 +362,11 @@ async fn a_managed_worktree_is_addressed_by_workspace_and_slug() {
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
-        (body["relPath"].as_str(), body["text"].as_str()),
-        (Some("a.txt"), Some("base\n"))
+        (
+            body["relPath"].as_str(),
+            body["text"].as_str().map(|s| s.replace("\r\n", "\n"))
+        ),
+        (Some("a.txt"), Some("base\n".to_string()))
     );
     let control = fixture.control_phone();
     let (status, _, body) = fixture
@@ -425,7 +428,10 @@ async fn a_mirror_view_phone_cannot_read_a_worktree_it_has_no_visible_session_in
             )
             .await;
         assert_eq!(status, 200, "{worktree} -> {body}");
-        assert_eq!(body["text"], "base\n");
+        assert_eq!(
+            body["text"].as_str().map(|s| s.replace("\r\n", "\n")),
+            Some("base\n".to_string())
+        );
     }
     fixture.close().await;
 }

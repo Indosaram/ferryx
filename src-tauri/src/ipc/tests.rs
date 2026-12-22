@@ -1120,6 +1120,7 @@ async fn remote_terminal_spawn_forwards_worktree_and_cwd_to_daemon() {
                                     is_paired_proxy: None,
                                     generation: None,
                                     stream_attachments: None,
+                                    target_epoch: None,
                                 },
                             },
                             DaemonRequest::Attach { .. } => DaemonResponse::AttachOk {
@@ -3480,7 +3481,8 @@ async fn test_p13_attach_routes_through_descriptor_and_reinstalls_proxy() {
                         }
                         DaemonRequest::PairedTerminalReattach { descriptor } => {
                             assert_eq!(descriptor.host_id, "host-p13");
-                            assert_eq!(descriptor.after_sequence, Some(Epoch(42)));
+                            // The UI cursor belongs to the local hub, never to the host.
+                            assert_eq!(descriptor.after_sequence, None);
                             reattach_called.store(true, Ordering::SeqCst);
                             DaemonResponse::PairedTerminalReattachOk {
                                 session_id: "daemon-session:reinstalled-p13-proxy".into(),

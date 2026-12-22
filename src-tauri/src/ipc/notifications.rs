@@ -174,7 +174,7 @@ fn shows_through_notify_rust(platform: NotificationPlatform, has_target: bool) -
 ///
 /// The permission provider is the authoritative platform one; on macOS that is
 /// `UNUserNotificationCenter`, not Tauri's desktop `permission_state()`.
-fn service_for<R: Runtime>(app: &AppHandle<R>) -> NotificationService {
+pub(crate) fn service_for<R: Runtime>(app: &AppHandle<R>) -> NotificationService {
     NotificationService::with_platform_permissions(Box::new(TauriNotificationBackend::new(
         app.clone(),
     )))
@@ -187,7 +187,7 @@ fn service_for<R: Runtime>(app: &AppHandle<R>) -> NotificationService {
 /// prompt it supersedes.
 static ORDER_FENCE: OnceLock<NotificationOrderFence> = OnceLock::new();
 
-fn notification_order_fence() -> &'static NotificationOrderFence {
+pub(crate) fn notification_order_fence() -> &'static NotificationOrderFence {
     ORDER_FENCE.get_or_init(NotificationOrderFence::default)
 }
 

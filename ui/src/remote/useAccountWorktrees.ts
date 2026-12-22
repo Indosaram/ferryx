@@ -228,6 +228,10 @@ export interface MachineDiscoveryStatus {
   memberWorkspaceIds?: string[];
 }
 
+/** How often links to the account's computers are checked while the app is on screen. */
+const LINK_CHECK_MS = 60_000;
+const LINK_CHECK_TIMEOUT_MS = 5_000;
+
 /** A computer the relay no longer knows (removed, or a stale name) is offline, never an error. */
 function unknownHostStatus(machine: AccountMachineView): MachineDiscoveryStatus {
   return { machine, status: "offline", error: userFacingError({ code: HOST_UNKNOWN }), errorCode: HOST_UNKNOWN, options: [] };
@@ -264,7 +268,7 @@ export interface UseAccountWorktreesResult {
   retryMachine: (machineId: string) => Promise<void>;
   /**
    * Transfers ownership of a tunnel to the caller: the returned connection is removed
-   * from the discovery pool, so discovery cleanup (closeAllExcept, regeneration, unmount)
+   * from the discovery pool, so discovery cleanup (regeneration, unmount)
    * never closes it. The caller must close it when it is replaced.
    */
   acquireConnection: (machineId: string) => Promise<ActiveMachineConnection | null>;
@@ -273,7 +277,8 @@ export interface UseAccountWorktreesResult {
     machineId: string,
     options?: { readonly force?: boolean },
   ) => Promise<AcquireConnectionOutcome>;
-  closeAllExcept: (machineId: string | null) => void;
+  /** Links every reachable computer that has no open connection; does nothing when all have one. */
+  readonly relink: () => Promise<void>;
   /**
    * The pooled discovery tunnel to a machine without taking ownership, for read-only side
    * requests (the phone's supervisor feed). Null when none is pooled or it has closed.
@@ -344,6 +349,9 @@ export function useAccountWorktrees(
   const [sessionInventories, setSessionInventories] = useState<Record<string, RemoteSessionInventory>>({});
 
   const tunnelsRef = useRef<Map<string, StoredTunnelState>>(new Map());
+  /** The last connection a caller took over per computer: while it is open, that computer is linked. */
+  const handedOutRef = useRef<Map<string, TunnelTransport>>(new Map());
+  const relinkingRef = useRef(false);
   /**
    * Device tokens paired in this account session, keyed by machine id and enrollment
    * epoch. Reused across probes, retries and acquisitions; replaced only on auth failure.
@@ -358,6 +366,8 @@ export function useAccountWorktrees(
   const activeGenerationRef = useRef(0);
   const machinesRef = useRef<AccountMachineView[]>([]);
   machinesRef.current = machines;
+  const machineStatusesRef = useRef(machineStatuses);
+  machineStatusesRef.current = machineStatuses;
   // The caller's callback identity changes with its connection state; keeping it out of
   // the discovery effect deps stops every connection change from restarting discovery.
   const onUnauthorizedRef = useRef(onUnauthorized);
@@ -365,21 +375,13 @@ export function useAccountWorktrees(
   const onPlanLimitRef = useRef(onPlanLimit);
   onPlanLimitRef.current = onPlanLimit;
 
-  const closeAllExcept = useCallback((keepMachineId: string | null) => {
-    tunnelsRef.current.forEach((t, mid) => {
-      if (mid !== keepMachineId) {
-        try {
-          t.close();
-        } catch {}
-      }
-    });
-    if (keepMachineId) {
-      const kept = tunnelsRef.current.get(keepMachineId);
-      tunnelsRef.current.clear();
-      if (kept) tunnelsRef.current.set(keepMachineId, kept);
-    } else {
-      tunnelsRef.current.clear();
+  const closeAll = useCallback(() => {
+    for (const tunnel of tunnelsRef.current.values()) {
+      try {
+        tunnel.close();
+      } catch {}
     }
+    tunnelsRef.current.clear();
   }, []);
 
   const noteSessionsPayload = useCallback((machineId: string, raw: unknown) => {
@@ -468,6 +470,8 @@ export function useAccountWorktrees(
       machine: AccountMachineView,
       attachKey: AttachKeyPair,
       isGenerationAlive: () => boolean,
+      /** A background re-check: a computer that still does not answer keeps the row it had. */
+      quiet = false,
     ) => {
       const isOnline = machine.online !== false;
       if (!isOnline) {
@@ -480,7 +484,7 @@ export function useAccountWorktrees(
         return;
       }
 
-      if (isGenerationAlive()) {
+      if (!quiet && isGenerationAlive()) {
         // A re-probe of a computer that is already up (pull to refresh) keeps its rows usable
         // while the tunnel round trip runs; only a computer that was not ready greys them out.
         setMachineStatuses((prev) => ({
@@ -793,7 +797,7 @@ export function useAccountWorktrees(
             : undefined;
           const limitState = planLimitStateFromError(err);
           if (limitState) onPlanLimitRef.current?.(limitState);
-          setMachineStatuses((prev) => ({
+          if (!quiet) setMachineStatuses((prev) => ({
             ...prev,
             [machine.machineId]: isHostUnknownError(err) ? unknownHostStatus(machine) : {
               ...prev[machine.machineId],
@@ -821,7 +825,7 @@ export function useAccountWorktrees(
       // retryMachine checks only this counter, so disabling discovery must bump it too:
       // otherwise a retry probe started before the suspension can still land its tunnel.
       activeGenerationRef.current += 1;
-      closeAllExcept(null);
+      closeAll();
       setMachines([]);
       setMachineStatuses({});
       setSessionInventories({});
@@ -835,7 +839,7 @@ export function useAccountWorktrees(
     const currentGeneration = activeGenerationRef.current;
     let cancelled = false;
 
-    closeAllExcept(null);
+    closeAll();
     setMachineStatuses({});
     setLoading(true);
     setInitialized(false);
@@ -888,9 +892,65 @@ export function useAccountWorktrees(
     return () => {
       cancelled = true;
       activeGenerationRef.current += 1;
-      closeAllExcept(null);
+      closeAll();
     };
-  }, [accountSessionToken, closeAllExcept, enabled, probeMachine, relayUrl]);
+  }, [accountSessionToken, closeAll, enabled, probeMachine, relayUrl]);
+
+  // Every reachable computer keeps one link, whichever of them is open: the supervisor may run on
+  // any, and the home lists them all. A computer that was off when the list loaded, or whose link
+  // the relay dropped, is linked again here.
+  const relink = useCallback(async () => {
+    if (!enabled || !accountSessionToken || document.hidden || relinkingRef.current) return;
+    const isOpen = (transport: TunnelTransport | undefined) => transport !== undefined && transport.isClosed !== true;
+    const needsLink = (machineId: string) => {
+      const status = machineStatusesRef.current[machineId]?.status;
+      if (status === "offline" || status === "error") return true;
+      return status === "ready" && !isOpen(tunnelsRef.current.get(machineId)?.transport) && !isOpen(handedOutRef.current.get(machineId));
+    };
+    if (!machinesRef.current.some((machine) => needsLink(machine.machineId))) return;
+    relinkingRef.current = true;
+    const generation = activeGenerationRef.current;
+    const isAlive = () => activeGenerationRef.current === generation;
+    try {
+      const listed = await listMachines(relayUrl, accountSessionToken);
+      const attachKey = await getOrCreateAttachKey();
+      if (!attachKey || !isAlive()) return;
+      const reachable = listed.filter((machine) => machine.online !== false && needsLink(machine.machineId));
+      if (reachable.length === 0) return;
+      const byId = new Map(reachable.map((machine) => [machine.machineId, machine]));
+      setMachines((prev) => prev.map((machine) => byId.get(machine.machineId) ?? machine));
+      await Promise.allSettled(reachable.map((machine) => probeMachine(machine, attachKey, isAlive, true)));
+    } catch (err) {
+      console.warn("Could not link the account's computers again", err);
+    } finally {
+      relinkingRef.current = false;
+    }
+  }, [accountSessionToken, enabled, probeMachine, relayUrl]);
+
+  useEffect(() => {
+    if (!enabled || !accountSessionToken) return;
+    // The relay drops a link after about two quiet minutes, so each open one is used once per
+    // tick; a request that fails on the wire closes its transport, and relink replaces it.
+    const tick = async () => {
+      if (document.hidden) return;
+      await Promise.allSettled(
+        [...tunnelsRef.current.values()]
+          .filter((tunnel) => tunnel.transport.isClosed !== true)
+          .map((tunnel) => tunnel.transport.fetchLike("/api/v1/health", {
+            headers: { Authorization: `Bearer ${tunnel.deviceToken}` },
+            timeoutMs: LINK_CHECK_TIMEOUT_MS,
+          })),
+      );
+      await relink();
+    };
+    const onTick = () => void tick();
+    const timer = window.setInterval(onTick, LINK_CHECK_MS);
+    document.addEventListener("visibilitychange", onTick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onTick);
+    };
+  }, [accountSessionToken, enabled, relink]);
 
   const applyParsedInventoryEvent = useCallback((machineId: string, event: InventoryEvent) => {
     if (event.kind !== "inventory") return;
@@ -973,6 +1033,7 @@ export function useAccountWorktrees(
         // The relay drops an idle tunnel; a discovery tunnel it already closed is discarded,
         // not handed out, so the caller gets a fresh one below.
         if (existing.transport.isClosed !== true) {
+          handedOutRef.current.set(machineId, existing.transport);
           return { ok: true, connection: existing };
         }
         try {
@@ -1019,6 +1080,7 @@ export function useAccountWorktrees(
           }
         }
 
+        handedOutRef.current.set(machineId, link.tunnel.transport);
         return {
           ok: true,
           connection: {
@@ -1188,7 +1250,7 @@ export function useAccountWorktrees(
     acknowledgeOutcome,
     acquireConnection,
     acquireConnectionDetailed,
-    closeAllExcept,
+    relink,
     peekConnection,
   };
 }

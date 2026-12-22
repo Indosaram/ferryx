@@ -113,6 +113,7 @@ mod tests {
             is_paired_proxy: None,
             generation: None,
             stream_attachments: None,
+            target_epoch: None,
         };
 
         let cases: Vec<SplitOperationResult<String>> = vec![
@@ -261,6 +262,7 @@ mod tests {
             is_paired_proxy: None,
             generation: None,
             stream_attachments: None,
+            target_epoch: None,
         };
         assert!(legacy_details.is_recoverable_legacy());
         assert!(!legacy_details.matches_incarnation("any-incarnation"));

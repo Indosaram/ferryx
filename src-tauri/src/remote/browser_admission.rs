@@ -123,7 +123,11 @@ impl DriverBroker {
         let mut guard = self.current_lease.lock();
         if let Some(existing) = guard.as_ref() {
             if now < existing.expires_at {
-                if existing.device_id == device_id && existing.subscription_id == subscription_id {
+                if existing.device_id == device_id
+                    && existing.connection_id == connection_id
+                    && existing.subscription_id == subscription_id
+                    && existing.browser_id == browser_id
+                {
                     let renewed = DriverLease {
                         device_id: device_id.to_string(),
                         connection_id: connection_id.to_string(),
@@ -557,11 +561,11 @@ impl AdmissionController {
             },
         );
         let now_capturing = browser_viewers.values().any(|v| !v.paused && !v.stalled);
-        drop(viewers_map);
-        drop(captured);
         if !was_capturing && now_capturing {
             let _ = self.capture_tx.send((browser_id.to_string(), true));
         }
+        drop(viewers_map);
+        drop(captured);
         Ok(())
     }
 
@@ -586,14 +590,15 @@ impl AdmissionController {
                 }
             }
         }
-        drop(viewers_map);
-        drop(captured);
-        self.forget_service_subscription(subscription_id);
         // The last owned viewer leaving halts capture: a producer must never keep
         // running with zero viewers (R4-6).
+        // Send while holding `viewers_map` so capture transitions cannot be reordered.
         if halted {
             let _ = self.capture_tx.send((browser_id.to_string(), false));
         }
+        drop(viewers_map);
+        drop(captured);
+        self.forget_service_subscription(subscription_id);
     }
 
     /// Drops both mapping keys registered for an admission subscription: the admission key and
@@ -642,12 +647,12 @@ impl AdmissionController {
                 }
             }
             let now_capturing = browser_viewers.values().any(|v| !v.paused && !v.stalled);
-            drop(viewers_map);
             if was_capturing != now_capturing {
                 let _ = self
                     .capture_tx
                     .send((browser_id.to_string(), now_capturing));
             }
+            drop(viewers_map);
         }
         if found {
             if self.eligibility_hook.read().is_none() {
@@ -693,12 +698,12 @@ impl AdmissionController {
                 }
             }
             let now_capturing = browser_viewers.values().any(|v| !v.paused && !v.stalled);
-            drop(viewers_map);
             if was_capturing != now_capturing {
                 let _ = self
                     .capture_tx
                     .send((browser_id.to_string(), now_capturing));
             }
+            drop(viewers_map);
         }
         if found {
             if self.eligibility_hook.read().is_none() {
@@ -1198,5 +1203,115 @@ pub mod tests {
             .unwrap_err();
         assert_eq!(err, DriverClaimError::DriverBusy);
         assert_eq!(String::from(err), "BROWSER_DRIVER_BUSY");
+    }
+
+    #[test]
+    fn test_driver_claim_renewal_requires_all_four_identity_fields() {
+        let broker = DriverBroker::new();
+        let now = Instant::now();
+        let initial = broker
+            .claim_driver("dev1", "conn1", "sub1", "b1", now)
+            .expect("initial claim");
+
+        // Same device_id + subscription_id with different connection_id must be rejected.
+        let diff_conn = broker.claim_driver("dev1", "conn2", "sub1", "b1", now);
+        assert_eq!(diff_conn, Err(DriverClaimError::DriverBusy));
+
+        // Same device_id + subscription_id with different browser_id must be rejected.
+        let diff_browser = broker.claim_driver("dev1", "conn1", "sub1", "b2", now);
+        assert_eq!(diff_browser, Err(DriverClaimError::DriverBusy));
+
+        // Original lease identity must remain intact.
+        assert!(broker.is_active_driver("dev1", "conn1", "sub1", "b1", initial.lease_epoch, now));
+
+        // Exact 4-field match renews in place keeping the same lease_epoch.
+        let renewed = broker
+            .claim_driver("dev1", "conn1", "sub1", "b1", now + Duration::from_secs(5))
+            .expect("same-owner renewal");
+        assert_eq!(renewed.lease_epoch, initial.lease_epoch);
+        assert_eq!(renewed.connection_id, "conn1");
+        assert_eq!(renewed.browser_id, "b1");
+    }
+
+    /// Regression test for #72 (TLA+ BrowserAdmissionCapture: NoCaptureWithZeroViewersWhenQuiescent).
+    /// Concurrent subscribe/unsubscribe/pause/stall transitions must serialize `capture_tx.send`
+    /// under `viewers` lock so the receiver observes strictly alternating transitions matching
+    /// the authoritative capture state and never ends with `producerCapturing = true` when idle.
+    #[test]
+    fn test_issue_72_capture_tx_transitions_are_serialized_under_lock() {
+        let ctrl = Arc::new(AdmissionController::new());
+        let mut capture_rx = ctrl.subscribe_capture();
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_rx = Arc::clone(&done);
+        let receiver = std::thread::spawn(move || {
+            let mut last_state = false;
+            let mut transitions = 0usize;
+            loop {
+                match capture_rx.try_recv() {
+                    Ok((browser_id, capturing)) => {
+                        assert_eq!(browser_id, "b1");
+                        assert_ne!(
+                            capturing, last_state,
+                            "capture_tx emitted duplicate/reordered state {capturing} after {last_state}"
+                        );
+                        last_state = capturing;
+                        transitions += 1;
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                        if done_rx.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        panic!("test receiver unexpectedly lagged by {skipped} messages");
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                }
+            }
+            (last_state, transitions)
+        });
+
+        let workers: Vec<_> = (0..2)
+            .map(|idx| {
+                let ctrl = Arc::clone(&ctrl);
+                let sub_id = format!("sub-{idx}");
+                let dev_id = format!("dev-{idx}");
+                let viewer_id = format!("v-{idx}");
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        let _ = ctrl.try_subscribe("b1", &sub_id, &dev_id, &viewer_id);
+                        ctrl.set_viewer_paused("b1", &sub_id, true);
+                        ctrl.set_viewer_paused("b1", &sub_id, false);
+                        ctrl.set_viewer_stalled("b1", &sub_id, true);
+                        ctrl.set_viewer_stalled("b1", &sub_id, false);
+                        ctrl.unsubscribe("b1", &sub_id);
+                    }
+                })
+            })
+            .collect();
+
+        for w in workers {
+            w.join().unwrap();
+        }
+        // Ensure quiescent state with zero viewers.
+        ctrl.unsubscribe("b1", "sub-0");
+        ctrl.unsubscribe("b1", "sub-1");
+        assert!(
+            !ctrl.should_capture("b1"),
+            "should_capture must be false with zero viewers"
+        );
+
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let (last_state, transitions) = receiver.join().unwrap();
+        assert!(
+            transitions >= 2,
+            "expected capture transitions to be observed"
+        );
+        assert!(
+            !last_state,
+            "last observed capture_tx state must be false when quiescent with zero viewers"
+        );
     }
 }

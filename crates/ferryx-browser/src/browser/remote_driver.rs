@@ -589,4 +589,31 @@ mod tests {
         let claim2 = broker.claim("dev2", "conn2", "sub2", "b1", true);
         assert!(claim2.is_ok());
     }
+
+    #[test]
+    fn test_renewal_rejects_mismatched_connection_or_browser() {
+        let broker = RemoteDriverBroker::new();
+        let initial = broker
+            .claim_with_epoch("dev1", "conn1", "sub1", "b1", true, 7)
+            .expect("initial claim");
+
+        broker.claim_history.lock().clear();
+        let diff_conn = broker.claim_with_epoch("dev1", "conn2", "sub1", "b1", true, 7);
+        assert!(matches!(
+            diff_conn,
+            Err(RemoteDriverError::BrowserDriverBusy { .. })
+        ));
+
+        broker.claim_history.lock().clear();
+        let diff_browser = broker.claim_with_epoch("dev1", "conn1", "sub1", "b2", true, 7);
+        assert!(matches!(
+            diff_browser,
+            Err(RemoteDriverError::BrowserDriverBusy { .. })
+        ));
+
+        let current = broker.current_lease().expect("lease remains active");
+        assert_eq!(current.connection_id, initial.connection_id);
+        assert_eq!(current.browser_id, initial.browser_id);
+        assert_eq!(current.lease_epoch, initial.lease_epoch);
+    }
 }

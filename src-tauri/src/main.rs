@@ -48,6 +48,9 @@ fn main() {
         Some(ferryx_lib::cli::run_window::RUN_SUBCOMMAND) => {
             std::process::exit(ferryx_lib::cli::run_window::run_window_cli(&args))
         }
+        Some(ferryx_lib::cli::MCP_SUBCOMMAND) => {
+            std::process::exit(ferryx_lib::cli::run_mcp_cli(&args))
+        }
         _ => {}
     }
     // The remote desktop host used to be its own binary, which meant its own
@@ -226,6 +229,11 @@ fn main() {
                 ferryx_lib::browser::default_browser::queue_inbound_url(url);
                 let _ = raised_limit;
                 ferryx_lib::run();
+                return;
+            }
+            if is_demo_launch(&args) {
+                let _ = raised_limit;
+                ferryx_lib::run_with_options(ferryx_lib::GuiRunOptions { demo: true });
                 return;
             }
             // The app binary only opens a window when launched bare. Anything else is a command

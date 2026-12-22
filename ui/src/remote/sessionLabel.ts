@@ -25,6 +25,12 @@ export type SessionLabelSource = {
 const SHELL_PROMPT_TITLE = /^[^\s@]+@[^\s:]+:/;
 /** A bare path (`~/code/app`, `/srv`, `C:\Users`) names a directory, not what runs there. */
 const PATH_TITLE = /^(?:~|\/|[a-zA-Z]:[\\/])/;
+/** maho code opens every title with its own name, which the row's icon already says. */
+const AGENT_TITLE_PREFIX = /^maho code - (?=\S)/i;
+/** A program with nothing but flags (`agy --verbose`) is how it was started, not what it is doing. */
+const FLAGS_ONLY_COMMAND = /^[\w./-]+(?:\s+--?[\w-]+(?:=\S+)?)+$/;
+/** Ferryx's own wrapper around a command (terminal/shell.rs) is plumbing, not a program. */
+const RETURN_SHELL_WRAPPER = /^\S*sh shell="\$1";/;
 
 function basename(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? "";
@@ -33,8 +39,8 @@ function basename(path: string): string {
 /** The session's own title, or null when it only repeats what the row already shows. */
 function explicitTitle(source: SessionLabelSource, contextLabel: string | null | undefined): string | null {
   const raw = normalizeTerminalTitle(source.title ?? "");
-  if (!raw || SHELL_PROMPT_TITLE.test(raw) || PATH_TITLE.test(raw)) return null;
-  const title = stripLeadingActivityGlyphs(raw);
+  if (!raw || SHELL_PROMPT_TITLE.test(raw) || PATH_TITLE.test(raw) || FLAGS_ONLY_COMMAND.test(raw)) return null;
+  const title = stripLeadingActivityGlyphs(raw).replace(AGENT_TITLE_PREFIX, "");
   if (!title || title === "Terminal" || isBareAgentTitle(title)) return null;
   const same = (other: string | null | undefined) => Boolean(other) && title.toLowerCase() === (other ?? "").trim().toLowerCase();
   if (same(source.worktreeLabel) || same(contextLabel) || same(source.agentType)) return null;
@@ -45,7 +51,7 @@ function explicitTitle(source: SessionLabelSource, contextLabel: string | null |
 function foregroundLabel(source: SessionLabelSource, contextLabel: string | null | undefined): string | null {
   const foreground = source.foreground;
   const name = foreground?.name.trim();
-  if (!foreground || !name) return null;
+  if (!foreground || !name || RETURN_SHELL_WRAPPER.test(name)) return null;
   if (!foreground.shell) return name;
   // A host sends a pane's cwd relative to its worktree (`.` is the worktree itself).
   const cwd = source.cwd?.trim() ?? "";
@@ -55,15 +61,16 @@ function foregroundLabel(source: SessionLabelSource, contextLabel: string | null
 
 /**
  * A session's name: its own title when it says something, else the agent conversation's first
- * prompt, else the program in its foreground (a shell at its prompt by its folder), else the
- * agent's name, else "Terminal". `contextLabel` is the worktree the list is shown under.
+ * prompt, else the agent's name, else the program in its foreground (a shell at its prompt by
+ * its folder), else "Terminal". `contextLabel` is the worktree the list is shown under.
  */
 export function sessionLabel(source: SessionLabelSource, contextLabel?: string | null): string {
   return (
     explicitTitle(source, contextLabel) ??
     (source.threadTitle?.trim() || null) ??
-    foregroundLabel(source, contextLabel) ??
+    // In an agent's pane the foreground is only a program the agent is running.
     agentDisplayNameForType(source.agentType ?? undefined) ??
+    foregroundLabel(source, contextLabel) ??
     "Terminal"
   );
 }
