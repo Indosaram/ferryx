@@ -2,7 +2,8 @@
 // A two-machine microphone testbed on one Linux box, for rd-mic-loopback.mjs.
 //
 //   bun scripts/qa/rd-mic-testbed.mjs --ferryx <bin> --cli <bin> --out <dir>
-//     [--relay-bin <ferryx-relay>]   pair through a local relay instead of the LAN gateway
+//     --relay-bin <ferryx-relay>     paired hosts are reached through a relay; a local one is run
+//     [--relay-only]                 keep media on the relay (no direct UDP path)
 //     [--grant off]                  leave the owner's microphone grant off
 //     [--impair]                     run the harness's netem pass on the viewer's veth
 //
@@ -32,6 +33,7 @@ const { values: args } = parseArgs({
     out: { type: "string" },
     "relay-bin": { type: "string" },
     grant: { type: "string", default: "on" },
+    "relay-only": { type: "boolean", default: false },
     impair: { type: "boolean", default: false },
     forward: { type: "string" },
   },
@@ -51,7 +53,7 @@ if (args.forward) {
 }
 
 async function main() {
-  if (!args.ferryx || !args.cli || !args.out) {
+  if (!args.ferryx || !args.cli || !args.out || !args["relay-bin"]) {
     console.error("usage: rd-mic-testbed.mjs --ferryx <bin> --cli <bin> --out <dir> [--relay-bin <bin>] [--grant off] [--impair]");
     return 64;
   }
@@ -196,17 +198,25 @@ async function main() {
     const relayOrigin = `http://127.0.0.1:${port}`;
     console.log(`pairing against ${relayOrigin} (viewer loopback, forwarded to ${HOST_IP}:${port})`);
     const viewerRpc = await daemon(viewerEnv);
-    const paired = await viewerRpc({
-      type: "pairedHostPair",
-      request: { relayOrigin, pin: code.code, displayLabel: "rd-mic-testbed" },
-    });
+    let paired;
+    try {
+      paired = await viewerRpc({
+        type: "pairedHostPair",
+        request: { relayOrigin, pin: code.code, displayLabel: "rd-mic-testbed" },
+      });
+    } catch (error) {
+      // What the paired client's route shape answers, without any credential.
+      const probe = `${relayOrigin}/host/probe/api/v1/capabilities`;
+      await sudo("ip", "netns", "exec", viewerNs, "curl", "-sS", "-m", "10", "-w", "\nprobe status=%{http_code}\n", "-r", "0-199", probe);
+      throw error;
+    }
     const hostId = paired.host.hostId;
-    console.log(`paired ${args["relay-bin"] ? "through the relay" : "on the LAN gateway"}`);
+    console.log(`paired through the relay; media ${args["relay-only"] ? "relayed" : "may go direct"}`);
 
     const json = path.join(out, "harness.json");
     const harness = spawn(
       "sudo",
-      inNs(viewerNs, { ...viewerEnv, ...(args["relay-bin"] ? { FERRYX_RD_DIRECT_PATH: "0" } : {}), TMPDIR: root }, [
+      inNs(viewerNs, { ...viewerEnv, ...(args["relay-only"] ? { FERRYX_RD_DIRECT_PATH: "0" } : {}), TMPDIR: root }, [
         process.execPath, path.join(import.meta.dir, "rd-mic-loopback.mjs"),
         "--host", hostId, "--json", json, "--ferryx", args.ferryx, "--cli", args.cli, "--same-graph",
         ...(args.impair ? ["--netem-dev", `rdmv${id}`] : []),
