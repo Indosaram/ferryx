@@ -1,10 +1,10 @@
 use super::*;
 use crate::hub_runtime::holder_link::tests::{FakeAccount, FakeHosts};
-use crate::remote::relay_client::LeaseCallError;
 use crate::remote::protocol::{
     SupervisorBotAck, SupervisorBotEntry, SupervisorBotHolder, SupervisorBotOutcome,
     SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest,
 };
+use crate::remote::relay_client::LeaseCallError;
 use serde_json::json;
 use std::sync::Mutex;
 use tokio::sync::watch;
