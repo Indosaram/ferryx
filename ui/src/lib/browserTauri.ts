@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { BROWSER_PAGE_FOCUSED_EVENT, notePageFocused } from "./browserPageFocus";
 import { currentWindowLabel } from "./windowIdentity";
 import { loadBrowserSettings, resolveSupportedBrowserProfileId, setChromiumEngineAvailable, type BrowserSettingsState } from "./browserSettings";
 import { openClearingLayoutFailure } from "../state/browserSessionFailures";
@@ -18,7 +19,6 @@ export const BROWSER_OPEN_REQUESTED_EVENT = "browser_open_requested";
 export const BROWSER_DOWNLOAD_REQUESTED_EVENT = "browser_download_requested";
 export const BROWSER_DOWNLOAD_UPDATED_EVENT = "browser_download_updated";
 export const BROWSER_SHORTCUT_REQUESTED_EVENT = "browser_shortcut_requested";
-export const BROWSER_PAGE_FOCUSED_EVENT = "browser_page_focused";
 export const BROWSER_ELEMENT_PICKED_EVENT = "browser_element_picked";
 export const BROWSER_LINK_CLICKED_EVENT = "browser_link_clicked";
 export const BROWSER_SHORTCUT_EVENT = "ferryx:browser-shortcut";
@@ -338,11 +338,14 @@ export async function resolveCreateRequest<T extends CreateBrowserRequest>(reque
 
 export async function createBrowser(request: CreateBrowserRequest): Promise<BrowserState> {
   // Tracked from the first await, so a close arriving while the profile resolves waits for it.
-  return trackCreate(request.browserId, async () => {
+  const created = await trackCreate(request.browserId, async () => {
     return invoke<BrowserState>("cmd_browser_create", {
       request: await resolveCreateRequest(request),
     });
   });
+  // The host focuses a page it creates shown and does not report that as a user focus.
+  if (request.browserId && request.visible !== false) notePageFocused(request.browserId);
+  return created;
 }
 
 export async function ensureBrowser(request: CreateBrowserRequest & { browserId: string }): Promise<BrowserState> {
@@ -655,7 +658,8 @@ export function onBrowserEngineCrashed(
 }
 
 export async function focusBrowser(browserId: string, options: { address?: boolean } = {}): Promise<void> {
-  return invoke<void>("cmd_browser_focus", { browserId, address: options.address ?? false });
+  await invoke<void>("cmd_browser_focus", { browserId, address: options.address ?? false });
+  notePageFocused(browserId);
 }
 
 /**

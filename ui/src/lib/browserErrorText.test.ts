@@ -46,6 +46,8 @@ describe("browserErrorText", () => {
       expect(serialized).toContain("ERR_NAME_NOT_RESOLVED");
       expect(serialized).not.toContain("secret.example");
       expect(serialized).not.toContain("token=1");
+      logBrowserError("navigate", new Error("could not load https://secret.example/token=1"), { privateTab: true });
+      expect(JSON.stringify(warn.mock.calls[1])).not.toContain("secret.example");
     } finally {
       warn.mockRestore();
     }

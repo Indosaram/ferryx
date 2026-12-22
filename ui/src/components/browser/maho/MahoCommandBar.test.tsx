@@ -314,6 +314,16 @@ describe("MahoCommandBar", () => {
     expect(onNavigate).not.toHaveBeenCalled();
   });
 
+  it("runs a command matched by a later word of its title on Enter", () => {
+    const run = vi.fn();
+    render(<MahoCommandBar open commands={[{ id: "devtools", title: "Developer Tools", run }]}
+      onClose={vi.fn()} onNavigate={vi.fn()} onSelectOpenTab={vi.fn()} />);
+    const field = screen.getByRole("combobox");
+    fireEvent.change(field, { target: { value: ">tools" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("routes domain queries and supports Tab entry and Escape exit from site search", () => {
     const { onNavigate, onClose } = renderBar();
     const field = screen.getByRole("combobox");

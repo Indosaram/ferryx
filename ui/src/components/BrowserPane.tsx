@@ -6,6 +6,8 @@ import { isMacHost } from "../lib/platform";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { save } from "@tauri-apps/plugin-dialog";
 import { ArrowLeft, ArrowRight, BookOpen, ChevronDown, ChevronUp, CircleAlert, Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import { BROWSER_PAGE_FOCUSED_EVENT, lastFocusedPageId, notePageFocused } from "../lib/browserPageFocus";
+import { currentWindowLabel } from "../lib/windowIdentity";
 import { BrowserOffscreenInput } from "./browser/BrowserOffscreenInput";
 import { BrowserReaderView } from "./browser/BrowserReaderView";
 import { setBrowserReaderOpen, toggleBrowserReader, useBrowserReaderOpen } from "../lib/browserReader";
@@ -388,13 +390,35 @@ export function BrowserPane({
     wasMaskedByOverlayRef.current = maskedByOverlay;
     if (!previouslyMasked && maskedByOverlay) {
       pageHeldFocusWhenMaskedRef.current =
-        hadShownNativeSurfaceRef.current && ownsSurface && pageFocusUnobstructedRef.current;
+        hadShownNativeSurfaceRef.current &&
+        ownsSurface &&
+        pageFocusUnobstructedRef.current &&
+        lastFocusedPageId() === tab.browserId;
       appTookFocusSinceMaskRef.current = false;
     } else if (!visible || !ownsSurface || pageFailed || readerOpen || libraryView !== null) {
       pageHeldFocusWhenMaskedRef.current = false;
       appTookFocusSinceMaskRef.current = false;
     }
-  }, [libraryView, maskedByOverlay, ownsSurface, pageFailed, readerOpen, visible]);
+  }, [libraryView, maskedByOverlay, ownsSurface, pageFailed, readerOpen, tab.browserId, visible]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    void listen<{ browserId: string }>(BROWSER_PAGE_FOCUSED_EVENT, (event) => notePageFocused(event.payload.browserId), {
+      target: currentWindowLabel(),
+    })
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch((error: unknown) => {
+        if (!disposed) failPaneAction("Page focus updates", error);
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [failPaneAction]);
 
   useEffect(() => {
     if (!visible || !ownsSurface || pageFailed || readerOpen || libraryView !== null) return;
@@ -1025,6 +1049,7 @@ export function BrowserPane({
           if (
             pageHeldFocusWhenMaskedRef.current &&
             !appTookFocusSinceMaskRef.current &&
+            lastFocusedPageId() === tab.browserId &&
             didPageHoldFocus(containerRef.current)
           ) {
             pageHeldFocusWhenMaskedRef.current = false;

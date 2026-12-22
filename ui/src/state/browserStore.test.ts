@@ -676,5 +676,16 @@ describe("browserStore", () => {
       expect(selectSplitSecondaryId(store.getState())).toBeNull();
       expect(selectFocusedBrowserId(store.getState())).toBe("b");
     });
+
+    it("leaves the main canvas alone when the mini page takes focus", () => {
+      store.upsertTab({ browserId: "main", url: "https://main.test" });
+      store.upsertTab({ browserId: "mini", url: "https://mini.test" });
+      store.touch("main");
+      store.setMini("mini");
+
+      expect(store.focusSplitPane("mini").ok).toBe(true);
+      expect(store.getState().activeBrowserIdBySpace[DEFAULT_SPACE_ID]).toBe("main");
+      expect(store.getState().miniBrowserId).toBe("mini");
+    });
   });
 });

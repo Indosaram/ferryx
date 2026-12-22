@@ -3494,7 +3494,7 @@ mod trusted_dispatch_tests {
         note_user_page_focused(app.handle(), &manager, Some("ws-second"), "pane-b");
         assert!(second_focuses.try_recv().is_err());
 
-        manager.begin_programmatic_page_focus(Some("ws-second"), "pane-a", true);
+        manager.begin_programmatic_page_focus(Some("ws-second"), "pane-a", false);
         note_user_page_focused(app.handle(), &manager, Some("ws-second"), "pane-a");
         assert!(second_focuses.try_recv().is_err());
     }

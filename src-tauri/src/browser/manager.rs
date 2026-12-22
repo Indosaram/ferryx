@@ -1820,6 +1820,9 @@ impl BrowserManager {
             .or_default();
         entry.suppressed_until.retain(|_, deadline| *deadline > now);
         if entry.suppressed_until.contains_key(browser_id) {
+            // Focus did move, only not by the user: a click back into the page focused before
+            // must count as a change (a Chromium tab never reports losing focus).
+            entry.focused_page = Some(browser_id.to_string());
             return false;
         }
         if entry.focused_page.as_deref() == Some(browser_id) {
@@ -3456,6 +3459,29 @@ mod tests {
             Some("ws-2"),
             "page-a",
             start + Duration::from_millis(100)
+        ));
+        // The echo of a page shown without taking the record is dropped, a click back into the
+        // earlier page still counts, and the shown page reports again once its window is over.
+        manager.begin_programmatic_page_focus_at(
+            Some("main"),
+            "page-c",
+            start + Duration::from_millis(340),
+            false,
+        );
+        assert!(!manager.record_user_page_focus_at(
+            Some("main"),
+            "page-c",
+            start + Duration::from_millis(200)
+        ));
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(210)
+        ));
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-c",
+            start + Duration::from_millis(350)
         ));
         // Removing the session clears its focus record in main.
         manager.remove_session("page-a");

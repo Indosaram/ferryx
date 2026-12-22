@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserTab } from "../lib/types";
 import { resetNativeTerminalVisibilityForTests } from "../lib/nativeTerminalVisibility";
+import { notePageFocused } from "../lib/browserPageFocus";
 import { browserStore, createDefaultBrowserState } from "../state/browserStore";
 import { BrowserPane } from "./BrowserPane";
 
@@ -90,6 +91,7 @@ function appendToast(overlayRects: WeakMap<Element, DOMRect>, rect: DOMRect): HT
 
 describe("BrowserPane masked still frame fallback", () => {
   beforeEach(() => {
+    notePageFocused(null);
     browserStore.setState(() => createDefaultBrowserState());
     // Cleared after the store reset, which persists: the private-tab test expects empty storage.
     window.localStorage.clear();
@@ -300,8 +302,18 @@ describe("BrowserPane masked still frame fallback", () => {
     );
     await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenCalledWith(tab.browserId, true));
 
+    // The user types in the other page of a split: this pane must not pull focus over.
+    notePageFocused("another-page");
+    const otherToast = appendToast(overlayRects, makeRect(600, 500, 180, 80));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, false));
+    otherToast.remove();
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, true));
+    await waitFor(() => expect(screen.queryByTestId("browser-mask-frame")).not.toBeInTheDocument());
+    expect(browserMocks.focusBrowser).not.toHaveBeenCalled();
+
+    notePageFocused(tab.browserId);
     const toast = appendToast(overlayRects, makeRect(600, 500, 180, 80));
-    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenCalledWith(tab.browserId, false));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, false));
     toast.remove();
     await waitFor(() => expect(browserMocks.focusBrowser).toHaveBeenCalledWith(tab.browserId));
 

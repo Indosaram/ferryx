@@ -1137,6 +1137,8 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
         }
         return success(tab);
       }
+      // The mini page has its own card; touching it would open the same page in the main canvas.
+      if (browserId === prev.miniBrowserId) return success(tab);
       return actions.touch(browserId);
     },
 

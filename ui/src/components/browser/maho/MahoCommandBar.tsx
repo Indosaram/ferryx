@@ -402,12 +402,8 @@ function defaultSelectedId(
   trimmed: string,
 ): string | null {
   if (results.length === 0) return null;
-  if (askMode || activeSite) return results[0].id;
-  if (commandsMode) {
-    const filter = trimmed.replace(/^>\s*/, "").trim();
-    if (!filter) return results[0].id;
-    return results.find((row) => row.strong)?.id ?? null;
-  }
+  // Nothing here competes with a typed address or search, so the best row is what Enter runs.
+  if (askMode || activeSite || commandsMode) return results[0].id;
   if (mode === "all-tabs") return results[0].id;
   if (mode === "new-tab") {
     if (!trimmed) return null;

@@ -118,7 +118,8 @@ export function isRawBrowserErrorCode(code: string): boolean {
 export function logBrowserError(context: string, error: unknown, options: { privateTab?: boolean } = {}): void {
   const code = extractBrowserErrorCode(error);
   if (options.privateTab) {
-    console.warn(`[browser] ${context} failed (${code})`);
+    // An error without a code yields its message here, which can name the page.
+    console.warn(`[browser] ${context} failed (${isRawBrowserErrorCode(code) ? code : "UNKNOWN_ERROR"})`);
     return;
   }
   console.warn(`[browser] ${context} failed (${code})`, error);
