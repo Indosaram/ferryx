@@ -470,6 +470,21 @@ async fn known_holder(
     }
 }
 
+/// Checks on the relay that the account still has `bot` (see [`known_holder`]), with the status a
+/// device route answers.
+pub(crate) async fn confirm_exists(
+    state: &Arc<RemoteGatewayState>,
+    bot: &SupervisorId,
+) -> Result<(), RequestFailure> {
+    known_holder(state, bot)
+        .await
+        .map(|_| ())
+        .map_err(|mut failure| {
+            failure.status = http_status(&failure);
+            failure
+        })
+}
+
 /// One registry request over the live relay control session. A refusal keeps the relay's code; a
 /// change whose answer was lost is `OPERATION_OUTCOME_UNKNOWN`.
 async fn registry(

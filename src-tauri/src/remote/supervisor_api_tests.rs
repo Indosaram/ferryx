@@ -2415,3 +2415,107 @@ async fn a_machine_of_the_account_may_ask_only_for_a_bot_move() {
     }
     gateway.stop().await;
 }
+
+/// The machine that takes a bot after an `unhost` or a switch needs the final checkpoint this
+/// machine kept, so the checkpoint route alone still serves a bot that is not hosted here: only
+/// to a machine of the account that names it, only that bot's archive, and only while the account
+/// has the bot.
+#[tokio::test]
+async fn a_kept_checkpoint_is_served_only_to_a_machine_of_the_account_that_names_the_bot() {
+    use crate::hub_runtime::bots::{set_test_env, TestEnv, TestRegistry};
+    use crate::hub_runtime::HostedBot;
+    use crate::supervisor_checkpoint as cp;
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id: &str| ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap();
+    let previous = crate::hub_runtime::set_hosted_state_for_test(Some(HostedBot::Unhosted));
+    let home = tempfile::tempdir().unwrap();
+    let relay = TestRegistry::new(&[("default", None), ("work", None), ("ops", None)]);
+    set_test_env(Some(TestEnv {
+        home: home.path().to_owned(),
+        relay: Some(relay.clone()),
+        open: Arc::new(|_| Box::pin(async { panic!("no hub runs in this fixture") })),
+    }));
+    let gateway = Gateway::start().await;
+    let peer = gateway.machine_peer_token("mach-b");
+    let outsider = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
+    crate::remote::auth::TEST_REMOTE_DIR.with(|dir| {
+        *dir.borrow_mut() = Some(home.path().to_owned());
+    });
+    // `gone` was deleted from the account; its store is still on this machine's disk.
+    for id in ["work", "ops", "gone"] {
+        let bytes = format!("the state of {id}").into_bytes();
+        cp::CheckpointStore::new(cp::checkpoint_dir_for(&bot(id)).unwrap())
+            .save(&cp::checkpoint_id_of(&bytes), &bytes, 1, false)
+            .unwrap();
+    }
+    let read = |query: &'static str, token: &str| {
+        let request = client()
+            .get(format!(
+                "http://{}/api/v1/supervisor/checkpoint{query}",
+                gateway.addr
+            ))
+            .bearer_auth(token);
+        async move {
+            let response = request.send().await.expect("response");
+            let status = response.status().as_u16();
+            let id = response
+                .headers()
+                .get(cp::CHECKPOINT_ID_HEADER)
+                .map(|id| id.to_str().unwrap().to_owned());
+            (status, id, response.bytes().await.unwrap().to_vec())
+        }
+    };
+    let code = |body: &[u8]| {
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+        body["error"]["code"].as_str().unwrap().to_owned()
+    };
+
+    for hosted in [HostedBot::Unhosted, HostedBot::Bot(bot("ops"))] {
+        crate::hub_runtime::set_hosted_state_for_test(Some(hosted));
+        let (status, id, body) = read("?supervisorId=work", &peer).await;
+        assert_eq!((status, body.as_slice()), (200, &b"the state of work"[..]));
+        assert_eq!(id, Some(cp::checkpoint_id_of(b"the state of work")));
+
+        // A device the account did not vouch for: a phone, or a machine of another account.
+        let (status, id, body) = read("?supervisorId=work", &outsider).await;
+        assert_eq!((status, id), (409, None));
+        assert_eq!(code(&body), crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
+
+        for (query, status, refusal) in [
+            ("?supervisorId=gone", 404, "SUPERVISOR_UNKNOWN"),
+            ("?supervisorId=never", 404, "SUPERVISOR_UNKNOWN"),
+            ("?supervisorId=..%2Fwork", 400, "SUPERVISOR_ID_INVALID"),
+            ("?supervisorId=Work", 400, "SUPERVISOR_ID_INVALID"),
+            ("?supervisorId=", 400, "SUPERVISOR_ID_INVALID"),
+        ] {
+            let (answered, id, body) = read(query, &peer).await;
+            assert_eq!((answered, id), (status, None), "{query}");
+            assert_eq!(code(&body), refusal, "{query}");
+        }
+
+        // Every other read of that bot stays with the machine that hosts it (D18).
+        let (status, _, body) = gateway
+            .post_to(PEER_READ, &peer, r#"{"view":"snapshot","supervisorId":"work"}"#)
+            .await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(
+            body["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+        );
+    }
+
+    // A request that names no bot is about the hosted one.
+    let (status, _, body) = read("", &peer).await;
+    assert_eq!((status, body.as_slice()), (200, &b"the state of ops"[..]));
+
+    // Without the relay nobody can tell whether the account still has the bot.
+    relay.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, id, body) = read("?supervisorId=work", &peer).await;
+    assert_eq!((status, id), (503, None));
+    assert_eq!(code(&body), "SUPERVISOR_RELAY_UNREACHABLE");
+
+    crate::remote::auth::TEST_REMOTE_DIR.with(|dir| *dir.borrow_mut() = None);
+    set_test_env(None);
+    crate::hub_runtime::set_hosted_state_for_test(previous);
+    gateway.stop().await;
+}

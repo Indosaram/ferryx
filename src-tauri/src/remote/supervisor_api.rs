@@ -1301,48 +1301,73 @@ pub(crate) async fn http_checkpoint(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Response {
-    if let Err(response) =
-        agent_control_service::http_machine_peer_async(&state, &headers, true).await
+    let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await
     {
-        return *response;
-    }
+        Ok(device) => device,
+        Err(response) => return *response,
+    };
     let Ok(axum::extract::Query(query)) = query else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the query must be [supervisorId]",
         );
     };
-    if let Err(response) = require_hosted_bot_http(
+    checkpoint_answer(
         &state,
+        &device,
         query.supervisor_id.as_deref(),
-        crate::hub_runtime::AbsentBot::Hosted,
+        &crate::hub_runtime::hosted_state(),
+        crate::supervisor_checkpoint::checkpoint_dir_for,
     )
     .await
-    {
-        return response;
-    }
-    // The bot admitted above, not a second read of the hosted one.
-    let Some(dir) = crate::hub_runtime::admitted_bot()
-        .map_or_else(crate::supervisor_checkpoint::checkpoint_dir, |bot| {
-            crate::supervisor_checkpoint::checkpoint_dir_for(&bot)
-        })
-    else {
-        return machine_error_with_details(
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "no supervisor checkpoint",
-            serde_json::Map::new(),
-        );
+}
+
+/// Answers `device` the newest checkpoint of the bot `raw` names (the hosted one when absent),
+/// from that bot's own store (`dir_of`) and never another's.
+///
+/// This is the one supervisor read that outlives hosting: after an `unhost` or a switch, the
+/// machine that takes the bot next needs the final checkpoint the relay recorded, and only this
+/// machine has it. So a bot this machine no longer hosts is served too, to a machine the account
+/// vouched for that names it, while the account still has that bot.
+pub(crate) async fn checkpoint_answer(
+    state: &Arc<RemoteGatewayState>,
+    device: &crate::remote::auth::DeviceInfo,
+    raw: Option<&str>,
+    hosted: &crate::hub_runtime::HostedBot,
+    dir_of: impl Fn(&ferryx_hub::supervisor_home::SupervisorId) -> Option<std::path::PathBuf>,
+) -> Response {
+    let admitted = crate::hub_runtime::require_hosted_bot_against(
+        hosted,
+        raw,
+        crate::hub_runtime::AbsentBot::Hosted,
+    );
+    let bot = match (admitted, raw) {
+        (Ok(bot), _) => bot,
+        (Err(failure), Some(raw))
+            if failure.code == crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+                && device.account_machine_id.is_some() =>
+        {
+            let Ok(bot) = ferryx_hub::supervisor_home::SupervisorId::parse(raw) else {
+                return service_refusal(&failure);
+            };
+            if let Err(failure) = crate::hub_runtime::bots::confirm_exists(state, &bot).await {
+                return service_refusal(&failure);
+            }
+            bot
+        }
+        (Err(failure), _) => return service_refusal(&failure),
     };
-    let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
-    let read = tokio::task::spawn_blocking(move || {
-        let newest = store.newest()?;
-        let bytes = std::fs::read(store.path_of(&newest.id)).ok()?;
-        Some((newest.id, bytes))
-    })
-    .await
-    .ok()
-    .flatten();
+    let read = match dir_of(&bot).map(crate::supervisor_checkpoint::CheckpointStore::new) {
+        Some(store) => tokio::task::spawn_blocking(move || {
+            let newest = store.newest()?;
+            let bytes = std::fs::read(store.path_of(&newest.id)).ok()?;
+            Some((newest.id, bytes))
+        })
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
     match read {
         Some((id, bytes)) => (
             StatusCode::OK,

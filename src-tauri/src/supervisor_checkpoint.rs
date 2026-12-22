@@ -286,11 +286,14 @@ pub enum PromotionBlock {
     /// The lease records a checkpoint and this machine has none.
     CheckpointMissing {
         expected: Option<String>,
+        /// The machine the lease names, which has that checkpoint.
+        holder: Option<String>,
     },
     /// This machine's newest checkpoint is not the one the lease records.
     CheckpointStale {
         have: String,
         expected: Option<String>,
+        holder: Option<String>,
     },
     /// The holder's lease is still live (or in grace).
     HolderLive {
@@ -320,15 +323,21 @@ impl std::fmt::Display for PromotionBlock {
             Self::HubStopped => {
                 f.write_str("the hub is stopped on this machine, so it does not take over")
             }
-            Self::CheckpointMissing { expected } => write!(
+            Self::CheckpointMissing { expected, holder } => write!(
                 f,
-                "this machine has no checkpoint; the lease records {}",
-                expected.clone().unwrap_or_else(none)
+                "this machine has no checkpoint; the lease records {}. {}",
+                expected.clone().unwrap_or_else(none),
+                fetch_advice(holder.as_deref())
             ),
-            Self::CheckpointStale { have, expected } => write!(
+            Self::CheckpointStale {
+                have,
+                expected,
+                holder,
+            } => write!(
                 f,
-                "this machine's checkpoint {have} is stale; the lease records {}",
-                expected.clone().unwrap_or_else(none)
+                "this machine's checkpoint {have} is stale; the lease records {}. {}",
+                expected.clone().unwrap_or_else(none),
+                fetch_advice(holder.as_deref())
             ),
             Self::HolderLive { holder } => {
                 write!(
@@ -342,6 +351,16 @@ impl std::fmt::Display for PromotionBlock {
     }
 }
 
+/// What to do when the bot's recorded state could not be fetched from `holder`.
+fn fetch_advice(holder: Option<&str>) -> String {
+    let holder = holder.unwrap_or("the machine that ran it last");
+    format!(
+        "The newest state is on {holder}, which has not handed it over: start Ferryx there and \
+         connect it to the account, and this machine takes over by itself. If that machine is \
+         gone, `ferryx hub move-here --force` here takes over without its last changes"
+    )
+}
+
 /// The block reason for the given inputs; `None` when nothing blocks a promotion.
 pub fn block_reason_for(
     hub_stopped: bool,
@@ -353,20 +372,20 @@ pub fn block_reason_for(
     }
     let refusal = refusal?;
     let expected = refusal.expected_checkpoint.clone();
+    let holder = refusal
+        .holder_label
+        .clone()
+        .or_else(|| refusal.holder_machine_id.clone());
     Some(match refusal.code.as_str() {
         LEASE_CHECKPOINT_MISMATCH => match local {
-            None => PromotionBlock::CheckpointMissing { expected },
+            None => PromotionBlock::CheckpointMissing { expected, holder },
             Some(have) => PromotionBlock::CheckpointStale {
                 have: have.to_owned(),
                 expected,
+                holder,
             },
         },
-        "LEASE_HELD" => PromotionBlock::HolderLive {
-            holder: refusal
-                .holder_label
-                .clone()
-                .or_else(|| refusal.holder_machine_id.clone()),
-        },
+        "LEASE_HELD" => PromotionBlock::HolderLive { holder },
         code => PromotionBlock::Refused {
             code: code.to_owned(),
         },

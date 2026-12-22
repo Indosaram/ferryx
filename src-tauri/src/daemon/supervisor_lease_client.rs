@@ -1638,6 +1638,17 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 if !allowed {
                     continue;
                 }
+            } else if matches!(action, Action::SendAcquire { force: false })
+                && !explicit
+                && matches!(self.state.role(), Role::Standby { .. })
+                && self.checkpoints.local().is_some_and(|local| local.pulled)
+            {
+                // The first acquire of a standby that knows no holder may be granted at once
+                // against a checkpoint pulled earlier, which the hub then imports. Only the
+                // lease's row says whether that is a released holder's final state or a lapsed
+                // one's last report, so it is read first; the acquire goes out either way.
+                let (_, follow) = self.auto_acquire_allowed().await;
+                queue.extend(follow);
             }
             // `renew` selects the ack event: RenewAck for a renew, AcquireAck for an acquire;
             // `reported` is the checkpoint id a renew carries.
@@ -1739,6 +1750,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             sends += 1;
             let sent_at = (self.clock)();
             let was_holder = matches!(self.state.role(), Role::Holder { fence } if fence > 0);
+            let mut pulled = false;
             match self.call(request).await {
                 Ok(ack) => {
                     self.state.note_ack(&ack);
@@ -1753,8 +1765,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         }
                     } else if let Some(refusal) = crate::supervisor_checkpoint::refusal_of(&ack) {
                         self.checkpoints.note_refusal(Some(refusal));
-                        // The next acquire at the cadence presents the pulled checkpoint.
-                        self.sync_recorded(&ack).await;
+                        pulled = self.sync_recorded(&ack).await;
                     } else if matches!(
                         ack.outcome,
                         SupervisorLeaseOutcome::Granted | SupervisorLeaseOutcome::Renewed
@@ -1772,6 +1783,11 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         Event::AcquireAck { sent_at, ack }
                     };
                     queue.extend(self.state.handle(event));
+                    if pulled && !explicit && matches!(self.state.role(), Role::Standby { .. }) {
+                        // Asked again now, not at the next cadence: a person who just hosted
+                        // the bot is waiting for its hub.
+                        queue.push_back(Action::SendAcquire { force: false });
+                    }
                 }
                 // No ack: the machine retries at its cadence and the deadline rules apply.
                 Err(error) => tracing::debug!("supervisor lease request failed: {error}"),
