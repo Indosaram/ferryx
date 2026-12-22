@@ -548,8 +548,7 @@ mod tests {
         order.focus("ws-a", true);
         drain(&mut order, &mut dock);
 
-        // When: the leader closes, the app going to the background first
-        order.focus("ws-a", false);
+        // When: the leader closes while focused
         order.close("ws-a");
         drain(&mut order, &mut dock);
 
