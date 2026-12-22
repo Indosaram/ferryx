@@ -419,6 +419,11 @@ export function useNativeSurfaceOwnerVisible(): boolean {
   return useContext(NativeTerminalVisibilityContext).visible;
 }
 
+/** Whether the enclosing owner covers its panes itself, for as long as a drag moves or targets them. */
+export function useNativeSurfaceOwnerOccluded(): boolean {
+  return useContext(NativeTerminalVisibilityContext).occluded;
+}
+
 /**
  * Whether a native surface drawn above the app webview (a browser child webview) may stay on
  * screen at `target`'s box: its owner shows it and no occluding overlay overlaps that box.

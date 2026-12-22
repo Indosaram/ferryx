@@ -52,7 +52,7 @@ import {
   type BrowserViewportHandle,
   type BrowserViewportOperation,
 } from "../lib/browserViewportCoordinator";
-import { useNativeSurfaceOwnerVisible, useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
+import { useNativeSurfaceOwnerOccluded, useNativeSurfaceOwnerVisible, useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
 import { BrowserToolbar } from "./BrowserToolbar";
 import { BrowserEngineChromeTools } from "./browser/BrowserEngineChromeTools";
 import { BrowserBookmarkBar } from "./BrowserBookmarkBar";
@@ -344,6 +344,7 @@ export function BrowserPane({
   // waiting for a still frame, and a focus it held is not given back on return.
   const ownerVisible = useNativeSurfaceOwnerVisible();
   const shown = visible && ownerVisible;
+  const ownerOccluded = useNativeSurfaceOwnerOccluded();
   const maskedByOverlay =
     shown &&
     !surfaceVisible &&
@@ -904,7 +905,9 @@ export function BrowserPane({
     };
 
     if (!maskAwareVisible || pageFailed || !ownsSurface) {
-      if (maskedByOverlay && ownsSurface && hadShownNativeSurfaceRef.current && !hasImmediateModalOrViewportOccluder()) {
+      // A drag moves the pane or draws its drop targets over it now, so the page cannot stay for a capture.
+      const captureFirst = maskedByOverlay && !ownerOccluded && !hasImmediateModalOrViewportOccluder();
+      if (captureFirst && ownsSurface && hadShownNativeSurfaceRef.current) {
         let hidden = false;
         let timer: ReturnType<typeof setTimeout> | null = null;
         let modalObserver: MutationObserver | null = null;
@@ -1086,7 +1089,7 @@ export function BrowserPane({
       // Hiding is the owner's release, not this effect's cleanup: an effect re-run must never
       // hide a surface another pane already claimed.
     };
-  }, [pageFailed, tab.browserId, maskAwareVisible, maskedByOverlay, ownsSurface]);
+  }, [pageFailed, tab.browserId, maskAwareVisible, maskedByOverlay, ownerOccluded, ownsSurface]);
 
   // `ensureBrowser`, not a plain create: the host refuses to create an id it still has, and a
   // failure can outlive the session it described.

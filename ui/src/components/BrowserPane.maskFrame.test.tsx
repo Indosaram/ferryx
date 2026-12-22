@@ -125,6 +125,20 @@ describe("BrowserPane masked still frame fallback", () => {
     expect(browserMocks.captureBrowserStill).not.toHaveBeenCalled();
   });
 
+  it("hides the page at once, without a still frame, while its owner is dragging", async () => {
+    stubPaneAndOverlayRects({ default: makeRect(0, 40, 800, 600) }, new WeakMap());
+    const pane = (occluded: boolean) => (
+      <NativeTerminalVisibilityProvider visible occluded={occluded}>
+        <BrowserPane tab={tab} onNavigate={vi.fn()} onReload={vi.fn()} />
+      </NativeTerminalVisibilityProvider>
+    );
+    const view = render(pane(false));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, true));
+    view.rerender(pane(true));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, false));
+    expect(browserMocks.captureBrowserStill).not.toHaveBeenCalled();
+  });
+
   it("captures a still frame before hiding when overlapped by a toast and drops it on reveal", async () => {
     const overlayRects = new WeakMap<Element, DOMRect>();
     stubPaneAndOverlayRects({ default: makeRect(0, 40, 800, 600) }, overlayRects);
