@@ -8,8 +8,11 @@
 //! - The store's rows travel in the rounds of `memory_sync`'s exchange driver; a round here that
 //!   stored rows wakes that driver, and rows that arrive ([`super::memory_sync`]'s ledger on a member,
 //!   its backend on the holder) wake this one at once.
+//! - What a harness holds is what it says after an apply, not what it was given: a version it kept
+//!   beside its own stays a conflict of the group until someone resolves it.
 //! - A round runs at the start, [`DEBOUNCE`] after a harness committed memory, when rows arrived and
-//!   on `memory_sync::TICK`. An identity whose version marker did not move is not exported again.
+//!   on `memory_sync::TICK`. An identity whose version marker did not move is not exported again; rows
+//!   the harness refused are offered to it again in every round.
 //! - A harness that is missing, too old or failing is disabled alone, with the reason in
 //!   `hub.memorySync`; the peers then stop being told that it is supported here.
 //! - One group at a time: the driver belongs to one bot, and a bot switch waits for its running
@@ -68,6 +71,22 @@ pub(crate) struct PortIdentity {
     pub watch: Vec<PathBuf>,
 }
 
+/// What a harness can sync now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PortIdentities {
+    pub identities: Vec<PortIdentity>,
+    /// Memories it has and cannot sync, with the reason.
+    pub unreadable: BTreeMap<String, String>,
+}
+
+/// One export of an identity.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PortExport {
+    pub export: AgentExport,
+    /// Memories the harness has now and does not share: secret, too large or unreadable.
+    pub left_out: usize,
+}
+
 /// A harness whose memory syncs. Calls run off the async runtime threads.
 #[async_trait]
 pub(crate) trait AgentMemoryPort: Send + Sync {
@@ -77,13 +96,17 @@ pub(crate) trait AgentMemoryPort: Send + Sync {
     async fn status(&self) -> Result<(), PortError>;
     /// The identities `group` may share. A harness that has memory but cannot list it is an error,
     /// never an empty list.
-    async fn identities(&self, group: &SupervisorId) -> Result<Vec<PortIdentity>, PortError>;
+    async fn identities(&self, group: &SupervisorId) -> Result<PortIdentities, PortError>;
     /// What changed in `identity` since `cursor`; everything when the cursor is `None` or unknown.
-    /// Rows this machine applied unchanged are not changes. A deleted memory is a tombstone.
-    async fn export(&self, identity: &str, cursor: Option<&str>) -> Result<AgentExport, PortError>;
-    /// Applies `rows` (at most one of each memory) and answers one outcome for each, in order. It
-    /// may see a row it already applied, and it keeps both versions when a row's
-    /// `parent_sha256` is not its content.
+    /// Rows this machine applied unchanged are not changes. A deleted memory is a tombstone. A row's
+    /// `supersedes` names versions that were kept beside the memory and that the owner has since
+    /// resolved in it.
+    async fn export(&self, identity: &str, cursor: Option<&str>) -> Result<PortExport, PortError>;
+    /// Applies `rows` (at most one of each memory) and answers for each, in order, which content the
+    /// harness holds for that memory now and whether that contains the row. A row whose
+    /// `parent_sha256` is not its content must not replace it: the harness merges the two, or keeps
+    /// the row beside its own and says so with `contains: false`. It may see a row it already
+    /// applied.
     async fn apply(
         &self,
         identity: &str,
@@ -99,8 +122,10 @@ pub(crate) struct HarnessStatus {
     /// Whether this machine tells its peers that it syncs the harness.
     pub enabled: bool,
     pub error: Option<String>,
-    /// Identities whose last export or apply failed.
+    /// Identities whose last export or apply failed, or that the harness cannot read.
     pub identity_errors: BTreeMap<String, String>,
+    /// Memories per identity that were not shared: secret, malformed or too large.
+    pub left_out: BTreeMap<String, usize>,
 }
 
 /// The harnesses `status` says are enabled.
@@ -132,14 +157,24 @@ pub(crate) struct Shared {
     pub status: Arc<Mutex<SyncStatus>>,
 }
 
+/// The last export of one identity.
+#[derive(Clone, Default)]
+struct Exported {
+    version: Option<String>,
+    /// What the harness left out of it.
+    left_out: usize,
+    /// Rows of any export so far that the store did not take.
+    dropped: usize,
+}
+
 /// The sync of one group's agent memory on this machine.
 pub(crate) struct AgentSync {
     bot: SupervisorId,
     shared: Shared,
     ports: Vec<Arc<dyn AgentMemoryPort>>,
     foreign: tokio::sync::OnceCell<ForeignMemory>,
-    /// The version marker of each (harness, identity) last exported.
-    exported: Mutex<BTreeMap<(&'static str, String), String>>,
+    /// By (harness, identity).
+    exported: Mutex<BTreeMap<(&'static str, String), Exported>>,
     dirs: Arc<dyn DirWatch>,
     stop: watch::Receiver<bool>,
 }
@@ -199,11 +234,6 @@ impl AgentSync {
                 for path in &others {
                     let other = MemoryStore::open(path).await.map_err(stored)?;
                     foreign.add(&other, &self.bot).await.map_err(stored)?;
-                }
-                for port in &self.ports {
-                    sync::retry_refused(&self.shared.store, &self.bot, port.harness())
-                        .await
-                        .map_err(stored)?;
                 }
                 Ok(foreign)
             })
@@ -284,8 +314,13 @@ impl AgentSync {
         if !self.enabled(port.harness()) {
             port.status().await?;
         }
+        let listed = port.identities(&self.bot).await?;
+        next.identity_errors = listed.unreadable;
+        sync::retry_refused(&self.shared.store, &self.bot, port.harness())
+            .await
+            .map_err(stored)?;
         let mut moved = false;
-        for identity in port.identities(&self.bot).await? {
+        for identity in listed.identities {
             if self.stopped() {
                 break;
             }
@@ -294,11 +329,26 @@ impl AgentSync {
                 Ok(stored) => moved |= stored,
                 Err(error) => {
                     tracing::debug!(harness = port.harness(), identity = %identity.key, %error, "agent memory identity not synced");
-                    next.identity_errors.insert(identity.key, error.to_string());
+                    next.identity_errors
+                        .insert(identity.key.clone(), error.to_string());
                 }
+            }
+            let last = self.last_export(port.harness(), &identity.key);
+            if last.left_out + last.dropped > 0 {
+                next.left_out
+                    .insert(identity.key, last.left_out + last.dropped);
             }
         }
         Ok(moved)
+    }
+
+    fn last_export(&self, harness: &'static str, identity: &str) -> Exported {
+        self.exported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(harness, identity.to_owned()))
+            .cloned()
+            .unwrap_or_default()
     }
 
     async fn identity_round(
@@ -308,25 +358,19 @@ impl AgentSync {
         identity: &PortIdentity,
     ) -> Result<bool, PortError> {
         let harness = port.harness();
-        let slot = (harness, identity.key.clone());
-        let seen = self
-            .exported
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&slot)
-            .cloned();
+        let last = self.last_export(harness, &identity.key);
         let mut moved = false;
-        if identity.version.is_none() || identity.version != seen {
+        if identity.version.is_none() || identity.version != last.version {
             let cursor = sync::export_cursor(&self.shared.store, &self.bot, harness, &identity.key)
                 .await
                 .map_err(stored)?;
-            let export = port.export(&identity.key, cursor.as_deref()).await?;
+            let answer = port.export(&identity.key, cursor.as_deref()).await?;
             let report = sync::append_export(
                 &self.shared.store,
                 &self.bot,
                 harness,
                 &identity.key,
-                &export,
+                &answer.export,
                 foreign,
             )
             .await
@@ -335,12 +379,17 @@ impl AgentSync {
                 tracing::warn!(harness, identity = %identity.key, refused = report.refused, "agent memory rows were not stored: secret, malformed or too large");
             }
             moved = report.stored > 0;
-            if let Some(version) = &identity.version {
-                self.exported
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(slot, version.clone());
-            }
+            self.exported
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    (harness, identity.key.clone()),
+                    Exported {
+                        version: identity.version.clone(),
+                        left_out: answer.left_out,
+                        dropped: last.dropped + report.refused,
+                    },
+                );
         }
         while !self.stopped() {
             let rows = sync::pending_rows(

@@ -34,6 +34,44 @@ pub(crate) async fn call_foreign_bot(
     .await
 }
 
+/// Sends `operation` to `holder` only, for a caller that keeps a state for each machine: an answer is
+/// always that machine's. A holder that refuses because it no longer hosts or holds the bot is
+/// forgotten, so the next lookup asks the relay.
+pub(crate) async fn call_holder(
+    hosts: &dyn PairedHosts,
+    bot: &SupervisorId,
+    holder: &Holder,
+    operation: Operation,
+) -> Result<Value, RequestFailure> {
+    // Boxed: callers sit on the daemon's request-dispatch stack.
+    Box::pin(call_known_holder(
+        &super::HOLDER_LOOKUP,
+        &FOREIGN_LINK,
+        hosts,
+        &AccountService,
+        bot,
+        holder,
+        operation,
+    ))
+    .await
+}
+
+pub(crate) async fn call_known_holder(
+    lookup: &HolderLookup,
+    link: &HolderLink,
+    hosts: &dyn PairedHosts,
+    account: &dyn AccountGrants,
+    bot: &SupervisorId,
+    holder: &Holder,
+    operation: Operation,
+) -> Result<Value, RequestFailure> {
+    let answer = link.forward(holder, hosts, account, operation).await;
+    if let Err(failure) = &answer {
+        lookup.note_refusal(bot, &failure.code);
+    }
+    answer
+}
+
 /// Sends `operation`, which already names `bot`, to the machine holding its lease. A holder that
 /// refuses because it no longer hosts or holds the bot is forgotten, looked up again and asked
 /// once more. The operation is sent unchanged, so a mutation keeps its request id.
@@ -69,11 +107,7 @@ pub(crate) async fn call_over(
     {
         Err(failure) if lookup.note_refusal(bot, &failure.code) => {
             let next = resolve().await?;
-            let answer = link.forward(&next, hosts, account, operation).await;
-            if let Err(failure) = &answer {
-                lookup.note_refusal(bot, &failure.code);
-            }
-            answer
+            call_known_holder(lookup, link, hosts, account, bot, &next, operation).await
         }
         answer => answer,
     }

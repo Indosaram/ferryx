@@ -11,14 +11,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ferryx_hub::supervisor_home::SupervisorId;
-use ferryx_hub::sync::{AgentExport, AgentMemoryKey, AgentMemoryRow, RowOutcome};
+use ferryx_hub::sync::{AgentExport, AgentMemoryKey, AgentMemoryRow, Ancestor, RowOutcome};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::agent_memory::{AgentMemoryPort, PortError, PortIdentity};
+use super::agent_memory::{
+    AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity,
+};
 use super::omo_memory::{scope_includes_agent, OmoMemoryScope};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// From this `sync_contract` on, mhc says what a store holds after an apply and where an exported
+/// row came from. Without that nothing can be synced safely.
+const SYNC_CONTRACT: u32 = 2;
 /// The largest answer read from mhc.
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -118,8 +123,20 @@ fn run_mhc(cwd: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Vec<u8>,
 }
 
 #[derive(Deserialize)]
+struct Contract {
+    #[serde(default)]
+    sync_contract: u32,
+}
+
+#[derive(Deserialize)]
 struct Identities {
     identities: Vec<Identity>,
+    skipped: Vec<SkippedIdentity>,
+}
+
+#[derive(Deserialize)]
+struct SkippedIdentity {
+    identity_key: String,
 }
 
 #[derive(Deserialize)]
@@ -134,7 +151,31 @@ struct Identity {
 struct Export {
     identity_key: String,
     cursor: String,
-    rows: Vec<Row>,
+    rows: Vec<ExportRow>,
+    refused: Vec<LeftOut>,
+    skipped: Vec<LeftOut>,
+}
+
+/// A row mhc did not export. Which one and why is in mhc's own output.
+#[derive(Deserialize)]
+struct LeftOut {}
+
+#[derive(Deserialize)]
+struct ExportRow {
+    #[serde(flatten)]
+    row: Row,
+    /// Versions kept beside it as conflict copies the owner has removed.
+    #[serde(default)]
+    merged: Vec<MergedVersion>,
+    /// Identities here it was adopted from or shares a recall bank with.
+    #[serde(default)]
+    shared_with: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct MergedVersion {
+    content_sha256: String,
+    hlc: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,7 +205,8 @@ struct Applied {
 struct Outcome {
     kind: String,
     key: String,
-    outcome: String,
+    holds_sha256: Option<String>,
+    contains: bool,
 }
 
 fn parse<T: DeserializeOwned>(what: &str, bytes: &[u8]) -> Result<T, PortError> {
@@ -203,16 +245,8 @@ fn has_stores(agents: &Path) -> bool {
     })
 }
 
-fn outcome_of(name: &str) -> RowOutcome {
-    match name {
-        // `already-applied`: an earlier call applied it and its answer was lost. If that call kept
-        // both, the parent of the next row differs from the file and mhc keeps both again.
-        "written" | "removed" | "unchanged" | "already-applied" => RowOutcome::Held,
-        // The larger hash keeps the memory id.
-        "kept-both" => RowOutcome::GreaterHashHeld,
-        // `merged`, `conflict`, `kept-local`, `own-row`, `tombstoned`.
-        _ => RowOutcome::Kept,
-    }
+fn too_old() -> PortError {
+    PortError::new("MHC_TOO_OLD", "mhc too old")
 }
 
 #[async_trait]
@@ -232,28 +266,38 @@ impl AgentMemoryPort for MhcPort {
             {
                 Ok(())
             } else {
-                Err(PortError::new("MHC_TOO_OLD", "mhc too old"))
+                Err(too_old())
             }
         })
         .await
     }
 
     /// Every synced store except those of other bots' supervisors.
-    async fn identities(&self, group: &SupervisorId) -> Result<Vec<PortIdentity>, PortError> {
+    async fn identities(&self, group: &SupervisorId) -> Result<PortIdentities, PortError> {
         let agents = self.agents.clone();
         let scope = OmoMemoryScope::for_bot(group.clone(), true);
         self.blocking(move |run| {
-            let listed: Identities = parse(
-                "sync-identities",
-                &run(&["sync-identities", "--json"], None)?,
-            )?;
+            let answer = run(&["sync-identities", "--json"], None)?;
+            if parse::<Contract>("sync-identities", &answer)?.sync_contract < SYNC_CONTRACT {
+                return Err(too_old());
+            }
+            let listed: Identities = parse("sync-identities", &answer)?;
             if listed.identities.is_empty() && has_stores(&agents) {
                 return Err(PortError::new(
                     "IDENTITIES_EMPTY",
                     "mhc has memory stores here but lists none to sync (sync turned off, or its data directory is under a symlink)",
                 ));
             }
-            Ok(listed
+            let unreadable = listed
+                .skipped
+                .into_iter()
+                .filter(|skipped| scope_includes_agent(&scope, &skipped.identity_key))
+                .map(|skipped| {
+                    let error = PortError::new("UNREADABLE", "mhc cannot read this memory store");
+                    (skipped.identity_key, error.to_string())
+                })
+                .collect();
+            let identities = listed
                 .identities
                 .into_iter()
                 .filter(|identity| scope_includes_agent(&scope, &identity.identity_key))
@@ -262,12 +306,16 @@ impl AgentMemoryPort for MhcPort {
                     watch: vec![identity.repo.join(".git").join("refs").join("heads")],
                     key: identity.identity_key,
                 })
-                .collect())
+                .collect();
+            Ok(PortIdentities {
+                identities,
+                unreadable,
+            })
         })
         .await
     }
 
-    async fn export(&self, identity: &str, cursor: Option<&str>) -> Result<AgentExport, PortError> {
+    async fn export(&self, identity: &str, cursor: Option<&str>) -> Result<PortExport, PortError> {
         let identity = identity.to_owned();
         let cursor = cursor.map(str::to_owned);
         self.blocking(move |run| {
@@ -282,28 +330,45 @@ impl AgentMemoryPort for MhcPort {
                     "mhc memory sync-export answered for another identity",
                 ));
             }
-            let rows = export
-                .rows
-                .into_iter()
-                .map(|row| AgentMemoryRow {
-                    id: AgentMemoryKey {
-                        identity_key: identity.clone(),
-                        kind: row.kind,
-                        key: row.key,
-                    },
+            let left_out = export.refused.len() + export.skipped.len();
+            let mut answer = AgentExport {
+                cursor: export.cursor,
+                ..AgentExport::default()
+            };
+            for ExportRow {
+                row,
+                merged,
+                shared_with,
+            } in export.rows
+            {
+                let id = AgentMemoryKey {
+                    identity_key: identity.clone(),
+                    kind: row.kind,
+                    key: row.key,
+                };
+                if !shared_with.is_empty() {
+                    answer.shared_with.insert(id.clone(), shared_with);
+                }
+                let supersedes = merged.into_iter().map(|version| Ancestor {
+                    content_sha256: version.content_sha256,
+                    deleted: false,
+                    hlc: version.hlc,
+                });
+                answer.rows.push(AgentMemoryRow {
+                    id,
                     content: row.content,
                     content_sha256: row.content_sha256,
                     parent_sha256: row.parent_sha256,
                     deleted: row.deleted,
                     origin_machine: row.origin_machine,
                     hlc: row.hlc,
-                    supersedes: Vec::new(),
+                    supersedes: supersedes.collect(),
                     revision: 0,
-                })
-                .collect();
-            Ok(AgentExport {
-                cursor: export.cursor,
-                rows,
+                });
+            }
+            Ok(PortExport {
+                export: answer,
+                left_out,
             })
         })
         .await
@@ -343,7 +408,10 @@ impl AgentMemoryPort for MhcPort {
                     .outcomes
                     .iter()
                     .find(|outcome| outcome.kind == row.id.kind && outcome.key == row.id.key)
-                    .map_or(RowOutcome::Refused, |outcome| outcome_of(&outcome.outcome))
+                    .map_or(RowOutcome::Refused, |outcome| RowOutcome::Landed {
+                        holds: outcome.holds_sha256.clone(),
+                        contains: outcome.contains,
+                    })
             })
             .collect())
     }

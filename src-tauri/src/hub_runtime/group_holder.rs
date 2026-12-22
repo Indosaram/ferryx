@@ -106,23 +106,27 @@ impl HolderChannel for GroupHolderChannel {
             .gateway
             .upgrade()
             .ok_or_else(|| unreachable("this daemon is shutting down"))?;
-        let relay = state
-            .relay_client
-            .read()
-            .clone()
-            .ok_or_else(|| unreachable("this machine is not connected to its account relay"))?;
+        let holder = self
+            .holder()
+            .ok_or_else(|| unreachable("no machine holds this memory group's bot"))?;
         let hosts = state
             .paired_hosts()
             .ok_or_else(|| unreachable("this daemon has no paired machines service"))?;
         let exchange = serde_json::to_value(&exchange)
             .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?;
-        super::foreign_bot::call_foreign_bot(
-            &relay,
+        // The driver keeps its cursors for this holder: another machine must not answer.
+        let answer = super::foreign_bot::call_holder(
             &ServicePairedHosts(hosts),
             &self.bot,
+            &holder,
             Operation::SupervisorPeerMemorySync { exchange },
         )
-        .await
+        .await;
+        if answer.is_err() {
+            // A holder that moved is followed at once, not at the next refresh.
+            self.refresh().await;
+        }
+        answer
     }
 }
 

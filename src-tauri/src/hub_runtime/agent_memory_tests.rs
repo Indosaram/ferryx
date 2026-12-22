@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ferryx_hub::sync::AgentMemoryKey;
 use tokio::sync::mpsc;
@@ -29,10 +29,18 @@ fn row(key: &str, content: &str, origin: &str, at: u32) -> AgentMemoryRow {
     }
 }
 
-/// A harness whose memory is what the test puts in it. Every change gets a new version marker.
+/// A harness whose memory is what the test puts in it. Every change gets a new version marker. It
+/// applies rows as mhc does: a row replaces the text only when it names it as its parent.
 struct FakePort {
     harness: &'static str,
     changes: Mutex<Vec<AgentMemoryRow>>,
+    texts: Mutex<BTreeMap<String, String>>,
+    /// Versions kept beside a text.
+    beside: Mutex<Vec<String>>,
+    /// Takes no row while set.
+    refusing: AtomicBool,
+    left_out: AtomicUsize,
+    unreadable: Mutex<BTreeMap<String, String>>,
     version: AtomicUsize,
     exports: AtomicUsize,
     applied: Mutex<Vec<String>>,
@@ -46,6 +54,11 @@ impl FakePort {
         Arc::new(Self {
             harness,
             changes: Mutex::default(),
+            texts: Mutex::default(),
+            beside: Mutex::default(),
+            refusing: AtomicBool::new(false),
+            left_out: AtomicUsize::new(0),
+            unreadable: Mutex::default(),
             version: AtomicUsize::new(0),
             exports: AtomicUsize::new(0),
             applied: Mutex::default(),
@@ -55,12 +68,28 @@ impl FakePort {
     }
 
     fn change(&self, row: AgentMemoryRow) {
+        {
+            let mut texts = self.texts.lock().unwrap();
+            if row.deleted {
+                texts.remove(&row.id.key);
+            } else {
+                texts.insert(row.id.key.clone(), row.content.clone());
+            }
+        }
         self.changes.lock().unwrap().push(row);
         self.version.fetch_add(1, Ordering::SeqCst);
     }
 
     fn break_with(&self, error: Option<PortError>) {
         *self.broken.lock().unwrap() = error;
+    }
+
+    fn text(&self, key: &str) -> Option<String> {
+        self.texts.lock().unwrap().get(key).cloned()
+    }
+
+    fn beside(&self) -> Vec<String> {
+        self.beside.lock().unwrap().clone()
     }
 
     fn applied(&self) -> Vec<String> {
@@ -82,14 +111,17 @@ impl AgentMemoryPort for FakePort {
         Ok(())
     }
 
-    async fn identities(&self, _group: &SupervisorId) -> Result<Vec<PortIdentity>, PortError> {
+    async fn identities(&self, _group: &SupervisorId) -> Result<PortIdentities, PortError> {
         match self.broken.lock().unwrap().clone() {
             Some(error) => Err(error),
-            None => Ok(vec![PortIdentity {
-                key: PROJECT.into(),
-                version: Some(self.version.load(Ordering::SeqCst).to_string()),
-                watch: vec![PathBuf::from("heads")],
-            }]),
+            None => Ok(PortIdentities {
+                identities: vec![PortIdentity {
+                    key: PROJECT.into(),
+                    version: Some(self.version.load(Ordering::SeqCst).to_string()),
+                    watch: vec![PathBuf::from("heads")],
+                }],
+                unreadable: self.unreadable.lock().unwrap().clone(),
+            }),
         }
     }
 
@@ -97,16 +129,20 @@ impl AgentMemoryPort for FakePort {
         &self,
         _identity: &str,
         cursor: Option<&str>,
-    ) -> Result<AgentExport, PortError> {
+    ) -> Result<PortExport, PortError> {
         self.exports.fetch_add(1, Ordering::SeqCst);
         if let Some(stop) = self.stop_in_export.lock().unwrap().take() {
             stop.send(true).unwrap();
         }
         let since: usize = cursor.map_or(0, |cursor| cursor.parse().unwrap());
         let changes = self.changes.lock().unwrap();
-        Ok(AgentExport {
-            cursor: changes.len().to_string(),
-            rows: changes[since..].to_vec(),
+        Ok(PortExport {
+            export: AgentExport {
+                cursor: changes.len().to_string(),
+                rows: changes[since..].to_vec(),
+                ..AgentExport::default()
+            },
+            left_out: self.left_out.load(Ordering::SeqCst),
         })
     }
 
@@ -115,12 +151,34 @@ impl AgentMemoryPort for FakePort {
         _identity: &str,
         rows: &[AgentMemoryRow],
     ) -> Result<Vec<RowOutcome>, PortError> {
-        for row in rows {
-            self.applied.lock().unwrap().push(row.content.clone());
-            // The worst harness for an echo: it exports what it was just given.
-            self.change(row.clone());
-        }
-        Ok(vec![RowOutcome::Held; rows.len()])
+        let sha = |text: String| ferryx_hub::usage::sha256_hex(&text);
+        Ok(rows
+            .iter()
+            .map(|row| {
+                if self.refusing.load(Ordering::SeqCst) {
+                    return RowOutcome::Refused;
+                }
+                self.applied.lock().unwrap().push(row.content.clone());
+                let held = self.text(&row.id.key).map(sha);
+                let contains = if row.deleted {
+                    held.is_none() || held.as_ref() == Some(&row.content_sha256)
+                } else {
+                    held.is_none()
+                        || held == row.parent_sha256
+                        || held.as_ref() == Some(&row.content_sha256)
+                };
+                if contains {
+                    // The worst harness for an echo: it exports what it was just given.
+                    self.change(row.clone());
+                } else if !row.deleted {
+                    self.beside.lock().unwrap().push(row.content.clone());
+                }
+                RowOutcome::Landed {
+                    holds: self.text(&row.id.key).map(sha),
+                    contains,
+                }
+            })
+            .collect())
     }
 }
 
@@ -274,6 +332,130 @@ async fn a_round_exports_local_changes_and_applies_a_peers_rows_once_without_an_
         exports,
         "an unmoved identity is not exported"
     );
+}
+
+/// A member and the holder of one group, each with its harness.
+struct Pair {
+    a: Machine,
+    holder: Machine,
+    port_a: Arc<FakePort>,
+    port_h: Arc<FakePort>,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl Pair {
+    async fn new() -> Self {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (port_a, port_h) = (FakePort::new("fake"), FakePort::new("fake"));
+        let a = Machine::new("a", "work", dirs[0].path(), vec![port_a.clone()]).await;
+        let holder = Machine::new("h", "work", dirs[1].path(), vec![port_h.clone()]).await;
+        Self {
+            a,
+            holder,
+            port_a,
+            port_h,
+            _dirs: dirs,
+        }
+    }
+
+    async fn settle(&self) {
+        for _ in 0..3 {
+            self.a.sync.round().await;
+            self.holder.sync.round().await;
+            self.a.exchange(&self.holder).await;
+        }
+        self.a.sync.round().await;
+        self.holder.sync.round().await;
+    }
+}
+
+const NOTE: &str = "notes/x.md";
+
+fn edit(content: &str, parent: &str, origin: &str, at: u32) -> AgentMemoryRow {
+    AgentMemoryRow {
+        parent_sha256: Some(ferryx_hub::usage::sha256_hex(parent)),
+        ..row(NOTE, content, origin, at)
+    }
+}
+
+#[tokio::test]
+async fn a_reverted_memory_goes_back_on_every_machine() {
+    let pair = Pair::new().await;
+    pair.port_a.change(row(NOTE, "one", "a", 1));
+    pair.settle().await;
+    pair.port_a.change(edit("two", "one", "a", 2));
+    pair.settle().await;
+    assert_eq!(pair.port_h.text(NOTE).as_deref(), Some("two"));
+
+    pair.port_a.change(edit("one", "two", "a", 3));
+    pair.settle().await;
+
+    assert_eq!(pair.port_h.text(NOTE).as_deref(), Some("one"));
+    assert_eq!(pair.port_a.text(NOTE).as_deref(), Some("one"));
+}
+
+/// The harness said it only kept the other version beside its own, so what it writes next does not
+/// replace that version, here or on the other machine.
+#[tokio::test]
+async fn an_edit_after_a_conflict_leaves_the_other_version_alone() {
+    let pair = Pair::new().await;
+    pair.port_a.change(row(NOTE, "base", "a", 1));
+    pair.settle().await;
+    pair.port_a.change(edit("from a", "base", "a", 2));
+    pair.port_h.change(edit("from h", "base", "h", 2));
+    pair.settle().await;
+    assert_eq!(pair.port_a.beside(), ["from h"]);
+    assert_eq!(pair.port_h.beside(), ["from a"]);
+
+    pair.port_a.change(edit("from a, again", "from a", "a", 3));
+    pair.settle().await;
+
+    assert_eq!(pair.port_h.text(NOTE).as_deref(), Some("from h"));
+    assert_eq!(pair.port_h.beside(), ["from a", "from a, again"]);
+    for machine in [&pair.a, &pair.holder] {
+        let shown = sync::summary(&machine.store, &bot("work")).await.unwrap();
+        assert_eq!(shown[0].conflicts, 1, "the owner can see it");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_row_is_offered_again_in_the_next_round() {
+    let pair = Pair::new().await;
+    pair.port_h.refusing.store(true, Ordering::SeqCst);
+    pair.port_a.change(row(NOTE, "one", "a", 1));
+    pair.settle().await;
+    let shown = sync::summary(&pair.holder.store, &bot("work")).await;
+    assert_eq!(shown.unwrap()[0].refused, 1);
+
+    pair.port_h.refusing.store(false, Ordering::SeqCst);
+    pair.holder.sync.round().await;
+
+    assert_eq!(pair.port_h.text(NOTE).as_deref(), Some("one"));
+    let shown = sync::summary(&pair.holder.store, &bot("work")).await;
+    assert_eq!(shown.unwrap()[0].refused, 0);
+}
+
+#[tokio::test]
+async fn what_a_harness_cannot_share_is_in_its_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = FakePort::new("fake");
+    let machine = Machine::new("a", "work", dir.path(), vec![port.clone()]).await;
+    port.left_out.store(2, Ordering::SeqCst);
+    port.unreadable
+        .lock()
+        .unwrap()
+        .insert("broken".into(), "UNREADABLE: why".into());
+    port.change(row(NOTE, "one", "a", 1));
+    // The store takes no secret either.
+    port.change(row("notes/s.md", "api_key = abcdef", "a", 2));
+
+    machine.sync.round().await;
+    machine.sync.round().await;
+
+    let status = machine.harness("fake");
+    assert!(status.enabled);
+    assert_eq!(status.left_out, [(PROJECT.to_owned(), 3)].into());
+    assert_eq!(status.identity_errors["broken"], "UNREADABLE: why");
 }
 
 #[tokio::test]
