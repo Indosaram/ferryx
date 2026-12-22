@@ -11670,7 +11670,7 @@ mod tests {
             assert!(!permissions.keyboard && !permissions.mouse);
             // A click on a view-only session is refused outright, not held for later.
             let click = InputEvent {
-                event_type: ferryx_rd_proto::InputEventType::MouseDown,
+                event_type: ferryx_rd_proto::InputEventType::LeftMouseDown,
                 x: 0.5,
                 y: 0.5,
                 key_code: 0,
