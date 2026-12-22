@@ -192,9 +192,7 @@ impl TlsPskClient {
             .configure()?
             .use_server_name_indication(false)
             .verify_hostname(false);
-        let stream = configuration
-            .connect("maho-psk", stream)
-            .map_err(handshake_error)?;
+        let stream = finish_handshake(configuration.connect("maho-psk", stream))?;
         Ok(TlsPskStream::new(stream))
     }
 }
@@ -243,7 +241,7 @@ impl TlsPskServer {
         &self,
         stream: S,
     ) -> Result<TlsPskStream<S>, TlsPskError> {
-        let stream = self.acceptor.accept(stream).map_err(handshake_error)?;
+        let stream = finish_handshake(self.acceptor.accept(stream))?;
         Ok(TlsPskStream::new(stream))
     }
 
@@ -540,7 +538,14 @@ impl<S: Read + Write> TlsPskStream<S> {
         if self.pending_events.is_empty() {
             let mut buffer = [0_u8; 64 * 1024];
             self.read_needs_write = false;
-            let count = match self.stream.ssl_read(&mut buffer) {
+            let read = loop {
+                match self.stream.ssl_read(&mut buffer) {
+                    // A signal landed during the syscall; no bytes were consumed.
+                    Err(error) if is_interrupted(&error) => {}
+                    read => break read,
+                }
+            };
+            let count = match read {
                 Ok(count) => count,
                 Err(error) if error.code() == openssl::ssl::ErrorCode::ZERO_RETURN => 0,
                 Err(error)
@@ -670,6 +675,27 @@ fn configure_context(builder: &mut SslContextBuilder) -> Result<(), ErrorStack> 
     Ok(())
 }
 
+fn is_interrupted(error: &openssl::ssl::Error) -> bool {
+    error
+        .io_error()
+        .is_some_and(|error| error.kind() == io::ErrorKind::Interrupted)
+}
+
+/// Resumes a blocking handshake that a signal interrupted. Failing it instead
+/// closes a socket with unread data, which the peer sees as a reset.
+fn finish_handshake<S: Read + Write + std::fmt::Debug>(
+    mut result: Result<SslStream<S>, HandshakeError<S>>,
+) -> Result<SslStream<S>, TlsPskError> {
+    loop {
+        match result {
+            Err(HandshakeError::Failure(mid)) if is_interrupted(mid.error()) => {
+                result = mid.handshake();
+            }
+            result => return result.map_err(handshake_error),
+        }
+    }
+}
+
 fn handshake_error<S: std::fmt::Debug>(error: HandshakeError<S>) -> TlsPskError {
     TlsPskError::Handshake(error.to_string())
 }
@@ -686,6 +712,62 @@ mod tests {
     use ferryx_rd_proto::MAX_TCP_FRAME_SIZE;
 
     use super::*;
+
+    /// Fails every other read with `EINTR`, as a signal delivery would.
+    #[derive(Debug)]
+    struct Interrupting {
+        inner: TcpStream,
+        interrupt_next: bool,
+    }
+
+    impl Read for Interrupting {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.interrupt_next = !self.interrupt_next;
+            if self.interrupt_next {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.inner.read(buffer)
+        }
+    }
+
+    impl Write for Interrupting {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.inner.write(buffer)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn interrupted_reads_do_not_end_handshake_or_session() {
+        let psk = PskIdentity::pairing("eintr", &[9; 32]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = TlsPskServer::new([psk.clone()]).unwrap();
+        let server_thread = thread::spawn(move || {
+            let (inner, _) = listener.accept().unwrap();
+            let mut stream = server
+                .accept_stream(Interrupting {
+                    inner,
+                    interrupt_next: false,
+                })
+                .unwrap();
+            assert_eq!(stream.read_frame().unwrap(), b"ping");
+            stream.write_frame(b"pong").unwrap();
+        });
+        let mut client = TlsPskClient::new(psk)
+            .unwrap()
+            .connect_stream(Interrupting {
+                inner: TcpStream::connect(address).unwrap(),
+                interrupt_next: false,
+            })
+            .unwrap();
+        client.write_frame(b"ping").unwrap();
+        assert_eq!(client.read_frame().unwrap(), b"pong");
+        server_thread.join().unwrap();
+    }
 
     // Time is the behavior under test: this writer supplies an incomplete TLS
     // record at intervals shorter than a per-read timeout. A completion channel
