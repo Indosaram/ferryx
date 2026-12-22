@@ -463,8 +463,8 @@ async fn observe_entry(
         .latest(session_id)
         .is_some_and(|seen| seen.state_source == AgentStateSource::Provider);
     let completion_reported = state.agent_events.completion(session_id).is_some();
-    let inbox = team_machine_open(state)
-        .and_then(|team| team.open_asks.lock().get(session_id).copied());
+    let inbox =
+        team_machine_open(state).and_then(|team| team.open_asks.lock().get(session_id).copied());
     // The transcript and branch reads have no timeout and decide nothing about the state, so no
     // other observer of this session waits for them.
     drop(observing);
@@ -472,7 +472,9 @@ async fn observe_entry(
         let ticket = state.agent_events.begin_line_read();
         let identity = reference_chat_identity(state, &target, Some(agent)).await;
         let line = last_assistant_line(state, session_id, identity).await;
-        state.agent_events.finish_line_read(session_id, ticket, line);
+        state
+            .agent_events
+            .finish_line_read(session_id, ticket, line);
     }
     // Only a local PTY's worktree is on this machine; an SSH or legacy pane's path is not.
     let local_pty = state
