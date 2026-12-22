@@ -1067,6 +1067,7 @@ describe("Tauri IPC wrapper contract", () => {
     expect(result).toEqual({ supported: true, count: 5, badgeLabel: "5" });
     expect(core.invoke).toHaveBeenCalledWith("cmd_notification_set_badge_count", {
       count: 5,
+      pageGeneration: expect.any(Number),
       clientSeq: expect.any(Number),
     });
   });
@@ -1084,6 +1085,7 @@ describe("Tauri IPC wrapper contract", () => {
     await setBadgeCount(5_000_000_000);
     expect(core.invoke).toHaveBeenCalledWith("cmd_notification_set_badge_count", {
       count: 4_294_967_295,
+      pageGeneration: expect.any(Number),
       clientSeq: expect.any(Number),
     });
     await setBadgeCount(1);
@@ -1093,18 +1095,19 @@ describe("Tauri IPC wrapper contract", () => {
     expect(second).toBe(first! + 1);
   });
 
-  it("numbers a reloaded page's badge writes above the previous page's", async () => {
-    const sentSeq = async (write: typeof setBadgeCount) => {
+  it("gives a reloaded page a newer generation even when the clock stepped back", async () => {
+    const sentGeneration = async (write: typeof setBadgeCount) => {
       await write(1);
-      return (core.invoke.mock.calls.at(-1)![1] as { clientSeq: number }).clientSeq;
+      return (core.invoke.mock.calls.at(-1)![1] as { pageGeneration: number }).pageGeneration;
     };
-    const before = await sentSeq(setBadgeCount);
-    vi.spyOn(Date, "now").mockReturnValue(before + 1_000);
+    const before = await sentGeneration(setBadgeCount);
+    expect(await sentGeneration(setBadgeCount)).toBe(before);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(0);
     vi.resetModules();
     const reloaded = await import("./tauri");
 
-    expect(await sentSeq(reloaded.setBadgeCount)).toBeGreaterThan(before);
-    vi.mocked(Date.now).mockRestore();
+    expect(await sentGeneration(reloaded.setBadgeCount)).toBeGreaterThan(before);
+    clock.mockRestore();
   });
 
   it("does not wedge subsequent writes when an earlier setBadgeCount invoke never settles", async () => {

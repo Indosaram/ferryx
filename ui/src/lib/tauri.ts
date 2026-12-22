@@ -9,6 +9,7 @@ import { defaultRemoteClient, getRemoteAuthToken, RemoteClient, type RemotePrefe
 import { invoke, isTauri as isTauriShell } from "@tauri-apps/api/core";
 import { listen, type EventCallback, type UnlistenFn } from "@tauri-apps/api/event";
 import { switchDebug } from "./switchDebug";
+import { BADGE_PAGE_GENERATION_STORAGE_KEY } from "./storageKeys";
 import { shortcutContext, traceShortcutAction } from "./shortcutDiagnostics";
 import { getDurableNativeBinding } from "./nativeTerminalLifecycle";
 import { currentWindowLabel } from "./windowIdentity";
@@ -2074,9 +2075,18 @@ export function normalizeBadgeCount(count: number): number {
 }
 
 /** This window's badge write order, stamped at send: the backend drops a write not newer than
- * the last one from the same window, since invokes may arrive in any order. Seeded with the page's
- * start time so a reloaded page numbers above its predecessor, whose late writes stay dropped. */
-let badgeClientSeq = Date.now();
+ * the last one from the same window, since invokes may arrive in any order. */
+let badgeClientSeq = 0;
+let badgePageGeneration: number | undefined;
+
+/** A number above every earlier page's, so the backend drops a replaced page's late writes without
+ * relying on the wall clock. Web storage outlives reloads and window rebuilds and is updated
+ * synchronously; an earlier page is gone by the time a later one takes its number. */
+function takeBadgePageGeneration(): number {
+  const generation = (Number(window.localStorage.getItem(BADGE_PAGE_GENERATION_STORAGE_KEY)) || 0) + 1;
+  window.localStorage.setItem(BADGE_PAGE_GENERATION_STORAGE_KEY, String(generation));
+  return generation;
+}
 
 /** Sends this window's attention count; the backend shows the badge leader's newest count. */
 export async function setBadgeCount(count: number): Promise<SetBadgeCountResult & { readonly stale?: boolean; readonly shown?: boolean }> {
@@ -2084,8 +2094,13 @@ export async function setBadgeCount(count: number): Promise<SetBadgeCountResult 
   if (!isTauri()) {
     return { supported: false, count: normalizedCount };
   }
+  badgePageGeneration ??= takeBadgePageGeneration();
   badgeClientSeq += 1;
-  return invokeCommand("cmd_notification_set_badge_count", { count: normalizedCount, clientSeq: badgeClientSeq });
+  return invokeCommand("cmd_notification_set_badge_count", {
+    count: normalizedCount,
+    pageGeneration: badgePageGeneration,
+    clientSeq: badgeClientSeq,
+  });
 }
 
 export async function saveSession(session: import('./types').PersistedWorkspaceSession): Promise<void> {
