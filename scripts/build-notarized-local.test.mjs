@@ -14,6 +14,7 @@ import {
 } from "./build-notarized-local.mjs";
 
 const SECRET = "untrusted-test-secret-value";
+const VOICE_READY = "voice.cp=/bin/cp\nvoice.meson=1.9.1\nvoice.ninja=1.13.0\nvoice.objcopy=/sysroot/bin/rust-objcopy\n";
 
 function fakeHost({
   version = "2026.1022.6",
@@ -22,6 +23,7 @@ function fakeHost({
   identity = true,
   envText = `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\nTAURI_SIGNING_PRIVATE_KEY_PASSWORD=pw\n`,
   tauri = 0,
+  voice = VOICE_READY,
 } = {}) {
   const calls = [];
   const files = {
@@ -41,6 +43,7 @@ function fakeHost({
     exec: (cmd, args) => {
       calls.push([cmd, ...args].join(" "));
       if (cmd === "cargo" && args[0] === "tauri") return { exit: tauri, out: "" };
+      if (cmd === "bash") return { exit: 0, out: voice };
       if (cmd === "git") return { exit: 0, out: dirty };
       if (cmd === "plutil") return { exit: 0, out: `${installed}\n` };
       if (cmd === "security") {
@@ -79,6 +82,14 @@ test("each missing prerequisite is named", () => {
   assert.match(text, /cargo tauri is not available/);
 });
 
+test("a Mac that cannot build the WebRTC echo cancellation fails the preflight", () => {
+  const { failures } = preflight(fakeHost({ voice: "voice.cp=/bin/cp\nvoice.meson=0.61.2\nvoice.ninja=\nvoice.objcopy=\n" }));
+  assert.equal(failures.length, 3, failures.join("\n"));
+  assert.match(failures[0], /^meson 0\.61\.2 on this Mac is too old/);
+  assert.match(failures[1], /^ninja is missing on this Mac/);
+  assert.match(failures[2], /^llvm-tools is missing on this Mac/);
+});
+
 test("the updater key value never appears in preflight output", () => {
   const ok = preflight(fakeHost());
   const bad = preflight(fakeHost({ installed: "2026.1022.6", identity: false }));
@@ -99,6 +110,7 @@ function recordingSpawn({ cargoTauriBuild = 0 } = {}) {
   const spawn = (cmd, args) => {
     calls.push([cmd, ...args].join(" "));
     if (cmd === "cargo" && args[0] === "tauri" && args[1] === "build") return { status: cargoTauriBuild, stdout: "", stderr: "" };
+    if (cmd === "bash") return { status: 0, stdout: VOICE_READY, stderr: "" };
     if (cmd === "security") return { status: 0, stdout: `  1) ABC "${DEFAULT_SIGNING_IDENTITY}"\n`, stderr: "" };
     if (cmd === "spctl") return { status: 0, stdout: "", stderr: "accepted\nsource=Notarized Developer ID\n" };
     return { status: 0, stdout: "", stderr: "" };
