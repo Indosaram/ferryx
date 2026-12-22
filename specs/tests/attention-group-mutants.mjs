@@ -64,8 +64,8 @@ checkMutants("AttentionGroup", {
   needs_you_leaves_with_lease: [
     "NeedsYouLeavesOnlyByResolution",
     "    ELSE IF ax.demand # \"none\"\n    THEN IF ax.read = \"unread\" THEN",
-    "    ELSE IF ax.demand # \"none\"\n    THEN IF ax.read = \"unread\" /\\ truth.lease # \"expired\" THEN",
-    { alone: true },
+    "    ELSE IF ax.demand # \"none\"\n    THEN IF ax.read = \"unread\" /\\ ax.lease # \"expired\" THEN",
+    { alone: true, also: [["read |-> t.read, ownership |-> t.ownership]", "read |-> t.read, ownership |-> t.ownership, lease |-> t.lease]"]] },
   ],
   deliver_unfair: [
     "NeedsYouEventuallyLeaves",

@@ -56,7 +56,8 @@ export function checkMutants(source, mutants) {
       writeFileSync(join(dir, `${module}.cfg`), cfg);
       const { exitCode, output } = runTlcSpec(join(dir, `${module}.tla`));
       const named = output.match(/(?:Invariant|property) (\w+) is violated/)?.[1] ?? null;
-      const violated = named ?? (alone && output.includes("Temporal properties were violated") ? property : null);
+      // A temporal violation is not named; with one property checked it can only be that one.
+      const violated = named ?? (alone && exitCode === 13 ? property : null);
       const verdict = (exitCode === 12 || exitCode === 13) && violated === property ? "caught" : "NOT CAUGHT";
       console.log(`${name}: expected ${property}, TLC exit ${exitCode}, violated ${violated ?? "none"} -> ${verdict}`);
       if (verdict !== "caught") failures.push(name);
