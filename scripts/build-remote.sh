@@ -39,7 +39,7 @@ with the cache location and this run's requests/hits.
 exit: remote status; 2 usage, 3 no idle host, 4 no roster, 5 claim not ours,
       6 sccache could not be set up on the host (nothing was run),
       10 preflight rustfmt failed, 11 preflight cargo check failed,
-      12 batch merge conflict, 1 untrusted status
+      12 batch merge conflict, 13 batch worktree setup failed, 1 untrusted status
 MSG
   exit 2
 }
@@ -264,6 +264,7 @@ quoted=$(fx_quote_argv "$@")
 echo "build-remote: $host ($transport, slot $build_slot) <- $quoted" >&2
 batch_remote_enter=""
 batch_remote_leave=""
+batch_remote_setup=""
 if [ "$batch_mode" -eq 1 ] && [ "${FERRYX_BATCH_REMOTE_CHECKOUT:-1}" != "0" ]; then
   case "$transport" in
     cloud) ;;
@@ -291,6 +292,9 @@ if [ "$batch_mode" -eq 1 ] && [ "${FERRYX_BATCH_REMOTE_CHECKOUT:-1}" != "0" ]; t
         "_fx_b_head=\$(git rev-parse HEAD 2>/dev/null || true)" \
         "[ \"\$_fx_b_head\" = \"\$_fx_b_sha\" ] || { echo \"batch-gate: expected HEAD \$_fx_b_sha, got \${_fx_b_head:-none}\" >&2; exit 1; }" \
         "echo \"batch-gate: remote testing \$_fx_b_head in \$_fx_b_wt\" >&2")
+      # Runs after the cleanup trap is set, so a failed setup still removes the worktree.
+      batch_remote_setup="$(cat "$HERE/lib/batch-setup.sh")
+fx_batch_setup \"\$_fx_b_repo\" \"\$_fx_b_wt\" || exit 13"
       batch_remote_leave='if [ -n "${_fx_b_wt:-}" ] && [ -n "${_fx_b_repo:-}" ]; then cd "$HOME" || true; git -C "$_fx_b_repo" worktree remove --force "$_fx_b_wt" >/dev/null 2>&1 || rm -rf -- "$_fx_b_wt"; git -C "$_fx_b_repo" worktree prune >/dev/null 2>&1 || true; fi'
       ;;
   esac
@@ -340,6 +344,7 @@ export PATH=\"\$_fx_pf_dir:\$PATH\"
 export FERRYX_PREFLIGHT_SHIM_DIR=\"\$_fx_pf_dir\"
 if [ -n \"\${BASH_VERSION:-}\" ]; then cargo() { \"\$FERRYX_PREFLIGHT_SHIM_DIR/cargo\" \"\$@\"; }; export -f cargo; fi
 trap 'rm -rf \"\$_fx_pf_dir\"; $batch_remote_leave' EXIT
+$batch_remote_setup
 $quoted
 _fx_cmd_rc=\$?
 rm -rf \"\$_fx_pf_dir\"
@@ -353,6 +358,7 @@ $scc_build_env
 $preflight_env
 $batch_remote_enter
 trap '$batch_remote_leave' EXIT
+$batch_remote_setup
 $quoted
 _fx_cmd_rc=\$?
 $batch_remote_leave

@@ -339,7 +339,7 @@ test("build-remote batch mode exits 12 on conflict before claiming host and --at
     writeFileSync(join(scriptsDir, name), readFileSync(src));
     chmodSync(join(scriptsDir, name), 0o755);
   }
-  for (const libName of ["build-host-claims.sh", "batch-gate.sh", "gate-preflight.sh", "split-crates.sh"]) {
+  for (const libName of ["build-host-claims.sh", "batch-gate.sh", "gate-preflight.sh", "split-crates.sh", "batch-setup.sh"]) {
     writeFileSync(join(scriptsDir, "lib", libName), readFileSync(join(SCRIPTS, "lib", libName)));
   }
   writeFileSync(join(scriptsDir, "lib", "prune-shared-target.sh"), "");
@@ -431,7 +431,7 @@ test("build-remote batch mode checks out exact FX_BATCH_MERGED_SHA (never FETCH_
 
   writeFileSync(join(scriptsDir, "build-remote.sh"), readFileSync(join(SCRIPTS, "build-remote.sh")));
   chmodSync(join(scriptsDir, "build-remote.sh"), 0o755);
-  for (const libName of ["build-host-claims.sh", "batch-gate.sh", "gate-preflight.sh", "split-crates.sh"]) {
+  for (const libName of ["build-host-claims.sh", "batch-gate.sh", "gate-preflight.sh", "split-crates.sh", "batch-setup.sh"]) {
     writeFileSync(join(scriptsDir, "lib", libName), readFileSync(join(SCRIPTS, "lib", libName)));
   }
   writeFileSync(join(scriptsDir, "lib", "prune-shared-target.sh"), "");
@@ -524,4 +524,25 @@ FERRYX_BATCH_WT_ROOT='${f.wtRoot}' fx_batch_prepare '${f.repo}' origin/main 1 fe
   child.kill("SIGTERM");
   expect(await closed).toBe(143);
   expect(git(f.origin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ci/"])).toBe("");
+});
+
+test("batch worktree setup builds ui and FFmpeg in the worktree and reports failure as 13", async () => {
+  const f = setupBatchGitFixture("setup");
+  const bin = join(f.root, "setup-bin");
+  const wt = join(f.root, "setup-wt");
+  const calls = join(f.root, "bun.calls");
+  for (const d of [bin, join(wt, "src-tauri"), join(wt, "scripts"), join(wt, "ui")]) mkdirSync(d, { recursive: true });
+  for (const file of ["src-tauri/Cargo.toml", "scripts/fetch-ffmpeg.mjs", "ui/package.json"]) writeFileSync(join(wt, file), "");
+  writeFileSync(join(bin, "bun"), '#!/bin/sh\necho "$*" >>"$BUN_CALLS"\nexit "${BUN_EXIT:-0}"\n');
+  chmodSync(join(bin, "bun"), 0o755);
+  const setup = exit =>
+    Bun.spawnSync(["sh", "-c", `. '${join(SCRIPTS, "lib", "batch-setup.sh")}' && fx_batch_setup '${f.repo}' '${wt}'`], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, BUN_CALLS: calls, BUN_EXIT: exit },
+    });
+  expect(setup("0").exitCode).toBe(0);
+  expect(readFileSync(calls, "utf8")).toContain("scripts/fetch-ffmpeg.mjs");
+  expect(readFileSync(calls, "utf8")).toContain("run --cwd ui build");
+  const failed = setup("1");
+  expect(failed.exitCode).toBe(13);
+  expect(failed.stderr.toString()).toContain("setup failed (exit 13)");
 });
