@@ -81,7 +81,8 @@ function MicSection({ mic }: { mic: RdMicState }) {
   const { latencyMs, stats } = mic;
   return (
     <div data-testid="remote-desktop-stats-mic" className="mt-2 flex flex-col gap-0.5 border-t border-border/60 pt-2">
-      <Metric label="Mic latency">{latencyMs === null ? "—" : `${latencyMs.toFixed(1)} ms`}</Metric>
+      {/* Capture to the host's microphone buffer: the wait in the host's audio graph is not in it. */}
+      <Metric label="Mic latency to host buffer">{latencyMs === null ? "—" : `${latencyMs.toFixed(1)} ms`}</Metric>
       <Metric label="Mic loss">{stats ? `${(stats.lossPermille / 10).toFixed(1)}%` : "—"}</Metric>
       <Metric label="Mic FEC / PLC">{stats ? `${stats.fecFrames} / ${stats.plcFrames}` : "—"}</Metric>
       <Metric label="Mic buffered">{stats ? `${stats.bufferedMs} ms` : "—"}</Metric>
