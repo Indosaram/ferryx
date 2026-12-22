@@ -1,4 +1,6 @@
 //! Viewer side: one Opus packet per 10 ms capture tick.
+use std::time::Duration;
+
 use opus::{Application, Bitrate, Channels, Encoder};
 
 use crate::{FRAME_SAMPLES, MAX_OPUS_BYTES, MIC_FLAG_TALKSPURT_START, SAMPLE_RATE};
@@ -19,6 +21,9 @@ pub struct EncodedTick {
     /// The packet to send, or `None` when DTX suppressed this tick.
     pub opus: Option<Vec<u8>>,
 }
+
+/// How far the encoder's lookahead shifts the decoded audio later (312 samples at 48 kHz).
+pub const ENCODER_LOOKAHEAD: Duration = Duration::from_micros(6_500);
 
 /// Mono 48 kHz VoIP Opus encoder: 10 ms frames, 64 kb/s, in-band FEC tuned
 /// for 10 % loss, DTX on.
@@ -104,6 +109,16 @@ mod tests {
             let n = (frame * FRAME_SAMPLES + i) as f32;
             (n * 300.0 * std::f32::consts::TAU / SAMPLE_RATE as f32).sin() * 0.2
         })
+    }
+
+    #[test]
+    fn lookahead_is_the_published_delay() {
+        let mut encoder = VoiceEncoder::new().unwrap();
+        let samples = encoder.encoder.get_lookahead().unwrap();
+        assert_eq!(
+            Duration::from_micros(samples as u64 * 1_000_000 / u64::from(SAMPLE_RATE)),
+            ENCODER_LOOKAHEAD
+        );
     }
 
     #[test]

@@ -21,8 +21,9 @@ use ferryx_rd_app::{ClientSession, SessionError};
 use ferryx_rd_proto::{ControlMessage, MicFrame, MicSinkState, MicState, MicStats, MicStatus};
 use ferryx_rd_render::{
     AudioError, AudioInputEvent, AudioQueue, CpalAudioInput, VoiceProcessor, MIC_FRAME_SAMPLES,
+    VOICE_PROCESSING_DELAY,
 };
-use ferryx_rd_voice::VoiceEncoder;
+use ferryx_rd_voice::{VoiceEncoder, ENCODER_LOOKAHEAD};
 use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
 
@@ -160,9 +161,18 @@ trait NearEndProcessor: Send {
         frame: &mut [f32; MIC_FRAME_SAMPLES],
         capture_latency: Option<Duration>,
     ) -> Result<(), AudioError>;
+
+    /// How far `clean` shifts the audio later.
+    fn delay(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 impl NearEndProcessor for VoiceProcessor {
+    fn delay(&self) -> Duration {
+        VOICE_PROCESSING_DELAY
+    }
+
     fn clean(
         &mut self,
         frame: &mut [f32; MIC_FRAME_SAMPLES],
@@ -223,7 +233,10 @@ impl MicChain {
         };
         let latency =
             Duration::from_micros(u64::from(self.capture_latency_us.load(Ordering::Relaxed)));
-        let captured_at = Instant::now().checked_sub(latency).unwrap_or(self.epoch);
+        // Voice processing and the codec shift the sound later without moving any timestamp, so
+        // the capture time is dated earlier by as much and the latency the host reports holds.
+        let shifted = latency + self.processor.delay() + ENCODER_LOOKAHEAD;
+        let captured_at = Instant::now().checked_sub(shifted).unwrap_or(self.epoch);
         self.meter(pcm);
         let mut frame = *pcm;
         if let Err(error) = self
