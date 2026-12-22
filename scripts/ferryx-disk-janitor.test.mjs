@@ -440,3 +440,23 @@ test("a target in use stays when reached through a symlinked root or named relat
   expect(existsSync(dep)).toBe(true);
   expect(existsSync(target)).toBe(true);
 });
+
+test("a fingerprint that cannot be removed keeps its build unit, and the error is logged", async () => {
+  const env = setupJanitorEnv("partial-rm");
+  const profile = join(env.wtRoot, ".target-slot-1", "debug");
+  const units = ["0000000000000001", "0000000000000002", "0000000000000003"].map((hash, i) => {
+    const unit = join(profile, "build", `pkg-${hash}`);
+    mkdirSync(unit, { recursive: true });
+    mkdirSync(join(profile, ".fingerprint", `pkg-${hash}`), { recursive: true });
+    makeOld(unit, 10 - i);
+    return unit;
+  });
+  const bin = join(env.root, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "rm"), '#!/bin/sh\ncase "$*" in *.fingerprint*) echo "rm: denied" >&2; exit 1;; esac\nexec /bin/rm "$@"\n');
+  chmodSync(join(bin, "rm"), 0o755);
+  const r = await runJanitor(env, { PATH: `${bin}:${process.env.PATH}`, DRY_RUN: "0" });
+  expect(r.code).toBe(0);
+  expect(units.map(existsSync)).toEqual([true, true, true]);
+  expect(readFileSync(join(env.stateDir, "ferryx-janitor.log"), "utf8")).toContain("rm failed, nothing else pruned");
+});

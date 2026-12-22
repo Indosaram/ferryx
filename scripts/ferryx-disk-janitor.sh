@@ -398,7 +398,8 @@ remove_if_idle() {
   if [ "$DRY_RUN" = 1 ]; then
     log "would remove [$reason]: $path"
   else
-    rm -rf -- "$path" && log "removed [$reason]: $path"
+    local err=""
+    if err=$(rm -rf -- "$path" 2>&1); then log "removed [$reason]: $path"; else log "rm failed [$reason]: $path: $err"; fi
   fi
   removed=$((removed + 1))
 }
@@ -548,7 +549,13 @@ prune_profile() {
   if [ "$DRY_RUN" = 1 ]; then
     log "would prune [$dbg]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
   else
-    printf '%s\0' "${cands[@]}" ${fp_cands[@]+"${fp_cands[@]}"} | xargs -0 rm -rf -- 2>/dev/null || true
+    # Fingerprints first: a unit without one is rebuilt, a fingerprint without its unit is not.
+    local err=""
+    if [ "${#fp_cands[@]}" -gt 0 ] && ! err=$(printf '%s\0' "${fp_cands[@]}" | xargs -0 rm -rf -- 2>&1); then
+      log "rm failed, nothing else pruned [$dbg]: $err"
+      return 0
+    fi
+    err=$(printf '%s\0' "${cands[@]}" | xargs -0 rm -rf -- 2>&1) || log "rm failed [$dbg]: $err"
     log "pruned [$dbg]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
   fi
   removed=$((removed + total_cnt))
@@ -833,7 +840,7 @@ if [ -s "$tmp_cands_file" ]; then
           if [ "$DRY_RUN" = 1 ]; then
             log "would remove [tmp]: count=$tmp_count bytes=$tmp_bytes kept_busy=$((${tmp_busy_1:-0} + ${tmp_busy_2:-0}))"
           else
-            printf '%s\0' "${tmp_final_arr[@]}" | xargs -0 rm -rf -- 2>/dev/null || true
+            tmp_err=$(printf '%s\0' "${tmp_final_arr[@]}" | xargs -0 rm -rf -- 2>&1) || log "rm failed [tmp]: $tmp_err"
             removed=$((removed + tmp_count))
             log "removed [tmp]: count=$tmp_count bytes=$tmp_bytes kept_busy=$((${tmp_busy_1:-0} + ${tmp_busy_2:-0}))"
           fi
