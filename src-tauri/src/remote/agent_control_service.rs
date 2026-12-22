@@ -315,8 +315,8 @@ async fn observe_entry(
     session_id: &str,
     with_last_line: bool,
 ) -> Result<Observed, ScopeError> {
-    // One reader of a session at a time: a stalled older read must not take a newer stamp.
-    let _observing = state
+    // One state reading of a session at a time: a stalled older read must not take a newer stamp.
+    let observing = state
         .agent_events
         .observation_lock(session_id)
         .lock_owned()
@@ -426,22 +426,6 @@ async fn observe_entry(
             .filter(|seen| seen.state == status.state)
             .and_then(|seen| seen.state_since_ms);
     }
-    let last_assistant_line = match &agent {
-        Some(agent) if with_last_line => {
-            let identity = reference_chat_identity(state, &target, Some(agent)).await;
-            last_assistant_line(state, session_id, identity).await
-        }
-        _ => None,
-    };
-    // Only a local PTY's worktree is on this machine; an SSH or legacy pane's path is not.
-    let local_pty = state
-        .machine_services
-        .as_ref()
-        .is_some_and(|services| services.sessions.machine_pty(session_id).is_some());
-    let branch = match (&details.worktree_path, with_last_line && local_pty) {
-        (Some(path), true) => WORKTREE_BRANCHES.branch(path, worktree_branch).await,
-        _ => None,
-    };
     let failed = state
         .machine_services
         .as_ref()
@@ -466,6 +450,46 @@ async fn observe_entry(
         Some(crate::daemon::protocol::AgentOutcome::Done) => Some("done"),
         _ => None,
     };
+    // Everything else that describes this reading is taken with its stamp, under the lock.
+    let lineage = state
+        .machine_services
+        .as_ref()
+        .and_then(|services| services.sessions.lineage_for(session_id));
+    // A provider's own reading on this run's bus is an agent signal even when the screen has
+    // moved on since (hook readings carry no screen revision, so `status` cannot adopt them).
+    // Persisted seeds never reach `latest`, so an empty shell from a previous run still has none.
+    let provider_reported = state
+        .agent_events
+        .latest(session_id)
+        .is_some_and(|seen| seen.state_source == AgentStateSource::Provider);
+    let completion_reported = state.agent_events.completion(session_id).is_some();
+    let inbox =
+        team_machine_open(state).and_then(|team| team.open_asks.lock().get(session_id).copied());
+    // The transcript and branch reads have no timeout and decide nothing about the state, so no
+    // other observer of this session waits for them.
+    drop(observing);
+    if let Some(agent) = agent.as_ref().filter(|_| with_last_line) {
+        let ticket = state.agent_events.begin_line_read();
+        let identity = reference_chat_identity(state, &target, Some(agent)).await;
+        let line = last_assistant_line(state, session_id, identity).await;
+        state
+            .agent_events
+            .finish_line_read(session_id, ticket, line);
+    }
+    // Only a local PTY's worktree is on this machine; an SSH or legacy pane's path is not.
+    let local_pty = state
+        .machine_services
+        .as_ref()
+        .is_some_and(|services| services.sessions.machine_pty(session_id).is_some());
+    let branch = match (&details.worktree_path, with_last_line && local_pty) {
+        (Some(path), true) => WORKTREE_BRANCHES.branch(path, worktree_branch).await,
+        _ => None,
+    };
+    // Taken after the last await: a slow read never carries an older line past a newer one.
+    let last_assistant_line = agent
+        .as_ref()
+        .filter(|_| with_last_line)
+        .and_then(|_| state.agent_events.last_line(session_id));
     let mut entry = serde_json::json!({
         "sessionId": session_id,
         "running": details.running,
@@ -496,10 +520,6 @@ async fn observe_entry(
     }
     // A pane agent control spawned as another pane's child names its parent and depth, and is
     // delegated; every other pane is the person's own (depth 0).
-    let lineage = state
-        .machine_services
-        .as_ref()
-        .and_then(|services| services.sessions.lineage_for(session_id));
     entry["parent"] = serde_json::json!(lineage.as_ref().map(|lineage| lineage.parent.clone()));
     entry["depth"] = serde_json::json!(lineage.as_ref().map_or(0, |lineage| lineage.depth));
     entry["ownership"] = serde_json::json!(if lineage.is_some() {
@@ -510,14 +530,6 @@ async fn observe_entry(
     if failed {
         entry["health"] = serde_json::json!({ "type": "failed", "reason": "the agent exited in the middle of a turn" });
     }
-    // A provider's own reading on this run's bus is an agent signal even when the screen has
-    // moved on since (hook readings carry no screen revision, so `status` cannot adopt them).
-    // Persisted seeds never reach `latest`, so an empty shell from a previous run still has none.
-    let provider_reported = state
-        .agent_events
-        .latest(session_id)
-        .is_some_and(|seen| seen.state_source == AgentStateSource::Provider);
-    let completion_reported = state.agent_events.completion(session_id).is_some();
     let has_agent_signal = agent.is_some()
         || provider_outcome.is_some()
         || completion_reported
@@ -560,7 +572,7 @@ async fn observe_entry(
             ferryx_hub::supervisor::panel_contract::AttentionRead::Unread
         },
         ownership_for(lineage.is_some()),
-        team_machine_open(state).and_then(|team| team.open_asks.lock().get(session_id).copied()),
+        inbox,
     );
     entry["attention"] =
         serde_json::json!(ferryx_hub::supervisor::panel_contract::Attention::of(axes));

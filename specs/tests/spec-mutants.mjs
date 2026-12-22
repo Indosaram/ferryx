@@ -24,11 +24,14 @@ function runTlcSpec(tlaPath) {
  * `mutants` maps a name to [property, text to replace, replacement, options]. With
  * `alone`, the model checks only that property, so a temporal one is identified too.
  * `module` names the module whose constants and cfg the mutant runs under.
+ * `equivalent` names the operator the mutant changes, for a mutant claimed to change nothing:
+ * TLC must find the mutated and the original operator equal in every reachable state. The
+ * operator must be read by properties only, so the mutant reaches the same states.
  */
 export function checkMutants(source, mutants) {
   const spec = readSpec(`${source}.tla`);
   const failures = [];
-  for (const [name, [property, from, to, { alone, module = source, also = [] } = {}]] of Object.entries(mutants)) {
+  for (const [name, [property, from, to, { alone, module = source, also = [], equivalent } = {}]] of Object.entries(mutants)) {
     let mutated = spec;
     let missing = null;
     for (const [before, after] of [[from, to], ...also]) {
@@ -49,6 +52,20 @@ export function checkMutants(source, mutants) {
       }
       cfg = `${cfg.split("\n").filter((row) => !/^(INVARIANT|PROPERTY) /.test(row)).join("\n")}\n${line}\n`;
     }
+    if (equivalent) {
+      const rule = spec.match(new RegExp(`^${equivalent}\\(([^)]*)\\) ==\\n(?:[ \\t]+.*\\n)+`, "m"));
+      const call = mutated.match(new RegExp(`^(\\w+) == ${equivalent}\\((.*)\\)$`, "m"));
+      if (!rule || !call) {
+        failures.push(`${name}: cannot find ${equivalent} and its use`);
+        continue;
+      }
+      mutated = mutated.replace(/^====.*$/m, () => [
+        rule[0].replace(equivalent, `${equivalent}Rule`),
+        `MutantAgrees == ${equivalent}(${call[2]}) = ${equivalent}Rule(${call[2]})`,
+        "====",
+      ].join("\n"));
+      cfg = `${cfg.split("\n").filter((row) => !/^(INVARIANT|PROPERTY) /.test(row)).join("\n")}\nINVARIANT MutantAgrees\n`;
+    }
     const dir = mkdtempSync(join(tmpdir(), `spec-mutant-${name}-`));
     try {
       writeFileSync(join(dir, `${source}.tla`), mutated);
@@ -58,17 +75,18 @@ export function checkMutants(source, mutants) {
       const named = output.match(/(?:Invariant|property) (\w+) is violated/)?.[1] ?? null;
       // A temporal violation is not named; with one property checked it can only be that one.
       const violated = named ?? (alone && exitCode === 13 ? property : null);
-      const verdict = (exitCode === 12 || exitCode === 13) && violated === property ? "caught" : "NOT CAUGHT";
-      console.log(`${name}: expected ${property}, TLC exit ${exitCode}, violated ${violated ?? "none"} -> ${verdict}`);
-      if (verdict !== "caught") failures.push(name);
+      const ok = equivalent ? exitCode === 0 : (exitCode === 12 || exitCode === 13) && violated === property;
+      const verdict = equivalent ? (ok ? "equivalent" : "NOT EQUIVALENT") : ok ? "caught" : "NOT CAUGHT";
+      console.log(`${name}: expected ${property ?? "no difference"}, TLC exit ${exitCode}, violated ${violated ?? "none"} -> ${verdict}`);
+      if (!ok) failures.push(name);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   }
 
   if (failures.length > 0) {
-    console.error(`${source} mutants not caught by their named property: ${failures.join(", ")}`);
+    console.error(`${source} mutants without their expected verdict: ${failures.join(", ")}`);
     process.exit(1);
   }
-  console.log(`All ${Object.keys(mutants).length} ${source} mutants caught by their named property.`);
+  console.log(`All ${Object.keys(mutants).length} ${source} mutants have their expected verdict.`);
 }

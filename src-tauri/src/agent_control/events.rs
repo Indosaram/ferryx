@@ -659,6 +659,13 @@ struct LastMark {
     head: u64,
 }
 
+/// The last assistant line of each session, from the latest-started read that has finished.
+#[derive(Default)]
+struct LineReads {
+    started: u64,
+    newest: HashMap<String, (u64, Option<String>)>,
+}
+
 /// Retained agent-control observations. Publishing also forwards a slim machine event when the
 /// machine stream is attached.
 pub struct AgentEventBus {
@@ -672,6 +679,7 @@ pub struct AgentEventBus {
     removal_sink: Mutex<Option<RemovalSink>>,
     /// Per session: held by one reader from its first content read until it takes its stamp.
     observations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    lines: Mutex<LineReads>,
     tx: broadcast::Sender<AgentObservation>,
     /// The id of every session [`Self::remove_session`] removed, with [`Self::head`] at its
     /// removal, so machine sockets can tell their peers the session is gone and drop its older
@@ -893,6 +901,7 @@ impl AgentEventBus {
             observation_sink: Mutex::new(None),
             removal_sink: Mutex::new(None),
             observations: Mutex::new(HashMap::new()),
+            lines: Mutex::default(),
             tx,
             removed_tx,
             history_tx,
@@ -1115,8 +1124,30 @@ impl AgentEventBus {
         Some(since.parse().ok())
     }
 
-    /// The lock a reader of `session_id` holds while it reads the session's content and until
-    /// [`Self::attention_record`] stamps it, so that stamp order is content order.
+    /// Numbers a last-line read before it starts; see [`Self::finish_line_read`].
+    pub fn begin_line_read(&self) -> u64 {
+        let mut lines = self.lines.lock();
+        lines.started += 1;
+        lines.started
+    }
+
+    /// Keeps `line` unless a read started after `ticket` has already finished. Line reads run
+    /// outside the observation lock, so a slow one may finish after a newer one.
+    pub fn finish_line_read(&self, session_id: &str, ticket: u64, line: Option<String>) {
+        let mut lines = self.lines.lock();
+        let held = lines.newest.entry(session_id.to_owned()).or_default();
+        if ticket > held.0 {
+            *held = (ticket, line);
+        }
+    }
+
+    /// The line of the latest-started read of `session_id` that has finished.
+    pub fn last_line(&self, session_id: &str) -> Option<String> {
+        self.lines.lock().newest.get(session_id)?.1.clone()
+    }
+
+    /// The lock a reader of `session_id` holds while it reads what decides the session's state
+    /// and until [`Self::attention_record`] stamps it, so that stamp order is state order.
     pub fn observation_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.observations.lock();
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
@@ -1164,6 +1195,7 @@ impl AgentEventBus {
         log.settled_prompt_episodes.remove(session_id);
         log.retained.retain(|row| row.session_id != session_id);
         drop(log);
+        self.lines.lock().newest.remove(session_id);
         let input = self.inputs.lock().sessions.remove(session_id).is_some();
         let sink = self.removal_sink.lock().clone();
         if let Some(sink) = sink {

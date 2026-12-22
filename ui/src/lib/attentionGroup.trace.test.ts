@@ -237,8 +237,9 @@ function runScenario(): Record<string, unknown>[] {
       sumWaiting: summary.waitingCount,
       sumDone: summary.doneCount,
     };
-    expect(shown, `step ${index + 1}`).toBe(step.shown);
-    expect(heldStamp, `step ${index + 1} held stamp`).toBeGreaterThanOrEqual(held);
+    // Soft: one wrong step must not hide the verdict on the later ones.
+    expect.soft(shown, `step ${index + 1}`).toBe(step.shown);
+    expect.soft(heldStamp, `step ${index + 1} held stamp`).toBeGreaterThanOrEqual(held);
     held = heldStamp;
     return line;
   });
@@ -259,10 +260,10 @@ describe("attention group trace", () => {
     const lines = runScenario();
     const ui = lines.filter((line) => line.kind === "ui");
     // The late frame was dropped; the repeat of the held stamp changed nothing.
-    expect(ui[6]).toMatchObject({ stamp: 9_500, heldStamp: 10_000 });
-    expect(ui[7]).toMatchObject({ stamp: 10_000, heldStamp: 10_000 });
+    expect.soft(ui[6]).toMatchObject({ stamp: 9_500, heldStamp: 10_000 });
+    expect.soft(ui[7]).toMatchObject({ stamp: 10_000, heldStamp: 10_000 });
     for (const line of lines.filter((row) => row.stale === true)) {
-      expect(line).toMatchObject({ sumWorking: 0, sumWaiting: 0 });
+      expect.soft(line).toMatchObject({ sumWorking: 0, sumWaiting: 0 });
     }
 
     const dir = process.env.FERRYX_TRACE_OUT_DIR;
@@ -292,14 +293,43 @@ describe("attention group trace", () => {
     }
   });
 
-  it("drops an older panel frame and takes the held stamp announced again", () => {
+  // The paired rules of the scenario, each from a fresh store so each can fail on its own.
+  it.each<[string, Frame, TerminalActivity | undefined, AttentionGroup]>([
+    [
+      "a paired host's read of an older episode never hides the pane's new question",
+      { axes: axes("none", "stopped", "none", "read"), episode: 2, stamp: at(35), lastSeenAtMs: at(635) },
+      local("waiting", { seen: false, episodeAtMs: at(35) }), "needsYou",
+    ],
+    [
+      "a completion the supervisor handles never pings a pane that has not looked",
+      { axes: axes("none", "stopped", "reported", "unread", "supervisor"), episode: 4, stamp: at(36), completedAtMs: at(36) },
+      local("done", { seen: false, episodeAtMs: at(36) }), "seen",
+    ],
+  ])("%s", (_name, frame, pane, expected) => {
+    const session = fleetSession("laptop", frame);
+    applySessionStatusEvent({ type: "panel.session", sessionRef: session.sessionRef, session } as never);
+    const merged = withAttention(pane, attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND]);
+    expect(merged ? groupOf(merged) : "seen").toBe(expected);
+  });
+
+  it("drops an older panel frame in applyPanelEvent", () => {
     const frame = { stamp: at(5), axes: axes("none", "working", "none", "unread"), episode: 2 };
     const put = (snapshot: ReturnType<typeof emptyPanelSnapshot>, session: FleetSession) =>
       applyPanelEvent(snapshot, { type: "panel.session", session } as never);
     const held = put(emptyPanelSnapshot(), fleetSession("laptop", frame));
     expect(put(held, fleetSession("laptop", { ...frame, stamp: at(4) }))).toBe(held);
-    expect(put(held, fleetSession("laptop", { ...frame, stale: true })).sessions[0]?.stale).toBe(true);
+  });
 
+  it("takes the held stamp announced again in applyPanelEvent", () => {
+    const frame = { stamp: at(5), axes: axes("none", "working", "none", "unread"), episode: 2 };
+    const put = (snapshot: ReturnType<typeof emptyPanelSnapshot>, session: FleetSession) =>
+      applyPanelEvent(snapshot, { type: "panel.session", session } as never);
+    const held = put(emptyPanelSnapshot(), fleetSession("laptop", frame));
+    expect(put(held, fleetSession("laptop", { ...frame, stale: true })).sessions[0]?.stale).toBe(true);
+  });
+
+  it("takes the held stamp announced again in sessionStatusStore", () => {
+    const frame = { stamp: at(5), axes: axes("none", "working", "none", "unread"), episode: 2 };
     const ref = `laptop:${BACKEND}`;
     applySessionStatusEvent({ type: "panel.session", sessionRef: ref, session: fleetSession("laptop", frame) } as never);
     applySessionStatusEvent({ type: "panel.session", sessionRef: ref, session: fleetSession("laptop", { ...frame, stale: true }) } as never);
@@ -316,6 +346,7 @@ describe("attention group trace", () => {
     expect(attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND]?.group).toBe("needsYou");
   });
 
+  // Coverage, not a regression test: the code before equal stamps were taken kept the loaded row too.
   it("keeps the loaded row over a held one of the same stamp", async () => {
     const frame = { stamp: at(5), axes: axes("none", "working", "none", "unread"), episode: 2 };
     const ref = `laptop:${BACKEND}`;
@@ -328,26 +359,42 @@ describe("attention group trace", () => {
     expect(getSessionStatusSnapshot().sessionsByRef.get(ref)?.stale).toBe(true);
   });
 
-  it("derives a row once: an expired lease stays seen on every surface", () => {
+  it.each<[string, (status: ReturnType<typeof getSessionStatusSnapshot>) => unknown, unknown]>([
+    [
+      "attentionBySessionIdFor",
+      (status) => attentionBySessionIdFor(status, [])[BACKEND]?.group,
+      "seen",
+    ],
+    [
+      "groupOf(session)",
+      (status) => groupOf(status.sessions[0]!),
+      "seen",
+    ],
+    [
+      "withAttention(local working, entry)",
+      (status) => groupOf(withAttention(local("working"), attentionBySessionIdFor(status, [])[BACKEND])!),
+      "working",
+    ],
+    [
+      "mergeUnmountedDaemonWorktreeActivities",
+      (status) =>
+        mergeUnmountedDaemonWorktreeActivities({
+          mountedSummaries: {}, scopedSummaries: {}, daemonSessions: status.sessions, boundBackendKeys: new Set(),
+          registeredProjects: [{ workspaceId: "default", repoRoot: "/repo", name: "repo" } as never], inactiveProjectWorktrees: {},
+        }).worktreeActivityByKey,
+      {},
+    ],
+  ])("derives a row once on %s", (_surface, read, expected) => {
     const session = fleetSession("local", {
       stamp: at(2), axes: axes("none", "working", "reported", "unread"), episode: 2,
       completedAtMs: at(1), leaseExpiresAtMs: at(3),
     });
     vi.setSystemTime(at(5));
     applySessionStatusEvent({ type: "panel.session", sessionRef: session.sessionRef, session } as never);
-    const status = getSessionStatusSnapshot();
-    const entry = attentionBySessionIdFor(status, [])[BACKEND];
-    expect(entry?.group).toBe("seen");
-    expect(groupOf(status.sessions[0]!)).toBe("seen");
-    expect(groupOf(withAttention(local("working"), entry)!)).toBe("working");
-    const unmounted = mergeUnmountedDaemonWorktreeActivities({
-      mountedSummaries: {}, scopedSummaries: {}, daemonSessions: status.sessions, boundBackendKeys: new Set(),
-      registeredProjects: [{ workspaceId: "default", repoRoot: "/repo", name: "repo" } as never], inactiveProjectWorktrees: {},
-    });
-    expect(unmounted.worktreeActivityByKey).toEqual({});
+    expect(read(getSessionStatusSnapshot())).toEqual(expected);
   });
 
-  it("never compares a paired host's read or completion time with this device's clock", () => {
+  it("never compares a paired host's read time with a local waiting episode", () => {
     const session = fleetSession("laptop", {
       stamp: at(50), axes: axes("none", "stopped", "none", "read"), episode: 1, lastSeenAtMs: at(650),
     });
@@ -355,36 +402,92 @@ describe("attention group trace", () => {
     const entry = attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND];
     const question = local("waiting", { seen: false, episodeAtMs: at(100) });
     expect(groupOf(withAttention(question, entry)!)).toBe("needsYou");
+  });
 
+  it("never lets a local seen time swallow a paired host's next completion", () => {
     // A pane seen here, on a clock ahead of the host, does not swallow the host's next completion.
     const completed = { group: "seen" as const, pairedClock: true, completedAtMs: at(60), lastSeenAtMs: null };
     const stalePane = local("done", { seen: false, source: undefined, lastSeenAtMs: at(700) });
     expect(withAttention(stalePane, completed)?.lastSeenAtMs).toBeNull();
   });
 
-  it("never draws a completion the supervisor handles as unread", () => {
-    const frame = { stamp: at(5), axes: axes("none", "stopped", "reported", "unread", "supervisor"), episode: 2, completedAtMs: at(4) };
-    const entry = attentionBySessionIdFor({ ...getSessionStatusSnapshot(), sessions: [fleetSession("local", frame)] }, [])[BACKEND];
-    expect(withAttention(undefined, entry)).toBeUndefined();
-    expect(groupOf({ attention: entry })).toBe("seen");
-    expect(groupOf({ ...local("done", { seen: true, source: undefined }), attention: entry })).toBe("seen");
-
-    const ref = `local:${BACKEND}`;
-    applySessionStatusEvent({ type: "panel.session", sessionRef: ref, session: fleetSession("local", frame) } as never);
-    recordOptimisticAck(ref, "ep-2");
-    const acked = attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND];
-    expect(groupOf({ ...local("working", { seen: false, source: undefined }), attention: acked })).toBe("seen");
-    for (const session of [frame, { ...frame, axes: axes("error", "stopped", "none", "unread", "supervisor"), outcome: "error" as const }]) {
-      const judged = attentionBySessionIdFor({ ...getSessionStatusSnapshot(), sessions: [fleetSession("local", session)] }, [])[BACKEND];
-      expect(groupOf({ ...local("done", { seen: false, source: undefined }), attention: judged })).toBe("seen");
-    }
+  it.each<[string, () => unknown, unknown]>([
+    [
+      "with undefined local activity",
+      () => {
+        const frame = { stamp: at(5), axes: axes("none", "stopped", "reported", "unread", "supervisor"), episode: 2, completedAtMs: at(4) };
+        const entry = attentionBySessionIdFor({ ...getSessionStatusSnapshot(), sessions: [fleetSession("local", frame)] }, [])[BACKEND];
+        return withAttention(undefined, entry);
+      },
+      undefined,
+    ],
+    [
+      "in groupOf({ attention })",
+      () => {
+        const frame = { stamp: at(5), axes: axes("none", "stopped", "reported", "unread", "supervisor"), episode: 2, completedAtMs: at(4) };
+        const entry = attentionBySessionIdFor({ ...getSessionStatusSnapshot(), sessions: [fleetSession("local", frame)] }, [])[BACKEND];
+        return groupOf({ attention: entry });
+      },
+      "seen",
+    ],
+    [
+      "with seen local done",
+      () => {
+        const frame = { stamp: at(5), axes: axes("none", "stopped", "reported", "unread", "supervisor"), episode: 2, completedAtMs: at(4) };
+        const entry = attentionBySessionIdFor({ ...getSessionStatusSnapshot(), sessions: [fleetSession("local", frame)] }, [])[BACKEND];
+        return groupOf({ ...local("done", { seen: true, source: undefined }), attention: entry });
+      },
+      "seen",
+    ],
+    [
+      "with an optimistic ack over unseen local working",
+      () => {
+        const frame = { stamp: at(5), axes: axes("none", "stopped", "reported", "unread", "supervisor"), episode: 2, completedAtMs: at(4) };
+        const ref = `local:${BACKEND}`;
+        applySessionStatusEvent({ type: "panel.session", sessionRef: ref, session: fleetSession("local", frame) } as never);
+        recordOptimisticAck(ref, "ep-2");
+        const acked = attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND];
+        return groupOf({ ...local("working", { seen: false, source: undefined }), attention: acked });
+      },
+      "seen",
+    ],
+    [
+      "with unseen local done over a supervisor completion",
+      () => {
+        const frame = { stamp: at(5), axes: axes("none", "stopped", "reported", "unread", "supervisor"), episode: 2, completedAtMs: at(4) };
+        const judged = attentionBySessionIdFor({ ...getSessionStatusSnapshot(), sessions: [fleetSession("local", frame)] }, [])[BACKEND];
+        return groupOf({ ...local("done", { seen: false, source: undefined }), attention: judged });
+      },
+      "seen",
+    ],
+    [
+      "with unseen local done over a supervisor error",
+      () => {
+        const frame = {
+          stamp: at(5), axes: axes("error", "stopped", "none", "unread", "supervisor"),
+          episode: 2, completedAtMs: at(4), outcome: "error" as const,
+        };
+        const judged = attentionBySessionIdFor({ ...getSessionStatusSnapshot(), sessions: [fleetSession("local", frame)] }, [])[BACKEND];
+        return groupOf({ ...local("done", { seen: false, source: undefined }), attention: judged });
+      },
+      "seen",
+    ],
+  ])("never draws a completion the supervisor handles as unread (%s)", (_label, evaluate, expected) => {
+    expect(evaluate()).toBe(expected);
   });
 
-  it("lets fresh local work beat a stale failure and a remote read clear local waiting", () => {
+  it("lets fresh local work beat a stale failure", () => {
     const failedSeen = { group: "seen" as const, read: true, outcome: "error" as const, failed: true };
     expect(groupOf({ ...local("working"), attention: failedSeen })).toBe("working");
+  });
+
+  it("lets a remote read clear earlier local waiting", () => {
     const answered = { group: "seen" as const, read: true, episodeId: "ep-3", lastSeenAtMs: at(16) };
     expect(groupOf({ ...local("waiting", { seen: false, episodeAtMs: at(14) }), attention: answered })).toBe("seen");
+  });
+
+  it("keeps newer local waiting over an earlier remote read", () => {
+    const answered = { group: "seen" as const, read: true, episodeId: "ep-3", lastSeenAtMs: at(16) };
     expect(groupOf({ ...local("waiting", { seen: false, episodeAtMs: at(17) }), attention: answered })).toBe("needsYou");
   });
 });
