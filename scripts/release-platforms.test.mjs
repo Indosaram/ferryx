@@ -2316,7 +2316,12 @@ test("finalizeMacosBundle: a Developer ID release without the mic driver fails b
     );
     assert.deepEqual(fixture.calls, [], "nothing is signed or submitted");
 
-    finalizeMacosBundle({ ...args, signingIdentity: "-" });
+    // The fixture reports a Developer ID signature; an ad-hoc bundle reports Signature=adhoc.
+    const adhocExec = (command, commandArgs, opts) =>
+      command === "codesign" && commandArgs[0] === "-dv"
+        ? { status: 0, stdout: "", stderr: "Signature=adhoc\n" }
+        : fixture.exec(command, commandArgs, opts);
+    finalizeMacosBundle({ ...args, signingIdentity: "-", exec: adhocExec });
     finalizeMacosBundle({ ...args, signingIdentity: null });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
