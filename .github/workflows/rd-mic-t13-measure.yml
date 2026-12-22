@@ -12,7 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         scenario: [direct]
-    name: measure (${{ matrix.scenario }})
+        attempt: [1, 2, 3, 4]
+    name: measure (${{ matrix.scenario }} ${{ matrix.attempt }})
     runs-on: ubuntu-latest
     timeout-minutes: 22
     steps:
@@ -75,6 +76,6 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: result-${{ matrix.scenario }}
+          name: result-${{ matrix.scenario }}-${{ matrix.attempt }}
           path: out
           retention-days: 7

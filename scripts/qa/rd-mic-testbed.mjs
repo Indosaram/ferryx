@@ -17,7 +17,7 @@
 // (namespaces), pipewire, wireplumber, pipewire-pulse, pipewire-alsa, pactl and Xvfb.
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -65,7 +65,15 @@ async function main() {
   await mkdir(out, { recursive: true });
   await mkdir(path.join(homedir(), ".cache/vtmp"), { recursive: true });
   const root = await mkdtemp(path.join(homedir(), ".cache/vtmp/rdmic-"));
-  const cleanups = [() => rm(root, { recursive: true, force: true })];
+  // Removed last to first: the daemons stop, their own log files are kept, then the tree goes.
+  const cleanups = [
+    () => rm(root, { recursive: true, force: true }),
+    async () => {
+      for (const file of await readdir(root, { recursive: true })) {
+        if (/\.log(\.\d+)?$/.test(file)) await copyFile(path.join(root, file), path.join(out, file.replaceAll(path.sep, "-")));
+      }
+    },
+  ];
   const id = process.pid % 100000;
   const hostNs = `rdm-h${id}`;
   const viewerNs = `rdm-v${id}`;
@@ -95,7 +103,6 @@ async function main() {
       FERRYX_ALLOW_INSECURE_RELAY: "1",
       FERRYX_ALLOW_INSECURE_DIRECT: "1",
       FERRYX_RD_STUN_SERVERS: "",
-      FERRYX_MACHINE_TOKEN: "rd-mic-testbed-token",
       FERRYX_DEPLOYMENT_MODE: "selfhost",
       // Both instances run on one machine id: a device key would make the second sign-in take
       // over the first one's account record.
@@ -116,7 +123,8 @@ async function main() {
       return { ...shared, HOME: dirs.home, FERRYX_RUNTIME_DIR: dirs.run, FERRYX_DATA_DIR: dirs.data };
     };
     await mkdir(shared.XDG_RUNTIME_DIR, { mode: 0o700 });
-    const hostEnv = await instance("host");
+    // The host alone holds the relay's machine token: a second daemon announcing it is refused.
+    const hostEnv = { ...(await instance("host")), FERRYX_MACHINE_TOKEN: "rd-mic-testbed-token" };
     const viewerEnv = await instance("viewer");
 
     // Every process runs as this user inside its namespace.
@@ -181,7 +189,7 @@ async function main() {
       FERRYX_ACCOUNT_RELAY_ORIGIN: RELAY_ORIGIN,
       FERRYX_ACCOUNT_DATA_DIR: accountDir,
     };
-    await start("relay", hostNs, relayEnv, [args["relay-bin"], "--port", String(RELAY_PORT), "--machine-token", shared.FERRYX_MACHINE_TOKEN], /listening|bound|ferryx-relay/i);
+    await start("relay", hostNs, relayEnv, [args["relay-bin"], "--port", String(RELAY_PORT), "--machine-token", hostEnv.FERRYX_MACHINE_TOKEN], /listening|bound|ferryx-relay/i);
     await start("forward", viewerNs, viewerEnv, [process.execPath, path.resolve(import.meta.path), "--forward", String(RELAY_PORT)], /FORWARDING/);
     await start("host-daemon", hostNs, { ...hostEnv, FERRYX_RELAY_URL: RELAY_ORIGIN }, [args.ferryx, "--daemon"], /FERRYX_DAEMON_READY/);
     await start("viewer-daemon", viewerNs, viewerEnv, [args.ferryx, "--daemon"], /FERRYX_DAEMON_READY/);
