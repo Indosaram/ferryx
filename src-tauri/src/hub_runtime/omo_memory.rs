@@ -943,6 +943,10 @@ mod tests {
         let cfg = ferryx_hub::supervisor_home::supervisors_file_in(home.path());
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         std::fs::write(&cfg, "{bad json").unwrap();
-        assert_eq!(resolve_scope(home.path().to_path_buf()).await, None);
+        let default = ferryx_hub::supervisor_home::SupervisorId::default();
+        assert_eq!(
+            resolve_scope(home.path().to_path_buf(), &default).await,
+            None
+        );
     }
 }
