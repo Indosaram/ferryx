@@ -645,6 +645,8 @@ struct Files {
     settled: BTreeMap<String, Vec<Ancestor>>,
     /// Files whose copies the owner removed since the last export.
     answered: BTreeSet<String>,
+    /// An edit is open that was not committed: nothing may replace the file.
+    draft: bool,
     /// Every version it exported or was given (content, tombstone), with its latest time.
     seen: BTreeMap<(String, String, bool), String>,
     clock: u32,
@@ -661,6 +663,7 @@ impl Files {
             copies: Vec::new(),
             settled: BTreeMap::new(),
             answered: BTreeSet::new(),
+            draft: false,
             seen: BTreeMap::new(),
             clock: 0,
         }
@@ -753,7 +756,7 @@ impl Files {
                 .copies
                 .iter()
                 .any(|copy| copy.version().names(&row.version()));
-        let follows = held.is_some() && held == row.parent_sha256;
+        let follows = !self.draft && held.is_some() && held == row.parent_sha256;
         if self.see(row) && !returns && !follows {
             let contains = if row.deleted {
                 held.is_none()
@@ -770,7 +773,7 @@ impl Files {
                 self.text.remove(key);
             }
             !self.text.contains_key(key)
-        } else if held.is_none() || held == row.parent_sha256 {
+        } else if held.is_none() || follows {
             self.text.insert(key.clone(), row.content.clone());
             self.copies.retain(|copy| copy.content != row.content);
             true
@@ -935,6 +938,27 @@ async fn keeping_the_own_version_of_a_conflict_reaches_every_machine() {
     }
     assert_eq!(hub.contents(NOTE).await, ["from b"]);
     assert_at_rest(&hub, &mut [&mut a, &mut b, &mut c]).await;
+}
+
+/// The owner keeps what was committed: that is newer than the version kept beside it.
+#[tokio::test]
+async fn dropping_an_open_edit_and_the_copy_beside_it_leaves_no_machine_apart() {
+    let hub = Machine::new("hub", "work").await;
+    let (mut a, mut b) = (Files::new("a").await, Files::new("b").await);
+    a.write(Some("base"));
+    settle(&hub, &mut [&mut a, &mut b]).await;
+    b.draft = true;
+    a.write(Some("from a"));
+    settle(&hub, &mut [&mut a, &mut b]).await;
+    assert_eq!((b.note(), b.copies.len()), (Some("base"), 1));
+
+    b.draft = false;
+    b.remove_copies();
+    settle(&hub, &mut [&mut a, &mut b]).await;
+
+    assert_eq!((a.note(), b.note()), (Some("base"), Some("base")));
+    assert_eq!(hub.contents(NOTE).await, ["base"]);
+    assert_at_rest(&hub, &mut [&mut a, &mut b]).await;
 }
 
 /// The hub's own harness holds one side, too.
