@@ -30,7 +30,10 @@ pub enum DecodeError {
 
 fn is_safe_model_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
-        || matches!(c, '.' | '_' | '/' | ':' | '@' | '+' | ',' | '=' | '[' | ']' | '-')
+        || matches!(
+            c,
+            '.' | '_' | '/' | ':' | '@' | '+' | ',' | '=' | '[' | ']' | '-'
+        )
 }
 
 /// Create-session startup objects. Unknown keys, including any client argv, are refused.

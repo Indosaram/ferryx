@@ -2641,7 +2641,7 @@ async fn agent_launch_child() {
             ))
             .unwrap();
         let mut managed_req = request(workspace.clone());
-        managed_req.worktree = Some(WorktreeIdentity {
+        managed_req.worktree = Some(crate::remote::machine_protocol::WorktreeIdentity {
             ws_id: workspace.clone(),
             slug: "launch-wt".into(),
         });
@@ -2808,8 +2808,7 @@ async fn spawn_machine_agent_launch_covers_checkouts_replay_and_refusals() {
         std::fs::create_dir_all(root.path().join("bin")).unwrap();
 
         crate::worktree::run_git(&repo_root, &["init"]).unwrap();
-        crate::worktree::run_git(&repo_root, &["config", "user.email", "test@ferryx.dev"])
-            .unwrap();
+        crate::worktree::run_git(&repo_root, &["config", "user.email", "test@ferryx.dev"]).unwrap();
         crate::worktree::run_git(&repo_root, &["config", "user.name", "Ferryx Test"]).unwrap();
         std::fs::write(repo_root.join("README.md"), "hello\n").unwrap();
         crate::worktree::run_git(&repo_root, &["add", "README.md"]).unwrap();

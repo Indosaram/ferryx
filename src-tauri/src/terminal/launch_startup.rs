@@ -39,7 +39,10 @@ fn validate_option_value(raw: &str) -> Result<&str, &'static str> {
 
 fn is_safe_model_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
-        || matches!(c, '.' | '_' | '/' | ':' | '@' | '+' | ',' | '=' | '[' | ']' | '-')
+        || matches!(
+            c,
+            '.' | '_' | '/' | ':' | '@' | '+' | ',' | '=' | '[' | ']' | '-'
+        )
 }
 
 fn validate_model_value(raw: &str) -> Result<&str, &'static str> {
@@ -393,8 +396,8 @@ mod tests {
             ]
         );
 
-        let full = resolve_agent_launch_plan("codex", None, Some("xhigh"), Some("full-access"))
-            .unwrap();
+        let full =
+            resolve_agent_launch_plan("codex", None, Some("xhigh"), Some("full-access")).unwrap();
         assert_eq!(
             full.args,
             vec![
@@ -554,7 +557,10 @@ mod tests {
         for agent in ["aider", "crush", "droid", "gjc", "grok", "omp", "pi"] {
             let plan = resolve_agent_launch_plan(agent, None, None, None).unwrap();
             assert_eq!(plan.agent_id, agent);
-            assert!(plan.args.is_empty(), "{agent} bare launch should pass no args");
+            assert!(
+                plan.args.is_empty(),
+                "{agent} bare launch should pass no args"
+            );
             assert_eq!(
                 resolve_agent_launch_plan(agent, Some("m"), None, None),
                 Err(AGENT_LAUNCH_UNSUPPORTED),

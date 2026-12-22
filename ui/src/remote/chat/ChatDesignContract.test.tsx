@@ -223,7 +223,7 @@ describe("chat design contract", () => {
       showsInterrupt: false,
       offersQueue: false,
       offersSteer: false,
-      primaryFollowUp: null as const,
+      primaryFollowUp: null,
       stopInPrimarySlot: false,
       stopButton: null,
       handleSend: vi.fn(),
