@@ -1109,7 +1109,7 @@ fn mic_sink(state: MicSinkState) -> RdHostMicSink {
 /// while it has none. Its hub cannot call into this process, and worker control is
 /// request/response only.
 const WORKER_MIC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-const WORKER_MIC_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const WORKER_MIC_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 /// Consecutive failed status calls after which the worker's guests are gone.
 const WORKER_MIC_FAILURES: u32 = 3;
 
@@ -1140,8 +1140,8 @@ impl MicTalkers {
         self.merge(&self.state.lock().0)
     }
 
-    /// Records the worker's guests if given, then reports the merged list when it changed,
-    /// or always when `force` (a sink change that Settings has to re-read).
+    /// Records the worker's guests if given. `rd-host-mic` goes out only when the merged list
+    /// changed; `force` still tells Settings to re-read after a sink change.
     fn publish(&self, worker: Option<Vec<String>>, force: bool) {
         // Held across the sends, so two reporters cannot deliver out of order.
         let mut state = self.state.lock();
@@ -1155,9 +1155,11 @@ impl MicTalkers {
         let Some(sink) = self.sink.read().clone() else {
             return;
         };
-        sink(MIC_EVENT, serde_json::json!({ "activeGuests": names }));
+        if names != state.1 {
+            sink(MIC_EVENT, serde_json::json!({ "activeGuests": names }));
+            state.1 = names;
+        }
         sink(STATE_CHANGED_EVENT, serde_json::json!({}));
-        state.1 = names;
     }
 }
 
