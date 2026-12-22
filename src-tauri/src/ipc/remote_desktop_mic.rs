@@ -1139,7 +1139,10 @@ mod tests {
         let sent_at_close = closed
             .recv_timeout(Duration::from_secs(10))
             .expect("close() returns");
-        assert_eq!(sent_at_close, 1, "the frame in progress left before close()");
+        assert_eq!(
+            sent_at_close, 1,
+            "the frame in progress left before close()"
+        );
 
         let mut chain = finished
             .recv_timeout(Duration::from_secs(10))
