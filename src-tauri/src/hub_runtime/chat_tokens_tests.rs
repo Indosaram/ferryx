@@ -518,6 +518,10 @@ async fn a_relay_without_the_registry_keeps_default_working_and_refuses_other_bo
     assert!(default.read("slack", "xoxb-added-later").is_some());
     let work = Host::new(&relay, HOLDER, &relay.work, PAIR);
     work.round().await;
+    assert_eq!(work.refusal("slack"), Some("CHAT_TOKEN_UNCONFIRMED"));
+    assert!(work.read("slack", "xoxb-shared-secret").is_none());
+}
+
 #[tokio::test]
 async fn a_save_between_round_write_and_release_keeps_its_relay_claim() {
     let relay = Relay::new(true);
