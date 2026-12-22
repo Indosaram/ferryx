@@ -516,6 +516,9 @@ struct StateInner {
     /// Whether this daemon's view of the lease is settled enough for the hub's self-check to
     /// record an outcome ([`SupervisorLeaseState::view_settled`]).
     view_settled: watch::Sender<bool>,
+    /// Whether the relay answered a lease request yet ([`SupervisorLeaseState::first_answer`]).
+    acked: AtomicBool,
+    first_answer: watch::Sender<bool>,
     /// True once the account has been without a holder for longer than
     /// [`NO_HOLDER_ALERT_AFTER`]; watched so the owner alert is raised and cleared on the change.
     no_holder_alert: watch::Sender<bool>,
@@ -575,6 +578,8 @@ impl SupervisorLeaseState {
                 span_since: parking_lot::Mutex::new(None),
                 no_holder_delivered: parking_lot::Mutex::new(None),
                 view_settled: watch::channel(settled).0,
+                acked: AtomicBool::new(false),
+                first_answer: watch::channel(false).0,
                 no_holder_alert: watch::channel(false).0,
                 lease_peers: parking_lot::Mutex::new(None),
             }),
@@ -724,6 +729,23 @@ impl SupervisorLeaseState {
     /// of a line already told, after a restart or a relay session flap.
     pub fn view_settled(&self) -> bool {
         *self.inner.view_settled.borrow()
+    }
+
+    /// True once this client is done with its first answer from the relay, a pull and a second
+    /// acquire it led to included, or once it knows the relay will not answer. Unlike
+    /// [`Self::view_settled`] it does not wait for a free lease to find a holder, so a person
+    /// who just hosted a bot hears at once why it has none.
+    pub fn subscribe_first_answer(&self) -> watch::Receiver<bool> {
+        self.inner.first_answer.subscribe()
+    }
+
+    fn note_burst_done(&self) {
+        if self.inner.acked.load(Ordering::SeqCst)
+            || self.inner.relay_down.load(Ordering::SeqCst)
+            || matches!(self.role(), Role::Unleased { .. })
+        {
+            self.inner.first_answer.send_if_modified(|done| !std::mem::replace(done, true));
+        }
     }
 
     /// Changes of [`Self::view_settled`].
@@ -916,6 +938,7 @@ impl SupervisorLeaseState {
     fn note_ack(&self, ack: &SupervisorLeaseAck) {
         self.note_lease_peers(ack);
         self.note_relay_view(ack);
+        self.inner.acked.store(true, Ordering::SeqCst);
     }
 
     /// Keeps the lease-capable machines of `ack`; an ack without them changes nothing.
@@ -1591,7 +1614,8 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
 
     /// Executes actions in order; acks of sent requests go back into the machine with the
     /// request's send time and their actions run in the same burst (bounded). A standby whose
-    /// owner stopped the hub never takes part in auto-promotion: only `explicit` acquires go out.
+    /// owner stopped the hub, or is moving the bot here, never takes part in auto-promotion: only
+    /// `explicit` acquires go out.
     /// A standby that knows another holder asks the relay first and auto-acquires only when
     /// its checkpoint state allows it ([`Self::auto_acquire_allowed`]).
     /// A standby paused after a release asks the relay who holds the lease
@@ -1608,7 +1632,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             if matches!(action, Action::SendAcquire { .. })
                 && !explicit
                 && matches!(self.state.role(), Role::Standby { .. })
-                && self.checkpoints.hub_stopped()
+                && self.checkpoints.waits_for_a_person()
             {
                 queue.push_front(Action::SendQuery);
                 continue;
@@ -1793,6 +1817,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 Err(error) => tracing::debug!("supervisor lease request failed: {error}"),
             }
         }
+        self.state.note_burst_done();
     }
 
     /// A move's release: sent only while this machine holds a releasable lease on an open

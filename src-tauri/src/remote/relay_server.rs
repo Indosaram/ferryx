@@ -19927,7 +19927,11 @@ pub(crate) mod tests {
         );
         assert_eq!(
             plain.released,
-            Some(crate::remote::protocol::SupervisorLeaseReleased::default())
+            Some(crate::remote::protocol::SupervisorLeaseReleased {
+                final_checkpoint: Some(false),
+                ..Default::default()
+            }),
+            "it recorded no checkpoint of its own"
         );
     }
 

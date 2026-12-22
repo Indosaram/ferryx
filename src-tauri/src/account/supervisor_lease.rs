@@ -444,6 +444,10 @@ pub fn reservation(row: &SupervisorLeaseRecord) -> Option<(&str, u64)> {
 /// A row from an older epoch reports no target: a restored or replicated row may lag what its
 /// holder ran, so it must never read as a move's final checkpoint. `None` for a row that is not
 /// released.
+///
+/// The row tells a final checkpoint by its times: [`release_inner`] stamps the release, the row
+/// and the checkpoint it records alike. A release without a checkpoint, and the removal of the
+/// holder from the account, leave the checkpoint of an earlier report.
 pub fn release_report(
     row: &SupervisorLeaseRecord,
     epoch: u64,
@@ -452,13 +456,23 @@ pub fn release_report(
     if !row.released {
         return None;
     }
-    let Some((target, until)) = reservation(row).filter(|_| fence_epoch(row.fence) == epoch) else {
-        return Some(SupervisorLeaseReleased::default());
+    let current_epoch = fence_epoch(row.fence) == epoch;
+    let plain = SupervisorLeaseReleased {
+        final_checkpoint: Some(
+            current_epoch
+                && row.checkpoint_id.is_some()
+                && row.checkpoint_at == Some(row.expires_at)
+                && row.updated_at == row.expires_at,
+        ),
+        ..SupervisorLeaseReleased::default()
+    };
+    let Some((target, until)) = reservation(row).filter(|_| current_epoch) else {
+        return Some(plain);
     };
     Some(SupervisorLeaseReleased {
         reserved_for: Some(target.to_string()),
-        reserved_for_label: None,
         reservation_expires_in_secs: Some(until.saturating_sub(now)),
+        ..plain
     })
 }
 
@@ -574,9 +588,21 @@ fn release_inner(
     if row.holder_machine_id != machine_id || row.fence != fence {
         return Ok(false);
     }
+    if row.released
+        && row.reserved_for.is_none()
+        && checkpoint_id.is_none()
+        && target_machine_id.is_none()
+    {
+        // Released already, and this repeat says nothing new: what the first one recorded stands.
+        return Ok(true);
+    }
     let (checkpoint_id, checkpoint_at) = match checkpoint_id {
         Some(checkpoint) => (Some(checkpoint.to_string()), Some(now)),
-        None => (row.checkpoint_id, row.checkpoint_at),
+        // A report made this very second must not read as this release's ([`release_report`]).
+        None => (
+            row.checkpoint_id,
+            row.checkpoint_at.map(|at| at.min(now.saturating_sub(1))),
+        ),
     };
     let lease = SupervisorLeaseRecord {
         user_id: key.user_id.to_string(),

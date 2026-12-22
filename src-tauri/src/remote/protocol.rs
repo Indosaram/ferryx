@@ -537,6 +537,23 @@ pub struct SupervisorLeaseReleased {
     /// lapsed (or the relay epoch moved past it). Set with `reserved_for`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reservation_expires_in_secs: Option<u64>,
+    /// Whether the row's checkpoint is the state its holder ended with, recorded by the release
+    /// itself. False when the release recorded none (a machine removed from the account) or the
+    /// row predates the relay's epoch. `None` from a relay that does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_checkpoint: Option<bool>,
+}
+
+impl SupervisorLeaseReleased {
+    /// Whether the row's checkpoint is its holder's newest state: what the relay says, and always
+    /// for a move, whose holder stood down before it released. `None` when the relay is too old
+    /// to say.
+    pub fn records_final_state(&self) -> Option<bool> {
+        if self.reserved_for.is_some() {
+            return Some(true);
+        }
+        self.final_checkpoint
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1220,12 +1237,13 @@ mod tests {
                     reserved_for: Some("mach-b".into()),
                     reserved_for_label: Some("Laptop B".into()),
                     reservation_expires_in_secs: Some(90),
+                    final_checkpoint: Some(true),
                 }),
                 no_holder: None,
             },
             json!({"type": "SupervisorLeaseAck", "requestId": "q", "outcome": "released", "fence": 3,
                 "holderMachineId": "mach-a", "expiresInSecs": 0,
-                "released": {"reservedFor": "mach-b", "reservedForLabel": "Laptop B", "reservationExpiresInSecs": 90}}),
+                "released": {"reservedFor": "mach-b", "reservedForLabel": "Laptop B", "reservationExpiresInSecs": 90, "finalCheckpoint": true}}),
         );
     }
 

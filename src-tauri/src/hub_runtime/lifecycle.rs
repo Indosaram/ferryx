@@ -477,6 +477,24 @@ where
     crate::supervisor_checkpoint::publish_then_release(publish, release).await
 }
 
+/// Whether the hosted bot's hub acted on a lease this machine was given: it imported what the
+/// lease records and started, or stays stopped.
+#[cfg(not(test))]
+static LEASE_FOLLOWED: std::sync::LazyLock<Arc<tokio::sync::watch::Sender<bool>>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::watch::channel(false).0));
+#[cfg(test)]
+thread_local! {
+    static LEASE_FOLLOWED: Arc<tokio::sync::watch::Sender<bool>> =
+        Arc::new(tokio::sync::watch::channel(false).0);
+}
+
+pub(super) fn lease_followed() -> Arc<tokio::sync::watch::Sender<bool>> {
+    #[cfg(not(test))]
+    return Arc::clone(&LEASE_FOLLOWED);
+    #[cfg(test)]
+    return LEASE_FOLLOWED.with(Arc::clone);
+}
+
 /// Follows the lease client's start/stop decisions: `false` stands the generation down,
 /// `true` (promotion) runs `promote` into the empty slot.
 pub(super) async fn follow_lease<F, Fut>(
@@ -497,7 +515,10 @@ pub(super) async fn follow_lease<F, Fut>(
                     tracing::info!("supervisor lease held; hub generation started");
                 }
             }
+            lease_followed().send_replace(true);
         } else if stand_down(&running).await {
+            // It ran past its last checkpoint: a later release must not record that as final.
+            crate::supervisor_checkpoint::shared().forget_published();
             tracing::info!("supervisor lease lost; hub generation stopped, hub_stopped unchanged");
         }
     }
@@ -570,6 +591,10 @@ pub(super) async fn promote_generation() -> Option<Generation> {
         .database_path
         .clone()
         .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot_or_default()));
+    // Unreadable counts as stopped, as everywhere.
+    let stopped_here = ferryx_hub::control::is_stopped(&launch.hub.pool)
+        .await
+        .unwrap_or(true);
     // A takeover granted against a pulled checkpoint stages it first (todo 7's import).
     if let Some(dir) = database.parent() {
         crate::supervisor_move::import_pending(dir).await;
@@ -583,6 +608,13 @@ pub(super) async fn promote_generation() -> Option<Generation> {
                     tracing::warn!(%error, "kibitzer schema was not created");
                 }
                 launch.hub = hub;
+                // The database carries its last holder's stop, which was about that machine: this
+                // one was given the lease because its own owner did not stop the hub here (D14).
+                if !stopped_here {
+                    if let Err(error) = ferryx_hub::control::clear_stopped(&launch.hub.pool).await {
+                        tracing::warn!(%error, "the previous machine's hub stop was not cleared");
+                    }
+                }
                 publish_hub(&launch, &running);
                 panel_autonomy::install(&launch).await;
                 launch.effects.start_cron(&launch).await;
@@ -852,6 +884,7 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) {
         }
     }
     LEASE_CLIENT.abort_all();
+    lease_followed().send_replace(false);
     crate::supervisor_checkpoint::shared().reset_for_bot();
     // Neither bot is served until the new one is set below.
     set_hosted_state(HostedBot::Unreadable("SUPERVISOR_SWITCHING"));

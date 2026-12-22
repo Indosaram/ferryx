@@ -134,26 +134,22 @@ async fn run_action(
             let server = switching_daemon()?;
             claim_hosting(state, &bot).await?;
             let (hosted, reporting) = (bot.clone(), Arc::clone(state));
-            let (changed, stopped, bots) = detached(async move {
-                let switched = super::switch_hosted_bot(server, Some(bot)).await;
-                let stopped = crate::supervisor_checkpoint::shared().hub_stopped();
-                if !matches!(switched, Ok(None)) && !stopped {
+            let (changed, mut answer) = detached(async move {
+                let switched = super::switch_hosted_bot(server, Some(bot.clone())).await;
+                if !matches!(switched, Ok(None))
+                    && !crate::supervisor_checkpoint::shared().hub_stopped()
+                {
                     lease_settled().await;
                 }
                 // Also after a failed switch, which hosts the previous bot again.
-                let bots = report_hosting(&reporting).await.ok().flatten();
-                Ok((switched?.is_some(), stopped, bots.unwrap_or_default()))
+                let answer = standing(&reporting, &bot).await;
+                Ok((switched?.is_some(), answer))
             })
             .await?;
-            tracing::info!(by, bot = %hosted, changed, stopped, "supervisor bot hosted");
+            tracing::info!(by, bot = %hosted, changed, reason = %answer["reason"]["code"], "supervisor bot hosted");
             publish(state);
-            let holder = find(&bots, &hosted).and_then(|bot| bot.holder.as_ref());
-            Ok(json!({
-                "hostedBot": hosted.as_str(),
-                "changed": changed,
-                "holder": holder,
-                "stopped": stopped,
-            }))
+            answer["changed"] = json!(changed);
+            Ok(answer)
         }
         SupervisorBotsAction::Unhost => {
             let server = switching_daemon()?;
@@ -161,7 +157,7 @@ async fn run_action(
             let changed = detached(async move {
                 let switched = super::switch_hosted_bot(server, None).await;
                 // Unreachable now: [`follow_hosting`] reports it once the relay is back.
-                let _ = report_hosting(&reporting).await;
+                let _ = report_or_retry(&reporting).await;
                 Ok(switched?.is_some())
             })
             .await?;
@@ -187,15 +183,76 @@ async fn run_action(
     }
 }
 
-/// Waits until the relay answered the lease client of the bot just hosted, so the answer of
-/// `host` and a list right after it name the holder. A relay that does not answer in time only
-/// leaves the holder unknown for now.
+/// Waits until the relay answered the lease client of the bot just hosted and, when it gave this
+/// machine the lease, until the hub imported the recorded state and started: the answer of
+/// `host` and a list right after it then say what is true. A relay that does not answer in time
+/// only leaves the holder unknown for now.
 async fn lease_settled() {
     let Some(handle) = super::lease_handle() else {
         return;
     };
-    let mut settled = handle.state().subscribe_view_settled();
-    let _ = tokio::time::timeout(LEASE_SETTLE_WAIT, settled.wait_for(|settled| *settled)).await;
+    let settled = async {
+        let mut answered = handle.state().subscribe_first_answer();
+        let _ = answered.wait_for(|answered| *answered).await;
+        if handle.current_fence() != 0 && handle.is_holder_now() {
+            let mut followed = super::lease_followed().subscribe();
+            let _ = followed.wait_for(|followed| *followed).await;
+        }
+    };
+    let _ = tokio::time::timeout(LEASE_SETTLE_WAIT, settled).await;
+}
+
+/// Reports what this machine hosts and tells how `bot`, which it was just asked to run, stands:
+/// its holder, whether this machine's hub is stopped, and in `reason` why the bot does not run
+/// here, or runs here without the state its last holder reported (`null` otherwise).
+async fn standing(state: &Arc<RemoteGatewayState>, bot: &SupervisorId) -> Value {
+    let reported = report_or_retry(state).await;
+    let holder = match &reported {
+        Ok(Some(bots)) => find(bots, bot).and_then(|bot| bot.holder.clone()),
+        _ => None,
+    };
+    let checkpoints = crate::supervisor_checkpoint::shared();
+    let stopped = checkpoints.hub_stopped();
+    let runs_here = !stopped && super::lease_gate().is_none_or(|gate| gate.allows_hub());
+    let reason = if stopped {
+        Some((
+            "HUB_STOPPED".to_owned(),
+            format!("the supervisor hub is stopped on this machine, so '{bot}' does not run here; run `ferryx hub start` on this machine"),
+        ))
+    } else if let (true, Some(refused)) = (runs_here, checkpoints.import_refused()) {
+        Some((
+            refused.code,
+            format!(
+                "'{bot}' runs here from this machine's own copy, without the last state its previous machine reported: {}. That machine still has its own hub database; copy it before it takes the bot back if you need it",
+                refused.message
+            ),
+        ))
+    } else if let (false, Some(block)) = (runs_here, checkpoints.block_reason()) {
+        Some((block.code().to_owned(), block.to_string()))
+    } else if holder.is_some() {
+        None
+    } else if let Err(failure) = reported {
+        let message = if runs_here {
+            format!(
+                "'{bot}' runs on this machine; no account relay records its holder: {}",
+                failure.message
+            )
+        } else {
+            failure.message
+        };
+        Some((failure.code, message))
+    } else {
+        Some((
+            "LEASE_PENDING".to_owned(),
+            format!("the relay has not given '{bot}' to this machine yet; it keeps asking, and `ferryx-cli supervisor bots list` shows the holder"),
+        ))
+    };
+    json!({
+        "hostedBot": bot.as_str(),
+        "holder": holder,
+        "stopped": stopped,
+        "reason": reason.map(|(code, message)| json!({ "code": code, "message": message })),
+    })
 }
 
 fn parse(raw: &str) -> Result<SupervisorId, RequestFailure> {
@@ -378,15 +435,33 @@ async fn claim_hosting(
         Ok(bots) if find(&bots, bot).is_some() => Ok(()),
         Ok(_) => {
             // The refused claim replaced the record of the bot that stays hosted here.
-            let _ = report_hosting(state).await;
+            let _ = report_or_retry(state).await;
             Err(RequestFailure::new(
                 "SUPERVISOR_UNKNOWN",
                 format!("the account has no supervisor bot '{bot}'"),
             ))
         }
         Err(_) if bot.is_default() => Ok(()),
-        Err(failure) => Err(failure),
+        Err(failure) => {
+            // The relay may have recorded the claim before its answer was lost.
+            REPORT_NOW.notify_one();
+            Err(failure)
+        }
     }
+}
+
+/// Wakes [`follow_hosting`]: the relay's record may name another bot than the one hosted here.
+static REPORT_NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// [`report_hosting`], which [`follow_hosting`] repeats at once when the relay did not answer.
+async fn report_or_retry(
+    state: &Arc<RemoteGatewayState>,
+) -> Result<Option<Vec<SupervisorBotEntry>>, RequestFailure> {
+    let reported = report_hosting(state).await;
+    if reported.is_err() {
+        REPORT_NOW.notify_one();
+    }
+    reported
 }
 
 /// Reports what this machine hosts now and returns the account's bots; `None` while a switch is
@@ -413,7 +488,8 @@ async fn report_hosting(
 const REPORT_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Reports what this machine hosts at every relay session: at start, after an unhost made
-/// offline, and after the relay lost the record. Runs until the daemon hands the hub over.
+/// offline, after the relay lost the record, and after a report whose answer was lost. Runs until
+/// the daemon hands the hub over.
 pub(super) async fn follow_hosting(state: Arc<RemoteGatewayState>) {
     let mut published = super::RELAY_PUBLISHED.subscribe();
     loop {
@@ -444,6 +520,7 @@ pub(super) async fn follow_hosting(state: Arc<RemoteGatewayState>) {
                     }
                     break;
                 }
+                () = REPORT_NOW.notified() => {}
                 () = tokio::time::sleep(REPORT_RETRY), if retry => {}
             }
         }
@@ -572,11 +649,17 @@ async fn move_bot(
     let moved_bot = bot.clone();
     let moved = detached(async move {
         let moved = host_and_take(&state, server, bot, &by).await;
-        let _ = report_hosting(&state).await;
-        moved
+        if moved.is_ok() {
+            lease_settled().await;
+        }
+        let answer = standing(&state, &moved_bot).await;
+        Ok((moved?, answer))
     })
     .await?;
-    Ok(json!({ "hostedBot": moved_bot.as_str(), "machineId": here, "moved": moved }))
+    let (moved, mut answer) = moved;
+    answer["machineId"] = json!(here);
+    answer["moved"] = json!(moved);
+    Ok(answer)
 }
 
 /// Hosts `bot` here and takes its lease, or hosts what ran before again.
@@ -586,8 +669,30 @@ async fn host_and_take(
     bot: SupervisorId,
     by: &str,
 ) -> Result<bool, RequestFailure> {
+    let checkpoints = crate::supervisor_checkpoint::shared();
+    let under_way = checkpoints.begin_move();
     let replaced = super::switch_hosted_bot(Arc::clone(&server), Some(bot.clone())).await?;
-    let taken = take_lease(state, &server, &bot, by).await;
+    // The bot is asked to run here (D14), so an earlier `hub stop` on this machine ends with the
+    // move; it stands again when the move fails.
+    let stopped = super::supervisor_launch().filter(|_| checkpoints.hub_stopped());
+    let started = match &stopped {
+        Some(launch) => ferryx_hub::control::clear_stopped(&launch.hub.pool)
+            .await
+            .map(|()| checkpoints.set_hub_stopped(false))
+            .map_err(|error| RequestFailure::new("INTERNAL", error.to_string())),
+        None => Ok(()),
+    };
+    let taken = match started {
+        Ok(()) => take_lease(state, &server, &bot, by).await,
+        Err(failure) => Err(failure),
+    };
+    if let (Err(_), Some(launch)) = (&taken, &stopped) {
+        checkpoints.set_hub_stopped(true);
+        if let Err(error) = ferryx_hub::control::mark_stopped(&launch.hub.pool).await {
+            tracing::warn!(%error, "this machine's hub stop was not put back after a failed move");
+        }
+    }
+    drop(under_way);
     // Back to the bot this machine ran, unless another switch replaced this one meanwhile.
     if let (Err(failure), Some(previous)) = (&taken, replaced) {
         if super::hosted_bot().as_ref() == Some(&bot) {
@@ -712,7 +817,7 @@ fn transport(state: &RemoteGatewayState) -> Option<Arc<dyn LeaseTransport>> {
 }
 
 /// The home whose `.ferryx/supervisors.json` names what this machine hosts.
-pub(super) fn home() -> Result<std::path::PathBuf, RequestFailure> {
+pub(crate) fn home() -> Result<std::path::PathBuf, RequestFailure> {
     #[cfg(test)]
     if let Some(env) = test_env() {
         return Ok(env.home);

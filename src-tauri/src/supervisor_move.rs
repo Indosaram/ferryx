@@ -456,7 +456,7 @@ impl cp::MoveImport for HubMoveImport {
     }
 
     async fn import(&self, archive: &std::path::Path, kind: ImportKind) -> Result<(), MoveError> {
-        let home = ferryx_hub::hub_env::home_dir().ok_or_else(|| {
+        let home = crate::hub_runtime::bots::home().map_err(|_| {
             MoveError::new(
                 500,
                 "HOME_UNRESOLVED",
@@ -767,6 +767,10 @@ pub async fn import_pending(hub_dir: &std::path::Path) {
         import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id, kind).await
     {
         tracing::warn!(code = %error.code, "promotion did not import the synced checkpoint: {}", error.message);
+        state.note_import_refused(cp::ImportRefused {
+            code: error.code,
+            message: error.message,
+        });
     }
 }
 

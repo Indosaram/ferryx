@@ -723,8 +723,11 @@ async fn a_move_release_from_an_older_relay_epoch_is_imported_as_a_restore() {
     relay.tx(|tx, _| lease::bump_relay_epoch(tx)).unwrap();
     assert_eq!(
         relay.query(B).released,
-        Some(crate::remote::protocol::SupervisorLeaseReleased::default()),
-        "no move target is reported from an older epoch"
+        Some(crate::remote::protocol::SupervisorLeaseReleased {
+            final_checkpoint: Some(false),
+            ..Default::default()
+        }),
+        "neither a move target nor a final checkpoint is reported from an older epoch"
     );
 
     let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_010)
@@ -1021,4 +1024,137 @@ fn a_corrupt_index_prunes_orphaned_archives_on_the_next_save() {
     let index: Vec<StoredCheckpoint> =
         serde_json::from_slice(&std::fs::read(store.dir.join(INDEX_FILE)).unwrap()).unwrap();
     assert_eq!(index, vec![fresh]);
+}
+
+/// A's clean stop: it publishes `last` after its hub ended and releases recording it.
+fn stopped_with(relay: &Relay, last: &[u8]) -> u64 {
+    let id = checkpoint_id_of(last);
+    let fence = relay.acquire(A, None, false).unwrap();
+    assert!(relay
+        .tx(|tx, now| lease::release(
+            tx,
+            USER,
+            lease::DEFAULT_SUPERVISOR_ID,
+            A,
+            fence,
+            now,
+            Some(id.as_str())
+        ))
+        .unwrap());
+    fence
+}
+
+/// Todo 7: the owner stopped the hub on A, so its bot has no holder and the lease records A's
+/// final checkpoint, naming an `omo` conversation. Moving the bot to B continues that state; it
+/// was refused as if it went back to an older one.
+#[tokio::test]
+async fn a_bot_whose_holder_stopped_cleanly_moves_with_its_final_checkpoint() {
+    let relay = Relay::new();
+    let fence = stopped_with(&relay, b"final");
+    let (_dir, store) = store();
+    let state = CheckpointState::default();
+    let importer = Importer {
+        refuse_restore: true,
+        ..Default::default()
+    };
+    let (holder, lease) = (holder(&relay, fence, true), lease(&relay, &state));
+    *holder.archive.lock() = b"final".to_vec();
+
+    let moved = move_here(&lease, &holder, &importer, &store, &state, false, 1_010).await;
+
+    assert_eq!(moved, Ok(true));
+    assert_eq!(
+        *importer.imported.lock(),
+        vec![(
+            store.path_of(&checkpoint_id_of(b"final")),
+            ImportKind::Handoff
+        )]
+    );
+    let row = relay.row();
+    assert_eq!((row.holder_machine_id.as_str(), row.fence), (B, fence + 1));
+}
+
+/// A lapsed holder reported `synced` and may have run on: B neither imports it over the refusal
+/// nor takes the lease, and says which machine to start.
+#[tokio::test]
+async fn a_move_of_a_lapsed_bot_is_still_a_restore_and_names_the_machine_to_start() {
+    let relay = Relay::new();
+    let fence = expired_with(&relay, b"synced");
+    let (_dir, store) = store();
+    let state = CheckpointState::default();
+    state.set_local(Some(
+        store
+            .save(&checkpoint_id_of(b"synced"), b"synced", 1_100, true)
+            .unwrap(),
+    ));
+    let importer = Importer {
+        refuse_restore: true,
+        ..Default::default()
+    };
+    let (holder, lease) = (holder(&relay, fence, false), lease(&relay, &state));
+
+    let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_200)
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.code,
+        ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED
+    );
+    assert!(error.message.contains("Laptop mach-a"), "{}", error.message);
+    assert!(importer.imported.lock().is_empty());
+    assert!(lease.acquires.lock().is_empty());
+    assert_eq!(relay.row().holder_machine_id, A);
+}
+
+/// Only a release that recorded the checkpoint itself says it is final: not one that recorded
+/// none in the second of the holder's last report, nor the holder's removal from the account.
+#[test]
+fn only_a_release_that_recorded_its_checkpoint_is_final() {
+    let told = |relay: &Relay| relay.query(B).released.unwrap().records_final_state();
+    let last = checkpoint_id_of(b"last");
+
+    let relay = Relay::new();
+    stopped_with(&relay, b"last");
+    assert_eq!(told(&relay), Some(true));
+
+    let relay = Relay::new();
+    let fence = relay.acquire(A, Some(last.as_str()), false).unwrap();
+    relay
+        .tx(|tx, now| {
+            let renewed = lease::renew(
+                tx,
+                USER,
+                lease::DEFAULT_SUPERVISOR_ID,
+                A,
+                fence,
+                now,
+                Some(last.as_str()),
+            )?;
+            assert_eq!(renewed.checkpoint_at, Some(now));
+            lease::release(tx, USER, lease::DEFAULT_SUPERVISOR_ID, A, fence, now, None)
+        })
+        .unwrap();
+    assert_eq!(relay.row().checkpoint_id.as_deref(), Some(last.as_str()));
+    assert_eq!(told(&relay), Some(false));
+
+    // A standby that finds such a row free takes it as a restore; from a relay that does not say
+    // (`None`), a plain release still counts as the clean stop it always was there.
+    for (says, kind) in [
+        (Some(true), ImportKind::Handoff),
+        (Some(false), ImportKind::Restore),
+        (None, ImportKind::Handoff),
+    ] {
+        let state = CheckpointState::default();
+        state.set_local(Some(StoredCheckpoint {
+            id: last.clone(),
+            at: 1,
+            pulled: true,
+        }));
+        let mut ack = relay.query(B);
+        ack.released.as_mut().unwrap().final_checkpoint = says;
+        state.note_query(&ack, B);
+        state.note_granted(Some(last.as_str()), false, Some(fence + 1));
+        assert_eq!(state.take_pending_import(), Some((last.clone(), kind)), "{says:?}");
+    }
 }

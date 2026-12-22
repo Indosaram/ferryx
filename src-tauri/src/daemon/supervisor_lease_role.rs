@@ -2315,6 +2315,7 @@ mod tests {
                 reserved_for: Some("mach-b".into()),
                 reserved_for_label: Some("Laptop B".into()),
                 reservation_expires_in_secs: Some(left),
+                final_checkpoint: None,
             })
         };
         assert_eq!(
