@@ -199,9 +199,10 @@ impl Harness {
         )
         .unwrap();
         let host_tcp = host.tcp_addr().unwrap();
-        state
-            .remote_desktop
-            .set_test_endpoints(host_tcp, host.udp_addr().unwrap());
+        // The gateway dials loopback whatever the host bound, as `endpoints()` reports it:
+        // Windows refuses to connect to the unspecified address a relay host listens on.
+        let host_udp = SocketAddr::from(([127, 0, 0, 1], host.udp_addr().unwrap().port()));
+        state.remote_desktop.set_test_endpoints(host_tcp, host_udp);
         let host_stop = Arc::new(AtomicBool::new(false));
         let (host_tx, host_done) = mpsc::channel();
         let host_thread = std::thread::spawn({
