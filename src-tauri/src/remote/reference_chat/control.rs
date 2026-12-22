@@ -2440,7 +2440,7 @@ mod tests {
         let host = scripted_host();
         let clock = ManualClock(AtomicUsize::new(10));
         seed_codex(&host, 10);
-        let menu = include_str!("fixtures/codex/model-list.txt").to_string();
+        let menu = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/codex/model-list.txt").to_string();
         let pane = SeqPane {
             screens: vec![
                 String::new(),
@@ -2490,7 +2490,7 @@ mod tests {
         let host = scripted_host();
         let clock = ManualClock(AtomicUsize::new(10));
         seed_codex(&host, 10);
-        let levels = include_str!("fixtures/codex/model-levels.txt").to_string();
+        let levels = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/codex/model-levels.txt").to_string();
         let pane = SeqPane {
             screens: vec![
                 String::new(),

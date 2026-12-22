@@ -1,0 +1,34 @@
+[package]
+name = "ferryx-cloud-host"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Cloud sandbox providers, catalog, lifecycle and slot pool for Ferryx"
+license = "MIT"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.23"
+ferryx-foundation = { path = "../ferryx-foundation" }
+futures-util = "0.3"
+parking_lot = "0.12"
+# Same versions and features src-tauri already resolves.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tempfile = "3.17"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1.53", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1.26", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "test-util"] }
+
+[workspace]

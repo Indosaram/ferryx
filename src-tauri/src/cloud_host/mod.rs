@@ -21,25 +21,13 @@
 //! Two rules hold across every module here: a status check never wakes a stopped machine, and a
 //! secret is never put on a command line, in a log, or in the catalog.
 
-pub mod bootstrap;
-pub mod catalog;
 pub mod cli;
 pub mod enroll;
-pub mod lifecycle;
-pub mod pool;
-pub mod provider;
-pub mod reaper;
-pub mod secrets;
-pub mod slots;
-pub mod sync;
 
-/// The macOS launchd acceptance run for the reaper: an ignored test that drives the real
-/// `launchctl` through the public lifecycle API. Run it on request with
-/// `cargo test --lib -- --ignored launchd_acceptance`.
-#[cfg(all(test, target_os = "macos"))]
-mod launchd_acceptance;
-
-pub use provider::{
+pub use ferryx_cloud_host::{
+    bootstrap, catalog, lifecycle, pool, provider, reaper, secrets, slots, sync,
+};
+pub use ferryx_cloud_host::{
     Capabilities, CreateSandbox, ErrorKind, ExecResult, ListedSandbox, SandboxError, SandboxInfo,
     SandboxProvider, SandboxState, SshIdentity, SshTarget, Transport,
 };

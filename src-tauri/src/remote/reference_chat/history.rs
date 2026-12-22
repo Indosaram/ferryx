@@ -3030,7 +3030,7 @@ mod tests {
         let path = write_store(
             &home,
             &format!(".cline/data/sessions/{id}/{id}.messages.json"),
-            include_str!("fixtures/cline/history/1792653340197_ys4yu.messages.json"),
+            include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/cline/history/1792653340197_ys4yu.messages.json"),
         );
         let identity = bound_identity("cline", "sess-1", id);
         let stream =
