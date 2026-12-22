@@ -88,6 +88,7 @@ async function main() {
       FERRYX_ALLOW_INSECURE_RELAY: "1",
       FERRYX_RD_STUN_SERVERS: "",
       FERRYX_MACHINE_TOKEN: "rd-mic-testbed-token",
+      FERRYX_DEPLOYMENT_MODE: "selfhost",
     };
     const instance = async (name) => {
       const dirs = Object.fromEntries(
@@ -126,7 +127,7 @@ async function main() {
           if (match) resolve(match);
         });
       }
-      child.on("close", (code) => reject(new Error(`${name} exited ${code}; see ${name}.log`)));
+      if (ready) child.on("close", (code) => reject(new Error(`${name} exited ${code}; see ${name}.log`)));
       cleanups.push(async () => {
         if (child.exitCode !== null) return;
         const closed = new Promise((ok) => child.on("close", ok));
@@ -150,7 +151,8 @@ async function main() {
     }
     await retryUntil("the private PipeWire server", () => tool(["pactl", "info"]));
     await tool(["pactl", "load-module", "module-null-sink", "sink_name=host_out", "rate=48000"]);
-    await tool(["pactl", "set-default-sink", "host_out"]);
+    // Default sinks live in the session manager's metadata, which may not be up yet.
+    await retryUntil("the session manager's default sink", () => tool(["pactl", "set-default-sink", "host_out"]));
     const display = await start("xvfb", hostNs, hostEnv, ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x720x24", "-nolisten", "tcp"], /^(\d+)$/m);
     hostEnv.DISPLAY = `:${display[1]}`;
 
@@ -179,7 +181,8 @@ async function main() {
       allowMicrophone: args.grant !== "off",
     });
     console.log(`host grant: allowMicrophone=${state.state.allowMicrophone}`);
-    const code = await hostRpc({ type: "remoteCreateMachinePairingCode" });
+    // In relay mode the daemon's relay connection is still being established here.
+    const code = await retryUntil("a pairing code", () => hostRpc({ type: "remoteCreateMachinePairingCode" }));
     relayOrigin = `http://127.0.0.1:${port}${args["relay-bin"] ? `/host/${code.machineId}` : ""}`;
     const viewerRpc = await daemon(viewerEnv);
     const paired = await viewerRpc({
