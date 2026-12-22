@@ -1000,7 +1000,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   </section>
                 ) : null}
                 <section aria-label="Earlier today" className="flex flex-col gap-1.5">
-                  <h2 className={GROUP_HEADING}>Earlier today</h2>
+                  {view.log.all.length > 0 ? <h2 className={GROUP_HEADING}>Earlier today</h2> : null}
                   {view.log.all.length === 0 ? (
                     <p className="rounded-xl bg-chat-surface-raised px-4 py-4 text-sm text-chat-foreground-secondary">
                       {SUPERVISOR_COPY.doneTodayEmpty}

@@ -80,4 +80,14 @@ describe("effectivePanelState", () => {
     const state = effectivePanelState("mach-1", { kind: "ready", snapshot }, false, "MacBook Pro");
     expect(state.kind === "ready" && state.snapshot.sessions.map((session) => session.hostLabel)).toEqual(["MacBook Pro", "Studio"]);
   });
+
+  it("names a session by its own title over the folder name the host falls back to", () => {
+    const [first, second] = panelSnapshotFixture.sessions;
+    const snapshot = {
+      ...panelSnapshotFixture,
+      sessions: [{ ...first, sessionRef: "mac:s-1" as typeof first.sessionRef, title: "indo" }, { ...second, sessionRef: "mac:s-2" as typeof first.sessionRef, title: "indo" }],
+    };
+    const state = effectivePanelState("mach-1", { kind: "ready", snapshot }, false, undefined, new Map([["s-1", "Fix the relay"]]));
+    expect(state.kind === "ready" && state.snapshot.sessions.map((session) => session.title)).toEqual(["Fix the relay", "indo"]);
+  });
 });

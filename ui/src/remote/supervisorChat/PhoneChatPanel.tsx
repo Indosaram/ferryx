@@ -296,9 +296,7 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
         </div>
       </MobileSheet>
 
-      <MobileSheet open={sheet === "memory"} onOpenChange={closeSheet} title="Memory" ariaLabel="Memory" testId="phone-chat-memory-sheet" fullHeight>
-        <SyncedMemoryDrawer client={client} open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
-      </MobileSheet>
+      <SyncedMemoryDrawer client={client} open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
 
       <MobileSheet open={sheet === "children"} onOpenChange={closeSheet} title="Sub-threads" ariaLabel="Sub-threads" testId="phone-chat-children-sheet">
         <FoldedChildrenSection

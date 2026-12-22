@@ -99,18 +99,28 @@ const LOCAL_HOST_LABEL = "This computer";
  * running anywhere reachable: the setup card (an empty snapshot with `setupRequired`), once
  * discovery has settled. Never the previous home, never a blank panel.
  */
-export function effectivePanelState(pinnedId: string | null, hostState: PanelState, discovering: boolean, hostName?: string): PanelState {
+export function effectivePanelState(
+  pinnedId: string | null,
+  hostState: PanelState,
+  discovering: boolean,
+  hostName?: string,
+  /** What each session calls itself, by session id. The host names a session only after its folder. */
+  sessionTitles?: ReadonlyMap<string, string>,
+): PanelState {
   if (pinnedId !== null) {
     // A host without the panel route reads as setup: there is no panel to show yet.
     if (hostState.kind === "unsupported") return { kind: "ready", snapshot: emptyPanelSnapshot() };
-    // The host calls itself "This computer"; read on another device, that names the wrong one.
-    if (hostState.kind !== "ready" || !hostName) return hostState;
+    if (hostState.kind !== "ready") return hostState;
     return {
       ...hostState,
       snapshot: {
         ...hostState.snapshot,
-        sessions: hostState.snapshot.sessions.map((session) =>
-          session.hostLabel === LOCAL_HOST_LABEL ? { ...session, hostLabel: hostName } : session),
+        sessions: hostState.snapshot.sessions.map((session) => ({
+          ...session,
+          title: sessionTitles?.get(session.sessionRef.slice(session.sessionRef.indexOf(":") + 1)) ?? session.title,
+          // The host calls itself "This computer"; read on another device, that names the wrong one.
+          hostLabel: hostName && session.hostLabel === LOCAL_HOST_LABEL ? hostName : session.hostLabel,
+        })),
       },
     };
   }

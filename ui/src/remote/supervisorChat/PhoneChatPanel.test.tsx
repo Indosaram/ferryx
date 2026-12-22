@@ -79,7 +79,7 @@ describe("PhoneChatPanel", () => {
     render(<PhoneChatPanel chat={chatInputs([holder, standby], "mach-holder")} variant="phone" />);
 
     fireEvent.click(screen.getByTestId("phone-chat-open-memory"));
-    const sheet = await screen.findByTestId("phone-chat-memory-sheet");
+    const sheet = await screen.findByTestId("synced-memory-sheet");
     expect(within(sheet).getByTestId("memory-drawer")).toBeInTheDocument();
     const props = drawer.props[drawer.props.length - 1];
     expect(props.variant).toBe("mobile");
