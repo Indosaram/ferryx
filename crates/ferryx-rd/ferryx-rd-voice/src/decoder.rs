@@ -385,11 +385,19 @@ impl VoiceDecoder {
             return self.conceal_lost(out, seq);
         };
         if next.starts_talkspurt() {
+            // A DTX pause: skip its ticks down to the depth a prefetch leaves,
+            // one frame under the target until the next arrival. If that much
+            // is still buffered, the talkspurt is due now; waiting a tick would
+            // leave one frame standing for the whole talkspurt.
             let target = self.jitter.target_frames();
-            while self.slots.len() > target && matches!(self.slots.front(), Some(None)) {
+            while self.slots.len() >= target && matches!(self.slots.front(), Some(None)) {
                 self.pop_slot();
             }
-            return Played::SILENCE;
+            return if self.slots.len() >= target {
+                self.play_slot(out)
+            } else {
+                Played::SILENCE
+            };
         }
         if distance == 0 && decode(&mut self.decoder, &next.opus, out, true) {
             bump(&mut self.stats.fec_frames);
