@@ -31,6 +31,16 @@ describe("recoveryReasonCopy", () => {
     expect(spawnFailureReason({ code: "IO_ERROR", message: "Disk full" })).toBe("Disk full");
   });
 
+  it("explains a failed Ferryx install by its stage, and by the installer's error otherwise", () => {
+    const reason = (details: Record<string, unknown>) =>
+      spawnFailureReason({ code: "SSH_NODE_INSTALL_FAILED", message: "raw", details });
+    const staged = ["release", "transport", "download", "service", "verify"].map((stage) => reason({ stage }));
+    expect(new Set(staged).size).toBe(staged.length);
+    expect(staged).not.toContain("raw");
+    expect(reason({ stage: "install", stderrTail: "progress\nError: no space left\n    hint" })).toContain("no space left");
+    expect(reason({ stage: "install", stderrTail: "" })).not.toContain("raw");
+  });
+
   it("formats outage durations compactly", () => {
     expect(formatOutageDuration(900)).toBe("0s");
     expect(formatOutageDuration(12_000)).toBe("12s");

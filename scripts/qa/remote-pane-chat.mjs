@@ -10,7 +10,7 @@
  * mail flow; V obtains O with `pairedHostRedeemGrant` and its inventory row is checked on disk
  * (machine scope, non-null attach) before anything else runs. A fixture agent that writes a
  * claude-format transcript runs in a pane spawned through O's own socket; V attaches it as a
- * `daemon-session:` proxy and drives reference chat, chat files and Structured Chat through V's
+ * `daemon-session:` proxy and drives reference chat and chat files through V's
  * own socket. Every result is checked against O, read through O's own socket and filesystem.
  *
  *   controller (this file, no flag)       one run; talks to every host over SSH JSONL RPC
@@ -37,9 +37,9 @@
  */
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
@@ -92,8 +92,6 @@ export const WIRE = Object.freeze({
       request: { kind, requestId: randomUUID(), target: { target, providerSessionId }, registryId, params: params ?? null },
     }),
     referenceChatFile: (sessionId, op) => ({ type: 'referenceChatFile', sessionId, op }),
-    // rpcv/w2-t3 daemon/protocol.rs StructuredChatForward { route, request: StructuredChatRequest }
-    structuredChatForward: (route, request) => ({ type: 'structuredChatForward', route, request }),
   }),
   reply: Object.freeze({
     registerWorkspace: 'registerWorkspaceOk',
@@ -108,7 +106,6 @@ export const WIRE = Object.freeze({
     reattach: 'pairedTerminalReattachOk',
     referenceChat: 'referenceChatOk',
     referenceChatFile: 'referenceChatFileOk',
-    structuredChatForward: 'structuredChatForwardOk',
   }),
   operation: Object.freeze({ sessions: () => ({ kind: 'sessions', workspaceId: null }) }),
   referenceKind: Object.freeze({ history: 'history', prompt: 'prompt', submit: 'submit', stop: 'stop', answer: 'answer' }),
@@ -121,16 +118,6 @@ export const WIRE = Object.freeze({
     // ReferenceFileStagePayload
     stage: ({ name, bytes }) => ({ kind: 'stage', params: { name, mediaType: 'text/plain', sizeBytes: bytes.length, contentBase64: Buffer.from(bytes).toString('base64') } }),
     remove: (attachmentId) => ({ kind: 'remove', attachmentId }),
-  }),
-  structuredRoute: Object.freeze({
-    pane: (backendSessionId) => ({ pane: { backendSessionId } }),
-    host: (hostId) => ({ host: { hostId } }),
-  }),
-  structuredOp: Object.freeze({
-    openForPane: (provider) => ({ op: 'openForPane', body: { provider } }),
-    turn: (sessionId, text) => ({ op: 'turn', sessionId, body: { text } }),
-    events: (sessionId, after) => ({ op: 'events', sessionId, body: { after } }),
-    closeSession: (sessionId) => ({ op: 'closeSession', sessionId }),
   }),
   account: Object.freeze({
     machinesPath: '/api/account/v1/machines',
@@ -149,8 +136,8 @@ export const WIRE = Object.freeze({
     accountSession: ['remote', 'account-session.json'],
   }),
   inventory: Object.freeze({ machineScope: 'machine', paired: 'paired' }),
-  // Todo 4's `details.cause` values, as `paired_forward.rs` (`RefusalCause::wire`) and
-  // `structured_chat_forward.rs` emit them, and the codes the failure scenarios expect. A mutation
+  // Todo 4's `details.cause` values, as `paired_forward.rs` (`RefusalCause::wire`) emits them,
+  // and the codes the failure scenarios expect. A mutation
   // the link lost after dispatch is OPERATION_OUTCOME_UNKNOWN with no cause, never an expiry.
   cause: Object.freeze({ unreachable: 'unreachable', expired: 'expired', ownerTooOld: 'ownerTooOld', repairRequired: 'repairRequired' }),
   code: Object.freeze({ targetExpired: 'TARGET_EXPIRED', outcomeUnknown: REFERENCE_OUTCOME_UNKNOWN_CODE }),
@@ -180,7 +167,6 @@ export function agentCommand(host, script) {
 export const CHAT_SCENARIOS = Object.freeze([
   'RC-HISTORY', 'RC-SUBMIT', 'RC-ANSWER', 'RC-STOP',
   'RCF-STAGE', 'RCF-REMOVE', 'RCF-REMOVE-UNKNOWN',
-  'SC-OPEN', 'SC-TURN', 'SC-EVENTS', 'SC-REOPEN', 'SC-CLOSE',
 ]);
 export const SCENARIOS = Object.freeze([
   'SETUP-RELAY', 'SETUP-DAEMONS', 'SETUP-ENROLL', 'PAIR-GRANT', 'PANE-REATTACH',
@@ -230,7 +216,6 @@ export function configProblems(config, owner, viewer) {
     for (const key of ['cert', 'key']) if (typeof front[key] !== 'string' || !front[key]) problems.push(`relayFront.${key} is required`);
   } else problems.push('relayFront.kind must be tailscale-serve or tls');
   if (typeof config.ownerEmail !== 'string' || !config.ownerEmail.includes('@')) problems.push('ownerEmail is required');
-  if (typeof config.structuredProvider !== 'string' || !config.structuredProvider) problems.push('structuredProvider is required');
   for (const [role, name] of [['owner', owner], ['viewer', viewer]]) {
     const host = config.hosts?.[name];
     if (!host) { problems.push(`hosts.${name} (${role}) is missing`); continue; }
@@ -390,7 +375,7 @@ export function historyTurns(body) {
 
 /**
  * The refusal a reply carries, or null for a success: a `{ status, body: { error } }` reply of
- * reference chat, chat files or Structured Chat, or a daemon-level `error`.
+ * reference chat or chat files, or a daemon-level `error`.
  */
 export function refusalOf(reply) {
   if (!reply || typeof reply !== 'object') return { status: null, code: 'NO_REPLY', message: '', details: null };
@@ -481,9 +466,6 @@ export function createFixtureInput() {
  */
 export const FIXTURE_CARD = `${'\u2500'.repeat(40)}\r\n Bash command\r\n   echo rpc-fixture\r\n Do you want to proceed?\r\n \u276f 1. Yes\r\n   2. No\r\n Esc to cancel \u00b7 Tab to amend\r\n`;
 
-/** The files, under HOME, that a structured provider reads its sign-in and settings from. */
-export const PROVIDER_HOME_FILES = Object.freeze({ codex: Object.freeze(['.codex/auth.json', '.codex/config.toml']) });
-
 /** summary.json; exit 0 only when every scenario passed (SSH ones may be PENDING) and teardown held. */
 export function summarize({ runId, owner, viewer, scenarios, pids, teardown, sshCheck, startedAt, endedAt }) {
   const byId = new Map(scenarios.map((row) => [row.id, row]));
@@ -520,7 +502,7 @@ function runFixtureAgent() {
     writeSync(fd, `${lines.join('\n')}\n`);
   };
   append([{ role: 'user', text: `seed question ${sessionId}` }, { role: 'assistant', text: `seed answer ${sessionId}` }]);
-  // `ppid` is the `claude` shell shim: both are the fixture, never the structured provider.
+  // `ppid` is the `claude` shell shim.
   record({ event: 'ready', sessionId, ppid: process.ppid });
   const input = createFixtureInput();
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
@@ -578,33 +560,6 @@ function createAgent() {
     });
   }
 
-  async function processes({ needle, cwd = null, exclude = [] }) {
-    const rows = [];
-    if (process.platform === 'linux') {
-      for (const entry of readdirSync('/proc').filter((name) => /^\d+$/.test(name))) {
-        try {
-          const argv = readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0').filter(Boolean);
-          let dir = null;
-          try { dir = readlinkSync(`/proc/${entry}/cwd`); } catch { /* another user's process */ }
-          rows.push({ pid: Number(entry), argv, cwd: dir });
-        } catch { /* exited while listed */ }
-      }
-    } else if (process.platform === 'darwin') {
-      const out = execFileSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' });
-      for (const line of out.split('\n')) {
-        const match = /^\s*(\d+)\s+(.*)$/.exec(line);
-        if (!match || !match[2].includes(needle)) continue;
-        let dir = null;
-        try { dir = /\nn(.*)/.exec(execFileSync('lsof', ['-a', '-d', 'cwd', '-p', match[1], '-Fn'], { encoding: 'utf8' }))?.[1] ?? null; } catch { /* gone */ }
-        rows.push({ pid: Number(match[1]), argv: match[2].split(/\s+/), cwd: dir });
-      }
-    } else {
-      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-      for (const row of [].concat(JSON.parse(out || '[]'))) rows.push({ pid: row.ProcessId, argv: String(row.CommandLine ?? '').split(/\s+/), cwd: null });
-    }
-    return rows.filter((row) => row.pid !== process.pid && !exclude.includes(row.pid) && row.argv.some((arg) => arg.includes(needle)) && (cwd === null || row.cwd === cwd));
-  }
-
   const methods = {
     identity: () => ({ hostname: hostname(), platform: process.platform, bun: process.execPath, checkout: CHECKOUT, protocolVersion: version }),
     prepare: ({ runId }) => {
@@ -620,28 +575,6 @@ function createAgent() {
       for (const dir of Object.values(layout.paths)) mkdirSync(dir, { recursive: true });
       state.profiles.set(role, layout);
       return layout;
-    },
-    // A profile's HOME is its own, so the owner's daemon would see neither the user's login PATH
-    // (where the provider is installed) nor the provider's sign-in. Both come from the real user:
-    // the PATH their login shell prints, and copies of the provider's files under the profile HOME.
-    'provider-env': ({ role, provider }) => {
-      if (!/^[a-z][a-z0-9-]*$/.test(String(provider))) throw fail('PROVIDER_NAME', `${provider} is not a provider name`);
-      const layout = profile(role);
-      const shell = process.env.SHELL || '/bin/sh';
-      const loginPath = execFileSync(shell, ['-lic', 'printf %s "$PATH"'], { encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, PROMPT_EOL_MARK: '' } });
-      const PATH = [loginPath, process.env.PATH].filter(Boolean).join(delimiter);
-      const binary = PATH.split(delimiter).map((dir) => join(dir, provider)).find((path) => { try { return statSync(path).isFile(); } catch { return false; } });
-      if (!binary) throw fail('PROVIDER_NOT_FOUND', `${provider} is not on ${shell}'s login PATH`);
-      const copied = [];
-      for (const rel of PROVIDER_HOME_FILES[provider] ?? []) {
-        const from = join(homedir(), rel);
-        if (!existsSync(from)) continue;
-        const to = join(layout.paths.home, rel);
-        mkdirSync(dirname(to), { recursive: true });
-        copyFileSync(from, to);
-        copied.push(rel);
-      }
-      return { binary, copied, env: { PATH } };
     },
     'spawn-daemon': async ({ role, binary, env = {}, deadlineMs = 120_000 }) => {
       const layout = profile(role);
@@ -728,7 +661,6 @@ function createAgent() {
       walk(state.root);
       return hits;
     },
-    processes,
     'record-pids': ({ entries }) => { for (const { pid, role } of entries) record(pid, role, null); return state.recorded.length; },
     // Bounded wait until every recorded pid answers ESRCH. A fixture agent orphaned by its
     // daemon's exit is ended only when it is still this agent's own bun executable.
@@ -923,10 +855,8 @@ async function runController(args) {
     });
     if (!relayUp) throw new StepFailed('SETUP', 'relay did not come up');
     const daemonsUp = await scenario('SETUP-DAEMONS', async () => {
-      const providerEnv = await hosts.o.agent.call('provider-env', { role: 'o', provider: config.structuredProvider });
-      write('daemon/provider-env.json', { binary: providerEnv.binary, copied: providerEnv.copied });
       const spawned = {};
-      for (const key of ['o', 'v']) spawned[key] = await hosts[key].agent.call('spawn-daemon', { role: key, binary: hosts[key].binary, env: { ...daemonEnv(key), ...(key === 'o' ? providerEnv.env : {}) } });
+      for (const key of ['o', 'v']) spawned[key] = await hosts[key].agent.call('spawn-daemon', { role: key, binary: hosts[key].binary, env: daemonEnv(key) });
       return spawned;
     });
     if (!daemonsUp) throw new StepFailed('SETUP', 'an isolated daemon did not start');
@@ -1001,7 +931,6 @@ async function runController(args) {
       const spawned = await one('o', 'spawn', WIRE.request.spawn({ workspaceId: fixture.workspaceId, cwd: fixture.cwd, shell: fixture.shell }), WIRE.reply.spawn);
       const ready = (await until('fixture agent ready', () => hosts.o.agent.call('fixture-log', { path: fixture.log }), (log) => log.some((e) => e.event === 'ready'), { deadlineMs: 60_000 })).find((e) => e.event === 'ready');
       await hosts.o.agent.call('record-pids', { entries: [{ pid: ready.pid, role: 'fixture-agent' }] });
-      fixture.pids = [ready.pid, ready.ppid];
       const sessions = await one('v', 'sessions', WIRE.request.pairedHostOperation(owner.hostId, owner.generation, WIRE.operation.sessions()), WIRE.reply.operation);
       const target = sessionTargetFrom(sessions, spawned.sessionId);
       const { buildDescriptor } = await pairedProvider();
@@ -1079,43 +1008,6 @@ async function runController(args) {
         const reply = await one('v', 'file-remove-unknown', WIRE.request.referenceChatFile(pane.backendSessionId, WIRE.fileOp.remove(`unknown-${runId}`)), WIRE.reply.referenceChatFile);
         check('UNKNOWN_REMOVE_NOT_204', reply.reply?.status === 204 && reply.reply.body === null, reply.reply);
         return reply.reply;
-      });
-
-      const provider = config.structuredProvider;
-      const structured = {};
-      const forward = (label, route, request, timeoutMs) => one('v', `sc-${label}`, WIRE.request.structuredChatForward(route, request), WIRE.reply.structuredChatForward, timeoutMs);
-      const ownerProviders = async () => (await hosts.o.agent.call('processes', { needle: provider, cwd: pane.fixture.cwd, exclude: pane.fixture.pids })).map((row) => row.pid);
-      await scenario(id('SC-OPEN'), async () => {
-        structured.viewerBefore = (await hosts.v.agent.call('processes', { needle: provider })).map((row) => row.pid);
-        structured.ownerBefore = await ownerProviders();
-        const reply = ok(await forward('open', WIRE.structuredRoute.pane(pane.backendSessionId), WIRE.structuredOp.openForPane(provider)), 'OPEN_REFUSED');
-        check('OPEN_SHAPE', reply.body?.hostId === owner.hostId && typeof reply.body?.sessionId === 'string' && typeof reply.body?.cwdLabel === 'string', reply.body);
-        structured.sessionId = reply.body.sessionId;
-        return reply.body;
-      });
-      await scenario(id('SC-TURN'), async () => {
-        ok(await forward('turn', WIRE.structuredRoute.host(owner.hostId), WIRE.structuredOp.turn(structured.sessionId, `Reply with ${token}`)), 'TURN_REFUSED');
-        const started = (pids) => pids.filter((pid) => !structured.ownerBefore.includes(pid));
-        const onOwner = await until('the provider on the owner', ownerProviders, (pids) => started(pids).length > 0, { deadlineMs: 60_000 });
-        const viewerAfter = (await hosts.v.agent.call('processes', { needle: provider })).map((row) => row.pid).filter((pid) => !structured.viewerBefore.includes(pid));
-        check('PROVIDER_ON_VIEWER', viewerAfter.length === 0, viewerAfter);
-        structured.ownerProviders = onOwner;
-        return { ownerProviders: started(onOwner), viewerNew: 0 };
-      });
-      await scenario(id('SC-EVENTS'), async () => {
-        const body = await until('streamed parts', async () => ok(await forward('events', WIRE.structuredRoute.host(owner.hostId), WIRE.structuredOp.events(structured.sessionId, 0), 180_000), 'EVENTS_REFUSED').body,
-          (value) => Array.isArray(value?.parts) && value.parts.length > 0, { deadlineMs: 300_000, gapMs: 0 });
-        return { parts: body.parts.length };
-      });
-      await scenario(id('SC-REOPEN'), async () => {
-        const reply = ok(await forward('reopen', WIRE.structuredRoute.pane(pane.backendSessionId), WIRE.structuredOp.openForPane(provider)), 'REOPEN_REFUSED');
-        const onOwner = await ownerProviders();
-        check('REOPEN_DUPLICATED', reply.body?.sessionId === structured.sessionId && onOwner.length === structured.ownerProviders.length, { reopened: reply.body, before: structured.ownerProviders, after: onOwner });
-        return { sessionId: reply.body.sessionId };
-      });
-      await scenario(id('SC-CLOSE'), async () => {
-        ok(await forward('close', WIRE.structuredRoute.host(owner.hostId), WIRE.structuredOp.closeSession(structured.sessionId)), 'CLOSE_REFUSED');
-        return { closed: structured.sessionId };
       });
     };
     if (attached) await runChat('');

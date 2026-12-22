@@ -5827,32 +5827,12 @@ impl StreamStatusSource {
                 {
                     return false;
                 }
-                let state = match outcome.state.as_str() {
-                    "proxy_attached" => crate::terminal::remote::RemoteConnectionState::Connected,
-                    "affirmative_exit" => crate::terminal::remote::RemoteConnectionState::Expired,
-                    "blocked" => crate::terminal::remote::RemoteConnectionState::Disconnected,
-                    _ => crate::terminal::remote::RemoteConnectionState::Reconnecting,
-                };
+                let (state, failure) = outcome.connection();
                 if state == crate::terminal::remote::RemoteConnectionState::Connected
                     && outcome.generation.is_none()
                 {
                     return false;
                 }
-                let failure = outcome
-                    .blocked_reason
-                    .as_ref()
-                    .map(|reason| crate::terminal::remote::RemoteFailure {
-                        kind: crate::terminal::remote::RemoteFailureKind::Disconnected,
-                        message: reason.clone(),
-                    })
-                    .or_else(|| {
-                        (outcome.state == "blocked").then(|| {
-                            crate::terminal::remote::RemoteFailure {
-                                kind: crate::terminal::remote::RemoteFailureKind::Disconnected,
-                                message: "blocked".to_string(),
-                            }
-                        })
-                    });
                 let status = DaemonStreamMessage::RemoteStatus {
                     session_id: Cow::Borrowed(session_id),
                     state,
@@ -10512,21 +10492,6 @@ impl DaemonServer {
                         .await,
                     }
                 }
-                Ok(DaemonRequest::StructuredChatForward { route, request }) => {
-                    let descriptor = match &route {
-                        crate::daemon::protocol::StructuredChatRoute::Pane { backend_session_id } => {
-                            self.terminal_service.paired().descriptor(backend_session_id)
-                        }
-                        crate::daemon::protocol::StructuredChatRoute::Host { .. } => None,
-                    };
-                    crate::remote::structured_chat_forward::forward(
-                        self.paired_hosts(),
-                        descriptor,
-                        &route,
-                        &request,
-                    )
-                    .await
-                }
                 Ok(DaemonRequest::AgentGuardRulesGet { request }) => team_machine::agent_guard_rules_get(request).await,
                 Ok(DaemonRequest::AgentGuardRulesSet { request }) => team_machine::agent_guard_rules_set(request).await,
                 Ok(DaemonRequest::CommitOwnerResolve { request }) => {
@@ -10579,6 +10544,11 @@ impl DaemonServer {
                         Err(error) => DaemonResponse::WorktreeError { error },
                     }
                 }
+                Ok(DaemonRequest::RemoteSessionDetails { session_id })
+                    if crate::terminal::paired_runtime::Runtime::owns(&session_id) =>
+                {
+                    Box::pin(self.paired_session_details(&session_id)).await
+                }
                 Ok(DaemonRequest::RemoteSessionDetails { session_id }) => {
                     // A session that already settled out of the runtime still has to answer for
                     // itself: the pane kept the id and waits to resume on it. Without the recorded
@@ -10614,7 +10584,7 @@ impl DaemonServer {
                         Some(response) => response,
                         None => {
                             let legacy_direct_ssh = local_details.is_none() && self.session_metadata.read().get(&session_id).is_some_and(|m| crate::ssh::projects::is_remote(&m.workspace_id));
-                            DaemonResponse::RemoteSessionDetailsOk { details: local_details.map(Box::new), legacy_direct_ssh }
+                            DaemonResponse::RemoteSessionDetailsOk { details: local_details.map(Box::new), legacy_direct_ssh, paired: None }
                         }
                     }
                 }
@@ -10732,6 +10702,11 @@ impl DaemonServer {
                         Ok(detail) => DaemonResponse::MachineSessionDetailOk { detail },
                         Err(message) => daemon_error(message),
                     }
+                }
+                Ok(DaemonRequest::RetryRemoteSession { session_id })
+                    if crate::terminal::paired_runtime::Runtime::owns(&session_id) =>
+                {
+                    Box::pin(self.retry_paired_session(&session_id)).await
                 }
                 Ok(DaemonRequest::RetryRemoteSession { session_id }) => {
                     // Retry must reach the daemon that owns the controller: during a rolling
@@ -13998,6 +13973,100 @@ impl DaemonServer {
                 .session_router
                 .find_legacy_peer_for_session(session_id)
                 .is_none()
+    }
+
+    /// The recovery outcome of paired proxy `session_id`, asked of the older generation that kept
+    /// it across an upgrade when there is one. `None` when no proxy runs for it.
+    async fn paired_outcome(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::terminal::paired_runtime::PairedRecoveryOutcome>, String> {
+        let Some(peer) = self.session_router.find_legacy_peer_for_session(session_id) else {
+            let paired = self.terminal_service.paired();
+            return Ok(paired.recovery_outcome(session_id).filter(|outcome| {
+                paired.contains(session_id) || outcome.state == "affirmative_exit"
+            }));
+        };
+        match peer
+            .send_request(&DaemonRequest::PairedRecoveryOutcome {
+                backend_session_id: session_id.to_owned(),
+            })
+            .await?
+        {
+            DaemonResponse::PairedRecoveryOutcomeResult { outcome } => Ok(outcome),
+            other => Err(format!("Legacy peer paired outcome failed: {other:?}")),
+        }
+    }
+
+    /// Answers `RemoteSessionDetails` for a paired proxy. A pane opened on an SSH target's own
+    /// daemon has no SSH helper session, which must not read as one an older version started.
+    async fn paired_session_details(&self, session_id: &str) -> DaemonResponse {
+        use crate::terminal::paired_runtime::PairedSessionStatus;
+        let paired = match self.paired_outcome(session_id).await {
+            Ok(Some(outcome)) => Some(PairedSessionStatus::from(&outcome)),
+            Ok(None) => self
+                .terminal_service
+                .paired()
+                .descriptor(session_id)
+                .map(|_| PairedSessionStatus::owner_unavailable()),
+            Err(message) => return daemon_error(message),
+        };
+        DaemonResponse::RemoteSessionDetailsOk {
+            details: None,
+            legacy_direct_ssh: false,
+            paired,
+        }
+    }
+
+    /// Answers `RetryRemoteSession` for a paired proxy, on the daemon that owns it.
+    async fn retry_paired_session(&self, session_id: &str) -> DaemonResponse {
+        if let Some(peer) = self.session_router.find_legacy_peer_for_session(session_id) {
+            let outcome = match self.paired_outcome(session_id).await {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => return daemon_error("OWNER_UNAVAILABLE"),
+                Err(message) => return daemon_error(message),
+            };
+            return match peer
+                .send_request(&DaemonRequest::RetryPairedSession {
+                    backend_session_id: session_id.to_owned(),
+                    daemon_epoch: outcome.daemon_epoch,
+                    incarnation: outcome.incarnation,
+                })
+                .await
+            {
+                Ok(DaemonResponse::RetryPairedSessionResult { admitted: true, .. }) => {
+                    DaemonResponse::RetryRemoteSessionOk
+                }
+                Ok(other) => {
+                    daemon_error(format!("Legacy peer refused the paired retry: {other:?}"))
+                }
+                Err(message) => daemon_error(message),
+            };
+        }
+        if let Err(error) = self.validate_session_ssh_target(session_id).await {
+            return DaemonResponse::Error {
+                message: error.message,
+                code: Some(error.code.to_string()),
+                details: error.details,
+            };
+        }
+        let paired = self.terminal_service.paired();
+        let Some(descriptor) = paired.descriptor(session_id) else {
+            return DaemonResponse::Error {
+                message: format!("Session '{session_id}' not found"),
+                code: Some("SESSION_NOT_FOUND".into()),
+                details: None,
+            };
+        };
+        match paired.get_or_rearm(
+            descriptor,
+            self.terminal_service.output_hub().clone(),
+            self.paired_hosts.clone(),
+            self.desktop_geometry(session_id),
+        ) {
+            Ok(_) => DaemonResponse::RetryRemoteSessionOk,
+            Err(error) => DaemonResponse::PairedHostOperationError { error },
+        }
     }
 
     /// Answers `ReleaseRetainedSession`. Kept out of `handle_client_on_transport`, whose poll frame

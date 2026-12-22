@@ -1015,6 +1015,7 @@ export function Sidebar({
         ref={asideRef}
         data-sidebar-boundary="true"
         data-slot="sidebar"
+        data-app-sidebar=""
         className="relative flex h-full shrink-0 flex-col overflow-hidden bg-worktree-sidebar text-worktree-sidebar-foreground"
         style={{ width: `${width}px`, minWidth: `${widthRange.min}px`, maxWidth: `${widthRange.max}px` }}
       >

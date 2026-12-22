@@ -98,4 +98,15 @@ describe("usePhoneChatTransport", () => {
     expect(standby.requests).toEqual([]);
     expect(chatRouteText(transport.route())).toBe("Studio unreachable");
   });
+
+  it("never waits on a standby whose Ferryx has no outbox", async () => {
+    const holder = fakeMachine("mach-holder", "Studio", { [OUTBOX]: () => "throw" });
+    const older = fakeMachine("mach-older", "Old desk", {});
+    const transport = createRoutedChatTransport(chatInputs([holder, older], "mach-holder"));
+
+    const list = await transport.run({ op: "outboxList" });
+    expect(list).toMatchObject({ ok: false, error: { message: "Could not reach the supervisor." } });
+    expect(older.requests).toEqual([OUTBOX]);
+    expect(transport.route().queueMachine).toBeNull();
+  });
 });

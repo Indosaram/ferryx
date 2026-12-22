@@ -707,6 +707,9 @@ describe("RemoteApp machine inventory selection", () => {
       expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
       expect(screen.queryByTestId("mobile-chat-workspace")).toBeNull();
       expect(harness.sessionCreatePosts()).toEqual([]);
+
+      await openWorkspacePicker();
+      expect(screen.queryByText(/still listing its terminals/)).toBeNull();
     });
 
     it("keeps the open terminal on a wide screen when the computer refuses the other worktree", async () => {

@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 
 /**
@@ -78,6 +79,7 @@ const FOCUSABLE_OPTION = '[role="radio"]:not([disabled]), [role="option"]:not([d
  * readable; a decision the shelf has not shown before unfolds it again.
  */
 export function DockedDecisionShelf({ items, className }: { items: readonly DecisionShelfItem[]; className?: string }) {
+  const dc = chatDensityClasses(useChatDensity());
   const [index, setIndex] = useState(0);
   const [folded, setFolded] = useState(false);
   const seen = useRef<Set<string>>(new Set());
@@ -114,7 +116,10 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
   const at = Math.min(index, items.length - 1);
   const current = items[at]!;
   const count = items.length;
-  const tray = "mx-auto mb-2 w-full max-w-[780px] overflow-hidden rounded-2xl border border-chat-border bg-chat-surface-raised shadow-sm";
+  const tray = cn(
+    "mx-auto mb-2 w-full overflow-hidden rounded-2xl border border-chat-border bg-chat-surface-raised shadow-sm",
+    dc.columnWidth,
+  );
   const dot = (
     <span
       aria-hidden="true"
@@ -125,7 +130,10 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
   if (folded) {
     return (
       <div data-testid="decision-shelf" data-folded="" className={cn(tray, className)}>
-        <div data-testid="decision-shelf-folded" className="flex min-h-10 items-center gap-2 px-3.5 text-[13px] text-chat-foreground-secondary">
+        <div
+          data-testid="decision-shelf-folded"
+          className={cn("flex items-center gap-2 text-chat-foreground-secondary", dc.decisionShelfHeader)}
+        >
           {dot}
           <span className="min-w-0 flex-1 truncate">
             {count} {count === 1 ? "decision" : "decisions"} waiting
@@ -138,7 +146,10 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
               moveFocus.current = true;
               setFolded(false);
             }}
-            className="flex min-h-11 items-center rounded-full px-3.5 font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className={cn(
+              "flex items-center rounded-full px-3.5 font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              dc.decisionShelfAction,
+            )}
           >
             Show
           </button>
@@ -170,7 +181,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
         if (event.key === "ArrowRight") setIndex((value) => (value + 1) % count);
       }}
     >
-      <header className="flex min-h-10 items-center gap-2 border-b border-chat-border px-3.5 text-[13px]">
+      <header className={cn("flex items-center gap-2 border-b border-chat-border", dc.decisionShelfHeader)}>
         {dot}
         <span data-testid="decision-shelf-label" className="min-w-0 flex-1 truncate font-medium text-chat-foreground-secondary">
           {current.label}
@@ -183,7 +194,10 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
               aria-label="Previous decision"
               aria-keyshortcuts="ArrowLeft"
               onClick={() => setIndex((at - 1 + count) % count)}
-              className="flex size-10 items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                dc.decisionShelfPagerButton,
+              )}
             >
               <ChevronLeft aria-hidden="true" className="size-3.5" />
             </button>
@@ -196,7 +210,10 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
               aria-label="Next decision"
               aria-keyshortcuts="ArrowRight"
               onClick={() => setIndex((at + 1) % count)}
-              className="flex size-10 items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                dc.decisionShelfPagerButton,
+              )}
             >
               <ChevronRight aria-hidden="true" className="size-3.5" />
             </button>
@@ -207,7 +224,10 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
           data-testid="decision-shelf-later"
           aria-keyshortcuts="Escape"
           onClick={fold}
-          className="flex min-h-11 items-center rounded-full px-3 text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className={cn(
+            "flex items-center rounded-full px-3 text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            dc.decisionShelfAction,
+          )}
         >
           Later
         </button>

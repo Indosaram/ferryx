@@ -2,8 +2,8 @@ import tailwindcssAnimate from "tailwindcss-animate";
 import plugin from "tailwindcss/plugin";
 
 /** @type {import('tailwindcss').Config} */
-const opaque = (token) => `rgb(var(--${token}-rgb) / <alpha-value>)`;
-const translucent = (token) => `rgb(var(--${token}-rgb) / calc(var(--${token}-alpha) * <alpha-value>))`;
+const translucent = (token) => `rgb(var(--${token}-rgb) / calc(var(--${token}-alpha, 1) * <alpha-value>))`;
+const opaque = translucent;
 
 export default {
   content: [

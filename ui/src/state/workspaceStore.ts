@@ -5834,7 +5834,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         return settleActivityForDeadSessions({ ...state, sessions: { ...state.sessions, [session.id]: {
           ...session, lifecycle: "exited", reconnectLifecycle: "idle",
           remoteConnectionState: "disconnected", backendUnavailableReason: action.reason ?? null,
-          recoveryState: { phase: "exited", reason: action.reason ?? null },
+          recoveryState: { phase: "startFailed", reason: action.reason },
         } } }, [session.id]);
       }
       if (action.backendSessionId !== null) {

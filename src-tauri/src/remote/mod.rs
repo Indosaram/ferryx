@@ -57,7 +57,6 @@ pub mod session_transport;
 mod ssh;
 pub mod ssh_server;
 pub mod state;
-pub(crate) mod structured_chat_forward;
 pub mod sync_gate;
 pub mod tcp_forward;
 pub mod terminal_wire;

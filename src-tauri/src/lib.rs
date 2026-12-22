@@ -48,7 +48,6 @@ pub mod session;
 #[cfg(all(feature = "desktop", any(target_os = "macos", test)))]
 mod shortcut_dispatch;
 pub mod ssh;
-pub mod structured_chat;
 pub mod supervisor_checkpoint;
 pub mod supervisor_move;
 #[cfg(feature = "desktop")]
@@ -2764,8 +2763,6 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::reference_chat::cmd_desktop_reference_chat,
         crate::ipc::reference_chat::cmd_desktop_reference_chat_file_stage,
         crate::ipc::reference_chat::cmd_desktop_reference_chat_file_remove,
-        crate::ipc::structured_chat::cmd_structured_chat,
-        crate::ipc::structured_chat::cmd_paired_structured_chat,
         cmd_project_register,
         cmd_sync_desktop_local_projects,
         cmd_project_catalog,

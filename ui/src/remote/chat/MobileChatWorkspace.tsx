@@ -13,7 +13,8 @@ import {
 import { MobileChatMessage, MobileChatMessageProps } from "./MobileChatMessage";
 import { MobileChatComposer, MobileChatComposerHandle } from "./MobileChatComposer";
 import { DockedDecisionShelf, type DecisionShelfItem } from "./DockedDecisionShelf";
-import { useChatDensity } from "./ChatDensityContext";
+import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
+import { latestReferenceTokenUsage } from "./referenceWorkGroup";
 import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
 import type { ComposerControlChange, ComposerControlNotice } from "./MobileChatComposer";
 import type { HeldMessage } from "./referenceQueue";
@@ -151,7 +152,7 @@ export interface MobileChatWorkspaceProps {
    * message box, with any `decisionCards`, so every pending decision has one place on screen.
    */
   readonly promptCard?: React.ReactNode;
-  /** Other pending decisions for this lane (a structured agent's extension requests). */
+  /** Other pending decisions for this lane (auxiliary approval or prompt cards). */
   readonly decisionCards?: readonly DecisionShelfItem[];
   /** The owner's handle on the message box, so an answered prompt can pass the focus on to it. */
   readonly composerHandleRef?: React.MutableRefObject<MobileChatComposerHandle | null>;
@@ -220,22 +221,47 @@ export interface MobileChatWorkspaceProps {
   readonly onCopyImage?: (src: string) => void;
   readonly onOpenFile?: (path: string, line?: number) => void;
   readonly onOpenExternal?: (url: string) => void;
-  /** "Edit from here" (t3code composer.md:191-193); absent leaves the affordance off every turn. */
-  readonly onEditFrom?: (seq: number) => void;
-  /**
-   * Extra controls for this lane, drawn directly above the message box: the structured lane's
-   * Undo / Compact / Clear, which are composer commands t3code also offers as visible controls
-   * (composer.md:283-315). Absent draws nothing.
-   */
-  readonly composerToolbar?: React.ReactNode;
   /**
    * Whether this pane is the one the user is looking at. A hidden pane (a background tab) is not,
    * and neither is the other leaf of a split until the user points at it. Window-scoped shortcuts
    * (Find) answer only from the active pane; absent means this pane is the only one.
    */
   readonly active?: boolean;
+  /** Extra controls for this lane, drawn directly above the message box (e.g. supervisor model/status toolbar). */
+  readonly composerToolbar?: React.ReactNode;
   /** Optional primary actions (e.g. start Claude/Codex) rendered directly inside the centered empty state. */
   readonly emptyStateActions?: React.ReactNode;
+  /** Optional banner rendered directly below the header (e.g. supervisor pause/read-only/error notices). */
+  readonly banner?: React.ReactNode;
+  /** Custom empty state rendered in place of the default hero when there are no messages. */
+  readonly emptyState?: React.ReactNode;
+  /** Optional content rendered at the start of the message stream, above messages. */
+  readonly streamHeader?: React.ReactNode;
+  /** Optional content rendered at the end of the message stream (e.g. outbox failures, folded children). */
+  readonly streamFooter?: React.ReactNode;
+  /** Optional test id override for the scrollable message stream container. */
+  readonly streamTestId?: string;
+  /** Optional ARIA role and label for the message stream container (e.g. role="log", aria-label="Turn feed"). */
+  readonly streamRole?: React.AriaRole;
+  readonly streamAriaLabel?: string;
+  /** Optional test id / label overrides for the header back button. */
+  readonly backTestId?: string;
+  readonly backLabel?: string;
+  readonly attachmentPreviewUrl?: (receipt: ReferenceFileReceipt) => string | null;
+  readonly composerLeftControls?: React.ReactNode;
+  readonly composerCardHeader?: React.ReactNode;
+  readonly composerCardNotice?: React.ReactNode;
+  readonly composerCardOverlay?: React.ReactNode;
+  readonly composerAttachDisabled?: boolean;
+  readonly composerAttachTitle?: string;
+  readonly composerAttachAccept?: string;
+  readonly composerSubmitDisabled?: boolean;
+  readonly composerSubmitting?: boolean;
+  readonly composerEmptyPrimaryAction?: React.ReactNode;
+  readonly composerInputTestId?: string;
+  readonly composerSendTestId?: string;
+  readonly composerAttachTestId?: string;
+  readonly composerFileInputTestId?: string;
 }
 export type {
   AdditionalDirsControl,
@@ -365,12 +391,13 @@ function ContinuationStrip({
   readonly held: boolean;
   readonly onContinue?: (mode: ReferenceContinueMode) => void;
 }) {
+  const dc = chatDensityClasses(useChatDensity());
   const rows = offers ?? (modes ?? []).map((mode) => ({ mode, available: true, reason: null as string | null }));
   if (!onContinue || rows.length === 0) return null;
   const available = rows.filter((row) => row.available);
   if (available.length === 0) return null;
   return (
-    <div data-testid="continuation-strip" className="flex flex-wrap items-center gap-2 px-3 pt-2">
+    <div data-testid="continuation-strip" className={cn("flex flex-wrap items-center gap-2", dc.continuationStrip)}>
       {available.map((row) => {
         const label = available.length === 1 ? "Continue in new pane" : `Continue in new pane (${row.mode})`;
         return (
@@ -385,7 +412,10 @@ function ContinuationStrip({
             onClick={() => {
               if (!held) onContinue(row.mode);
             }}
-            className="flex h-11 shrink-0 items-center rounded-md px-3 text-sm text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+            className={cn(
+              "flex shrink-0 items-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
+              dc.continuationButton,
+            )}
           >
             {label}
           </button>
@@ -539,15 +569,40 @@ const MobileChatWorkspaceBody: React.FC<
   onCiteSelection,
   onOpenFile,
   onOpenExternal,
-  onEditFrom,
   announceLevel,
   onSaveImage,
   onCopyImage,
   composerToolbar,
   emptyStateActions,
+  banner,
+  emptyState,
+  streamHeader,
+  streamFooter,
+  streamTestId = "chat-message-stream",
+  streamRole,
+  streamAriaLabel,
+  backTestId = "thread-header-back",
+  backLabel = "Back",
+  attachmentPreviewUrl,
+  composerLeftControls,
+  composerCardHeader,
+  composerCardNotice,
+  composerCardOverlay,
+  composerAttachDisabled,
+  composerAttachTitle,
+  composerAttachAccept,
+  composerSubmitDisabled,
+  composerSubmitting,
+  composerEmptyPrimaryAction,
+  composerInputTestId,
+  composerSendTestId,
+  composerAttachTestId,
+  composerFileInputTestId,
   paneClaim,
 }) => {
   const density = useChatDensity();
+  const desktop = density === "desktop";
+  const dc = chatDensityClasses(density);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<MobileChatComposerHandle | null>(null);
@@ -783,7 +838,6 @@ const MobileChatWorkspaceBody: React.FC<
     onCopyImage,
     onOpenFile,
     onOpenExternal,
-    onEditFrom,
   });
 
   // The project name t3code's draft hero headings carry: the pane's worktree, else the workspace.
@@ -793,7 +847,17 @@ const MobileChatWorkspaceBody: React.FC<
 
   // Zen keeps the reply that closes a turn; a legacy turn carries no phase to say which it is.
   const finalIds = useMemo(() => finalReplyIds(messages), [messages]);
-  const minimapItems = useMemo(() => deriveTimelineMinimapItems(messages), [messages]);
+  const minimapMessages = useMemo(
+    () => messages.filter((msg) => msg.customContent === undefined),
+    [messages],
+  );
+  const minimapItems = useMemo(() => deriveTimelineMinimapItems(minimapMessages), [minimapMessages]);
+  const tokenUsage = useMemo(() => (desktop ? latestReferenceTokenUsage(messages) : null), [desktop, messages]);
+  const resolvedHeaderSubtitle = headerSubtitle
+    ? headerSubtitle
+    : workspaceLabel
+      ? `${workspaceLabel}${worktreeLabel ? ` · ${worktreeLabel}` : ""}`
+      : null;
 
   // The live turn is the last assistant row: while the pane runs, that row carries the pane's
   // activity so the announcer can read it, and the moment the turn ends it goes idle, which is
@@ -830,22 +894,22 @@ const MobileChatWorkspaceBody: React.FC<
         data-chat-header=""
         className={cn(
           "z-10 flex shrink-0 select-none items-center justify-between gap-2 border-b border-chat-border bg-chat-screen",
-          density === "desktop" ? "h-11 px-3" : "px-1 py-1",
+          dc.header,
         )}
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           {onBack && (
             <button
               type="button"
-              data-testid="thread-header-back"
-              aria-label="Back"
+              data-testid={backTestId}
+              aria-label={backLabel}
               onClick={onBack}
               className="flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <ChevronLeft className="size-4" aria-hidden="true" />
             </button>
           )}
-          {density === "desktop" && heroProject ? (
+          {desktop && heroProject ? (
             <span
               aria-hidden="true"
               data-slot="project-monogram"
@@ -854,28 +918,41 @@ const MobileChatWorkspaceBody: React.FC<
               {heroProject.slice(0, 1)}
             </span>
           ) : null}
-          <div className={cn("flex min-w-0", density === "desktop" ? "items-baseline gap-2" : "flex-col")}>
-            <span
-              className={cn(
-                "truncate font-semibold tracking-tight text-chat-foreground",
-                density === "desktop" ? "text-[13.5px]" : "text-sm",
-              )}
-            >
-              {headerTitle ?? "Chat"}
-            </span>
-            {headerSubtitle || workspaceLabel ? (
-              <span
-                data-testid="chat-header-subtitle"
-                className={cn(
-                  "truncate",
-                  density === "desktop"
-                    ? "text-[12.5px] text-chat-foreground-tertiary"
-                    : "font-mono text-xs text-chat-foreground-secondary",
-                )}
-              >
-                {headerSubtitle ? headerSubtitle : `${workspaceLabel}${worktreeLabel ? ` · ${worktreeLabel}` : ""}`}
-              </span>
-            ) : null}
+          <div className={cn("flex min-w-0", dc.headerTitleGroup)}>
+            {desktop ? (
+              <>
+                {resolvedHeaderSubtitle ? (
+                  <>
+                    <span
+                      data-testid="chat-header-subtitle"
+                      className={cn("min-w-0 shrink truncate", dc.headerSubtitle)}
+                    >
+                      {resolvedHeaderSubtitle}
+                    </span>
+                    <span aria-hidden="true" className="shrink-0 text-xs text-chat-foreground-tertiary">
+                      /
+                    </span>
+                  </>
+                ) : null}
+                <h2 className={cn("min-w-10 flex-1 truncate tracking-tight text-chat-foreground", dc.headerTitle)}>
+                  {headerTitle ?? "Chat"}
+                </h2>
+              </>
+            ) : (
+              <>
+                <h2 className={cn("truncate tracking-tight text-chat-foreground", dc.headerTitle)}>
+                  {headerTitle ?? "Chat"}
+                </h2>
+                {resolvedHeaderSubtitle ? (
+                  <span
+                    data-testid="chat-header-subtitle"
+                    className={cn("truncate", dc.headerSubtitle)}
+                  >
+                    {resolvedHeaderSubtitle}
+                  </span>
+                ) : null}
+              </>
+            )}
           </div>
         </div>
 
@@ -884,13 +961,27 @@ const MobileChatWorkspaceBody: React.FC<
             <ActivityIndicator state={activityState} label={activityLabel} />
           )}
 
+          {tokenUsage !== null ? (
+            <span
+              data-testid="chat-token-usage"
+              title={tokenUsage.detailLabel}
+              aria-label={tokenUsage.detailLabel}
+              className={cn(
+                "inline-flex shrink-0 items-center font-mono tabular-nums text-chat-foreground-tertiary",
+                dc.headerTokenUsage,
+              )}
+            >
+              {tokenUsage.compactLabel}
+            </span>
+          ) : null}
+
           {onOpenTerminal && (
             <span
               role="group"
               aria-label="View"
               className={cn(
                 "flex items-center rounded-lg bg-chat-surface-hover p-0.5",
-                density === "desktop" ? "h-7 text-[12px]" : "h-11 text-[13px]",
+                dc.headerViewSwitch,
               )}
             >
               <span
@@ -918,6 +1009,8 @@ const MobileChatWorkspaceBody: React.FC<
       </header>
       )}
 
+      {banner ? <div className="shrink-0">{banner}</div> : null}
+
       <div data-testid="chat-turn-announcer" role="status" aria-live="polite" className="sr-only">
         {turnAnnouncement}
       </div>
@@ -926,11 +1019,20 @@ const MobileChatWorkspaceBody: React.FC<
         ref={scrollContainerRef}
         onScroll={handleScroll}
         onKeyDown={handlePageKey}
-        data-testid="chat-message-stream"
+        data-testid={streamTestId}
+        role={streamRole}
+        aria-label={streamAriaLabel}
         aria-busy={isRunning}
-        className="messages-timeline-scroll flex-1 min-h-0 overflow-y-auto px-3 pt-4 pb-3 overscroll-contain select-text sm:px-5"
+        className={cn(
+          "messages-timeline-scroll flex-1 min-h-0 overflow-y-auto overscroll-contain select-text",
+          dc.streamPadding,
+        )}
       >
-        <div className="mx-auto flex min-h-full w-full max-w-[780px] flex-col space-y-3.5">
+        <div
+          data-testid="chat-reading-column"
+          className={cn("mx-auto flex min-h-full w-full flex-col space-y-3.5", dc.columnWidth)}
+        >
+        {streamHeader}
         {/* The empty-state hero carries the "no chat to show" warning; the minimal phone canvas has
             no hero, so the warning stays here or the reason the chat is empty is never shown. */}
         {warnings && warnings.length > 0 && (hasMessages || minimalEmptyState || !warnings.some((w) => /no chat to show/i.test(w))) ? (
@@ -957,7 +1059,9 @@ const MobileChatWorkspaceBody: React.FC<
             onLoadOlder={onLoadOlder}
           />
         ) : null}
-        {!hasMessages ? minimalEmptyState ? (
+        {!hasMessages ? emptyState !== undefined ? (
+          emptyState
+        ) : minimalEmptyState ? (
           <div data-testid="chat-empty-state" className="flex-1" />
         ) : (
           /* Centered in the room the stream really has. A viewport-height floor (40vh) ignores the
@@ -1056,7 +1160,11 @@ const MobileChatWorkspaceBody: React.FC<
                   referenceMeta={msg.referenceMeta}
                   referenceContext={referenceContext}
                   isTurnFinalReply={msg.isTurnFinalReply ?? finalIds.has(msg.id)}
-                  editFromSeq={msg.editFromSeq}
+                  customContent={msg.customContent}
+                  headerSlot={msg.headerSlot}
+                  footerSlot={msg.footerSlot}
+                  turnTestId={msg.turnTestId}
+                  turnStatus={msg.turnStatus}
                   {...messageParity}
                 />
               </div>
@@ -1064,12 +1172,13 @@ const MobileChatWorkspaceBody: React.FC<
           </>
         )}
 
+        {streamFooter}
         <div ref={messagesEndRef} className="h-2 w-full" />
         </div>
       </div>
 
       <TimelineMinimap
-        messages={messages}
+        messages={minimapMessages}
         currentIndex={resolveTimelineMinimapCurrentIndex({
           items: minimapItems,
           topById: minimapViewport.topById,
@@ -1091,7 +1200,10 @@ const MobileChatWorkspaceBody: React.FC<
                   setIsAtBottom(true);
                   scrollToBottom(true);
                 }}
-                className="flex min-h-11 items-center gap-1.5 px-4 rounded-full bg-chat-surface-raised hover:bg-chat-surface-hover text-chat-foreground text-sm font-medium border border-chat-border transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className={cn(
+                  "flex items-center gap-1.5 rounded-full bg-chat-surface-raised hover:bg-chat-surface-hover text-chat-foreground font-medium border border-chat-border transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  dc.scrollPill,
+                )}
               >
                 <ArrowDown aria-hidden="true" className="size-4" />
                 <span>Scroll to latest</span>
@@ -1099,7 +1211,7 @@ const MobileChatWorkspaceBody: React.FC<
             </div>
           )}
           {/* Scrolls on its own when the keyboard and large text leave less room than the composer needs. */}
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          <div className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain", dc.footerGutter)}>
           <ContinuationStrip
             offers={continuationOffers}
             modes={continuationOffers ? undefined : continuationModes}
@@ -1107,7 +1219,7 @@ const MobileChatWorkspaceBody: React.FC<
             onContinue={onContinueInNewPane}
           />
           {decisionItems.length > 0 ? (
-            <div data-testid="chat-decision-dock" className="px-3 sm:px-5">
+            <div data-testid="chat-decision-dock" className={dc.decisionDock}>
               <DockedDecisionShelf items={decisionItems} />
             </div>
           ) : null}
@@ -1120,6 +1232,7 @@ const MobileChatWorkspaceBody: React.FC<
             attachments={stagedFiles}
             onAttachFiles={onAttachFiles}
             showAttachments={showAttachments}
+            attachmentPreviewUrl={attachmentPreviewUrl}
             onRemoveAttachment={onRemoveStagedFile}
             attaching={attaching}
             attachError={attachError}
@@ -1149,6 +1262,20 @@ const MobileChatWorkspaceBody: React.FC<
             controlNotice={controlNotice}
             dictationFence={dictationFence}
             dictationSuspended={dictationSuspended}
+            leftControls={composerLeftControls}
+            cardHeader={composerCardHeader}
+            cardNotice={composerCardNotice}
+            cardOverlay={composerCardOverlay}
+            attachDisabled={composerAttachDisabled}
+            attachTitle={composerAttachTitle}
+            attachAccept={composerAttachAccept}
+            submitDisabled={composerSubmitDisabled}
+            submitting={composerSubmitting}
+            emptyPrimaryAction={composerEmptyPrimaryAction}
+            inputTestId={composerInputTestId}
+            sendTestId={composerSendTestId}
+            attachTestId={composerAttachTestId}
+            fileInputTestId={composerFileInputTestId}
             {...composerParity}
           />
           </div>

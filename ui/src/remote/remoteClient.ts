@@ -1,10 +1,54 @@
 import type { HostEndpoint } from "../state/remoteHostStore";
+import type { SessionCreateStartup } from "../lib/chatLaunchTypes";
 import {
   authorizeRequestInit,
   noteCookieSessionResponse,
   resolveCredential,
   type RemoteAuthCredential,
 } from "./cookieAuth";
+
+export {
+  SESSION_AGENT_LAUNCH_CAPABILITY,
+  type SessionAgentLaunchStartup,
+  type SessionCreateStartup,
+} from "../lib/chatLaunchTypes";
+
+export interface RemoteSessionCreateRequest {
+  readonly requestId: string;
+  readonly workspaceId: string;
+  readonly worktree: { readonly wsId: string; readonly slug: string } | null;
+  readonly worktreePath?: string;
+  readonly cols: number;
+  readonly rows: number;
+  readonly inheritFromSessionId: string | null;
+  readonly cwdRelative: string | null;
+  readonly startup: SessionCreateStartup;
+}
+
+export function buildRemoteSessionCreateRequest(args: {
+  readonly requestId: string;
+  readonly workspaceId: string;
+  readonly worktreeSlug?: string | null;
+  readonly worktreePath?: string | null;
+  readonly cols?: number;
+  readonly rows?: number;
+  readonly startup?: SessionCreateStartup;
+}): RemoteSessionCreateRequest {
+  const worktree = args.worktreeSlug
+    ? { wsId: args.workspaceId, slug: args.worktreeSlug }
+    : null;
+  return {
+    requestId: args.requestId,
+    workspaceId: args.workspaceId,
+    worktree,
+    ...(args.worktreePath ? { worktreePath: args.worktreePath } : {}),
+    cols: args.cols ?? 80,
+    rows: args.rows ?? 24,
+    inheritFromSessionId: null,
+    cwdRelative: null,
+    startup: args.startup ?? { kind: "shell" },
+  };
+}
 
 // Host API calls go through these: a relay base with an encrypted session never sees plaintext.
 export { remoteFetch, remoteOpenSocket, remoteSocketTarget } from "./relayE2E";

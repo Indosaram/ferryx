@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import type { UnifiedHostView } from "../home/usePhoneSupervisor";
 import type { SupervisorFetch } from "../remoteSupervisor";
-import { panelSessionTarget, pinPanelHost, readReferenceHostId } from "./panelHost";
+import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import { effectivePanelState, panelSessionTarget, pinPanelHost, readReferenceHostId } from "./panelHost";
 
 function host(machineId: string, over: Partial<UnifiedHostView> = {}): UnifiedHostView {
   return {
@@ -69,5 +70,14 @@ describe("readReferenceHostId", () => {
     expect(await readReferenceHostId(reply(200, { referenceHostId: " " }))).toBeNull();
     expect(await readReferenceHostId(reply(500, {}))).toBeNull();
     expect(await readReferenceHostId(async () => { throw new Error("offline"); })).toBeNull();
+  });
+});
+
+describe("effectivePanelState", () => {
+  it("names the supervisor's own computer instead of repeating its This computer", () => {
+    const [first, second] = panelSnapshotFixture.sessions;
+    const snapshot = { ...panelSnapshotFixture, sessions: [{ ...first, hostLabel: "This computer" }, { ...second, hostLabel: "Studio" }] };
+    const state = effectivePanelState("mach-1", { kind: "ready", snapshot }, false, "MacBook Pro");
+    expect(state.kind === "ready" && state.snapshot.sessions.map((session) => session.hostLabel)).toEqual(["MacBook Pro", "Studio"]);
   });
 });
