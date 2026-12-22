@@ -910,6 +910,8 @@ pub struct SyntheticHostSpec {
     pub height: u32,
     /// Wall-clock spacing between synthetic frames.
     pub frame_interval: Duration,
+    /// Behave like a host whose platform input injector could not be created.
+    pub refuses_input: bool,
 }
 
 /// The interface addresses a direct path is offered on (see
@@ -969,6 +971,7 @@ struct SyntheticObserved {
 #[cfg(feature = "testing")]
 #[derive(Debug, Default)]
 pub struct SyntheticHostObserver {
+    refuses_input: bool,
     observed: Mutex<SyntheticObserved>,
     changed: std::sync::Condvar,
 }
@@ -4098,7 +4101,10 @@ impl HostServer {
             pixel_height: spec.height.max(1),
             scale_factor_milli: 1_000,
         };
-        let observer = Arc::new(SyntheticHostObserver::default());
+        let observer = Arc::new(SyntheticHostObserver {
+            refuses_input: spec.refuses_input,
+            ..SyntheticHostObserver::default()
+        });
         let capture_audio = config.capture_audio;
         let source: Arc<dyn MediaSource> = Arc::new(SyntheticHostSource::new(
             &spec,
@@ -4833,6 +4839,9 @@ impl HostServer {
         // accessibility permission or display.
         #[cfg(feature = "testing")]
         let input = match &self.synthetic {
+            Some(observer) if observer.refuses_input => InputDispatch::start(|| {
+                Err(SessionError::Io(io::ErrorKind::PermissionDenied.into()))
+            })?,
             Some(observer) => InputDispatch::start_recording(Arc::clone(observer))?,
             None => InputDispatch::start(create_input)?,
         };
@@ -6468,9 +6477,13 @@ impl HostServer {
                                 }
                             }
                             ControlMessage::SecureAttentionRequest(request) => {
-                                let result = self.guests.secure_attention(
-                                    active_guest.as_ref().ok_or(SessionError::PreAuth)?,
-                                );
+                                let guest = active_guest.as_ref().ok_or(SessionError::PreAuth)?;
+                                // A view-only session must not reach the secure desktop either.
+                                let result = if input.available {
+                                    self.guests.secure_attention(guest)
+                                } else {
+                                    ferryx_rd_proto::SecureAttentionResult::PermissionDenied
+                                };
                                 send_tcp_control(
                                     &mut stream,
                                     ControlMessage::SecureAttentionResponse(

@@ -1135,6 +1135,7 @@ const RD_ERROR_MESSAGES: Record<string, string> = {
   RD_PERMISSION_REQUIRED: "The machine has not granted remote desktop access to this device.",
   RD_NOT_FOUND: "The remote desktop session no longer exists.",
   RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
+  RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",
 };
 
 /** User-facing text for a structured RD error, matched by code only. */

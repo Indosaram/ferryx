@@ -342,6 +342,17 @@ describe("RemoteDesktopPane", () => {
     expect(invoke).not.toHaveBeenCalledWith("cmd_rd_disconnect", expect.anything());
   });
 
+  it("tells the user the host could not start instead of a generic connect failure", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_rd_connect") throw { code: "RD_HOST_START_FAILED", message: "x", details: {} };
+      return undefined;
+    });
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() =>
+      expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("remote desktop host could not start"),
+    );
+  });
+
   it("says why the pane is view-only, and clears when input returns", async () => {
     render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
     await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
@@ -350,6 +361,10 @@ describe("RemoteDesktopPane", () => {
       channels[0].onmessage(metaFrame({ inputAllowed: false, inputUnavailable: true }));
     });
     expect(screen.getByTestId("rd-view-only")).toHaveAttribute("data-reason", "unavailable");
+    // The native video window covers the canvas's box, so the notice must be laid out outside it.
+    const videoBox = screen.getByTestId("remote-desktop-canvas").parentElement!;
+    expect(videoBox).not.toContainElement(screen.getByTestId("rd-view-only"));
+    expect(screen.getByTestId("rd-view-only").parentElement).toBe(screen.getByTestId("remote-desktop-pane"));
 
     act(() => channels[0].onmessage(metaFrame({ inputAllowed: false, inputUnavailable: false })));
     expect(screen.getByTestId("rd-view-only")).toHaveAttribute("data-reason", "not-allowed");

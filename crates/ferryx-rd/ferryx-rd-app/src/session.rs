@@ -759,6 +759,18 @@ impl ClientSession {
         Ok(self.permissions_locked(&state))
     }
 
+    /// Whether the host is known to refuse this viewer's keyboard or mouse. Unlike
+    /// the effective permissions, a grant that has not arrived yet is not a refusal.
+    pub fn input_refused(&self) -> Result<bool, SessionError> {
+        let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        let announced =
+            state.parity.info.permissions.is_some() || state.stream_state.policy.is_some();
+        Ok(announced
+            && self
+                .permissions_locked(&state)
+                .is_some_and(|p| !(p.keyboard && p.mouse)))
+    }
+
     /// Single clipboard gate for every client push path. Negotiated
     /// GuestPermissions are authoritative; otherwise a HostPolicy decides; a
     /// host that sends neither (pre-policy builds) allows clipboard.
@@ -2250,6 +2262,7 @@ impl ClientSession {
             state.parity.probe = None;
             state.parity.info.permissions = None;
             state.parity.info.host_status = None;
+            state.parity.info.input_unavailable = false;
             state.parity.sas_pending = None;
             state.parity.images = parity::ImageAssembly::default();
             state.clipboard_text_chunks = ClipboardTextAssembly::default();
@@ -4014,6 +4027,34 @@ mod cancellation_tests {
             )
             .unwrap();
         assert!(negotiated.clipboard_allowed().unwrap());
+    }
+
+    #[test]
+    fn an_unannounced_grant_is_not_a_refusal_and_input_unavailable_is_recorded() {
+        let session = parity_session();
+        assert!(!session.input_refused().unwrap());
+        assert!(!session.session_info().unwrap().input_unavailable);
+        let messages = [
+            ControlMessage::GuestPermissions(ferryx_rd_proto::GuestPermissions {
+                keyboard: false,
+                mouse: false,
+                gamepad: false,
+                clipboard: true,
+                audio: false,
+            }),
+            ControlMessage::InputUnavailable,
+        ];
+        for (sequence, message) in (1..).zip(messages) {
+            session
+                .handle_packet(
+                    PacketHeader::new(PacketType::Control, sequence, 0, 0),
+                    message.encode().unwrap(),
+                    None,
+                )
+                .unwrap();
+        }
+        assert!(session.input_refused().unwrap());
+        assert!(session.session_info().unwrap().input_unavailable);
     }
 
     #[test]

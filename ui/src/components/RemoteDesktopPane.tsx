@@ -3571,6 +3571,20 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           </div>
         ) : null}
       </div>
+
+      {/* In flow, not over the video: off macOS the native video window covers its whole box. */}
+      {status === "connected" && (meta?.inputUnavailable || meta?.inputAllowed === false) ? (
+        <div
+          role="status"
+          data-testid="rd-view-only"
+          data-reason={meta.inputUnavailable ? "unavailable" : "not-allowed"}
+          className="shrink-0 border-t border-border/60 bg-background px-3 py-1.5 text-center text-[12.5px] leading-snug text-foreground"
+        >
+          {meta.inputUnavailable
+            ? "View only: this machine cannot accept keyboard or mouse input. Check remote desktop hosting on that machine, then reconnect."
+            : "View only: keyboard and mouse control is not allowed on this connection."}
+        </div>
+      ) : null}
     </div>
   );
 }
