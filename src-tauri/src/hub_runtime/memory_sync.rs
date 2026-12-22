@@ -1,6 +1,6 @@
 //! Synced supervisor memory on every machine (plan `goat-supervisor-lease-chat-ui` rev 4, lane 7).
 //!
-//! - The store ([`open_daemon_store`]): `<data dir>/supervisor-memory.sqlite`, next to the chat
+//! - The store ([`reload_active_bot`]): `<data dir>/supervisor-memory.sqlite`, next to the chat
 //!   outbox, owner-only, opened at daemon start on every lease role and kept for
 //!   [`current_store`]. It lives outside the hub directory on purpose: a checkpoint export reads
 //!   only `hub.sqlite` (through its pool), the env file, the profile and the legacy memory repo,
@@ -606,19 +606,6 @@ async fn reload_active_bot_locked() -> Result<MemoryGroup, RequestFailure> {
     }
 }
 
-/// Opens this machine's active memory store (its hosted bot, or its `memorySyncGroup` when
-/// unhosted) and keeps it for [`current_store`]. Does not fall back to `default` when
-/// `supervisors.json` is unreadable or names no bot and no sync group.
-pub(crate) async fn open_daemon_store() -> Result<MemoryStore, RequestFailure> {
-    reload_active_bot().await?;
-    current_store().ok_or_else(|| {
-        RequestFailure::new(
-            super::SUPERVISOR_NOT_HOSTED,
-            "this machine hosts no supervisor bot and joins no memory sync group",
-        )
-    })
-}
-
 fn set_store_error_for(bot: &SupervisorId, failure: Option<&RequestFailure>) {
     let slot = status_arc_for(bot);
     slot.lock().unwrap_or_else(|e| e.into_inner()).store_error =
@@ -854,10 +841,7 @@ pub(crate) fn status_for(bot: &SupervisorId) -> SyncStatus {
 
 /// The supervisor snapshot's `hub.memorySync`: [`status`] and this store's sync peers.
 pub(crate) async fn snapshot() -> Value {
-    match active_bot() {
-        Some(bot) => snapshot_of(status_for(&bot), current_store_for(&bot).as_ref()).await,
-        None => snapshot_of(inactive_status(), None).await,
-    }
+    snapshot_of(status(), current_store().as_ref()).await
 }
 
 /// `{status, peers}` for `status` and `store` (no store, or peers that cannot be read: `[]`).

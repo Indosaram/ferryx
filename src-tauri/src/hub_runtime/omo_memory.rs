@@ -187,6 +187,7 @@ pub(crate) struct OmoMemoryScope {
 }
 
 impl OmoMemoryScope {
+    #[cfg(test)]
     pub(crate) fn for_group(bot: SupervisorId) -> Self {
         Self {
             bot,

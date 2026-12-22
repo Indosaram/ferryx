@@ -108,6 +108,9 @@ async fn a11_marker_cursor(socket: &mut Ws, marker: &str) -> (String, u64) {
                             ferryx_lib::remote::terminal_wire::Metadata::Replay { end, .. } => {
                                 end.expect("nonempty replay")
                             }
+                            ferryx_lib::remote::terminal_wire::Metadata::History { .. } => {
+                                panic!("history frames are only sent to a client that asks")
+                            }
                         };
                         return (value.to_owned(), sequence);
                     }
