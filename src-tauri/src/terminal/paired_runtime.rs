@@ -701,7 +701,7 @@ impl RetryOwnedResult {
             blocked_code: None,
         }
     }
-    fn owner_unavailable() -> Self {
+    pub(crate) fn owner_unavailable() -> Self {
         Self {
             admitted: false,
             owner_unavailable: true,
@@ -721,7 +721,7 @@ impl RetryOwnedResult {
             blocked_code: None,
         }
     }
-    fn blocked(code: &str) -> Self {
+    pub(crate) fn blocked(code: &str) -> Self {
         Self {
             admitted: false,
             owner_unavailable: false,
@@ -1175,7 +1175,7 @@ impl Runtime {
         self.descriptors.lock().remove(id);
         self.persister.schedule_immediate();
     }
-    async fn flush_descriptors(&self) -> Result<(), String> {
+    pub(crate) async fn flush_descriptors(&self) -> Result<(), String> {
         let descriptors = self.descriptors.clone();
         let path = self.store_path.clone();
         tokio::task::spawn_blocking(move || {

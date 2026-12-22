@@ -2315,6 +2315,8 @@ type ProcessSnapshotCapture =
 
 /// How often the foreground marker of a pane with recent activity is re-read.
 const FOREGROUND_POLL: Duration = Duration::from_millis(250);
+/// How long a paired retry waits for a proxy that is still dialing to report a result.
+const PAIRED_ATTACH_WAIT: Duration = Duration::from_secs(5);
 /// How long after a pane's last input or output its marker keeps being re-read: a program the
 /// input started takes the foreground a moment after the echo that woke the observer.
 const FOREGROUND_ACTIVITY_TRAIL: Duration = Duration::from_secs(1);
@@ -3620,6 +3622,8 @@ mod live_inventory_paired_tests {
     struct MockHost {
         origin: String,
         received: tokio::sync::watch::Receiver<Vec<u8>>,
+        /// The query string of every terminal attach, in order.
+        attaches: Arc<parking_lot::Mutex<Vec<String>>>,
         shutdown: Option<tokio::sync::oneshot::Sender<()>>,
         server: tokio::task::JoinHandle<()>,
     }
@@ -3629,6 +3633,8 @@ mod live_inventory_paired_tests {
         let address = listener.local_addr().unwrap();
         let (received_tx, received) = tokio::sync::watch::channel(Vec::<u8>::new());
         let received_tx = Arc::new(received_tx);
+        let attaches = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&attaches);
         let session = || {
             json!({
                 "target": {"machineId": "a", "daemonEpoch": "1", "sessionId": "s"},
@@ -3652,7 +3658,8 @@ mod live_inventory_paired_tests {
                 Json(json!({"status": "running", "session": session()}))
             }))
             .route("/host/a/api/v1/socket-ticket", post(|| async { Json(json!({"ticket": "fixture-ticket"})) }))
-            .route("/host/a/api/v1/terminal/s", get(move |ws: WebSocketUpgrade| {
+            .route("/host/a/api/v1/terminal/s", get(move |axum::extract::RawQuery(query): axum::extract::RawQuery, ws: WebSocketUpgrade| {
+                recorded.lock().push(query.unwrap_or_default());
                 let received_tx = Arc::clone(&received_tx);
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
@@ -3687,6 +3694,7 @@ mod live_inventory_paired_tests {
         MockHost {
             origin: format!("http://{address}"),
             received,
+            attaches,
             shutdown: Some(shutdown),
             server,
         }
@@ -3835,6 +3843,117 @@ mod live_inventory_paired_tests {
         assert_eq!(after.local_child_start_time, None);
 
         teardown(host, accept, daemon, &id).await;
+    }
+
+    /// Sends `RetryPairedSession` and returns (admitted, owner_unavailable, stale_tuple).
+    async fn retry_flags(
+        client: &crate::daemon::client::DaemonClient,
+        id: &str,
+        epoch: &str,
+        incarnation: &str,
+    ) -> (bool, bool, bool) {
+        match client
+            .retry_paired_session(id.into(), epoch.into(), incarnation.into())
+            .await
+            .unwrap()
+        {
+            DaemonResponse::RetryPairedSessionResult {
+                admitted,
+                owner_unavailable,
+                stale_tuple,
+                ..
+            } => (admitted, owner_unavailable, stale_tuple),
+            other => panic!("unexpected retry answer: {other:?}"),
+        }
+    }
+
+    /// An app update, crash or reboot replaces the daemon without a handover: the new one has
+    /// only the stored descriptors, and the pane still carries what the old daemon told it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paired_identity_survives_daemon_replacement() {
+        let host = mock_host().await;
+        let old_root = tempfile::tempdir().unwrap();
+        let (old, socket, descriptor, accept) =
+            daemon_with_paired_host(old_root.path(), &host).await;
+        let store = old_root.path().join("paired_descriptors.json");
+        old.terminal_service.paired().set_store_path(store.clone());
+        let client = crate::daemon::client::DaemonClient::new_with_socket(socket);
+        let (id, _generation) = reattach_attached(&old, &client, descriptor).await;
+        let saved = client.describe_session(&id).await.unwrap();
+        let (epoch, incarnation) = (saved.target_epoch.unwrap(), saved.incarnation.unwrap());
+        assert_eq!(epoch, "1");
+        old.terminal_service
+            .paired()
+            .flush_descriptors()
+            .await
+            .unwrap();
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+        old.terminal_service.paired().abort_actor(&id).await;
+        accept.abort();
+        let _ = accept.await;
+        drop((client, old));
+
+        // An older daemon must still be able to load the store: it refuses unknown keys.
+        let mut keys: Vec<_> = stored[&id].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["afterSequence", "generation", "hostId", "target"]);
+        // Output had been received before the replacement.
+        stored[&id]["afterSequence"] = json!("10");
+
+        let new_root = tempfile::tempdir().unwrap();
+        let (new, socket, _descriptor, accept) =
+            daemon_with_paired_host(new_root.path(), &host).await;
+        let store = new_root.path().join("paired_descriptors.json");
+        fs::write(&store, stored.to_string()).unwrap();
+        new.terminal_service.paired().set_store_path(store);
+        assert!(!new.terminal_service.paired().contains(&id));
+        let client = crate::daemon::client::DaemonClient::new_with_socket(socket);
+
+        assert_eq!(
+            retry_flags(&client, "daemon-session:unknown", &epoch, &incarnation).await,
+            (false, true, false),
+            "nothing is known about this id"
+        );
+        assert_eq!(
+            retry_flags(&client, &id, &epoch, &incarnation).await,
+            (true, false, false),
+            "the values saved under the old daemon must be admitted by the new one"
+        );
+        let restored = client.describe_session(&id).await.unwrap();
+        assert_eq!(restored.incarnation.as_deref(), Some(incarnation.as_str()));
+        assert_eq!(restored.target_epoch.as_deref(), Some(epoch.as_str()));
+        assert!(
+            restored.running,
+            "the retry answers once the proxy attached"
+        );
+        let other = crate::remote::machine_protocol::proxy_incarnation("daemon-session:other");
+        assert_eq!(
+            retry_flags(&client, &id, &epoch, &other).await,
+            (false, false, true),
+            "another session's identity stays refused"
+        );
+        let attach = host.attaches.lock().last().cloned().unwrap();
+        assert!(
+            !attach.contains("afterSequence"),
+            "an empty daemon must ask for the whole history: {attach}"
+        );
+
+        // After a handover the successor has already installed the proxy, which is still dialing.
+        let paired = new.terminal_service.paired();
+        let descriptor = paired.descriptor(&id).unwrap();
+        paired.abort_actor(&id).await;
+        new.rearm_paired_proxy(&id, descriptor).unwrap();
+        assert_eq!(
+            retry_flags(&client, &id, &epoch, &incarnation).await,
+            (true, false, false)
+        );
+        assert!(
+            client.describe_session(&id).await.unwrap().running,
+            "a retry during the dial answers once the proxy attached"
+        );
+
+        teardown(host, accept, new, &id).await;
     }
 
     /// Makes daemon a committed predecessor that kept its paired session: prepared on a
@@ -11020,6 +11139,7 @@ impl DaemonServer {
                                         running: session.running,
                                         daemon_epoch,
                                         incarnation: session.incarnation,
+                                        target_epoch: session.target_epoch,
                                     })
                                 }
                                 _ => None,
@@ -11125,7 +11245,6 @@ impl DaemonServer {
                                 let history_segments = history_ranges
                                     .iter()
                                     .map(|r| HistorySegmentWire {
-                                        target_epoch: session.target_epoch,
                                         cols: r.cols,
                                         rows: r.rows,
                                         bytes: history_flat.slice(r.start..r.end),
@@ -11316,7 +11435,7 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation }) => {
-                    match self.terminal_service.paired().retry_owned(&backend_session_id, &daemon_epoch, &incarnation).await {
+                    match Box::pin(self.retry_owned_paired_session(&backend_session_id, &daemon_epoch, &incarnation)).await {
                         Ok(result) => DaemonResponse::RetryPairedSessionResult {
                             admitted: result.admitted,
                             owner_unavailable: result.owner_unavailable,
@@ -13675,15 +13794,81 @@ impl DaemonServer {
                 details: None,
             };
         };
-        match paired.get_or_rearm(
-            descriptor,
-            self.terminal_service.output_hub().clone(),
-            self.paired_hosts.clone(),
-            self.desktop_geometry(session_id),
-        ) {
-            Ok(_) => DaemonResponse::RetryRemoteSessionOk,
+        match self.rearm_paired_proxy(session_id, descriptor) {
+            Ok(()) => DaemonResponse::RetryRemoteSessionOk,
             Err(error) => DaemonResponse::PairedHostOperationError { error },
         }
+    }
+
+    fn rearm_paired_proxy(
+        &self,
+        session_id: &str,
+        descriptor: crate::terminal::paired_daemon::Descriptor,
+    ) -> Result<(), crate::paired_host::client::ClientError> {
+        self.terminal_service
+            .paired()
+            .get_or_rearm(
+                descriptor,
+                self.terminal_service.output_hub().clone(),
+                self.paired_hosts.clone(),
+                self.desktop_geometry(session_id),
+            )
+            .map(|_| ())
+    }
+
+    /// Answers `RetryPairedSession` for a proxy no older generation owns. A daemon that replaced
+    /// another one without a handover holds only the stored descriptor, so the pane's first retry
+    /// installs the proxy; `retry_owned` then checks the caller's tuple as for any other owner.
+    async fn retry_owned_paired_session(
+        &self,
+        session_id: &str,
+        daemon_epoch: &str,
+        incarnation: &str,
+    ) -> Result<crate::terminal::paired_runtime::RetryOwnedResult, &'static str> {
+        use crate::terminal::paired_runtime::RetryOwnedResult;
+        let paired = self.terminal_service.paired();
+        let exited = paired
+            .recovery_outcome(session_id)
+            .is_some_and(|outcome| outcome.state == "affirmative_exit");
+        if !paired.contains(session_id) && !exited && !self.handover_manager.is_draining() {
+            if let Some(descriptor) = paired.descriptor(session_id) {
+                if let Err(error) = self.rearm_paired_proxy(session_id, descriptor) {
+                    return Ok(match error.code.as_str() {
+                        "PAIRED_HOST_STALE_GENERATION" | "INVALID_REQUEST" => {
+                            RetryOwnedResult::blocked(&error.code)
+                        }
+                        _ => RetryOwnedResult::owner_unavailable(),
+                    });
+                }
+            }
+        }
+        let result = paired
+            .retry_owned(session_id, daemon_epoch, incarnation)
+            .await?;
+        if !result.admitted {
+            return Ok(result);
+        }
+        // The caller replays `connected` only for an attached proxy. Answering while this one
+        // still dials, as it does right after a handover too, would leave the pane waiting for its
+        // next retry.
+        let Some(mut outcome) = paired.subscribe_recovery_outcome(session_id) else {
+            return Ok(result);
+        };
+        if outcome.borrow().state != "owner_unavailable" {
+            return Ok(result);
+        }
+        let settled = tokio::time::timeout(
+            PAIRED_ATTACH_WAIT,
+            outcome.wait_for(|outcome| outcome.state != "owner_unavailable"),
+        )
+        .await
+        .is_ok();
+        if !settled {
+            return Ok(result);
+        }
+        paired
+            .retry_owned(session_id, daemon_epoch, incarnation)
+            .await
     }
 
     /// Answers `ReleaseRetainedSession`. Kept out of `handle_client_on_transport`, whose poll frame
