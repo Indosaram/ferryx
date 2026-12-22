@@ -384,6 +384,15 @@ test("Windows CI executes isolated nonzero platform-relevant contracts", () => {
   assert.match(commands, /--test-threads=1/);
 });
 
+test("Windows CI names the MSVC linker before any cargo step", () => {
+  const steps = parse(readFileSync(BUILD_TEST_PATH, "utf8")).jobs["rust-check"].steps;
+  const environment = steps.findIndex(step => step.uses?.startsWith("ilammy/msvc-dev-cmd@"));
+  const linker = steps.findIndex(step => /CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=.*GITHUB_ENV/.test(step.run ?? ""));
+  const cargo = steps.findIndex(step => /^\s*cargo (check|build|test)\b/m.test(step.run ?? ""));
+  assert.ok(environment >= 0 && linker > environment && cargo > linker);
+  assert.equal(steps[linker].if, "matrix.os_name == 'windows'");
+});
+
 test("Windows CI links the native binary before a release tag", () => {
   const content = readFileSync(BUILD_TEST_PATH, "utf8");
   assert.match(content, /name: Cargo Link \(Windows\)/);
