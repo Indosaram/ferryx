@@ -684,6 +684,38 @@ mod tests {
     }
 
     #[test]
+    fn a_talkspurt_after_a_dtx_pause_leaves_no_extra_frame_buffered() {
+        let tone = packets(24, 0.2);
+        let mut decoder = VoiceDecoder::new().unwrap();
+        // Arrivals a little uneven, as on any real link: a two-frame target.
+        let at = |seq: u32| u64::from(seq) * FRAME_US + u64::from(seq % 2) * 300;
+        let push = |decoder: &mut VoiceDecoder, seq: u32, flags: u8| {
+            decoder.push(seq, flags, 0, tone[seq as usize].clone(), at(seq));
+        };
+        for seq in 0..4 {
+            push(&mut decoder, seq, 0);
+            decoder.pull_10ms();
+        }
+        // The talker pauses until the buffer runs dry and refills.
+        for _ in 0..12 {
+            decoder.pull_10ms();
+        }
+        // A DTX keepalive, two unsent ticks, then the talker resumes.
+        push(&mut decoder, 16, 0);
+        for _ in 0..3 {
+            decoder.pull_10ms();
+        }
+        push(&mut decoder, 19, MIC_FLAG_TALKSPURT_START);
+        decoder.pull_10ms();
+        for seq in 20..24 {
+            push(&mut decoder, seq, 0);
+            decoder.pull_10ms();
+        }
+        let stats = decoder.stats();
+        assert_eq!((stats.last_pull_seq, stats.buffered_ms), (Some(22), 10));
+    }
+
+    #[test]
     fn loss_window_forgets_after_two_seconds() {
         let mut window = LossWindow::default();
         window.record_lost(20);
