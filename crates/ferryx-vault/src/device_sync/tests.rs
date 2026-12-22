@@ -9,7 +9,6 @@ use keyferryx_core::audit::{Audit, WriterGuard, WriterLock};
 use keyferryx_core::identity::{load_for_broker, DeviceId, Identity, MemoryStore};
 use keyferryx_core::presence::{PresenceMethod, ScriptedPresence};
 use keyferryx_core::store::{Device, Item, ItemId, ItemKind, SecretString, Store, SyncRecord};
-use tempfile::TempDir;
 
 pub(super) use super::test_fixtures::{fixture, join_for, Fixture};
 use super::types::{now_seconds, parse_device_id, PENDING_JOIN_KEY};

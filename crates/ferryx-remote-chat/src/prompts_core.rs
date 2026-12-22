@@ -83,9 +83,8 @@
 //! `alt+up`/`alt+down` are the ESC-prefixed forms and `ctrl+k`/`ctrl+u` the control
 //! bytes: an integrator verifying against a live herdr should confirm those four.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -99,7 +98,7 @@ use super::prompt_codex::{
 };
 use super::prompt_omo::{
     omo_answer_plan, omo_card_for_screen, omo_form_is_trusted, omo_form_on_screen, omo_reads_forms,
-    open_omo_asks, pending_omo_ask, OmoCard, OmoResponder, REFERENCE_OMO_OPEN_FORM_KEY,
+    open_omo_asks, pending_omo_ask, OmoCard, OmoResponder,
 };
 use super::prompt_omp::{detect_omp_prompt_card, remember_omp_prompt, OmpPromptCard};
 use super::prompt_pi::{

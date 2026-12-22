@@ -13,9 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::formats::{inspect_text, EntryStatus};
 use super::fs::{config_path_for, read_existing_utf8, resolve_home, write_atomic};
-use super::{
-    install, CliRunner, InstallMethod, McpAgent, McpRegisterError, SystemCliRunner, VAULT_SERVER,
-};
+use super::{install, CliRunner, InstallMethod, McpAgent, McpRegisterError, VAULT_SERVER};
 
 /// Opt-out file name inside the vault home.
 pub const OPT_OUT_FILE: &str = "mcp-auto.json";
