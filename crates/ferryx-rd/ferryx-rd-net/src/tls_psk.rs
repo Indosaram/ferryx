@@ -35,9 +35,9 @@ pub const PAIRING_LOCKOUT: Duration = Duration::from_secs(300);
 /// Wire-protocol v3 constant: HKDF salt input shared with every peer
 /// implementation. Never rename.
 const BOOTSTRAP_SALT: &[u8] = b"erd/bootstrap/v3";
-/// Consecutive signal interruptions absorbed per handshake or read. Each one
-/// restarts the socket timeout, so the bound keeps a signal storm from
-/// postponing that timeout indefinitely.
+/// Consecutive signal interruptions absorbed per socket call. Each one restarts
+/// the socket timeout, so the bound keeps a signal storm from postponing that
+/// timeout indefinitely.
 const MAX_EINTR_RETRIES: u32 = 64;
 pub(crate) const BOOTSTRAP_STRETCH_ROUNDS: usize = 600_000;
 
@@ -196,7 +196,9 @@ impl TlsPskClient {
             .configure()?
             .use_server_name_indication(false)
             .verify_hostname(false);
-        let stream = finish_handshake(configuration.connect("maho-psk", stream))?;
+        let stream = configuration
+            .connect("maho-psk", EintrRetry(stream))
+            .map_err(handshake_error)?;
         Ok(TlsPskStream::new(stream))
     }
 }
@@ -245,7 +247,10 @@ impl TlsPskServer {
         &self,
         stream: S,
     ) -> Result<TlsPskStream<S>, TlsPskError> {
-        let stream = finish_handshake(self.acceptor.accept(stream))?;
+        let stream = self
+            .acceptor
+            .accept(EintrRetry(stream))
+            .map_err(handshake_error)?;
         Ok(TlsPskStream::new(stream))
     }
 
@@ -257,7 +262,7 @@ impl TlsPskServer {
         let readiness = DeadlineReadiness::new(&stream)?;
         stream.set_nonblocking(true)?;
         check_deadline(deadline)?;
-        let mut result = self.acceptor.accept(stream);
+        let mut result = self.acceptor.accept(EintrRetry(stream));
         loop {
             check_deadline(deadline)?;
             match result {
@@ -355,6 +360,56 @@ impl DeadlineReadiness {
     }
 }
 
+/// The transport under OpenSSL, retrying calls a signal interrupted. OpenSSL
+/// treats `EINTR` as fatal, so the retry has to happen below it: it then never
+/// sees the interruption and `SSL_write` keeps its original buffer.
+#[derive(Debug)]
+pub struct EintrRetry<S>(S);
+
+fn retry_eintr<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut interrupts = 0;
+    loop {
+        match call() {
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted && interrupts < MAX_EINTR_RETRIES =>
+            {
+                interrupts += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+impl<S: Read> Read for EintrRetry<S> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        retry_eintr(|| self.0.read(buffer))
+    }
+}
+
+impl<S: Write> Write for EintrRetry<S> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        retry_eintr(|| self.0.write(buffer))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        retry_eintr(|| self.0.flush())
+    }
+}
+
+impl<S> std::ops::Deref for EintrRetry<S> {
+    type Target = S;
+
+    fn deref(&self) -> &S {
+        &self.0
+    }
+}
+
+impl<S> std::ops::DerefMut for EintrRetry<S> {
+    fn deref_mut(&mut self) -> &mut S {
+        &mut self.0
+    }
+}
+
 pub struct TlsPskListener {
     listener: TcpListener,
     server: TlsPskServer,
@@ -373,7 +428,7 @@ impl TlsPskListener {
 }
 
 pub struct TlsPskStream<S> {
-    stream: SslStream<S>,
+    stream: SslStream<EintrRetry<S>>,
     frame_reader: TcpFrameReader,
     pending_events: VecDeque<TcpFrameEvent>,
     read_needs_write: bool,
@@ -395,7 +450,7 @@ struct PendingFrame {
 }
 
 impl<S: Read + Write> TlsPskStream<S> {
-    fn new(stream: SslStream<S>) -> Self {
+    fn new(stream: SslStream<EintrRetry<S>>) -> Self {
         Self {
             stream,
             frame_reader: TcpFrameReader::new(),
@@ -408,11 +463,11 @@ impl<S: Read + Write> TlsPskStream<S> {
         }
     }
 
-    pub fn ssl_stream(&self) -> &SslStream<S> {
+    pub fn ssl_stream(&self) -> &SslStream<EintrRetry<S>> {
         &self.stream
     }
 
-    pub fn ssl_stream_mut(&mut self) -> &mut SslStream<S> {
+    pub fn ssl_stream_mut(&mut self) -> &mut SslStream<EintrRetry<S>> {
         &mut self.stream
     }
 
@@ -509,7 +564,6 @@ impl<S: Read + Write> TlsPskStream<S> {
             }
         };
         match result {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
             Err(error) => {
                 if error.kind() != io::ErrorKind::WouldBlock {
                     // A terminal write can have committed ciphertext. Continuing
@@ -542,17 +596,7 @@ impl<S: Read + Write> TlsPskStream<S> {
         if self.pending_events.is_empty() {
             let mut buffer = [0_u8; 64 * 1024];
             self.read_needs_write = false;
-            let mut interrupts = 0;
-            let read = loop {
-                match self.stream.ssl_read(&mut buffer) {
-                    // A signal landed during the syscall; no bytes were consumed.
-                    Err(error) if is_interrupted(&error) && interrupts < MAX_EINTR_RETRIES => {
-                        interrupts += 1;
-                    }
-                    read => break read,
-                }
-            };
-            let count = match read {
+            let count = match self.stream.ssl_read(&mut buffer) {
                 Ok(count) => count,
                 Err(error) if error.code() == openssl::ssl::ErrorCode::ZERO_RETURN => 0,
                 Err(error)
@@ -682,31 +726,6 @@ fn configure_context(builder: &mut SslContextBuilder) -> Result<(), ErrorStack> 
     Ok(())
 }
 
-fn is_interrupted(error: &openssl::ssl::Error) -> bool {
-    error
-        .io_error()
-        .is_some_and(|error| error.kind() == io::ErrorKind::Interrupted)
-}
-
-/// Resumes a blocking handshake that a signal interrupted. Failing it instead
-/// closes a socket with unread data, which the peer sees as a reset.
-fn finish_handshake<S: Read + Write + std::fmt::Debug>(
-    mut result: Result<SslStream<S>, HandshakeError<S>>,
-) -> Result<SslStream<S>, TlsPskError> {
-    let mut interrupts = 0;
-    loop {
-        match result {
-            Err(HandshakeError::Failure(mid))
-                if is_interrupted(mid.error()) && interrupts < MAX_EINTR_RETRIES =>
-            {
-                interrupts += 1;
-                result = mid.handshake();
-            }
-            result => return result.map_err(handshake_error),
-        }
-    }
-}
-
 fn handshake_error<S: std::fmt::Debug>(error: HandshakeError<S>) -> TlsPskError {
     TlsPskError::Handshake(error.to_string())
 }
@@ -762,21 +781,23 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            self.interrupt_next_write = !self.interrupt_next_write;
+            if self.interrupt_next_write {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             self.inner.flush()
         }
     }
 
     #[test]
-    fn interrupted_reads_do_not_end_handshake_or_session() {
+    fn interrupted_io_does_not_end_handshake_or_session() {
         let psk = PskIdentity::pairing("eintr", &[9; 32]).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = TlsPskServer::new([psk.clone()]).unwrap();
         let server_thread = thread::spawn(move || {
             let (inner, _) = listener.accept().unwrap();
-            let mut stream = server
-                .accept_stream(Interrupting::new(inner))
-                .unwrap();
+            let mut stream = server.accept_stream(Interrupting::new(inner)).unwrap();
             assert_eq!(stream.read_frame().unwrap(), b"ping");
             stream.write_frame(b"pong").unwrap();
         });
