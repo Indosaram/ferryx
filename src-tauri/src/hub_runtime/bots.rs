@@ -147,7 +147,7 @@ async fn run_action(
             .await?;
             tracing::info!(by, bot = %hosted, changed, stopped, "supervisor bot hosted");
             publish(state);
-            let holder = find(bots, &hosted).and_then(|bot| bot.holder);
+            let holder = find(&bots, &hosted).and_then(|bot| bot.holder.as_ref());
             Ok(json!({
                 "hostedBot": hosted.as_str(),
                 "changed": changed,
@@ -360,9 +360,8 @@ async fn send_hosting(
     Ok(ack.bots.unwrap_or_default())
 }
 
-fn find(bots: Vec<SupervisorBotEntry>, id: &SupervisorId) -> Option<SupervisorBotEntry> {
-    bots.into_iter()
-        .find(|bot| bot.supervisor_id == id.as_str())
+fn find<'a>(bots: &'a [SupervisorBotEntry], id: &SupervisorId) -> Option<&'a SupervisorBotEntry> {
+    bots.iter().find(|bot| bot.supervisor_id == id.as_str())
 }
 
 /// Reports `bot` as hosted here before the switch to it, so it cannot be deleted meanwhile, and
@@ -373,7 +372,7 @@ async fn claim_hosting(
 ) -> Result<(), RequestFailure> {
     let _order = HOSTING_REPORT.lock().await;
     match send_hosting(state, Some(bot)).await {
-        Ok(bots) if find(bots, bot).is_some() => Ok(()),
+        Ok(bots) if find(&bots, bot).is_some() => Ok(()),
         Ok(_) => Err(RequestFailure::new(
             "SUPERVISOR_UNKNOWN",
             format!("the account has no supervisor bot '{bot}'"),
@@ -395,7 +394,7 @@ async fn report_hosting(
     }
     let bots = send_hosting(state, hosted.bot()).await?;
     if let Some(bot) = hosted.bot() {
-        if !bots.iter().any(|known| known.supervisor_id == bot.as_str()) {
+        if find(&bots, bot).is_none() {
             // Its lease is refused, so its hub does not run; its files stay for the owner.
             tracing::warn!(%bot, "the hosted supervisor bot no longer exists in the account; host another bot or run `ferryx-cli supervisor bots unhost`");
         }
