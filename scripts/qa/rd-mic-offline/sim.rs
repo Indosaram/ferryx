@@ -13,7 +13,8 @@ fn rounding_trade_off() {
         .map(|frame| {
             let pcm: [f32; FRAME_SAMPLES] = std::array::from_fn(|i| {
                 let t = (frame * FRAME_SAMPLES + i) as f32 / SAMPLE_RATE as f32;
-                0.2 * (std::f32::consts::TAU * 300.0 * t).sin()
+                let level = if frame % 150 < 100 { 0.2 } else { 0.0 };
+                level * (std::f32::consts::TAU * 300.0 * t).sin()
             });
             encoder.encode_vec_float(&pcm, MAX_OPUS_BYTES).unwrap()
         })
