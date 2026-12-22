@@ -1226,6 +1226,15 @@ pub fn execute_tab_lease(
                     reason: "only a paired controller claims a tab lease",
                 }));
             };
+            match service.state.standing(&controller) {
+                ControllerStanding::Active { .. } => {}
+                ControllerStanding::Revoked => {
+                    return Err(IpcError::from(AuthorityError::Revoked { controller }));
+                }
+                ControllerStanding::Unpaired => {
+                    return Err(IpcError::from(AuthorityError::PairingRequired));
+                }
+            }
             let (epoch, ttl) = service.state.claim_tab_lease(controller, browser_id, now)?;
             Ok(BrowserCliResponse::TabLeaseAcquired {
                 browser_id: browser_id.to_string(),
