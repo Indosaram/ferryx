@@ -20,7 +20,7 @@ fx_batch_setup() {
         # That clone lacks the pinned commit: start over from the URL the revision names.
         url=$(git config -f .gitmodules "submodule.$path.url")
         gitdir=$(git rev-parse --absolute-git-dir) && [ -n "$gitdir" ] || exit 1
-        rm -rf "$gitdir/modules/$path" || exit 1
+        rm -rf "$gitdir/modules/$path" "$path" && mkdir -p "$path" || exit 1
         git -c protocol.file.allow=always -c "submodule.$path.url=$url" \
           submodule update --init --quiet "$path" || exit 1
       fi
