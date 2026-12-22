@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ShieldAlert, ShieldQuestion, X } from "lucide-react";
+import { toast } from "sonner";
 
 import { describeBrowserError } from "../lib/browserErrorText";
 import {
@@ -28,7 +29,8 @@ export function BrowserAgentApprovalCard() {
   // Scripts on every website: Approve stays off until the user ticks the acknowledgement.
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // `requestId` names the request a failed answer was for; a failed refresh has none.
+  const [error, setError] = useState<{ requestId: string | null; message: string } | null>(null);
   const refreshSeqRef = useRef(0);
 
   useEffect(() => {
@@ -45,10 +47,11 @@ export function BrowserAgentApprovalCard() {
           if (cancelled || !overview) return;
           setPending(overview.pending);
           setControllers(overview.controllers);
+          setError((shown) => (shown?.requestId ? shown : null));
         },
         (failure: unknown) => {
           if (!cancelled && seq === refreshSeqRef.current) {
-            setError(describeBrowserError(failure, { context: "Agent approvals" }));
+            setError({ requestId: null, message: describeBrowserError(failure, { context: "Agent approvals" }) });
           }
         },
       );
@@ -69,8 +72,13 @@ export function BrowserAgentApprovalCard() {
   useEffect(() => {
     setRemember(false);
     setAcknowledged(false);
-    setError(null);
   }, [current?.id]);
+  // A failed answer whose card is gone is told in a toast, never under the next request's title.
+  useEffect(() => {
+    if (!error?.requestId || error.requestId === current?.id) return;
+    toast.error(error.message);
+    setError(null);
+  }, [current?.id, error]);
 
   if (!current) return null;
 
@@ -86,7 +94,7 @@ export function BrowserAgentApprovalCard() {
           setPending((list) => list.filter((item) => item.id !== current.id));
         },
         (failure: unknown) => {
-          setError(describeBrowserError(failure, { context: "Agent approval response" }));
+          setError({ requestId: current.id, message: describeBrowserError(failure, { context: "Agent approval response" }) });
         },
       )
       .finally(() => setBusy(false));
@@ -167,9 +175,9 @@ export function BrowserAgentApprovalCard() {
           {pending.length > 1 ? (
             <p className="mt-1 text-[11px] text-muted-foreground">{pending.length - 1} more waiting</p>
           ) : null}
-          {error ? (
+          {error && (error.requestId === null || error.requestId === current.id) ? (
             <div role="alert" className="mt-1 flex items-center justify-between gap-2 text-[11px] text-destructive">
-              <span className="min-w-0 flex-1 truncate">{error}</span>
+              <span className="min-w-0 flex-1 truncate">{error.message}</span>
               <button
                 type="button"
                 aria-label="Dismiss"

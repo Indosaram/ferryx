@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BrowserAgentApprovalCard } from "./BrowserAgentApprovalCard";
@@ -198,6 +199,20 @@ describe("BrowserAgentApprovalCard", () => {
     await act(async () => agent.listener?.([pairing, grant]));
     await act(async () => fail({ code: "INTERNAL_ERROR", message: "boom" }));
     expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+  });
+
+  it("tells a failed answer in a toast, not on the next request's card, once its card is gone", async () => {
+    const toastError = vi.spyOn(toast, "error").mockReturnValue("toast");
+    backend([pairing, grant]);
+    let fail!: (error: unknown) => void;
+    agent.resolveBrowserAgentApproval.mockImplementation(() => new Promise((_resolve, reject) => { fail = reject; }));
+    render(<BrowserAgentApprovalCard />);
+    fireEvent.click(await screen.findByRole("button", { name: "Deny" }));
+    agent.getBrowserAgentOverview.mockImplementation(async () => overview([grant]));
+    await act(async () => agent.listener?.([grant]));
+    await act(async () => fail({ code: "BROWSER_APPROVAL_NOT_FOUND", message: "expired" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(toastError).toHaveBeenCalledExactlyOnceWith("That approval request is no longer active.");
   });
 
   it("makes native page views yield while a request is pending so they cannot paint over the card", async () => {

@@ -720,7 +720,7 @@ export function useMahoBrowserShell({
       // "current" with no tab in the Space has nothing to replace: open one instead of
       // navigating a session that does not exist.
       if (!targetId || !current.tabs[targetId]) {
-        void createMahoBrowserTab(url, store).catch(reportMahoActionFailure("New tab"));
+        void createMahoBrowserTab(url, store, profileId).catch(reportMahoActionFailure("New tab"));
         return;
       }
       store.upsertTab({ browserId: targetId, url, title: null });
