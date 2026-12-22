@@ -45,6 +45,14 @@ export function wav(samples) {
 }
 
 /** The channels of a float32 WAV file, including one whose writer was stopped before patching sizes. */
+/** Splits interleaved 32-bit float samples into one array per channel. */
+export function readFloats(bytes, channels) {
+  const frames = Math.floor(bytes.length / (4 * channels));
+  return Array.from({ length: channels }, (_, c) =>
+    Float32Array.from({ length: frames }, (_, i) => bytes.readFloatLE((i * channels + c) * 4)),
+  );
+}
+
 export function readWav(buffer) {
   let at = 12;
   let channels = 0;
@@ -53,11 +61,7 @@ export function readWav(buffer) {
     const size = buffer.readUInt32LE(at + 4);
     if (id === "fmt ") channels = buffer.readUInt16LE(at + 10);
     if (id === "data") {
-      const bytes = buffer.subarray(at + 8);
-      const frames = Math.floor(bytes.length / (4 * channels));
-      return Array.from({ length: channels }, (_, c) =>
-        Float32Array.from({ length: frames }, (_, i) => bytes.readFloatLE((i * channels + c) * 4)),
-      );
+      return readFloats(buffer.subarray(at + 8), channels);
     }
     at += 8 + size + (size % 2);
   }

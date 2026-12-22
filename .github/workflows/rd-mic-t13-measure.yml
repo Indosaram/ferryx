@@ -7,22 +7,11 @@ permissions:
   contents: read
   actions: read
 jobs:
-  recorder:
-    runs-on: ubuntu-latest
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: |
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pipewire pipewire-bin wireplumber dbus >/dev/null
-          timeout 90 dbus-run-session bash scripts/qa/tmp-recorder-probe.sh
   measure:
-    if: false
     strategy:
       fail-fast: false
       matrix:
-        scenario: [direct]
+        scenario: [direct, nogrant, relay, impaired]
     name: measure (${{ matrix.scenario }})
     runs-on: ubuntu-latest
     timeout-minutes: 22
@@ -80,6 +69,8 @@ jobs:
           echo "SCENARIO $S end load=$(cat /proc/loadavg) EXIT=$rc"
           if [ -f "$o/harness.json" ]; then echo "JSON-BEGIN $S"; cat "$o/harness.json"; echo; echo "JSON-END $S"; fi
           for f in "$o"/*.log; do echo "LOG-BEGIN $f"; tail -40 "$f"; echo LOG-END; done
+          # A host without the owner's grant is refused: that refusal is the expected result.
+          if [ "$S" = nogrant ] && [ "$rc" = 2 ] && grep -q '"not_granted"' "$o/harness.json"; then rc=0; fi
           exit $rc
       - if: always()
         uses: actions/upload-artifact@v4

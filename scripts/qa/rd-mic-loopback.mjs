@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { babble, chirpSnrDb, chirpTrain, db, delaysMs, longestGapMs, percentile, readWav, rms, wav } from "./rd-mic-signal.mjs";
+import { babble, chirpSnrDb, chirpTrain, db, delaysMs, longestGapMs, percentile, readFloats, readWav, rms, wav } from "./rd-mic-signal.mjs";
 
 const { values: args } = parseArgs({
   options: {
@@ -139,11 +139,12 @@ async function setUpViewerAudio(work) {
 
 /** Records the named output ports side by side on one clock until `stop()`. */
 async function record(work, name, sources) {
-  const file = path.join(work, `${name}.wav`);
+  // Raw samples: pw-record cannot write a WAV file with the three channels recorded here.
+  const file = path.join(work, `${name}.f32`);
   const node = `rdmic_rec_${name}`;
   const child = spawn(
     "pw-record",
-    ["--target", "0", "--rate", "48000", "--channels", String(sources.length), "--format", "f32",
+    ["--raw", "--target", "0", "--rate", "48000", "--channels", String(sources.length), "--format", "f32",
       "-P", `{ node.name=${node} }`, file],
     { stdio: ["ignore", "ignore", "pipe"] },
   );
@@ -185,7 +186,7 @@ async function record(work, name, sources) {
   return async () => {
     child.kill("SIGINT");
     await bounded(exited, `recorder ${name} to stop`);
-    return readWav(await readFile(file));
+    return readFloats(await readFile(file), sources.length);
   };
 }
 
