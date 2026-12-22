@@ -1,0 +1,48 @@
+[package]
+name = "ferryx-vault"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Cloud secrets, device sync, join and MCP registration on the Ferryx vault"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Device fixtures for `ferryx`'s owner-IPC sync tests; enabled only as a dev-dependency.
+test-support = ["dep:tempfile"]
+
+[dependencies]
+# Same versions, revision and features src-tauri already resolves.
+age = { version = "0.11", default-features = false, features = ["armor", "cli-common", "plugin"] }
+base64 = "0.23"
+dirs = "6"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ferryx-foundation = { path = "../ferryx-foundation" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = { version = "3.17", optional = true }
+thiserror = "2.0"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1.53", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+toml = "0.9"
+tracing = "0.1"
+uuid = { version = "1.26", features = ["v4"] }
+zeroize = { version = "1.9", features = ["zeroize_derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+
+[dev-dependencies]
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["rt-multi-thread", "test-util"] }
+
+[workspace]

@@ -1,6 +1,7 @@
 pub mod agent_session;
 pub mod attach_identity;
 pub mod blocking;
+pub mod cloud_secrets;
 pub mod fd_limit;
 pub mod ipc_error;
 pub mod private_file;

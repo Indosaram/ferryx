@@ -1,5 +1,10 @@
 pub mod process_exit;
 
+/// Quotes `value` as one POSIX shell word.
+pub fn quote_posix(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The child gets no console at all (it does not inherit the launcher's).
 pub const DETACHED_PROCESS: u32 = 0x0000_0008;
