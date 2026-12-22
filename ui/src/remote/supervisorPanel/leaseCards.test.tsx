@@ -10,7 +10,7 @@ import { accountHost, newHostMemory, panelClaimants, pendingHint, type PhoneSupe
 import type { AdoptArchivedResult } from "../remoteSupervisor";
 import { supervisorLeaseCards } from "./leaseCards";
 import { unmappedHostsText } from "../../components/supervisorPanel/LeaseStatus";
-import { pickSetupHost } from "./panelHost";
+import { noHubHostMessage, pickSetupHost } from "./panelHost";
 
 afterEach(cleanup);
 
@@ -118,6 +118,11 @@ describe("the account supervisor host", () => {
     expect(pickSetupHost(null, [stoppedStandby])).toEqual({ kind: "none" });
     const stopped = machine({ machineId: "desk", label: "Desk", snapshot: snapshot({ hub: { available: true, running: false } }) });
     expect(pickSetupHost(null, [stoppedStandby, stopped])).toEqual({ kind: "host", machineId: "desk", label: "Desk" });
+  });
+
+  it("names the computer that runs the supervisor when it does not answer", () => {
+    expect(noHubHostMessage(null, [machine({ machineId: "laptop", snapshot: standbyHub() })])).toContain("The supervisor runs on Studio,");
+    expect(noHubHostMessage(null, [])).toContain("No computer is ready");
   });
 });
 

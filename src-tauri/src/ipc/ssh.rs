@@ -1505,9 +1505,82 @@ pub(crate) fn node_install_command(
     }
 }
 
-/// The version the target must run: the desktop's own, so both daemons speak one protocol.
+/// The version a target installs when it is published: the desktop's own.
 pub(crate) fn node_install_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+const RELEASES_API: &str = "https://api.github.com/repos/Indosaram/ferryx/releases?per_page=30";
+const RELEASE_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Deserialize)]
+struct PublishedRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
+
+/// `own` when it is among `releases`, else the highest stable product version (`v<digits.dots>`).
+/// GitHub's own "latest" is no substitute: an SDK or browser-engine release can hold it.
+fn published_install_version(releases: &[PublishedRelease], own: &str) -> Option<String> {
+    let stable = releases
+        .iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter_map(|release| {
+            let version = release.tag_name.strip_prefix('v')?;
+            let parts = version
+                .split('.')
+                .map(|part| part.parse::<u32>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            Some((parts, version))
+        });
+    let mut newest = None;
+    for candidate in stable {
+        if candidate.1 == own {
+            return Some(own.to_string());
+        }
+        newest = newest.max(Some(candidate));
+    }
+    newest.map(|(_, version)| version.to_string())
+}
+
+/// The version to install on a target. A desktop build that was never released (a local or
+/// ad-hoc build) has nothing to download under its own version, so its targets get the newest
+/// stable release; the probe after the install still decides whether that CLI is usable. Only a
+/// definite 404 leaves the desktop's version: when the origin cannot be asked from here, the
+/// target may still reach it.
+async fn resolve_install_version(origin: &str, releases_api: &str) -> Result<String, IpcError> {
+    let own = node_install_version();
+    let unresolved = |reason: String| node_install_error("release", None, reason);
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("Ferryx/", env!("CARGO_PKG_VERSION")))
+        .timeout(RELEASE_LOOKUP_TIMEOUT)
+        .build()
+        .map_err(|error| unresolved(error.to_string()))?;
+    let checksums = client
+        .get(format!("{origin}/download/SHA256SUMS?version={own}"))
+        .send()
+        .await;
+    if !matches!(&checksums, Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND) {
+        return Ok(own.to_string());
+    }
+    let releases = async {
+        client
+            .get(releases_api)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Vec<PublishedRelease>>()
+            .await
+    }
+    .await
+    .map_err(|error| unresolved(error.to_string()))?;
+    let version = published_install_version(&releases, own)
+        .ok_or_else(|| unresolved("no stable release is published".to_string()))?;
+    if version != own {
+        tracing::info!(own, %version, "This build is not published; installing the newest release");
+    }
+    Ok(version)
 }
 
 /// Release origin for the no-account install: `FERRYX_ORIGIN` in the daemon's environment
@@ -1519,9 +1592,9 @@ pub(crate) fn daemon_install_origin() -> Result<String, IpcError> {
     }
 }
 
-/// Installs the pinned `ferryx-cli` on `host` with no account, then registers its user service.
-/// Failures are `SSH_NODE_INSTALL_FAILED` with stage `transport`, `download`, `install` or
-/// `service`. `progress` is told each phase as it starts.
+/// Installs `ferryx-cli` ([`resolve_install_version`]) on `host` with no account, then registers
+/// its user service. Failures are `SSH_NODE_INSTALL_FAILED` with stage `release`, `transport`,
+/// `download`, `install` or `service`. `progress` is told each phase as it starts.
 pub(crate) async fn install_ferryx_daemon(
     host: &SshHost,
     progress: impl Fn(&'static str),
@@ -1532,12 +1605,11 @@ pub(crate) async fn install_ferryx_daemon(
         .map_err(|error| node_install_failure(error, ""))?
         .executor;
     progress("installing");
+    let version = resolve_install_version(&origin, RELEASES_API).await?;
     let command = node_install_command(
         executor,
         &origin,
-        NodeInstallMode::DaemonOnly {
-            version: node_install_version(),
-        },
+        NodeInstallMode::DaemonOnly { version: &version },
     );
     let plan = crate::ssh::direct::ssh_plan(host, command, false)
         .map_err(|error| node_install_failure(error, ""))?;
@@ -2822,6 +2894,87 @@ Host dev-box
         assert!(version
             .split('.')
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())));
+    }
+
+    fn release(tag: &str, draft: bool, prerelease: bool) -> serde_json::Value {
+        serde_json::json!({ "tag_name": tag, "draft": draft, "prerelease": prerelease })
+    }
+
+    /// Serves the checksum endpoint with `checksums` and the release list, as origin and API.
+    async fn release_server(
+        checksums: axum::http::StatusCode,
+        releases: serde_json::Value,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::routing::get;
+        let app = axum::Router::new()
+            .route(
+                "/download/SHA256SUMS",
+                get(move || async move { checksums }),
+            )
+            .route(
+                "/releases",
+                get(move || async move { axum::Json(releases) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (origin, server)
+    }
+
+    #[tokio::test]
+    async fn unpublished_build_installs_the_newest_stable_release() {
+        let (origin, server) = release_server(
+            axum::http::StatusCode::NOT_FOUND,
+            serde_json::json!([
+                release("browser-engine-156.2.0", false, false),
+                release("v2099.1301.1", true, false),
+                release("v2099.1300.1", false, true),
+                release("v2099.900.2", false, false),
+                release("v2099.1216.2", false, false),
+                release("v2099.1216.1", false, false),
+            ]),
+        )
+        .await;
+        let version = resolve_install_version(&origin, &format!("{origin}/releases")).await;
+        server.abort();
+        assert_eq!(version.unwrap(), "2099.1216.2");
+    }
+
+    #[tokio::test]
+    async fn install_keeps_the_desktop_version_unless_it_is_definitely_unpublished() {
+        let own_tag = format!("v{}", node_install_version());
+        for (status, releases) in [
+            (axum::http::StatusCode::OK, serde_json::json!([])),
+            (axum::http::StatusCode::BAD_GATEWAY, serde_json::json!([])),
+            // A mirror without this version while GitHub has it: install.sh falls back there.
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                serde_json::json!([
+                    release("v2099.1216.2", false, false),
+                    release(&own_tag, false, false)
+                ]),
+            ),
+        ] {
+            let (origin, server) = release_server(status, releases).await;
+            let version = resolve_install_version(&origin, &format!("{origin}/releases")).await;
+            server.abort();
+            assert_eq!(version.unwrap(), node_install_version(), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unpublished_build_without_any_stable_release_fails_at_the_release_stage() {
+        let (origin, server) =
+            release_server(axum::http::StatusCode::NOT_FOUND, serde_json::json!([])).await;
+        let error = resolve_install_version(&origin, &format!("{origin}/releases"))
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(node_install_code(&error), Some(SSH_NODE_INSTALL_FAILED));
+        assert_eq!(
+            detail(&error, "stage").and_then(|v| v.as_str()),
+            Some("release")
+        );
     }
 
     #[test]

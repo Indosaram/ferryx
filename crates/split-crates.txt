@@ -1,3 +1,4 @@
+crates/ferryx-browser/Cargo.toml
 crates/ferryx-foundation/Cargo.toml
 crates/ferryx-remote-chat/Cargo.toml
 crates/ferryx-cloud-host/Cargo.toml

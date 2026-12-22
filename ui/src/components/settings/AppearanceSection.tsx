@@ -1,8 +1,15 @@
 import { useMemo, useState } from "react";
-import { Copy, FileUp, Palette, Pencil, Plus, RotateCcw, Sparkles } from "lucide-react";
+import { Copy, FileUp, Image as ImageIcon, Palette, Pencil, Plus, RotateCcw, Sparkles } from "lucide-react";
 
 import {
+  appearanceModeOf,
   clearThemeDraftPreview,
+  DEFAULT_APPEARANCE_CONTRAST,
+  DEFAULT_GLASS_OPACITY,
+  MAX_APPEARANCE_CONTRAST,
+  MAX_GLASS_OPACITY,
+  MIN_APPEARANCE_CONTRAST,
+  MIN_GLASS_OPACITY,
   useAppearanceSettings,
   usePublishedEnvironmentThemes,
   useResolvedTheme,
@@ -17,10 +24,17 @@ import {
 import { supportsThemeCss } from "../../lib/themeCss";
 import {
   CURATED_THEMES,
+  getStandardThemeColors,
   resolveDocumentRoles,
   serializeToT3ThemeFile,
   type ThemeAppearance,
 } from "../../lib/themePalettes";
+import {
+  deleteThemeBackground,
+  hasCachedThemeBackground,
+  loadThemeBackgroundRecord,
+  useThemeBackgroundStoreVersion,
+} from "../../lib/themeBackgroundStore";
 import { isTauriRuntime, saveSupervisorTranscriptFile } from "../../lib/tauri";
 import {
   Select,
@@ -44,6 +58,9 @@ import { T3ThemeStoreSection } from "./T3ThemeStoreSection";
 export function AppearanceSection() {
   const { settings, invalidThemes, updateSettings, resetSettings } = useAppearanceSettings();
   const resolvedTheme = useResolvedTheme(settings.theme);
+  const appearanceMode = appearanceModeOf(settings.theme);
+  const glassOpacity = settings.glassOpacity ?? DEFAULT_GLASS_OPACITY;
+  const appearanceContrast = settings.appearanceContrast ?? DEFAULT_APPEARANCE_CONTRAST;
 
   return (
     <section aria-labelledby="settings-appearance-heading">
@@ -72,17 +89,22 @@ export function AppearanceSection() {
         <SettingRow
           label="Theme mode"
           description={
-            settings.theme === "system"
+            appearanceMode === "system"
               ? `Follows your OS appearance, terminal included. Currently ${resolvedTheme === "light" ? "Light" : "Dark"}.`
-              : "Select the base color theme for the desktop interface."
+              : "Switch between Light, Dark, or System appearance for the active theme."
           }
         >
           <Select
-            value={settings.theme}
+            value={appearanceMode}
             onValueChange={(val) => {
               clearThemeDraftPreview();
+              const nextMode = val as "system" | "light" | "dark";
+              const nextTheme =
+                nextMode === "dark" && settings.activeCustomThemeId === null && settings.theme === "charcoal"
+                  ? "charcoal"
+                  : nextMode;
               updateSettings({
-                theme: val as AppearanceSettingsState["theme"],
+                theme: nextTheme,
                 themeHalves: undefined,
               });
             }}
@@ -94,12 +116,71 @@ export function AppearanceSection() {
               <SelectValue placeholder="Theme mode" />
             </FieldSelectTrigger>
             <SelectContent>
-              <SelectItem value="charcoal">Charcoal (Default)</SelectItem>
               <SelectItem value="dark">Dark</SelectItem>
               <SelectItem value="light">Light</SelectItem>
               <SelectItem value="system">System (follow OS)</SelectItem>
             </SelectContent>
           </Select>
+        </SettingRow>
+        <SettingRow
+          label="Glass opacity"
+          description="Controls translucency for frosted glass themes and wallpaper backdrops."
+        >
+          <div className="flex items-center gap-2">
+            <input
+              type="range"
+              aria-label="Glass opacity"
+              min={MIN_GLASS_OPACITY}
+              max={MAX_GLASS_OPACITY}
+              step={1}
+              value={glassOpacity}
+              onChange={(event) => updateSettings({ glassOpacity: Number(event.target.value) })}
+              className="h-2 w-28 accent-primary"
+            />
+            <span className="w-10 text-right font-mono text-[12px] text-muted-foreground">
+              {glassOpacity}%
+            </span>
+            {glassOpacity !== DEFAULT_GLASS_OPACITY ? (
+              <MicroButton
+                type="button"
+                variant="ghost"
+                aria-label="Reset glass opacity"
+                onClick={() => updateSettings({ glassOpacity: DEFAULT_GLASS_OPACITY })}
+              >
+                <RotateCcw className="size-3" aria-hidden="true" />
+              </MicroButton>
+            ) : null}
+          </div>
+        </SettingRow>
+        <SettingRow
+          label="Contrast"
+          description="Adjust interface color and border contrast for T3Code themes."
+        >
+          <div className="flex items-center gap-2">
+            <input
+              type="range"
+              aria-label="Contrast"
+              min={MIN_APPEARANCE_CONTRAST}
+              max={MAX_APPEARANCE_CONTRAST}
+              step={5}
+              value={appearanceContrast}
+              onChange={(event) => updateSettings({ appearanceContrast: Number(event.target.value) })}
+              className="h-2 w-28 accent-primary"
+            />
+            <span className="w-10 text-right font-mono text-[12px] text-muted-foreground">
+              {appearanceContrast}%
+            </span>
+            {appearanceContrast !== DEFAULT_APPEARANCE_CONTRAST ? (
+              <MicroButton
+                type="button"
+                variant="ghost"
+                aria-label="Reset contrast"
+                onClick={() => updateSettings({ appearanceContrast: DEFAULT_APPEARANCE_CONTRAST })}
+              >
+                <RotateCcw className="size-3" aria-hidden="true" />
+              </MicroButton>
+            ) : null}
+          </div>
         </SettingRow>
       </SettingsGroup>
       <p className="my-3 text-sm text-muted-foreground">
@@ -170,6 +251,7 @@ export function ThemeLibrary({
   resolvedTheme,
 }: ThemeLibraryProps) {
   const publishedThemes = usePublishedEnvironmentThemes();
+  useThemeBackgroundStoreVersion();
   const [errors, setErrors] = useState<ThemeValidationError[]>([]);
   const [status, setStatus] = useState("");
   const [renameId, setRenameId] = useState<string | null>(null);
@@ -179,6 +261,11 @@ export function ThemeLibrary({
   const existingIds = useMemo(
     () => new Set(settings.customThemes.map((t) => t.id)),
     [settings.customThemes],
+  );
+  const defaultLightColors = useMemo(() => getStandardThemeColors("light"), []);
+  const defaultDarkColors = useMemo(
+    () => ({ ...getStandardThemeColors("dark"), canvas: "#23262d", sidebar: "#23262d" }),
+    [],
   );
 
   function saveAndActivateDocument(doc: ThemeDocumentV1) {
@@ -192,17 +279,33 @@ export function ThemeLibrary({
     setStatus(`Activated ${doc.name}.`);
   }
 
-  function installDocuments(docs: ThemeDocumentV1[]) {
+  function installDocuments(docs: ThemeDocumentV1[]): boolean {
     clearThemeDraftPreview();
     const byId = new Map(settings.customThemes.map((theme) => [theme.id, theme]));
     for (const doc of docs) byId.set(doc.id, doc);
     const first = docs[0];
-    updateSettings({
+    const persisted = updateSettings({
       customThemes: Array.from(byId.values()),
       ...(first ? { activeCustomThemeId: first.id, themeHalves: undefined } : {}),
-    });
+    }) as AppearanceSettingsState | undefined;
+    if (first && persisted && !persisted.customThemes.some((theme) => theme.id === first.id)) {
+      setErrors([{ path: "id", message: `Could not install ${first.name}.` }]);
+      return false;
+    }
     setErrors([]);
     if (first) setStatus(`Installed and activated ${first.name}.`);
+    return true;
+  }
+
+  function selectDefaultTheme() {
+    clearThemeDraftPreview();
+    updateSettings({
+      activeCustomThemeId: null,
+      themeHalves: undefined,
+      ...(settings.theme === "dark" ? { theme: "charcoal" } : {}),
+    });
+    setErrors([]);
+    setStatus("Activated Default theme.");
   }
 
   function selectThemeHalf(themeId: string, appearance: ThemeAppearance) {
@@ -211,12 +314,46 @@ export function ThemeLibrary({
       ...(settings.themeHalves ?? {}),
       [appearance]: themeId,
     };
+    const isBuiltIn = themeId === "charcoal" || themeId === "dark" || themeId === "light";
     updateSettings({
       theme: "system",
-      activeCustomThemeId: themeId,
+      ...(isBuiltIn ? { activeCustomThemeId: null } : { activeCustomThemeId: themeId }),
       themeHalves: nextHalves,
     });
     setStatus(`Assigned ${themeId} to ${appearance} mode.`);
+  }
+
+  async function copyThemeJson(theme: ThemeDocumentV1) {
+    try {
+      await navigator.clipboard.writeText(serializeToT3ThemeFile(theme));
+      setStatus(`Copied ${theme.name} JSON.`);
+    } catch (error) {
+      setErrors([{ path: "clipboard", message: `Could not copy JSON: ${String(error)}` }]);
+    }
+  }
+
+  async function exportWallpaper(theme: ThemeDocumentV1) {
+    try {
+      const record = await loadThemeBackgroundRecord(theme.id);
+      if (!record) {
+        setErrors([{ path: "wallpaper", message: "No saved wallpaper found for this theme." }]);
+        return;
+      }
+      const url = URL.createObjectURL(record.blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = record.fileName;
+      document.body.appendChild(link);
+      try {
+        link.click();
+      } finally {
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+      setStatus(`Exported ${record.fileName}.`);
+    } catch (error) {
+      setErrors([{ path: "export", message: `Could not export wallpaper: ${String(error)}` }]);
+    }
   }
 
   async function exportText(fileName: string, text: string, type: string) {
@@ -300,6 +437,44 @@ export function ThemeLibrary({
             Click a theme to activate it, or click its light/dark circle to assign independent light and dark themes.
           </p>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {(() => {
+              const isDefaultSelected = settings.activeCustomThemeId === null && !settings.themeHalves;
+              const selectedLight = settings.themeHalves?.light === "light" || (isDefaultSelected && resolvedTheme === "light");
+              const selectedDark =
+                settings.themeHalves?.dark === "charcoal" ||
+                settings.themeHalves?.dark === "dark" ||
+                (isDefaultSelected && resolvedTheme !== "light");
+              return (
+                <div
+                  className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 transition-colors ${
+                    isDefaultSelected ? "border-primary bg-accent/30" : "border-border bg-background/70"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={isDefaultSelected}
+                    onClick={selectDefaultTheme}
+                    className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <span className="block truncate text-[12.5px] font-medium text-foreground">
+                      Default
+                    </span>
+                    <span className="block text-[12px] text-muted-foreground">
+                      Light &amp; Dark
+                    </span>
+                  </button>
+                  <ThemePreviewCircles
+                    label="Default"
+                    lightColors={defaultLightColors}
+                    darkColors={defaultDarkColors}
+                    selectedLight={selectedLight}
+                    selectedDark={selectedDark}
+                    onSelectAppearance={(mode) => selectThemeHalf(mode === "light" ? "light" : "charcoal", mode)}
+                    size="sm"
+                  />
+                </div>
+              );
+            })()}
             {CURATED_THEMES.map((curated) => {
               const isSelected = settings.activeCustomThemeId === curated.id;
               const selectedLight = settings.themeHalves?.light === curated.id || (isSelected && resolvedTheme === "light");
@@ -462,6 +637,26 @@ export function ThemeLibrary({
               <button type="button" className={controlClass} onClick={() => void exportText(`${theme.id}.t3-theme.json`, serializeToT3ThemeFile(theme), "application/json")}>
                 Export as T3 Code JSON
               </button>
+              <button
+                type="button"
+                className={`${controlClass} inline-flex items-center gap-1.5`}
+                aria-label={`Copy ${theme.name} JSON`}
+                onClick={() => void copyThemeJson(theme)}
+              >
+                <Copy className="size-3.5" aria-hidden="true" />
+                Copy JSON
+              </button>
+              {hasCachedThemeBackground(theme.id) ? (
+                <button
+                  type="button"
+                  className={`${controlClass} inline-flex items-center gap-1.5`}
+                  aria-label={`Export ${theme.name} wallpaper`}
+                  onClick={() => void exportWallpaper(theme)}
+                >
+                  <ImageIcon className="size-3.5" aria-hidden="true" />
+                  Export wallpaper
+                </button>
+              ) : null}
               {renameId === theme.id ? (
                 <>
                   <input
@@ -496,6 +691,7 @@ export function ThemeLibrary({
                 aria-label={`Delete ${theme.name}`}
                 onClick={() => {
                   clearThemeDraftPreview();
+                  void deleteThemeBackground(theme.id);
                   updateSettings({
                     themeHalves: {
                       ...(settings.themeHalves?.light && settings.themeHalves.light !== theme.id ? { light: settings.themeHalves.light } : {}),
@@ -526,7 +722,15 @@ export function ThemeLibrary({
           ))}
         </ul>
 
-        <T3ThemeStoreSection activeThemeId={settings.activeCustomThemeId} installedIds={existingIds} onInstallThemes={installDocuments} />
+        <T3ThemeStoreSection
+          activeThemeId={settings.activeCustomThemeId}
+          installedIds={existingIds}
+          onInstallThemes={installDocuments}
+          onSelectTheme={(id) => {
+            clearThemeDraftPreview();
+            updateSettings({ activeCustomThemeId: id, themeHalves: undefined });
+          }}
+        />
 
         <FieldErrors errors={errors} />
         <p role="status" className="my-2 text-sm">

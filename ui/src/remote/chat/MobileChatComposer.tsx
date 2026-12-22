@@ -108,6 +108,20 @@ export const MobileChatComposer = React.forwardRef<
   multiTargetVoice,
   showDictionaryHints = false,
   harnessTrigger,
+  leftControls,
+  cardHeader,
+  cardNotice,
+  cardOverlay,
+  attachDisabled = false,
+  attachTitle,
+  attachAccept,
+  submitDisabled = false,
+  submitting = false,
+  emptyPrimaryAction,
+  inputTestId = "chat-composer-textarea",
+  sendTestId = "send-button",
+  attachTestId = "attach-file-button",
+  fileInputTestId = "file-upload-input",
 }, ref) => {
   const draft = useComposerDraft({ value, onValueChange, onClearDraft });
   const {
@@ -169,7 +183,7 @@ export const MobileChatComposer = React.forwardRef<
   const { slashOptions, slashIndex, slashVisible, insertSlash, slashKey, resetSlashDismissed } =
     useComposerSlash(draft, composerCapabilities);
   const { pasteChordRef, handlePaste, handleDrop, handleFileChange } = useComposerAttach(draft, {
-    disabled,
+    disabled: disabled || attachDisabled,
     onAttachFiles,
     fileInputRef,
   });
@@ -193,7 +207,7 @@ export const MobileChatComposer = React.forwardRef<
     // A running pane still takes typed text (that is how a TUI is driven), and a prompt waiting
     // on the original pane takes a typed answer: the owner decides what the text means.
     // a file still staging has no mention yet: sending now would leave it behind
-    if (disabled || attaching || isPromptTooLong(textRef.current)) return;
+    if (disabled || attaching || submitDisabled || submitting || isPromptTooLong(textRef.current)) return;
     const trimmed = text.trim();
     if (!trimmed) return;
     if (editingQueuedRef.current !== null) {
@@ -210,7 +224,7 @@ export const MobileChatComposer = React.forwardRef<
     if (textareaRef.current) {
       textareaRef.current.style.height = "36px";
     }
-  }, [commitQueuedEdit, disabled, attaching, editingQueuedRef, recallRef, text, textRef, textareaRef, onSend, setText]);
+  }, [commitQueuedEdit, disabled, attaching, submitDisabled, submitting, editingQueuedRef, recallRef, text, textRef, textareaRef, onSend, setText]);
 
   const handleScheduledSend = useCallback((choice: DesktopChatSendChoice) => {
     if (!onScheduledSend || disabled || attaching || isPromptTooLong(textRef.current)) return;
@@ -350,7 +364,7 @@ export const MobileChatComposer = React.forwardRef<
     isComposingRef.current = false;
   }, [isComposingRef]);
 
-  const canSubmit = text.trim().length > 0 && !disabled && !attaching && !isPromptTooLong(text);
+  const canSubmit = text.trim().length > 0 && !disabled && !attaching && !submitDisabled && !submitting && !isPromptTooLong(text);
   // A prompt waiting on the original pane is a question this box answers, so the box keeps Send
   // beside Stop while one is up. Queue and steer appear only while the agent is working, the
   // draft is nonempty, and that target currently advertises the action.
@@ -419,20 +433,24 @@ export const MobileChatComposer = React.forwardRef<
         <input
           ref={fileInputRef}
           type="file"
+          accept={attachAccept}
           multiple
-          aria-label="Attach files"
+          aria-label={attachTitle ?? "Attach files"}
           className="hidden"
           onChange={handleFileChange}
-          data-testid="file-upload-input"
+          data-testid={fileInputTestId}
         />
 
         <div
           data-slot="composer-host"
+          data-chat-composer-surface=""
+          data-chat-composer-main-surface=""
           className={cn(
-            "composer-tiptap border border-chat-composer-border bg-chat-composer-surface shadow-sm transition-colors focus-within:border-chat-foreground-secondary/70",
+            "relative composer-tiptap border border-chat-composer-border bg-chat-composer-surface shadow-sm transition-colors focus-within:border-chat-foreground-secondary/70",
             desktop ? "rounded-2xl" : "rounded-[20px]",
           )}
         >
+          {cardHeader}
           {controlNotice !== null && (
             <p
               data-testid="composer-control-notice"
@@ -455,7 +473,7 @@ export const MobileChatComposer = React.forwardRef<
           <ComposerStashMenu open={stashMenuOpen} stashes={stashes} onRestore={restoreStash} onForget={forgetStash} />
           <textarea
             ref={textareaRef}
-            data-testid="chat-composer-textarea"
+            data-testid={inputTestId}
             rows={1}
             value={text}
             disabled={disabled}
@@ -491,6 +509,7 @@ export const MobileChatComposer = React.forwardRef<
             )}
           />
           <ComposerCitationChips text={text} onReplace={replaceCitation} />
+          {cardNotice}
 
           <div className={cn("flex items-center justify-between gap-2", desktop ? "px-2 pb-2 pt-1" : "px-2 pb-1.5 pt-0.5")}>
             <div className={cn("flex min-w-0 flex-1 items-center", desktop ? "flex-wrap gap-1.5" : "flex-nowrap gap-1 overflow-x-auto scrollbar-none")}>
@@ -498,17 +517,18 @@ export const MobileChatComposer = React.forwardRef<
               {showAttachments ? (
                 <button
                   type="button"
-                  data-testid="attach-file-button"
-                  aria-label="Attach file"
-                  title="Attach file"
+                  data-testid={attachTestId}
+                  aria-label={attachTitle ?? "Attach file"}
+                  title={attachTitle ?? "Attach file"}
                   aria-busy={attaching || undefined}
-                  disabled={disabled || attaching}
+                  disabled={disabled || attaching || attachDisabled}
                   onClick={() => fileInputRef.current?.click()}
                   className={toolButton}
                 >
                   <Plus aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
                 </button>
               ) : null}
+              {leftControls}
               <ComposerSessionOptions
                 composerCapabilities={composerCapabilities}
                 onApplyControl={onApplyControl}
@@ -555,6 +575,10 @@ export const MobileChatComposer = React.forwardRef<
                 setVoiceSheetOpen(true);
               }}
               voiceConversation={voiceConversation}
+              sendTestId={sendTestId}
+              submitting={submitting}
+              textEmpty={text.trim().length === 0 && attachments.length === 0 && !cardHeader}
+              emptyPrimaryAction={emptyPrimaryAction}
             />
             </div>
           </div>
@@ -563,6 +587,7 @@ export const MobileChatComposer = React.forwardRef<
               {dictation.error.message}
             </p>
           ) : null}
+          {cardOverlay}
         </div>
         {footer ? (
           <div data-testid="chat-composer-footer" className="flex min-w-0 items-center justify-between gap-3 px-2 pt-1.5 text-xs text-chat-foreground-tertiary">

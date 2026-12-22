@@ -138,6 +138,7 @@ vault-scripted-presence = ["keyferryx-core/scripted-presence"]
 qa-scripted-presence = ["vault-scripted-presence"]
 
 [dependencies]
+ferryx-browser = { path = "../crates/ferryx-browser" }
 ferryx-core = { path = "../crates/ferryx-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-remote-chat = { path = "../crates/ferryx-remote-chat" }
@@ -509,6 +510,9 @@ debug = 0
 # in backtraces and the debugger's stepping, and drop the type and local-variable info that
 # makes up most of that size. `test` inherits this from `dev`.
 [profile.dev.package.ferryx]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-browser]
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-foundation]

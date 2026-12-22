@@ -5,6 +5,7 @@ import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
 import type { ChatOp, HarnessView, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
 import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
+import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
@@ -476,5 +477,43 @@ describe("SupervisorChatSurface", () => {
     expect(await screen.findByTestId("chat-back-to-threads")).toBeInTheDocument();
     expect(screen.queryByTestId("chat-threads-error")).toBeNull();
     expect(screen.queryByTestId("chat-harness-error")).toBeNull();
+  });
+
+  it("renders on the shared chat workspace with matching density and t3code theme hooks", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    fake.state.turns.push(
+      turn({ turnId: "turn-u1", threadId: "thr-a", role: "user", content: "status?" }),
+      turn({ turnId: "turn-a1", threadId: "thr-a", role: "assistant", content: "All **green**." }),
+    );
+    const { container } = render(
+      <SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />,
+    );
+
+    await screen.findByText("status?");
+    expect(screen.getByTestId("mobile-chat-workspace")).toHaveAttribute("data-chat-density", "desktop");
+    expect(screen.getByTestId("mobile-chat-composer")).toBeInTheDocument();
+    expect(assertChatThemeHooks(container)).toEqual([]);
+  });
+
+  it("morphs the primary composer slot between live voice action and send", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        threadId="thr-a"
+        composerActions={<button type="button" data-testid="live-voice-btn">Live</button>}
+      />,
+    );
+    await screen.findByTestId("chat-turns-empty");
+
+    expect(screen.getByTestId("live-voice-btn")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-send")).toBeNull();
+
+    fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "hello" } });
+    expect(screen.queryByTestId("live-voice-btn")).toBeNull();
+    expect(screen.getByTestId("chat-send")).toBeEnabled();
   });
 });

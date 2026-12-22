@@ -778,3 +778,16 @@ impl HistoryStore {
         Ok(())
     }
 }
+
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+
+impl From<HistoryError> for IpcError {
+    fn from(error: HistoryError) -> Self {
+        let code = match &error {
+            HistoryError::Io(_) => IpcErrorCode::IoError,
+            HistoryError::Sql(_) => IpcErrorCode::InternalError,
+        };
+        IpcError::new(code, error.to_string())
+    }
+}
+

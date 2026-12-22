@@ -100,10 +100,35 @@ describe("Sidebar top: worktree filter", () => {
     expect(screen.getByText("Projects").parentElement).toHaveTextContent("Projects2");
   });
 
+  it("renders a magnifier button to the right of the current worktree and opens the filter in a popover", () => {
+    render(<Sidebar {...props({ contextChip: <span data-testid="context-chip">ferryx / main</span> })} />);
+
+    const chip = screen.getByTestId("context-chip");
+    const trigger = screen.getByRole("button", { name: "Filter worktrees" });
+    expect(trigger).toBe(screen.getByTestId("sidebar-filter-trigger"));
+    expect(trigger.parentElement).toBe(chip.parentElement);
+    expect(chip.compareDocumentPosition(trigger) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByRole("searchbox", { name: "Filter worktrees" })).toBeNull();
+    expect(screen.queryByTestId("sidebar-filter-active-dot")).toBeNull();
+
+    fireEvent.click(trigger);
+    const popover = screen.getByTestId("sidebar-filter-popover");
+    const input = within(popover).getByRole("searchbox", { name: "Filter worktrees" });
+    expect(input).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "relay" } });
+    expect(screen.getByTestId("sidebar-filter-active-dot")).toBeInTheDocument();
+
+    fireEvent.click(within(popover).getByRole("button", { name: "Clear filter" }));
+    expect(input).toHaveValue("");
+    expect(screen.queryByTestId("sidebar-filter-active-dot")).toBeNull();
+  });
+
   it("hides non-matching rows and expands the project owning a match", () => {
     render(<Sidebar {...props()} />);
     expect(screen.queryByRole("list", { name: "ferryx worktrees" })).toBeNull();
 
+    fireEvent.click(screen.getByRole("button", { name: "Filter worktrees" }));
     fireEvent.change(screen.getByRole("searchbox", { name: "Filter worktrees" }), { target: { value: "RELAY" } });
 
     expect(screen.queryByRole("button", { name: "site" })).toBeNull();
@@ -114,8 +139,9 @@ describe("Sidebar top: worktree filter", () => {
     expect(within(list).queryByText("sidebar-redesign")).toBeNull();
   });
 
-  it("clears the filter on Escape and restores every project", () => {
+  it("clears the filter on first Escape and closes the popover on second Escape", () => {
     render(<Sidebar {...props()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Filter worktrees" }));
     const input = screen.getByRole("searchbox", { name: "Filter worktrees" });
     fireEvent.change(input, { target: { value: "relay" } });
     expect(screen.queryByRole("button", { name: "site" })).toBeNull();
@@ -123,8 +149,12 @@ describe("Sidebar top: worktree filter", () => {
     fireEvent.keyDown(input, { key: "Escape" });
 
     expect(input).toHaveValue("");
+    expect(screen.getByTestId("sidebar-filter-popover")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "site" })).toBeInTheDocument();
     expect(screen.queryByRole("list", { name: "ferryx worktrees" })).toBeNull();
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByTestId("sidebar-filter-popover")).toBeNull();
   });
 });
 

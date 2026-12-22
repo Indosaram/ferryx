@@ -7,6 +7,7 @@ Cargo.lock
 !/crates/ferryx-core/Cargo.lock
 !/crates/ferryx-rd/Cargo.lock
 !/crates/ferryx-ptykeeper/Cargo.lock
+!/crates/ferryx-browser/Cargo.lock
 !/crates/ferryx-foundation/Cargo.lock
 !/crates/ferryx-remote-chat/Cargo.lock
 
