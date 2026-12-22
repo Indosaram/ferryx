@@ -132,7 +132,8 @@ Init ==
     /\ nextSeq = 1
     /\ ops = {}
     /\ polls = 0
-    /\ pseq \in [Windows -> {0, 9}]   \* one page may be far ahead of another
+    \* The other page is far ahead of the primary's: only a cross-page comparison could care.
+    /\ pseq = [w \in Windows |-> IF w = Primary THEN 0 ELSE 9]
     /\ lost = FALSE
     /\ lastSub = [p \in Panes |-> NoIntent]
     /\ lastWd = [p \in Panes |-> {}]
