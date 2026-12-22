@@ -595,3 +595,17 @@ impl BookmarkStore {
         Ok(added)
     }
 }
+
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+
+impl From<BookmarkError> for IpcError {
+    fn from(error: BookmarkError) -> Self {
+        let code = match &error {
+            BookmarkError::Io(_) => IpcErrorCode::IoError,
+            BookmarkError::Encode(_) => IpcErrorCode::InternalError,
+            BookmarkError::NotFound(_) | BookmarkError::Invalid(_) => IpcErrorCode::InvalidArgument,
+        };
+        IpcError::new(code, error.to_string())
+    }
+}
+

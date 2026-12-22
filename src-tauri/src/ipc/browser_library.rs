@@ -12,9 +12,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::browser::library::bookmarks::{
-    Bookmark, BookmarkError, BookmarkFolder, BookmarkTree, ImportedBookmark, LoadOutcome, BAR_ROOT,
+    Bookmark, BookmarkFolder, BookmarkTree, ImportedBookmark, LoadOutcome, BAR_ROOT,
 };
-use crate::browser::library::history::{HistoryEntry, HistoryError, ImportedVisit};
+use crate::browser::library::history::{HistoryEntry, ImportedVisit};
 use crate::browser::library::recorder::{HistoryRecorder, RecordAction};
 use crate::browser::library::{suggest, BrowserLibrary};
 use crate::browser::BrowserState;
@@ -64,27 +64,6 @@ pub(crate) fn library<R: tauri::Runtime>(
     Ok(Arc::clone(
         LIBRARY.get_or_init(|| Arc::new(BrowserLibrary::new(dir))),
     ))
-}
-
-impl From<BookmarkError> for IpcError {
-    fn from(error: BookmarkError) -> Self {
-        let code = match &error {
-            BookmarkError::Io(_) => IpcErrorCode::IoError,
-            BookmarkError::Encode(_) => IpcErrorCode::InternalError,
-            BookmarkError::NotFound(_) | BookmarkError::Invalid(_) => IpcErrorCode::InvalidArgument,
-        };
-        IpcError::new(code, error.to_string())
-    }
-}
-
-impl From<HistoryError> for IpcError {
-    fn from(error: HistoryError) -> Self {
-        let code = match &error {
-            HistoryError::Io(_) => IpcErrorCode::IoError,
-            HistoryError::Sql(_) => IpcErrorCode::InternalError,
-        };
-        IpcError::new(code, error.to_string())
-    }
 }
 
 #[derive(Clone, Serialize)]
