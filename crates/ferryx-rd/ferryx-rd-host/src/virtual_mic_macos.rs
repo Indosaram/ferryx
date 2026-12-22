@@ -16,9 +16,7 @@ use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
 use rtrb::{Consumer, Producer, RingBuffer};
 use tracing::warn;
 
-use crate::virtual_mic::{
-    discard_backlog, samples_duration, VirtualMicSink, MIC_BLOCK_SAMPLES,
-};
+use crate::virtual_mic::{discard_backlog, samples_duration, VirtualMicSink, MIC_BLOCK_SAMPLES};
 
 pub const MIC_UID: &str = "dev.ferryx.mic";
 pub const WRITER_UID: &str = "dev.ferryx.mic.writer";

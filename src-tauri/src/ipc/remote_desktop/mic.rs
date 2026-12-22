@@ -463,7 +463,11 @@ mod tests {
             .expect("the capture stream closes");
         assert_eq!(board.set_enabled(&closed, true), None);
         closed.install(uplink(true).0);
-        assert_eq!(board.state(&closed), None, "a late connect installs nothing");
+        assert_eq!(
+            board.state(&closed),
+            None,
+            "a late connect installs nothing"
+        );
         assert!(board.state(&kept).is_some());
     }
 
@@ -513,13 +517,15 @@ mod tests {
         };
         use MicUnavailable::*;
         // The states a switched-on or contended microphone reaches come from real panes.
-        let payload = |state: RdMicState| event(
-            state.available,
-            state.reason,
-            state.enabled,
-            state.level_db,
-            state.latency_ms,
-        );
+        let payload = |state: RdMicState| {
+            event(
+                state.available,
+                state.reason,
+                state.enabled,
+                state.level_db,
+                state.latency_ms,
+            )
+        };
         let board = MicSwitchboard::new();
         let (opening, _, opening_mic) = connected(&board);
         let (_started, release) = opening_mic.hold_next_open();
