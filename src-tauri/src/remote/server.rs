@@ -15848,9 +15848,12 @@ async fn bot_admission_middleware(
 ) -> Response {
     crate::hub_runtime::with_admission(async move {
         let response = next.run(request).await;
+        // A handler that succeeded keeps its answer: it may have committed before the switch.
         match crate::hub_runtime::admission_refusal() {
-            Some(failure) => supervisor_api::service_refusal(&failure),
-            None => response,
+            Some(failure) if !response.status().is_success() => {
+                supervisor_api::service_refusal(&failure)
+            }
+            _ => response,
         }
     })
     .await

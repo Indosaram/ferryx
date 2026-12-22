@@ -2184,3 +2184,40 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
     crate::hub_runtime::set_hosted_state_for_test(prev);
     gateway.stop().await;
 }
+
+#[tokio::test]
+async fn a_route_that_loses_its_bot_answers_not_hosted_and_a_default_host_refuses_work() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| {
+        crate::hub_runtime::HostedBot::Bot(
+            ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap(),
+        )
+    };
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+    let gateway = Gateway::start().await;
+    let token = gateway.authorized_machine_token();
+
+    crate::hub_runtime::switch_at("admitted", bot("ops"));
+    let (status, _, lost) = gateway
+        .get("/api/v1/supervisor/setup?supervisorId=work", &token)
+        .await;
+    assert_eq!(status, 409, "{lost}");
+    assert_eq!(lost["error"]["code"], crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
+
+    crate::hub_runtime::set_hosted_state_for_test(Some(bot("default")));
+    let peer_token = gateway.machine_peer_token("mach-standby");
+    let (status, _, refused) = gateway
+        .post_to(
+            PEER_READ,
+            &peer_token,
+            r#"{"view":"snapshot","supervisorId":"work"}"#,
+        )
+        .await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(
+        refused["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+    gateway.stop().await;
+}

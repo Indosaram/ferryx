@@ -356,13 +356,64 @@ pub(crate) async fn with_admission<F: std::future::Future>(request: F) -> F::Out
     ADMISSION.scope(Default::default(), request).await
 }
 
+/// The bot this request is bound to.
+pub(crate) fn admitted_bot() -> Option<ferryx_hub::supervisor_home::SupervisorId> {
+    ADMISSION
+        .try_with(|slot| slot.borrow().bot.clone())
+        .ok()
+        .flatten()
+}
+
+/// Continues a request's admission in a task it spawned (task locals do not follow a spawn).
+/// Returns the output and the refusal recorded while producing it.
+pub(crate) async fn with_admitted<F: std::future::Future>(
+    bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
+    work: F,
+) -> (
+    F::Output,
+    Option<ferryx_hub::supervisor::request::RequestFailure>,
+) {
+    let admission = Admission { bot, refused: None };
+    ADMISSION
+        .scope(std::cell::RefCell::new(admission), async {
+            let output = work.await;
+            (output, admission_refusal())
+        })
+        .await
+}
+
+#[cfg(test)]
+thread_local! {
+    static SWITCH_AT: std::cell::RefCell<Option<(&'static str, HostedBot)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes the hosted bot change when execution next reaches `point`, as a concurrent switch would.
+#[cfg(test)]
+pub(crate) fn switch_at(point: &'static str, next: HostedBot) {
+    SWITCH_AT.with(|slot| *slot.borrow_mut() = Some((point, next)));
+}
+
+pub(super) fn switch_point(point: &str) {
+    #[cfg(not(test))]
+    let _only_tests_switch_here = point;
+    #[cfg(test)]
+    if let Some((_, next)) =
+        SWITCH_AT.with(|slot| slot.borrow_mut().take_if(|(armed, _)| *armed == point))
+    {
+        set_hosted_state(next);
+    }
+}
+
 /// Forgets the previous request's bot on a connection that serves several.
 pub(crate) fn reset_admission() {
     let _outside_a_request = ADMISSION.try_with(|slot| *slot.borrow_mut() = Admission::default());
 }
 
 fn bind_admitted(bot: &ferryx_hub::supervisor_home::SupervisorId) {
-    let _outside_a_request = ADMISSION.try_with(|slot| slot.borrow_mut().bot = Some(bot.clone()));
+    let _outside_a_request = ADMISSION.try_with(|slot| {
+        slot.borrow_mut().bot.get_or_insert_with(|| bot.clone());
+    });
 }
 
 /// False once the bot this request was admitted for is no longer hosted; records the refusal.
@@ -402,9 +453,16 @@ pub(crate) async fn require_hosted_bot_async(
     ferryx_hub::supervisor_home::SupervisorId,
     ferryx_hub::supervisor::request::RequestFailure,
 > {
+    // A request already bound to a bot (re-admitted deeper down) never moves to another one.
+    if !admitted_is_hosted() {
+        if let Some(failure) = admission_refusal() {
+            return Err(failure);
+        }
+    }
     let mut failure = match require_hosted_bot(raw, absent) {
         Ok(bot) => {
             bind_admitted(&bot);
+            switch_point("admitted");
             return Ok(bot);
         }
         Err(failure) => failure,

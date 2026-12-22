@@ -1947,3 +1947,35 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
     crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(&ops, None);
     crate::hub_runtime::set_hosted_state_for_test(prev);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_request_that_loses_its_bot_is_answered_not_hosted_on_the_wire() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| {
+        crate::hub_runtime::HostedBot::Bot(
+            ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap(),
+        )
+    };
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+    let server = Arc::new(DaemonServer::new());
+    crate::hub_runtime::switch_at("admitted", bot("ops"));
+
+    let reply = unix_exchange(
+        &server,
+        DaemonRequest::SupervisorSetup {
+            request: crate::daemon::protocol::SupervisorSetupAction::Status,
+            supervisor_id: Some("work".into()),
+        },
+    )
+    .await;
+
+    match reply {
+        DaemonResponse::Error { code, .. } => assert_eq!(
+            code.as_deref(),
+            Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED)
+        ),
+        other => panic!("expected SUPERVISOR_NOT_HOSTED, got {other:?}"),
+    }
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+}

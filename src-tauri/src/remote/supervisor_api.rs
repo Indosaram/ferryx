@@ -383,7 +383,10 @@ pub(crate) async fn http_pause(
             "the pause body must be {paused} or {laneKey, paused}",
         );
     };
-    let bot_id = query.supervisor_id.or(body.supervisor_id);
+    let bot_id = match merge_bot_ids(query.supervisor_id, body.supervisor_id) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
@@ -1134,7 +1137,10 @@ pub(crate) async fn http_adopt_archived(
             "the body must be {goalIds?}",
         );
     };
-    let bot_id = query.supervisor_id.or(body.supervisor_id);
+    let bot_id = match merge_bot_ids(query.supervisor_id, body.supervisor_id) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
@@ -1246,7 +1252,10 @@ pub(crate) async fn http_release_to(
             "the body must be {targetMachineId}",
         );
     };
-    let bot_id = query.supervisor_id.or(body.supervisor_id);
+    let bot_id = match merge_bot_ids(query.supervisor_id, body.supervisor_id) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
@@ -1295,7 +1304,11 @@ pub(crate) async fn http_checkpoint(
     {
         return response;
     }
-    let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() else {
+    // The bot admitted above, not a second read of the hosted one.
+    let Some(dir) = crate::hub_runtime::admitted_bot().map_or_else(
+        crate::supervisor_checkpoint::checkpoint_dir,
+        |bot| crate::supervisor_checkpoint::checkpoint_dir_for(&bot),
+    ) else {
         return machine_error_with_details(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",

@@ -189,7 +189,13 @@ fn answer(result: Result<serde_json::Value, RequestFailure>) -> Response {
 /// the dispatcher deferred (queued on a standby, still running on the holder) is also 202.
 async fn send_turn(dispatch: Arc<dyn DeviceDispatch>, op: ChatOp, turn_wait: Duration) -> Response {
     let request_id = op.request_id().unwrap_or_default().to_owned();
-    let mut turn = tokio::spawn(async move { dispatch.run(op).await });
+    let admitted = crate::hub_runtime::admitted_bot();
+    let mut turn = tokio::spawn(async move {
+        let (result, refusal) =
+            crate::hub_runtime::with_admitted(admitted, dispatch.run(op)).await;
+        // A send that failed because its bot was switched away says so.
+        result.map_err(|failure| refusal.unwrap_or(failure))
+    });
     match tokio::time::timeout(turn_wait, &mut turn).await {
         Err(_) => accepted(
             serde_json::to_value(DeferredTurn::Running { request_id })

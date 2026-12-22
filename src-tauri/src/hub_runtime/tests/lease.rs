@@ -2096,3 +2096,46 @@ async fn a_request_admitted_before_a_switch_never_reaches_the_new_bots_hub() {
     slot_set(&HUB_INPUTS, None);
     set_hosted_state_for_test(prev);
 }
+
+#[tokio::test]
+async fn a_committed_goal_stays_a_success_when_the_switch_lands_before_the_re_read() {
+    use crate::daemon::protocol::SupervisorGoalAction;
+    use ferryx_hub::supervisor_home::SupervisorId;
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| HostedBot::Bot(SupervisorId::parse(id).unwrap());
+    let prev = set_hosted_state_for_test(Some(bot("work")));
+    let effects = CountingEffects::new();
+    let (launch, _control) = test_launch(lane_pool().await, HubConfig::default(), &effects);
+    publish_hub(&launch, &Arc::default());
+    switch_at("committed", bot("ops"));
+
+    let (result, refusal) = with_admission(async {
+        require_hosted_bot_async(None, Some("work"), AbsentBot::Hosted)
+            .await
+            .expect("admitted");
+        let result = supervisor_goal_local(
+            launch.server.remote_state(),
+            SupervisorCaller::Desktop,
+            SupervisorGoalAction::Set {
+                lane_key: "ledger".into(),
+                requirements: vec![ferryx_hub::goals::contract::RequirementSpec {
+                    id: "r1".into(),
+                    text: "result.txt contains READY".into(),
+                    verifier: "check r1".into(),
+                }],
+                mode: None,
+                turn_limit: None,
+            },
+        )
+        .await;
+        (result, admission_refusal())
+    })
+    .await;
+
+    result.expect("the committed change is reported as done");
+    assert_eq!(refusal.expect("the re-read was refused").code, SUPERVISOR_NOT_HOSTED);
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+    slot_set(&HUB_INPUTS, None);
+    set_hosted_state_for_test(prev);
+}

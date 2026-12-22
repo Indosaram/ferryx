@@ -506,10 +506,18 @@ pub async fn supervisor_goal_local(
             fields.insert("by".into(), json!(by));
         }
         crate::remote::server::agent_control_service::publish_supervisor_changed(state, payload);
+        switch_point("committed");
     }
-    let view = ferryx_hub::lanes::supervised::goal_view(&hub.pool, &lane_key)
-        .await
-        .map_err(|error| SupervisorGoalError::Storage(error.to_string()))?;
+    let view = match ferryx_hub::lanes::supervised::goal_view(&hub.pool, &lane_key).await {
+        Ok(view) => json!(view),
+        // The change is committed (a switch may close the pool here), so it stays a success:
+        // reporting a failure would have the caller run it again.
+        Err(error) if mutates => {
+            tracing::warn!(%error, "the committed goal could not be read back");
+            Value::Null
+        }
+        Err(error) => return Err(SupervisorGoalError::Storage(error.to_string())),
+    };
     let mut snapshot = supervisor_snapshot(state).await;
     if let Some(fields) = snapshot.as_object_mut() {
         fields.insert(

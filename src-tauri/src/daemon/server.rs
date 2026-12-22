@@ -13413,7 +13413,10 @@ impl DaemonServer {
             if caller_gone {
                 break;
             }
-            if let Some(failure) = crate::hub_runtime::admission_refusal() {
+            // Only a failure is rewritten: a success may already have committed.
+            if let Some(failure) = crate::hub_runtime::admission_refusal()
+                .filter(|_| matches!(resp, DaemonResponse::Error { .. }))
+            {
                 resp = DaemonResponse::Error {
                     message: failure.message.clone(),
                     code: Some(failure.code.clone()),
