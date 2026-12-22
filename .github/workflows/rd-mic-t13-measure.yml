@@ -25,6 +25,7 @@ jobs:
           BF_CMD: |
             set -euo pipefail
             bun scripts/fetch-ffmpeg.mjs
+            python3 scripts/qa/rd-mic-probe.py
             export CARGO_TARGET_DIR="$PWD/src-tauri/target"
             cargo build --manifest-path src-tauri/Cargo.toml --bin ferryx --bin ferryx-cli
             mkdir -p qa-bin/bin qa-bin/lib
@@ -45,8 +46,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [direct, relay]
-        attempt: [1, 2, 3, 4, 5]
+        scenario: [direct, q480]
+        attempt: [1, 2, 3, 4, 5, 6]
     name: measure (${{ matrix.scenario }} ${{ matrix.attempt }})
     runs-on: ubuntu-latest
     timeout-minutes: 50
@@ -93,7 +94,7 @@ jobs:
           S: ${{ matrix.scenario }}
         run: |
           set +e -uo pipefail
-          flags=""; case $S in nogrant) flags="--grant off";; relay) flags="--relay-only";; impaired) flags="--impair";; long-direct) flags="--chirps 600";; long-relay) flags="--relay-only --chirps 600";; esac
+          flags=""; case $S in nogrant) flags="--grant off";; relay) flags="--relay-only";; q480) flags="--quantum 480";; impaired) flags="--impair";; long-direct) flags="--chirps 600";; long-relay) flags="--relay-only --chirps 600";; esac
           o="$PWD/out/$S"; mkdir -p "$o"; B="$PWD/qa-bin/bin"
           echo "SCENARIO $S nproc=$(nproc) load=$(cat /proc/loadavg) caps=CPUQuota300%,MemoryMax9G"
           ( while sleep 10; do echo "SAMPLE $(date -u +%T) load=$(cat /proc/loadavg) availMB=$(free -m | awk '/Mem:/{print $7}')"; done ) & s=$!
