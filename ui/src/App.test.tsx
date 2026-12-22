@@ -5786,7 +5786,11 @@ describe("App project workspace flow", () => {
       localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
       localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
       native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
-      native.setBadgeCount.mockRejectedValue(new Error("Native badge unsupported"));
+      const badgeError = new Error("Native badge unsupported");
+      native.setBadgeCount.mockRejectedValue(badgeError);
+      const reportedBefore = workspace.reportRuntimeError.mock.calls.length;
+      const reports = () =>
+        workspace.reportRuntimeError.mock.calls.slice(reportedBefore).filter(([error]) => error === badgeError).length;
 
       let unread = true;
       const states = [{}, { "tab-1": true }].map((unreadTabIds) => ({ ...workspace.storeState, unreadTabIds }));
@@ -5815,22 +5819,22 @@ describe("App project workspace flow", () => {
 
       const view = render(<App />);
       await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(1));
-      await waitFor(() => expect(native.toastError).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(reports()).toBe(1));
 
       unread = false;
       view.rerender(<App />);
       await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(0));
-      expect(native.toastError).toHaveBeenCalledTimes(1);
+      expect(reports()).toBe(1);
 
       native.setBadgeCount.mockResolvedValueOnce({ supported: true, count: 1 });
       unread = true;
       view.rerender(<App />);
       await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(1));
-      expect(native.toastError).toHaveBeenCalledTimes(1);
+      expect(reports()).toBe(1);
 
       unread = false;
       view.rerender(<App />);
-      await waitFor(() => expect(native.toastError).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(reports()).toBe(2));
     });
 
     it("routes native badge synchronization errors to reportRuntimeError", async () => {
