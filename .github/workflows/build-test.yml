@@ -830,6 +830,8 @@ jobs:
           BadgeConsistencyTrace badge_order.stale_shown.negative.ndjson NonNewerWriteDropped
           BadgeConsistencyTrace badge_order.recorded_as_shown.negative.ndjson WriteDecisionsMatch
           BadgeConsistencyTrace badge_order.follower_on_dock.negative.ndjson DockShowsLeaderCount
+          BadgeConsistencyTrace badge_order.old_page_shown.negative.ndjson OldPageWriteDropped
+          BadgeConsistencyTrace badge_order.close_keeps_count.negative.ndjson ClosedLeaderFallsBack
           PAIRS
           [ "$fail" -eq 0 ] || exit 1
           echo "All negative traces rejected as expected."

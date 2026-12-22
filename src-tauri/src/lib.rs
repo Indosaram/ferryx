@@ -2186,7 +2186,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         );
     }
 
-    // A reloaded page restarts its badge write sequence.
+    // A window closed under a label and built again takes badge writes once its page loads.
     let builder = builder.on_page_load(|webview, payload| {
         if payload.event() == tauri::webview::PageLoadEvent::Started
             && window_registry::is_app_window_label(webview.label())
@@ -2194,7 +2194,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             crate::ipc::notifications::observe_badge_window_event(
                 webview.app_handle(),
                 webview.label(),
-                crate::ipc::notifications::BadgeWindowEvent::Reloaded,
+                crate::ipc::notifications::BadgeWindowEvent::Opened,
             );
         }
     });
