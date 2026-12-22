@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::{
-    row_to_memory, sha256_hex, upsert_fts, MemoryExchangeRequest, MemoryExchangeResponse,
+    agent_memory, row_to_memory, sha256_hex, upsert_fts, MemoryExchangeRequest, MemoryExchangeResponse,
     MemoryMergeResult, MemoryRow, MemoryStore, SyncedMemory,
 };
 use crate::error::{HubError, Result};
@@ -33,7 +33,7 @@ fn serialized_len(memory: &SyncedMemory) -> Result<usize> {
         .map_err(|error| HubError::message(format!("serialize memory: {error}")))
 }
 
-type Tx = sqlx::Transaction<'static, sqlx::Sqlite>;
+pub(super) type Tx = sqlx::Transaction<'static, sqlx::Sqlite>;
 
 /// The order versions of one memory are merged by: the greater version wins on every machine.
 /// A user edit outranks every automated version, a tombstone ranks with the row it forgot (it
@@ -336,6 +336,19 @@ pub async fn apply_exchange(
     store: &MemoryStore,
     request: MemoryExchangeRequest,
 ) -> Result<MemoryExchangeResponse> {
+    apply_exchange_with(store, request, &[]).await
+}
+
+/// [`apply_exchange`] on a machine that supports the agent memory of `harnesses`: the round also
+/// serves each of them the request offers, in the same transaction and out of the same page.
+pub async fn apply_exchange_with(
+    store: &MemoryStore,
+    request: MemoryExchangeRequest,
+    harnesses: &[String],
+) -> Result<MemoryExchangeResponse> {
+    let bot = request
+        .parse_supervisor_id()
+        .map_err(|error| HubError::message(error.to_string()))?;
     let peer = require_machine_id(&request.from_machine_id, "fromMachineId")?;
     let limit = request
         .limit
@@ -363,6 +376,13 @@ pub async fn apply_exchange(
     let (rows, rows_through, more) = page_for(&mut tx, &peer, since, limit).await?;
     cursors.pushed_through = since;
     save_peer(&mut tx, &peer, &cursors).await?;
+    let agent_memory = match &request.agent_memory {
+        Some(offer) if !harnesses.is_empty() => {
+            let mut room = room_beside(&rows, limit)?;
+            Some(agent_memory::serve(&mut tx, &bot, &peer, harnesses, offer, &mut room).await?)
+        }
+        _ => None,
+    };
     tx.commit().await?;
     Ok(MemoryExchangeResponse {
         applied: counts.applied,
@@ -372,6 +392,19 @@ pub async fn apply_exchange(
         rows_through,
         more,
         supervisor_id: request.supervisor_id,
+        agent_memory,
+    })
+}
+
+/// What a page that already carries `rows` leaves for agent memory.
+fn room_beside(rows: &[SyncedMemory], limit: usize) -> Result<agent_memory::Room> {
+    let mut bytes = EXCHANGE_PAGE_BYTES;
+    for row in rows {
+        bytes = bytes.saturating_sub(serialized_len(row)?);
+    }
+    Ok(agent_memory::Room {
+        rows: limit.saturating_sub(rows.len()),
+        bytes,
     })
 }
 
@@ -382,6 +415,7 @@ pub struct PreparedExchange {
     peer_machine_id: String,
     push_through: i64,
     push_more: bool,
+    offered: agent_memory::Offered,
 }
 
 impl PreparedExchange {
@@ -404,6 +438,8 @@ pub struct ExchangeOutcome {
     pub applied: usize,
     pub skipped: usize,
     pub rejected_secrets: usize,
+    /// Pulled agent memory rows this store applied.
+    pub agent_applied: usize,
     /// Another round has rows to move in either direction.
     pub more: bool,
 }
@@ -433,18 +469,21 @@ pub async fn prepare_exchange(
         self_machine_id,
         peer_machine_id,
         limit,
+        &[],
     )
     .await
 }
 
 /// [`prepare_exchange`] scoped to supervisor bot `bot`. `default` omits `supervisorId` on the
 /// wire so older peers stay compatible; every other bot sends its id so responders isolate it.
+/// Rows of `harnesses` travel in the bot's group once the peer has listed the harness.
 pub async fn prepare_exchange_for(
     store: &MemoryStore,
     bot: &crate::supervisor_home::SupervisorId,
     self_machine_id: &str,
     peer_machine_id: &str,
     limit: Option<usize>,
+    harnesses: &[String],
 ) -> Result<PreparedExchange> {
     let from = require_machine_id(self_machine_id, "fromMachineId")?;
     let peer = require_machine_id(peer_machine_id, "peerMachineId")?;
@@ -455,6 +494,14 @@ pub async fn prepare_exchange_for(
     let cursors = peer_cursors(&mut tx, &peer).await?;
     let (pushed, push_through, push_more) =
         page_for(&mut tx, &peer, cursors.pushed_through, limit).await?;
+    let (agent_memory, offered) = if harnesses.is_empty() {
+        (None, agent_memory::Offered::new())
+    } else {
+        let mut room = room_beside(&pushed, limit)?;
+        let (offer, offered) =
+            agent_memory::offer(&mut tx, bot, &peer, harnesses, &mut room).await?;
+        (Some(offer), offered)
+    };
     tx.rollback().await?;
     Ok(PreparedExchange {
         request: MemoryExchangeRequest {
@@ -463,10 +510,12 @@ pub async fn prepare_exchange_for(
             pull_since: cursors.pulled_through,
             limit: Some(limit),
             supervisor_id: (!bot.is_default()).then(|| bot.as_str().to_owned()),
+            agent_memory,
         },
         peer_machine_id: peer,
         push_through,
         push_more,
+        offered,
     })
 }
 
@@ -479,6 +528,10 @@ pub async fn complete_exchange(
     prepared: PreparedExchange,
     response: MemoryExchangeResponse,
 ) -> Result<ExchangeOutcome> {
+    let bot = prepared
+        .request
+        .parse_supervisor_id()
+        .map_err(|error| HubError::message(error.to_string()))?;
     let peer = prepared.peer_machine_id;
     let mut tx = store.pool().begin_write().await?;
     let peer_store_replaced = response.rows_through < prepared.request.pull_since;
@@ -497,6 +550,20 @@ pub async fn complete_exchange(
     }
     cursors.pulled_through = response.rows_through;
     save_peer(&mut tx, &peer, &cursors).await?;
+    let agent = match &prepared.request.agent_memory {
+        Some(offer) => {
+            agent_memory::settle(
+                &mut tx,
+                &bot,
+                &peer,
+                offer,
+                &prepared.offered,
+                response.agent_memory.as_ref(),
+            )
+            .await?
+        }
+        None => agent_memory::Settled::default(),
+    };
     tx.commit().await?;
     Ok(ExchangeOutcome {
         pushed: prepared.request.pushed.len(),
@@ -505,7 +572,8 @@ pub async fn complete_exchange(
         applied: counts.applied,
         skipped: counts.skipped + response.skipped,
         rejected_secrets: counts.rejected_secrets + response.rejected_secrets,
-        more: prepared.push_more || response.more || peer_store_replaced,
+        agent_applied: agent.applied,
+        more: prepared.push_more || response.more || peer_store_replaced || agent.more,
     })
 }
 

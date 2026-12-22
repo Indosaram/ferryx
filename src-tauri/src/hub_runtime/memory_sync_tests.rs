@@ -66,6 +66,7 @@ impl ExchangeLedger for FakeLedger {
             pull_since: *self.pulled_through.lock().unwrap(),
             limit: None,
             supervisor_id: None,
+            agent_memory: None,
         })
     }
 
@@ -122,6 +123,7 @@ fn page(rows: usize, rows_through: i64, more: bool) -> Result<Value, RequestFail
         rows_through,
         more,
         supervisor_id: None,
+        agent_memory: None,
     })
     .unwrap())
 }
@@ -790,6 +792,7 @@ async fn two_bots_write_disjoint_memory_dbs_and_sync_never_crosses_bots() {
             pull_since: 0,
             limit: None,
             supervisor_id: Some("work".into()),
+            agent_memory: None,
         })
         .await
         .unwrap();
@@ -808,6 +811,7 @@ async fn two_bots_write_disjoint_memory_dbs_and_sync_never_crosses_bots() {
             pull_since: 0,
             limit: None,
             supervisor_id: None,
+            agent_memory: None,
         })
         .await
         .unwrap();
@@ -828,6 +832,7 @@ async fn two_bots_write_disjoint_memory_dbs_and_sync_never_crosses_bots() {
             pull_since: 0,
             limit: None,
             supervisor_id: Some("work".into()),
+            agent_memory: None,
         })
         .await
         .unwrap_err();
@@ -845,6 +850,7 @@ async fn two_bots_write_disjoint_memory_dbs_and_sync_never_crosses_bots() {
                 pull_since: 0,
                 limit: None,
                 supervisor_id: req_bot,
+                agent_memory: None,
             })
             .await
             .unwrap_err();
@@ -859,6 +865,7 @@ async fn two_bots_write_disjoint_memory_dbs_and_sync_never_crosses_bots() {
             pull_since: 0,
             limit: None,
             supervisor_id: Some("../bad".into()),
+            agent_memory: None,
         })
         .await
         .unwrap_err();
@@ -893,6 +900,7 @@ async fn driver_refuses_answer_from_another_bot_and_never_merges_it() {
                 rows_through: 5,
                 more: false,
                 supervisor_id: None,
+                agent_memory: None,
             })
             .unwrap()),
             // Responder answering for a different bot.
@@ -904,6 +912,7 @@ async fn driver_refuses_answer_from_another_bot_and_never_merges_it() {
                 rows_through: 5,
                 more: false,
                 supervisor_id: Some("home".into()),
+                agent_memory: None,
             })
             .unwrap()),
             // Responder answering for the same bot.
@@ -915,6 +924,7 @@ async fn driver_refuses_answer_from_another_bot_and_never_merges_it() {
                 rows_through: 6,
                 more: false,
                 supervisor_id: Some("work".into()),
+                agent_memory: None,
             })
             .unwrap()),
         ])),
@@ -1072,6 +1082,7 @@ async fn switch_a_to_b_evicts_a_store_and_peer_exchange_for_a_gets_409_while_b_w
             pull_since: 0,
             limit: None,
             supervisor_id: Some("alpha".into()),
+            agent_memory: None,
         })
         .await
         .unwrap_err();
@@ -1086,6 +1097,7 @@ async fn switch_a_to_b_evicts_a_store_and_peer_exchange_for_a_gets_409_while_b_w
             pull_since: 0,
             limit: None,
             supervisor_id: Some("beta".into()),
+            agent_memory: None,
         })
         .await
         .unwrap();
@@ -1107,6 +1119,7 @@ async fn switch_a_to_b_evicts_a_store_and_peer_exchange_for_a_gets_409_while_b_w
             pull_since: 0,
             limit: None,
             supervisor_id: Some("alpha".into()),
+            agent_memory: None,
         },
     )
     .await
@@ -1171,6 +1184,7 @@ async fn switch_to_none_and_corrupt_file_fail_closed_after_default_was_open() {
             pull_since: 0,
             limit: None,
             supervisor_id: None,
+            agent_memory: None,
         })
         .await
         .unwrap_err();
@@ -1210,6 +1224,7 @@ async fn switch_to_none_and_corrupt_file_fail_closed_after_default_was_open() {
             pull_since: 0,
             limit: None,
             supervisor_id: None,
+            agent_memory: None,
         })
         .await
         .unwrap_err();
@@ -1266,6 +1281,7 @@ async fn bot_switch_stops_old_driver_before_starting_new_driver() {
                 rows_through: 0,
                 more: false,
                 supervisor_id: Some(self.bot.clone()),
+                agent_memory: None,
             })
             .unwrap())
         }
