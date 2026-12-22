@@ -66,7 +66,7 @@ describe("ModelReasoningSheet", () => {
     );
 
     expect(screen.getByTestId("model-sheet-live-empty")).toHaveTextContent(
-      "Open a Codex session to load live models from the host.",
+      "Models appear once Codex is running on your computer.",
     );
   });
 

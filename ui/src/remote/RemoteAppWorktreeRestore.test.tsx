@@ -768,6 +768,42 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
     expect(getAccountLastSelectedTarget(window.location.origin)).toBeNull();
   });
 
+  it("stops looking for the last session once its computer lists that worktree no longer", async () => {
+    storeAccountSessionToken("active-session-token", window.location.origin);
+    vi.spyOn(accountSessionModule, "getAccountContinuity").mockResolvedValue({
+      machineId: "mach-phone-1",
+      workspaceId: "ws-closed",
+      worktreeSlug: "main",
+      sessionId: "sess-gone",
+      revision: 3,
+      updatedAt: 1,
+    });
+    globalThis.fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response("Not Found", { status: 404 })));
+
+    const machine = sampleMachines[0];
+    let status: MachineDiscoveryStatus["status"] = "tunneling";
+    const original = useAccountWorktreesModule.useAccountWorktrees;
+    vi.spyOn(useAccountWorktreesModule, "useAccountWorktrees").mockImplementation((...args) => ({
+      ...original(...args),
+      loading: false,
+      initialized: true,
+      error: null,
+      machines: sampleMachines,
+      machineStatuses: { [machine.machineId]: { machine, status, options: [] } },
+      accountOptions: [],
+      sessionInventories: {},
+    }));
+
+    const { rerender } = render(<RemoteApp />);
+    await screen.findByText(continuityRestoreMessages.loading);
+    // Let the pointer read settle: the text must now come from the pass that saw the tunnel opening.
+    await act(async () => {});
+
+    status = "ready";
+    rerender(<RemoteApp />);
+    await waitFor(() => expect(screen.queryByText(continuityRestoreMessages.loading)).toBeNull());
+  });
+
   /* The continuity pointer names a session the discovery inventory still reports as running,
      so the restore reaches its own selection; that selection's /api/v1/sessions answer is what
      the two tests below vary. The worktree hook is replaced so acquireConnection hands back a

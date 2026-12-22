@@ -2756,7 +2756,8 @@ export const RemoteHostConnection: React.FC<{
     const result = resolveAccountContinuity(continuityPointer, accountDiscovery);
     if (result.kind !== "session-alive") {
       // A last session that is simply gone needs no notice: the home list is the choice.
-      if (result.kind !== "absent" && !SILENT_RESTORE_OUTCOMES.has(result.kind)) setContinuityNotice(continuityRestoreMessages[result.kind]);
+      // Such an outcome also takes back the "Finding your last session" an earlier pass published.
+      setContinuityNotice(result.kind === "absent" || SILENT_RESTORE_OUTCOMES.has(result.kind) ? null : continuityRestoreMessages[result.kind]);
       /* Only a pointer that names a target this account can no longer reach justifies spending
          the attempt on the device-local target. A listing that is still in flight, a partial
          listing, or a transport error says nothing about the target being gone: falling back
@@ -4850,7 +4851,12 @@ export const RemoteHostConnection: React.FC<{
     [panelHostId, panelCanSend, supervisorBus],
   );
   // The panel is the home with or without a hub: no pinned host is the setup card, not a fallback.
-  const panelState = effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading);
+  const panelHostName = phoneSupervisor.machines.find((machine) => machine.machineId === panelHostId)?.label;
+  // Memoized: the name is written into every session row, and the panel re-renders on identity.
+  const panelState = useMemo(
+    () => effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName),
+    [panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName],
+  );
   const setupHost = pickSetupHost(panelHostId, phoneSupervisor.machines);
   const onlineAccountMachines = accountDiscovery.machines.filter((m) => m.online);
   const panelComputerLabel =

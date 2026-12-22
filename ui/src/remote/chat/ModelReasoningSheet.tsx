@@ -441,7 +441,7 @@ export function ModelReasoningSheet({
                   ? `Loading ${activeHarness.label} models from host…`
                   : liveHarnessId === activeHarness.id
                     ? "The computer did not return a model list."
-                    : `Open a ${activeHarness.label} session to load live models from the host.`}
+                    : `Models appear once ${activeHarness.label} is running on your computer.`}
               </div>
             ) : null}
           </div>
