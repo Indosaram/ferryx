@@ -780,6 +780,8 @@ describe("App paired recovery boundary", () => {
     const backendSessionId = `daemon-session:${"c".repeat(64)}`;
     const target = { kind: "ssh", hostId: "ssh-host-a" } as const;
     const sshProject: RegisteredProject = { workspaceId, repoRoot: "/srv/repo", gitRoot: null, target };
+    native.registerRemoteProject.mockResolvedValue({ workspaceId, repoRoot: "/srv/repo", gitRoot: "/srv/repo",
+      hostId: target.hostId, hostLabel: "SSH Host A" });
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([sshProject]));
     localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, workspaceId);
     native.loadSession.mockResolvedValue({
