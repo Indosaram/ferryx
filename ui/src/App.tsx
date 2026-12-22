@@ -1440,17 +1440,13 @@ const selectSplitViewActivity = (views: WorkspaceActivityViews) => ({
 const NO_PANE_ACTIVITY: Record<string, TerminalActivity> = {};
 const selectPaneActivity = (views: WorkspaceActivityViews) => views.paneActivityBySessionId ?? NO_PANE_ACTIVITY;
 
-/** Publishes this window's inbox to its peers and, from the badge leader, the dock badge. */
+/** Publishes this window's inbox to its peers and its count to the backend's dock badge. */
 function UnifiedAttentionEffects({
   attention,
   projects,
   activeWorkspaceId,
-  isAppStateLeader,
-  windowStateVersion,
   reportRuntimeErrorRef,
 }: AttentionScope & {
-  isAppStateLeader: () => boolean;
-  windowStateVersion: number;
   reportRuntimeErrorRef: { current: (error: unknown) => void };
 }): null {
   const localItems = useUnifiedAttention(attention, projects, activeWorkspaceId, selectLocalInboxItems);
@@ -1459,11 +1455,11 @@ function UnifiedAttentionEffects({
     publishWindowAttentionItems(localItems);
   }, [localItems]);
   // Every window publishes its local unacknowledged UnifiedInboxItem[] and unions peer items
-  // by canonical item.key. Only the badge leader (focused window, else primary) writes the dock.
+  // by canonical item.key. Every window sends its count; the backend shows the badge leader's
+  // (focused window, else primary) and re-applies it when focus moves.
   useEffect(() => {
-    if (!isAppStateLeader()) return;
     void setBadgeCount(unifiedCounts.dockBadge).catch((error) => reportRuntimeErrorRef.current(error));
-  }, [isAppStateLeader, unifiedCounts.dockBadge, windowStateVersion, reportRuntimeErrorRef]);
+  }, [unifiedCounts.dockBadge, reportRuntimeErrorRef]);
   return null;
 }
 
@@ -7615,8 +7611,6 @@ function WorkspaceApp({
         attention={unifiedAttention}
         projects={projects}
         activeWorkspaceId={activeProject.workspaceId}
-        isAppStateLeader={isAppStateLeader}
-        windowStateVersion={windowStateVersion}
         reportRuntimeErrorRef={reportRuntimeErrorRef}
       />
       <FocusedTerminalPublisher
