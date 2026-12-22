@@ -335,6 +335,13 @@ describe("MahoCommandBar", () => {
     fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
     expect(onSelectOpenTab).not.toHaveBeenCalled();
     expect(onNavigate).toHaveBeenCalledWith("https://own.test/", "current");
+
+    // Part of the address only finds the page; loading it again would lose what was typed in it.
+    onNavigate.mockClear();
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "own" } });
+    fireEvent.click(screen.getByText("Own"));
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(onSelectOpenTab).toHaveBeenCalledWith("tab-1");
   });
 
   it("runs a command matched by a later word of its title on Enter", () => {

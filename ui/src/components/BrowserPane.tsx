@@ -228,11 +228,15 @@ export function BrowserPane({
   // Whether this pane owns the tab's surface. Another pane showing the same tab can take it, and
   // hand it back when it leaves; the geometry effect places and shows the surface again then.
   const [ownsSurface, setOwnsSurface] = useState(true);
-  const visibleRef = useRef(visible);
-  visibleRef.current = visible;
+  // A pane whose whole mode is off screen is hidden, whatever its own layout says: it must not take
+  // the page from the pane that shows it, and its page goes at once, without a still frame.
+  const ownerVisible = useNativeSurfaceOwnerVisible();
+  const shown = visible && ownerVisible;
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
   // Several panes can render one tab (the hidden Worktrees layout behind Browser mode); only the
   // visible owner of its surface answers the tab's chords, here and in the chrome it renders.
-  const ownsChords = useCallback(() => visibleRef.current && viewportRef.current?.isOwner() !== false, []);
+  const ownsChords = useCallback(() => shownRef.current && viewportRef.current?.isOwner() !== false, []);
   // Read only when this pane claims (mount, or a different `tab.browserId`).
   const surfacePriorityRef = useRef(surfacePriority);
   surfacePriorityRef.current = surfacePriority;
@@ -340,10 +344,6 @@ export function BrowserPane({
   const failedRestoreAttemptRef = useRef<{ browserId: string; attempt: number } | null>(null);
   // The reader view, like the Library, replaces the page view while open (per tab).
   const readerOpen = useBrowserReaderOpen(tab.browserId);
-  // A pane whose whole mode went off screen is hidden, not masked: its page goes at once, without
-  // waiting for a still frame, and a focus it held is not given back on return.
-  const ownerVisible = useNativeSurfaceOwnerVisible();
-  const shown = visible && ownerVisible;
   const ownerOccluded = useNativeSurfaceOwnerOccluded();
   const maskedByOverlay =
     shown &&
@@ -872,7 +872,7 @@ export function BrowserPane({
       surfaceIdRef.current ?? "",
       surfacePriorityRef.current,
       setOwnsSurface,
-      { visible: visibleRef.current },
+      { visible: shownRef.current },
     );
     viewportRef.current = handle;
     setOwnsSurface(handle.isOwner());
@@ -883,8 +883,8 @@ export function BrowserPane({
   }, [tab.browserId]);
 
   useEffect(() => {
-    viewportRef.current?.setClaimState({ visible, priority: surfacePriority });
-  }, [surfacePriority, visible]);
+    viewportRef.current?.setClaimState({ visible: shown, priority: surfacePriority });
+  }, [shown, surfacePriority]);
 
   useEffect(() => {
     const el = containerRef.current;

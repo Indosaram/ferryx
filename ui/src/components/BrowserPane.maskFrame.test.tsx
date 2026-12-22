@@ -2,6 +2,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserTab } from "../lib/types";
+import { browserViewportCoordinator } from "../lib/browserViewportCoordinator";
 import { NativeTerminalVisibilityProvider, resetNativeTerminalVisibilityForTests } from "../lib/nativeTerminalVisibility";
 import { notePageFocused } from "../lib/browserPageFocus";
 import { browserStore, createDefaultBrowserState } from "../state/browserStore";
@@ -123,6 +124,21 @@ describe("BrowserPane masked still frame fallback", () => {
     view.rerender(pane(false));
     await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, false));
     expect(browserMocks.captureBrowserStill).not.toHaveBeenCalled();
+  });
+
+  it("leaves the page with the pane on screen when a hidden mode mounts another pane for it", async () => {
+    stubPaneAndOverlayRects({ default: makeRect(0, 40, 800, 600) }, new WeakMap());
+    render(<BrowserPane tab={tab} onNavigate={vi.fn()} onReload={vi.fn()} />);
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, true));
+    const owner = browserViewportCoordinator.getOwner(tab.browserId);
+    render(
+      <NativeTerminalVisibilityProvider visible={false}>
+        <BrowserPane tab={tab} onNavigate={vi.fn()} onReload={vi.fn()} />
+      </NativeTerminalVisibilityProvider>,
+    );
+    await act(async () => undefined);
+    expect(browserViewportCoordinator.getOwner(tab.browserId)).toBe(owner);
+    expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, true);
   });
 
   it("hides the page at once, without a still frame, while its owner is dragging", async () => {
