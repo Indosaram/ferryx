@@ -421,6 +421,12 @@ fn is_crush_session_hash(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The agent process beneath `root_pid` that holds the conversation.
+///
+/// The outermost match can be a launcher: `mhc` runs itself again with the same command line, twice,
+/// and only the innermost process opens the session file. A child is followed only when its command
+/// line is identical, so an agent's own subagents (same program, other arguments) are never taken
+/// for the pane's conversation.
 fn descendant_agent_pid(
     entries: &[(u32, u32, String)],
     root_pid: u32,
@@ -448,7 +454,15 @@ fn descendant_agent_pid(
             .get(&pid)
             .is_some_and(|args| args_match_agent(agent_type, args))
         {
-            return Some(pid);
+            let mut innermost = pid;
+            while let Some(relaunched) = children.get(&innermost).and_then(|candidates| {
+                candidates.iter().copied().find(|child| {
+                    args_by_pid.get(child) == args_by_pid.get(&innermost) && visited.insert(*child)
+                })
+            }) {
+                innermost = relaunched;
+            }
+            return Some(innermost);
         }
         if let Some(descendants) = children.get(&pid) {
             queue.extend(descendants.iter().copied());
@@ -2365,6 +2379,25 @@ mod tests {
             ),
             Some(101)
         );
+    }
+
+    #[test]
+    fn descendant_agent_pid_passes_a_launcher_that_reruns_itself_but_not_a_subagent() {
+        let mhc = "/Users/x/.local/bin/mhc --session 01a27518-5364-7ee1-a45e-5b828597d008";
+        let mut entries = vec![
+            (100, 1, "/bin/sh -c mhc".to_string()),
+            (101, 100, mhc.to_string()),
+            (102, 101, mhc.to_string()),
+            (103, 102, mhc.to_string()),
+        ];
+        assert_eq!(descendant_agent_pid(&entries, 100, "maho"), Some(103));
+
+        entries.push((
+            104,
+            103,
+            "/Users/x/.local/share/mhc/versions/1/mhc -p --mode text".to_string(),
+        ));
+        assert_eq!(descendant_agent_pid(&entries, 100, "maho"), Some(103));
     }
 
     #[test]

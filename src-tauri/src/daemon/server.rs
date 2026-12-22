@@ -2237,11 +2237,12 @@ const MACHINE_IDENTITY_PROBE_CEILING: Duration = Duration::from_secs(60);
 const MACHINE_IDENTITY_PROBE_ATTEMPTS: u32 = 40;
 
 /// Should the foreground observer try process discovery for this pane's agent? Only a family the
-/// machine publishes (`MACHINE_RESUME_AGENTS`), only on a machine-owned pane (a local pane's UI
-/// probes for itself), and never while the pane already holds an identity discovery must not
-/// replace (`agent_state::holds_live_provider`).
-fn machine_identity_probe_wanted(agent: &str, machine_only: bool, holds_provider: bool) -> bool {
-    crate::terminal::resume_cwd::machine_admits_agent(agent) && machine_only && !holds_provider
+/// machine publishes (`MACHINE_RESUME_AGENTS`), and never while the pane already holds an identity
+/// discovery must not replace (`agent_state::holds_live_provider`). Local panes are included: a
+/// daemon started by handover knows no conversation until the agent next reports, and without one
+/// an idle pane has no chat history and no name on a remote client.
+fn machine_identity_probe_wanted(agent: &str, holds_provider: bool) -> bool {
+    crate::terminal::resume_cwd::machine_admits_agent(agent) && !holds_provider
 }
 
 /// Wait before probe number `attempts` (0-based), or `None` once the budget is spent. Doubles
@@ -7100,9 +7101,11 @@ impl DaemonServer {
             )
             .await;
         match resolved {
-            // Only an admitted identity is published; a refusal or a local pane publishes nothing,
-            // so a discovered guess can never reach the hub unverified.
-            Some((IngressOutcome::Admitted, state)) if state.provider_session.is_some() => {
+            // A refused identity is never published. A local pane has no machine owner to ask: the
+            // id was read from the pane's own agent process, which is the proof.
+            Some((IngressOutcome::Admitted | IngressOutcome::Local, state))
+                if state.provider_session.is_some() =>
+            {
                 self.agent_states
                     .publish_discovered(state, baseline.as_ref());
                 true
@@ -7210,21 +7213,16 @@ impl DaemonServer {
         let done = done.clone();
         let session_id = session_id.to_string();
         tokio::spawn(async move {
-            let machine_only = server
-                .session_service
-                .machine_only_async(&session_id)
-                .await
-                .unwrap_or(false);
             let holds = crate::daemon::agent_state::holds_live_provider(
                 server.agent_states.current(&session_id).as_ref(),
                 baseline.as_ref(),
             );
-            let finished = if machine_identity_probe_wanted(agent, machine_only, holds) {
+            let finished = if machine_identity_probe_wanted(agent, holds) {
                 server
                     .admit_discovered_machine_agent(&session_id, agent, pty_pid, baseline)
                     .await
             } else {
-                // A local pane's UI probes for itself, and an identity already present stays.
+                // An identity already present stays.
                 true
             };
             let _ = done.send((session_id, agent_pid, finished));
@@ -19584,26 +19582,18 @@ mod tests {
     // Re-explore-4 G2. Each row names a family; dropping an agent from MACHINE_RESUME_AGENTS or
     // from the observer's decision breaks its row.
     #[test]
-    fn machine_identity_probe_runs_for_every_published_family_on_machine_panes_only() {
+    fn machine_identity_probe_runs_for_every_published_family() {
         for agent in crate::terminal::resume_cwd::MACHINE_RESUME_AGENTS {
-            assert!(machine_identity_probe_wanted(agent, true, false), "{agent}");
-            // A local pane's UI probes for itself.
-            assert!(
-                !machine_identity_probe_wanted(agent, false, false),
-                "{agent}"
-            );
+            assert!(machine_identity_probe_wanted(agent, false), "{agent}");
             // An identity already present is never replaced.
-            assert!(!machine_identity_probe_wanted(agent, true, true), "{agent}");
+            assert!(!machine_identity_probe_wanted(agent, true), "{agent}");
         }
         for agent in ["kimi", "copilot", "gjc"] {
-            assert!(machine_identity_probe_wanted(agent, true, false), "{agent}");
+            assert!(machine_identity_probe_wanted(agent, false), "{agent}");
         }
         // Families whose discovery is a cwd guess stay out (C25).
         for agent in ["pi", "antigravity", "opencode", "aider", "unknown"] {
-            assert!(
-                !machine_identity_probe_wanted(agent, true, false),
-                "{agent}"
-            );
+            assert!(!machine_identity_probe_wanted(agent, false), "{agent}");
         }
     }
 
