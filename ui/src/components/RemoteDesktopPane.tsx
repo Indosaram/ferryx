@@ -121,6 +121,7 @@ import {
 } from "../lib/remoteDesktopToolbarPosition";
 import { RemoteDesktopStatsOverlay } from "./RemoteDesktopStatsOverlay";
 import { readRdPreferences, RemoteDesktopToolbar, writeRdPreference } from "./RemoteDesktopToolbar";
+import { RdMicButton, RdMicDeviceSelect } from "./remoteDesktop/RdMicControls";
 import { loadRdHostQuality, saveRdHostQuality } from "../lib/remoteDesktopPrefs";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -506,6 +507,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       noticeTimerRef.current = null;
     }, 3500);
   }, []);
+  const showMicError = useCallback(
+    (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+    [showNotice],
+  );
 
   useEffect(() => () => {
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
@@ -3176,6 +3181,13 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 {audioMuted ? <VolumeX className="size-3.5" aria-hidden /> : <Volume2 className="size-3.5" aria-hidden />}
               </button>
 
+              <RdMicButton
+                rdSessionId={rdSessionId}
+                connected={isConnected}
+                className={cn(toolbarBtn(false), "justify-center px-0")}
+                onError={showMicError}
+              />
+
               <button
                 type="button"
                 data-testid="rd-fullscreen-toggle"
@@ -3256,7 +3268,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
               onToggleStats={toggleStats}
               onTogglePointerLock={togglePointerLock}
             />
-            <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+            <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
               <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
                 <span>Cursor</span>
                 <span className="relative">
@@ -3332,6 +3344,14 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 </span>
               </label>
+
+              <RdMicDeviceSelect
+                rdSessionId={rdSessionId}
+                connected={isConnected}
+                open={detailsOpen}
+                className={detailSelectClass}
+                onError={showMicError}
+              />
 
               <div className="flex flex-col justify-end">
                 <label className="flex h-7 cursor-pointer items-center gap-2 rounded-md border border-input bg-background px-2.5 text-[11.5px] font-medium text-foreground transition-colors hover:bg-surface-hover">

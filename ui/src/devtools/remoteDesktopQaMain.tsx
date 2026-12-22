@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import React, { useState } from "react";
 import ReactDOM from "react-dom/client";
@@ -5,22 +6,26 @@ import ReactDOM from "react-dom/client";
 import "../index.css";
 import "../settings-runtime.css";
 import { applyAppearanceSettings, loadAppearanceSettings } from "../lib/appearanceSettings";
+import { RD_FRAME_KIND_STATUS, RD_MIC_STATE_EVENT } from "../lib/remoteDesktop";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../lib/storageKeys";
 import { GlobalRemoteDesktopCanvas } from "../components/remoteDesktop/GlobalRemoteDesktopCanvas";
 import { RemoteDesktopActivitySidebar } from "../components/remoteDesktop/RemoteDesktopActivitySidebar";
 import { remoteDesktopStore } from "../state/remoteDesktopStore";
 import { remoteHostStore } from "../state/remoteHostStore";
+import micStates from "./fixtures/rd-mic-states.json";
 
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 const stateParam = params.get("state");
+/** A key of fixtures/rd-mic-states.json: connects the session and reports that microphone state. */
+const micState = micStates[params.get("mic") as keyof typeof micStates];
 document.documentElement.dataset.theme = theme;
 window.localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme }));
 applyAppearanceSettings(loadAppearanceSettings());
 
 mockWindows("main");
 (window as unknown as { isTauri?: boolean }).isTauri = true;
-mockIPC((command) => {
+mockIPC((command, args) => {
   if (command === "cmd_rd_supported" || command === "cmd_rd_is_supported") return true;
   if (command === "cmd_rd_host_state") {
     return {
@@ -56,6 +61,12 @@ mockIPC((command) => {
       { name: "Studio Display Audio", isDefault: false },
     ];
   }
+  if (command === "cmd_rd_list_mic_devices") {
+    return [
+      { name: "MacBook Pro Microphone", isDefault: true },
+      { name: "USB Podcast Microphone", isDefault: false },
+    ];
+  }
   if (command === "cmd_rd_stats") {
     return {
       rdSessionId: "rd-qa-1",
@@ -84,10 +95,17 @@ mockIPC((command) => {
     if (stateParam === "error") {
       return Promise.reject({ code: "RD_HOST_OFFLINE", message: "The remote machine is offline or unreachable." });
     }
+    if (micState) {
+      const { frames } = args as { frames: { onmessage: (payload: Uint8Array) => void } };
+      const status = new TextEncoder().encode(JSON.stringify({ state: "connected", reason: null }));
+      // Like the backend: the status follows the connect reply, and the state repeats.
+      window.setTimeout(() => frames.onmessage(Uint8Array.of(RD_FRAME_KIND_STATUS, ...status)), 50);
+      window.setInterval(() => void emit(RD_MIC_STATE_EVENT, micState), 200);
+    }
     return { rdSessionId: "rd-qa-1", supportsStreamOptions: true };
   }
   return null;
-});
+}, { shouldMockEvents: true });
 
 remoteHostStore.setHosts([
   {

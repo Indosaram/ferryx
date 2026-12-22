@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ferryx_rd_app::{
     ClipboardDecision, ClipboardError, ClipboardSnapshot, ClipboardSynchronizer, PlatformClipboard,
 };
-use ferryx_rd_render::{AudioError, AudioQueue, CpalAudioOutput};
+use ferryx_rd_render::{AudioError, AudioQueue, CpalAudioInput, CpalAudioOutput};
 use serde::{Deserialize, Serialize};
 
 pub struct RdAudioPlayer {
@@ -35,6 +35,20 @@ pub fn list_audio_output_devices() -> Result<Vec<RdAudioDeviceInfo>, AudioError>
         .and_then(|device| device.name().ok());
     let mut devices = Vec::new();
     for device in CpalAudioOutput::output_devices()? {
+        if let Ok(name) = device.name() {
+            let is_default = default_name.as_deref() == Some(name.as_str());
+            devices.push(RdAudioDeviceInfo { name, is_default });
+        }
+    }
+    Ok(devices)
+}
+
+pub fn list_audio_input_devices() -> Result<Vec<RdAudioDeviceInfo>, AudioError> {
+    let default_name = CpalAudioInput::default_input_device()
+        .ok()
+        .and_then(|device| device.name().ok());
+    let mut devices = Vec::new();
+    for device in CpalAudioInput::input_devices()? {
         if let Ok(name) = device.name() {
             let is_default = default_name.as_deref() == Some(name.as_str());
             devices.push(RdAudioDeviceInfo { name, is_default });

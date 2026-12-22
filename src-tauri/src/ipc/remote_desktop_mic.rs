@@ -3,13 +3,15 @@
 //!
 //! Capture runs only while the host negotiated `MIC_UPLINK`, its latest `MicStatus` grants the
 //! microphone with a ready virtual microphone, and the viewer turned the microphone on. Otherwise
-//! no input stream is open. Frames are cleaned, encoded and sent on the capture worker thread, never
+//! no input stream is open. The switch is only ever turned on by the viewer: it turns itself off
+//! when the host takes the microphone away (link lost, grant revoked, virtual microphone gone) or
+//! the OS refuses access, so nothing that happens later turns it back on. Frames are cleaned, encoded and sent on the capture worker thread, never
 //! on the session's receive loop. The device is opened on its own short-lived thread because the
 //! macOS permission prompt blocks the caller until it is answered, and closed on another because
 //! stopping a stream joins its capture thread; frames stop the moment the microphone is not
 //! wanted, before either finishes.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -45,6 +47,8 @@ pub enum MicUnavailable {
     HostUnsupported,
     PermissionDenied,
     DeviceError,
+    /// Another remote desktop pane holds the microphone; turning it on here takes it over.
+    OtherPaneActive,
 }
 
 /// What the viewer shows for its microphone.
@@ -336,9 +340,50 @@ impl OpenJob {
     }
 }
 
+enum StateSend {
+    /// The switch, and the link it was turned on.
+    State(bool, u64),
+    #[cfg(test)]
+    Flush(SyncSender<()>),
+}
+
+/// Tells the host the viewer's switch, in order, on a thread of its own: the control channel can
+/// stall with its link, and nothing that holds a microphone or switchboard lock may wait for it.
+/// A state queued for a link that has since dropped is discarded: the new host session starts
+/// with the switch off.
+fn spawn_state_sender(
+    transport: Arc<dyn MicTransport>,
+    link: Arc<AtomicU64>,
+) -> mpsc::Sender<StateSend> {
+    let (states, pending) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("ferryx-rd-mic-state".to_owned())
+        .spawn(move || {
+            while let Ok(message) = pending.recv() {
+                match message {
+                    StateSend::State(_, queued_on) if queued_on != link.load(Ordering::SeqCst) => {}
+                    StateSend::State(enabled, _) => {
+                        if let Err(error) = transport.send_mic_state(enabled) {
+                            tracing::debug!(%error, enabled, "microphone state not sent");
+                        }
+                    }
+                    #[cfg(test)]
+                    StateSend::Flush(done) => drop(done.send(())),
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "remote desktop microphone state thread failed");
+    }
+    states
+}
+
 /// The microphone of one remote desktop session.
 pub struct RdMicUplink {
     transport: Arc<dyn MicTransport>,
+    states: mpsc::Sender<StateSend>,
+    /// Counts dropped links.
+    link: Arc<AtomicU64>,
     source: Arc<dyn MicSource>,
     /// The session's playback queue; its renderer feeds the echo canceller.
     playback: AudioQueue,
@@ -369,7 +414,10 @@ impl RdMicUplink {
         playback: AudioQueue,
         peer_supported: bool,
     ) -> Result<Self, ferryx_rd_voice::Error> {
+        let link = Arc::new(AtomicU64::new(0));
         Ok(Self {
+            states: spawn_state_sender(Arc::clone(&transport), Arc::clone(&link)),
+            link,
             transport,
             source,
             playback,
@@ -390,9 +438,20 @@ impl RdMicUplink {
         })
     }
 
-    /// The viewer's microphone switch. Off at every session start.
+    /// The viewer's microphone switch.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// False while the host side rules the microphone out, so the switch cannot be turned on.
+    pub fn host_allows(&self) -> bool {
+        self.host_reason().is_none()
+    }
+
+    /// Turns the viewer's switch. Off at every session start; turning it on is ignored while the
+    /// host side rules the microphone out.
     pub fn set_enabled(&mut self, enabled: bool) {
-        if self.enabled == enabled {
+        if self.enabled == enabled || (enabled && !self.host_allows()) {
             return;
         }
         self.enabled = enabled;
@@ -426,14 +485,13 @@ impl RdMicUplink {
     }
 
     /// The link to the host dropped (`peer_supported == false` while reconnecting) or came back.
-    /// A dropped link forgets the host's grant; a restored one tells the host the viewer's switch
-    /// again and waits for its next `MicStatus`, which may already have arrived.
+    /// A dropped link forgets the host's grant and turns the switch off. A restored one waits for
+    /// the new host session's `MicStatus`, which may already have arrived.
     pub fn reset_link(&mut self, peer_supported: bool) {
         self.peer_supported = peer_supported;
         if !peer_supported {
             self.status = None;
-        } else if self.enabled {
-            self.send_state();
+            self.link.fetch_add(1, Ordering::SeqCst);
         }
         self.reconcile(Instant::now());
     }
@@ -516,32 +574,42 @@ impl RdMicUplink {
         self.host_reason().or(self.failure)
     }
 
-    fn wanted(&self) -> bool {
-        self.enabled && self.host_reason().is_none()
-    }
-
     fn send_state(&self) {
         if !self.peer_supported {
             return;
         }
-        if let Err(error) = self.transport.send_mic_state(self.enabled) {
-            tracing::debug!(%error, enabled = self.enabled, "microphone state not sent");
+        if self
+            .states
+            .send(StateSend::State(
+                self.enabled,
+                self.link.load(Ordering::SeqCst),
+            ))
+            .is_err()
+        {
+            tracing::debug!(enabled = self.enabled, "microphone state not sent");
         }
     }
 
     fn reconcile(&mut self, now: Instant) {
-        if !self.wanted() {
+        if self.enabled && !self.host_allows() {
+            self.enabled = false;
+            self.send_state();
+        }
+        if !self.enabled {
+            // A device that failed is tried afresh by the next switch on; a refused permission
+            // stays shown until then.
+            if self.failure == Some(MicUnavailable::DeviceError) {
+                self.failure = None;
+                self.retry_at = None;
+            }
             self.close_capture();
             return;
         }
         if self.capture.is_some() || self.opening.is_some() {
             return;
         }
-        match self.failure {
-            // Only the viewer (a new switch or device choice) retries a refused permission.
-            Some(MicUnavailable::PermissionDenied) => return,
-            Some(_) if self.retry_at.is_some_and(|at| now < at) => return,
-            _ => {}
+        if self.failure.is_some() && self.retry_at.is_some_and(|at| now < at) {
+            return;
         }
         self.start_open(now);
     }
@@ -590,6 +658,11 @@ impl RdMicUplink {
                 self.gate = None;
                 tracing::warn!(message = %failure.message, "remote desktop microphone unavailable");
                 self.fail(failure.reason, now);
+                // Only the viewer asks for a refused permission again.
+                if failure.reason == MicUnavailable::PermissionDenied {
+                    self.enabled = false;
+                    self.send_state();
+                }
             }
         }
     }
@@ -639,8 +712,21 @@ impl RdMicUplink {
 
     /// Waits for an open in flight and for every close, so tests observe their results without
     /// polling.
+    /// Waits until every state queued so far was handed to the transport.
     #[cfg(test)]
-    fn settle(&mut self, now: Instant) {
+    pub(crate) fn flush_states(&self) {
+        let (done, flushed) = mpsc::sync_channel(1);
+        self.states
+            .send(StateSend::Flush(done))
+            .expect("the state thread runs");
+        flushed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("microphone states were not sent");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle(&mut self, now: Instant) {
+        self.flush_states();
         if let Some(opening) = self.opening.take() {
             let result = opening
                 .recv_timeout(Duration::from_secs(10))
@@ -660,21 +746,21 @@ impl Drop for RdMicUplink {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
     use ferryx_rd_voice::{FrameKind, PushOutcome, VoiceDecoder, MIC_FLAG_TALKSPURT_START};
 
     /// A loopback host: records every state change and frame the viewer sends.
-    struct LoopbackHost {
+    pub(crate) struct LoopbackHost {
         epoch: Instant,
         frames: Mutex<Vec<MicFrame>>,
         states: Mutex<Vec<bool>>,
     }
 
     impl LoopbackHost {
-        fn new() -> Arc<Self> {
+        pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 epoch: Instant::now(),
                 frames: Mutex::new(Vec::new()),
@@ -682,11 +768,11 @@ mod tests {
             })
         }
 
-        fn frames(&self) -> Vec<MicFrame> {
+        pub(crate) fn frames(&self) -> Vec<MicFrame> {
             self.frames.lock().clone()
         }
 
-        fn states(&self) -> Vec<bool> {
+        pub(crate) fn states(&self) -> Vec<bool> {
             self.states.lock().clone()
         }
     }
@@ -708,9 +794,10 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeMicState {
-        sink: Mutex<Option<MicFrameSink>>,
-        events: Mutex<Option<SyncSender<AudioInputEvent>>>,
+    pub(crate) struct FakeMicState {
+        /// The newest stream's sink and events, tagged with its open number.
+        sink: Mutex<Option<(usize, MicFrameSink)>>,
+        events: Mutex<Option<(usize, SyncSender<AudioInputEvent>)>>,
         opens: AtomicUsize,
         deny_permission: std::sync::atomic::AtomicBool,
         /// Set by `hold_next_open`: (stream started, release the open).
@@ -721,14 +808,16 @@ mod tests {
 
     /// A microphone driven by the test: frames are delivered synchronously by `push`.
     #[derive(Default, Clone)]
-    struct FakeMic(Arc<FakeMicState>);
+    pub(crate) struct FakeMic(Arc<FakeMicState>);
 
-    struct FakeInput(Arc<FakeMicState>);
+    struct FakeInput(Arc<FakeMicState>, usize);
 
     impl Drop for FakeInput {
         fn drop(&mut self) {
-            self.0.sink.lock().take();
-            self.0.events.lock().take();
+            // An old stream closes on its own thread, possibly after a newer one opened.
+            let own = self.1;
+            self.0.sink.lock().take_if(|(open, _)| *open == own);
+            self.0.events.lock().take_if(|(open, _)| *open == own);
             if let Some(closed) = self.0.closed.lock().as_ref() {
                 // The test may have stopped listening.
                 closed.try_send(()).ok();
@@ -749,13 +838,13 @@ mod tests {
             sink: MicFrameSink,
             events: SyncSender<AudioInputEvent>,
         ) -> Result<Box<dyn MicInput>, AudioError> {
-            self.0.opens.fetch_add(1, Ordering::SeqCst);
+            let open = self.0.opens.fetch_add(1, Ordering::SeqCst);
             if self.0.deny_permission.load(Ordering::SeqCst) {
                 return Err(AudioError::PermissionDenied);
             }
-            *self.0.sink.lock() = Some(sink);
-            *self.0.events.lock() = Some(events);
-            let input = Box::new(FakeInput(Arc::clone(&self.0)));
+            *self.0.sink.lock() = Some((open, sink));
+            *self.0.events.lock() = Some((open, events));
+            let input = Box::new(FakeInput(Arc::clone(&self.0), open));
             let hold = self.0.hold.lock().take();
             if let Some((started, release)) = hold {
                 // Like a device whose stream already runs while the open has not returned yet.
@@ -769,7 +858,7 @@ mod tests {
     impl FakeMic {
         /// Makes the next open start its stream, report it, and then wait for the returned release
         /// before it returns.
-        fn hold_next_open(&self) -> (Receiver<()>, SyncSender<()>) {
+        pub(crate) fn hold_next_open(&self) -> (Receiver<()>, SyncSender<()>) {
             let (started_tx, started) = mpsc::sync_channel(1);
             let (release, release_rx) = mpsc::sync_channel(1);
             *self.0.hold.lock() = Some((started_tx, release_rx));
@@ -777,29 +866,29 @@ mod tests {
         }
 
         /// Reports every capture stream that closes from now on.
-        fn watch_close(&self) -> Receiver<()> {
+        pub(crate) fn watch_close(&self) -> Receiver<()> {
             let (closed_tx, closed) = mpsc::sync_channel(4);
             *self.0.closed.lock() = Some(closed_tx);
             closed
         }
 
-        fn opens(&self) -> usize {
+        pub(crate) fn opens(&self) -> usize {
             self.0.opens.load(Ordering::SeqCst)
         }
 
-        fn is_open(&self) -> bool {
+        pub(crate) fn is_open(&self) -> bool {
             self.0.sink.lock().is_some()
         }
 
         /// Delivers `count` frames starting at frame index `first`; false when no stream is open.
-        fn push(
+        pub(crate) fn push(
             &self,
             first: usize,
             count: usize,
             signal: fn(usize) -> [f32; MIC_FRAME_SAMPLES],
         ) -> bool {
             let mut sink = self.0.sink.lock();
-            let Some(sink) = sink.as_mut() else {
+            let Some((_, sink)) = sink.as_mut() else {
                 return false;
             };
             for index in first..first + count {
@@ -808,8 +897,8 @@ mod tests {
             true
         }
 
-        fn unplug(&self) {
-            let events = self.0.events.lock().clone().expect("stream open");
+        pub(crate) fn unplug(&self) {
+            let (_, events) = self.0.events.lock().clone().expect("stream open");
             events
                 .send(AudioInputEvent::Disconnected("device removed".to_owned()))
                 .unwrap();
@@ -817,7 +906,7 @@ mod tests {
     }
 
     /// A talker: 140 Hz voice with harmonics at -20 dBFS, four syllables a second.
-    fn speech(frame: usize) -> [f32; MIC_FRAME_SAMPLES] {
+    pub(crate) fn speech(frame: usize) -> [f32; MIC_FRAME_SAMPLES] {
         std::array::from_fn(|i| {
             let t = (frame * MIC_FRAME_SAMPLES + i) as f32 / 48_000.0;
             let syllable = (std::f32::consts::TAU * 2.0 * t).sin().abs();
@@ -836,7 +925,7 @@ mod tests {
         })
     }
 
-    fn uplink(peer_supported: bool) -> (RdMicUplink, Arc<LoopbackHost>, FakeMic) {
+    pub(crate) fn uplink(peer_supported: bool) -> (RdMicUplink, Arc<LoopbackHost>, FakeMic) {
         let host = LoopbackHost::new();
         let mic = FakeMic::default();
         let uplink = RdMicUplink::new(
@@ -849,7 +938,7 @@ mod tests {
         (uplink, host, mic)
     }
 
-    fn granted(sink: MicSinkState) -> MicStatus {
+    pub(crate) fn granted(sink: MicSinkState) -> MicStatus {
         MicStatus {
             granted: true,
             sink,
@@ -861,8 +950,8 @@ mod tests {
     fn running() -> (RdMicUplink, Arc<LoopbackHost>, FakeMic, Instant) {
         let (mut uplink, host, mic) = uplink(true);
         let now = Instant::now();
-        uplink.set_enabled(true);
         uplink.on_status(granted(MicSinkState::Ready));
+        uplink.set_enabled(true);
         uplink.settle(now);
         assert!(mic.is_open());
         (uplink, host, mic, now)
@@ -873,7 +962,12 @@ mod tests {
         let (mut uplink, host, mic) = uplink(true);
         let now = Instant::now();
         uplink.set_enabled(true);
-        assert_eq!(host.states(), vec![true]);
+        assert!(
+            !uplink.enabled(),
+            "the switch cannot be turned on before the grant"
+        );
+        uplink.flush_states();
+        assert!(host.states().is_empty());
         assert_eq!(uplink.state().reason, Some(MicUnavailable::NotGranted));
         uplink.on_status(MicStatus {
             granted: false,
@@ -888,6 +982,13 @@ mod tests {
 
         uplink.on_status(granted(MicSinkState::Ready));
         uplink.settle(now);
+        assert_eq!(mic.opens(), 0, "a late grant never turns the microphone on");
+        assert!(!uplink.enabled());
+
+        uplink.set_enabled(true);
+        uplink.settle(now);
+        uplink.flush_states();
+        assert_eq!(host.states(), vec![true]);
         assert_eq!(mic.opens(), 1);
         assert!(uplink.state().available);
         assert!(mic.push(0, 100, speech));
@@ -948,6 +1049,7 @@ mod tests {
         let sent = host.frames().len();
         assert!(sent > 0);
         uplink.set_enabled(false);
+        uplink.flush_states();
         assert_eq!(host.states(), vec![true, false]);
         // The stream may still be closing; its frames are already held back.
         mic.push(20, 20, speech);
@@ -973,8 +1075,8 @@ mod tests {
         let closed = mic.watch_close();
         let mut uplink = Some(uplink);
         let live = uplink.as_mut().unwrap();
-        live.set_enabled(true);
         live.on_status(granted(MicSinkState::Ready));
+        live.set_enabled(true);
         started
             .recv_timeout(Duration::from_secs(10))
             .expect("the open started the stream");
@@ -1159,6 +1261,7 @@ mod tests {
         let now = Instant::now();
         uplink.set_enabled(true);
         uplink.poll(now);
+        uplink.flush_states();
         assert!(host.states().is_empty(), "an old host never hears MicState");
         assert_eq!(mic.opens(), 0);
         let state = uplink.state();
@@ -1211,12 +1314,29 @@ mod tests {
     }
 
     #[test]
+    fn remote_desktop_mic_keeps_an_unplug_that_arrives_while_the_device_opens() {
+        let (mut uplink, _host, mic) = uplink(true);
+        let now = Instant::now();
+        uplink.on_status(granted(MicSinkState::Ready));
+        let (started, release) = mic.hold_next_open();
+        uplink.set_enabled(true);
+        started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stream started");
+        mic.unplug();
+        release.send(()).expect("the open waits for its release");
+        uplink.settle(now);
+        uplink.poll(now);
+        assert_eq!(uplink.state().reason, Some(MicUnavailable::DeviceError));
+    }
+
+    #[test]
     fn remote_desktop_mic_permission_denied_waits_for_the_viewer() {
         let (mut uplink, _host, mic) = uplink(true);
         mic.0.deny_permission.store(true, Ordering::SeqCst);
         let now = Instant::now();
-        uplink.set_enabled(true);
         uplink.on_status(granted(MicSinkState::Ready));
+        uplink.set_enabled(true);
         uplink.settle(now);
         assert_eq!(
             uplink.state().reason,
@@ -1229,8 +1349,17 @@ mod tests {
             "a refused permission is not retried on its own"
         );
 
+        assert!(
+            !uplink.enabled(),
+            "a refused permission turns the switch off"
+        );
         mic.0.deny_permission.store(false, Ordering::SeqCst);
-        uplink.set_enabled(false);
+        uplink.poll(now + DEVICE_RETRY * 20);
+        assert_eq!(
+            mic.opens(),
+            1,
+            "a later permission grant starts nothing by itself"
+        );
         uplink.set_enabled(true);
         uplink.settle(now);
         assert_eq!(mic.opens(), 2);
@@ -1249,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_desktop_mic_reports_latency_and_reasserts_after_a_reconnect() {
+    fn remote_desktop_mic_reports_latency_and_stays_off_after_a_reconnect() {
         let (mut uplink, host, mic, now) = running();
         uplink.on_stats(Some(35_000));
         assert_eq!(uplink.state().latency_ms, Some(35.0));
@@ -1257,16 +1386,102 @@ mod tests {
         uplink.reset_link(false);
         uplink.settle(now);
         assert!(!mic.is_open(), "no capture while the link is down");
+        assert!(!uplink.enabled());
         assert_eq!(uplink.state().reason, Some(MicUnavailable::PeerUnsupported));
         assert_eq!(uplink.state().latency_ms, None);
         uplink.reset_link(true);
         assert_eq!(uplink.state().reason, Some(MicUnavailable::NotGranted));
-        assert!(!mic.is_open(), "no capture until the host grants it again");
-        assert_eq!(host.states(), vec![true, true]);
 
         uplink.on_status(granted(MicSinkState::Ready));
         uplink.settle(now);
-        assert_eq!(mic.opens(), 2);
-        assert!(mic.is_open());
+        assert_eq!(
+            mic.opens(),
+            1,
+            "a reconnect never turns the microphone back on"
+        );
+        uplink.flush_states();
+        assert_eq!(host.states(), vec![true]);
+    }
+
+    /// A link whose first state send stalls until released.
+    struct StallingHost {
+        epoch: Instant,
+        entered: SyncSender<()>,
+        release: Mutex<Receiver<()>>,
+        states: Mutex<Vec<bool>>,
+    }
+
+    impl MicTransport for StallingHost {
+        fn send_mic_frame(&self, _frame: &MicFrame) -> Result<(), SessionError> {
+            Ok(())
+        }
+
+        fn send_mic_state(&self, enabled: bool) -> Result<(), SessionError> {
+            let first = {
+                let mut states = self.states.lock();
+                states.push(enabled);
+                states.len() == 1
+            };
+            if first {
+                self.entered.send(()).expect("the test waits for the send");
+                // Returns when the test drops the sender.
+                let _ = self.release.lock().recv();
+            }
+            Ok(())
+        }
+
+        fn clock_epoch(&self) -> Result<Instant, SessionError> {
+            Ok(self.epoch)
+        }
+    }
+
+    #[test]
+    fn remote_desktop_mic_states_queued_before_a_reconnect_are_not_sent_after_it() {
+        let (entered, sending) = mpsc::sync_channel(1);
+        let (release, stalled) = mpsc::sync_channel(1);
+        let host = Arc::new(StallingHost {
+            epoch: Instant::now(),
+            entered,
+            release: Mutex::new(stalled),
+            states: Mutex::new(Vec::new()),
+        });
+        let mut uplink = RdMicUplink::new(
+            Arc::clone(&host) as Arc<dyn MicTransport>,
+            Arc::new(FakeMic::default()),
+            AudioQueue::default(),
+            true,
+        )
+        .unwrap();
+        uplink.on_status(granted(MicSinkState::Ready));
+        uplink.set_enabled(true);
+        sending
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first state is being sent");
+        uplink.set_enabled(false);
+        uplink.set_enabled(true);
+
+        uplink.reset_link(false);
+        uplink.reset_link(true);
+        drop(release);
+        uplink.flush_states();
+
+        assert_eq!(*host.states.lock(), [true]);
+    }
+
+    #[test]
+    fn remote_desktop_mic_revoke_turns_the_switch_off_for_good() {
+        let (mut uplink, host, mic, now) = running();
+        uplink.on_status(MicStatus {
+            granted: false,
+            sink: MicSinkState::Ready,
+            active_guests: 0,
+        });
+        uplink.settle(now);
+        uplink.on_status(granted(MicSinkState::Ready));
+        uplink.settle(now);
+        assert!(!uplink.enabled());
+        assert_eq!(mic.opens(), 1);
+        uplink.flush_states();
+        assert_eq!(host.states(), vec![true, false]);
     }
 }
