@@ -546,3 +546,38 @@ test("batch worktree setup builds ui and FFmpeg in the worktree and reports fail
   expect(failed.exitCode).toBe(13);
   expect(failed.stderr.toString()).toContain("setup failed (exit 13)");
 });
+
+test("every failing batch setup step stops the setup with 13", () => {
+  const f = setupBatchGitFixture("setup-steps");
+  const bin = join(f.root, "setup-bin");
+  const wt = join(f.root, "setup-wt");
+  const clone = join(f.root, "setup-clone");
+  const calls = join(f.root, "steps.calls");
+  const pin = "src-tauri/resources/ffmpeg/pin.json";
+  for (const d of [bin, join(wt, "scripts"), join(wt, "ui"), join(wt, "src-tauri/resources/ffmpeg"), join(clone, "src-tauri/resources/ffmpeg/sdk")]) {
+    mkdirSync(d, { recursive: true });
+  }
+  for (const file of ["src-tauri/Cargo.toml", "scripts/fetch-ffmpeg.mjs", "ui/package.json", pin]) writeFileSync(join(wt, file), "");
+  writeFileSync(join(clone, pin), "");
+  writeFileSync(join(wt, ".gitmodules"), "path = src-tauri/vendor/ghostty\n");
+  for (const tool of ["git", "cp", "bun"]) {
+    writeFileSync(join(bin, tool), `#!/bin/sh\necho "${tool} $*" >>"$STEPS"\ncase "${tool} $*" in "$FAIL_STEP"*) exit 1;; esac\n`);
+    chmodSync(join(bin, tool), 0o755);
+  }
+  const steps = [
+    "git submodule update",
+    "cp -R",
+    "bun scripts/fetch-ffmpeg.mjs",
+    "bun install --frozen-lockfile",
+    "bun install --cwd ui",
+    "bun run --cwd ui build",
+  ];
+  for (const [index, step] of steps.entries()) {
+    writeFileSync(calls, "");
+    const r = Bun.spawnSync(["sh", "-c", `. '${join(SCRIPTS, "lib", "batch-setup.sh")}' && fx_batch_setup '${clone}' '${wt}'`], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, STEPS: calls, FAIL_STEP: step },
+    });
+    expect([step, r.exitCode]).toEqual([step, 13]);
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(index + 1);
+  }
+});
