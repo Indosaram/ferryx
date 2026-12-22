@@ -6,8 +6,8 @@
 //! ([`agent_control_service::http_machine_peer_async`]): an enrolled machine of this account is
 //! served with the agent-control switch off unless the owner excluded it; any other device
 //! follows the switch. A view-only device may read but not send or create. A daemon on standby
-//! answers `SUPERVISOR_STANDBY` naming its holder. Memory converges over
-//! `supervisor/peer/memory-sync` and the outbox is each machine's own, so neither is served here.
+//! answers `SUPERVISOR_STANDBY` naming its holder. Memory ops are served for the hosted bot
+//! (D18); the outbox is each machine's own, so it is not served here.
 //!
 //! End-to-end transport is enforced on both sides: the standby's paired client sends
 //! `Operation::SupervisorPeerChat` only over the attach channel (`e2e_only`), and the relay

@@ -295,11 +295,11 @@ async fn peer_chat_accepts_memory_ops_for_hosted_bot_and_refuses_foreign_bot_409
     let (status, _, stored) = gateway
         .post(
             &token,
-            r#"{"op":"putMemory","supervisorId":"work","input":{"scope":"global","content":"remember this"}}"#,
+            r#"{"op":"putMemory","supervisorId":"work","input":{"scope":"all_projects","content":"remember this"}}"#,
         )
         .await;
     assert_eq!(status, 200, "{stored}");
-    let memory_id = stored["memory"]["id"].as_str().unwrap().to_owned();
+    let memory_id = stored["memory"]["memoryId"].as_str().unwrap().to_owned();
     let (status, _, forgotten) = gateway
         .post(
             &token,

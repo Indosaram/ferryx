@@ -657,12 +657,7 @@ async fn foreign_bot_and_unhosted_chat_are_refused_and_never_queued_in_outbox() 
         Some(root.path().join("auth")),
     );
     let gateway = Arc::clone(server.remote_state());
-    let send = op(json!({
-        "op": "sendTurn",
-        "threadId": "thr-1",
-        "requestId": "req-foreign-1",
-        "prompt": "hello foreign bot"
-    }));
+    let send = send_turn("thr-1", Some("req-foreign-1"));
     let work_outbox = crate::hub_runtime::chat_outbox::daemon_outbox_for(&work).unwrap();
     let default_bot = ferryx_hub::supervisor_home::SupervisorId::default();
     let default_outbox = crate::hub_runtime::chat_outbox::daemon_outbox_for(&default_bot).unwrap();
