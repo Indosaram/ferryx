@@ -5568,7 +5568,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     const sheet = await screen.findByTestId("model-reasoning-sheet");
     expect(sheet).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("harness-tab-codex"));
-    fireEvent.click(within(sheet).getByText("Codex default"));
+    fireEvent.click(within(sheet).getByRole("button", { name: "Codex default" }));
 
     expect(localStorage.getItem("ferryx.mobile.preferredHarness.v1")).toBe("codex");
     expect(harness.calls.filter((c) => c.url.includes("/api/v1/sessions") && c.method === "POST")).toHaveLength(0);
