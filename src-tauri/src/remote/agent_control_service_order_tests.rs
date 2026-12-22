@@ -6,9 +6,6 @@ use std::sync::atomic::Ordering;
 struct GatedPane {
     screen: parking_lot::Mutex<(u64, Vec<u8>)>,
     gate_next_list: std::sync::atomic::AtomicBool,
-    /// An incomplete history detects the agent but holds no answerable prompt, so the only
-    /// `list_sessions` after the screen read is the transcript read's.
-    history_incomplete: bool,
     attached: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Semaphore,
     release: tokio::sync::Semaphore,
@@ -61,7 +58,6 @@ impl crate::remote::backend::RemoteSessionBackend for GatedPane {
     ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::SessionAttachment, String>>
     {
         let (sequence, screen) = self.screen.lock().clone();
-        let history_incomplete = self.history_incomplete;
         self.attached.store(true, Ordering::SeqCst);
         Box::pin(async move {
             let (sender, receiver) = tokio::sync::broadcast::channel(1);
@@ -78,7 +74,7 @@ impl crate::remote::backend::RemoteSessionBackend for GatedPane {
                         bytes: screen,
                     }],
                     gap: None,
-                    history_incomplete,
+                    history_incomplete: false,
                 },
                 receiver,
             })
@@ -120,7 +116,6 @@ async fn a_stalled_older_read_never_takes_a_newer_stamp() {
                 .to_vec(),
         )),
         gate_next_list: std::sync::atomic::AtomicBool::new(true),
-        history_incomplete: false,
         attached: std::sync::atomic::AtomicBool::new(false),
         entered: tokio::sync::Semaphore::new(0),
         release: tokio::sync::Semaphore::new(0),
@@ -175,14 +170,15 @@ async fn a_stalled_older_read_never_takes_a_newer_stamp() {
 
 #[tokio::test]
 async fn a_parked_transcript_read_does_not_block_another_observe_of_the_session() {
+    // An agent without a reference prompt family skips the pending transcript read inside
+    // the lock, so only `last_assistant_line` calls `list_sessions` outside it.
     let pane = Arc::new(GatedPane {
         screen: parking_lot::Mutex::new((
             1,
-            b"\x1b]0;OmO - orca-lite\x07> refactor\r\n\r\n  Thinking...\r\n  esc to interrupt"
+            b"Welcome to Factory CLI\r\nPlease login with your Factory account to continue."
                 .to_vec(),
         )),
         gate_next_list: std::sync::atomic::AtomicBool::new(true),
-        history_incomplete: true,
         attached: std::sync::atomic::AtomicBool::new(false),
         entered: tokio::sync::Semaphore::new(0),
         release: tokio::sync::Semaphore::new(0),
