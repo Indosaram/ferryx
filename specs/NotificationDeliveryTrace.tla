@@ -103,8 +103,8 @@ FrameC(c, w, p, g, sup) ==
         isEdge == g \in Attention /\ prev # g
         fires == isEdge /\ ~sup
         bellSup == c.lastBell >= 0 /\ now - c.lastBell < BellAgentSuppressionMs
-        gate == fires /\ ~focused[w] /\ ~bellSup /\ Gate(w, p)
-        immediate == gate /\ g = "needsYou"
+        gate == fires /\ ~focused[w] /\ ~bellSup
+        immediate == gate /\ g = "needsYou" /\ Gate(w, p)
         t == IF g # "unread" THEN -1
              ELSE IF fires THEN (IF gate THEN now + DoneSettleMs ELSE -1)
              ELSE c.timerAt
@@ -129,11 +129,12 @@ BellC(c, w, p) ==
                  !.pSound = gate,
                  !.pDisp = IF gate THEN "bell" ELSE ""]
 
-\* The settle timer fires while the fake clock moves to newNow; notify() re-checks focus.
-FireC(c, w, newNow) ==
+\* The settle timer fires while the fake clock moves to newNow; notify() re-checks focus and
+\* leadership.
+FireC(c, w, p, newNow) ==
     IF c.timerAt >= 0 /\ c.timerAt <= newNow
-    THEN [c EXCEPT !.timerAt = -1, !.pSound = ~focused[w],
-                   !.pDisp = IF ~focused[w] THEN "agent" ELSE ""]
+    THEN LET due == ~focused[w] /\ Gate(w, p) IN
+         [c EXCEPT !.timerAt = -1, !.pSound = due, !.pDisp = IF due THEN "agent" ELSE ""]
     ELSE c
 
 RustUnchanged == UNCHANGED <<rNext, rOps, lastSub, lastWd, visible>>
@@ -146,7 +147,7 @@ ApplyEvent(e) ==
             /\ AllQuiet
             /\ e.now >= now
             /\ now' = e.now
-            /\ cs' = [w \in Windows |-> [p \in Panes |-> FireC(cs[w][p], w, e.now)]]
+            /\ cs' = [w \in Windows |-> [p \in Panes |-> FireC(cs[w][p], w, p, e.now)]]
             /\ UNCHANGED focused
             /\ RustUnchanged
        [] e.event = "focus" ->

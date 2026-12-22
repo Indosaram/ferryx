@@ -453,8 +453,13 @@ export class NotificationCoordinator {
   handleAgentStateChange(params: AgentStateChangeEventParams): NotificationDecision {
     const key = this.sessionKey(params);
     const next = params.nextState || params.newState || '';
+    // A grouped frame cancels a pending completion when the daemon moved the session out of
+    // `unread`, or when this window's own edge says the agent is working again: the daemon's
+    // `working` group can trail that edge by more than the settle window, and a "done" banner for
+    // an agent that already resumed is stale. Other local words (`idle`) are re-reports of the
+    // same turn, and cancelling on them would lose a completion the daemon never repeats.
     const shouldCancelCompletion = params.group !== undefined
-      ? params.group !== 'unread'
+      ? params.group !== 'unread' || next === 'working'
       : next !== 'done';
     if (shouldCancelCompletion) {
       this.cancelCompletion(key);
@@ -543,7 +548,9 @@ export class NotificationCoordinator {
         }
       }
 
-      if (!bellSuppressed && settings.enabled && settings.agentTaskComplete && this.isLeader(params)) {
+      if (!bellSuppressed && settings.enabled && settings.agentTaskComplete) {
+        // Every window arms; leadership is asked only when the notification is due, so it follows
+        // a window that takes over while the completion settles.
         const notify = () => {
           if (this.isFocused() || !this.isLeader(params)) return;
           Promise.resolve(

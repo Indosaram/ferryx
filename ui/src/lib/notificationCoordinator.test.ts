@@ -1106,12 +1106,35 @@ describe("banner withdrawal on leaving attention", () => {
     instance.dispose();
   });
 
-  it("skips the banner when leadership moves to another window mid-settle", async () => {
-    let leader = true;
-    const { instance } = coordinator({
-      completionSettleMs: undefined,
-      isNotificationLeader: () => leader,
+  it("notifies once, from the new leader, when leadership moves mid-settle", async () => {
+    let leader = "a";
+    const windows = ["a", "b"].map((label) =>
+      coordinator({ completionSettleMs: undefined, isNotificationLeader: () => leader === label }).instance,
+    );
+    const dispatchedBy: string[] = [];
+    dispatchMock.mockImplementation(async () => {
+      dispatchedBy.push(leader);
+      return { submitted: true };
     });
+    for (const instance of windows) {
+      instance.handleAgentStateChange({
+        ...attention({ previousGroup: "working", group: "unread" }),
+        previousState: "working",
+        nextState: "done",
+      });
+    }
+
+    await vi.advanceTimersByTimeAsync(500);
+    leader = "b";
+    await vi.advanceTimersByTimeAsync(1500);
+
+    expect(dispatchedBy).toEqual(["b"]);
+    expect(soundMock).toHaveBeenCalledTimes(1);
+    for (const instance of windows) instance.dispose();
+  });
+
+  it("cancels the pending completion on a local working edge the daemon has not judged yet", async () => {
+    const { instance } = coordinator({ completionSettleMs: undefined });
     instance.handleAgentStateChange({
       ...attention({ previousGroup: "working", group: "unread" }),
       previousState: "working",
@@ -1119,8 +1142,12 @@ describe("banner withdrawal on leaving attention", () => {
     });
 
     await vi.advanceTimersByTimeAsync(500);
-    leader = false;
-    await vi.advanceTimersByTimeAsync(1500);
+    instance.handleAgentStateChange({
+      ...attention({ previousGroup: "unread", group: "unread" }),
+      previousState: "done",
+      nextState: "working",
+    });
+    await vi.advanceTimersByTimeAsync(5000);
 
     expect(dispatchMock).not.toHaveBeenCalled();
     expect(soundMock).not.toHaveBeenCalled();

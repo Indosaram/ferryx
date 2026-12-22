@@ -117,7 +117,7 @@ import {
   publishWindowAttentionItems,
   publishWindowSessions,
   readPeerWindowAttentionItems,
-  shouldThisWindowOwnBadge,
+  shouldThisWindowLeadAppState,
   subscribePeerWindowAttentionItems,
   subscribeWindowStateChanges,
 } from "./lib/notificationLeader";
@@ -1727,9 +1727,9 @@ function WorkspaceApp({
   // Bumps when another Ferryx window's focus or badge contribution changes (multi-window).
   const [windowStateVersion, bumpWindowStateVersion] = useState(0);
   useEffect(() => subscribeWindowStateChanges(() => bumpWindowStateVersion((version) => version + 1)), []);
-  /** The focused Ferryx window, else the primary window: owns app-global badge and remote selection. */
+  /** The focused Ferryx window, else the primary window: owns app-global remote selection. */
   const isAppStateLeader = useCallback(
-    () => shouldThisWindowOwnBadge(isPrimary, getNativeWindowFocused() ?? isWindowForegroundFocused()),
+    () => shouldThisWindowLeadAppState(isPrimary, getNativeWindowFocused() ?? isWindowForegroundFocused()),
     [isPrimary],
   );
   const activeRemoteHost = useSyncExternalStore(
