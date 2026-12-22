@@ -36,6 +36,7 @@ fn in_child(name: &str) -> bool {
         .env("SLACK_APP_TOKEN", APP)
         .env("SLACK_BOT_TOKEN", BOT)
         .env("DISCORD_BOT_TOKEN", DISCORD)
+        .env("FERRYX_HUB_DISCORD", "1")
         .env(WIRING_CHILD, "1")
         .output()
         .expect("run the wiring scenario");
