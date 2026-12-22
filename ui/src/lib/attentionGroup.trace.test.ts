@@ -237,7 +237,8 @@ function runScenario(): Record<string, unknown>[] {
       sumWaiting: summary.waitingCount,
       sumDone: summary.doneCount,
     };
-    expect(shown, `step ${index + 1}`).toBe(step.shown);
+    // Soft: one wrong step must not hide the verdict on the later ones.
+    expect.soft(shown, `step ${index + 1}`).toBe(step.shown);
     expect(heldStamp, `step ${index + 1} held stamp`).toBeGreaterThanOrEqual(held);
     held = heldStamp;
     return line;
@@ -292,6 +293,25 @@ describe("attention group trace", () => {
     }
   });
 
+  // The paired rules of the scenario, each from a fresh store so each can fail on its own.
+  it.each<[string, Frame, TerminalActivity | undefined, AttentionGroup]>([
+    [
+      "a paired host's read of an older episode never hides the pane's new question",
+      { axes: axes("none", "stopped", "none", "read"), episode: 2, stamp: at(35), lastSeenAtMs: at(635) },
+      local("waiting", { seen: false, episodeAtMs: at(35) }), "needsYou",
+    ],
+    [
+      "a completion the supervisor handles never pings a pane that has not looked",
+      { axes: axes("none", "stopped", "reported", "unread", "supervisor"), episode: 4, stamp: at(36), completedAtMs: at(36) },
+      local("done", { seen: false, episodeAtMs: at(36) }), "seen",
+    ],
+  ])("%s", (_name, frame, pane, expected) => {
+    const session = fleetSession("laptop", frame);
+    applySessionStatusEvent({ type: "panel.session", sessionRef: session.sessionRef, session } as never);
+    const merged = withAttention(pane, attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND]);
+    expect(merged ? groupOf(merged) : "seen").toBe(expected);
+  });
+
   it("drops an older panel frame and takes the held stamp announced again", () => {
     const frame = { stamp: at(5), axes: axes("none", "working", "none", "unread"), episode: 2 };
     const put = (snapshot: ReturnType<typeof emptyPanelSnapshot>, session: FleetSession) =>
@@ -316,6 +336,7 @@ describe("attention group trace", () => {
     expect(attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND]?.group).toBe("needsYou");
   });
 
+  // Coverage, not a regression test: the code before equal stamps were taken kept the loaded row too.
   it("keeps the loaded row over a held one of the same stamp", async () => {
     const frame = { stamp: at(5), axes: axes("none", "working", "none", "unread"), episode: 2 };
     const ref = `laptop:${BACKEND}`;

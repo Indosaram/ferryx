@@ -19,6 +19,8 @@
  *   ui/src/lib/activity.ts summarizeActivities -> SumOf
  *
  * Abstractions:
+ *   - A pane keeps the start of its last attention episode through later work, as
+ *     workspaceStore keeps `episodeAtMs`: `sinceEp` is set on entering waiting or done only.
  *   - Time is an episode counter. `lastSeenEp` is the episode current when the daemon last
  *     recorded a read; a local attention entry's `sinceEp` the episode current when it began
  *     (`episodeAtMs`). A read covers the entry when lastSeenEp >= sinceEp.
@@ -185,10 +187,9 @@ SetLocal(state, seens) ==
     IF env.pane
     THEN \E pair \in ({"screen"} \X {"no"}) \cup ({"agent"} \X seens) :
             local' = [present |-> TRUE, source |-> pair[1], state |-> state, seen |-> pair[2], ep |-> 0,
-                      sinceEp |-> IF state \in {"waiting", "done"}
-                                  THEN (IF local.present /\ local.state = state THEN local.sinceEp
-                                        ELSE truth'.ep)
-                                  ELSE 0]
+                      sinceEp |-> IF state \in {"waiting", "done"} /\ ~(local.present /\ local.state = state)
+                                  THEN truth'.ep
+                                  ELSE IF local.present THEN local.sinceEp ELSE 0]
     ELSE UNCHANGED local
 
 LiveLease == IF env.host = "paired" THEN "none" ELSE "live"
@@ -355,6 +356,21 @@ UnreadDemandNeedsYou ==
 \* Opening a pane whose frame is of an older episode records no read of the current one.
 OldReadNeverMarksCurrent ==
     [][(UserReadsHere /\ snap.ep # truth.ep) => truth'.read = truth.read]_vars
+
+\* A lease that runs out ends a claim, not a completion: a pane that shows evidence of its own and
+\* has not looked keeps the unseen completion unread.
+ExpiredLeaseKeepsUnseenCompletion ==
+    (/\ snap.present /\ snap.lease = "expired" /\ snap.group \in {"working", "needsYou"}
+     /\ snap.compl = "unseen" /\ snap.ownership = "owner" /\ snap.ep \notin acked
+     /\ local.present /\ (local.source = "screen" \/ local.seen # "undef") /\ local.seen # "yes"
+     /\ ~LiveLocal(local) /\ ~MatchedRead(Derived, local, Covers))
+        => Shown = "unread"
+
+\* A pane with no evidence of its own follows a read the row records, even over an old completion.
+NoEvidenceFollowsRead ==
+    (/\ snap.present /\ Derived.group = "seen" /\ Derived.read
+     /\ ~(local.present /\ (local.source = "screen" \/ local.seen # "undef")))
+        => Shown = "seen"
 
 \* An expired lease alone never draws working; only fresh local working evidence can.
 ExpiredLeaseNotWorking ==

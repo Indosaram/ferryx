@@ -6,6 +6,9 @@ use std::sync::atomic::Ordering;
 struct GatedPane {
     screen: parking_lot::Mutex<(u64, Vec<u8>)>,
     gate_next_list: std::sync::atomic::AtomicBool,
+    /// An incomplete history detects the agent but holds no answerable prompt, so the only
+    /// `list_sessions` after the screen read is the transcript read's.
+    history_incomplete: bool,
     attached: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Semaphore,
     release: tokio::sync::Semaphore,
@@ -58,6 +61,7 @@ impl crate::remote::backend::RemoteSessionBackend for GatedPane {
     ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::SessionAttachment, String>>
     {
         let (sequence, screen) = self.screen.lock().clone();
+        let history_incomplete = self.history_incomplete;
         self.attached.store(true, Ordering::SeqCst);
         Box::pin(async move {
             let (sender, receiver) = tokio::sync::broadcast::channel(1);
@@ -74,7 +78,7 @@ impl crate::remote::backend::RemoteSessionBackend for GatedPane {
                         bytes: screen,
                     }],
                     gap: None,
-                    history_incomplete: false,
+                    history_incomplete,
                 },
                 receiver,
             })
@@ -116,6 +120,7 @@ async fn a_stalled_older_read_never_takes_a_newer_stamp() {
                 .to_vec(),
         )),
         gate_next_list: std::sync::atomic::AtomicBool::new(true),
+        history_incomplete: false,
         attached: std::sync::atomic::AtomicBool::new(false),
         entered: tokio::sync::Semaphore::new(0),
         release: tokio::sync::Semaphore::new(0),
@@ -166,4 +171,62 @@ async fn a_stalled_older_read_never_takes_a_newer_stamp() {
         older["observedAt"].as_i64() < newer["observedAt"].as_i64(),
         "older {older} newer {newer}"
     );
+}
+
+#[tokio::test]
+async fn a_parked_transcript_read_does_not_block_another_observe_of_the_session() {
+    let pane = Arc::new(GatedPane {
+        screen: parking_lot::Mutex::new((
+            1,
+            b"\x1b]0;OmO - orca-lite\x07> refactor\r\n\r\n  Thinking...\r\n  esc to interrupt"
+                .to_vec(),
+        )),
+        gate_next_list: std::sync::atomic::AtomicBool::new(true),
+        history_incomplete: true,
+        attached: std::sync::atomic::AtomicBool::new(false),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let state = Arc::new(RemoteGatewayState::new_with_backend(
+        pane.clone(),
+        crate::worktree::WorkspaceRegistry::new(),
+    ));
+    let home = tempfile::tempdir().expect("home");
+    *state.agent_history_home.write() = Some(home.path().to_path_buf());
+    let wait = std::time::Duration::from_secs(20);
+    let parked = {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { observe_with_line(&state, "target").await.map(|o| o.entry) })
+    };
+    tokio::time::timeout(wait, pane.entered.acquire())
+        .await
+        .expect("the read is parked in its transcript read")
+        .expect("open")
+        .forget();
+    // Both the mutation paths' observe and a second list read go past it.
+    let mutation = tokio::time::timeout(wait, observe(&state, "target"))
+        .await
+        .expect("observe is not blocked")
+        .expect("observe");
+    let listed = tokio::time::timeout(wait, observe_with_line(&state, "target"))
+        .await
+        .expect("a second read is not blocked")
+        .expect("observe");
+    assert!(!parked.is_finished(), "the first read is still parked");
+    pane.release.add_permits(1);
+    let parked = parked.await.expect("join").expect("observe");
+    assert!(parked["observedAt"].as_i64() < mutation.entry["observedAt"].as_i64());
+    assert!(parked["observedAt"].as_i64() < listed.entry["observedAt"].as_i64());
+}
+
+#[test]
+fn a_slow_older_line_read_never_replaces_a_newer_line() {
+    let bus = crate::agent_control::events::AgentEventBus::new(8);
+    let older = bus.begin_line_read();
+    let newer = bus.begin_line_read();
+    bus.finish_line_read("s", newer, Some("new".to_string()));
+    bus.finish_line_read("s", older, Some("old".to_string()));
+    assert_eq!(bus.last_line("s").as_deref(), Some("new"));
+    bus.remove_session("s");
+    assert_eq!(bus.last_line("s"), None);
 }
