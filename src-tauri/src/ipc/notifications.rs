@@ -1262,7 +1262,9 @@ mod tests {
         trace.writes(&[("main", 9, 3)], &[0]).await;
 
         // When: its webview reloads and the new page numbers from 1
-        assert!(note_badge_window_event(&trace.order, "main", BadgeWindowEvent::Reloaded).is_none());
+        assert!(
+            note_badge_window_event(&trace.order, "main", BadgeWindowEvent::Reloaded).is_none()
+        );
         trace.writes(&[("main", 1, 5)], &[0]).await;
 
         // Then: the write is shown, not dropped as stale

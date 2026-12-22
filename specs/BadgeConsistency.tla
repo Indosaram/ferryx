@@ -68,12 +68,11 @@ Waits(s) == group[s] = "needsYou" \/ (decision[s] /\ group[s] # "working")
 Counted(s) == ~closed[s] /\ (group[s] = "unread" \/ (Waits(s) /\ ~stale[s]))
 Expected == Cardinality({s \in Sessions : Counted(s)})
 
+Leader(f) == IF f = NoWindow THEN Primary ELSE f
 TargetOf(l, f) ==
     IF l[Leader(f)].seq > 0 THEN l[Leader(f)].count
     ELSE IF l[Primary].seq > 0 THEN l[Primary].count
     ELSE wanted
-
-Leader(f) == IF f = NoWindow THEN Primary ELSE f
 
 Quiescent ==
     /\ ~dirty[Leader(focused)]
