@@ -11584,7 +11584,7 @@ mod tests {
 
     #[test]
     fn scripted_loopback_pairs_arms_ciphers_and_receives_ten_timestamped_frames() {
-        scripted_loopback(false);
+        scripted_loopback(false, true);
     }
 
     /// A host that cannot create its input injector (no uinput access and no X server) used
@@ -11592,10 +11592,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_host_without_input_injection_streams_view_only() {
-        scripted_loopback(true);
+        scripted_loopback(true, true);
     }
 
-    fn scripted_loopback(refuse_input: bool) {
+    /// An older viewer does not know the notice, so it must only get the withdrawn permissions.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_viewer_without_input_status_is_never_sent_the_notice() {
+        scripted_loopback(true, false);
+    }
+
+    fn scripted_loopback(refuse_input: bool, input_status: bool) {
+        let expect_notice = refuse_input && input_status;
         let directory = tempdir().unwrap();
         let store = PairingStore::new(directory.path().join("pairing-keys.json"));
         let (consent_tx, consent_rx) = mpsc::channel();
@@ -11637,7 +11645,11 @@ mod tests {
             version: PROTOCOL_VERSION,
             capabilities: Capabilities::AUTHENTICATED_UDP_REGISTRATION
                 | Capabilities::GUEST_PERMISSIONS
-                | Capabilities::INPUT_STATUS,
+                | if input_status {
+                    Capabilities::INPUT_STATUS
+                } else {
+                    Capabilities::empty()
+                },
             pairing_id: grant.pairing_id,
             session_salt: salt,
         };
@@ -11661,13 +11673,13 @@ mod tests {
                 },
                 _ => {}
             }
-            if acknowledged && permissions.is_some() && (unavailable || !refuse_input) {
+            if acknowledged && permissions.is_some() && (unavailable || !expect_notice) {
                 break;
             }
         }
         assert!(acknowledged);
         let permissions = permissions.expect("host announces its permissions");
-        assert_eq!(unavailable, refuse_input);
+        assert_eq!(unavailable, expect_notice);
         if refuse_input {
             assert!(!permissions.keyboard && !permissions.mouse);
             // A click on a view-only session is refused outright, not held for later.
@@ -11694,6 +11706,10 @@ mod tests {
                     }
                     match ControlMessage::decode(payload).unwrap() {
                         ControlMessage::InputAck(ack) => Some(ack),
+                        ControlMessage::InputUnavailable => {
+                            assert!(expect_notice, "an older viewer was sent the notice");
+                            None
+                        }
                         _ => None,
                     }
                 })
