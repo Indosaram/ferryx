@@ -3,7 +3,7 @@ import * as SliderPrimitive from "@radix-ui/react-slider";
 import { Activity, MousePointer2, Volume2, VolumeX } from "lucide-react";
 
 import { cn } from "../lib/cn";
-import type { RdPlayoutMode, RdScaleMode } from "../lib/remoteDesktop";
+import { rdErrorMessage, type RdPlayoutMode, type RdScaleMode } from "../lib/remoteDesktop";
 import {
   RD_AUDIO_MUTED_STORAGE_KEY,
   RD_AUDIO_VOLUME_STORAGE_KEY,
@@ -11,6 +11,8 @@ import {
   RD_SCALE_MODE_STORAGE_KEY,
   RD_STATS_OVERLAY_STORAGE_KEY,
 } from "../lib/storageKeys";
+import { toIpcError } from "../lib/tauri";
+import { RdMicButton, RdMicNotice } from "./remoteDesktop/RdMicControls";
 import { Button } from "./ui/button";
 import { SegmentedControl, type SegmentedControlOption } from "./ui/SegmentedControl";
 
@@ -288,6 +290,8 @@ export function RemoteDesktopToolbar({
     onToggleStats();
   };
 
+  const showMicError = (error: unknown) => setWarning(rdErrorMessage(toIpcError(error)));
+
   const togglePointerLock = () => {
     blurFocusedControl();
     onTogglePointerLock();
@@ -341,6 +345,13 @@ export function RemoteDesktopToolbar({
         >
           {activeAudio.muted ? <VolumeX className="size-3.5" aria-hidden="true" /> : <Volume2 className="size-3.5" aria-hidden="true" />}
         </Button>
+        <RdMicButton
+          rdSessionId={rdSessionId}
+          connected={!disabled}
+          className="hover:bg-surface-hover hover:text-foreground"
+          onError={showMicError}
+          afterClick={blurFocusedControl}
+        />
         <SliderPrimitive.Root
           className="relative flex h-5 w-20 shrink-0 touch-none select-none items-center"
           min={0}
@@ -431,6 +442,8 @@ export function RemoteDesktopToolbar({
           {formatRefreshHz(refreshHz)}
         </span>
       ) : null}
+
+      <RdMicNotice rdSessionId={rdSessionId} connected={!disabled} onError={showMicError} />
     </div>
   );
 }

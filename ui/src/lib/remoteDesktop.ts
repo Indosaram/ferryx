@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { toIpcError } from "./tauri";
@@ -992,6 +992,77 @@ export function rdListAudioDevices(): Promise<RdAudioDeviceInfo[]> {
 
 export function rdSetAudioDevice(rdSessionId: string, deviceName: string | null): Promise<void> {
   return rdInvoke<void>("cmd_rd_set_audio_device", { rdSessionId, deviceName });
+}
+
+/** Why the viewer cannot use its microphone; mirrors `MicUnavailable` in the backend. */
+export type RdMicReason =
+  | "peer_unsupported"
+  | "not_granted"
+  | "not_installed"
+  | "needs_update"
+  | "host_unsupported"
+  | "permission_denied"
+  | "device_error"
+  | "other_pane_active";
+
+export type RdMicState = {
+  rdSessionId: string;
+  available: boolean;
+  reason: RdMicReason | null;
+  enabled: boolean;
+  /** Input level in dBFS while capturing. */
+  levelDb: number | null;
+  latencyMs: number | null;
+};
+
+export const RD_MIC_STATE_EVENT = "rd-mic-state";
+
+export function rdSetMic(rdSessionId: string, enabled: boolean): Promise<void> {
+  return rdInvoke<void>("cmd_rd_set_mic", { rdSessionId, enabled });
+}
+
+export function rdListMicDevices(): Promise<RdAudioDeviceInfo[]> {
+  return rdInvoke<RdAudioDeviceInfo[]>("cmd_rd_list_mic_devices");
+}
+
+export function rdSetMicDevice(rdSessionId: string, deviceName: string | null): Promise<void> {
+  return rdInvoke<void>("cmd_rd_set_mic_device", { rdSessionId, deviceName });
+}
+
+// The level meter changes 20 times a second, so microphone state lives outside the pane's React
+// state: only the controls that show it subscribe, per session.
+const micStates = new Map<string, RdMicState>();
+const micSubscribers = new Set<() => void>();
+let micUnlisten: Promise<UnlistenFn> | null = null;
+
+function subscribeRdMic(onChange: () => void): () => void {
+  micSubscribers.add(onChange);
+  if (isTauri()) {
+    micUnlisten ??= listen<RdMicState>(RD_MIC_STATE_EVENT, ({ payload }) => {
+      micStates.set(payload.rdSessionId, payload);
+      for (const notify of micSubscribers) notify();
+    });
+  }
+  return () => {
+    micSubscribers.delete(onChange);
+    if (micSubscribers.size > 0 || !micUnlisten) return;
+    void micUnlisten.then(
+      (stop) => stop?.(),
+      () => undefined,
+    );
+    micUnlisten = null;
+  };
+}
+
+/** The backend's latest microphone state for a session, or `null` before the first one. */
+export function useRdMicState(rdSessionId: string | null): RdMicState | null {
+  return useSyncExternalStore(subscribeRdMic, () => (rdSessionId ? (micStates.get(rdSessionId) ?? null) : null));
+}
+
+export function __resetRdMicForTests(): void {
+  micStates.clear();
+  micSubscribers.clear();
+  micUnlisten = null;
 }
 
 export function rdWakeOnLan(macAddress: string, broadcastAddr?: string): Promise<void> {
