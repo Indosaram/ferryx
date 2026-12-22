@@ -759,6 +759,7 @@ jobs:
         run: |
           bun specs/tests/agent-state-mutants.mjs
           bun specs/tests/attention-group-mutants.mjs
+          bun specs/tests/badge-consistency-mutants.mjs
 
       - name: Validate positive NDJSON traces against TLA+ trace specs
         run: |
