@@ -50,6 +50,8 @@ export function panelSessionTarget(
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import { isStandbyRole } from "../../lib/supervisorModel";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
+import { agentDisplayNameForType } from "../../lib/agentTitle";
+import type { FleetSession } from "../../lib/supervisorPanel/contract";
 import type { PanelState } from "./usePhonePanel";
 
 const NO_HUB_HOST_MESSAGE = "No computer is ready to run the supervisor. Open Ferryx on the computer you want, then try again.";
@@ -94,6 +96,12 @@ export function pickSetupHost(
 /** What a supervisor host calls its own sessions (`LOCAL_FLEET_LABEL` in `hub_runtime/panel.rs`). */
 const LOCAL_HOST_LABEL = "This computer";
 
+/** The host's title, unless it is only the folder, which the row shows anyway: then the agent. */
+function hostTitle(session: FleetSession): string {
+  const folder = session.cwd.split(/[\\/]/).filter(Boolean).pop();
+  return (session.title === folder ? agentDisplayNameForType(session.agent) : undefined) ?? session.title;
+}
+
 /**
  * What the panel body shows. A pinned host shows its own state. No pinned host means no hub is
  * running anywhere reachable: the setup card (an empty snapshot with `setupRequired`), once
@@ -117,7 +125,7 @@ export function effectivePanelState(
         ...hostState.snapshot,
         sessions: hostState.snapshot.sessions.map((session) => ({
           ...session,
-          title: sessionTitles?.get(session.sessionRef.slice(session.sessionRef.indexOf(":") + 1)) ?? session.title,
+          title: sessionTitles?.get(session.sessionRef.slice(session.sessionRef.indexOf(":") + 1)) ?? hostTitle(session),
           // The host calls itself "This computer"; read on another device, that names the wrong one.
           hostLabel: hostName && session.hostLabel === LOCAL_HOST_LABEL ? hostName : session.hostLabel,
         })),

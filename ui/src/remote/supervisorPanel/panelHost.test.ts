@@ -81,6 +81,13 @@ describe("effectivePanelState", () => {
     expect(state.kind === "ready" && state.snapshot.sessions.map((session) => session.hostLabel)).toEqual(["MacBook Pro", "Studio"]);
   });
 
+  it("names an untitled agent session by its agent, not by its folder", () => {
+    const [first] = panelSnapshotFixture.sessions;
+    const snapshot = { ...panelSnapshotFixture, sessions: [{ ...first, title: "indo", cwd: "/Users/indo", agent: "antigravity" }] };
+    const state = effectivePanelState("mach-1", { kind: "ready", snapshot }, false);
+    expect(state.kind === "ready" && state.snapshot.sessions[0]?.title).toBe("Antigravity");
+  });
+
   it("names a session by its own title over the folder name the host falls back to", () => {
     const [first, second] = panelSnapshotFixture.sessions;
     const snapshot = {
