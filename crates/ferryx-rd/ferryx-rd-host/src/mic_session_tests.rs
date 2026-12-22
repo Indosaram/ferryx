@@ -283,8 +283,11 @@ fn mic_session_grant_gates_frames_and_status_follows_every_toggle() {
     assert_eq!(status.active_guests, 1);
     let frames = tone_frames(MAX_FEED_TICKS, 0.25);
     rig.feed_until_audible(&frames, |rig, frame| rig.send_tcp_frame(frame));
-    let stats = rig.next_mic_stats();
-    assert!(stats.last_frame_seq > 0);
+    // Stats are periodic, so one queued before the later frames were played can come first.
+    let stats = std::iter::repeat_with(|| rig.next_mic_stats())
+        .take(20)
+        .find(|stats| stats.last_frame_seq > 0)
+        .expect("stats for a played frame");
     assert!(stats.buffered_ms <= 120);
     assert!(stats.host_playout_us > 0);
 
