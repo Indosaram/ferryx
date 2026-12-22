@@ -81,7 +81,9 @@ export function groupOf(source: GroupSource): AttentionGroup {
   }
   if (!acknowledged && (source.failed || source.health?.type === "failed" || source.outcome === "error" || daemon?.failed || daemon?.outcome === "error")) return "needsYou";
   if (daemon) {
-    if (daemon.group === "seen" && acknowledged) return "seen";
+    // A judgment that carries its axes already weighed the completion against the read. One without
+    // them (an older daemon) is checked by the timestamps below unless the daemon recorded the read.
+    if (daemon.group === "seen" && (daemon.axes ? acknowledged : daemonAcknowledged || episodeMatchedRead)) return "seen";
     const completedAtMs = daemon.completedAtMs ?? source.completedAtMs;
     const lastSeenAtMs = daemon.lastSeenAtMs ?? source.lastSeenAtMs;
     if (completedAtMs != null) {
