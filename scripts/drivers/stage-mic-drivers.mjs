@@ -16,9 +16,12 @@
  *   Windows: <resources>/drivers/windows/{FerryxMic.inf,ferryxmic.sys,FerryxMic.cat} for the
  *            target architecture (NSIS/MSI; the MSIX build never copies it)
  *   macOS:   <resources>/drivers/macos/FerryxMic.driver
+ * On macOS the signature must also meet the requirement the app's installer enforces
+ * (remote_desktop_host_mic.sh verify).
  * No signed package means the payload stays empty (only .gitkeep), the bundle has no driver and
- * the host reports the virtual microphone as unavailable. A package that is present but fails a
- * check stops the build. Linux has no driver: the host publishes a PipeWire source instead.
+ * the host reports the virtual microphone as unavailable; a Developer ID macOS release is refused
+ * later by finalizeMacosBundle (scripts/lib/release-platforms.mjs). A package that is present but
+ * fails a check stops the build. Linux has no driver: the host publishes a PipeWire source instead.
  *
  * Usage: bun scripts/drivers/stage-mic-drivers.mjs [--target <rust triple>]
  *          [--signed-dir <dir>] [--payload-dir <dir>]
@@ -26,7 +29,7 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -34,6 +37,8 @@ export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..
 export const SIGNED_MANIFEST = "ferryxmic-signed.json";
 export const WINDOWS_DRIVER_FILES = ["FerryxMic.cat", "FerryxMic.inf", "ferryxmic.sys"];
 export const MICROSOFT_SIGNER = "CN=Microsoft Windows Hardware Compatibility Publisher";
+/** The app's installer; its `verify` mode is the signature requirement an Install must pass. */
+export const MACOS_DRIVER_INSTALLER = join(REPO_ROOT, "src-tauri/src/ipc/remote_desktop_host_mic.sh");
 const KEEP = ".gitkeep";
 
 /** The git paths whose tree a signed package is paired with. */
@@ -141,17 +146,21 @@ export const defaultVerifiers = {
     if (result.status === 3) throw new Error(`cannot check catalog membership of ${file}: ${output}`);
     if (result.status !== 0) throw new Error(`${file} is not covered by the signed catalog ${catalog}: ${output}`);
   },
-  macos(path) {
+  macos(path, run = (cmd, args) => spawnSync(cmd, args, { encoding: "utf8" })) {
     if (process.platform !== "darwin") {
       throw new Error(`the Developer ID signature of ${path} can only be checked on macOS; build macOS bundles on macOS`);
     }
-    const run = (cmd, args) => spawnSync(cmd, args, { encoding: "utf8" });
     const verify = run("codesign", ["--verify", "--strict", "--deep", path]);
     if (verify.status !== 0) throw new Error(`codesign --verify rejected ${path}: ${verify.stderr.trim()}`);
     const details = run("codesign", ["-dv", "--verbose=4", path]);
     const text = `${details.stdout}${details.stderr}`;
     if (!/^Authority=Developer ID Application: /m.test(text)) throw new Error(`${path} is not signed with a Developer ID Application identity`);
     if (!/^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime[^)]*\)/m.test(text)) throw new Error(`${path} is not signed with the hardened runtime`);
+    // The installer's own check (identifier and team), so a driver it would refuse never ships.
+    const installer = run("/bin/bash", ["-p", MACOS_DRIVER_INSTALLER, "verify", path]);
+    if (installer.status !== 0) {
+      throw new Error(`${path} does not meet the signature requirement of ${MACOS_DRIVER_INSTALLER}, so Install would fail: ${installer.stderr.trim()}`);
+    }
     const staple = run("xcrun", ["stapler", "validate", path]);
     if (staple.status !== 0) throw new Error(`${path} has no valid stapled notarization ticket: ${`${staple.stdout}${staple.stderr}`.trim()}`);
   },

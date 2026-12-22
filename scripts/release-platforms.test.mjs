@@ -1598,7 +1598,7 @@ fi
  * models the real commands (codesign mutates file contents, ditto copies,
  * hdiutil snapshots the staging folder) so DMG contents can be inspected.
  */
-function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted" } = {}) {
+function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted", micDriver = true } = {}) {
   const macosDir = join(tmp, "bundle", "macos");
   const appPath = join(macosDir, "Ferryx.app");
   const payloadDir = join(appPath, "Contents", "Resources", "mhc", "aarch64-apple-darwin", "mhc");
@@ -1607,6 +1607,11 @@ function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted" } = {}) {
   writeFileSync(join(appPath, "Contents", "MacOS", "ferryx"), "macho:main");
   writeFileSync(join(payloadDir, "mhc"), "macho:mhc");
   writeFileSync(join(payloadDir, "README"), "text:readme");
+  if (micDriver) {
+    const driver = join(appPath, "Contents", "Resources", "drivers", "macos", "FerryxMic.driver", "Contents", "MacOS");
+    mkdirSync(driver, { recursive: true });
+    writeFileSync(join(driver, "FerryxMic"), "macho:mic");
+  }
 
   const dmgDir = join(tmp, "bundle", "dmg");
   mkdirSync(dmgDir, { recursive: true });
@@ -2293,6 +2298,30 @@ for (const [dir, file, message] of [
     }
   });
 }
+
+test("finalizeMacosBundle: a Developer ID release without the mic driver fails before signing; ad-hoc builds do not", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-mic-required-"));
+  try {
+    const fixture = createMacFinalizeFixture(tmp, { micDriver: false });
+    const args = { appPath: fixture.appPath, dmgPath: null, workspaceDir: fixture.workspaceDir, exec: fixture.exec };
+    assert.throws(
+      () =>
+        finalizeMacosBundle({
+          ...args,
+          signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
+          notaryProfile: "FerryxNotary",
+          approveNotarization: true,
+        }),
+      /Refusing to produce a macOS release without the virtual microphone driver.*drivers\/macos\/signed/s,
+    );
+    assert.deepEqual(fixture.calls, [], "nothing is signed or submitted");
+
+    finalizeMacosBundle({ ...args, signingIdentity: "-" });
+    finalizeMacosBundle({ ...args, signingIdentity: null });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 test("finalizeMacosBundle: refuses a signed release that skips notarization", () => {
   // A Developer ID build without a notarization ticket is rejected by Gatekeeper on end-user

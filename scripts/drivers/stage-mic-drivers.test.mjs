@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { REPO_ROOT, SIGNED_MANIFEST, defaultVerifiers, driverTarget, stageMicDrivers } from "./stage-mic-drivers.mjs";
+import { MACOS_DRIVER_INSTALLER, REPO_ROOT, SIGNED_MANIFEST, defaultVerifiers, driverTarget, stageMicDrivers } from "./stage-mic-drivers.mjs";
 
 const STAGE_BIN = join(REPO_ROOT, "scripts/drivers/stage-mic-drivers.mjs");
 const TREE = "1111111111111111111111111111111111111111";
@@ -310,6 +310,24 @@ test("macOS: the real check rejects an ad-hoc signed driver bundle", { skip: pro
   signedPackage(join(root, "signed"), "macos", files);
   assert.throws(() => stage(root, "aarch64-apple-darwin", { verifiers: undefined }), /not signed with a Developer ID Application identity/);
   assert.deepEqual(readdirSync(payload), [".gitkeep"]);
+});
+
+test("macOS: a Developer ID driver the installer refuses is rejected", { skip: process.platform !== "darwin" }, () => {
+  const calls = [];
+  // Every generic check passes, as it does for another team's Developer ID; the installer says no.
+  const run = (cmd, args) => {
+    calls.push([cmd, ...args]);
+    if (args[0] === "-dv") {
+      return { status: 0, stdout: "", stderr: "Authority=Developer ID Application: Someone Else (AAAAAAAAAA)\nCodeDirectory v=20500 flags=0x10000(runtime) hashes=1\n" };
+    }
+    return { status: args.includes(MACOS_DRIVER_INSTALLER) ? 30 : 0, stdout: "", stderr: "" };
+  };
+  assert.throws(() => defaultVerifiers.macos("/x/FerryxMic.driver", run), /Install would fail/);
+  assert.deepEqual(calls.at(-1), ["/bin/bash", "-p", MACOS_DRIVER_INSTALLER, "verify", "/x/FerryxMic.driver"]);
+});
+
+test("macOS: the committed signed driver passes the gate, installer requirement included", { skip: process.platform !== "darwin" }, () => {
+  defaultVerifiers.macos(join(REPO_ROOT, "src-tauri/resources/drivers/macos/signed/FerryxMic.driver"));
 });
 
 test("tauri config bundles each driver payload only on its own platform", () => {
