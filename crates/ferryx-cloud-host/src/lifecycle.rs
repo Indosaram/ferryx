@@ -342,7 +342,7 @@ pub async fn create_with_scheduler(
     scheduler: &dyn ReaperScheduler,
 ) -> Result<Created, LifecycleError> {
     let capabilities = provider.capabilities();
-    let mut current = catalog.load().await?;
+    let _ = catalog.load().await?;
 
     // 1. The reaper: make sure the entry is loaded, then answer whether a provider without native
     //    auto-stop may proceed. An install failure is not fatal by itself - a provider that stops
@@ -425,8 +425,13 @@ pub async fn create_with_scheduler(
         // reachable without guessing which slot it took. Kept on the tombstone by `delete`.
         slot: lease.as_ref().map(|lease| lease.slot().to_string()),
     };
-    current.upsert(row.clone());
-    if let Err(error) = catalog.save(&current).await {
+    let row_to_save = row.clone();
+    if let Err(error) = catalog
+        .modify(move |current| {
+            current.upsert(row_to_save);
+        })
+        .await
+    {
         // The machine exists but nothing records it, so a later delete could not find it: give the
         // record back and report the catalog failure rather than leak both.
         release_slot(slots, lease.as_ref()).await;
@@ -502,8 +507,12 @@ pub async fn delete_with_scheduler(
 
     let mut tombstone = existing;
     tombstone.state = SandboxState::Deleted;
-    current.upsert(tombstone.clone());
-    catalog.save(&current).await?;
+    let tombstone_to_save = tombstone.clone();
+    let mut current = catalog
+        .modify(move |latest| {
+            latest.upsert(tombstone_to_save);
+        })
+        .await?;
     // Only now, with the provider confirmed gone and the tombstone written: a record returned to
     // the pool while the box still ran would be leased to a second machine at the same time.
     release_slot(slots, slots.lease_of(name).await?.as_ref()).await;
@@ -602,7 +611,7 @@ impl Sweep<'_> {
     async fn run(self) -> Result<ReconcileReport, LifecycleError> {
         let mut current = self.catalog.load().await?;
         let mut report = ReconcileReport::default();
-        let mut changed = false;
+        let mut deleted_names: Vec<String> = Vec::new();
 
         let provider_entries: Vec<(&str, &Arc<dyn SandboxProvider>)> =
             self.providers.iter().collect();
@@ -645,21 +654,21 @@ impl Sweep<'_> {
                     match provider.get(&row.sandbox_id).await {
                         Ok(info) if info.state == SandboxState::Deleted => {
                             mark_deleted(&mut current, &row.name);
+                            deleted_names.push(row.name.clone());
                             report.records.push(record(
                                 provider_name,
                                 &row,
                                 SweepAction::ConfirmedGone,
                             ));
-                            changed = true;
                         }
                         Err(error) if error.is_not_found() => {
                             mark_deleted(&mut current, &row.name);
+                            deleted_names.push(row.name.clone());
                             report.records.push(record(
                                 provider_name,
                                 &row,
                                 SweepAction::ConfirmedGone,
                             ));
-                            changed = true;
                         }
                         Ok(_) => {}
                         Err(error) => report.failures.push(SweepFailure {
@@ -676,17 +685,17 @@ impl Sweep<'_> {
                     match provider.delete(&row.sandbox_id).await {
                         Ok(()) => {
                             mark_deleted(&mut current, &row.name);
+                            deleted_names.push(row.name.clone());
                             report
                                 .records
                                 .push(record(provider_name, &row, SweepAction::Deleted));
-                            changed = true;
                         }
                         Err(error) if error.is_not_found() => {
                             mark_deleted(&mut current, &row.name);
+                            deleted_names.push(row.name.clone());
                             report
                                 .records
                                 .push(record(provider_name, &row, SweepAction::Deleted));
-                            changed = true;
                         }
                         Err(error) => report.failures.push(SweepFailure {
                             provider: provider_name.to_string(),
@@ -775,8 +784,15 @@ impl Sweep<'_> {
             }
         }
 
-        if changed {
-            self.catalog.save(&current).await?;
+        if !deleted_names.is_empty() {
+            current = self
+                .catalog
+                .modify(move |latest| {
+                    for name in &deleted_names {
+                        mark_deleted(latest, name);
+                    }
+                })
+                .await?;
         }
 
         // A tombstone holds no relay slot. The sweep tombstones boxes the provider already removed

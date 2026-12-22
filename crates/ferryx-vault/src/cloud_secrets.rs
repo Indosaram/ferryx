@@ -548,10 +548,8 @@ pub fn provider_statuses_from_vault(
     broker: &Broker,
     presence: &dyn Presence,
 ) -> Result<Vec<ferryx_foundation::cloud_secrets::ProviderStatus>, CloudSecretsError> {
-    let values = cached_or_reveal(broker, presence)?;
-    Ok(ferryx_foundation::cloud_secrets::provider_statuses_with(
-        |key| values.get(key).cloned(),
-    ))
+    let _ = cached_or_reveal(broker, presence)?;
+    Ok(provider_statuses_from_sources())
 }
 
 /// Writes one provider key into its vault item, or reports that no item holds it yet.

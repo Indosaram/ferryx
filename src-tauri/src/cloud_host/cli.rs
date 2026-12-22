@@ -1407,9 +1407,14 @@ async fn acquire_box(
                         if live_ready {
                             match ensure_socket_for_row(provider, &row).await {
                                 Ok((socket_path, remote_home)) => {
-                                    row.last_used_at = now_ms();
-                                    current.upsert(row.clone());
-                                    let _ = catalog.save(&current).await;
+                                    let used_at = now_ms();
+                                    let row_name = row.name.clone();
+                                    row.last_used_at = used_at;
+                                    let _ = catalog
+                                        .modify(move |latest| {
+                                            latest.touch(&row_name, used_at);
+                                        })
+                                        .await;
                                     print_acquired(
                                         &row,
                                         &socket_path,
@@ -1544,13 +1549,13 @@ async fn release_box(
         return delete(registry, name).await;
     }
     if let Ok(catalog) = catalog_store() {
-        if let Ok(mut current) = catalog.load().await {
-            if let Some(mut row) = current.row(name).cloned() {
-                row.last_used_at = now_ms();
-                current.upsert(row);
-                let _ = catalog.save(&current).await;
-            }
-        }
+        let row_name = name.to_string();
+        let used_at = now_ms();
+        let _ = catalog
+            .modify(move |latest| {
+                latest.touch(&row_name, used_at);
+            })
+            .await;
     }
     println!("{name} released");
     EXIT_OK
@@ -1904,8 +1909,14 @@ async fn execute_prompt_on_machine(
         .is_err()
     {
         eprintln!("[cloud] opening dispatch socket for `{}`...", row.name);
-        holder_guard = Some(spawn_scoped_holder(&row.name)?);
-        wait_for_socket(&socket_path, Duration::from_secs(30)).await?;
+        let mut child = spawn_scoped_holder(&row.name)?;
+        if let Err(error) =
+            wait_for_scoped_socket(&socket_path, &mut child, Duration::from_secs(45)).await
+        {
+            let _ = child.kill().await;
+            return Err(error);
+        }
+        holder_guard = Some(child);
     }
 
     let socket_str = socket_path.to_string_lossy().to_string();
@@ -2110,7 +2121,7 @@ fn spawn_scoped_holder(name: &str) -> Result<tokio::process::Child, String> {
         .args(["cloud", "socket", name, "--hold"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     command
         .spawn()
@@ -2236,7 +2247,7 @@ async fn list_with(registry: &ProviderRegistry, catalog: &CatalogStore, json: bo
 }
 
 async fn stop(registry: &ProviderRegistry, name: &str) -> i32 {
-    let (catalog, mut current, row, provider) = match load_row(registry, name).await {
+    let (catalog, _current, row, provider) = match load_row(registry, name).await {
         Ok(found) => found,
         Err(code) => return code,
     };
@@ -2252,8 +2263,13 @@ async fn stop(registry: &ProviderRegistry, name: &str) -> i32 {
     }
     let mut updated = row;
     updated.state = state_after(provider.as_ref(), &updated).await;
-    current.upsert(updated.clone());
-    if let Err(error) = catalog.save(&current).await {
+    let updated_to_save = updated.clone();
+    if let Err(error) = catalog
+        .modify(move |latest| {
+            latest.upsert(updated_to_save);
+        })
+        .await
+    {
         return fail(EXIT_FAILURE, &format!("cannot record the stop: {error:?}"));
     }
     println!("{} {}", updated.name, updated.state);
@@ -2262,7 +2278,7 @@ async fn stop(registry: &ProviderRegistry, name: &str) -> i32 {
 }
 
 async fn resume(registry: &ProviderRegistry, name: &str) -> i32 {
-    let (catalog, mut current, row, provider) = match load_row(registry, name).await {
+    let (catalog, _current, row, provider) = match load_row(registry, name).await {
         Ok(found) => found,
         Err(code) => return code,
     };
@@ -2275,8 +2291,13 @@ async fn resume(registry: &ProviderRegistry, name: &str) -> i32 {
     updated.state = state_after(provider.as_ref(), &updated).await;
     // Resuming is use: the idle clock starts again from here.
     updated.last_used_at = now_ms();
-    current.upsert(updated.clone());
-    if let Err(error) = catalog.save(&current).await {
+    let updated_to_save = updated.clone();
+    if let Err(error) = catalog
+        .modify(move |latest| {
+            latest.upsert(updated_to_save);
+        })
+        .await
+    {
         return fail(
             EXIT_FAILURE,
             &format!("cannot record the resume: {error:?}"),
@@ -2363,6 +2384,61 @@ async fn wait_for_socket(path: &Path, budget: Duration) -> Result<(), String> {
     }
 }
 
+/// Wait until a scoped socket holder answers on `path`, surfacing its stderr immediately if the
+/// child exits early instead of waiting out the entire timeout.
+async fn wait_for_scoped_socket(
+    path: &Path,
+    child: &mut tokio::process::Child,
+    budget: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        if crate::paired_host::socket_forward::probe(path)
+            .await
+            .is_ok()
+        {
+            if let Some(mut stderr) = child.stderr.take() {
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                });
+            }
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let detail = drain_child_stderr(child).await;
+            return Err(if detail.is_empty() {
+                format!(
+                    "the dispatch socket holder exited with {status} before {} answered",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "the dispatch socket holder exited with {status} before {} answered: {detail}",
+                    path.display()
+                )
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the dispatch socket {} did not answer within {}ms",
+                path.display(),
+                budget.as_millis()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn drain_child_stderr(child: &mut tokio::process::Child) -> String {
+    use tokio::io::AsyncReadExt as _;
+    let Some(mut stderr) = child.stderr.take() else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(500), stderr.read_to_end(&mut buf)).await;
+    tail(&String::from_utf8_lossy(&buf), 400)
+}
+
 /// MODE=A: publish a local socket that answers the box's RPC protocol, print it, and let the
 /// holder that serves it outlive this command.
 async fn socket(registry: &ProviderRegistry, name: &str) -> i32 {
@@ -2398,7 +2474,7 @@ async fn socket(registry: &ProviderRegistry, name: &str) -> i32 {
     }
     // The holder owns the forward, so readiness is proven the same way for both transports: the
     // published path must answer one RPC line.
-    if let Err(error) = wait_for_socket(&path, Duration::from_secs(30)).await {
+    if let Err(error) = wait_for_socket(&path, Duration::from_secs(45)).await {
         return fail(EXIT_FAILURE, &error);
     }
     println!("{}", path.display());
@@ -2472,9 +2548,33 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
                     };
                     let files = files.clone();
                     let box_home = home.clone();
+                    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
                     let mut bridge = tokio::spawn(async move {
-                        serve_model_bridge(&program, &files, &box_home).await
+                        serve_model_bridge(&program, &files, &box_home, Some(ready_tx)).await
                     });
+                    // Wait until `model-bridge.py` binds its loopback listener and sends its
+                    // `ready` frame before running the in-box `--probe`; launching both at once
+                    // races and fails with Connection refused.
+                    let listening = tokio::select! {
+                        waited = tokio::time::timeout(Duration::from_secs(30), ready_rx) => match waited {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(_)) => Err("the bridge channel closed before listening".to_string()),
+                            Err(_) => Err("the model bridge did not report ready within 30s".to_string()),
+                        },
+                        joined = &mut bridge => {
+                            let detail = match joined {
+                                Ok(Ok(())) => "the channel closed before listening".to_string(),
+                                Ok(Err(error)) => error,
+                                Err(error) => error.to_string(),
+                            };
+                            Err(detail)
+                        }
+                    };
+                    if let Err(error) = listening {
+                        eprintln!("cannot bridge {name}'s model calls: {error}");
+                        bridge.abort();
+                        return EXIT_FAILURE;
+                    }
                     let mut probe = Box::pin(prove_model_bridge(&access, &home));
                     let ready = tokio::select! {
                         result = &mut probe => Some(result),
@@ -2620,6 +2720,7 @@ async fn serve_model_bridge(
     program: &str,
     files: &crate::ssh::socket_forward::MachineFiles,
     home: &str,
+    mut ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), String> {
     let local = local_home()?;
     let models = std::fs::read(local.join(MODELS_FILE))
@@ -2662,7 +2763,13 @@ async fn serve_model_bridge(
         let Some(frame) = read_frame(&mut output).await? else {
             return Ok(());
         };
-        if frame.get("t").and_then(Value::as_str) != Some("req") {
+        let kind = frame.get("t").and_then(Value::as_str);
+        if matches!(kind, Some("ready" | "req")) {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+        if kind != Some("req") {
             continue;
         }
         let writer = writer.clone();
@@ -5661,6 +5768,10 @@ mod housekeeping_tests {
         assert!(
             MODEL_BRIDGE_SCRIPT.contains("!I"),
             "the bridge has no length framing"
+        );
+        assert!(
+            MODEL_BRIDGE_SCRIPT.contains("\"ready\""),
+            "the bridge must signal readiness after binding its loopback port"
         );
         assert_eq!(BOX_MODEL_BRIDGE, ".ferryx-cloud/model-bridge.py");
         assert_eq!(
