@@ -526,56 +526,33 @@ async fn a_relay_without_the_registry_keeps_default_working_and_refuses_other_bo
 async fn a_save_between_round_write_and_release_keeps_its_relay_claim() {
     let relay = Relay::new(true);
     let default = Host::new(&relay, HOLDER, &SupervisorId::default(), &[(TG, "tg-a")]);
-    // Park the `replace=true` release call of `default`'s round.
-    // First, `round()` sends one `replace=false` claim for `TG`; we hold the second call
-    // (`replace=true`) by arming `hold` once `default` has written `token-claims.json`?
-    // Even simpler: use `gate.stopped_using`? `stopped_using` returns immediately when no
-    // connector holds a token, so we park the `replace=true` call by having `default` hold
-    // `tg-a` until we arm `relay.hold`, then drop the connector's hold.
-    let mut connector = default.gate.use_token(chat_gate::TELEGRAM).await;
-    assert!(connector.is_none()); // Not yet confirmed.
-    drop(connector);
+    default.round().await;
 
-    // Run `round()` while `relay.hold` is armed for the `replace=true` call:
-    // 1. Arm `hold` on `Relay`? `Relay::hold` parks the *next* `SupervisorTokenClaim`.
-    //    So we arm `hold` after `round()`'s first claim? No, `round()`'s first claim is
-    //    `replace=false`, and `round()`'s second claim is `replace=true`.
-    //    Let's do it cleanly: let `round()` run its `replace=false` claim, and while
-    //    `stopped_using` is waiting on a held token, arm `relay.hold` and release the token!
     let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
 
-    // First confirm `tg-a` so `use_token` returns `Some` and `stopped_using` blocks on it.
-    default.round().await;
+    // Hold `tg-a` in `ChatGate` so `round()` blocks in `stopped_using` after writing
+    // `token-claims.json`, then arm `relay.hold` for the `replace=true` release.
     let _using = default
         .gate
-        .use_token(chat_gate::TELEGRAM)
-        .await
+        .use_token(chat_gate::TELEGRAM, &sha256_hex("tg-a"))
         .expect("tg-a is confirmed");
 
-    // Start a second `round()` on `default`; it will block in `stopped_using` after writing
-    // `token-claims.json`.
     let round_task = tokio::spawn({
         let default_gate = default.gate.clone();
         let default_bot = default.bot.clone();
         let default_home = default.bot_home();
-        let relay = relay.clone();
+        let transport = default.transport();
         async move {
             let check = Check {
                 bot: default_bot,
                 home: default_home,
                 lookup: Arc::new(|name| (name == TG).then(|| "tg-a".to_string())),
             };
-            let transport: Transport = Some(Arc::new(HostTransport {
-                relay,
-                machine: HOLDER,
-            }));
             round(&check, &default_gate, &transport).await;
         }
     });
 
-    // Wait until `round()` has completed its `replace=false` claim, then arm `relay.hold`
-    // for the upcoming `replace=true` release and drop `_using` so `round()` proceeds to it.
     tokio::task::yield_now().await;
     *relay.hold.lock() = Some(Hold {
         arrived: arrived_tx,
@@ -583,7 +560,6 @@ async fn a_save_between_round_write_and_release_keeps_its_relay_claim() {
     });
     drop(_using);
 
-    // Wait until `round()`'s `replace=true` release is parked at the relay.
     tokio::time::timeout(BOUND, arrived_rx)
         .await
         .expect("replace=true release arrived")
@@ -604,15 +580,12 @@ async fn a_save_between_round_write_and_release_keeps_its_relay_claim() {
     })
     .unwrap();
 
-    // Let `round()`'s `replace=true` release proceed.
     let _ = release_tx.send(());
     tokio::time::timeout(BOUND, round_task)
         .await
         .expect("round finished")
         .unwrap();
 
-    // `xoxb-b` must still be claimed by `default`, so `work` claiming it is refused with
-    // `CHAT_TOKEN_IN_USE`.
     let work = Host::new(&relay, HOLDER, &relay.work, &[(BOT, "xoxb-b")]);
     work.round().await;
     assert_eq!(work.refusal("slack"), Some("CHAT_TOKEN_IN_USE"));

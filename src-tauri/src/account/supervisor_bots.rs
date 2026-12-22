@@ -683,7 +683,7 @@ pub fn release_other_tokens(
                 .collect()
         })
         .map_err(sql_error("Failed to read the bot's token claims"))?;
-    for (fingerprint, claim_revision) in claimed
+    for (fingerprint, _claim_revision) in claimed
         .iter()
         .filter(|(fingerprint, rev)| !keep.contains(fingerprint) && *rev <= max_revision)
     {
@@ -1028,13 +1028,21 @@ mod tests {
         assert!(!format!("{:?}", store.supervisor_token_keys[USER]).contains("hmac_key: ["));
 
         // Only the lease holder's release frees a claim; an empty claim adds nothing.
-        tx(dir.path(), |c| {
+        let rev = tx(dir.path(), |c| {
             claim_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[], T0)
         })
         .unwrap();
         tx(dir.path(), |c| {
             lease::acquire(c, USER, DEFAULT_SUPERVISOR_ID, A, T0, None, false).unwrap();
-            release_other_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[], "mach-standby", T0)
+            release_other_tokens(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                &[],
+                "mach-standby",
+                Some(rev),
+                T0,
+            )
         })
         .unwrap();
         assert!(matches!(
@@ -1048,7 +1056,7 @@ mod tests {
             Err(BotError::TokenInUse(_))
         ));
         tx(dir.path(), |c| {
-            release_other_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[], A, T0)
+            release_other_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[], A, Some(rev), T0)
         })
         .unwrap();
         tx(dir.path(), |c| {

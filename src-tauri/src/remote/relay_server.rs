@@ -1741,6 +1741,7 @@ fn bot_ack(request_id: String, outcome: SupervisorBotOutcome) -> SupervisorBotAc
         bot: None,
         reason_code: None,
         conflict: None,
+        claim_revision: None,
     }
 }
 
@@ -19367,6 +19368,7 @@ mod tests {
                     supervisor_id: supervisor_id.into(),
                     fingerprints,
                     replace,
+                    release_before_revision: None,
                 }),
                 LEASE_T0,
             )

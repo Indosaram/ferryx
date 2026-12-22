@@ -446,8 +446,8 @@ pub(super) async fn start_warnings() -> Vec<String> {
 /// nothing; the saving command records the confirmation itself, under its claims lock.
 async fn claim_saved(bot: &SupervisorId, transport: &Transport, sha256: String) -> Value {
     let token = Claim::new(chat_gate::TELEGRAM, sha256);
-    match claim(transport, bot, &[token], false).await {
-        Answer::Ok => json!({"status": "ok"}),
+    match claim(transport, bot, &[token], false, None).await {
+        Answer::Ok(_) => json!({"status": "ok"}),
         Answer::InUse(conflict) => json!({
             "status": "failed",
             "code": chat_gate::CHAT_TOKEN_IN_USE,
