@@ -2339,6 +2339,7 @@ async fn the_bot_routes_answer_the_services_typed_refusals() {
         home: home.path().to_owned(),
         relay: Some(relay),
         open: Arc::new(|_| Box::pin(async { panic!("no hub runs in this fixture") })),
+        peer: None,
     }));
     let gateway = Gateway::start().await;
     let token = gateway.authorized_machine_token();
@@ -2434,6 +2435,7 @@ async fn a_kept_checkpoint_is_served_only_to_a_machine_of_the_account_that_names
         home: home.path().to_owned(),
         relay: Some(relay.clone()),
         open: Arc::new(|_| Box::pin(async { panic!("no hub runs in this fixture") })),
+        peer: None,
     }));
     let gateway = Gateway::start().await;
     let peer = gateway.machine_peer_token("mach-b");

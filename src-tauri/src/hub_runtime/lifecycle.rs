@@ -687,6 +687,22 @@ pub(super) async fn switch_hosted_bot(
     switch_hosted_bot_in(&home, server, target, super::bots::open).await
 }
 
+/// Whether a handover gave this daemon's hub to its successor.
+fn handed_over() -> bool {
+    #[cfg(test)]
+    if TEST_HANDED_OVER.with(std::cell::Cell::get) {
+        return true;
+    }
+    HUB_TASKS.is_retired()
+}
+
+/// Stands in for a handover commit on this test thread: retiring [`HUB_TASKS`] is final for the
+/// whole process.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_HANDED_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// [`switch_hosted_bot`] rooted at `home` and opening the new bot via `open`. A new bot whose hub
 /// does not open is given up again: the settings, the hosted state and (when it was open) the hub
 /// of the previous bot come back, and the switch is `SUPERVISOR_SWITCH_FAILED`.
@@ -701,7 +717,7 @@ where
     F: std::future::Future<Output = Result<(), String>>,
 {
     let _transition = HUB_TRANSITION.lock().await;
-    if HUB_TASKS.is_retired() {
+    if handed_over() {
         return Err(RequestFailure::new(
             "INVALID_STATE",
             "this daemon handed the hub over to its successor",
@@ -744,12 +760,12 @@ where
     close_hosted_hub(&server).await;
     // A handover can commit while the old bot ends. The successor reads supervisors.json, which
     // already names the new bot, and this daemon must not open a hub beside it.
-    if HUB_TASKS.is_retired() {
+    if handed_over() {
         set_hosted_state(wanted);
         return Err(handed_over_midway());
     }
     let entered = enter_hosted(&server, wanted.clone(), config, Some(&open)).await;
-    if HUB_TASKS.is_retired() {
+    if handed_over() {
         // The hub it may have opened ends here; its tasks ended with the registries.
         close_hosted_hub(&server).await;
         set_hosted_state(wanted);

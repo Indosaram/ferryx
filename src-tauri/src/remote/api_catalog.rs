@@ -152,7 +152,7 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/supervisor/bots", Device, "The account's supervisor bots with holder machine and state."),
     route("POST", "/api/v1/supervisor/bots", Device, "Create a supervisor bot."),
     route("POST", "/api/v1/supervisor/bots/unhost", Device, "Stop hosting this machine's supervisor bot."),
-    route("POST", "/api/v1/supervisor/bots/{id}/{verb}", Device, "Rename, host, move, delete or regroup one supervisor bot."),
+    route("POST", "/api/v1/supervisor/bots/{id}/{verb}", Device, "Rename, host, move or delete one supervisor bot."),
     route("POST", "/api/v1/supervisor/release-to", Device, "Release the supervisor to a move target."),
     route("GET", "/api/v1/supervisor/checkpoint", Device, "Newest supervisor checkpoint archive."),
     route("POST", "/api/v1/supervisor/adopt-archived", Device, "Adopt goals of an archived supervisor."),

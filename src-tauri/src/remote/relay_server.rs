@@ -18990,7 +18990,11 @@ pub(crate) mod tests {
     /// One machine's control session with a real relay over a real account store.
     pub(crate) struct RelayMachine {
         state: RelayState,
-        machine: &'static str,
+        pub(crate) machine: &'static str,
+        /// How far the relay's clock is ahead of the real one for this machine's requests.
+        pub(crate) ahead: std::sync::atomic::AtomicU64,
+        /// The relay records the next hosting report, and its answer is lost.
+        pub(crate) lose_report_answer: std::sync::atomic::AtomicBool,
         /// While set, no request reaches the relay.
         pub(crate) down: std::sync::atomic::AtomicBool,
         /// Every lease release the relay answered.
@@ -19008,6 +19012,8 @@ pub(crate) mod tests {
                 Arc::new(Self {
                     state: state.clone(),
                     machine,
+                    ahead: Default::default(),
+                    lose_report_answer: Default::default(),
                     down: Default::default(),
                     released: Default::default(),
                     hosting: tokio::sync::watch::channel(Vec::new()).0,
@@ -19020,11 +19026,12 @@ pub(crate) mod tests {
             self.hosting.subscribe()
         }
 
-        fn now() -> u64 {
+        fn now(&self) -> u64 {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs()
+                + self.ahead.load(Ordering::SeqCst)
         }
     }
 
@@ -19047,7 +19054,7 @@ pub(crate) mod tests {
             }
             let ack = self
                 .state
-                .answer_supervisor_lease(self.machine, &request, Self::now());
+                .answer_supervisor_lease(self.machine, &request, self.now());
             if let SupervisorLeaseRequest::SupervisorLeaseRelease(release) = request {
                 self.released.lock().push(release);
             }
@@ -19063,10 +19070,13 @@ pub(crate) mod tests {
             }
             let ack = self
                 .state
-                .answer_supervisor_bot(self.machine, &request, Self::now());
+                .answer_supervisor_bot(self.machine, &request, self.now());
             if let SupervisorBotRequest::SupervisorBotList(list) = request {
                 if let Some(hosting) = list.hosting {
                     self.hosting.send_modify(|sent| sent.push(hosting));
+                    if self.lose_report_answer.swap(false, Ordering::SeqCst) {
+                        return Err(crate::remote::relay_client::LeaseCallError::Timeout);
+                    }
                 }
             }
             Ok(ack)

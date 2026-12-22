@@ -850,6 +850,8 @@ pub(crate) struct TestEnv {
             + Send
             + Sync,
     >,
+    /// The other machines of the account a move or a pull reaches, instead of the paired channel.
+    pub(crate) peer: Option<Arc<dyn crate::supervisor_checkpoint::MovePeer>>,
 }
 
 #[cfg(test)]
@@ -866,6 +868,11 @@ pub(crate) fn set_test_env(env: Option<TestEnv>) {
 #[cfg(test)]
 fn test_env() -> Option<TestEnv> {
     TEST_ENV.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn test_peer() -> Option<Arc<dyn crate::supervisor_checkpoint::MovePeer>> {
+    test_env()?.peer
 }
 
 /// An account relay's bot registry with the refusals of `account/supervisor_bots.rs`.

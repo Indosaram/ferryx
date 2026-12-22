@@ -705,10 +705,15 @@ pub async fn move_supervisor_here(
         channel: hosts,
         bot: bot.clone().ok_or_else(unavailable)?,
     };
+    let peer: &dyn cp::MovePeer = &peer;
+    #[cfg(test)]
+    let test_peer = crate::hub_runtime::bots::test_peer();
+    #[cfg(test)]
+    let peer = test_peer.as_deref().unwrap_or(peer);
     let store = cp::CheckpointStore::new(dir);
     let moved = cp::move_here(
         &lease,
-        &peer,
+        peer,
         &importer,
         &store,
         &cp::shared(),
