@@ -4558,7 +4558,12 @@ export const RemoteHostConnection: React.FC<{
     [panelHostId, panelCanSend, supervisorBus],
   );
   // The panel is the home with or without a hub: no pinned host is the setup card, not a fallback.
-  const panelState = effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading);
+  const panelHostName = phoneSupervisor.machines.find((machine) => machine.machineId === panelHostId)?.label;
+  // Memoized: the name is written into every session row, and the panel re-renders on identity.
+  const panelState = useMemo(
+    () => effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName),
+    [panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName],
+  );
   const setupHost = pickSetupHost(panelHostId, phoneSupervisor.machines);
   const onlineAccountMachines = accountDiscovery.machines.filter((m) => m.online);
   const panelComputerLabel =

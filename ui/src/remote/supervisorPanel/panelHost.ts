@@ -81,15 +81,28 @@ export function pickSetupHost(
   return candidates.length === 0 ? { kind: "none" } : { kind: "several" };
 }
 
+/** What a supervisor host calls its own sessions (`LOCAL_FLEET_LABEL` in `hub_runtime/panel.rs`). */
+const LOCAL_HOST_LABEL = "This computer";
+
 /**
  * What the panel body shows. A pinned host shows its own state. No pinned host means no hub is
  * running anywhere reachable: the setup card (an empty snapshot with `setupRequired`), once
  * discovery has settled. Never the previous home, never a blank panel.
  */
-export function effectivePanelState(pinnedId: string | null, hostState: PanelState, discovering: boolean): PanelState {
+export function effectivePanelState(pinnedId: string | null, hostState: PanelState, discovering: boolean, hostName?: string): PanelState {
   if (pinnedId !== null) {
     // A host without the panel route reads as setup: there is no panel to show yet.
-    return hostState.kind === "unsupported" ? { kind: "ready", snapshot: emptyPanelSnapshot() } : hostState;
+    if (hostState.kind === "unsupported") return { kind: "ready", snapshot: emptyPanelSnapshot() };
+    // The host calls itself "This computer"; read on another device, that names the wrong one.
+    if (hostState.kind !== "ready" || !hostName) return hostState;
+    return {
+      ...hostState,
+      snapshot: {
+        ...hostState.snapshot,
+        sessions: hostState.snapshot.sessions.map((session) =>
+          session.hostLabel === LOCAL_HOST_LABEL ? { ...session, hostLabel: hostName } : session),
+      },
+    };
   }
   return discovering ? { kind: "loading" } : { kind: "ready", snapshot: emptyPanelSnapshot() };
 }
