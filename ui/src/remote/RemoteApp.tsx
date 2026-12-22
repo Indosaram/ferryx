@@ -8813,7 +8813,8 @@ export const RemoteHostConnection: React.FC<{
           });
         }}
         onCreateWorktree={() => openWorktreeDialogFor(phoneWorktreeTarget)}
-        creationError={creationError}
+        // A refused open is already explained on its own screen, with its own Try again.
+        creationError={initialAccountTarget ? null : creationError}
       />
     </WorktreesHome>
   );
