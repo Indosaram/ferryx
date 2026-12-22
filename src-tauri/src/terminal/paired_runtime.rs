@@ -1266,7 +1266,9 @@ impl Runtime {
             tokio::select! { biased;
                 _ = cancelled.wait_for(|cancelled| *cancelled) => {},
                 _ = async {
-            let mut keepalive = tokio::time::interval(Duration::from_secs(5));
+            // 15s cadence keeps 3 full outbound pings inside the host's 60s read watchdog
+            // (remote/server.rs) while avoiding control-channel pressure during bursts.
+            let mut keepalive = tokio::time::interval(Duration::from_secs(15));
             keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             keepalive.tick().await;
             #[cfg(test)]
@@ -1643,7 +1645,8 @@ impl Runtime {
                 result = proxy.receive(), if proxy.controller().is_some() => {
                         match result {
                             Ok(_) => {
-                                keepalive.reset();
+                                // Do not reset outbound keepalive on receive: host->client output
+                                // does not satisfy the host's 60s client->host read watchdog.
                             }
                             Err(failure) => {
                                 proxy.recovery_failed(&failure);

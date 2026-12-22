@@ -1903,8 +1903,8 @@ impl MachineClient {
             None => {
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                let socket = self
-                    .open_relay_socket(
+                let (socket, _) = self
+                    .open_relay_socket_with_path(
                         &host,
                         &lease,
                         &relay,
@@ -1912,6 +1912,7 @@ impl MachineClient {
                         &[],
                         REMOTE_DESKTOP_STREAM_TARGET,
                         REMOTE_DESKTOP_MAX_FRAME_BYTES,
+                        false,
                     )
                     .await?;
                 RdStreamConnection {
@@ -2403,7 +2404,7 @@ impl MachineClient {
     /// The paired host's `/api/v1/events` machine socket for a standby desktop's supervisor
     /// relay, over end-to-end transport only: a generation paired without the machine attach
     /// key is refused (`REPAIR_REQUIRED`) before anything is opened, never downgraded to the
-    /// plaintext relay socket [`Self::open_relay_socket`] falls back to.
+    /// plaintext relay socket [`Self::open_relay_socket_with_path`] falls back to.
     pub async fn open_supervisor_events(
         &self,
         service: &PairedHostService,
@@ -2498,9 +2499,13 @@ impl MachineClient {
         max_frame: usize,
     ) -> Result<(super::secure_http::PairedSocket, Option<u64>)> {
         let base = super::direct_client::request_base(host)?;
-        if base.direct_epoch.is_none() {
-            return self
-                .open_relay_socket(
+        // E2E-paired hosts multiplex all terminals and control sockets over one shared `FXMUX1`
+        // tunnel (including over `AttachPath::Direct`), instead of opening one raw QUIC stream
+        // per pane. Legacy hosts paired without an attach key keep the raw direct path.
+        let use_mux = lease.attach().is_some() && super::relay_mux::mux_enabled();
+        if base.direct_epoch.is_none() || use_mux {
+            let (socket, path) = self
+                .open_relay_socket_with_path(
                     host,
                     lease,
                     &base.url,
@@ -2508,9 +2513,18 @@ impl MachineClient {
                     query,
                     ticket_target,
                     max_frame,
+                    base.direct_epoch.is_some(),
                 )
-                .await
-                .map(|socket| (socket, None));
+                .await?;
+            let direct_epoch = if path == super::path_select::AttachPath::Direct {
+                super::direct_route::GLOBAL_DIRECT_ROUTES
+                    .direct_for(&host.host_id)
+                    .map(|(_, epoch)| epoch)
+                    .or(base.direct_epoch)
+            } else {
+                None
+            };
+            return Ok((socket, direct_epoch));
         }
         let first = self
             .open_socket_at(&base.url, lease, segments, query, ticket_target, max_frame)
@@ -2520,7 +2534,7 @@ impl MachineClient {
                 super::direct_client::report_direct_loss(host, epoch);
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                self.open_relay_socket(
+                self.open_relay_socket_with_path(
                     host,
                     lease,
                     &relay,
@@ -2528,20 +2542,21 @@ impl MachineClient {
                     query,
                     ticket_target,
                     max_frame,
+                    false,
                 )
                 .await
-                .map(|socket| (socket, None))
+                .map(|(socket, _)| (socket, None))
             }
             (result, epoch) => result.map(|socket| (socket, epoch)),
         }
     }
 
-    /// A relay socket: end-to-end encrypted when this generation was paired with the
+    /// A secure multiplexed socket: end-to-end encrypted when this generation was paired with the
     /// machine's attach key (the bearer travels inside the tunnel, no ticket), else the
     /// legacy plaintext relay path with a one-time `REPAIR_REQUIRED` warning. A relay that
     /// cannot allocate an encrypted session (`E2E_UNSUPPORTED`) is a hard error.
     #[allow(clippy::too_many_arguments)]
-    async fn open_relay_socket(
+    async fn open_relay_socket_with_path(
         &self,
         host: &HostView,
         lease: &CredentialLease,
@@ -2550,12 +2565,17 @@ impl MachineClient {
         query: &[(String, String)],
         ticket_target: &str,
         max_frame: usize,
-    ) -> Result<super::secure_http::PairedSocket> {
+        prefer_direct_mux: bool,
+    ) -> Result<(
+        super::secure_http::PairedSocket,
+        super::path_select::AttachPath,
+    )> {
         let Some(attach) = lease.attach() else {
             super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
             return self
                 .open_socket_at(relay, lease, segments, query, ticket_target, max_frame)
-                .await;
+                .await
+                .map(|socket| (socket, super::path_select::AttachPath::Relay));
         };
         let path = gateway_path(segments, query)?;
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -2579,7 +2599,12 @@ impl MachineClient {
         let mut cancelled = lease.cancellation();
         tokio::select! { biased;
             _ = cancelled.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
-            result = super::secure_http::open_secure_websocket(&target, &path, config) => result,
+            result = async {
+                if prefer_direct_mux {
+                    let _ = super::secure_http::promote_mux_to_direct(&target).await;
+                }
+                super::secure_http::open_secure_websocket_with_path(&target, &path, config).await
+            } => result,
         }
     }
 
@@ -2748,7 +2773,8 @@ impl MachineClient {
         // the encrypted session or refuses it. One `http_relay` call site rather than a second
         // `http_secure` one keeps this function's poll frame, which every paired operation
         // stacks on the daemon's request loop, from growing by another secure-request future.
-        if route.e2e_only || base.direct_epoch.is_none() {
+        let use_mux = lease.attach().is_some() && super::relay_mux::mux_enabled();
+        if route.e2e_only || base.direct_epoch.is_none() || use_mux {
             return self
                 .http_relay(host, base.url, lease, route, directory)
                 .await;

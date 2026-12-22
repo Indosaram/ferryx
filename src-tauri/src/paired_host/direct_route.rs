@@ -152,6 +152,8 @@ pub struct DirectRoutes {
     metrics: Arc<super::direct_metrics::DirectPathMetrics>,
     // Never reused, even across reset(), so a stale attempt cannot publish.
     next_epoch: Arc<std::sync::atomic::AtomicU64>,
+    // True only for GLOBAL_DIRECT_ROUTES so isolated test instances never touch GLOBAL_RELAY_MUXES.
+    notify_mux: bool,
 }
 
 impl Default for DirectRoutes {
@@ -161,7 +163,10 @@ impl Default for DirectRoutes {
 }
 
 pub static GLOBAL_DIRECT_ROUTES: LazyLock<DirectRoutes> = LazyLock::new(|| {
-    DirectRoutes::with_metrics(Arc::clone(&super::direct_metrics::GLOBAL_DIRECT_METRICS))
+    let mut routes =
+        DirectRoutes::with_metrics(Arc::clone(&super::direct_metrics::GLOBAL_DIRECT_METRICS));
+    routes.notify_mux = true;
+    routes
 });
 
 /// Woken by [`DirectRoutes::clear_backoff_all`]; direct workers wait on it next to their backoff.
@@ -218,6 +223,7 @@ impl DirectRoutes {
             events,
             metrics,
             next_epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            notify_mux: false,
         }
     }
 
@@ -342,6 +348,9 @@ impl DirectRoutes {
         if stale.is_some() {
             return false;
         }
+        if self.notify_mux {
+            super::relay_mux::clear_promote_backoff_for(host_id);
+        }
         self.emit(host_id, epoch, RouteState::Direct { origin });
         true
     }
@@ -356,6 +365,9 @@ impl DirectRoutes {
     /// Called synchronously from the connection's `closed()` watcher.
     pub fn mark_disconnected(&self, host_id: &str, epoch: u64, now: Instant) {
         if self.settle(host_id, epoch, now, RouteState::Disconnected, true) {
+            if self.notify_mux {
+                super::relay_mux::evict_direct_for_host(host_id);
+            }
             self.emit(host_id, epoch, RouteState::Disconnected);
         }
     }
@@ -432,7 +444,11 @@ impl DirectRoutes {
     pub fn reset(&self, host_id: &str) {
         let removed = self.entries.lock().remove(host_id);
         if let Some(entry) = removed {
+            let was_direct = matches!(entry.state, RouteState::Direct { .. });
             drop(entry.guard);
+            if was_direct && self.notify_mux {
+                super::relay_mux::evict_direct_for_host(host_id);
+            }
             self.emit(host_id, entry.epoch, RouteState::Relay);
         }
     }

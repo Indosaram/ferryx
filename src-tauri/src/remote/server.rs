@@ -3836,6 +3836,14 @@ async fn handle_machine_terminal_socket(
                         drop(_permit);
                     } else {
                         for charged in batch.drain(..) {
+                            while let Ok(control) = control_rx.try_recv() {
+                                if machine_send(&mut sender, control, &mut termination)
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
                             let chunk = &charged.value;
                             if chunk.replay_gap.is_none()
                                 && last.is_some_and(|last| chunk.sequence <= last)
