@@ -20,7 +20,7 @@ export type ProjectConnectionError = {
 
 /**
  * Copy for every daemon-connection error code the desktop daemon client can report
- * (`IpcErrorCode::Daemon*` and `HostUnavailable` in src-tauri/src/ipc/error.rs).
+ * (`IpcErrorCode::Daemon*` and `HostUnavailable` in crates/ferryx-foundation/src/ipc_error.rs).
  * `DAEMON_UPDATE_PENDING` carries its own actions below; its entry is the fallback text.
  */
 export const DAEMON_CONNECTION_COPY: Readonly<Record<string, { readonly title: string; readonly body: string }>> = {

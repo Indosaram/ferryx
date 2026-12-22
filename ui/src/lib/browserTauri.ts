@@ -244,7 +244,7 @@ function enqueueBrowserLifecycle(browserId: string, operation: () => Promise<voi
 
 function isBrowserNotFoundError(err: unknown): boolean {
   // The backend serializes IpcErrorCode as SCREAMING_SNAKE_CASE
-  // (src-tauri/src/ipc/error.rs:7), so the structured code is authoritative.
+  // (crates/ferryx-foundation/src/ipc_error.rs), so the structured code is authoritative.
   // Matching on message prose would silently stop working the moment the
   // wording changes, which this project's IPC contract forbids.
   if (!err) return false;
