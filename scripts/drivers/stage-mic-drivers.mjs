@@ -15,7 +15,7 @@
  * .sys are both members of that signed catalog):
  *   Windows: <resources>/drivers/windows/{FerryxMic.inf,ferryxmic.sys,FerryxMic.cat} for the
  *            target architecture (NSIS/MSI; the MSIX build never copies it)
- *   macOS:   <resources>/drivers/macos/{FerryxMic.driver,install.sh,uninstall.sh}
+ *   macOS:   <resources>/drivers/macos/FerryxMic.driver
  * No signed package means the payload stays empty (only .gitkeep), the bundle has no driver and
  * the host reports the virtual microphone as unavailable. A package that is present but fails a
  * check stops the build. Linux has no driver: the host publishes a PipeWire source instead.
@@ -237,11 +237,6 @@ function stageSigned({ driver, repoRoot, signedDir, payloadDir, verifiers, sourc
     verifiers.macos(bundle);
     const staged = join(payloadDir, "FerryxMic.driver");
     cpSync(bundle, staged, { recursive: true });
-    for (const script of ["install.sh", "uninstall.sh"]) {
-      const src = join(repoRoot, "drivers/macos/FerryxMic", script);
-      if (!statSync(src).isFile()) throw new Error(`missing ${src}`);
-      cpSync(src, join(payloadDir, script));
-    }
     verifiers.macos(staged);
   }
   log(`staged the signed ${driver.platform}${driver.arch ? ` ${driver.arch}` : ""} driver (source tree ${expectedTree}) into ${payloadDir}`);

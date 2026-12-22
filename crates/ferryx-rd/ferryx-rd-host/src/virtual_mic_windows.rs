@@ -176,6 +176,7 @@ mod imp {
     use super::{
         contract, hardware_id_multi_sz, inf_names_ferryxmic, ControlDeviceSink, MicControlDevice,
     };
+    use crate::virtual_mic::MicInstallError;
     use anyhow::{bail, Context, Result};
     use std::io;
     use std::os::windows::ffi::OsStrExt;
@@ -517,7 +518,35 @@ mod imp {
     }
 
     /// Installs or updates FerryxMic from `inf`. Needs administrator rights.
-    pub fn install_mic_driver(inf: &Path) -> Result<InstallOutcome> {
+    pub fn install_mic_driver(inf: &Path) -> Result<InstallOutcome, MicInstallError> {
+        install(inf).map_err(|error| classify_install_error(&error))
+    }
+
+    /// Removes every FerryxMic devnode and driver package. Needs administrator
+    /// rights when anything is installed; a no-op otherwise.
+    pub fn uninstall_mic_driver() -> Result<UninstallOutcome, MicInstallError> {
+        uninstall().map_err(|error| classify_install_error(&error))
+    }
+
+    /// The typed kind behind an install or uninstall failure: the first OS
+    /// error code in the chain decides it.
+    fn classify_install_error(error: &anyhow::Error) -> MicInstallError {
+        let detail = format!("{error:#}");
+        for cause in error.chain() {
+            if let Some(os) = cause.downcast_ref::<windows::core::Error>() {
+                return MicInstallError::from_windows_code(os.code().0, detail);
+            }
+            if let Some(raw) = cause
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+            {
+                return MicInstallError::from_windows_code(raw, detail);
+            }
+        }
+        MicInstallError::Failed(detail)
+    }
+
+    fn install(inf: &Path) -> Result<InstallOutcome> {
         let inf = std::fs::canonicalize(inf)
             .with_context(|| format!("FerryxMic INF {} not found", inf.display()))?;
         let bytes = std::fs::read(&inf).with_context(|| format!("reading {}", inf.display()))?;
@@ -616,9 +645,7 @@ mod imp {
         })
     }
 
-    /// Removes every FerryxMic devnode and driver package. Needs administrator
-    /// rights when anything is installed; a no-op otherwise.
-    pub fn uninstall_mic_driver() -> Result<UninstallOutcome> {
+    fn uninstall() -> Result<UninstallOutcome> {
         let mut outcome = UninstallOutcome {
             removed_devnodes: 0,
             removed_packages: Vec::new(),

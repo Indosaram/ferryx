@@ -173,6 +173,11 @@ pub fn probe() -> MicSinkState {
     device_for_uid(WRITER_UID).map_or(MicSinkState::NotInstalled, installed_state)
 }
 
+/// The installed plug-in's contract version (`'fxvr'`), if one is loaded.
+pub fn installed_version() -> Option<u32> {
+    device_for_uid(WRITER_UID).and_then(driver_version)
+}
+
 /// A started IOProc on the writer device.
 struct Running {
     device: AudioObjectId,

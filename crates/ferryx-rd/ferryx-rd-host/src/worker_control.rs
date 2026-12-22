@@ -23,6 +23,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::guests::GuestRegistry;
+use crate::mic_hub::MicMixerHub;
 use crate::session::{PairingRecord, PairingStore};
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -67,6 +68,29 @@ pub struct WorkerControlStatus {
     pub allow_clipboard: bool,
     pub sessions: Vec<WorkerControlSession>,
     pub pending: Vec<WorkerControlPending>,
+    /// Whether guests may talk into the virtual microphone; an older worker
+    /// omits it and never grants it.
+    #[serde(default)]
+    pub allow_microphone: bool,
+    /// The worker's virtual microphone; an older worker has none.
+    #[serde(default)]
+    pub mic: Option<WorkerControlMicStatus>,
+}
+
+/// The virtual microphone of a session worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerControlMicStatus {
+    /// [`ferryx_rd_proto::MicSinkState`] as its wire value.
+    pub sink: u8,
+    /// Device names of the guests talking into it.
+    pub active_guests: Vec<String>,
+}
+
+/// A worker's microphone grant and the mixer it governs.
+pub struct WorkerControlMic {
+    pub allow_microphone: Arc<AtomicBool>,
+    pub hub: Arc<MicMixerHub>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,7 +114,12 @@ pub enum WorkerControlOp {
         allow_clipboard: bool,
         #[serde(rename = "disconnectExisting")]
         disconnect_existing: bool,
+        /// An older daemon omits it, which leaves the microphone ungranted.
+        #[serde(default, rename = "allowMicrophone")]
+        allow_microphone: bool,
     },
+    /// Probes the virtual microphone again after it was installed or removed.
+    RefreshMic,
     EnsurePairing {
         #[serde(rename = "pairingId")]
         pairing_id: String,
@@ -163,6 +192,7 @@ struct ServerContext {
     registry: Arc<GuestRegistry>,
     allow_input: Arc<AtomicBool>,
     allow_clipboard: Arc<AtomicBool>,
+    mic: Option<WorkerControlMic>,
 }
 
 /// Loopback control listener owned by a running RD host worker.
@@ -183,6 +213,7 @@ impl WorkerControlServer {
         registry: Arc<GuestRegistry>,
         allow_input: Arc<AtomicBool>,
         allow_clipboard: Arc<AtomicBool>,
+        mic: Option<WorkerControlMic>,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let control_port = listener.local_addr()?.port();
@@ -207,6 +238,7 @@ impl WorkerControlServer {
             registry,
             allow_input,
             allow_clipboard,
+            mic,
         });
         let thread = std::thread::Builder::new()
             .name("ferryx-rd-worker-control".into())
@@ -308,11 +340,24 @@ fn dispatch(ctx: &ServerContext, op: WorkerControlOp) -> WireResponse {
             allow_input,
             allow_clipboard,
             disconnect_existing,
+            allow_microphone,
         } => {
             ctx.allow_input.store(allow_input, Ordering::SeqCst);
             ctx.allow_clipboard.store(allow_clipboard, Ordering::SeqCst);
+            if let Some(mic) = &ctx.mic {
+                mic.allow_microphone
+                    .store(allow_microphone, Ordering::SeqCst);
+            }
             if disconnect_existing {
                 ctx.registry.kick_all();
+            }
+            WireResponse::Ok {
+                payload: WorkerControlPayload::Status(snapshot(ctx)),
+            }
+        }
+        WorkerControlOp::RefreshMic => {
+            if let Some(mic) = &ctx.mic {
+                mic.hub.refresh_sink_state();
             }
             WireResponse::Ok {
                 payload: WorkerControlPayload::Status(snapshot(ctx)),
@@ -400,6 +445,14 @@ fn snapshot(ctx: &ServerContext) -> WorkerControlStatus {
         allow_clipboard: ctx.allow_clipboard.load(Ordering::SeqCst),
         sessions,
         pending,
+        allow_microphone: ctx
+            .mic
+            .as_ref()
+            .is_some_and(|mic| mic.allow_microphone.load(Ordering::SeqCst)),
+        mic: ctx.mic.as_ref().map(|mic| WorkerControlMicStatus {
+            sink: mic.hub.sink_state() as u8,
+            active_guests: mic.hub.active_guest_names(),
+        }),
     }
 }
 
@@ -460,6 +513,7 @@ impl WorkerControlClient {
         endpoint: &WorkerControlEndpoint,
         allow_input: bool,
         allow_clipboard: bool,
+        allow_microphone: bool,
         disconnect_existing: bool,
     ) -> Result<WorkerControlStatus, WorkerControlError> {
         match Self::call(
@@ -468,12 +522,27 @@ impl WorkerControlClient {
                 allow_input,
                 allow_clipboard,
                 disconnect_existing,
+                allow_microphone,
             },
         )? {
             WorkerControlPayload::Status(status) => Ok(status),
             _ => Err(WorkerControlError {
                 code: "PROTOCOL_ERROR".into(),
                 message: "unexpected response to set_policy request".into(),
+            }),
+        }
+    }
+
+    /// Has the worker probe its virtual microphone again. A worker that
+    /// predates microphones answers `BAD_REQUEST`.
+    pub fn refresh_mic(
+        endpoint: &WorkerControlEndpoint,
+    ) -> Result<WorkerControlStatus, WorkerControlError> {
+        match Self::call(endpoint, WorkerControlOp::RefreshMic)? {
+            WorkerControlPayload::Status(status) => Ok(status),
+            _ => Err(WorkerControlError {
+                code: "PROTOCOL_ERROR".into(),
+                message: "unexpected response to refresh_mic request".into(),
             }),
         }
     }
@@ -674,6 +743,20 @@ mod tests {
         let registry = Arc::new(GuestRegistry::with_store(store.clone()));
         let allow_input = Arc::new(AtomicBool::new(true));
         let allow_clipboard = Arc::new(AtomicBool::new(true));
+        let allow_microphone = Arc::new(AtomicBool::new(false));
+        let installed = Arc::new(std::sync::atomic::AtomicU8::new(
+            ferryx_rd_proto::MicSinkState::NotInstalled as u8,
+        ));
+        let probe_state = Arc::clone(&installed);
+        let hub = Arc::new(MicMixerHub::new(
+            Arc::new(|| -> Box<dyn crate::virtual_mic::VirtualMicSink> {
+                unreachable!("no guest is active")
+            }),
+            Arc::new(move || {
+                ferryx_rd_proto::MicSinkState::try_from(probe_state.load(Ordering::SeqCst))
+                    .expect("sink state")
+            }),
+        ));
 
         let mut server = WorkerControlServer::bind(
             "WIN-HOST".into(),
@@ -684,6 +767,10 @@ mod tests {
             Arc::clone(&registry),
             Arc::clone(&allow_input),
             Arc::clone(&allow_clipboard),
+            Some(WorkerControlMic {
+                allow_microphone: Arc::clone(&allow_microphone),
+                hub,
+            }),
         )
         .expect("bind control server");
         let endpoint = server.endpoint();
@@ -694,13 +781,26 @@ mod tests {
         assert_eq!(status.tcp_port, 19730);
         assert_eq!(status.udp_port, 19731);
         assert!(status.allow_input && status.allow_clipboard);
+        assert!(!status.allow_microphone, "the microphone starts ungranted");
+        let mic = status.mic.expect("mic status");
+        assert_eq!(mic.sink, ferryx_rd_proto::MicSinkState::NotInstalled as u8);
+        assert!(mic.active_guests.is_empty());
 
-        let updated =
-            WorkerControlClient::set_policy(&endpoint, false, true, false).expect("set_policy");
+        let updated = WorkerControlClient::set_policy(&endpoint, false, true, true, false)
+            .expect("set_policy");
         assert!(!updated.allow_input);
         assert!(updated.allow_clipboard);
+        assert!(updated.allow_microphone);
         assert!(!allow_input.load(Ordering::SeqCst));
         assert!(allow_clipboard.load(Ordering::SeqCst));
+        assert!(allow_microphone.load(Ordering::SeqCst));
+
+        installed.store(ferryx_rd_proto::MicSinkState::Ready as u8, Ordering::SeqCst);
+        let refreshed = WorkerControlClient::refresh_mic(&endpoint).expect("refresh_mic");
+        assert_eq!(
+            refreshed.mic.expect("mic status").sink,
+            ferryx_rd_proto::MicSinkState::Ready as u8
+        );
 
         let first = WorkerControlClient::ensure_pairing(&endpoint, "FERRYX-TEST1", "MacBook Air")
             .expect("pair first");
@@ -748,12 +848,13 @@ mod tests {
             registry,
             Arc::clone(&allow_input),
             Arc::clone(&allow_clipboard),
+            None,
         )
         .expect("bind");
         let mut wrong = server.endpoint();
         wrong.token = "0".repeat(64);
 
-        let err = WorkerControlClient::set_policy(&wrong, false, false, true).unwrap_err();
+        let err = WorkerControlClient::set_policy(&wrong, false, false, false, true).unwrap_err();
         assert_eq!(err.code, "UNAUTHORIZED");
         assert!(allow_input.load(Ordering::SeqCst));
         assert!(allow_clipboard.load(Ordering::SeqCst));
@@ -780,6 +881,7 @@ mod tests {
             registry,
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(true)),
+            None,
         )
         .expect("bind");
         let ep = server.endpoint();

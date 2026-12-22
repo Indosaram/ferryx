@@ -1871,6 +1871,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorSetup { .. } => "supervisorSetup",
         DaemonRequest::RemoteDesktopHostGet => "remoteDesktopHostGet",
         DaemonRequest::RemoteDesktopHostSet { .. } => "remoteDesktopHostSet",
+        DaemonRequest::RemoteDesktopHostMicRefresh => "remoteDesktopHostMicRefresh",
         DaemonRequest::RemoteDesktopHostRespond { .. } => "remoteDesktopHostRespond",
         DaemonRequest::RemoteDesktopLocalPair { .. } => "remoteDesktopLocalPair",
         DaemonRequest::ReferenceChatIdentity => "referenceChatIdentity",
@@ -7553,6 +7554,12 @@ impl DaemonClient {
         self.supports_capability(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY)
             .await
             .unwrap_or(false)
+    }
+
+    /// Whether the daemon advertises `capability`. An older daemon, or one that cannot answer,
+    /// is treated as not supporting it.
+    pub async fn supports_capability_or_false(&self, capability: &str) -> bool {
+        self.supports_capability(capability).await.unwrap_or(false)
     }
 
     /// Whether the daemon spawns `TerminalStartup::AgentLaunch`. An older daemon answers that
