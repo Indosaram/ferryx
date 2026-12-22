@@ -458,4 +458,23 @@ describe("SupervisorChatSurface", () => {
     fireEvent.click(within(list).getByTestId("chat-memory-button"));
     expect(await screen.findByTestId("synced-memory-drawer")).toHaveAttribute("data-variant", "mobile");
   });
+
+  it("reads everything again once the holder is back", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    let away = true;
+    const run: FakeChatTransport["run"] = async (op) =>
+      away
+        ? { ok: false, error: { code: "OFFLINE", message: "Could not reach the supervisor.", status: null, holderMachineId: null, holderLabel: null } }
+        : fake.run(op);
+    const client = createSupervisorChatClient({ ...fake, run });
+    const { rerender } = render(<SupervisorChatSurface client={client} variant="mobile" holderUnavailableReason="Studio is unreachable." />);
+    await screen.findByTestId("chat-threads-error");
+
+    away = false;
+    rerender(<SupervisorChatSurface client={client} variant="mobile" holderUnavailableReason={null} />);
+    expect(await screen.findByTestId("chat-back-to-threads")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-threads-error")).toBeNull();
+    expect(screen.queryByTestId("chat-harness-error")).toBeNull();
+  });
 });

@@ -42,9 +42,12 @@ function screenFromState(state: unknown): PhoneScreen | null {
 
 function writeHistory(screen: PhoneScreen, mode: "push" | "replace"): void {
   const base = window.history.state && typeof window.history.state === "object" ? window.history.state : {};
-  const next = { ...base, [PHONE_HISTORY_KEY]: screen };
-  if (mode === "push") window.history.pushState(next, "");
-  else window.history.replaceState(next, "");
+  const { [OVERLAY_HISTORY_KEY]: overlay, ...page } = base as Record<string, unknown>;
+  // A session opened from a menu or sheet takes over that overlay's entry, so the overlay's own
+  // cleanup has nothing to pop and one back gesture returns home.
+  if (mode === "push" && overlay === undefined) window.history.pushState({ ...page, [PHONE_HISTORY_KEY]: screen }, "");
+  else if (mode === "push") window.history.replaceState({ ...page, [PHONE_HISTORY_KEY]: screen }, "");
+  else window.history.replaceState({ ...base, [PHONE_HISTORY_KEY]: screen }, "");
 }
 
 export type PhoneNavigation = {
@@ -103,6 +106,12 @@ export function usePhoneNavigation(enabled: boolean): PhoneNavigation {
       // An entry this hook did not write is the one it anchored on: that is the home.
       const next = screenFromState(event.state);
       const current = screenRef.current;
+      // Home tabs replace their entry and never stack, so an entry naming another tab is one an
+      // overlay covered while the tab changed: the tab stays and the entry is brought up to date.
+      if (current.kind === "home" && next?.kind === "home") {
+        if (!sameScreen(current, next)) writeHistory(current, "replace");
+        return;
+      }
       moveTo(next ?? { kind: "home", destination: current.kind === "home" ? current.destination : current.from });
     };
     window.addEventListener("popstate", onPop);

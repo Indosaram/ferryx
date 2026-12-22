@@ -85,6 +85,7 @@ async function switchToTerminalMode(): Promise<void> {
   await act(async () => {
     openRemoteTerminalView();
   });
+  await screen.findByTestId("remote-terminal-grid");
 }
 
 
@@ -452,8 +453,17 @@ describe("RemoteApp - Account Session Phone Flow", () => {
     const optionBtn = await waitFor(() =>
       requireSidebarRow("ws-ferryx", "main", picker)
     );
-    // Desktop-style worktree list only: no machine names, machine groups, or machine choice.
-    expect(picker.textContent).not.toContain("Work MacBook Pro");
+    // Single-machine list identifies the computer once on its section without rendering an h2
+    // heading or repeating the computer name per row or via a machine chooser.
+    expect(within(picker).queryAllByRole("heading", { level: 2 })).toHaveLength(0);
+    expect(within(picker).getByTestId("remote-sidebar-section")).toHaveAttribute(
+      "aria-label",
+      "Work MacBook Pro",
+    );
+    const rows = within(picker).queryAllByTestId("remote-sidebar-row");
+    for (const row of rows) {
+      expect(row.textContent).not.toContain("Work MacBook Pro");
+    }
     expect(picker.textContent).not.toContain("mach-phone-1");
     expect(within(picker).queryByRole("button", { name: /Work MacBook Pro|mach-phone-1/i })).toBeNull();
     expect(screen.queryByText(/Loading machines/i)).toBeNull();

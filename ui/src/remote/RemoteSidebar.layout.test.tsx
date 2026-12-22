@@ -3,7 +3,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { assignSessionsToWorktrees, RemoteSidebar } from "./RemoteSidebar";
+import { assignSessionsToWorktrees, listedWorktreeSessions, RemoteSidebar } from "./RemoteSidebar";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
@@ -188,11 +188,11 @@ describe("remote sidebar on a phone", () => {
     render(<RemoteSidebar sections={[{ ...section("omarchy", "ok", true), model }]} density="touch" groupedTouch
       pending={null} onSelect={() => undefined} view="worktrees" />);
     const headings = screen.getAllByTestId("remote-sidebar-group-toggle")
-      .map((el) => [...el.querySelectorAll("span")].map((span) => span.textContent));
+      .map((el) => [...el.querySelectorAll(":scope > span > span")].map((span) => span.textContent));
     expect(headings).toEqual([["ferryx-site"], ["piratetalk", "omarchy"], ["apps-in-toss"], ["noveling"]]);
     expect(document.body).not.toHaveTextContent("project-e239249ef");
     expect(document.body).not.toHaveTextContent("relay.ferryx.dev");
-    expect(screen.getByText("omarchy", { selector: "span" })).toHaveClass("text-[12px]", "text-chat-foreground-tertiary");
+    expect(screen.getByText("omarchy", { selector: "span" })).toHaveClass("text-xs", "text-chat-foreground-tertiary");
   });
 
   it("filters project headings by their full desktop label", () => {
@@ -402,7 +402,7 @@ describe("remote sidebar on a phone", () => {
     expect(onNewChat).toHaveBeenCalledTimes(1);
     expect(onNewChat.mock.calls[0]?.[0]?.node.workspaceId).toBe("ws-ferryx");
   });
-  it("keeps a worktree with an agent thread reachable from a footer row that counts its shells", () => {
+  it("opens a plain shell from the footer row and keeps onSelect when branch-only", () => {
     const model = sidebarModelFixture(ROWS);
     const session = (sessionId: string, agentType: string | null): RemoteSessionInventoryEntry => ({
       machineId: "sessions-mac", workspaceId: "ws-ferryx", worktreeSlug: "main", worktreeLabel: "main",
@@ -414,21 +414,105 @@ describe("remote sidebar on a phone", () => {
       sessions: [session("sess-agent", "claude"), session("sess-shell-1", null), session("sess-shell-2", null)],
     };
     const onSelect = vi.fn();
+    const onSelectSession = vi.fn();
     const onNewChat = vi.fn();
     render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={onSelect}
-      onSelectSession={() => undefined} onNewChat={onNewChat} view="worktrees" />);
+      onSelectSession={onSelectSession} onNewChat={onNewChat} view="worktrees" />);
 
     expect(screen.getAllByTestId("remote-sidebar-session-row")).toHaveLength(1);
     const footer = screen.getByTestId("remote-sidebar-worktree-footer");
     expect(footer).toHaveTextContent("main · 2 terminals");
     expect(screen.getByTestId("remote-sidebar-row")).toContainElement(footer);
     fireEvent.click(footer);
-    expect(onSelect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ node: model.projects[0]!.worktrees[0] }));
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onSelectSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      node: model.projects[0]!.worktrees[0],
+      session: expect.objectContaining({ sessionId: "sess-shell-1", agentType: null }),
+    }));
 
     // The project heading's pencil already starts chats in this worktree, so its row adds none.
     expect(screen.queryByTestId("remote-sidebar-worktree-new-chat")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "New chat in ferryx" }));
     expect(onNewChat).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ node: model.projects[0]!.worktrees[0] }));
+
+    cleanup();
+    const branchOnlyMachine: RemoteSidebarSection = {
+      ...section("sessions-mac", "ok", true), model,
+      sessions: [session("sess-agent", "claude")],
+    };
+    const onBranchSelect = vi.fn();
+    const onBranchSession = vi.fn();
+    render(<RemoteSidebar sections={[branchOnlyMachine]} density="touch" groupedTouch pending={null} onSelect={onBranchSelect}
+      onSelectSession={onBranchSession} view="worktrees" />);
+    const branchFooter = screen.getByTestId("remote-sidebar-worktree-footer");
+    fireEvent.click(branchFooter);
+    expect(onBranchSession).not.toHaveBeenCalled();
+    expect(onBranchSelect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ node: model.projects[0]!.worktrees[0] }));
+  });
+
+  it("never repeats machine name on agent rows and drops redundant worktree second lines", () => {
+    const model = sidebarModelFixture([
+      { workspaceId: "ws-indo", slug: null, label: "indo", projectLabel: "indo" },
+      { workspaceId: "ws-app", slug: "feat", label: "feat", projectLabel: "app" },
+      { workspaceId: "ws-app", slug: "fix", label: "fix", projectLabel: "app" },
+    ]);
+    const [indoNode, featNode, fixNode] = [
+      model.projects[0]!.worktrees[0]!,
+      model.projects[1]!.worktrees[0]!,
+      model.projects[1]!.worktrees[1]!,
+    ];
+    indoNode.path = "/Users/indo";
+    featNode.path = "/Users/indo/app/feat";
+    fixNode.path = "/Users/indo/app/fix";
+
+    const session = (sessionId: string, workspaceId: string, worktreeSlug: string | null, cwd: string, threadTitle?: string): RemoteSessionInventoryEntry => ({
+      machineId: "air", workspaceId, worktreeSlug, worktreeLabel: worktreeSlug, cwd,
+      sessionId, daemonEpoch: "e1", title: null, ...(threadTitle ? { threadTitle } : {}), running: true, agentType: "maho",
+      providerSessionId: null, activityState: null,
+    });
+
+    const air: RemoteSidebarSection = {
+      ...section("Indo MacBook Air", "ok", true),
+      machineId: "air",
+      model,
+      sessions: [
+        session("s-indo", "ws-indo", null, "/Users/indo", "Investigate model list"),
+        session("s-feat", "ws-app", "feat", "/Users/indo/app/feat", "Add tests"),
+        session("s-fix", "ws-app", "fix", "/Users/indo/app/fix", "fix"),
+      ],
+    };
+    const loadingOther: RemoteSidebarSection = {
+      ...section("Studio Mac", "loading", false),
+      machineId: "studio",
+      model: null,
+    };
+
+    render(
+      <RemoteSidebar
+        sections={[air, loadingOther]}
+        density="touch"
+        groupedTouch
+        pending={null}
+        onSelect={() => undefined}
+        onSelectSession={() => undefined}
+        view="worktrees"
+      />,
+    );
+
+    // One listed computer needs no heading.
+    expect(screen.queryAllByRole("heading", { level: 2 })).toHaveLength(0);
+    const rows = screen.getAllByTestId("remote-sidebar-session-row");
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row.textContent).not.toContain("Indo MacBook Air");
+    }
+    // Row 0: worktree label "indo" equals project heading "indo", so redundant second line is dropped.
+    expect(rows[0]!.textContent).toBe("Investigate model list");
+    // Row 1: worktree label "feat" differs from project "app" and title "Add tests", so it is kept.
+    expect(rows[1]!.textContent).toContain("Add tests");
+    expect(rows[1]!.textContent).toContain("feat");
+    // Row 2: worktree label "fix" equals fallback title "fix", so redundant second line is dropped.
+    expect(rows[2]!.textContent).toBe("fix");
   });
 
   it("starts new chats in the healthy worktree when the project's root is out of date", () => {
@@ -502,6 +586,19 @@ describe("phone home session ownership", () => {
     expect(owned.get(app.key)?.map((e) => e.sessionId)).toEqual(["in-app", "relative"]);
     expect(owned.get(home.key)?.map((e) => e.sessionId)).toEqual(["in-home"]);
     expect(owned.get(feat.key)?.map((e) => e.sessionId)).toEqual(["in-feat"]);
+  });
+
+  it("lists for the open worktree the sessions its home row counts, whichever workspace reported them", () => {
+    const { model, home } = homeAndApp();
+    const machine: RemoteSidebarSection = {
+      ...section("home-mac", "ok", true), model,
+      sessions: [entry("other-ws", { workspaceId: "ws-gone", cwd: "/home/u/notes" }), entry("in-app", { cwd: "/home/u/code/app" })],
+    };
+    const listed = listedWorktreeSessions(machine, { workspaceId: "ws-home", worktreeSlug: null });
+    expect(listed?.target.node).toBe(home);
+    expect(listed?.sessions.map((e) => e.sessionId)).toEqual(["other-ws"]);
+    expect([...(listed?.elsewhere ?? [])]).toEqual(["in-app"]);
+    expect(listedWorktreeSessions(machine, { workspaceId: "ws-gone", worktreeSlug: null })).toBeNull();
   });
 
   it("lists an agent thread under its worktree by its first prompt and opens that session", () => {

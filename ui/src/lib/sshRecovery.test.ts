@@ -226,6 +226,57 @@ describe("SSH recovery", () => {
     recovery.stop();
   });
 
+  it("reads a pane on the SSH target's own daemon from its proxy status", async () => {
+    const dispatch = vi.fn();
+    const retry = vi.fn(async () => undefined);
+    const recovery = startSshRecovery({ sessions: [session], dispatch, onError: error => { throw error; },
+      subscribe: async () => () => {},
+      status: async () => ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false,
+        paired: { state: "connected", generation: 6, failure: null } }),
+      retry, list: async () => [{ sessionId: "stable", daemonEpoch: "new" }],
+    });
+    await recovery.ready;
+    expect(retry).not.toHaveBeenCalled();
+    expect(dispatch.mock.calls.at(-1)?.[0]).toMatchObject({ status: { state: "connected", generation: 6 } });
+    recovery.stop();
+  });
+
+  it("re-arms a pane whose proxy is not running and settles on the recovered proxy", async () => {
+    const dispatch = vi.fn();
+    const retry = vi.fn(async () => undefined);
+    const status = vi.fn()
+      .mockResolvedValueOnce({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false,
+        paired: { state: "disconnected", generation: 0, failure: { kind: "disconnected", message: "OWNER_UNAVAILABLE" } } })
+      .mockResolvedValueOnce({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false,
+        paired: { state: "connected", generation: 6, failure: null } });
+    const recovery = startSshRecovery({ sessions: [session], dispatch, onError: error => { throw error; },
+      subscribe: async () => () => {}, status, retry,
+      list: async () => [{ sessionId: "stable", daemonEpoch: "new" }],
+    });
+    await recovery.ready;
+    expect(retry).toHaveBeenCalledOnce();
+    expect(dispatch.mock.calls.at(-1)?.[0]).toMatchObject({ status: { state: "connected", generation: 6 } });
+    recovery.stop();
+  });
+
+  it("publishes a proxy drop that carries no controller generation", async () => {
+    let emit: (status: TerminalRemoteStatus) => Promise<void> | void = () => {};
+    const dispatch = vi.fn();
+    const recovery = startSshRecovery({ sessions: [session], dispatch, onError: error => { throw error; },
+      subscribe: async handler => { emit = handler; return () => {}; },
+      status: async () => ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false,
+        paired: { state: "connected", generation: 6, failure: null } }),
+      list: async () => [{ sessionId: "stable", daemonEpoch: "new" }],
+    });
+    await recovery.ready;
+    dispatch.mockClear();
+    void emit({ ...sshAuthority, sessionId: "stable", state: "reconnecting", generation: 0, failure: null, replayGap: null,
+      descriptor: { backendSessionId: "stable", hostId: "h", incarnation: "inc", daemonEpoch: "7",
+        target: { machineId: "m", daemonEpoch: "7", sessionId: "s" } } });
+    expect(dispatch.mock.calls[0]?.[0]).toMatchObject({ status: { state: "reconnecting" } });
+    recovery.stop();
+  });
+
   const parkedDetails = (state: RemoteConnectionState, generation: number, failure: any = null): RemoteSessionStatusResponse => ({
     type: "remoteSessionDetailsOk" as const, legacyDirectSsh: false,
     details: { ...sshAuthority, state, generation, failure: failure ?? (state === "disconnected" ? { kind: "transport", message: "SSH setup error" } : null),

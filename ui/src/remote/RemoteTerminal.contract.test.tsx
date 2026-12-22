@@ -495,7 +495,7 @@ describe("remote terminal grid contract", () => {
     const first = socket();
     await first.waitForHandlers();
     const attach = (ws: MockWebSocket, generation: string) => {
-      act(() => ws.onmessage?.({ data: JSON.stringify({ type: "attached", generation,
+      act(() => ws.onmessage?.({ data: JSON.stringify({ type: "attached", generation, startSequence: "1", endSequence: "42",
         target: { sessionId: "reconnect-safe", daemonEpoch: "1" } }) }));
     };
     attach(first, "1");
@@ -517,6 +517,9 @@ describe("remote terminal grid contract", () => {
     await second.waitForHandlers();
     expect(paths[0]).toContain("takeover=1");
     expect(paths[1]).not.toContain("takeover=1");
+    // A long history is asked for once: the redial takes only what followed it.
+    expect(paths[0]).not.toContain("afterSequence");
+    expect(paths[1]).toContain("afterSequence=42");
     expect(onTakeoverConsumed).toHaveBeenCalledTimes(1);
     attach(second, "2");
     expect(connectionStatus()).toHaveTextContent("Live");
