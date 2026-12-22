@@ -29,7 +29,7 @@ const MUTANTS = {
   M3_same_agent_sighting_relabels_live_report: [
     "NoClobberAuthoritative",
     `ELSE IF released THEN Put("relabel", Relabel(cur, "ProcessObserved", TRUE))`,
-    `ELSE IF TRUE THEN Put("relabel", Relabel(cur, "ProcessObserved", TRUE))`,
+    `ELSE IF released \\/ ~inp.other THEN Put("relabel", Relabel(cur, "ProcessObserved", TRUE))`,
   ],
   M4_first_sighting_runs: [
     "NoRunningWithoutReport",
