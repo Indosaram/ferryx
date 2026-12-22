@@ -560,7 +560,7 @@ export function BrowserPane({
       disposed = true;
       cleanup?.();
     };
-  }, [tab.browserId]);
+  }, [failPaneAction, tab.browserId]);
 
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
@@ -603,7 +603,7 @@ export function BrowserPane({
       disposed = true;
       unlisten?.();
     };
-  }, [tab.browserId]);
+  }, [failPaneAction, tab.browserId]);
 
   useEffect(() => {
     let disposed = false;
@@ -621,7 +621,7 @@ export function BrowserPane({
       disposed = true;
       unlisten?.();
     };
-  }, [tab.browserId]);
+  }, [failPaneAction, tab.browserId]);
 
   useEffect(() => {
     const openFind = (action: BrowserShortcutAction) => {
@@ -812,7 +812,7 @@ export function BrowserPane({
       disposed = true;
       unlisten?.();
     };
-  }, [visible]);
+  }, [failPaneAction, visible]);
 
 
   useEffect(() => {

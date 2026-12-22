@@ -496,7 +496,7 @@ export function BrowserToolbar({
       unlisten?.();
       window.removeEventListener(BROWSER_SHORTCUT_EVENT, handleDomShortcut);
     };
-  }, [settings.rememberBrowsingHistory, tab.browserId]);
+  }, [failToolbarAction, settings.rememberBrowsingHistory, tab.browserId]);
 
   const navigateFromAddress = (raw: string) => {
     const url = normalizeBrowserAddress(raw, settings);

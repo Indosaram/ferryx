@@ -16,6 +16,8 @@ import { Sidebar } from "./Sidebar";
 import { TerminalPane } from "./TerminalPane";
 import { DesktopActivityBar } from "./activity/DesktopActivityBar";
 
+vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => undefined }));
+
 vi.mock("../lib/updater", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/updater")>(),
   cancelUpdateDownload: vi.fn(),

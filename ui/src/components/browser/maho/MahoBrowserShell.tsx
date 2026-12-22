@@ -868,7 +868,7 @@ export function useMahoBrowserShell({
     };
     window.addEventListener(BROWSER_MODE_SHORTCUT_EVENT, handle);
     return () => window.removeEventListener(BROWSER_MODE_SHORTCUT_EVENT, handle);
-  }, [closeActiveTab, cycleSwitcher, openCommandBar, selectTabAt, stepToAdjacentTab]);
+  }, [closeActiveTab, cycleSwitcher, openCommandBar, selectTabAt, stepToAdjacentTab, store]);
 
   const copyUrl = useCallback((url: string) => {
     void copyTextToClipboard(url).catch(reportMahoActionFailure("Copy link"));
