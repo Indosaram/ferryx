@@ -71,7 +71,7 @@ describe("PhoneChatPanel", () => {
     expect(screen.getByTestId("chat-surface")).toHaveAttribute("data-queue", "Laptop");
   });
 
-  it("opens memory in a sheet whose client reaches a standby's memory", async () => {
+  it("opens memory with a client that reaches a standby's memory", async () => {
     const holder = fakeMachine("mach-holder", "Studio", null);
     const standby = fakeMachine("mach-standby", "Laptop", {
       "GET /api/v1/supervisor/memories": () => json(200, { memories: [] }),
@@ -79,8 +79,7 @@ describe("PhoneChatPanel", () => {
     render(<PhoneChatPanel chat={chatInputs([holder, standby], "mach-holder")} variant="phone" />);
 
     fireEvent.click(screen.getByTestId("phone-chat-open-memory"));
-    const sheet = await screen.findByTestId("synced-memory-sheet");
-    expect(within(sheet).getByTestId("memory-drawer")).toBeInTheDocument();
+    expect(await screen.findByTestId("memory-drawer")).toBeInTheDocument();
     const props = drawer.props[drawer.props.length - 1];
     expect(props.variant).toBe("mobile");
     expect(props.open).toBe(true);
